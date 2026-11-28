@@ -37703,6 +37703,18 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               const receiptRemovalActionIds: string[] = [];
               await db.transaction(async (tx) => {
                 await credentialLease.assertOwned(tx);
+                // Lock order: endpoint before conversation. The message-link
+                // insert below takes a foreign-key share lock on the
+                // conversation, and inbound-wakeup authorization locks the
+                // endpoint and then the conversation. Updating the endpoint
+                // only after that insert inverts the order, and Postgres
+                // aborts this post-acceptance commit as a deadlock, which
+                // records a delivered message as delivery_unknown.
+                await tx
+                  .select({ id: chatEndpoints.id })
+                  .from(chatEndpoints)
+                  .where(eq(chatEndpoints.id, authorizationClaim.endpoint.id))
+                  .for("no key update");
                 const committedAt = new Date();
                 const [completedPublication] = await tx
                   .update(chatPublications)
