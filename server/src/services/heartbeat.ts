@@ -12823,7 +12823,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         ),
       )
       .limit(1);
-    return existing!;
+    if (!existing) throw new IssueMonitorRearmedDuringRecovery();
+    return existing;
   }
 
   // Records on the claim the part of the effect that committed outside the completion
@@ -12923,6 +12924,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             projectId: input.claimed.projectId,
             goalId: input.claimed.goalId,
             assigneeAgentId: recoveryAssigneeAgentId,
+            // A recovery sweep has no caller to refuse (execution-policy-seat-rules.ts).
+            executionPolicySeatRules: "warn",
             originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
             originId: input.claimed.id,
             originFingerprint: recoveryFingerprint,

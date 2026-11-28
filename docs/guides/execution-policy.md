@@ -80,7 +80,7 @@ interface IssueExecutionDecision {
   outcome: "approved" | "changes_requested";
   body: string;              // required comment explaining the decision
   createdByRunId: string | null;
-  deliveredHeadSha: string | null;    // delivered head the decision was made on
+  deliveredHeadSha: string | null;    // delivered head the decision was made on; for the decision that stamps finalDelivery, the head its preflight certified
   reviewRoundStartedAt: Date | null;  // review round (stage pendingSince) it was made in
   createdAt: Date;
 }
@@ -215,6 +215,8 @@ Executor finishes → approver signs off → done.
 
 **Multiple reviewers/approvers:**
 Each stage supports multiple participants. The runtime selects one to act, excluding the original executor to prevent self-review.
+
+The server also refuses a write that seats the issue's creator agent or assignee agent as a reviewer or approver (`422 execution_policy_seat_conflict`). See `doc/execution-semantics.md` for the write paths judged and the repair limits.
 
 ## Comment Required Backstop
 

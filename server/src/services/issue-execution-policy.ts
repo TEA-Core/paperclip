@@ -1597,6 +1597,18 @@ function carriedStallFields(
   };
 }
 
+function recordCompletedStageRounds(
+  previous: IssueExecutionState | null,
+  completedStageIds: readonly string[],
+): Pick<IssueExecutionState, "completedStageRounds"> {
+  const rounds = { ...(previous?.completedStageRounds ?? {}) };
+  const roundStageId = previous?.status === PENDING_STATUS ? previous.currentStageId : null;
+  if (roundStageId && previous?.pendingSince && completedStageIds.includes(roundStageId)) {
+    rounds[roundStageId] = previous.pendingSince;
+  }
+  return Object.keys(rounds).length > 0 ? { completedStageRounds: rounds } : {};
+}
+
 function buildCompletedState(
   previous: IssueExecutionState | null,
   currentStage: IssueExecutionStage,
@@ -1623,6 +1635,7 @@ function buildCompletedState(
     approvalStatus: previous?.approvalStatus,
     delivery: previous?.delivery,
     childCarrierClaim: previous?.childCarrierClaim,
+    ...recordCompletedStageRounds(previous, completedStageIds),
     ...carriedStallFields(previous, null),
   };
 }
@@ -1650,6 +1663,7 @@ function buildStateWithCompletedStages(input: {
     approvalStatus: input.previous?.approvalStatus,
     delivery: input.previous?.delivery,
     childCarrierClaim: input.previous?.childCarrierClaim,
+    ...recordCompletedStageRounds(input.previous, input.completedStageIds),
     ...carriedStallFields(input.previous, input.previous?.currentStageId ?? null),
   };
 }
@@ -1677,6 +1691,7 @@ function buildSkippedStageCompletedState(input: {
     approvalStatus: input.previous?.approvalStatus,
     delivery: input.previous?.delivery,
     childCarrierClaim: input.previous?.childCarrierClaim,
+    ...recordCompletedStageRounds(input.previous, input.completedStageIds),
     ...carriedStallFields(input.previous, null),
   };
 }
@@ -1707,6 +1722,7 @@ function buildPendingState(input: {
     monitor: input.previous?.monitor ?? null,
     changesRequestedCount: input.changesRequestedCount ?? input.previous?.changesRequestedCount ?? 0,
     pendingSince: new Date().toISOString(),
+    ...recordCompletedStageRounds(input.previous, []),
     approvalStatus: input.previous?.approvalStatus,
     delivery: input.previous?.delivery,
     childCarrierClaim: input.previous?.childCarrierClaim,
@@ -3008,6 +3024,33 @@ export function executionDecisionBinding(
     deliveredHeadSha: head && head.length > 0 ? head : null,
     reviewRoundStartedAt: Number.isNaN(roundMs) ? null : new Date(roundMs),
   };
+}
+
+/**
+ * The binding for a decision whose own request certified a delivered head.
+ * When the written state stamps `approvalStatus.finalDelivery` for this
+ * decision, the decision is bound to that stamped head, the one value the
+ * final delivery preflight read, so the decision and the certification cannot
+ * name different heads. Otherwise the state's recorded head binds it.
+ */
+export function certifiedExecutionDecisionBinding(
+  state: IssueExecutionState | Record<string, unknown> | null | undefined,
+  writtenState: unknown,
+  decisionId: string,
+): ExecutionDecisionBinding {
+  const binding = executionDecisionBinding(state);
+  const approvalStatus =
+    writtenState && typeof writtenState === "object"
+      ? (writtenState as { approvalStatus?: unknown }).approvalStatus
+      : null;
+  const finalDelivery =
+    approvalStatus && typeof approvalStatus === "object"
+      ? (approvalStatus as { finalDelivery?: unknown }).finalDelivery
+      : null;
+  if (!finalDelivery || typeof finalDelivery !== "object") return binding;
+  const { headSha, decisionId: stampedDecisionId } = finalDelivery as { headSha?: unknown; decisionId?: unknown };
+  if (stampedDecisionId !== decisionId || typeof headSha !== "string" || headSha.length === 0) return binding;
+  return { ...binding, deliveredHeadSha: headSha };
 }
 
 /**
