@@ -28,12 +28,17 @@ const cases: Array<{ name: string; execute: () => Promise<Execute>; event: unkno
     event: { type: "assistant", content: "partial work" }, price: null },
 ];
 
+// Fork OpenCode execution refuses an undetermined CLI version, so only the
+// OpenCode fixture binary also answers --version with a stable V1 release.
+const runtimeScript = (adapter: string, models: string) =>
+  `#!/bin/sh\n${adapter === "opencode" ? "[ \"$1\" = --version ] && { echo 1.14.0; exit 0; }\n" : ""}printf '${models}\\n'\n`;
+
 describe("CLI adapter accounting on timeout", () => {
   const directories: string[] = [];
   afterEach(async () => { vi.clearAllMocks(); for (const dir of directories.splice(0)) await rm(dir, { recursive: true, force: true }); });
   it.each(cases.filter(f => ["codex", "cursor", "opencode"].includes(f.name)))("$name preserves malformed optional counters through the checkpoint wrapper", async fixture => {
     const dir = await mkdtemp(join(tmpdir(), "paperclip-invalid-counter-")); directories.push(dir);
-    const command = join(dir, "runtime"); await writeFile(command, "#!/bin/sh\nprintf 'openai  test\\n'\n", { mode: 0o755 });
+    const command = join(dir, "runtime"); await writeFile(command, runtimeScript(fixture.name, "openai  test"), { mode: 0o755 });
     const execute = await fixture.execute();
     for (const cached of ["private malformed counter", false, {}, 0, undefined]) for (const newline of [false, true]) {
       const event = fixture.name === "opencode"
@@ -64,7 +69,7 @@ describe("CLI adapter accounting on timeout", () => {
   });
   it.each(cases.filter(fixture => fixture.name !== "kimi"))("$name flushes its attempt and surfaces checkpoint persistence failures", async (fixture) => {
     const dir = await mkdtemp(join(tmpdir(), "paperclip-accounting-adapter-")); directories.push(dir);
-    const command = join(dir, "runtime"); await writeFile(command, "#!/bin/sh\nprintf 'openai  test\\n'\n", { mode: 0o755 });
+    const command = join(dir, "runtime"); await writeFile(command, runtimeScript(fixture.name, "openai  test"), { mode: 0o755 });
     const stdout = JSON.stringify(fixture.event);
     processResult.mockImplementation(async (_run, _target, _command, _args, options) => {
       // Local process logging catches callback failures. Finalization must
@@ -189,7 +194,7 @@ describe("CLI adapter accounting on timeout", () => {
   });
   it.each(cases.filter(f => ["pi", "opencode"].includes(f.name)))("$name preserves full-stream accounting after stdout truncation", async (fixture) => {
     const dir = await mkdtemp(join(tmpdir(), "paperclip-accounting-tail-")); directories.push(dir);
-    const command = join(dir, "runtime"); await writeFile(command, "#!/bin/sh\nprintf 'anthropic  test\\n'\n", { mode: 0o755 });
+    const command = join(dir, "runtime"); await writeFile(command, runtimeScript(fixture.name, "anthropic  test"), { mode: 0o755 });
     const execute = await fixture.execute();
     for (const checkpoint of [true, false]) for (const timedOut of [false, true]) for (const missingPrice of [false, true]) {
       const early = structuredClone(fixture.event) as any;
@@ -224,7 +229,7 @@ describe("CLI adapter accounting on timeout", () => {
 
   it.each(cases)("$name retains observed accounting when the process times out", async (fixture) => {
     const dir = await mkdtemp(join(tmpdir(), "paperclip-accounting-adapter-")); directories.push(dir);
-    const command = join(dir, "runtime"); await writeFile(command, "#!/bin/sh\nprintf 'openai  test\\n'\n", { mode: 0o755 });
+    const command = join(dir, "runtime"); await writeFile(command, runtimeScript(fixture.name, "openai  test"), { mode: 0o755 });
     processResult.mockResolvedValue({ exitCode: null, signal: "SIGTERM", timedOut: true, stdout: JSON.stringify(fixture.event), stderr: "", pid: 123, startedAt: new Date().toISOString() });
     const execute = await fixture.execute();
     const result = await execute({
