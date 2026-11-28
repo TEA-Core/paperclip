@@ -243,7 +243,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     assertBoard(req);
     assertCompanyAccess(req, companyId);
     const id = z.string().uuid().parse(req.params.sessionId);
-    await localLogin.submitCode(companyId, getActorInfo(req).actorId, id, browserCodeSchema.parse(req.body.browserCode));
+    await localLogin.submitCode(companyId, getActorInfo(req).actorId, id, browserCodeSchema.parse(req.body.browserCode), getActorInfo(req).boardApiKeyId);
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true });
   });

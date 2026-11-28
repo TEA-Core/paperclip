@@ -159,11 +159,13 @@ async function mapBudgetReads<T, R>(rows: T[], read: (row: T) => Promise<R>): Pr
   return result;
 }
 
+// SUP-14056: a charge outlives its deleted agent (agent_id is SET NULL), so a
+// null agent matches company and project policies only.
 /** Filter in PostgreSQL so one run never loads unrelated agents' policies. */
-export function budgetPoliciesForRun(companyId: string, agentId: string, projectId: string | null) {
+export function budgetPoliciesForRun(companyId: string, agentId: string | null, projectId: string | null) {
   return or(
     and(eq(budgetPolicies.scopeType, "company"), eq(budgetPolicies.scopeId, companyId)),
-    and(eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, agentId)),
+    agentId ? and(eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, agentId)) : undefined,
     projectId ? and(eq(budgetPolicies.scopeType, "project"), eq(budgetPolicies.scopeId, projectId)) : undefined,
   );
 }
@@ -1043,13 +1045,13 @@ export function budgetService(db: Db, hooks: BudgetServiceHooks = {}) {
         }
       }
     },
-    upsertPolicy: (companyId: string, input: BudgetPolicyUpsertInput, actorUserId: string | null) =>
-      mutate(companyId, (service) => service.upsertPolicy(companyId, input, actorUserId)),
+    upsertPolicy: (companyId: string, input: BudgetPolicyUpsertInput, actorUserId: string | null, boardApiKeyId?: string | null) =>
+      mutate(companyId, (service) => service.upsertPolicy(companyId, input, actorUserId, boardApiKeyId)),
     evaluateCostEvent: (event: typeof costEvents.$inferSelect) =>
       mutate(event.companyId, (service) => service.evaluateCostEvent(event)),
     getInvocationBlock: (companyId: string, agentId: string, context?: { issueId?: string | null; projectId?: string | null }) =>
       mutate(companyId, (service) => service.getInvocationBlock(companyId, agentId, context)),
-    resolveIncident: (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string) =>
-      mutate(companyId, (service) => service.resolveIncident(companyId, incidentId, input, actorUserId)),
+    resolveIncident: (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string, boardApiKeyId?: string | null) =>
+      mutate(companyId, (service) => service.resolveIncident(companyId, incidentId, input, actorUserId, boardApiKeyId)),
   };
 }

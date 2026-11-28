@@ -40,7 +40,7 @@ import {
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity, logActivityInTransaction } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 
@@ -855,7 +855,7 @@ export function aiConnectionService(db: Db) {
     await secretService(tx).rotate(ref.secretId, { value: pending.value, preserveAiSessionEpoch: true }, { userId: row.grant.subjectUserId });
     // Automatic rotation changes secret revision, not the grant mutation marker
     // used to fence reconnect attempts. Ownership and access are unchanged.
-    await logActivity(tx, { companyId: row.connection.companyId, actorType: "system", actorId: "quota_recovery",
+    await logActivityInTransaction(tx, { companyId: row.connection.companyId, actorType: "system", actorId: "quota_recovery",
       action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: row.connection.id,
       details: { provider: "openai", grantId: row.grant.id } });
     return pending.value;

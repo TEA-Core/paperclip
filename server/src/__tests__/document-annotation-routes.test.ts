@@ -231,10 +231,8 @@ describe("document annotation routes", () => {
     mockAnnotationService.updateThread.mockResolvedValue({ ...annotationThread, status: "resolved" });
     mockAnnotationService.remapOpenThreadsForDocument.mockResolvedValue([]);
     // Cold route transforms belong to fixture setup, not the request timeout.
-    await Promise.all([
-      vi.importActual("../routes/issues.js"),
-      vi.importActual("../middleware/index.js"),
-    ]);
+    await vi.importActual("../routes/issues.js");
+    await vi.importActual("../middleware/index.js");
   });
 
   it("includes compact open annotations without comment bodies by default for agent document reads", async () => {

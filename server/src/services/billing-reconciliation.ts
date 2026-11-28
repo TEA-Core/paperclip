@@ -5,7 +5,7 @@ import { adjustCostSchema, importBillingInvoiceSchema, normalizeCents, subtractC
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { withAccountingReadSnapshot, withAccountingTransaction } from "./accounting-transaction.js";
 import { receiptFingerprint } from "./receipt-fingerprint.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { updateMonthlySpendProjections } from "./costs.js";
 import { budgetServiceInTransaction, deliverBudgetEnforcement, type BudgetServiceHooks } from "./budgets.js";
 
@@ -23,7 +23,7 @@ async function invoiceCostCandidates(tx: Db, companyId: string, biller: string, 
 
 export function billingReconciliationService(db: Db, hooks: BudgetServiceHooks = {}) {
   return {
-    importInvoice: (companyId: string, raw: ImportBillingInvoice, actorId: string) => withAccountingTransaction(db, companyId, async (tx, publications) => {
+    importInvoice: (companyId: string, raw: ImportBillingInvoice, actorId: string, boardApiKeyId?: string | null) => withAccountingTransaction(db, companyId, async (tx, publications) => {
       const input = importBillingInvoiceSchema.parse(raw);
       // Line order in an export is not part of invoice identity.
       input.lines.sort((a,b) => a.externalId.localeCompare(b.externalId));
@@ -77,9 +77,9 @@ export function billingReconciliationService(db: Db, hooks: BudgetServiceHooks =
           description: `Invoice ${input.externalId} · ${line.externalId}`.slice(0, 500),
           costEventId, heartbeatRunId: line.runId,
           metadataJson: { source: "provider_invoice", invoiceId: invoice.id, externalLineId: line.externalId },
-        }, { actorType: "user", actorId });
+        }, { actorType: "user", actorId, boardApiKeyId: boardApiKeyId ?? null });
       }
-      await logActivity(tx, { companyId, actorType: "user", actorId, action: "accounting.invoice_imported", entityType: "billing_invoice", entityId: invoice.id,
+      await logActivityInTransaction(tx, { companyId, actorType: "user", actorId, boardApiKeyId: boardApiKeyId ?? null, action: "accounting.invoice_imported", entityType: "billing_invoice", entityId: invoice.id,
         details: { biller: invoice.biller, externalId: invoice.externalId, currency: invoice.currency, lineCount: input.lines.length, receiptHash } }, publications);
       return invoice;
     }),
@@ -106,7 +106,7 @@ export function billingReconciliationService(db: Db, hooks: BudgetServiceHooks =
       return { invoice, lines: rows };
     }),
     adjustments: (companyId: string, eventId: string) => db.select().from(costAdjustments).where(and(eq(costAdjustments.companyId, companyId), eq(costAdjustments.costEventId, eventId))).orderBy(desc(costAdjustments.createdAt)),
-    adjust: async (companyId: string, eventId: string, raw: AdjustCost, actorId: string) => {
+    adjust: async (companyId: string, eventId: string, raw: AdjustCost, actorId: string, boardApiKeyId?: string | null) => {
       const input = adjustCostSchema.parse(raw);
       const result = await withAccountingTransaction(db, companyId, async (tx, publications) => {
         const hash = receiptFingerprint({ eventId, ...input });
@@ -149,14 +149,14 @@ export function billingReconciliationService(db: Db, hooks: BudgetServiceHooks =
         await updateMonthlySpendProjections(tx, companyId, updated.agentId, subtractCents(input.correctedCents, input.expectedCents), updated.occurredAt);
         if (updated.heartbeatRunId) {
           const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, updated.heartbeatRunId), eq(heartbeatRuns.companyId, companyId)));
-          if (run?.costAccountedAt && run.accountingProjectionVersion === "v2") await tx.update(agentRuntimeState)
+          if (run?.costAccountedAt && run.accountingProjectionVersion === "v2" && updated.agentId) await tx.update(agentRuntimeState)
             .set({ totalCostCents: sql`${agentRuntimeState.totalCostCents} + ${subtractCents(input.correctedCents, input.expectedCents)}::numeric`, updatedAt: new Date() })
             .where(and(eq(agentRuntimeState.agentId, updated.agentId), eq(agentRuntimeState.companyId, companyId)));
         }
         const budgets = budgetServiceInTransaction(tx, publications);
         await budgets.evaluateCostEvent(updated);
-        await budgets.getInvocationBlock(companyId, updated.agentId, { projectId: updated.projectId });
-        await logActivity(tx, { companyId, actorType: "user", actorId, action: "accounting.charge_corrected", entityType: "cost_event", entityId: eventId,
+        if (updated.agentId) await budgets.getInvocationBlock(companyId, updated.agentId, { projectId: updated.projectId });
+        await logActivityInTransaction(tx, { companyId, actorType: "user", actorId, boardApiKeyId: boardApiKeyId ?? null, action: "accounting.charge_corrected", entityType: "cost_event", entityId: eventId,
           details: { adjustmentId: adjustment.id, previousCents: input.expectedCents, correctedCents: input.correctedCents, reason: input.reason, pricing: input.pricing } }, publications);
         return adjustment;
       });

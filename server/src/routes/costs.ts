@@ -396,18 +396,18 @@ export function costRoutes(
   router.get("/companies/:companyId/accounting/health", async (req, res) => res.json(await integrity.health(req.params.companyId as string)));
   router.get("/companies/:companyId/accounting/inspect", async (req, res) => res.json(await integrity.inspect(req.params.companyId as string)));
   router.post("/companies/:companyId/accounting/repair", validate(repairAccountingSchema), async (req, res) =>
-    res.json(await integrity.repair(req.params.companyId as string, req.body.fingerprint, req.body.reason, getActorInfo(req).actorId)));
+    res.json(await integrity.repair(req.params.companyId as string, req.body.fingerprint, req.body.reason, getActorInfo(req).actorId, getActorInfo(req).boardApiKeyId)));
   router.post("/companies/:companyId/accounting/retry", validate(retryAccountingSchema), async (req, res) =>
-    res.json(await integrity.retry(req.params.companyId as string, req.body.runId, getActorInfo(req).actorId)));
+    res.json(await integrity.retry(req.params.companyId as string, req.body.runId, getActorInfo(req).actorId, getActorInfo(req).boardApiKeyId)));
   router.get("/companies/:companyId/accounting/invoices", async (req, res) => res.json(await billing.list(req.params.companyId as string)));
   router.post("/companies/:companyId/accounting/invoices", validate(importBillingInvoiceSchema), async (req, res) =>
-    res.status(201).json(await billing.importInvoice(req.params.companyId as string, req.body, getActorInfo(req).actorId)));
+    res.status(201).json(await billing.importInvoice(req.params.companyId as string, req.body, getActorInfo(req).actorId, getActorInfo(req).boardApiKeyId)));
   router.get("/companies/:companyId/accounting/invoices/:invoiceId", async (req, res) =>
     res.json(await billing.reconcile(req.params.companyId as string, req.params.invoiceId as string)));
   router.get("/companies/:companyId/accounting/events/:eventId/adjustments", async (req, res) =>
     res.json(await billing.adjustments(req.params.companyId as string, req.params.eventId as string)));
   router.post("/companies/:companyId/accounting/events/:eventId/adjustments", validate(adjustCostSchema), async (req, res) =>
-    res.status(201).json(await billing.adjust(req.params.companyId as string, req.params.eventId as string, req.body, getActorInfo(req).actorId)));
+    res.status(201).json(await billing.adjust(req.params.companyId as string, req.params.eventId as string, req.body, getActorInfo(req).actorId, getActorInfo(req).boardApiKeyId)));
 
   return router;
 }

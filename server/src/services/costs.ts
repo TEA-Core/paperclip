@@ -39,15 +39,17 @@ function currentUtcMonthWindow(now = new Date()) {
   };
 }
 
+// SUP-14056: agent deletion detaches its charges (agent_id SET NULL). Such a
+// charge still moves the company projection; there is no agent row to update.
 /** Increment an initialized month under the company lock. On upgrade or UTC
  * rollover, initialize from the ledger in the same transaction exactly once.
  * Reports, budgets and the integrity checker continue reading the ledger. */
-export async function updateMonthlySpendProjections(db: Db, companyId: string, agentId: string, amountCents: MoneyInput, occurredAt: Date) {
+export async function updateMonthlySpendProjections(db: Db, companyId: string, agentId: string | null, amountCents: MoneyInput, occurredAt: Date) {
   const { start, end } = currentUtcMonthWindow();
   const month = start.toISOString().slice(0, 10);
   const delta = occurredAt >= start && occurredAt < end ? normalizeCents(amountCents) : "0.0000000";
-  for (const table of [companies, agents] as const) {
-    const id = table === companies ? companyId : agentId;
+  const scopes = agentId ? [[companies, companyId], [agents, agentId]] as const : [[companies, companyId]] as const;
+  for (const [table, id] of scopes) {
     const companyCondition = table === companies ? eq(companies.id, companyId) : eq(agents.companyId, companyId);
     await db.update(table).set({
       spentMonthlyCents: sql`case when ${table.spendMonthUtc} = ${month} then ${table.spentMonthlyCents} + ${delta}::numeric else (
@@ -81,7 +83,7 @@ export async function getMonthlySpendTotal(
   return Number(row?.total ?? 0);
 }
 
-export async function createCostEventInTransaction(db: Db, companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, publications: ActivityPublication[] = [], actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">) {
+export async function createCostEventInTransaction(db: Db, companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, publications: ActivityPublication[] = [], actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "boardApiKeyId">) {
   const parsed = createCostEventSchema.safeParse({ ...data, occurredAt: data.occurredAt.toISOString() });
   if (!parsed.success) throw unprocessable("Invalid cost receipt", parsed.error.flatten());
   const values = {
@@ -141,11 +143,11 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
       totalCachedInputTokens: sql`${agentRuntimeState.totalCachedInputTokens} + ${event.cachedInputTokens}`,
       totalOutputTokens: sql`${agentRuntimeState.totalOutputTokens} + ${event.outputTokens}`,
       updatedAt: new Date(),
-    }).where(and(eq(agentRuntimeState.agentId, event.agentId), eq(agentRuntimeState.companyId, companyId)));
+    }).where(and(eq(agentRuntimeState.agentId, values.agentId), eq(agentRuntimeState.companyId, companyId)));
   }
   await budgetServiceInTransaction(db, publications).evaluateCostEvent(event);
   await logActivity(db, {
-    companyId, actorType: actor?.actorType ?? "system", actorId: actor?.actorId ?? "cost_accounting", agentId: actor?.agentId ?? event.agentId,
+    companyId, actorType: actor?.actorType ?? "system", actorId: actor?.actorId ?? "cost_accounting", agentId: actor?.agentId ?? event.agentId, boardApiKeyId: actor?.boardApiKeyId ?? null,
     runId: event.heartbeatRunId, action: "cost.reported", entityType: "cost_event", entityId: event.id,
     details: { costCents: event.costCents, costCentsExact: values.costCents, model: event.model, costStatus: event.costStatus },
   }, publications);
@@ -155,7 +157,7 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
 export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
   const budgets = budgetService(db, budgetHooks);
   return {
-    createEvent: async (companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">) => {
+    createEvent: async (companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "boardApiKeyId">) => {
       if (data.idempotencyKey?.startsWith("heartbeat:")) throw unprocessable("The heartbeat idempotency namespace is reserved for run receipts");
       const event = await withAccountingTransaction(db, companyId, (tx, publications) => createCostEventInTransaction(tx, companyId, data, publications, actor));
       await budgets.deliverPendingEnforcement(companyId);

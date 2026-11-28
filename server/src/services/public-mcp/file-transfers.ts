@@ -8,7 +8,7 @@ import { MAX_ATTACHMENT_BYTES, isAllowedContentType } from "../../attachment-typ
 import type { StorageService } from "../../storage/types.js";
 import { authorizationService } from "../authorization.js";
 import { issueService } from "../issues.js";
-import { logActivity } from "../activity-log.js";
+import { logActivityInTransaction } from "../activity-log.js";
 import { hashMcpSecret, type PublicMcpOAuth, type McpPrincipal } from "./oauth.js";
 import { McpCapabilityError, company, task, requestId, pick, object, stable, type ApiDispatch, type Capability } from "./contracts.js";
 
@@ -117,7 +117,7 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
       if (!issue || (issue.conversationAgentId && issue.conversationUserId !== current.grant.userId)) throw unavailable();
       const result = await issueService(tx as unknown as Db).createAttachment({ issueId: upload.taskId, ...stored, createdByUserId: current.grant.userId });
       await tx.update(mcpAttachmentUploads).set({ attachmentId: result.id }).where(eq(mcpAttachmentUploads.id, upload.id));
-      await logActivity(tx as unknown as Db, { companyId: upload.companyId, actorType: "user", actorId: current.grant.userId, action: "issue.attachment_added", entityType: "issue", entityId: upload.taskId,
+      await logActivityInTransaction(tx as unknown as Db, { companyId: upload.companyId, actorType: "user", actorId: current.grant.userId, action: "issue.attachment_added", entityType: "issue", entityId: upload.taskId,
         details: { attachmentId: result.id, originalFilename: result.originalFilename, contentType: result.contentType, byteSize: result.byteSize, mcpConnectionId: row.grantId } });
       return result;
     });

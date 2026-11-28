@@ -4,7 +4,7 @@ import { normalizeCents, usdToCents, type AccountingFinding, type AccountingHeal
 import { conflict, notFound } from "../errors.js";
 import { receiptFingerprint } from "./receipt-fingerprint.js";
 import { withAccountingReadSnapshot, withAccountingTransaction } from "./accounting-transaction.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import { accountRunCost } from "./run-cost-accounting.js";
 import type { BudgetServiceHooks } from "./budgets.js";
 
@@ -71,7 +71,7 @@ async function inspect(tx: Db, companyId: string): Promise<AccountingInspection>
 export function accountingIntegrityService(db: Db, hooks: BudgetServiceHooks = {}) {
   return {
     inspect: (companyId: string) => withAccountingReadSnapshot(db, companyId, tx => inspect(tx, companyId)),
-    repair: (companyId: string, fingerprint: string, reason: string, actorId: string) => withAccountingTransaction(db, companyId, async (tx, publications) => {
+    repair: (companyId: string, fingerprint: string, reason: string, actorId: string, boardApiKeyId?: string | null) => withAccountingTransaction(db, companyId, async (tx, publications) => {
       if (!reason.trim()) throw conflict("A repair reason is required");
       const before = await inspect(tx, companyId);
       if (before.fingerprint !== fingerprint) throw conflict("Accounting changed since inspection; inspect again before repairing");
@@ -82,14 +82,14 @@ export function accountingIntegrityService(db: Db, hooks: BudgetServiceHooks = {
           totalInputTokens: sql`${finding.expected.input}::bigint`, totalCachedInputTokens: sql`${finding.expected.cached}::bigint`, totalOutputTokens: sql`${finding.expected.output}::bigint`, updatedAt: new Date(),
         }).where(and(eq(agentRuntimeState.agentId, finding.entityId), eq(agentRuntimeState.companyId, companyId)));
       }
-      await logActivity(tx, { companyId, actorType: "user", actorId, action: "accounting.projections_repaired", entityType: "company", entityId: companyId,
+      await logActivityInTransaction(tx, { companyId, actorType: "user", actorId, boardApiKeyId: boardApiKeyId ?? null, action: "accounting.projections_repaired", entityType: "company", entityId: companyId,
         details: { fingerprint, reason, repairs: before.findings.filter(f => f.repairable) } }, publications);
       return inspect(tx, companyId);
     }),
-    retry: async (companyId: string, runId: string, actorId: string) => {
+    retry: async (companyId: string, runId: string, actorId: string, boardApiKeyId?: string | null) => {
       const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
       if (!run) throw notFound("Accounting run not found");
-      await logActivity(db, { companyId, actorType: "user", actorId, action: "accounting.retry_requested", entityType: "heartbeat_run", entityId: runId });
+      await logActivity(db, { companyId, actorType: "user", actorId, boardApiKeyId: boardApiKeyId ?? null, action: "accounting.retry_requested", entityType: "heartbeat_run", entityId: runId });
       try { return { accounted: await accountRunCost(db, runId, hooks) }; }
       catch (error) {
         await db.update(heartbeatRuns).set({ accountingLastAttemptAt: new Date(), accountingAttemptCount: sql`${heartbeatRuns.accountingAttemptCount} + 1`,

@@ -176,7 +176,7 @@ export function localAiLoginService(db: Db) {
     }
   }
 
-  async function submitCode(companyId: string, userId: string, id: string, code: string) {
+  async function submitCode(companyId: string, userId: string, id: string, code: string, boardApiKeyId?: string | null) {
     await db.transaction(async (tx) => {
       const [session] = await tx.select().from(adapterAuthSessions).where(and(
         eq(adapterAuthSessions.id, id), eq(adapterAuthSessions.companyId, companyId),
@@ -193,7 +193,7 @@ export function localAiLoginService(db: Db) {
       login.submitCode = undefined;
       submit(code);
       await logActivityInTransaction(tx as unknown as Db, {
-        companyId, actorType: "user", actorId: userId, action: "ai_connection.local_login_code_submitted",
+        companyId, actorType: "user", actorId: userId, boardApiKeyId: boardApiKeyId ?? null, action: "ai_connection.local_login_code_submitted",
         entityType: "adapter_auth_session", entityId: id, details: { provider: "anthropic" },
       });
     });
