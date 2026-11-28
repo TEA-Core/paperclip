@@ -114,13 +114,25 @@ and the plugin host `issues.update`. Routine create, update and revision
 restore apply the same rule to the routine's policy, its assignee and the agent
 that created it.
 
+Routine dispatch with no caller refuses too (board ruling 2026-11-28): a
+scheduled or webhook dispatch and a pipeline stage-entry automation routine run
+judge the issue they would create on the policy it would carry (the routine's,
+else the inherited project or company default). On a conflict no issue is
+created; the routine run is recorded with status `failed` and the conflict
+message as its `failureReason`, and the trigger's `lastResult` reads
+`Execution failed`. A scheduled or webhook run also logs the
+`routine.run_triggered` activity with `status: "failed"` and the
+`failureReason`, so the routine's owner and the board see it in the routine's
+runs and activity. A pipeline stage-entry run also fails its automation
+execution, which writes an `automation_failed` case event with the reason. A
+webhook sender still receives `202` with the failed run.
+
 Platform producers that warn instead (they create the issue and the server
-logs the conflict): scheduled and webhook routine dispatch, pipeline
-stage-entry automation routine runs, inbound email, inbound chat,
-external-service monitor recovery, exhausted-recovery escalation, task-watchdog
-review, the agent chat conversation, and the hidden bookkeeping issues (status
-card compile and refresh, summary-slot generation, the company-skills test
-harness issue, and the onboarding seed task).
+logs the conflict): inbound email, inbound chat, external-service monitor
+recovery, exhausted-recovery escalation, task-watchdog review, the agent chat
+conversation, and the hidden bookkeeping issues (status card compile and
+refresh, summary-slot generation, the company-skills test harness issue, and
+the onboarding seed task).
 
 Platform updates exempt by design (not judged): stage-machine seating of the
 active participant, recovery reassignment (behind the self-satisfying

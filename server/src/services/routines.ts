@@ -2180,7 +2180,6 @@ export function routineService(
     descriptionAppendix?: string | null;
     nextRunAtOverride?: Date | null;
     actor?: Actor;
-    callerlessPlatformRun?: boolean;
   }) {
     const projectId = input.projectId ?? input.routine.projectId ?? null;
     const projectWorkspaceId = input.projectWorkspaceId ?? null;
@@ -2364,13 +2363,13 @@ export function routineService(
           return updated ?? createdRun;
         }
 
-        // A scheduled, webhook or pipeline stage-entry dispatch has no caller
-        // to refuse: a stored routine whose policy seats the dispatched
-        // issue's creator or assignee still dispatches, and create() logs the
-        // conflict. A manual or API run was judged by runRoutine before
-        // anything was written.
-        const dispatchHasCaller =
-          !input.callerlessPlatformRun && (input.source === "manual" || input.source === "api");
+        // Every dispatch refuses an issue that seats its creator or assignee
+        // as reviewer or approver (create() enforces by default). A manual or
+        // API run was already judged by runRoutine before anything was
+        // written. A scheduled, webhook or pipeline stage-entry dispatch has
+        // no caller to refuse, so the refusal lands in the catch below: no
+        // issue is created and the run is recorded as failed with the
+        // conflict as its failure reason.
         try {
           createdIssue = await issueSvc.create(input.routine.companyId, {
             projectId,
@@ -2403,7 +2402,6 @@ export function routineService(
             executionWorkspaceId: input.executionWorkspaceId ?? null,
             executionWorkspacePreference: routineWorkspace.executionWorkspacePreference,
             executionWorkspaceSettings: routineWorkspace.executionWorkspaceSettings,
-            executionPolicySeatRules: dispatchHasCaller ? "enforce" : "warn",
           });
         } catch (error) {
           const isOpenExecutionConflict =
@@ -2526,6 +2524,7 @@ export function routineService(
             triggerId: input.trigger?.id ?? null,
             source: run.source,
             status: run.status,
+            ...(run.status === "failed" && run.failureReason ? { failureReason: run.failureReason } : {}),
           },
         });
       } catch (err) {
@@ -3485,7 +3484,6 @@ export function routineService(
           (input.executionWorkspaceSettings as Record<string, unknown> | null | undefined) ?? null,
         descriptionAppendix: input.descriptionAppendix ?? null,
         actor,
-        callerlessPlatformRun: true,
       });
     },
 

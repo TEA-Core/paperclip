@@ -14,6 +14,13 @@
  *     manual and API routine runs, decision and delegation effects
  *     (including the delegated issue a status decision creates) and the
  *     plugin host `issues.create` all reach it.
+ *   - a routine dispatch with no caller: scheduled and webhook dispatch and
+ *     pipeline stage-entry automation routine runs reach the same refusal in
+ *     `issueService.create`. Board ruling 2026-11-28: the dispatch creates no
+ *     issue, and the routine run is recorded `failed` with the conflict as its
+ *     `failureReason` (scheduled and webhook runs also log it on the
+ *     `routine.run_triggered` activity; a pipeline stage-entry run fails its
+ *     automation execution with an `automation_failed` case event).
  *   - an existing issue: `assertIssueUpdateSeatsLawful`, called by PATCH
  *     (policy, assignee, or both, including a whole-policy replace and a
  *     monitor-alias write), checkout, the runner `reassign_task` tool, the
@@ -22,9 +29,8 @@
  * policy and assignee, since every issue the routine dispatches carries them.
  *
  * Platform producers that warn instead (create with
- * `executionPolicySeatRules: "warn"`, which logs the conflict): scheduled and
- * webhook routine dispatch, pipeline stage-entry automation routine runs,
- * inbound email, inbound chat, external-service monitor recovery,
+ * `executionPolicySeatRules: "warn"`, which logs the conflict): inbound
+ * email, inbound chat, external-service monitor recovery,
  * exhausted-recovery escalation, task-watchdog review, the agent chat
  * conversation, and the hidden bookkeeping issues (status card compile and
  * refresh, summary-slot generation, the company-skills test harness issue,
