@@ -1413,9 +1413,8 @@ export interface PluginIssueSummariesClient {
   /**
    * Read the compact orchestration inputs a workflow plugin needs for an
    * issue or issue subtree. Requires `issues.orchestration.read`. Without
-   * `issues.read`, run summaries carry only their metadata, and `error` is `null`;
-   * relation summaries are reduced as from `relations.get`; and `costs.billingCode`
-   * is `null` unless the input supplied it (see PLUGIN_SPEC.md).
+   * `issues.read`, run summaries carry only their metadata, and `error` is `null`,
+   * and relation summaries are reduced as from `relations.get` (see PLUGIN_SPEC.md).
    */
   getOrchestration(input: {
     issueId: string;

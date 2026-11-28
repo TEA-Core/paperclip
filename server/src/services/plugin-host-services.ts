@@ -2465,11 +2465,7 @@ export function buildHostServices(
           ),
           approvals: approvalRows,
           runs: pluginCanReadIssues(options.manifest) ? runs : runs.map(pluginIssueRecordForRecipient),
-          // The issue's own billing code is issue content, the same as on the
-          // issue row; a billing code the plugin supplied is its own input.
-          costs: pluginCanReadIssues(options.manifest) || params.billingCode != null
-            ? costsSummary
-            : { ...costsSummary, billingCode: null },
+          costs: costsSummary,
           openBudgetIncidents,
           invocationBlocks,
         };

@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   activityLog,
   agentWakeupRequests,
@@ -1015,15 +1014,7 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
       },
     ]);
 
-    // The root issue's billing code is issue content: only a plugin with
-    // issues.read receives it in the cost summary.
-    const manifest = {
-      id: "paperclip.missions",
-      capabilities: ["issues.read", "issues.orchestration.read"],
-    } as unknown as PaperclipPluginManifestV1;
-    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub(), undefined, {
-      manifest,
-    });
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
     const summary = await services.issues.getOrchestrationSummary({
       companyId,
       issueId: rootIssueId,
