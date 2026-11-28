@@ -210,7 +210,7 @@ export function createRouterRunCapGate(input: {
       log.warn({ err, mode }, "router run cap gate: could not count gated running runs; polling without a report");
     }
     try {
-      const url = new URL("/api/runcap", input.baseUrl);
+      const url = new URL("api/runcap", input.baseUrl.endsWith("/") ? input.baseUrl : `${input.baseUrl}/`);
       url.searchParams.set("mode", mode);
       url.searchParams.set("state", ceiling().state);
       if (running !== null) url.searchParams.set("running", String(running));

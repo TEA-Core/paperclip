@@ -25,6 +25,7 @@ function jsonResponse(body: unknown, status = 200) {
 
 function harness(input: {
   mode: RouterRunCapMode;
+  baseUrl?: string;
   cap?: number;
   running?: number;
   countGatedRunning?: () => Promise<number>;
@@ -45,7 +46,7 @@ function harness(input: {
     }) as unknown as typeof fetch);
   const gate = createRouterRunCapGate({
     mode: input.mode,
-    baseUrl: "http://router.test:9091",
+    baseUrl: input.baseUrl ?? "http://router.test:9091",
     countGatedRunning,
     fetchImpl,
     now: () => nowMs,
@@ -159,6 +160,14 @@ describe("router run cap gate poll", () => {
     expect(h.requests[0]!.pathname).toBe("/api/runcap");
     expect(Object.fromEntries(h.requests[0]!.searchParams)).toEqual({ mode: "shadow", state: "no_data", running: "3" });
     expect(h.gate.ceiling()).toMatchObject({ state: "fresh", cap: 5, reason: "slack" });
+  });
+
+  it("keeps a path prefix in the router base URL", async () => {
+    for (const baseUrl of ["http://router.test:9091/router", "http://router.test:9091/router/"]) {
+      const h = harness({ mode: "shadow", baseUrl });
+      await h.gate.pollOnce();
+      expect(h.requests[0]!.pathname).toBe("/router/api/runcap");
+    }
   });
 
   it("still polls when the running count fails, without a running report", async () => {
