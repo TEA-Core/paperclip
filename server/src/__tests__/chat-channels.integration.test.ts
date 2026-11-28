@@ -50610,8 +50610,17 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     // Mirror inbound-wakeup authorization on its own connection: it locks the
     // endpoint, then the conversation. Take the endpoint after the provider
     // accepted the close reply, so only the commit can wait behind it.
-    const wakeupMayLockConversation = Promise.withResolvers<void>();
-    const wakeupHoldsEndpoint = Promise.withResolvers<number>();
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const wakeupMayLockConversation = deferred<void>();
+    const wakeupHoldsEndpoint = deferred<number>();
     const wakeup: { transaction?: Promise<void> } = {};
     const postsBeforeClose = providerRuntime.posts.length;
     providerRuntime.postHook = async () => {
