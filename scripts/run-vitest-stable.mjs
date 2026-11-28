@@ -44,6 +44,9 @@ const nonServerProjects = [
   "@paperclipai/create-paperclip-plugin",
   "@paperclipai/ui",
   "paperclipai",
+  // Fork-only root project (scripts/vitest.config.ts) with no package.json, so
+  // Vitest names it after its directory.
+  "scripts",
 ];
 const routeTestPattern = /[^/]*(?:route|routes|authz)[^/]*\.test\.ts$/;
 const additionalSerializedServerTests = new Set([
