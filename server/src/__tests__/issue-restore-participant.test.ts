@@ -19,7 +19,7 @@ import { recoveryService } from "../services/recovery/service.js";
 import { collectDispositionRepairSourceState } from "../services/recovery/disposition-repair.js";
 
 const support = await getEmbeddedPostgresTestSupport();
-const describeDb = support.supported ? describe.sequential : describe.skip;
+const describeDb = support.supported ? describe : describe.skip;
 const mockGetByName = vi.hoisted(() => vi.fn());
 const mockResolveSecretValue = vi.hoisted(() => vi.fn());
 vi.mock("../services/secrets.js", () => ({

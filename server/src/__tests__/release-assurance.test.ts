@@ -41,7 +41,7 @@ vi.mock("../services/secrets.js", () => ({
 }));
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 const USER_ID = "board-user-1";
 const HEAD_A = "a".repeat(40);

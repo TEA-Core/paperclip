@@ -9911,7 +9911,7 @@ describe("resolveCitedCommits (SUP-20525)", () => {
 // tests drive PATCH /api/issues/{id} and the landing backstop against a real
 // Postgres; activity rows are read from the mocked logActivity above.
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 if (!embeddedPostgresSupport.supported) {
   console.warn(
     `Skipping SUP-24429 record_only close-flip route tests on this host: ${
