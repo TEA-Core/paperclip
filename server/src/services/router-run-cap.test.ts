@@ -1,13 +1,19 @@
-import { describe, expect, it, vi } from "vitest";
+import { inspect } from "node:util";
+import type { Db } from "@paperclipai/db";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ROUTER_RUN_CAP_CONSUMER_FALLBACK,
+  ROUTER_RUN_CAP_MODE_ENV,
   ROUTER_RUN_CAP_STALE_AFTER_MS,
   ROUTER_RUN_CAP_STALE_HOLD_MS,
+  ROUTER_RUN_CAP_URL_ENV,
   createRouterRunCapGate,
+  getRouterRunCapGate,
   isRouterRunCapOptedIn,
   parseRouterRunCapMode,
   parseRouterRunCapResponse,
   resolveRouterRunCapCeiling,
+  startRouterRunCapGate,
   type RouterRunCapMode,
 } from "./router-run-cap.js";
 
@@ -100,6 +106,15 @@ describe("parseRouterRunCapResponse", () => {
   it("accepts cap 0 (no new starts) and returns null for a router-declared stale snapshot", () => {
     expect(parseRouterRunCapResponse({ cap: 0, reason: "host_floor_temp" }, T0)).toMatchObject({ cap: 0, observedAtMs: T0 });
     expect(parseRouterRunCapResponse({ cap: 8, reason: "max", stale: true }, T0)).toBeNull();
+  });
+
+  it("ignores an unparseable router timestamp instead of propagating NaN", () => {
+    const parsed = parseRouterRunCapResponse({ cap: 6, reason: "slack", ts: "not-a-date", tickTs: "also-bad" }, T0);
+    expect(parsed).toEqual({ cap: 6, reason: "slack", routerTsMs: null, fetchedAtMs: T0, observedAtMs: T0 });
+    expect(resolveRouterRunCapCeiling(parsed, T0 + 1_000)).toEqual({ state: "fresh", cap: 6, reason: "slack", ageMs: 1_000 });
+    // An unparseable tick time falls back to a valid read time.
+    const readTime = parseRouterRunCapResponse({ cap: 6, ts: new Date(T0 - 2_000).toISOString(), tickTs: "bad" }, T0);
+    expect(readTime?.observedAtMs).toBe(T0 - 2_000);
   });
 
   it("rejects a malformed body", () => {
@@ -225,6 +240,16 @@ describe("router run cap gate admission", () => {
     expect(h.countGatedRunning).not.toHaveBeenCalled();
   });
 
+  it("returns a zero request without counting or reserving", async () => {
+    const h = harness({ mode: "enforce", cap: 1, running: 0 });
+    await h.gate.pollOnce();
+    h.countGatedRunning.mockClear();
+    const zero = await h.gate.admit({ agentId: "a", companyId: "c", requested: 0 });
+    expect(zero.granted).toBe(0);
+    expect(h.countGatedRunning).not.toHaveBeenCalled();
+    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(1);
+  });
+
   it("enforce grants only the room under the cap and holds at cap 0", async () => {
     const h = harness({ mode: "enforce", cap: 3, running: 2 });
     await h.gate.pollOnce();
@@ -276,5 +301,91 @@ describe("router run cap gate admission", () => {
     // A failed admission does not wedge the queue behind it.
     h.countGatedRunning.mockImplementation(async () => 0);
     expect((await h.gate.admit({ agentId: "a", companyId: "c", requested: 2 })).granted).toBe(2);
+  });
+});
+
+describe("startRouterRunCapGate", () => {
+  const SECRET = "s3cr3t-runcap-token";
+  const fakeDb = {} as Db;
+
+  afterEach(() => {
+    // Mode off stops and clears the process gate.
+    startRouterRunCapGate(fakeDb, {});
+  });
+
+  function capturingLog() {
+    const lines: string[] = [];
+    const record = (...args: unknown[]) => {
+      lines.push(args.map((arg) => inspect(arg, { depth: 10 })).join(" "));
+    };
+    return { lines, log: { info: vi.fn(record), warn: vi.fn(record), error: vi.fn(record) } };
+  }
+
+  it("never logs or sends a credential in the router URL (userinfo, query or fragment)", async () => {
+    for (const rawUrl of [
+      `http://ops:${SECRET}@router.test:9091`,
+      `http://router.test:9091/?token=${SECRET}`,
+      `http://router.test:9091/#${SECRET}`,
+    ]) {
+      const { lines, log } = capturingLog();
+      const requested: string[] = [];
+      // The error echoes the request URL, so a credential left in it would reach the poll-failure log.
+      const fetchImpl = vi.fn(async (url: URL | RequestInfo) => {
+        requested.push(String(url));
+        throw new Error(`connect ECONNREFUSED ${String(url)}`);
+      }) as unknown as typeof fetch;
+      const gate = startRouterRunCapGate(
+        fakeDb,
+        { [ROUTER_RUN_CAP_MODE_ENV]: "shadow", [ROUTER_RUN_CAP_URL_ENV]: rawUrl },
+        { log: log as never, fetchImpl },
+      );
+      expect(gate).not.toBeNull();
+      await gate!.pollOnce();
+      // The fake database throws, so admission fails open and logs the error too.
+      await gate!.admit({ agentId: "a", companyId: "c", requested: 1 });
+
+      expect(requested).toEqual(["http://router.test:9091/api/runcap?mode=shadow&state=no_data"]);
+      expect(lines.join("\n")).toContain("router.test:9091");
+      expect(log.info).toHaveBeenCalledWith({ mode: "shadow", routerUrl: "http://router.test:9091/" }, "router run cap gate started");
+      for (const line of lines) expect(line).not.toContain(SECRET);
+    }
+  });
+
+  it("refuses an invalid URL without logging its value", () => {
+    for (const rawUrl of [`not a url ${SECRET}`, `ftp://ops:${SECRET}@router.test/`]) {
+      const { lines, log } = capturingLog();
+      const gate = startRouterRunCapGate(
+        fakeDb,
+        { [ROUTER_RUN_CAP_MODE_ENV]: "enforce", [ROUTER_RUN_CAP_URL_ENV]: rawUrl },
+        { log: log as never },
+      );
+      expect(gate).toBeNull();
+      expect(getRouterRunCapGate()).toBeNull();
+      expect(log.error).toHaveBeenCalledTimes(1);
+      for (const line of lines) expect(line).not.toContain(SECRET);
+    }
+  });
+
+  it("refuses shadow and enforce without a router URL instead of falling back to loopback", () => {
+    for (const mode of ["shadow", "enforce"] as const) {
+      const { log } = capturingLog();
+      const fetchImpl = vi.fn() as unknown as typeof fetch;
+      expect(startRouterRunCapGate(fakeDb, { [ROUTER_RUN_CAP_MODE_ENV]: mode }, { log: log as never, fetchImpl })).toBeNull();
+      expect(getRouterRunCapGate()).toBeNull();
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(log.error).toHaveBeenCalledWith(
+        { mode },
+        expect.stringContaining(`${ROUTER_RUN_CAP_URL_ENV} is not set`),
+      );
+    }
+  });
+
+  it("stays off silently by default", () => {
+    const { log } = capturingLog();
+    expect(startRouterRunCapGate(fakeDb, {}, { log: log as never })).toBeNull();
+    expect(getRouterRunCapGate()).toBeNull();
+    expect(log.info).not.toHaveBeenCalled();
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(log.error).not.toHaveBeenCalled();
   });
 });

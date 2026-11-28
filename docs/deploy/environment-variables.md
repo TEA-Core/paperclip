@@ -187,7 +187,7 @@ configuration fails closed.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PAPERCLIP_ROUTER_RUNCAP_MODE` | `off` | `off`, `shadow` or `enforce`. Any other value keeps the gate off and logs a warning. |
-| `PAPERCLIP_ROUTER_RUNCAP_URL` | `http://127.0.0.1:9091` | Base URL of the router control plane. The server polls `GET <url>/api/runcap`. |
+| `PAPERCLIP_ROUTER_RUNCAP_URL` | none | Base URL of the router control plane, for example `http://router.internal:9091`. Required when the mode is `shadow` or `enforce`: without a valid http(s) URL the gate stays off and the server logs an error. The server polls `GET <url>/api/runcap`. Credentials, a query and a fragment in the URL are ignored and never logged. |
 
 The gate applies only to agents whose `adapterConfig.routerRunCap` is the
 boolean `true`. When the mode is not `off`, the server polls the router every

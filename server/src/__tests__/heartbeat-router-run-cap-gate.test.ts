@@ -7,6 +7,7 @@ import {
   companies,
   createDb,
   heartbeatRuns,
+  issues,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -104,7 +105,7 @@ describeEmbeddedPostgres("heartbeat router run cap start gate", () => {
     return agentId;
   }
 
-  async function insertRunningRun(companyId: string, agentId: string) {
+  async function insertRun(companyId: string, agentId: string, status: "running" | "queued" | "succeeded", at = new Date()) {
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({
       id: runId,
@@ -112,8 +113,10 @@ describeEmbeddedPostgres("heartbeat router run cap start gate", () => {
       agentId,
       invocationSource: "on_demand",
       triggerDetail: "manual",
-      status: "running",
-      startedAt: new Date(),
+      status,
+      createdAt: at,
+      startedAt: status === "queued" ? null : at,
+      finishedAt: status === "succeeded" ? at : null,
     });
     return runId;
   }
@@ -170,19 +173,42 @@ describeEmbeddedPostgres("heartbeat router run cap start gate", () => {
     const busyAgentId = await insertAgent(companyId, { routerRunCap: true });
     const gatedAgentId = await insertAgent(companyId, { routerRunCap: true });
     const ungatedAgentId = await insertAgent(companyId, {});
-    await insertRunningRun(companyId, busyAgentId);
+    await insertRun(companyId, busyAgentId, "running");
     const gatedRunId = await insertClaimableRun(companyId, gatedAgentId);
     const ungatedRunId = await insertClaimableRun(companyId, ungatedAgentId);
     return { gatedRunId, ungatedRunId };
   }
 
-  it("counts only running runs of opted-in agents", async () => {
+  it("counts only running runs of opted-in agents, not queued or finished ones", async () => {
     const companyId = await insertCompany();
     const optedIn = await insertAgent(companyId, { routerRunCap: true });
     const notOptedIn = await insertAgent(companyId, { routerRunCap: "true" });
-    await insertRunningRun(companyId, optedIn);
-    await insertRunningRun(companyId, notOptedIn);
+    await insertRun(companyId, optedIn, "running");
+    await insertRun(companyId, optedIn, "running");
+    await insertRun(companyId, notOptedIn, "running");
     await insertClaimableRun(companyId, optedIn);
+    await insertRun(companyId, optedIn, "queued");
+    await insertRun(companyId, optedIn, "queued");
+    await insertRun(companyId, optedIn, "succeeded");
+    expect(await countRouterRunCapGatedRunning(db)).toBe(2);
+  });
+
+  it("does not count a released silent author, like the maxConcurrentRuns slot rule", async () => {
+    const companyId = await insertCompany();
+    const agentId = await insertAgent(companyId, { routerRunCap: true });
+    const silentRunId = await insertRun(companyId, agentId, "running", new Date(Date.now() - 2 * 60 * 60 * 1000));
+    await db.insert(issues).values({
+      id: randomUUID(),
+      companyId,
+      title: "Authored card",
+      status: "todo",
+      assigneeAgentId: agentId,
+      originRunId: silentRunId,
+    });
+    expect(await countRouterRunCapGatedRunning(db)).toBe(0);
+
+    // Fresh output means the author still occupies its slot.
+    await db.update(heartbeatRuns).set({ lastOutputAt: new Date() }).where(eq(heartbeatRuns.id, silentRunId));
     expect(await countRouterRunCapGatedRunning(db)).toBe(1);
   });
 

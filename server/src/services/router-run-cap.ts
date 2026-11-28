@@ -8,7 +8,9 @@
  * - Mode comes from `PAPERCLIP_ROUTER_RUNCAP_MODE`: `off` (default), `shadow`
  *   (logs would-hold decisions and reports the running count, never holds) or
  *   `enforce` (holds queued runs while the gated running count is at the cap).
- *   An unknown value keeps the gate off.
+ *   An unknown value keeps the gate off. Shadow and enforce need
+ *   `PAPERCLIP_ROUTER_RUNCAP_URL`; without it the gate stays off. The URL is
+ *   logged only without credentials, query and fragment.
  * - Poll: every 15 s with a 3 s timeout. Each poll reports the gated running
  *   count R to the router as query parameters on the same GET.
  * - Staleness: an observation older than 3 min is stale. A stale cap is held for
@@ -33,8 +35,6 @@ export type RouterRunCapMode = "off" | "shadow" | "enforce";
 
 export const ROUTER_RUN_CAP_MODE_ENV = "PAPERCLIP_ROUTER_RUNCAP_MODE";
 export const ROUTER_RUN_CAP_URL_ENV = "PAPERCLIP_ROUTER_RUNCAP_URL";
-/** The router control plane's default listen address (router-plugin `routerControlUrl` default). */
-export const DEFAULT_ROUTER_RUN_CAP_URL = "http://127.0.0.1:9091";
 export const ROUTER_RUN_CAP_POLL_INTERVAL_MS = 15_000;
 export const ROUTER_RUN_CAP_FETCH_TIMEOUT_MS = 3_000;
 /** An observation older than this is stale. */
@@ -314,16 +314,37 @@ export function getRouterRunCapGate(): RouterRunCapGate | null {
 }
 
 /**
+ * Parses the configured router base URL. Keeps only scheme, host, port and
+ * path: userinfo, query and fragment are dropped, so a credential in them is
+ * never sent or logged (`/api/runcap` is unauthenticated). Returns null for a
+ * value that is not an http(s) URL.
+ */
+export function parseRouterRunCapBaseUrl(raw: string): { url: string; droppedParts: boolean } | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  const droppedParts = parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "";
+  return { url: `${parsed.origin}${parsed.pathname}`, droppedParts };
+}
+
+/**
  * Reads the mode and URL from the environment and starts the process gate.
- * Returns null, and starts nothing, when the mode is off.
+ * Returns null, and starts nothing, when the mode is off or when shadow or
+ * enforce has no usable `PAPERCLIP_ROUTER_RUNCAP_URL`. Never logs the raw URL.
  */
 export function startRouterRunCapGate(
   db: Db,
   env: Record<string, string | undefined> = process.env,
+  deps: { log?: GateLogger; fetchImpl?: typeof fetch } = {},
 ): RouterRunCapGate | null {
+  const log = deps.log ?? logger;
   const { mode, invalid } = parseRouterRunCapMode(env[ROUTER_RUN_CAP_MODE_ENV]);
   if (invalid) {
-    logger.warn(
+    log.warn(
       { value: env[ROUTER_RUN_CAP_MODE_ENV] },
       `${ROUTER_RUN_CAP_MODE_ENV} is not off, shadow or enforce; the router run cap gate stays off`,
     );
@@ -331,13 +352,36 @@ export function startRouterRunCapGate(
   processGate?.stop();
   processGate = null;
   if (mode === "off") return null;
-  const baseUrl = env[ROUTER_RUN_CAP_URL_ENV]?.trim() || DEFAULT_ROUTER_RUN_CAP_URL;
+  const rawUrl = env[ROUTER_RUN_CAP_URL_ENV]?.trim() ?? "";
+  if (rawUrl === "") {
+    log.error(
+      { mode },
+      `${ROUTER_RUN_CAP_URL_ENV} is not set; the router run cap gate stays off (set it to the router control plane URL)`,
+    );
+    return null;
+  }
+  const baseUrl = parseRouterRunCapBaseUrl(rawUrl);
+  if (!baseUrl) {
+    log.error(
+      { mode },
+      `${ROUTER_RUN_CAP_URL_ENV} is not an http(s) URL; the router run cap gate stays off`,
+    );
+    return null;
+  }
+  if (baseUrl.droppedParts) {
+    log.warn(
+      { mode },
+      `${ROUTER_RUN_CAP_URL_ENV} has credentials, a query or a fragment; the router run cap gate ignores them`,
+    );
+  }
   processGate = createRouterRunCapGate({
     mode,
-    baseUrl,
+    baseUrl: baseUrl.url,
     countGatedRunning: () => countRouterRunCapGatedRunning(db),
+    fetchImpl: deps.fetchImpl,
+    log,
   });
   processGate.start();
-  logger.info({ mode, baseUrl }, "router run cap gate started");
+  log.info({ mode, routerUrl: baseUrl.url }, "router run cap gate started");
   return processGate;
 }
