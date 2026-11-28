@@ -699,8 +699,9 @@ IDs; older runs are not included in this thread response.
 - `provider` text not null
 - `model` text not null
 - `cost_status` text not null default `reported`; `unpriced` when usage exists but no price was reported
-- `input_tokens` int not null default 0
-- `output_tokens` int not null default 0
+- `input_tokens` bigint not null default 0
+- `cached_input_tokens` bigint not null default 0
+- `output_tokens` bigint not null default 0
 - `cost_cents` int not null
 - `occurred_at` timestamptz not null
 

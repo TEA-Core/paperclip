@@ -72,6 +72,10 @@ import {
   parseOpenCodeJsonl,
 } from "./parse.js";
 import {
+  reconcileOpenCodeRunUsage,
+  type OpenCodeRunUsageReconciliation,
+} from "./session-usage.js";
+import {
   OPENCODE_MCP_QUIESCENCE_MS,
   OPENCODE_MCP_READY_DEADLINE_MS,
 } from "./mcp-readiness-gate.js";
@@ -1636,7 +1640,25 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           parsed.usageComplete = retained.usageComplete;
           parsed.costUsd = retained.costUsd;
         }
-        return { proc, rawStderr: proc.stderr, parsed };
+        return {
+          proc,
+          rawStderr: proc.stderr,
+          parsed,
+          // Only the serve transport carries the durable session usage records;
+          // the CLI paths keep the step-sum reporting.
+          usageReconciliation: useServeTransport
+            ? reconcileOpenCodeRunUsage({
+                sessionUsage: parsed.sessionUsage,
+                sessionUsageComplete: parsed.sessionUsageComplete,
+                sessionUsageFinal: parsed.sessionUsageFinal,
+                resumedSession: Boolean(resumeSessionId),
+                // Validated step sums with cache writes counted as input.
+                stepUsage: parsed.stepUsage,
+                stepCostUsd: parsed.stepCostUsd,
+                stepUsageIssues: parsed.stepUsageIssues,
+              })
+            : null,
+        };
       } finally {
         databaseGuard?.stop();
       }
@@ -1672,6 +1694,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         };
         rawStderr: string;
         parsed: ReturnType<typeof parseOpenCodeJsonl>;
+        // Serve-transport runs reconcile per-run usage from the session's
+        // cumulative records; null keeps the legacy step-sum reporting.
+        usageReconciliation: OpenCodeRunUsageReconciliation | null;
       },
       clearSessionOnMissingSession = false,
       errorCode: string | null = null,
@@ -1679,6 +1704,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // exit status cannot express (currently: the database growth guard).
       errorMessageOverride: string | null = null,
     ): Promise<AdapterExecutionResult> => {
+      // Reconciled usage wins when the serve transport produced it: it is
+      // scoped to this run (session totals for a run that started the session,
+      // its own validated step sums for a resumed one) and is
+      // reported with `usageBasis: "per_run"` so the server passes it through.
+      // Otherwise the step sums stand.
+      const reconciled = attempt.usageReconciliation;
+      const usage = reconciled
+        ? {
+            inputTokens: reconciled.usage.inputTokens,
+            outputTokens: reconciled.usage.outputTokens,
+            cachedInputTokens: reconciled.usage.cachedInputTokens,
+          }
+        : attempt.parsed.usageReported ? attempt.parsed.usage : undefined;
+      const costUsd = reconciled ? reconciled.costUsd : attempt.parsed.costUsd;
+      const costStatus = attempt.parsed.usageComplete || costUsd != null ? undefined : "unpriced" as const;
+      // Record how the usage was derived and whether a final record backs it,
+      // so an incomplete or refused reading is visible on the run.
+      const usageResultFields = reconciled
+        ? {
+            usageSource: reconciled.source,
+            usageComplete: reconciled.complete,
+            ...(reconciled.issues.length > 0 ? { usageIssues: reconciled.issues } : {}),
+          }
+        : {};
       const terminalBillingError = isOpenCodeTerminalBillingError(
         "",
         attempt.proc.stderr,
@@ -1692,7 +1741,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           finishReason: attempt.parsed.finalStepReason,
           errorMessage: `Terminal provider billing/usage error: ${terminalBillingError}`,
           usageComplete: false,
-          usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
+          usage,
           usageBasis: "per_run",
           sessionId: attempt.parsed.sessionId ?? runtimeSessionId ?? runtime.sessionId ?? null,
           sessionParams: null,
@@ -1701,12 +1750,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           biller: resolveOpenCodeBiller(runtimeEnv, parseModelProvider(billingModelId)),
           model: billingModelId,
           billingType: "unknown",
-          costUsd: attempt.parsed.costUsd,
-          costStatus: attempt.parsed.usageComplete || attempt.parsed.costUsd != null ? undefined : "unpriced",
+          costUsd,
+          costStatus,
           resultJson: {
             stdout: attempt.proc.stdout,
             stderr: attempt.proc.stderr,
             paperclipToolCallCount: attempt.parsed.paperclipToolCallCount,
+            ...usageResultFields,
           },
           summary: attempt.parsed.summary,
           clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),
@@ -1756,7 +1806,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           },
           finishReason: attempt.parsed.finalStepReason,
           usageComplete: false,
-          usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
+          usage,
           usageBasis: "per_run",
           sessionId: resolvedSessionId,
           sessionParams: resolvedSessionParams,
@@ -1765,8 +1815,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           biller: resolveOpenCodeBiller(runtimeEnv, parseModelProvider(model || null)),
           model,
           billingType: "unknown",
-          costUsd: attempt.parsed.costUsd,
-          costStatus: attempt.parsed.usageComplete || attempt.parsed.costUsd != null ? undefined : "unpriced",
+          costUsd,
+          costStatus,
           clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),
         };
         await emitAdapterFailureLog(result);
@@ -1819,14 +1869,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         timedOut: false,
         finishReason: attempt.parsed.finalStepReason,
         usageComplete: attempt.proc.exitCode === 0 && !attempt.proc.signal
-          && (attempt.parsed.usageComplete || attempt.parsed.costUsd != null),
+          && (attempt.parsed.usageComplete || costUsd != null),
         usageBasis: "per_run",
         errorMessage:
           errorMessageOverride ??
           ((synthesizedExitCode ?? 0) === 0 ? null : stripAnsi(fallbackErrorMessage)),
         errorCode: errorCode ?? classifiedErrorCode ?? attempt.proc.errorCode ?? null,
         errorMeta: Object.keys(errorMeta).length > 0 ? errorMeta : undefined,
-        usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
+        usage,
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
@@ -1834,8 +1884,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         biller: resolveOpenCodeBiller(runtimeEnv, parseModelProvider(modelId)),
         model: modelId,
         billingType: "unknown",
-        costUsd: attempt.parsed.costUsd,
-        costStatus: attempt.parsed.usageComplete || attempt.parsed.costUsd != null ? undefined : "unpriced",
+        costUsd,
+        costStatus,
         resultJson: {
           stdout: attempt.proc.stdout,
           stderr: attempt.proc.stderr,
@@ -1843,6 +1893,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           exitCode: synthesizedExitCode,
           errorCode: errorCode ?? classifiedErrorCode ?? attempt.proc.errorCode ?? null,
           ...(Object.keys(errorMeta).length > 0 ? { errorMeta } : {}),
+          ...usageResultFields,
         },
         summary: attempt.parsed.summary,
         clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),
