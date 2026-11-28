@@ -9,8 +9,10 @@ agent page do not provision existing agents. There is no backfill command.
 
 `agent_identity_keys` lives in the agent's home instance database, including a
 hosted stack's database. Its agent primary key and composite company/agent
-foreign key enforce one identity and company-consistent ownership. Deleting an
-agent cascades to its identity. Creation locks the agent row inside a transaction,
+foreign key enforce one identity and company-consistent ownership. The foreign
+key cascades a hard agent-row delete to its identity. In this fork, agent deletion
+is a tombstone that keeps the agent row, so the identity stays with it; company
+deletion removes it. Creation locks the agent row inside a transaction,
 so simultaneous first runs use the same stored pair.
 
 Public keys use SPKI PEM and private keys use PKCS#8 PEM. `keyId` is `sha256:`
