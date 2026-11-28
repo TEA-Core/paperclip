@@ -1,9 +1,14 @@
+import { activeIssueInteractionCondition, TASK_QUESTION_GUIDANCE } from "./issue-question-context.js";
+import { createAgentIdentityRedactor } from "./agent-identity-redaction.js";
+import { agentIdentityService, supportsManagedAgentIdentity } from "./agent-identity.js";
+import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isTransactionHandle } from "./db-handle.js";
 import { prepareConnectionInstructionDelivery } from "./connection-instructions.js";
 import { resolveAssignedConnectionInstructionsForRun } from "./native-runtime/assigned-mcp-tools.js";
 import { externalObjectService } from "./external-objects.js";
 import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
+import { nativeRetryCancellationCommitCondition, rethrowNativeCancellationLockConflict, claimCancellationRequest, startupCancellationFence } from "./native-runtime/native-cancellation-request.js";
 import { CHAT_COMPLETION_WAKE_REASON, prepareChatCompletionTurn, chatCompletionInstruction, isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { AgentDirectoryReuseInvalidatedError, isAgentDirectoryCopy } from "./agent-directory-working-copies.js";
 
@@ -18,8 +23,11 @@ import {
   type NativeWorkspaceFinalizationOwnership,
 } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { hasStopOnlyCleanup, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
+import { reserveRunBudget } from "./budget-reservations.js";
+import { accountRunCost, createCostAccountingReconciler } from "./run-cost-accounting.js";
+import { createRunUsageRecorder } from "./usage-receipts.js";
 import { applyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-result";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { compareCents, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { externalConversationStateSql, nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
 import { settleSlackConversation } from "./slack-conversation-lifecycle.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
@@ -89,7 +97,7 @@ import { prepareGitExecutionEnvironmentWithHostFallback } from "./git-context-pr
 import { agentService } from "./agents.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { agentInstructionWorkingCopyService, instructionWorkingCopyGuidance } from "./agent-instruction-working-copies.js";
-import { normalizeLegacyRunnerProvider } from "@paperclipai/adapter-utils";
+import { normalizeLegacyRunnerProvider, resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
@@ -347,7 +355,6 @@ import {
   appendWithByteCap,
   MAX_EXCERPT_BYTES,
 } from "../adapters/utils.js";
-import { costService } from "./costs.js";
 import {
   authorizeChatConversationForBoundRun,
   isExternalChatWaitAuthorizationContention,
@@ -379,7 +386,7 @@ import {
 import { reportRunFailure } from "./run-failure-report.js";
 import { collectRunFailureSecretValues, type RunFailureReportOptions } from "./run-failure-diagnostics.js";
 import { companySkillService } from "./company-skills.js";
-import { budgetService, type BudgetEnforcementScope } from "./budgets.js";
+import { budgetService, withCurrentBudgetEnforcement, type BudgetEnforcementScope } from "./budgets.js";
 import { secretService, type MissingRuntimeBinding } from "./secrets.js";
 import {
   resolveDefaultAgentWorkspaceDir,
@@ -832,6 +839,7 @@ const LIVENESS_BOOKKEEPING_ACTIVITY_ACTIONS = [
   // Counting it as concrete action evidence would flip the common plan-only
   // zero-MCP case to "advanced" and suppress the run_liveness_continuation wake.
   "tool_gateway.runtime_mcp_delivery",
+  "cost.reported",
 ];
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
@@ -1819,6 +1827,7 @@ const LOW_TRUST_SENSITIVE_ENV_KEY_RE =
 // 3. Any other PAPERCLIP_*-named binding is user data and flows through to
 //    the run env like any non-prefixed binding.
 const FORBIDDEN_ENV_BINDING_KEYS = new Set([
+  "PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY",
   "PAPERCLIP_RUNNER_NETWORK_ACCESS",
   "PAPERCLIP_RUNNER_NETWORK_ROOTS",
   "PAPERCLIP_API_KEY",
@@ -1841,7 +1850,7 @@ function stripForbiddenEnvBindings(
   const filtered = Object.fromEntries(
     Object.entries(record).filter(
       ([key]) =>
-        !FORBIDDEN_ENV_BINDING_KEYS.has(key) &&
+        !FORBIDDEN_ENV_BINDING_KEYS.has(key.toUpperCase()) &&
         !(managedGitHubCredentials && MANAGED_GITHUB_TOKEN_KEYS.has(key)),
     ),
   );
@@ -6167,21 +6176,23 @@ function resolveLedgerBiller(result: AdapterExecutionResult): string {
   );
 }
 
-function normalizeBilledCostCents(
+export function normalizeBilledCostCents(
   costUsd: number | null | undefined,
   billingType: BillingType,
 ): number {
   if (billingType === "subscription_included") return 0;
   if (typeof costUsd !== "number" || !Number.isFinite(costUsd)) return 0;
-  return Math.max(0, Math.round(costUsd * 100));
+  return Math.max(0, Number((costUsd * 100).toFixed(7)));
 }
 
 export function resolveLedgerCostStatus(input: {
   costUsd: number | null | undefined;
+  billingType?: BillingType;
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
 }): CostStatus {
+  if (input.billingType === "subscription_included") return "reported";
   // A paused turn can have neither a token receipt nor a cost receipt. Zero
   // normalized counters do not establish that its billed cost was zero.
   return typeof input.costUsd === "number" &&
@@ -6387,12 +6398,13 @@ function readRawUsageTotals(usageJson: unknown): UsageTotals | null {
   };
 }
 
-function deriveNormalizedUsageDelta(
+export function normalizeAdapterRunUsage(
   current: UsageTotals | null,
   previous: UsageTotals | null,
+  usageBasis?: "per_run" | "session_cumulative" | null,
 ): UsageTotals | null {
   if (!current) return null;
-  if (!previous) return { ...current };
+  if (!previous || usageBasis !== "session_cumulative") return { ...current };
 
   const inputTokens =
     current.inputTokens >= previous.inputTokens
@@ -7628,6 +7640,7 @@ function buildSessionConfigCategoryValues(input: {
   secretManifest: readonly EffectiveRunConfigSecretManifestEntry[];
   runtimeSkills: unknown;
   agentConfigRevision: unknown;
+  agentIdentityKeyId?: string;
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
     input.secretManifest,
@@ -7650,6 +7663,7 @@ function buildSessionConfigCategoryValues(input: {
   return {
     adapter: {
       adapterType: input.adapterType,
+      ...(input.agentIdentityKeyId ? { agentIdentityKeyId: input.agentIdentityKeyId } : {}),
       agentConfigRevision: input.agentConfigRevision,
     },
     adapterConfig: projectSessionAdapterConfigCategoryValue(input.effectiveAdapterConfig),
@@ -7764,6 +7778,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
   runtimeSkills: unknown;
   agentConfigRevision?: unknown;
+  agentIdentityKeyId?: string;
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = await resolveInstructionsConfigFingerprintMetadata(
@@ -7783,6 +7798,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     secretManifest,
     runtimeSkills: input.runtimeSkills,
     agentConfigRevision: input.agentConfigRevision ?? null,
+    agentIdentityKeyId: input.agentIdentityKeyId,
   });
   const fingerprints = createEffectiveRunConfigFingerprints({
     session: categoryValues,
@@ -8205,7 +8221,11 @@ export function shouldQueueFollowupForRunningIssueWake(input: {
     return true;
   }
   const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
-  if (wakeReason === "issue_children_completed" && input.contextSnapshot?.onboardingCompletion === true) return true;
+  if (wakeReason === "issue_children_completed" && (
+    input.contextSnapshot?.onboardingCompletion === true ||
+    (input.contextSnapshot?.statusDecisionSource === "native_status_decision" &&
+      readNonEmptyString(input.contextSnapshot?.nativeChildCompletionDecisionId))
+  )) return true;
   return Boolean(
     wakeReason && RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP.has(wakeReason),
   );
@@ -9954,6 +9974,7 @@ export function buildPaperclipTaskMarkdown(input: {
     }
   };
   if (issue) {
+    lines.push("", "Task question guidance:", TASK_QUESTION_GUIDANCE);
     lines.push(
       `- Issue: ${quoteTaskScalar(issue.identifier || issue.id)}`,
       `- Title: ${quoteTaskScalar(issue.title)}`,
@@ -10574,10 +10595,11 @@ export async function cancelHeartbeatNativeRun(input: {
   runId: string;
   reason: string;
   runtimeMode: string | null;
+  cancellationRequestId?: string;
   cancel?: (
     runId: string,
     reason: string,
-    options: { db: Db; scope: "run" },
+    options: { db: Db; scope: "run"; cancellationRequestId?: string },
   ) => Promise<{ decision: unknown | null; auditId: string | null }>;
 }) {
   if (input.runtimeMode !== "native") {
@@ -10587,10 +10609,12 @@ export async function cancelHeartbeatNativeRun(input: {
     ? await input.cancel(input.runId, input.reason, {
         db: input.db,
         scope: "run",
+        ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
       })
     : await cancelNativeSession(input.runId, input.reason, {
         db: input.db,
         scope: "run",
+        ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
       });
   if (!cancellation.decision || !cancellation.auditId) {
     throw new Error("native_cancellation_outcome_not_audited");
@@ -14020,7 +14044,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     // Adapters that declare per-run usage (e.g. the ACPX lane reports each
     // turn's tokens, not session totals) must not be session-delta'd, or
     // consecutive runs would be undercounted.
-    if (!sessionId || !rawUsage || usageBasis === "per_run") {
+    if (!sessionId || !rawUsage || usageBasis !== "session_cumulative") {
       return {
         normalizedUsage: rawUsage,
         previousRawUsage: null as UsageTotals | null,
@@ -14033,7 +14057,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     });
     const previousRawUsage = readRawUsageTotals(previousRun?.usageJson);
     return {
-      normalizedUsage: deriveNormalizedUsageDelta(rawUsage, previousRawUsage),
+      normalizedUsage: normalizeAdapterRunUsage(rawUsage, previousRawUsage, usageBasis),
       previousRawUsage,
       derivedFromSessionTotals: previousRawUsage !== null,
     };
@@ -14105,6 +14129,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         ? await getOldestRunForSession(agent.id, sessionId)
         : (runs[runs.length - 1] ?? latestRun);
     const latestRawUsage = readRawUsageTotals(latestRun?.usageJson);
+    // Historical Codex/Gemini raw input includes cache reads. Only add the
+    // separate cache counter when the writer explicitly saved exclusive input.
+    const latestRawInputTokens = (latestRawUsage?.inputTokens ?? 0) +
+      (latestRun?.usageJson?.rawInputIncludesCached === false ? latestRawUsage?.cachedInputTokens ?? 0 : 0);
     const sessionAgeHours =
       latestRun && oldestRun
         ? Math.max(
@@ -14121,10 +14149,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     } else if (
       policy.maxRawInputTokens > 0 &&
       latestRawUsage &&
-      latestRawUsage.inputTokens >= policy.maxRawInputTokens
+      latestRawInputTokens >= policy.maxRawInputTokens
     ) {
       reason =
-        `session raw input reached ${formatCount(latestRawUsage.inputTokens)} tokens ` +
+        `session raw input reached ${formatCount(latestRawInputTokens)} tokens ` +
         `(threshold ${formatCount(policy.maxRawInputTokens)})`;
     } else if (
       policy.maxSessionAgeHours > 0 &&
@@ -14816,6 +14844,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
 
+    // Preserve the receipt-source fence when finalization enriches usage. A
+    // late spool replay must still be able to complete an unfinished receipt.
+    if (patch?.usageJson && previousStatus?.usageJson) patch = { ...patch, usageJson: { ...previousStatus.usageJson, ...patch.usageJson } };
+
     // Cancelling a queued run that never acquired provider execution is
     // positive bootstrap evidence. It must not hold unrelated queued messages.
     if (previousStatus && (status === "cancelled" || status === "interrupted")) {
@@ -14895,6 +14927,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     fromStatuses: string[],
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
+    cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
   ) {
     // fromStatuses can name a terminal status as its own source (for example,
     // an idempotent "still failed" patch), so the write below is not always a
@@ -14908,6 +14941,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     if (previousStatus && (status === "cancelled" || status === "interrupted")) {
       patch = { ...patch, resultJson: cancellationResultJson(previousStatus, status, patch?.resultJson, patch?.errorCode, patch?.error) };
     }
+
+    // Preserve the receipt-source fence when finalization enriches usage. A
+    // late spool replay must still be able to complete an unfinished receipt.
+    if (patch?.usageJson && previousStatus?.usageJson) patch = { ...patch, usageJson: { ...previousStatus.usageJson, ...patch.usageJson } };
 
     // Cancelling a queued run that never acquired provider execution is
     // positive bootstrap evidence. It must not hold unrelated queued messages.
@@ -14953,13 +14990,18 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               and(
                 eq(heartbeatRuns.id, runId),
                 inArray(heartbeatRuns.status, fromStatuses),
+                ...(cancellationCondition ? [cancellationCondition] : []),
                 ...(isHeartbeatRunTerminalStatus(status)
                   ? [nativeRunnerOwnershipNotHeldCondition()]
                   : []),
               ),
             )
             .returning()
-            .then((rows) => rows[0] ?? null);
+            .then((rows) => rows[0] ?? null)
+            .catch((error: unknown) => {
+              if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
+              throw error;
+            });
 
     if (updated) {
       publishLiveEvent({
@@ -15556,6 +15598,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 eq(issueThreadInteractions.companyId, issue.companyId),
                 eq(issueThreadInteractions.issueId, issue.id),
                 eq(issueThreadInteractions.status, "pending"),
+                activeIssueInteractionCondition(),
               ),
             )
             .limit(1)
@@ -18552,9 +18595,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .then((rows) => rows[0] ?? null);
   }
 
-  // No code path raises the `ai_connection_busy` error any more. This
-  // function stays because a stored run row can still carry that error code
-  // from an earlier release.
+  // Credential rotation can briefly contend with a fresh runtime read. Keep
+  // the task on its automatic pre-provider retry path while the lock clears.
   async function finalizeAiConnectionBusyDeferral(
     run: typeof heartbeatRuns.$inferSelect,
     error: HttpError,
@@ -19075,7 +19117,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     if (checkCostCap && policy.maxDailyCostCents !== null) {
       const [row] = await client
         .select({
-          total: sql<number>`coalesce(sum(${costEvents.costCents})::bigint, 0)`,
+          total: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
         })
         .from(costEvents)
         .where(
@@ -19087,7 +19129,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           ),
         );
       const observed = Number(row?.total ?? 0);
-      if (observed >= policy.maxDailyCostCents) {
+      if (compareCents(String(row?.total ?? 0), policy.maxDailyCostCents) >= 0) {
         return {
           reason: "heartbeat.daily_cost_limit",
           observed,
@@ -23424,8 +23466,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     );
 
     // A terminal issue transition writes this intent in the same transaction
-    // that expires the native question. Consume it before generic orphan
-    // recovery so a restart preserves the requested cancellation outcome.
+    // that closes the question's task, even when its card is retained. Consume
+    // it before generic orphan recovery so a restart preserves cancellation.
     const cancellationRequests = await db
       .select({
         id: heartbeatRuns.id,
@@ -24513,32 +24555,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     normalizedUsage?: UsageTotals | null,
   ) {
     const runtimeStateBefore = await ensureRuntimeState(agent);
-    const usage = normalizedUsage ?? normalizeUsageTotals(result.usage);
-    const inputTokens = usage?.inputTokens ?? 0;
-    const outputTokens = usage?.outputTokens ?? 0;
-    const cachedInputTokens = usage?.cachedInputTokens ?? 0;
-    const billingType = normalizeLedgerBillingType(result.billingType);
-    const billedCostUsd = resolveCacheAdjustedCostUsd(result);
-    const additionalCostCents = normalizeBilledCostCents(
-      billedCostUsd,
-      billingType,
-    );
-    const hasTokenUsage =
-      inputTokens > 0 || outputTokens > 0 || cachedInputTokens > 0;
-    const costStatus = resolveLedgerCostStatus({
-      costUsd: billedCostUsd,
-      inputTokens,
-      cachedInputTokens,
-      outputTokens,
-    });
-    const provider = result.provider ?? "unknown";
-    const biller = resolveLedgerBiller(result);
-    const ledgerScope = await resolveLedgerScopeForRun(
-      db,
-      agent.companyId,
-      run,
-    );
-
+    await accountRunCost(db, run.id, budgetHooks);
     await db
       .update(agentRuntimeState)
       .set({
@@ -24551,34 +24568,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         lastRunId: run.id,
         lastRunStatus: run.status,
         lastError: run.error ?? null,
-        totalInputTokens: sql`${agentRuntimeState.totalInputTokens} + ${inputTokens}`,
-        totalOutputTokens: sql`${agentRuntimeState.totalOutputTokens} + ${outputTokens}`,
-        totalCachedInputTokens: sql`${agentRuntimeState.totalCachedInputTokens} + ${cachedInputTokens}`,
-        totalCostCents: sql`${agentRuntimeState.totalCostCents} + ${additionalCostCents}`,
         updatedAt: new Date(),
       })
       .where(eq(agentRuntimeState.agentId, agent.id));
 
-    if (additionalCostCents > 0 || hasTokenUsage) {
-      const costs = costService(db, budgetHooks);
-      await costs.createEvent(agent.companyId, {
-        heartbeatRunId: run.id,
-        agentId: agent.id,
-        issueId: ledgerScope.issueId,
-        projectId: ledgerScope.projectId,
-        billingCode: ledgerScope.billingCode,
-        provider,
-        biller,
-        billingType,
-        costStatus,
-        model: result.model ?? "unknown",
-        inputTokens,
-        cachedInputTokens,
-        outputTokens,
-        costCents: additionalCostCents,
-        occurredAt: new Date(),
-      });
-    }
   }
 
   // A 403 from claimQueuedRun comes from the run's own persisted identity
@@ -24942,6 +24935,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
 
     let legacyAdapterEntered = false;
+    let persistUsageCaptureFailure: (() => Promise<void>) | undefined;
     let run = await getRun(runId);
     if (!run) return;
     if (run.status !== "queued" && run.status !== "running") return;
@@ -25102,6 +25096,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     let providerTraceFinalized = false;
     let readFailureReportSecrets: () => string[] = () => [];
     let workspacePreparationResult: HeartbeatWorkspacePreparationResult | null = null;
+    let identityRedactor = createAgentIdentityRedactor();
 
     try {
       let agent = await getAgent(run.agentId);
@@ -25676,6 +25671,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             originKind: issueContext.originKind,
           }
         : null;
+      const storedLedgerScope = parseObject(parseObject(run.usageJson).ledgerScope);
+      const runLedgerScope = Object.keys(storedLedgerScope).length > 0
+        ? storedLedgerScope
+        : await resolveLedgerScopeForRun(db, agent.companyId, run);
+      await db.update(heartbeatRuns).set({
+        usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: runLedgerScope })}::jsonb`,
+      }).where(eq(heartbeatRuns.id, run.id));
       const continuationSummary = issueRef && !isConversation(issueContext)
         ? await getIssueContinuationSummaryDocument(db, issueRef.id)
         : null;
@@ -26530,9 +26532,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         resolve: () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }),
         context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
       });
+      const agentIdentity = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
+        ? await agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id)
+        : undefined;
+      identityRedactor = createAgentIdentityRedactor(agentIdentity?.privateKeyPem);
+      if (agentIdentity) secretKeys.add("PAPERCLIP_AGENT_PRIVATE_KEY");
       const resolvedFailureSecrets = readFailureReportSecrets();
       readFailureReportSecrets = () => [
         ...resolvedFailureSecrets,
+        ...identityRedactor.values,
         ...collectRunFailureSecretValues(runtimeConfig.env, secretKeys),
       ];
       const latestAgentConfigRevision = await getLatestAgentConfigRevision(
@@ -26707,6 +26715,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           ? postAttachIssuePatch.executionWorkspaceSettings
           : (issueExecutionWorkspaceSettings as Record<string, unknown> | null) ?? null;
         const sessionConfigMetadataInput = {
+          agentIdentityKeyId: agentIdentity?.keyId,
           adapterType: agent.adapterType,
           effectiveAdapterConfig: runtimeConfig,
           managedAiHome: managedAiRuntime?.home,
@@ -26780,7 +26789,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           compatibleConfigMetadata,
           wakeResetReason: wakeSessionResetReason,
           preserveLegacySessionWithoutConfigMetadata:
-            acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision,
+            acceptedPlanContinuationWake && !acceptedPlanWakeRoutingDecision && !agentIdentity,
         });
         const resetTaskSession =
           shouldResetTaskSessionForWake(context) || sessionConfigFreshness.reset;
@@ -27150,7 +27159,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           },
         );
       }
-      const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
+      const dispatchResolvedInteractionContinuationAfterAdmission = async <T>(
         dispatch: (markDispatchStarted: () => void) => Promise<T>,
       ): Promise<
         { dispatched: true; resultPromise: Promise<T> } | { dispatched: false }
@@ -27215,6 +27224,30 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           );
         }
         return { dispatched: false };
+      };
+      const dispatchResolvedInteractionContinuationWithAtomicGate = async <T>(
+        dispatch: (markDispatchStarted: () => void) => Promise<T>,
+      ) => {
+        // Admission can wait for accounting locks. Finish that wait before the
+        // final ownership gate, whose callback must enter the adapter directly.
+        const reservation = await reserveRunBudget(db, run.companyId, run.id,
+          readNonEmptyString(runLedgerScope.projectId), runLedgerScope, runOptions.nativeLeaseOwner);
+        let entered = false;
+        try {
+          return await dispatchResolvedInteractionContinuationAfterAdmission((markDispatchStarted) => {
+            entered = true;
+            return dispatch(markDispatchStarted);
+          });
+        } finally {
+          if (!entered && !reservation.reused) {
+            await db.update(heartbeatRuns).set({ costAccountingPending: true,
+              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingProviderWorkStarted":false}'::jsonb`,
+            }).where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.costAccountedAt)));
+            await accountRunCost(db, run.id, budgetHooks).catch((err) => {
+              logger.warn({ err, runId: run.id }, "Undispatched reservation release remains pending");
+            });
+          }
+        }
       };
       if (!executionTarget || executionTarget.kind === "local") {
         try {
@@ -27753,7 +27786,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
         const currentUserRedactionOptions =
           await getCurrentUserRedactionOptions();
-        const onLog = async (stream: "stdout" | "stderr", chunk: string) => {
+        const appendIdentityRedactedLog = async (stream: "stdout" | "stderr", chunk: string) => {
         // SUP-8631: redactSecretTokens MUST sit OUTSIDE compactRunLogChunk —
         // it then runs on the 64KB-capped output rather than an unbounded raw
         // adapter chunk, and only after inline base64 image payloads have been
@@ -27833,6 +27866,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             },
           });
         };
+        const onLog = (stream: "stdout" | "stderr", chunk: string) =>
+          appendIdentityRedactedLog(stream, identityRedactor.chunk(stream, chunk));
         if (runScopedMentionedSkillKeys.length > 0) {
           await onLog(
             "stdout",
@@ -27950,6 +27985,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           }
         }
         const onAdapterMeta = async (meta: AdapterInvocationMeta) => {
+          meta = identityRedactor.redact(meta);
           if (meta.env && secretKeys.size > 0) {
             for (const key of secretKeys) {
               if (key in meta.env) meta.env[key] = "***REDACTED***";
@@ -27965,6 +28001,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         };
 
         const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
+          event = identityRedactor.redact(event);
           const eventType = event.eventType.trim();
           if (!eventType) return;
           await appendRunEvent(currentRun, {
@@ -28031,7 +28068,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             const savedFileInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
             const priorFileInput = Object.keys(savedFileInput).length ? savedFileInput : parseObject(parseObject(priorFileRun?.profile).nativeExecutionInput);
             const priorWorkingCopy = parseObject(parseObject(parseObject(priorFileInput.runtimeContext).instructions).workingCopy);
-            const warmFiles = nativeRuntimeResolution.kind === "native" && nativeRuntimeResolution.profile.backend === "codex_app_server" &&
+            const warmFiles = nativeRuntimeResolution.kind === "native" && (nativeRuntimeResolution.profile.backend === "codex_app_server" ||
+              (nativeRuntimeResolution.profile.backend === "acpx_runtime" && parseObject(agent.adapterConfig).acpxAgent === "cursor")) &&
               (executionTarget?.kind === "remote" && executionTarget.transport === "sandbox"
                 ? executionTarget.runnerLifecyclePolicy?.mode === "warm"
                 : parseObject(agent.adapterConfig).lifecycleMode === "warm");
@@ -28533,6 +28571,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
             const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
                   buildNativeExecutionInput({
+                    agentKeyId: agentIdentity?.keyId,
                     companyId: agent.companyId,
                     runId: run.id,
                     issue: nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef,
@@ -28612,6 +28651,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                             nativeRuntimeResolution.profile.backend,
                             agent.adapterConfig,
                             issueAssigneeOverrides?.adapterConfig,
+                            managedAiRuntime ? readNonEmptyString(resolvedConfig.model) ?? undefined : undefined,
                           )
                         : agent.adapterConfig,
                       managedProfile,
@@ -29132,6 +29172,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           adapterFinalizeOutcome = status;
         };
 
+        const usageRecorder = await createRunUsageRecorder(db, { companyId: run.companyId, runId: run.id, adapterType: agent.adapterType });
+        persistUsageCaptureFailure = usageRecorder.persistFailure;
         let adapterResult: AdapterExecutionResult;
         const runGoalControlRequestId = readNonEmptyString(
           context.goalControlRequestId,
@@ -29214,8 +29256,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             );
             const guardedDispatch =
               await dispatchResolvedInteractionContinuationWithAtomicGate(
-                (markDispatchStarted) =>
-                  executePaperclipNativeSession({
+                (markDispatchStarted) => {
+                  return executePaperclipNativeSession({
                     db,
                     execution: nativeExecution,
                     getFreshSessionHandoff: getNativeFreshSessionHandoff,
@@ -29272,11 +29314,14 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                       hasChanges: () => instructionCopies.hasChanges({ companyId: agent.companyId, runId: run.id, target: executionTarget }),
                       collectStopped: collectStoppedInstructions,
                     } : undefined,
+
+                    onUsage: async receipt => { await usageRecorder.capture(receipt); },
                     preparationSpans: nativeRunnerPreparationSpans,
                     // Bootstrap with executable/home discovery while keeping
                     // configured provider values and the server-selected
                     // workspace boundary authoritative.
                     managedGitHub: !useHostGitHub && githubSelection.configured,
+                    billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
                     managedAiCredentialIdentity: managedAiRuntime?.identity,
                     managedAiCredentialHome: managedAiRuntime ? String((managedAiRuntime.config.env as Record<string, unknown>).CODEX_HOME) : undefined,
                     runnerEnvironment: {
@@ -29285,6 +29330,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                         process.env,
                         executionWorkspace.cwd,
                       ),
+                      ...buildAgentIdentityEnv(agentIdentity),
                       ...(instructionCopy && isAgentDirectoryCopy(instructionCopy) ? { AGENT_HOME: instructionCopy.executionRoot } : {}),
                       ...(nativeMcpServer
                         ? {
@@ -29360,7 +29406,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                         }),
                       });
                     },
-                  }),
+                  });
+                },
               );
             if (!guardedDispatch.dispatched) return;
             nativeDispatchStarted = true;
@@ -29453,6 +29500,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                   legacyAdapterEntered = true;
                   return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
                     getFreshSessionHandoff,
+                    agentIdentity,
                     runId: run.id,
                     agent,
                     runtime: runtimeForAdapter,
@@ -29475,6 +29523,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                     onLog,
                     onMeta: onAdapterMeta,
                     onEvent: onAdapterEvent,
+                    onUsage: async receipt => { await usageRecorder.capture(receipt); },
                     onExecutionPhase: executionControl.phases.enter,
                     startupTraceContext: getStartupTraceContext(),
                     onRuntimeProgress: async (progress) => {
@@ -29543,7 +29592,23 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             if (!guardedDispatch.dispatched) return;
             adapterResult = await guardedDispatch.resultPromise;
           }
+          adapterResult = identityRedactor.redact(adapterResult);
+          for (const stream of ["stdout", "stderr"] as const) {
+            const tail = identityRedactor.finish(stream);
+            if (tail) await appendIdentityRedactedLog(stream, tail);
+          }
           if (instructionSave) adapterResult.resultJson = { ...adapterResult.resultJson, instructionSave };
+
+          if (parseObject(adapterResult.executionRecovery).providerWorkStarted !== false) {
+            const captured = await usageRecorder.complete(adapterResult);
+            adapterResult = { ...adapterResult, ...captured, usageComplete: captured.complete };
+          } else {
+            // Stop may already own the terminal result. Preserve its metadata
+            // while durably recording the proof needed to release admission.
+            await db.update(heartbeatRuns).set({ costAccountingPending: true,
+              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingProviderWorkStarted":false}'::jsonb`,
+            }).where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.costAccountedAt)));
+          }
           adapterResult = applyWorkspaceRestoreFailure(adapterResult);
           // A returned result can include a failed restore. Keep the workspace
           // barrier closed until required files have been restored.
@@ -29617,6 +29682,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             await completeWorkspace();
           }
         } catch (adapterErr) {
+          if (adapterErr instanceof NativeCancellationPendingRecoveryError) {
+            // Durable cancellation is settled by the outer recovery handler;
+            // it does not imply a failed workspace or a persisted run result.
+            throw adapterErr;
+          }
           if (adapterErr instanceof NativeWorkspaceFinalizationBusyError
             || adapterErr instanceof NativeWorkspaceFinalizationOwnershipLostError) {
             nativeWorkspaceFinalizeScheduled = true;
@@ -30012,64 +30082,67 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 ? "timed_out"
                 : "failed";
 
-        const cacheAdjustedCostUsd = resolveCacheAdjustedCostUsd(adapterResult);
-        const usageJson =
-          normalizedUsage ||
-          adapterResult.costUsd != null ||
-          cacheAdjustedCostUsd != null
-            ? ({
-                ...(normalizedUsage ?? {}),
-                ...(rawUsage
-                  ? {
-                      rawInputTokens: rawUsage.inputTokens,
-                      rawCachedInputTokens: rawUsage.cachedInputTokens,
-                      rawOutputTokens: rawUsage.outputTokens,
-                    }
-                  : {}),
-                ...(sessionUsageResolution.derivedFromSessionTotals
-                  ? { usageSource: "session_delta" }
-                  : adapterResult.usageBasis === "per_run"
-                    ? { usageSource: "per_run" }
-                    : {}),
-                ...((nextSessionState.displayId ??
-                nextSessionState.legacySessionId)
-                  ? {
-                      persistedSessionId:
-                        nextSessionState.displayId ??
-                        nextSessionState.legacySessionId,
-                    }
-                  : {}),
-                sessionReused:
-                  runtimeForAdapter.sessionId != null ||
-                  runtimeForAdapter.sessionDisplayId != null,
-                taskSessionReused: taskSessionForRun != null,
-                freshSession:
-                  runtimeForAdapter.sessionId == null &&
-                  runtimeForAdapter.sessionDisplayId == null,
-                sessionRotated: sessionCompaction.rotate,
-                sessionRotationReason: sessionCompaction.reason,
-                configFreshness: configFreshnessResultMetadata,
-                provider:
-                  readNonEmptyString(adapterResult.provider) ?? "unknown",
-                biller: resolveLedgerBiller(adapterResult),
-                model: readNonEmptyString(adapterResult.model) ?? "unknown",
-                ...(adapterResult.costUsd != null
-                  ? { costUsd: adapterResult.costUsd }
-                  : {}),
-                ...(cacheAdjustedCostUsd != null
-                  ? { cacheAdjustedCostUsd }
-                  : {}),
-                costStatus: resolveLedgerCostStatus({
-                  costUsd: cacheAdjustedCostUsd,
-                  inputTokens: normalizedUsage?.inputTokens ?? 0,
-                  cachedInputTokens: normalizedUsage?.cachedInputTokens ?? 0,
-                  outputTokens: normalizedUsage?.outputTokens ?? 0,
-                }),
-                billingType: normalizeLedgerBillingType(
-                  adapterResult.billingType,
-                ),
-              } as Record<string, unknown>)
-            : null;
+        const cacheAdjustedCostUsd = adapterResult.costUsdExact != null && adapterResult.cacheAdjustedCostUsd == null
+          ? null : resolveCacheAdjustedCostUsd(adapterResult);
+        const usageJson: Record<string, unknown> = {
+          accountingReceiptReady: adapterResult.usageComplete !== false,
+          costUsdExact: adapterResult.costUsdExact ?? null,
+          providerRequestId: adapterResult.providerRequestId ?? null,
+          ...(normalizedUsage ?? {}),
+          ...(adapterResult.usageByModel ? { usageByModel: adapterResult.usageByModel } : {}),
+          ...(rawUsage
+            ? {
+                rawInputTokens: rawUsage.inputTokens,
+                rawInputIncludesCached: false,
+                rawCachedInputTokens: rawUsage.cachedInputTokens,
+                rawOutputTokens: rawUsage.outputTokens,
+              }
+            : {}),
+          ...(sessionUsageResolution.derivedFromSessionTotals
+            ? { usageSource: "session_delta" }
+            : adapterResult.usageBasis === "per_run"
+              ? { usageSource: "per_run" }
+              : {}),
+          ...((nextSessionState.displayId ??
+          nextSessionState.legacySessionId)
+            ? {
+                persistedSessionId:
+                  nextSessionState.displayId ??
+                  nextSessionState.legacySessionId,
+              }
+            : {}),
+          sessionReused:
+            runtimeForAdapter.sessionId != null ||
+            runtimeForAdapter.sessionDisplayId != null,
+          taskSessionReused: taskSessionForRun != null,
+          freshSession:
+            runtimeForAdapter.sessionId == null &&
+            runtimeForAdapter.sessionDisplayId == null,
+          sessionRotated: sessionCompaction.rotate,
+          sessionRotationReason: sessionCompaction.reason,
+          configFreshness: configFreshnessResultMetadata,
+          provider:
+            readNonEmptyString(adapterResult.provider) ?? "unknown",
+          biller: resolveLedgerBiller(adapterResult),
+          model: readNonEmptyString(adapterResult.model) ?? "unknown",
+          ...(adapterResult.costUsd != null
+            ? { costUsd: adapterResult.costUsd }
+            : {}),
+          ...(cacheAdjustedCostUsd != null
+            ? { cacheAdjustedCostUsd }
+            : {}),
+          pricingProvenance: adapterResult.pricingProvenance,
+          costStatus: adapterResult.costStatus ?? resolveLedgerCostStatus({
+            costUsd: cacheAdjustedCostUsd ?? (adapterResult.costUsdExact != null ? Number(adapterResult.costUsdExact) : null),
+            billingType: normalizeLedgerBillingType(adapterResult.billingType),
+            inputTokens: normalizedUsage?.inputTokens ?? 0,
+            cachedInputTokens: normalizedUsage?.cachedInputTokens ?? 0,
+            outputTokens: normalizedUsage?.outputTokens ?? 0,
+          }),
+          billingType: normalizeLedgerBillingType(
+            adapterResult.billingType,
+          ),
+        };
 
         const persistedResultJson = cancellationResultJson(latestRun ?? run, outcome, mergeHeartbeatRunResultJson(
           mergeRunStopMetadataForAgent(agent, outcome, {
@@ -30093,13 +30166,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           adapterResult.summary ?? null,
         ), runErrorCode, runErrorMessage);
 
+        const ledgerScope = runLedgerScope;
         const finalRunPatch: Partial<typeof heartbeatRuns.$inferInsert> = {
+          // Accounting must acknowledge even a proven pre-provider failure:
+          // that transaction releases the reservation without creating a charge.
+          costAccountingPending: true,
           finishedAt: new Date(),
           error: runErrorMessage,
           errorCode: runErrorCode,
           exitCode: adapterResult.exitCode,
           signal: adapterResult.signal,
-          usageJson,
+          usageJson: { ...usageJson, ledgerScope },
           resultJson: persistedResultJson,
           sessionIdAfter:
             nextSessionState.displayId ?? nextSessionState.legacySessionId,
@@ -30137,6 +30214,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               .set({
                 ...finalRunPatch,
                 resultJson: cancellationResultJson(persistedRunWrite.run, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage),
+
+                usageJson: { ...parseObject(persistedRunWrite.run.usageJson), ...parseObject(finalRunPatch.usageJson) },
                 finishedAt:
                   persistedRunWrite.run.finishedAt ?? finalRunPatch.finishedAt,
                 updatedAt: new Date(),
@@ -30151,6 +30230,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               .then((rows) => rows[0] ?? null);
           }
           if (!persistedRun) {
+            await accountRunCost(db, run.id, budgetHooks).catch((err) => {
+              logger.error({ err, runId: run.id }, "Late run accounting queued for recovery");
+            });
             logger.info(
               {
                 runId: run.id,
@@ -30163,6 +30245,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           }
         }
         if (persistedRun) {
+          // Accounting recovery is independent of workspace or issue finalization.
+          await accountRunCost(db, persistedRun.id, budgetHooks).catch((err) => {
+            logger.error({ err, runId: run.id }, "Run accounting queued for recovery");
+          });
           persistedRun =
             (await classifyAndPersistRunLiveness(
               persistedRun,
@@ -30539,6 +30625,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
         });
       } catch (err) {
+        await persistUsageCaptureFailure?.();
         if (err instanceof NativeControllerDetachedForRestartError) {
           nativeSessionResumeScheduled = true;
           return;
@@ -30661,7 +30748,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         // child. Let the cancellation write settle before attempting failure.
         await processRunCancellationSettlements.get(run.id)?.settled;
         const message = redactCurrentUserText(
-          err instanceof Error ? err.message : "Unknown adapter failure",
+          identityRedactor.redact(err instanceof Error ? err.message : "Unknown adapter failure"),
           await getCurrentUserRedactionOptions(),
         );
         const workspaceValidationFailure = isWorkspaceValidationFailure(err)
@@ -30704,7 +30791,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           recordedResponsibleUserDenialCode ??
           nativeTerminalFailureCode ??
           "adapter_failed";
-        logger.error({ err, runId }, "heartbeat execution failed");
+        logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId }, "heartbeat execution failed");
 
         let logSummary: {
           bytes: number | null;
@@ -30934,9 +31021,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 .catch(() => null)
             : null;
         const message = redactCurrentUserText(
-          outerErr instanceof Error
+          identityRedactor.redact(outerErr instanceof Error
             ? outerErr.message
-            : "Unknown setup failure",
+            : "Unknown setup failure"),
           await getCurrentUserRedactionOptions(),
             ) +
             issueAttributionSuffix(setupFailureIssueId, setupFailureIssueIdentifier);
@@ -30990,7 +31077,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           nonRetryablePreflightCode ??
           "setup_failed";
         logger.error(
-          { err: outerErr, runId, ...issueAttributionLogFields(setupFailureIssueId, setupFailureIssueIdentifier) },
+          { err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr), stack: outerErr instanceof Error ? outerErr.stack : undefined }), runId, ...issueAttributionLogFields(setupFailureIssueId, setupFailureIssueIdentifier) },
           "heartbeat execution setup failed",
         );
         const setupFailureAgent = await getAgent(run.agentId).catch(() => null);
@@ -36189,7 +36276,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     return { scanned: candidates.length, dispatched, recovered, deferred };
   }
 
-  async function listProjectScopedRunIds(companyId: string, projectId: string) {
+  async function listProjectScopedRunIds(companyId: string, projectId: string, createdBefore?: Date) {
     const runIssueId = sql<
       string | null
     >`${heartbeatRuns.contextSnapshot} ->> 'issueId'`;
@@ -36210,6 +36297,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
+          createdBefore ? lt(heartbeatRuns.createdAt, createdBefore) : undefined,
           inArray(heartbeatRuns.status, [
             ...CANCELLABLE_HEARTBEAT_RUN_STATUSES,
           ]),
@@ -36223,6 +36311,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   async function listProjectScopedWakeupIds(
     companyId: string,
     projectId: string,
+    database: Db = db,
   ) {
     const wakeIssueId = sql<
       string | null
@@ -36231,7 +36320,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       string | null
     >`coalesce(${agentWakeupRequests.payload} ->> 'projectId', ${issues.projectId}::text)`;
 
-    const rows = await db
+    const rows = await database
       .selectDistinctOn([agentWakeupRequests.id], {
         id: agentWakeupRequests.id,
       })
@@ -36261,63 +36350,75 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   async function cancelPendingWakeupsForBudgetScope(
     scope: BudgetEnforcementScope,
   ) {
-    const now = new Date();
-    let wakeupIds: string[] = [];
+    return withCurrentBudgetEnforcement(db, scope, async (tx) => {
+      const now = new Date();
+      let wakeupIds: string[] = [];
 
-    if (scope.scopeType === "company") {
-      wakeupIds = await db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, scope.companyId),
-            inArray(agentWakeupRequests.status, [
-              "queued",
-              "deferred_issue_execution",
-            ]),
-            sql`${agentWakeupRequests.runId} is null`,
-          ),
-        )
-        .then((rows) => rows.map((row) => row.id));
-    } else if (scope.scopeType === "agent") {
-      wakeupIds = await db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, scope.companyId),
-            eq(agentWakeupRequests.agentId, scope.scopeId),
-            inArray(agentWakeupRequests.status, [
-              "queued",
-              "deferred_issue_execution",
-            ]),
-            sql`${agentWakeupRequests.runId} is null`,
-          ),
-        )
-        .then((rows) => rows.map((row) => row.id));
-    } else {
-      wakeupIds = await listProjectScopedWakeupIds(
-        scope.companyId,
-        scope.scopeId,
-      );
-    }
+      if (scope.scopeType === "company") {
+        wakeupIds = await tx
+          .select({ id: agentWakeupRequests.id })
+          .from(agentWakeupRequests)
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, scope.companyId),
+              inArray(agentWakeupRequests.status, [
+                "queued",
+                "deferred_issue_execution",
+              ]),
+              sql`${agentWakeupRequests.runId} is null`,
+            ),
+          )
+          .then((rows) => rows.map((row) => row.id));
+      } else if (scope.scopeType === "agent") {
+        wakeupIds = await tx
+          .select({ id: agentWakeupRequests.id })
+          .from(agentWakeupRequests)
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, scope.companyId),
+              eq(agentWakeupRequests.agentId, scope.scopeId),
+              inArray(agentWakeupRequests.status, [
+                "queued",
+                "deferred_issue_execution",
+              ]),
+              sql`${agentWakeupRequests.runId} is null`,
+            ),
+          )
+          .then((rows) => rows.map((row) => row.id));
+      } else {
+        wakeupIds = await listProjectScopedWakeupIds(
+          scope.companyId,
+          scope.scopeId,
+          tx,
+        );
+      }
 
-    if (wakeupIds.length === 0) return 0;
+      if (wakeupIds.length === 0) return 0;
 
-    await db
-      .update(agentWakeupRequests)
-      .set({
-        status: "cancelled",
-        finishedAt: now,
-        error: "Cancelled due to budget pause",
-        updatedAt: now,
-      })
-      .where(inArray(agentWakeupRequests.id, wakeupIds));
+      await tx
+        .update(agentWakeupRequests)
+        .set({
+          status: "cancelled",
+          finishedAt: now,
+          error: "Cancelled due to budget pause",
+          updatedAt: now,
+        })
+        .where(and(
+          inArray(agentWakeupRequests.id, wakeupIds),
+          inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+          isNull(agentWakeupRequests.runId),
+          scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
+        ));
 
-    return wakeupIds.length;
+      return wakeupIds.length;
+    });
   }
 
   type CancelRunOptions = {
+    budgetEnforcement?: BudgetEnforcementScope;
+    /** Optional board request identity, atomically reserved for native Stop. */
+    cancellationRequestId?: string;
+    cancellationRequestedByUserId?: string | null;
     errorCode?: string;
     resultJson?: Record<string, unknown>;
     eventMessage?: string;
@@ -36346,20 +36447,27 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   ) {
     let run = await getRun(runId);
     if (!run) throw notFound("Heartbeat run not found");
+    if (options.cancellationRequestId) {
+      run = await claimCancellationRequest(db, runId, run.companyId, options.cancellationRequestId, options.cancellationRequestedByUserId ?? null);
+    }
+    // The caller claim checked retry eligibility under both durable row locks.
+    // This is only a cancellation candidate: dispatch rechecks the coordinator
+    // under lock, and the final CAS requires its own unchanged acknowledged
+    // retry fence. Re-reading only retryable_failure here would strand replay.
     const pendingNativeRetry =
-      run.runtimeMode === "native" && run.status === "failed"
-        ? await db
-            .select({ runId: nativeRunFinalizations.runId })
-            .from(nativeRunFinalizations)
-            .where(
-              and(
-                eq(nativeRunFinalizations.runId, run.id),
-                eq(nativeRunFinalizations.companyId, run.companyId),
-                eq(nativeRunFinalizations.phase, "retryable_failure"),
-              ),
-            )
-            .then((rows) => rows.length > 0)
-        : false;
+      run.runtimeMode === "native" && run.status === "failed" && (
+        Boolean(options.cancellationRequestId) || await db
+          .select({ runId: nativeRunFinalizations.runId })
+          .from(nativeRunFinalizations)
+          .where(
+            and(
+              eq(nativeRunFinalizations.runId, run.id),
+              eq(nativeRunFinalizations.companyId, run.companyId),
+              eq(nativeRunFinalizations.phase, "retryable_failure"),
+            ),
+          )
+          .then((rows) => rows.length > 0)
+      );
     if (
       !pendingNativeRetry &&
       !CANCELLABLE_HEARTBEAT_RUN_STATUSES.includes(
@@ -36392,25 +36500,40 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     // Established legacy processes must still be stopped if the database is
     // unavailable. Only native or not-yet-dispatched preparation needs this
     // additional durable fence before its existing cancellation path.
-    if (run.runtimeMode === "native" || (!run.runtimeModeResolvedAt && !running && !control)) {
-      const [fenced] = await db.update(heartbeatRuns).set({
-        // Record handoff intent before native cancellation can finalize and release
-        // the run. Only its audited stop acknowledgement suppresses recovery.
-        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
-          ${JSON.stringify(options.errorCode === "issue_reassigned" && options.resultJson?.reassignmentStopConfirmed === true
-            ? { reassignmentStopRequested: true } : {})}::jsonb ||
-          ${JSON.stringify({ cancellation })}::jsonb ||
-          jsonb_build_object('startupCancellation', jsonb_build_object(
-            'requestedAt', ${new Date().toISOString()}::text,
-            'beforeNativeSelection', ${heartbeatRuns.runtimeMode} = 'legacy'
-              and ${heartbeatRuns.runtimeModeResolvedAt} is null
-              and ${heartbeatRuns.executionStage} = 'preparing'
-              and coalesce(${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType' = 'paperclip_runner', false)
-          ))`,
-      }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
-        pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
-      ))).returning();
-      if (!fenced) return getRun(runId);
+    if (options.budgetEnforcement || (!options.cancellationRequestId && (run.runtimeMode === "native" || (!run.runtimeModeResolvedAt && !running && !control)))) {
+      const fence = async (tx: Db) => {
+        const [fenced] = await tx.update(heartbeatRuns).set({
+          // Record handoff intent before native cancellation can finalize and release
+          // the run. Only its audited stop acknowledgement suppresses recovery.
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+            ${JSON.stringify(options.errorCode === "issue_reassigned" && options.resultJson?.reassignmentStopConfirmed === true
+              ? { reassignmentStopRequested: true } : {})}::jsonb ||
+            ${JSON.stringify({ cancellation })}::jsonb ||
+            jsonb_build_object('startupCancellation', jsonb_build_object(
+              'requestedAt', ${new Date().toISOString()}::text,
+              'beforeNativeSelection', ${heartbeatRuns.runtimeMode} = 'legacy'
+                and ${heartbeatRuns.runtimeModeResolvedAt} is null
+                and ${heartbeatRuns.executionStage} = 'preparing'
+                and coalesce(${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType' = 'paperclip_runner', false)
+            ))`,
+        }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
+          pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
+        ))).returning();
+        return fenced ?? null;
+      };
+      let fenced: typeof run | null;
+      try {
+        fenced = options.budgetEnforcement
+          ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
+          : await fence(db);
+      } catch (error) {
+        stopOwnership?.release();
+        throw error;
+      }
+      if (!fenced) {
+        stopOwnership?.release();
+        return getRun(runId);
+      }
       run = fenced;
     }
     const resultJson = { ...(agent
@@ -36482,6 +36605,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               runId: run.id,
               reason,
               runtimeMode: run.runtimeMode,
+              ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
             });
             if (running) {
               await terminateHeartbeatRunProcess({
@@ -36584,6 +36708,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                   }
                 : {}),
             },
+            undefined,
+            pendingNativeRetry ? nativeRetryCancellationCommitCondition(persistedCancellationResult) : undefined,
           );
         } catch (error) {
           if (processCancellationSettlement) {
@@ -36831,35 +36957,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   }
 
   async function cancelBudgetScopeWork(scope: BudgetEnforcementScope) {
-    if (scope.scopeType === "agent") {
-      await cancelActiveForAgentInternal(
-        scope.scopeId,
-        "Cancelled due to budget pause",
-      );
-      await cancelPendingWakeupsForBudgetScope(scope);
-      return;
-    }
-
-    const runIds =
-      scope.scopeType === "company"
-        ? await db
-            .select({ id: heartbeatRuns.id })
-            .from(heartbeatRuns)
-            .where(
-              and(
-                eq(heartbeatRuns.companyId, scope.companyId),
-                inArray(heartbeatRuns.status, [
-                  ...CANCELLABLE_HEARTBEAT_RUN_STATUSES,
-                ]),
-              ),
-            )
-            .then((rows) => rows.map((row) => row.id))
-        : await listProjectScopedRunIds(scope.companyId, scope.scopeId);
-
-    for (const runId of runIds) {
-      await cancelRunInternal(runId, "Cancelled due to budget pause");
-    }
-
+    const runIds = scope.scopeType === "project"
+      ? await listProjectScopedRunIds(scope.companyId, scope.scopeId, scope.createdBefore)
+      : await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, scope.companyId),
+        scope.scopeType === "agent" ? eq(heartbeatRuns.agentId, scope.scopeId) : undefined,
+        scope.createdBefore ? lt(heartbeatRuns.createdAt, scope.createdBefore) : undefined,
+        inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]),
+      )).then((rows) => rows.map((row) => row.id));
+    for (const runId of runIds) await cancelRunInternal(runId, "Cancelled due to budget pause", { budgetEnforcement: scope });
     await cancelPendingWakeupsForBudgetScope(scope);
   }
 
@@ -37255,6 +37361,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     scanTerminableSilentActiveRuns,
 
     reconcileTaskWatchdogs,
+    reconcileCostAccounting: createCostAccountingReconciler(db, budgetHooks),
 
     detectStaleIssueMonitors,
 

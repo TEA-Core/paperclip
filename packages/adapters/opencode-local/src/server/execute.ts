@@ -1,4 +1,5 @@
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
+import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -63,6 +64,7 @@ import {
   resolveLegacyPaperclipDesiredSkillNames,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  createOpenCodeJsonlParser,
   describeIncompleteOpenCodeStream,
   isOpenCodeTerminalBillingError,
   isOpenCodeTransientStatementError,
@@ -350,7 +352,7 @@ function parseModelProvider(model: string | null): string | null {
 }
 
 function resolveOpenCodeBiller(env: Record<string, string>, provider: string | null): string {
-  return inferOpenAiCompatibleBiller(env, null) ?? provider ?? "unknown";
+  return provider === "openai" ? inferOpenAiCompatibleBiller(env, "openai") ?? "unknown" : provider ?? "unknown";
 }
 
 const REMOTE_OPENCODE_MODELS_PROBE_DEFAULT_TIMEOUT_SEC = 20;
@@ -861,7 +863,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const envConfig = parseObject(config.env);
   const env: Record<string, string> = {
-    ...buildPaperclipEnv(agent),
+    ...buildPaperclipEnv(agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
   };
   env.PAPERCLIP_RUN_ID = runId;
@@ -1520,13 +1522,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       let terminalBillingErrorDetected: string | null = null;
+      const consumeAccounting = createOpenCodeJsonlParser();
+      let hasAccounting = false;
+      const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage ?? (async () => {}), stdout => {
+        hasAccounting = true;
+        const parsed = consumeAccounting(stdout);
+        const provider = parseModelProvider(model || null);
+        return { usage: parsed.usageReported ? parsed.usage : undefined, costUsd: parsed.costUsd,
+          costStatus: parsed.usageComplete || parsed.costUsd != null ? undefined : "unpriced",
+          usageBasis: "per_run", provider, biller: resolveOpenCodeBiller(runtimeEnv, provider), billingType: "unknown", model, complete: false };
+      });
       // Assigned just below; the log interceptor closes over it so the guard
       // learns which opencode session this run writes to as soon as the first
       // JSONL line lands, which is what lets it tell its own growth from a
       // sibling run's on the same per-agent database (SUP-11280).
       let databaseGuard: OpenCodeDatabaseGrowthGuard | null = null;
       const earlyAbortOnLog: typeof onLog = async (stream, chunk) => {
-        await onLog(stream, chunk);
+        await accountingLog(stream, chunk);
         if (stream === "stdout" && databaseGuard) {
           databaseGuard.noteSessionId(readOpenCodeSessionIdFromChunk(chunk));
         }
@@ -1608,11 +1620,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               runLogTail: paperclipBridge?.runLogTail,
               settleRunDisposition: paperclipBridge?.settleRunDisposition,
             });
-        return {
-          proc,
-          rawStderr: proc.stderr,
-          parsed: parseOpenCodeJsonl(proc.stdout),
-        };
+        // Parse any unterminated final record before deciding whether its usage
+        // is complete. A clean exit alone cannot turn absent counters into zero.
+        await accountingLog.flush();
+        const retainedAccounting = consumeAccounting("");
+        await accountingLog.flush({ complete: proc.exitCode === 0 && !proc.timedOut && !proc.signal
+          && (retainedAccounting.usageComplete || retainedAccounting.costUsd != null) });
+        // Display output is capped by the process transport. Keep accounting
+        // from the full stream, including when no checkpoint callback is installed.
+        const parsed = parseOpenCodeJsonl(proc.stdout);
+        if (hasAccounting) {
+          const retained = consumeAccounting("");
+          parsed.usage = retained.usage;
+          parsed.usageReported = retained.usageReported;
+          parsed.usageComplete = retained.usageComplete;
+          parsed.costUsd = retained.costUsd;
+        }
+        return { proc, rawStderr: proc.stderr, parsed };
       } finally {
         databaseGuard?.stop();
       }
@@ -1667,11 +1691,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           timedOut: false,
           finishReason: attempt.parsed.finalStepReason,
           errorMessage: `Terminal provider billing/usage error: ${terminalBillingError}`,
-          usage: {
-            inputTokens: attempt.parsed.usage.inputTokens,
-            outputTokens: attempt.parsed.usage.outputTokens,
-            cachedInputTokens: attempt.parsed.usage.cachedInputTokens,
-          },
+          usageComplete: false,
+          usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
+          usageBasis: "per_run",
           sessionId: attempt.parsed.sessionId ?? runtimeSessionId ?? runtime.sessionId ?? null,
           sessionParams: null,
           sessionDisplayId: attempt.parsed.sessionId ?? runtimeSessionId ?? runtime.sessionId ?? null,
@@ -1680,6 +1702,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           model: billingModelId,
           billingType: "unknown",
           costUsd: attempt.parsed.costUsd,
+          costStatus: attempt.parsed.usageComplete || attempt.parsed.costUsd != null ? undefined : "unpriced",
           resultJson: {
             stdout: attempt.proc.stdout,
             stderr: attempt.proc.stderr,
@@ -1732,15 +1755,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               : {}),
           },
           finishReason: attempt.parsed.finalStepReason,
-          usage: {
-            inputTokens: attempt.parsed.usage.inputTokens,
-            outputTokens: attempt.parsed.usage.outputTokens,
-            cachedInputTokens: attempt.parsed.usage.cachedInputTokens,
-          },
+          usageComplete: false,
+          usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
+          usageBasis: "per_run",
           sessionId: resolvedSessionId,
           sessionParams: resolvedSessionParams,
           sessionDisplayId: resolvedSessionId,
+          provider: parseModelProvider(model || null),
+          biller: resolveOpenCodeBiller(runtimeEnv, parseModelProvider(model || null)),
+          model,
+          billingType: "unknown",
           costUsd: attempt.parsed.costUsd,
+          costStatus: attempt.parsed.usageComplete || attempt.parsed.costUsd != null ? undefined : "unpriced",
           clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),
         };
         await emitAdapterFailureLog(result);
@@ -1792,16 +1818,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         signal: attempt.proc.signal,
         timedOut: false,
         finishReason: attempt.parsed.finalStepReason,
+        usageComplete: attempt.proc.exitCode === 0 && !attempt.proc.signal
+          && (attempt.parsed.usageComplete || attempt.parsed.costUsd != null),
+        usageBasis: "per_run",
         errorMessage:
           errorMessageOverride ??
           ((synthesizedExitCode ?? 0) === 0 ? null : stripAnsi(fallbackErrorMessage)),
         errorCode: errorCode ?? classifiedErrorCode ?? attempt.proc.errorCode ?? null,
         errorMeta: Object.keys(errorMeta).length > 0 ? errorMeta : undefined,
-        usage: {
-          inputTokens: attempt.parsed.usage.inputTokens,
-          outputTokens: attempt.parsed.usage.outputTokens,
-          cachedInputTokens: attempt.parsed.usage.cachedInputTokens,
-        },
+        usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
@@ -1810,6 +1835,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         model: modelId,
         billingType: "unknown",
         costUsd: attempt.parsed.costUsd,
+        costStatus: attempt.parsed.usageComplete || attempt.parsed.costUsd != null ? undefined : "unpriced",
         resultJson: {
           stdout: attempt.proc.stdout,
           stderr: attempt.proc.stderr,

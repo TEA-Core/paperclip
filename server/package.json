@@ -35,7 +35,7 @@
     "dev": "tsx src/index.ts",
     "dev:watch": "cross-env PAPERCLIP_MIGRATION_PROMPT=never PAPERCLIP_MIGRATION_AUTO_APPLY=true tsx ./scripts/dev-watch.ts",
     "prepare:ui-dist": "bash ../scripts/prepare-server-ui-dist.sh",
-    "build": "pnpm run prepare:runner-vendor && node scripts/verify-runner-vendor-dependencies.mjs && tsc && mkdir -p dist/onboarding-assets dist/built-ins dist/services/scripts dist/vendor/paperclip-runner dist/scripts && cp -R src/onboarding-assets/. dist/onboarding-assets/ && cp -R src/built-ins/. dist/built-ins/ && cp -R src/services/scripts/. dist/services/scripts/ && cp -R ../packages/paperclip-runner/dist/. dist/vendor/paperclip-runner/ && test -f ../scripts/paperclip-github-credential-helper.sh && cp ../scripts/paperclip-github-credential-helper.sh dist/scripts/ && chmod +x dist/scripts/paperclip-github-credential-helper.sh && test -f dist/scripts/paperclip-github-credential-helper.sh && test -f ../scripts/paperclip-gh-wrapper.sh && cp ../scripts/paperclip-gh-wrapper.sh dist/scripts/ && chmod +x dist/scripts/paperclip-gh-wrapper.sh && test -f dist/scripts/paperclip-gh-wrapper.sh && node scripts/write-build-stamp.mjs",
+    "build": "pnpm run prepare:runner-vendor && node scripts/verify-runner-vendor-dependencies.mjs && tsc && mkdir -p dist/onboarding-assets dist/built-ins dist/services/scripts dist/vendor/paperclip-runner dist/scripts && cp -R src/onboarding-assets/. dist/onboarding-assets/ && cp -R src/built-ins/. dist/built-ins/ && cp -R src/services/scripts/. dist/services/scripts/ && cp -Rf ../packages/paperclip-runner/dist/. dist/vendor/paperclip-runner/ && test -f ../scripts/paperclip-github-credential-helper.sh && cp ../scripts/paperclip-github-credential-helper.sh dist/scripts/ && chmod +x dist/scripts/paperclip-github-credential-helper.sh && test -f dist/scripts/paperclip-github-credential-helper.sh && test -f ../scripts/paperclip-gh-wrapper.sh && cp ../scripts/paperclip-gh-wrapper.sh dist/scripts/ && chmod +x dist/scripts/paperclip-gh-wrapper.sh && test -f dist/scripts/paperclip-gh-wrapper.sh && node scripts/write-build-stamp.mjs",
     "prepack": "pnpm run prepare:ui-dist && pnpm run build",
     "postpack": "rm -rf ui-dist",
     "clean": "rm -rf dist",
@@ -127,7 +127,7 @@
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.2.2",
-    "vitest": "^4.1.11"
+    "vitest": "^5.0.3"
   },
   "peerDependencies": {
     "@opentelemetry/auto-instrumentations-node": "0.79.0",

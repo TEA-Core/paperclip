@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import path, { resolve } from "node:path";
 import { resolveSecretsMasterKeyFilePath } from "../home-paths.js";
@@ -180,7 +180,7 @@ function decodeMasterKey(raw: string): Buffer | null {
   return null;
 }
 
-function loadOrCreateMasterKey(): Buffer {
+function loadOrCreateMasterKey(allowCreate = true): Buffer {
   const envKeyRaw = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
   const keyPath = resolveMasterKeyFilePath();
   enforceKeyPathIsolation(keyPath);
@@ -228,6 +228,7 @@ function loadOrCreateMasterKey(): Buffer {
     return decoded;
   }
 
+  if (!allowCreate) throw new Error(`Secrets master key file is missing: ${keyPath}`);
   if (process.env.PAPERCLIP_SECRETS_ALLOW_KEY_GENERATION !== "1") {
     throw badRequest(
       `No secrets master key found at ${keyPath} and PAPERCLIP_SECRETS_ALLOW_KEY_GENERATION is not set to "1". ` +
@@ -236,17 +237,23 @@ function loadOrCreateMasterKey(): Buffer {
         `or set PAPERCLIP_SECRETS_ALLOW_KEY_GENERATION=1 to allow one-time key generation.`,
     );
   }
-
   const dir = path.dirname(keyPath);
   mkdirSync(dir, { recursive: true });
   const generated = randomBytes(32);
-  writeFileSync(keyPath, generated.toString("base64"), { encoding: "utf8", mode: 0o600 });
+  const temporaryPath = `${keyPath}.${process.pid}.${randomBytes(12).toString("hex")}.tmp`;
+  writeFileSync(temporaryPath, generated.toString("base64"), { encoding: "utf8", mode: 0o600, flag: "wx" });
   try {
-    chmodSync(keyPath, 0o600);
-  } catch {
-    // best effort
+    // A hard link publishes a complete file without overwriting a competitor's
+    // key. Opening the destination with wx would expose an empty/partial file.
+    try {
+      linkSync(temporaryPath, keyPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+  } finally {
+    unlinkSync(temporaryPath);
   }
-  return generated;
+  return loadOrCreateMasterKey(false);
 }
 
 function enforceKeyFilePermissionsBestEffort(keyPath: string) {
@@ -490,7 +497,7 @@ export const localEncryptedProvider: SecretProviderModule = {
     throw badRequest("local_encrypted does not support external reference secrets");
   },
   async resolveVersion(input) {
-    const masterKey = loadOrCreateMasterKey();
+    const masterKey = loadOrCreateMasterKey(false);
     return decryptValue(masterKey, asLocalEncryptedMaterial(input.material));
   },
   async deleteOrArchive() {
