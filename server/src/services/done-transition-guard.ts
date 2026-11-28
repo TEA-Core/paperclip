@@ -1068,6 +1068,38 @@ async function carrierDeliveryHead(ctx: IssueRepoContext, parsed: CitedCommitRep
 }
 
 /**
+ * The merge queue squash-merges, so a delivered PR's branch always stays ahead of
+ * the base by its original commits. When one of the card's linked PRs is verified
+ * MERGED live (same repo, merge commit on the card's base, PR head equal to the
+ * branch head, PR is the card's own delivery) those commits are delivered via the
+ * squash. Returns the verified PR number, or null when none verifies, including
+ * when GitHub is unreachable: callers then keep their refusal.
+ */
+async function verifyLinkedMergedPrDelivery(
+  db: Db,
+  issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+  linkedPrs: LinkedPullRequest[],
+  resolveHead: () => Promise<LandingHeadProof | null>,
+): Promise<{ pullRequestNumber: number; head: LandingHeadProof } | null> {
+  const candidates = linkedPrs.filter((pr) => pr.cachedState !== "open" && !pr.draft);
+  if (candidates.length === 0) return null;
+  const head = await resolveHead();
+  if (!head) return null;
+  for (const pr of candidates) {
+    try {
+      const verified = await verifyBoardLandingProof(db, issue, {
+        owner: pr.owner,
+        repo: pr.repo,
+        pullRequestNumber: pr.number,
+        headSha: head.head,
+      });
+      if (verified.ok) return { pullRequestNumber: verified.proof.pullRequestNumber, head };
+    } catch { /* An unmeasured proof is not a proof. */ }
+  }
+  return null;
+}
+
+/**
  * Result of probing a branch for a merged pull request. The boolean is the
  * guard's original decision; the number/repository are the merged PR's identity
  * so a caller (the WS-ARCHIVE T4 branch-to-merged-PR reconciler) can record a
@@ -7706,6 +7738,32 @@ async function evaluateDoneTransitionGuardCore(
         repo: parsed.repo,
         skipped: false,
         skipReason: appendSkipReason(prSkipReason, foreignToken),
+      };
+    }
+
+    // The fold merge queue squash-merges: a merged PR's branch stays ahead of the
+    // base by its original commits, and the PR body carries no card identifier, so
+    // neither probe above sees the delivery. A live-verified merged linked PR whose
+    // head is this branch's head is that delivery.
+    const linkedMergedPr = await verifyLinkedMergedPrDelivery(
+      db, issue, resolvedPrs, () => carrierDeliveryHead(ctx, parsed, token),
+    );
+    if (linkedMergedPr !== null) {
+      return {
+        allowed: true,
+        landingVerified: true,
+        landingProof: linkedMergedPr.head,
+        reason:
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch), ` +
+          `but its head is the verified merged linked PR ${parsed.owner}/${parsed.repo}#${linkedMergedPr.pullRequestNumber}, ` +
+          "so its commits were delivered by the squash merge; transition allowed",
+        aheadBy,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        skipped: false,
+        skipReason: appendSkipReason(prSkipReason, `${foreignToken}:squash_merged_linked_pr:${linkedMergedPr.pullRequestNumber}`),
       };
     }
 

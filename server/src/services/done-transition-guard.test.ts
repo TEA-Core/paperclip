@@ -365,6 +365,13 @@ vi.mock("./merge-arming.js", async (importOriginal) => {
   };
 });
 
+const mockVerifyBoardLandingProof = vi.hoisted(() => vi.fn());
+vi.mock("./board-landing-proof.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./board-landing-proof.js")>();
+  mockVerifyBoardLandingProof.mockImplementation(actual.verifyBoardLandingProof);
+  return { ...actual, verifyBoardLandingProof: mockVerifyBoardLandingProof };
+});
+
 // SUP-24429 test seam: route tests inject a failure into one issue-service
 // addComment call. The default delegates to the real implementation.
 type AddCommentFn = (...args: unknown[]) => Promise<unknown>;
@@ -4621,6 +4628,105 @@ describe("evaluateDoneTransitionGuard", () => {
           }),
         }),
       );
+    });
+
+    describe("squash-merged linked PR delivery", () => {
+      // The fold merge queue squash-merges, so the branch of a merged PR stays
+      // ahead of the base by its original commits, and the PR body carries no
+      // card identifier (no attributable commit, no identifier-matching PR).
+      const branchHead = "a".repeat(40);
+      const linkedPr = (overrides: Record<string, unknown> = {}) => ({
+        id: "pr-1255", owner: "TEA-Core", repo: "paperclip", number: 1255, nodeId: null,
+        headRefName: foreignBranch, displayName: "TEA-Core/paperclip#1255", cachedState: "closed",
+        lastErrorCode: null, draft: false, merged: true, ...overrides,
+      });
+      const verified = {
+        ok: true as const,
+        proof: { pullRequestNumber: 1255, mergeCommitSha: "b".repeat(40), headSha: branchHead },
+      };
+
+      beforeEach(() => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+        });
+        mockExecFile.mockImplementation(
+          (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+            if (args.includes("show-ref")) cb(null, `${branchHead}\n`);
+            else if (args.includes("status")) cb(null, " M server/src/x.ts");
+            else cb(null, args.includes("--grep") ? "0" : "5");
+          },
+        );
+        ghFetchMock.mockImplementation(async (url: string) => {
+          if (url.includes("/compare/")) {
+            return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+          }
+          if (url.includes("/search/issues")) {
+            return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({}), { status: 404 });
+        });
+        mockVerifyBoardLandingProof.mockReset();
+      });
+
+      it("allows a dirty-worktree close when the linked PR is verified merged with the branch head", async () => {
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+        mockVerifyBoardLandingProof.mockResolvedValue(verified);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.landingVerified).toBe(true);
+        expect(result.landingProof).toEqual({ head: branchHead, source: "worktree" });
+        expect(result.reason).toContain("TEA-Core/paperclip#1255");
+        expect(result.reason).not.toContain("uncommitted work");
+        expect(result.skipReason).toContain("squash_merged_linked_pr:1255");
+        expect(mockVerifyBoardLandingProof).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.anything(),
+          { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 1255, headSha: branchHead },
+        );
+      });
+
+      it("still refuses unmerged ahead work: no linked PR means no verification", async () => {
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
+        expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
+      });
+
+      it("never verifies a PR that is still open", async () => {
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+          linkedPr({ cachedState: "open", merged: false }),
+        ]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
+      });
+
+      it.each<[string, { cachedState?: string; merged?: boolean; owner?: string; repo?: string }, string]>([
+        ["closed without merging", { cachedState: "closed", merged: false }, "landing_proof_pr_closed_unmerged"],
+        ["from a different repository", { owner: "someone-else", repo: "other" }, "landing_proof_wrong_repo"],
+        ["whose head is not the branch head", {}, "landing_proof_sha_mismatch"],
+        ["whose merge commit is not on the base", {}, "landing_proof_not_on_base"],
+        ["that GitHub cannot verify", {}, "landing_proof_unverifiable"],
+      ])("still refuses a linked PR %s", async (_label, prOverrides, code) => {
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(prOverrides)]);
+        mockVerifyBoardLandingProof.mockResolvedValue({ ok: false, code, reason: code });
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
+        expect(mockVerifyBoardLandingProof).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.anything(),
+          expect.objectContaining({ owner: prOverrides.owner ?? "TEA-Core", repo: prOverrides.repo ?? "paperclip" }),
+        );
+      });
+
+      it("keeps the refusal when the verifier throws", async () => {
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+        mockVerifyBoardLandingProof.mockRejectedValue(new Error("network down"));
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
+      });
     });
 
     it("runs no identifier-attribution probes when the branch references the issue identifier (common path byte-identical)", async () => {
