@@ -30,7 +30,8 @@ describe("agent cryptographic identity", () => {
     directory = await mkdtemp(join(tmpdir(), "paperclip-identity-"));
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
+    // Fork key isolation: the master key file must live outside PAPERCLIP_HOME.
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(`${directory}-secrets`, "master.key"));
     database = await startEmbeddedPostgresTestDatabase("paperclip-identity-");
     db = createDb(database.connectionString);
     companyId = randomUUID();
@@ -40,6 +41,7 @@ describe("agent cryptographic identity", () => {
     await database?.cleanup();
     vi.unstubAllEnvs();
     await rm(directory, { recursive: true, force: true });
+    await rm(`${directory}-secrets`, { recursive: true, force: true });
   });
 
   async function oldAgent() {
@@ -96,7 +98,9 @@ describe("agent cryptographic identity", () => {
     const [stored] = await db.select().from(agentIdentityKeys).where(eq(agentIdentityKeys.agentId, agent.id));
     expect(JSON.stringify(stored)).not.toContain(identity.privateKeyPem.split("\n")[1]);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("base64"));
-    await expect(agentIdentityService(db).ensureAgentIdentity(companyId, agent.id)).rejects.toThrow("decryption failed");
+    // Fork key isolation refuses an env key that disagrees with the key file
+    // before any decryption is attempted.
+    await expect(agentIdentityService(db).ensureAgentIdentity(companyId, agent.id)).rejects.toThrow("disagrees with PAPERCLIP_SECRETS_MASTER_KEY");
     expect(await agentIdentityService(db).getPublicIdentity(companyId, agent.id)).toMatchObject({ keyId: identity.keyId });
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
     await db.update(agentIdentityKeys).set({ privateKeyMaterial: { ...stored.privateKeyMaterial, ciphertext: "AAAA" } }).where(eq(agentIdentityKeys.agentId, agent.id));

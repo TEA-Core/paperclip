@@ -212,8 +212,16 @@ describe("internal agent commentary through both transports", () => {
     await server.db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId, status: "running", invocationSource: "on_demand" });
     await submitAgentCommentary(server.db, { companyId: f.companyId, agentId, runId }, { ...input, kind: "complaint" });
     expect((await rows({ ...f, runId }))[0].issueId).toBeNull();
-    if (owner === "agent") await agentService(server.db).remove(agentId);
-    else await companyService(server.db).remove(f.companyId);
+    if (owner === "agent") {
+      await agentService(server.db).remove(agentId);
+      // Fork agent deletion is a tombstone that retains the agent and run rows,
+      // so the commentary stays with that retained history.
+      const [tombstone] = await server.db.select().from(agents).where(eq(agents.id, agentId));
+      expect(tombstone.status).toBe("deleted");
+      expect(await rows({ ...f, runId })).toHaveLength(1);
+      return;
+    }
+    await companyService(server.db).remove(f.companyId);
     expect(await rows({ ...f, runId })).toHaveLength(0);
   });
 

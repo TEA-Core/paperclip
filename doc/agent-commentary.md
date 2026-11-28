@@ -84,6 +84,9 @@ ORDER BY created_at DESC;
 The service enforces company/run ownership. Foreign keys clear the task reference
 on task deletion and cascade deletion with its run, agent, or company. Normal
 logical database backups include these rows. No retention scheduler or backfill.
+In this fork, agent deletion is a tombstone that keeps the agent and run rows, so
+the commentary of a deleted agent stays with that history. Company deletion
+removes it.
 
 ## Verification
 

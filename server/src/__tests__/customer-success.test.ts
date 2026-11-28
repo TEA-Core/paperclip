@@ -63,7 +63,8 @@ describe("customer-success read authority", () => {
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_INSTANCE_ID", "inspection-home");
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "inspection-local-fixture");
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
+    // Fork key isolation: the master key file must live outside PAPERCLIP_HOME.
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(`${directory}-secrets`, "master.key"));
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
     database = await startEmbeddedPostgresTestDatabase("inspection-db-");
     db = schema.createDb(database.connectionString);
@@ -93,6 +94,7 @@ describe("customer-success read authority", () => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     await rm(directory, { recursive: true, force: true });
+    await rm(`${directory}-secrets`, { recursive: true, force: true });
   });
 
   it("unprovisioned reads never generate a key, strict authority requires a current managed run", async () => {
