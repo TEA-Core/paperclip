@@ -4550,10 +4550,12 @@ const TRANSIENT_LANDING_PROOF_CODES: Record<string, true> = {
 function finalDeliveryRefusalDisposition(
   reason: string,
   landingProofCode: string | undefined,
+  deterministic?: boolean,
 ): { deterministic: boolean; text: string } {
-  const transient =
-    TRANSIENT_FINAL_DELIVERY_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix)) ||
-    (landingProofCode !== undefined && TRANSIENT_LANDING_PROOF_CODES[landingProofCode] === true);
+  const transient = deterministic === undefined
+    ? TRANSIENT_FINAL_DELIVERY_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix)) ||
+      (landingProofCode !== undefined && TRANSIENT_LANDING_PROOF_CODES[landingProofCode] === true)
+    : !deterministic;
   if (transient) {
     return {
       deterministic: false,
@@ -5109,12 +5111,20 @@ export function issueRoutes(
           const mergedAtMs = Math.max(Date.parse(mergedAt), recheck.latestMergedAtMs ?? Number.NEGATIVE_INFINITY);
           if (!stamp || !Number.isFinite(stamp.decidedAtMs) || !(mergedAtMs <= stamp.decidedAtMs)) {
             const decidedAt = stamp && Number.isFinite(stamp.decidedAtMs) ? new Date(stamp.decidedAtMs).toISOString() : "an unreadable time";
-            const reason = `the pull request merged at ${mergedAt}, after this final verdict recorded at ${decidedAt}`;
+            const mergedAtText = Number.isFinite(mergedAtMs) ? new Date(mergedAtMs).toISOString() : "an unreadable time";
+            const reason = `the pull request merged at ${mergedAtText}, after this final verdict recorded at ${decidedAt}`;
             const landingProofRefusal = { code: "merged_first_merged_after_verdict", reason };
-            const disposition = finalDeliveryRefusalDisposition(verdict.reason, landingProofRefusal.code);
+            const disposition = finalDeliveryRefusalDisposition(
+              verdict.reason,
+              landingProofRefusal.code,
+              recordedDecision ? true : undefined,
+            );
+            const nextStep = recordedDecision
+              ? `this verdict reuses decision row ${decisionId}, recorded before that merge, so reusing it refuses again. A merged-first verdict must follow every merge: have the stage participant submit a fresh final verdict, which records a new decision row, or have a board user close the card with an accepted doneTransitionOverride.`
+              : "A merged-first verdict must follow every merge; submit the final verdict again.";
             throw conflict("Final repository delivery preflight refused; stage remains pending", {
               code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId,
-              remedy: `Delivery owner ${deliveryOwnerIssueId}: every linked pull_request work product is MERGED, but ${reason}. A merged-first verdict must follow every merge; submit the final verdict again. ${verdict.reason}${disposition.text}`,
+              remedy: `Delivery owner ${deliveryOwnerIssueId}: every linked pull_request work product is MERGED, but ${reason}; ${nextStep} ${verdict.reason}${disposition.text}`,
               deterministic: disposition.deterministic,
               landingProofRefusal,
             });

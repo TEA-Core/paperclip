@@ -1137,6 +1137,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
 
       await expectRefused(fixture, await review.approve(MERGE_SHA), {
         landingProofRefusal: { code: "merged_first_merged_after_verdict" },
+        deterministic: false,
       });
     });
 
@@ -1179,9 +1180,15 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         reason: expect.stringContaining("no-pr"),
         landingProofRefusal: {
           code: "merged_first_merged_after_verdict",
-          reason: expect.stringContaining("2026-11-27T16:15:00.000Z"),
+          reason: "the pull request merged at 2026-11-27T16:16:00.000Z, after this final verdict recorded at 2026-11-27T16:15:00.000Z",
         },
+        deterministic: true,
       });
+      const { remedy } = response.body.details;
+      expect(remedy).toContain(`this verdict reuses decision row ${durableDecisionId}`);
+      expect(remedy).toContain("have the stage participant submit a fresh final verdict, which records a new decision row");
+      expect(remedy).toContain("have a board user close the card with an accepted doneTransitionOverride");
+      expect(remedy).toContain("This refusal is deterministic for this delivery");
       const stored = await fixture.read();
       expect(stored.status).toBe("in_review");
       expect(stored.executionState).toMatchObject({ status: "pending", completedStageIds: [], lastDecisionId: null });
