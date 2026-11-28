@@ -7763,8 +7763,10 @@ async function evaluateDoneTransitionGuardCore(
           appendSkipReason(foreignToken, probeFailedToken),
         );
       }
-      const dirty = ctx.worktreePath ? await worktreeHasUncommittedContent(ctx.worktreePath) : null;
-      if (dirty !== true) {
+      // An unreadable worktree status is not evidence of a clean worktree: with no
+      // live delivery proof it is treated as dirty and the close is refused.
+      const dirty = ctx.worktreePath ? (await worktreeHasUncommittedContent(ctx.worktreePath)) ?? true : false;
+      if (!dirty) {
         return fallback(
           `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
             `and the attribution probe could not be fully measured (${unmeasured}); transition allowed`,

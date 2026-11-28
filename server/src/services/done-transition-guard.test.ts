@@ -4629,6 +4629,28 @@ describe("evaluateDoneTransitionGuard", () => {
         expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
       });
 
+      it("refuses when GitHub returns 502 for the merged-PR probe and the worktree status is unreadable", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+        });
+        mockExecFile.mockImplementation(
+          (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+            if (args.includes("status")) {
+              cb(new Error("git status failed"), "");
+              return;
+            }
+            cb(null, args.includes("--grep") ? "0" : "5");
+          },
+        );
+        githubUnreachable();
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.skipped).toBe(false);
+        expect(result.mechanism).toBe("delivery");
+        expect(result.reason).toContain("retry the close once GitHub is reachable");
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
+      });
+
       it("refuses a DIRTY worktree when the attribution probe cannot be measured, without blaming GitHub", async () => {
         setupDbMock({
           executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
@@ -4651,15 +4673,15 @@ describe("evaluateDoneTransitionGuard", () => {
         expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:attribution");
       });
 
-      it("allows when the attribution probe and the worktree status are both unmeasurable", async () => {
+      it("refuses when the attribution probe and the worktree status are both unmeasurable", async () => {
         setupDbMock({
           executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
         });
         mockGitProbeUnavailable();
         githubNoMergedPr();
         const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-        expect(result.allowed).toBe(true);
-        expect(result.skipped).toBe(true);
+        expect(result.allowed).toBe(false);
+        expect(result.mechanism).toBe("delivery");
         expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:attribution");
       });
     });
