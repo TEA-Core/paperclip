@@ -47,7 +47,10 @@ import { getStorageService } from "../storage/index.js";
 import { subscribeCompanyLiveEvents } from "./live-events.js";
 import {
   pluginCanReadIssues,
+  pluginEntityPayloadForRecipient,
   pluginEventForRecipient,
+  pluginIssueRecordForRecipient,
+  pluginIssueRelationsForRecipient,
   pluginRunPayloadForRecipient,
 } from "./plugin-event-issue-visibility.js";
 import { createRunIssueLookup } from "./run-issue-lookup.js";
@@ -93,6 +96,7 @@ import {
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { recordProviderPluginSpan, type ParsedTraceparent } from "../instrumentation.js";
+import { assertIssueUpdateSeatsLawful } from "./execution-policy-seat-rules.js";
 
 // ---------------------------------------------------------------------------
 // SSRF protection for plugin HTTP fetch
@@ -1193,7 +1197,9 @@ export function buildHostServices(
         previousBlockedByIssueIds: previous.blockedBy.map((relation) => relation.id),
       },
     });
-    return relations;
+    // A plugin without issues.read gets relation summaries reduced to titles
+    // and allow-listed metadata, the same as from issues.relations.get.
+    return pluginCanReadIssues(options.manifest) ? relations : pluginIssueRelationsForRecipient(relations);
   };
 
   const getIssueCostSummary = async (
@@ -2015,6 +2021,9 @@ export function buildHostServices(
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
         }
+        // Board ruling 2026-11-27: a plugin reassign obeys the same seat rule
+        // as a PATCH reassign.
+        assertIssueUpdateSeatsLawful(existing, { assigneeAgentId: patch.assigneeAgentId as string | null | undefined });
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
           actorAgentId,
@@ -2042,7 +2051,10 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         requireInCompany("Issue", await issues.getById(params.issueId), companyId);
-        return await issues.getRelationSummaries(params.issueId);
+        const relations = await issues.getRelationSummaries(params.issueId);
+        // A plugin without issues.read gets related issue titles and
+        // allow-listed metadata only; a scheduled retry loses its error text.
+        return pluginCanReadIssues(options.manifest) ? relations : pluginIssueRelationsForRecipient(relations);
       },
       async setBlockedBy(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2196,7 +2208,7 @@ export function buildHostServices(
           ]))
           : undefined;
 
-        return {
+        const subtree = {
           rootIssueId: rootIssue.id,
           companyId,
           issueIds,
@@ -2209,6 +2221,39 @@ export function buildHostServices(
                 assignees: Object.fromEntries(assigneeRows.map((agent) => [
                   agent.id,
                   { ...agent, status: agent.status as Agent["status"] } as PluginIssueAssigneeSummary,
+                ])),
+              }
+            : {}),
+        };
+        if (pluginCanReadIssues(options.manifest)) return subtree;
+        // A plugin without issues.read gets issue, relation and document
+        // titles and allow-listed metadata only; run summaries and relation
+        // scheduled retries lose their error text. Assignee summaries
+        // describe agents and stay unchanged.
+        return {
+          ...subtree,
+          issues: subtree.issues.map(pluginIssueRecordForRecipient),
+          ...(subtree.relations
+            ? {
+                relations: Object.fromEntries(Object.entries(subtree.relations).map(([issueId, relation]) => [
+                  issueId,
+                  pluginIssueRelationsForRecipient(relation),
+                ])),
+              }
+            : {}),
+          ...(subtree.documents
+            ? {
+                documents: Object.fromEntries(Object.entries(subtree.documents).map(([issueId, summaries]) => [
+                  issueId,
+                  summaries.map(pluginIssueRecordForRecipient),
+                ])),
+              }
+            : {}),
+          ...(subtree.activeRuns
+            ? {
+                activeRuns: Object.fromEntries(Object.entries(subtree.activeRuns).map(([issueId, runs]) => [
+                  issueId,
+                  runs.map(pluginIssueRecordForRecipient),
                 ])),
               }
             : {}),
@@ -2417,9 +2462,13 @@ export function buildHostServices(
           issueId: rootIssue.id,
           companyId,
           subtreeIssueIds,
-          relations: Object.fromEntries(relationPairs),
+          relations: Object.fromEntries(
+            pluginCanReadIssues(options.manifest)
+              ? relationPairs
+              : relationPairs.map(([issueId, relations]) => [issueId, pluginIssueRelationsForRecipient(relations)] as const),
+          ),
           approvals: approvalRows,
-          runs,
+          runs: pluginCanReadIssues(options.manifest) ? runs : runs.map(pluginIssueRecordForRecipient),
           costs: costsSummary,
           openBudgetIncidents,
           invocationBlocks,
@@ -2429,7 +2478,9 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         if (!inCompany(await issues.getById(params.issueId), companyId)) return [];
-        return (await issues.listComments(params.issueId)) as IssueComment[];
+        const comments = (await issues.listComments(params.issueId)) as IssueComment[];
+        // A plugin without issues.read gets comment metadata without bodies.
+        return pluginCanReadIssues(options.manifest) ? comments : comments.map(pluginIssueRecordForRecipient);
       },
       async createComment(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -3274,11 +3325,17 @@ export function buildHostServices(
           .orderBy(desc(activityLog.createdAt))
           .limit(limit)
           .offset(offset);
-        return rows.map((row) => ({
-          ...row,
-          details: row.details && typeof row.details === "object"
-            ? sanitizeRecord(row.details)
-            : row.details ?? null,
+        const canReadIssues = pluginCanReadIssues(options.manifest);
+        return Promise.all(rows.map(async (row) => {
+          if (!row.details || typeof row.details !== "object") return { ...row, details: row.details ?? null };
+          const details = sanitizeRecord(row.details);
+          const resolvedRunIssueId = !canReadIssues && row.entityType === "heartbeat_run"
+            ? await runIssueId(companyId, { ...details, runId: row.entityId })
+            : undefined;
+          return {
+            ...row,
+            details: pluginEntityPayloadForRecipient(row.entityType, details, canReadIssues, resolvedRunIssueId),
+          };
         }));
       },
     },
@@ -3397,8 +3454,10 @@ export function buildHostServices(
 
           // Run output reaches the worker only as this plugin may read it: a
           // plugin with issues.read gets every event unchanged and at once; a
-          // plugin without it gets metadata for a run on an issue, through a
-          // chain that keeps publish order while the run's issue is resolved.
+          // plugin without it gets metadata for a run on an issue, and output
+          // without free-form error and message text for a run with no issue,
+          // through a chain that keeps publish order while the run's issue is
+          // resolved.
           const canReadIssues = pluginCanReadIssues(options.manifest);
           const deliver = (type: string, payload: Record<string, unknown>) => {
             if (type === "heartbeat.run.log" || type === "heartbeat.run.event") {

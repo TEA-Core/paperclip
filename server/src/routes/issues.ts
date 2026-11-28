@@ -248,6 +248,7 @@ import {
   recordApprovalAnchor,
   readCertifiedFinalDelivery,
   readUncertifiedFinalDelivery,
+  recheckMergedFirstWorkProducts,
   recordApprovalPublishOutcome,
   resolveApprovalDecisionHead,
   preflightFinalDelivery,
@@ -498,6 +499,7 @@ import {
 } from "../services/issue-execution-policy.js";
 import { resolveSummaryGenerationReturnAssignee } from "../services/summary-slots.js";
 import { applyReviewEscalationDecision } from "../services/issue-stage-decision.js";
+import { assertIssueUpdateSeatsLawful } from "../services/execution-policy-seat-rules.js";
 import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isWikiHandoffTitle } from "../services/issue-assignee-review-gate.js";
 import {
   type CallerSeat,
@@ -4532,6 +4534,53 @@ type IssueRowForLandingDebt = {
   projectId: string | null;
 };
 
+// SUP-25478: refusals that rest on a GitHub read or a timing that can change.
+// Every other final-delivery preflight refusal repeats for the same delivery.
+const TRANSIENT_FINAL_DELIVERY_REASON_PREFIXES = ["head_unverifiable:", "unreadable_mention:", "head_moved:"];
+const TRANSIENT_LANDING_PROOF_CODES: Record<string, true> = {
+  merged_first_pr_unreadable: true,
+  merged_first_merged_after_verdict: true,
+  landing_proof_unverifiable: true,
+};
+
+/**
+ * SUP-25478: whether a final-delivery preflight refusal is deterministic for
+ * this delivery, and the remedy sentence that says so and names the lawful
+ * dispositions, so a retrying agent does not turn a refusal into a
+ * changes_requested bounce or a wake loop.
+ */
+function finalDeliveryRefusalDisposition(
+  reason: string,
+  landingProofCode: string | undefined,
+  deterministic?: boolean,
+): { deterministic: boolean; text: string } {
+  const transient = deterministic === undefined
+    ? TRANSIENT_FINAL_DELIVERY_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix)) ||
+      (landingProofCode !== undefined && TRANSIENT_LANDING_PROOF_CODES[landingProofCode] === true)
+    : !deterministic;
+  if (transient) {
+    return {
+      deterministic: false,
+      text:
+        " This refusal is not deterministic for this delivery: it rests on a GitHub read or a timing that can change, " +
+        "so the same final verdict may be submitted again once. Do not turn it into a changes_requested decision. " +
+        "If it refuses again, the lawful dispositions are: park the card blocked with an unblock descriptor that names " +
+        "this refusal; have a board user close the card through the board route; or re-issue the final verdict after " +
+        "the cause clears or a server fix for it deploys.",
+    };
+  }
+  return {
+    deterministic: true,
+    text:
+      " This refusal is deterministic for this delivery: the same final verdict is refused again until the delivery " +
+      "record or the pull request changes, so do not retry it unchanged and do not turn it into a changes_requested " +
+      "decision or a wake loop. The lawful dispositions are: fix what this refusal names, then submit the final " +
+      "verdict again; park the card blocked with an unblock descriptor that names this refusal; have a board user " +
+      "close the card through the board route (for example with an accepted doneTransitionOverride); or re-issue the " +
+      "final verdict after a server fix for this refusal deploys.",
+  };
+}
+
 export function issueRoutes(
   db: Db,
   storage: StorageService,
@@ -4811,6 +4860,8 @@ export function issueRoutes(
     "assigneeAgentId" | "assigneeUserId"
   >;
   const FINAL_DELIVERY_PREFLIGHT_TIMEOUT_MS = 20_000;
+  // SUP-25478: the budget for the live recheck that runs under the issue row lock.
+  const MERGED_FIRST_RECHECK_TIMEOUT_MS = 15_000;
 
   async function resolveFinalDeliveryResolution(issue: FinalDeliveryIssue): Promise<FinalDeliveryResolution> {
     const [summaryGeneration] = await db
@@ -5004,9 +5055,102 @@ export function issueRoutes(
         };
         return;
       }
-      const remedy = `Delivery owner ${deliveryOwnerIssueId}: provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again. ${verdict.reason}`;
+      // SUP-25478: every pull_request work product merged before the final
+      // verdict, and the primary's recorded merge commit is proven on the
+      // card's base branch. The verdict is recordable post-merge; the decision
+      // certifies no head, and the post-commit hook records the arm as
+      // skipped merged-before-verdict with that merge commit as evidence.
+      if (decisionId && verdict.mergedBeforeVerdict && verdict.reason.startsWith("no-pr:")) {
+        const { mergeCommitSha, workProduct, baseRef, mergedAt, coveredWorkProducts } = verdict.mergedBeforeVerdict;
+        // The verdict time is the admitted decision row's createdAt. A door that
+        // reuses an earlier durable row (the board stage-decision reconcile) reads
+        // it; every other door inserts the row later in this locked transaction
+        // with the default created_at = now(), the transaction timestamp. The
+        // unlocked pre-check defers to the locked one.
+        if (options.locked) {
+          // The merge proof was taken before this transaction. Re-read the card's
+          // pull_request work products under the row lock (FOR UPDATE): one not
+          // merged refuses, and one added or changed after the proof is verified
+          // live (its stored status is never trusted). Like the zero-delta close,
+          // these GitHub reads run under the row lock, within a bounded budget.
+          const lockedTx = options.locked.tx;
+          let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+          const recheck = await Promise.race([
+            recheckMergedFirstWorkProducts(lockedTx, issue.companyId, issue.id, coveredWorkProducts, baseRef),
+            // Executor form: the server's ES2023 compiler library has no Promise.withResolvers.
+            new Promise<{ ok: false; code: string; reason: string }>((resolve) => {
+              budgetTimer = setTimeout(() => resolve({
+                ok: false,
+                code: "merged_first_pr_unreadable",
+                reason: `the live recheck of the work products added after the merge proof did not finish within ${MERGED_FIRST_RECHECK_TIMEOUT_MS / 1000} seconds`,
+              }), MERGED_FIRST_RECHECK_TIMEOUT_MS);
+            }),
+          ]).catch((err: unknown) => ({
+            ok: false as const,
+            code: "merged_first_pr_unreadable",
+            reason: `the live recheck of the work products failed: ${err instanceof Error ? err.message : String(err)}`,
+          })).finally(() => clearTimeout(budgetTimer));
+          if (!recheck.ok) {
+            const landingProofRefusal = { code: recheck.code, reason: recheck.reason };
+            const disposition = finalDeliveryRefusalDisposition(verdict.reason, landingProofRefusal.code);
+            throw conflict("Final repository delivery preflight refused; stage remains pending", {
+              code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId,
+              remedy: `Delivery owner ${deliveryOwnerIssueId}: the merge proof was taken before this verdict, and the card's pull_request work products as they are now do not pass it: ${recheck.code}: ${recheck.reason}. A merged-first verdict needs every linked pull request merged and verified live: merge it, correct its record, or remove the work product if it is not this card's delivery, then submit the final verdict again. ${verdict.reason}${disposition.text}`,
+              deterministic: disposition.deterministic,
+              landingProofRefusal,
+            });
+          }
+          const [recordedDecision] = await lockedTx
+            .select({ decidedAtMs: sql<number>`extract(epoch from ${issueExecutionDecisions.createdAt}) * 1000`.mapWith(Number) })
+            .from(issueExecutionDecisions)
+            .where(and(eq(issueExecutionDecisions.companyId, issue.companyId), eq(issueExecutionDecisions.id, decisionId)));
+          const [stamp] = recordedDecision
+            ? [recordedDecision]
+            : await lockedTx
+              .select({ decidedAtMs: sql<number>`extract(epoch from now()) * 1000`.mapWith(Number) })
+              .from(issueRows)
+              .where(and(eq(issueRows.companyId, issue.companyId), eq(issueRows.id, issue.id)));
+          const mergedAtMs = Math.max(Date.parse(mergedAt), recheck.latestMergedAtMs ?? Number.NEGATIVE_INFINITY);
+          if (!stamp || !Number.isFinite(stamp.decidedAtMs) || !(mergedAtMs <= stamp.decidedAtMs)) {
+            const decidedAt = stamp && Number.isFinite(stamp.decidedAtMs) ? new Date(stamp.decidedAtMs).toISOString() : "an unreadable time";
+            const mergedAtText = Number.isFinite(mergedAtMs) ? new Date(mergedAtMs).toISOString() : "an unreadable time";
+            const reason = `the pull request merged at ${mergedAtText}, after this final verdict recorded at ${decidedAt}`;
+            const landingProofRefusal = { code: "merged_first_merged_after_verdict", reason };
+            const disposition = finalDeliveryRefusalDisposition(
+              verdict.reason,
+              landingProofRefusal.code,
+              recordedDecision ? true : undefined,
+            );
+            const nextStep = recordedDecision
+              ? `this verdict reuses decision row ${decisionId}, recorded before that merge, so reusing it refuses again. A merged-first verdict must follow every merge: have the stage participant submit a fresh final verdict, which records a new decision row, or have a board user close the card with an accepted doneTransitionOverride.`
+              : "A merged-first verdict must follow every merge; submit the final verdict again.";
+            throw conflict("Final repository delivery preflight refused; stage remains pending", {
+              code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId,
+              remedy: `Delivery owner ${deliveryOwnerIssueId}: every linked pull_request work product is MERGED, but ${reason}; ${nextStep} ${verdict.reason}${disposition.text}`,
+              deterministic: disposition.deterministic,
+              landingProofRefusal,
+            });
+          }
+        }
+        patch.executionState = {
+          ...rawState,
+          approvalStatus: {
+            ...prior,
+            finalDeliveryUncertified: {
+              decisionId,
+              reason: `merged-before-verdict: every linked pull_request work product merged before the final verdict; merge commit ${mergeCommitSha} recorded on ${workProduct} is on base branch ${baseRef}`,
+              mergeCommitSha,
+            },
+          },
+        };
+        return;
+      }
+      const disposition = finalDeliveryRefusalDisposition(verdict.reason, verdict.landingProofRefusal?.code);
+      const remedy = `Delivery owner ${deliveryOwnerIssueId}: ${verdict.remedy ?? "provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again."} ${verdict.reason}${disposition.text}`;
       throw conflict("Final repository delivery preflight refused; stage remains pending", {
         code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId, remedy,
+        deterministic: disposition.deterministic,
+        ...(verdict.landingProofRefusal ? { landingProofRefusal: verdict.landingProofRefusal } : {}),
       });
     }
     patch.executionState = {
@@ -5208,7 +5352,10 @@ export function issueRoutes(
     // (and claim or invalidate receipts for) a live head the preflight never saw.
     const uncertifiedReason = readUncertifiedFinalDelivery(candidate.executionState);
     if (uncertifiedReason !== undefined) {
-      const msg = `status:skipped:head_uncertified: the final-delivery preflight certified no head for this decision (${uncertifiedReason})`;
+      // SUP-25478: a merged-first landing names its own skip and merge commit.
+      const msg = uncertifiedReason.startsWith("merged-before-verdict:")
+        ? `status:skipped:${uncertifiedReason}`
+        : `status:skipped:head_uncertified: the final-delivery preflight certified no head for this decision (${uncertifiedReason})`;
       try {
         await svc.addComment(issue.id, `[Merge-arming] ${msg}`, {}, { authorType: "system" });
       } catch (commentErr) {
@@ -20564,6 +20711,14 @@ export function issueRoutes(
       updateFields.executionPolicy !== undefined
         ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
         : previousExecutionPolicy;
+    // Board ruling 2026-11-27: the creator and the assignee never hold a
+    // reviewer or approver seat. Judged on the client's own fields, before the
+    // stage transition below moves the assignee onto a seated participant.
+    const seatRuleWrite = { executionPolicy: updateFields.executionPolicy, assigneeAgentId: normalizedAssigneeAgentId };
+    const seatRulesJudged = seatRuleWrite.executionPolicy !== undefined || seatRuleWrite.assigneeAgentId !== undefined;
+    if (seatRulesJudged) {
+      assertIssueUpdateSeatsLawful({ ...existing, executionPolicy: previousExecutionPolicy }, seatRuleWrite);
+    }
     if (updateFields.executionPolicy !== undefined) {
       const prevReturnAssignee = previousExecutionPolicy?.returnAssigneeAgentId ?? null;
       const nextReturnAssignee = nextExecutionPolicy?.returnAssigneeAgentId ?? null;
@@ -22373,6 +22528,8 @@ export function issueRoutes(
       // SUP-16525 / SUP-24000: a policy write is re-checked against the
       // locked row, so it has to run on the transactional path.
       || executionPolicyNeedsLockedRevalidation
+      // The seat rules are re-judged against the locked row.
+      || seatRulesJudged
       // Both monitor spellings must recheck policy and ownership under the lock.
       || monitorKeyExplicit
       || monitorChanged
@@ -22698,6 +22855,12 @@ export function issueRoutes(
                 executionState: parseIssueExecutionState(lockedForInvariant.executionState),
               });
             }
+          }
+
+          if (seatRulesJudged) {
+            const lockedForSeats = await svc.getByIdForUpdate(id, tx);
+            if (!lockedForSeats) return null;
+            assertIssueUpdateSeatsLawful(lockedForSeats, seatRuleWrite);
           }
 
           if (deliveryIdentityWorkspaceBranchWrite && existing.executionWorkspaceId) {
@@ -24776,6 +24939,9 @@ export function issueRoutes(
           assigneeAgentId: req.body.agentId,
           assigneeUserId: null,
         });
+        // Board ruling 2026-11-27: a checkout that moves the issue onto the
+        // caller makes it the assignee, which never holds a seat.
+        assertIssueUpdateSeatsLawful(issue, { assigneeAgentId: req.body.agentId });
       }
 
       // SUP-15888 / SUP-15832: a card whose CURRENT status is terminal (done /
@@ -24825,6 +24991,7 @@ export function issueRoutes(
           req.body.agentId,
           req.body.expectedStatuses,
           checkoutRunId,
+          { enforceExecutionPolicySeatRules: true },
         );
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
@@ -27392,6 +27559,9 @@ export function issueRoutes(
         title: `Chat with ${agent.name}`, assigneeAgentId: agent.id,
         conversationAgentId: agent.id, conversationUserId: req.actor.userId,
         conversationState: "waiting", status: "in_review", createdByUserId: req.actor.userId,
+        // A conversation is not review work: opening a chat with an agent the
+        // inherited ladder seats is logged, never refused (execution-policy-seat-rules.ts).
+        executionPolicySeatRules: "warn",
       });
       await logActivity(db, { companyId, actorType: "user", actorId: req.actor.userId,
         boardApiKeyId: getActorInfo(req).boardApiKeyId,
