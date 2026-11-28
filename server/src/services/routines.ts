@@ -70,7 +70,11 @@ import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { assertIssueExecutionWorkspaceOverrideAllowed, issueService, logLostFutureMonitorCheck } from "./issues.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
-import { assertExecutionPolicySeatsLawful, executionPolicySeatsChanged } from "./execution-policy-seat-rules.js";
+import {
+  assertExecutionPolicySeatsLawful,
+  executionPolicySeatsChanged,
+  isExecutionPolicySeatConflictError,
+} from "./execution-policy-seat-rules.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { secretService } from "./secrets.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
@@ -2490,7 +2494,12 @@ export function routineService(
           ));
           await txDb.delete(issues).where(eq(issues.id, createdIssue.id));
         }
-        const failureReason = error instanceof Error ? error.message : String(error);
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        const failureReason = isExecutionPolicySeatConflictError(error)
+          ? `${errorMessage} After fixing the policy, re-trigger the dispatch: a blocked pipeline stage-entry `
+            + "automation needs a fresh stage entry or a new run, because a plain automation retry replays "
+            + "this recorded refusal under the same idempotency key."
+          : errorMessage;
         const failed = await finalizeRun(createdRun.id, {
           status: "failed",
           failureReason,

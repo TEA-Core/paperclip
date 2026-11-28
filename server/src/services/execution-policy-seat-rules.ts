@@ -62,9 +62,15 @@
  *
  * The module is pure: no DB, no route imports.
  */
-import { unprocessable } from "../errors.js";
+import { HttpError, unprocessable } from "../errors.js";
 
 export const EXECUTION_POLICY_SEAT_CONFLICT_CODE = "execution_policy_seat_conflict";
+
+export function isExecutionPolicySeatConflictError(error: unknown): boolean {
+  return error instanceof HttpError
+    && isRecord(error.details)
+    && error.details.code === EXECUTION_POLICY_SEAT_CONFLICT_CODE;
+}
 
 export type ExecutionPolicySeat = "reviewer" | "approver";
 export type ExecutionPolicySeatConflictingRole = "creator" | "assignee";

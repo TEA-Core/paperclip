@@ -125,7 +125,11 @@ message as its `failureReason`, and the trigger's `lastResult` reads
 `failureReason`, so the routine's owner and the board see it in the routine's
 runs and activity. A pipeline stage-entry run also fails its automation
 execution, which writes an `automation_failed` case event with the reason. A
-webhook sender still receives `202` with the failed run.
+webhook sender still receives `202` with the failed run. The recorded reason
+also says how to recover: after the policy is fixed, a blocked pipeline
+stage-entry automation must be re-triggered (a fresh stage entry or a new run),
+because a plain automation retry re-executes under the same idempotency key and
+replays the recorded refusal without creating an issue.
 
 Platform producers that warn instead (they create the issue and the server
 logs the conflict): inbound email, inbound chat, external-service monitor
