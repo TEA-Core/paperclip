@@ -492,6 +492,7 @@ import {
   resolveDisplacedParticipantPendingState,
   isSeatedStallArbiter,
   setIssueExecutionPolicyMonitorScheduledBy,
+  stripMonitorFromExecutionPolicy,
   assertExecutionDecisionSnapshotCurrent,
   foldExecutionPolicyAgentIds,
   foldExecutionStateAgentIds,
@@ -20576,6 +20577,9 @@ export function issueRoutes(
     if (hiddenAtRaw !== undefined) {
       updateFields.hiddenAt = hiddenAtRaw ? new Date(hiddenAtRaw) : null;
     }
+    // Set only when the comment itself moves the card to `todo`; an explicit
+    // `status` in the request never sets it, so the monitor guard still applies.
+    let implicitCommentReopenToTodo = false;
     if (
       commentBody &&
       effectiveMoveToTodoRequested &&
@@ -20583,6 +20587,7 @@ export function issueRoutes(
       updateFields.status === undefined
     ) {
       updateFields.status = "todo";
+      implicitCommentReopenToTodo = true;
     }
     let cancelledScheduledRetryRunId: string | null = null;
     if (
@@ -20738,10 +20743,15 @@ export function issueRoutes(
         actor.actorType,
       );
     }
+    // A `todo` card cannot hold a monitor and a comment-only PATCH never requests
+    // one: when the comment implicitly reopens the card, drop the stored monitor so
+    // the transition clears it (`invalid_status`) instead of 422-ing the comment.
     const nextExecutionPolicy =
       updateFields.executionPolicy !== undefined
         ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
-        : previousExecutionPolicy;
+        : implicitCommentReopenToTodo
+          ? (stripMonitorFromExecutionPolicy(previousExecutionPolicy) as NormalizedExecutionPolicy | null)
+          : previousExecutionPolicy;
     // Board ruling 2026-11-27: the creator and the assignee never hold a
     // reviewer or approver seat. Judged on the client's own fields, before the
     // stage transition below moves the assignee onto a seated participant.
@@ -27880,10 +27890,15 @@ export function issueRoutes(
       // -> non-terminal reset is keyed on the pre-reopen status, no later PATCH could
       // ever clear it. Route the status write through the same transition the PATCH
       // route uses so the reset lands in this single write.
+      //
+      // A `todo` card cannot hold a monitor, and a plain comment never requests one.
+      // Drop the stored monitor from the next policy so the transition clears it
+      // (`invalid_status`) instead of refusing the comment with the monitor-schedule
+      // 422; explicit monitor requests still go through the PATCH route's guard.
       const reopenPolicy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
       const reopenTransition = applyIssueExecutionPolicyTransition({
         issue,
-        policy: reopenPolicy,
+        policy: stripMonitorFromExecutionPolicy(reopenPolicy),
         previousPolicy: reopenPolicy,
         requestedStatus: "todo",
         requestedAssigneePatch: {},
