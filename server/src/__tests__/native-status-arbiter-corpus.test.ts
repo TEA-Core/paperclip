@@ -2146,7 +2146,7 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
   it.each(["queued", "consumed"])("new-evidence reconciliation respects %s child delivery", async (delivery) => {
     const seeded = await seedAutomaticReview();
     // No retired-review receipt: this must use the new-evidence path.
-    await db.update(issueThreadInteractions).set({ status: "cancelled", result: {} })
+    await db.update(issueThreadInteractions).set({ status: "cancelled", result: { version: 1, outcome: "withdrawn" } })
       .where(eq(issueThreadInteractions.id, seeded.interaction.id));
     await db.update(issueWorkProducts).set({ updatedAt: new Date(Date.now() + 1_000) })
       .where(eq(issueWorkProducts.id, seeded.workProductId));

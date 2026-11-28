@@ -653,7 +653,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     const transfers = createPublicMcpTransfers(db, oauth, dispatch, storage);
     const execute = createPublicMcpExecutor(db, oauth, dispatch, transfers);
     const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Work", status: "backlog" }).returning();
-    const call = (name: string, a: Record<string, unknown> = {}) => execute(f.tokens.access_token, name, { companyId: f.company.id, ...a });
+    const call = (name: string, a: Record<string, unknown> = {}): Promise<Record<string, unknown>> => execute(f.tokens.access_token, name, { companyId: f.company.id, ...a });
     return { ...f, issue: issue!, call, dispatch, transfers, storage, cleanup: () => rm(storageDir, { recursive: true, force: true }) };
   }
 

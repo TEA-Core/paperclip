@@ -11,7 +11,7 @@ describe("buildPaperclipTaskMarkdown", () => {
   it("treats retained questions as conversation data in fresh and resumed task prompts", () => {
     for (const includeDescription of [true, false]) {
       const markdown = buildPaperclipTaskMarkdown({
-        issue: { id: "task", title: "Verify configuration" }, includeDescription,
+        issue: { id: "task", identifier: null, title: "Verify configuration" }, includeDescription,
       });
       expect(markdown).toContain("Do not repeat a request or stop current work merely because a historical question is pending");
       expect(markdown).toContain("Withdraw your obsolete question");

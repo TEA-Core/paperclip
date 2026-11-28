@@ -39,14 +39,14 @@ import {
   heartbeatService,
 } from "../services/heartbeat.ts";
 import { bindNativeReviewCommitterWakeToRun } from "../services/native-runtime/native-review-participant.ts";
-import { runningProcesses } from "../adapters/index.ts";
+import { runningProcesses, type AdapterExecutionContext, type AdapterExecutionResult } from "../adapters/index.ts";
 import { recoveryService } from "../services/recovery/service.ts";
 import { withQueuedCommentIdsInWakePayload } from "../services/issue-queued-comment-queue.ts";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
-  vi.fn(async () => ({
+  vi.fn(async (_context: AdapterExecutionContext): Promise<AdapterExecutionResult> => ({
     exitCode: 0,
     signal: null,
     timedOut: false,
@@ -2783,9 +2783,9 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     let finishReviewer!: () => void;
     const reviewerMayFinish = new Promise<void>((resolve) => { finishReviewer = resolve; });
     const execute = mockAdapterExecute.getMockImplementation()!;
-    mockAdapterExecute.mockImplementationOnce(async () => {
+    mockAdapterExecute.mockImplementationOnce(async (...args: Parameters<typeof execute>) => {
       await reviewerMayFinish;
-      return execute();
+      return execute(...args);
     });
     try {
       await heartbeat.resumeQueuedRuns();

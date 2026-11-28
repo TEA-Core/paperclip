@@ -59,6 +59,7 @@ import {
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   getAvailableConnectionMethod,
   getConnectableAppDefinition,
+  type CreateToolConnection,
   type GoogleWorkspaceConnectorProfileId,
 } from "@paperclipai/shared";
 import {
@@ -110,6 +111,25 @@ function createTestToolAccessService(
     remoteHttpRequest: async (url, init) => fetch(url, init),
     ...options,
   });
+}
+
+/**
+ * The service accepts parsed route input, where these fields carry schema defaults.
+ * transportConfig mirrors config, which is the service's own fallback when it is omitted.
+ */
+function connectionInput(
+  input: Omit<CreateToolConnection, "connectionPurpose" | "authKind" | "ownership" | "connectionKind" | "transportConfig" | "credentialSecretRefs">
+    & Partial<CreateToolConnection>,
+): CreateToolConnection {
+  return {
+    connectionPurpose: "tool",
+    authKind: "none",
+    ownership: "customer",
+    connectionKind: "managed",
+    credentialSecretRefs: [],
+    ...input,
+    transportConfig: input.transportConfig ?? input.config ?? {},
+  };
 }
 
 function fakeGoogleWorkspaceConnector(
@@ -6663,7 +6683,7 @@ describeEmbeddedPostgres("tool access service", () => {
     );
 
     expect(reconnected.connectionId).toBe(first.connectionId);
-    expect(reconnected.connection.config.headerPolicy).toEqual({ metadata: { forward: [] } });
+    expect(reconnected.connection.config!.headerPolicy).toEqual({ metadata: { forward: [] } });
   });
 
   it("forwards Paperclip context headers by default for a Telem.AI connection", async () => {
@@ -9662,7 +9682,7 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(grant).toMatchObject({ kind: "user", status: "active" });
     // PAP-18538: this token response carries no `scope`, so the recorded scope is inferred
     // from the request rather than asserted by the provider. Keep the distinction visible.
-    expect(grant.providerTenant.oauth).toMatchObject({
+    expect(grant.providerTenant!.oauth).toMatchObject({
       scopes: ["channels:read"],
       scopeSource: "requested_fallback",
       unrequestedScopes: [],
@@ -10700,13 +10720,13 @@ describeEmbeddedPostgres("tool access service", () => {
       throw new Error(`unexpected fetch ${href}`);
     });
 
-    const connection = await service.createConnection(company.id, {
+    const connection = await service.createConnection(company.id, connectionInput({
       name: `Narrow generic ${randomUUID()}`,
       transport: "mcp_remote",
       config: { url: "https://narrow.example.test/mcp" },
       enabled: true,
       status: "active",
-    });
+    }));
     const started = await service.startOAuth(company.id, connection.id, {
       redirectUri: "https://paperclip.example/api/tools/oauth/callback",
       actor: { actorType: "user", actorId: userId },
