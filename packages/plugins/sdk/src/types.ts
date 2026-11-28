@@ -1258,6 +1258,12 @@ export type PluginIssueListRow = Omit<
   "executionPolicy" | "executionState" | "executionWorkspaceSettings"
 >;
 
+/**
+ * Blocker relationship helpers. Without `issues.read`, every returned relation
+ * summary carries only its title and allow-listed metadata, and the other
+ * fields of its `scheduledRetry` and `activeRecoveryAction`, such as the retry
+ * run's `error`, are `null` (see PLUGIN_SPEC.md).
+ */
 export interface PluginIssueRelationsClient {
   /** Read blocker relationships for an issue. Requires `issue.relations.read`. */
   get(issueId: string, companyId: string): Promise<PluginIssueRelationSummary>;
@@ -1407,8 +1413,9 @@ export interface PluginIssueSummariesClient {
   /**
    * Read the compact orchestration inputs a workflow plugin needs for an
    * issue or issue subtree. Requires `issues.orchestration.read`. Without
-   * `issues.read`, run summaries carry only their metadata, and `error` is `null`
-   * (see PLUGIN_SPEC.md).
+   * `issues.read`, run summaries carry only their metadata, and `error` is `null`;
+   * relation summaries are reduced as from `relations.get`; and `costs.billingCode`
+   * is `null` unless the input supplied it (see PLUGIN_SPEC.md).
    */
   getOrchestration(input: {
     issueId: string;
@@ -1535,7 +1542,8 @@ export interface PluginIssuesClient {
    * summaries. Requires `issue.subtree.read`. Without `issues.read`, issues,
    * relation and document summaries carry only their titles and metadata, and
    * run summaries only their metadata; every other field, such as an issue's
-   * `description` or a run's `error`, is `null` (see PLUGIN_SPEC.md).
+   * `description`, a run's `error` or a relation's scheduled retry `error`, is
+   * `null` (see PLUGIN_SPEC.md).
    */
   getSubtree(
     issueId: string,

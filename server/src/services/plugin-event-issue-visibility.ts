@@ -59,6 +59,40 @@ export function pluginIssueRecordForRecipient<T extends object>(record: T): T {
   return reduced as T;
 }
 
+/** Record fields of an issue relation summary that describe a run or a recovery, not an issue. */
+const RELATION_SUMMARY_RECORD_FIELDS = ["scheduledRetry", "activeRecoveryAction"] as const;
+
+function relationIssueSummaryForRecipient<T extends object>(summary: T): T {
+  const source = summary as Record<string, unknown>;
+  const reduced = pluginIssueRecordForRecipient(source);
+  for (const field of RELATION_SUMMARY_RECORD_FIELDS) {
+    const value = source[field];
+    if (isRecord(value)) reduced[field] = pluginIssueRecordForRecipient(value);
+  }
+  if (Array.isArray(source.terminalBlockers)) {
+    reduced.terminalBlockers = source.terminalBlockers.filter(isRecord).map(relationIssueSummaryForRecipient);
+  }
+  return reduced as T;
+}
+
+/**
+ * An issue's relation summaries as a plugin without `issues.read` may receive
+ * them. Each related issue, and each terminal blocker under it, keeps its
+ * title and allow-listed metadata (see `pluginIssueRecordForRecipient`). Its
+ * scheduled retry and active recovery action keep their allow-listed metadata,
+ * and every other field of them, such as the retry run's `error` text, is
+ * `null`.
+ */
+export function pluginIssueRelationsForRecipient<
+  T extends { blockedBy: readonly object[]; blocks: readonly object[] },
+>(relations: T): T {
+  return {
+    ...relations,
+    blockedBy: relations.blockedBy.map(relationIssueSummaryForRecipient),
+    blocks: relations.blocks.map(relationIssueSummaryForRecipient),
+  };
+}
+
 /**
  * The payload of an event or activity entry about an entity as a plugin may
  * receive it. A plugin without `issues.read` receives an entry about any

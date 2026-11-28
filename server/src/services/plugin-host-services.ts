@@ -50,6 +50,7 @@ import {
   pluginEntityPayloadForRecipient,
   pluginEventForRecipient,
   pluginIssueRecordForRecipient,
+  pluginIssueRelationsForRecipient,
   pluginRunPayloadForRecipient,
 } from "./plugin-event-issue-visibility.js";
 import { createRunIssueLookup } from "./run-issue-lookup.js";
@@ -1195,7 +1196,9 @@ export function buildHostServices(
         previousBlockedByIssueIds: previous.blockedBy.map((relation) => relation.id),
       },
     });
-    return relations;
+    // A plugin without issues.read gets relation summaries reduced to titles
+    // and allow-listed metadata, the same as from issues.relations.get.
+    return pluginCanReadIssues(options.manifest) ? relations : pluginIssueRelationsForRecipient(relations);
   };
 
   const getIssueCostSummary = async (
@@ -2044,7 +2047,10 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         requireInCompany("Issue", await issues.getById(params.issueId), companyId);
-        return await issues.getRelationSummaries(params.issueId);
+        const relations = await issues.getRelationSummaries(params.issueId);
+        // A plugin without issues.read gets related issue titles and
+        // allow-listed metadata only; a scheduled retry loses its error text.
+        return pluginCanReadIssues(options.manifest) ? relations : pluginIssueRelationsForRecipient(relations);
       },
       async setBlockedBy(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2217,8 +2223,9 @@ export function buildHostServices(
         };
         if (pluginCanReadIssues(options.manifest)) return subtree;
         // A plugin without issues.read gets issue, relation and document
-        // titles and allow-listed metadata only; run summaries lose their
-        // error text. Assignee summaries describe agents and stay unchanged.
+        // titles and allow-listed metadata only; run summaries and relation
+        // scheduled retries lose their error text. Assignee summaries
+        // describe agents and stay unchanged.
         return {
           ...subtree,
           issues: subtree.issues.map(pluginIssueRecordForRecipient),
@@ -2226,10 +2233,7 @@ export function buildHostServices(
             ? {
                 relations: Object.fromEntries(Object.entries(subtree.relations).map(([issueId, relation]) => [
                   issueId,
-                  {
-                    blockedBy: relation.blockedBy.map(pluginIssueRecordForRecipient),
-                    blocks: relation.blocks.map(pluginIssueRecordForRecipient),
-                  },
+                  pluginIssueRelationsForRecipient(relation),
                 ])),
               }
             : {}),
@@ -2454,10 +2458,18 @@ export function buildHostServices(
           issueId: rootIssue.id,
           companyId,
           subtreeIssueIds,
-          relations: Object.fromEntries(relationPairs),
+          relations: Object.fromEntries(
+            pluginCanReadIssues(options.manifest)
+              ? relationPairs
+              : relationPairs.map(([issueId, relations]) => [issueId, pluginIssueRelationsForRecipient(relations)] as const),
+          ),
           approvals: approvalRows,
           runs: pluginCanReadIssues(options.manifest) ? runs : runs.map(pluginIssueRecordForRecipient),
-          costs: costsSummary,
+          // The issue's own billing code is issue content, the same as on the
+          // issue row; a billing code the plugin supplied is its own input.
+          costs: pluginCanReadIssues(options.manifest) || params.billingCode != null
+            ? costsSummary
+            : { ...costsSummary, billingCode: null },
           openBudgetIncidents,
           invocationBlocks,
         };

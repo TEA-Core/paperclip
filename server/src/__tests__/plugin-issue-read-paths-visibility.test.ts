@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { IssueRelationIssueSummary, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   activityLog,
   agents,
@@ -40,6 +40,8 @@ function manifest(capabilities: string[]) {
 const WITHOUT_ISSUES_READ = [
   "issue.subtree.read",
   "issue.comments.read",
+  "issue.relations.read",
+  "issue.relations.write",
   "authorization.audit.read",
   "issues.orchestration.read",
 ];
@@ -372,6 +374,115 @@ describeEmbeddedPostgres("plugin issue read paths for plugins without issues.rea
     const summary = await host.issues.getOrchestrationSummary({ issueId: rootId, companyId });
 
     expect(summary.runs[0]).toMatchObject({ error: `${RESTRICTED} run error text` });
+    host.dispose();
+  });
+
+  async function seedScheduledRetry(companyId: string, agentId: string, issueId: string) {
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "scheduled_retry",
+      contextSnapshot: { issueId },
+      scheduledRetryAt: new Date("2026-01-07T00:00:00Z"),
+      scheduledRetryAttempt: 1,
+      scheduledRetryReason: "transient_failure",
+      error: `${RESTRICTED} retry error text`,
+      errorCode: "adapter_failed",
+    });
+  }
+
+  function expectWithheldScheduledRetry(summary: IssueRelationIssueSummary | undefined, agentId: string) {
+    expect(summary).toMatchObject({ title: "Child title", identifier: "RP-2", status: "blocked" });
+    expect(summary?.scheduledRetry).toMatchObject({ status: "scheduled_retry", agentId, errorCode: "adapter_failed" });
+    expect(summary?.scheduledRetry).toHaveProperty("error", null);
+    expect(summary?.scheduledRetry).toHaveProperty("agentName", null);
+  }
+
+  it("withholds scheduled retry error text from issue relations for a plugin without issues.read", async () => {
+    const { companyId, rootId, childId, agentId } = await seedTree();
+    await seedScheduledRetry(companyId, agentId, childId);
+    const host = services(WITHOUT_ISSUES_READ);
+
+    const relations = await host.issues.getRelations({ issueId: rootId, companyId });
+
+    expect(JSON.stringify(relations)).not.toContain(RESTRICTED);
+    expect(relations.blocks).toHaveLength(1);
+    expectWithheldScheduledRetry(relations.blocks[0], agentId);
+    host.dispose();
+  });
+
+  it("returns scheduled retry error text in issue relations to a plugin with issues.read", async () => {
+    const { companyId, rootId, childId, agentId } = await seedTree();
+    await seedScheduledRetry(companyId, agentId, childId);
+    const host = services(WITH_ISSUES_READ);
+
+    const relations = await host.issues.getRelations({ issueId: rootId, companyId });
+
+    expect(relations.blocks[0]?.scheduledRetry).toMatchObject({ agentName: "Runner", error: `${RESTRICTED} retry error text` });
+    host.dispose();
+  });
+
+  it("withholds scheduled retry error text from orchestration relations for a plugin without issues.read", async () => {
+    const { companyId, rootId, childId, agentId } = await seedTree();
+    await seedScheduledRetry(companyId, agentId, childId);
+    const host = services(WITHOUT_ISSUES_READ);
+
+    const summary = await host.issues.getOrchestrationSummary({ issueId: rootId, companyId, includeSubtree: true });
+
+    expect(JSON.stringify(summary)).not.toContain(RESTRICTED);
+    expectWithheldScheduledRetry(summary.relations[rootId]?.blocks[0], agentId);
+    expect(summary.costs.billingCode).toBeNull();
+    host.dispose();
+  });
+
+  it("returns scheduled retry error text in orchestration relations to a plugin with issues.read", async () => {
+    const { companyId, rootId, childId, agentId } = await seedTree();
+    await seedScheduledRetry(companyId, agentId, childId);
+    const host = services(WITH_ISSUES_READ);
+
+    const summary = await host.issues.getOrchestrationSummary({ issueId: rootId, companyId });
+
+    expect(summary.relations[rootId]?.blocks[0]?.scheduledRetry).toMatchObject({
+      error: `${RESTRICTED} retry error text`,
+    });
+    expect(summary.costs.billingCode).toBe(`${RESTRICTED} billing code`);
+    host.dispose();
+  });
+
+  it("withholds scheduled retry error text from subtree relations for a plugin without issues.read", async () => {
+    const { companyId, rootId, childId, agentId } = await seedTree();
+    await seedScheduledRetry(companyId, agentId, childId);
+    const host = services(WITHOUT_ISSUES_READ);
+
+    const subtree = await host.issues.getSubtree({ issueId: rootId, companyId, includeRelations: true });
+
+    expect(JSON.stringify(subtree)).not.toContain(RESTRICTED);
+    expectWithheldScheduledRetry(subtree.relations?.[rootId]?.blocks[0], agentId);
+    host.dispose();
+  });
+
+  it("withholds scheduled retry error text from relation updates for a plugin without issues.read", async () => {
+    const { companyId, rootId, childId, agentId } = await seedTree();
+    await seedScheduledRetry(companyId, agentId, childId);
+    const host = services(WITHOUT_ISSUES_READ);
+
+    const relations = await host.issues.addBlockers({ issueId: rootId, blockerIssueIds: [], companyId });
+
+    expect(JSON.stringify(relations)).not.toContain(RESTRICTED);
+    expectWithheldScheduledRetry(relations.blocks[0], agentId);
+    host.dispose();
+  });
+
+  it("returns scheduled retry error text from relation updates to a plugin with issues.read", async () => {
+    const { companyId, rootId, childId, agentId } = await seedTree();
+    await seedScheduledRetry(companyId, agentId, childId);
+    const host = services(WITH_ISSUES_READ);
+
+    const relations = await host.issues.addBlockers({ issueId: rootId, blockerIssueIds: [], companyId });
+
+    expect(relations.blocks[0]?.scheduledRetry).toMatchObject({ error: `${RESTRICTED} retry error text` });
     host.dispose();
   });
 });
