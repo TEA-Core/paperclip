@@ -983,10 +983,12 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
           return Response.json({ id: REPO_ID, node_id: "R_paperclip", full_name: "TEA-Core/paperclip" });
         }
         const pull = url.match(/\/repos\/TEA-Core\/paperclip\/pulls\/(\d+)$/);
-        const product = pull ? products.find((candidate) => candidate.number === Number(pull[1])) : undefined;
-        if (pull && product) {
-          const live = pulls[product.number]
-            ?? livePull(product.number, String(product.metadata.mergeCommitSha ?? OTHER_MERGE_SHA));
+        const number = pull ? Number(pull[1]) : null;
+        const product = number === null ? undefined : products.find((candidate) => candidate.number === number);
+        // A PR named only in `pulls` (for example one added after the merge proof) is served from there.
+        const live = number === null ? undefined : pulls[number]
+          ?? (product ? livePull(product.number, String(product.metadata.mergeCommitSha ?? OTHER_MERGE_SHA)) : undefined);
+        if (live !== undefined) {
           if (live instanceof Error) throw live;
           return live instanceof Response ? live.clone() : Response.json(live);
         }
@@ -1287,35 +1289,98 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       expect(await db.select().from(issueExecutionDecisions)).toEqual([]);
     });
 
-    it("refuses the verdict when an open pull_request work product is added after the merge proof", async () => {
+    // This PATCH door (an assigned agent closing its own card) takes the merge proof twice: before
+    // its run stop and again after it. The work product below is added after the last proof, so only
+    // the recheck inside the verdict's write transaction can see it.
+    const PROOF_READS = 2;
+    async function verdictWithWorkProductAddedAfterProof(
+      added: { status: string; metadata: Record<string, unknown> },
+      pulls: Record<number, Response | Error | Record<string, unknown>> = {},
+    ) {
       const fixture = await pendingDelivery({ missing: true });
-      // This PATCH door (an assigned agent closing its own card) takes the merge proof twice: before
-      // its run stop and again after it. The open work product is added after the last proof, so only
-      // the re-read inside the verdict's write transaction can see it.
-      const PROOF_READS = 2;
       const review = await mergedFirstReview(fixture, [merged(4412, true, { mergeCommitSha: MERGE_SHA })], {
+        pulls,
         afterProofRead: async (readIndex) => {
           if (readIndex !== PROOF_READS) return;
           await db.insert(issueWorkProducts).values({
             companyId: fixture.company.id, issueId: fixture.issue.id, type: "pull_request", provider: "github",
             externalId: "TEA-Core/paperclip#4499", title: "PR #4499 TEA-Core/paperclip",
-            url: "https://github.com/TEA-Core/paperclip/pull/4499", status: "open",
-            reviewState: "none", isPrimary: false, healthStatus: "unknown", metadata: {},
+            url: "https://github.com/TEA-Core/paperclip/pull/4499", status: added.status,
+            reviewState: "none", isPrimary: false, healthStatus: "unknown", metadata: added.metadata,
           });
         },
       });
-
       const response = await review.approve(MERGE_SHA);
-
       expect(review.identityReads()).toBe(PROOF_READS);
+      return { fixture, response };
+    }
+
+    async function expectNotDone(fixture: Awaited<ReturnType<typeof pendingDelivery>>) {
+      const stored = await fixture.read();
+      expect(stored.completedAt).toBeNull();
+      expect((stored.executionState as Record<string, any>).approvalStatus?.finalDeliveryUncertified).toBeUndefined();
+    }
+
+    it("refuses the verdict when an open pull_request work product is added after the merge proof", async () => {
+      const { fixture, response } = await verdictWithWorkProductAddedAfterProof({ status: "open", metadata: {} });
+
       await expectRefused(fixture, response, {
         landingProofRefusal: { code: "merged_first_work_product_unmerged", reason: expect.stringContaining("TEA-Core/paperclip#4499 (status open)") },
         deterministic: true,
       });
       expect(response.body.details.remedy).toContain("This refusal is deterministic for this delivery");
-      const stored = await fixture.read();
-      expect(stored.completedAt).toBeNull();
-      expect((stored.executionState as Record<string, any>).approvalStatus?.finalDeliveryUncertified).toBeUndefined();
+      await expectNotDone(fixture);
+    });
+
+    it("refuses a work product added after the proof whose row claims merged with a fake merge commit", async () => {
+      // The row says merged with a merge commit; GitHub merged the PR at a different commit.
+      const { fixture, response } = await verdictWithWorkProductAddedAfterProof(
+        { status: "merged", metadata: { mergeCommitSha: "f".repeat(40), mergedAt: MERGED_AT } },
+        { 4499: livePull(4499, OTHER_MERGE_SHA) },
+      );
+
+      await expectRefused(fixture, response, {
+        landingProofRefusal: { code: "merged_first_stale_record", reason: expect.stringContaining("TEA-Core/paperclip#4499") },
+        deterministic: true,
+      });
+      await expectNotDone(fixture);
+    });
+
+    it("refuses a work product added after the proof whose row claims merged while GitHub has it open", async () => {
+      const { fixture, response } = await verdictWithWorkProductAddedAfterProof(
+        { status: "merged", metadata: { mergeCommitSha: OTHER_MERGE_SHA } },
+        { 4499: { ...livePull(4499, OTHER_MERGE_SHA), state: "open", merged: false, merged_at: null } },
+      );
+
+      await expectRefused(fixture, response, {
+        landingProofRefusal: { code: "merged_first_pr_not_merged" },
+        deterministic: true,
+      });
+      await expectNotDone(fixture);
+    });
+
+    it("refuses (fails closed) when GitHub cannot be read for a work product added after the proof", async () => {
+      const { fixture, response } = await verdictWithWorkProductAddedAfterProof(
+        { status: "merged", metadata: { mergeCommitSha: OTHER_MERGE_SHA } },
+        { 4499: Response.json({ message: "Not Found" }, { status: 404 }) },
+      );
+
+      await expectRefused(fixture, response, {
+        landingProofRefusal: { code: "merged_first_pr_unreadable", reason: expect.stringContaining("HTTP 404") },
+        deterministic: false,
+      });
+      expect(response.body.details.remedy).toContain("This refusal is not deterministic for this delivery");
+      await expectNotDone(fixture);
+    });
+
+    it("admits the verdict when a work product added after the proof is verified merged live", async () => {
+      const { fixture, response } = await verdictWithWorkProductAddedAfterProof(
+        { status: "merged", metadata: { mergeCommitSha: OTHER_MERGE_SHA } },
+        { 4499: livePull(4499, OTHER_MERGE_SHA) },
+      );
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect((await fixture.read()).status).toBe("done");
     });
 
     it("records nothing when an agent that is not the stage participant submits the merged-first verdict", async () => {

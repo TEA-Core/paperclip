@@ -248,6 +248,7 @@ import {
   recordApprovalAnchor,
   readCertifiedFinalDelivery,
   readUncertifiedFinalDelivery,
+  recheckMergedFirstWorkProducts,
   recordApprovalPublishOutcome,
   resolveApprovalDecisionHead,
   preflightFinalDelivery,
@@ -4855,6 +4856,8 @@ export function issueRoutes(
     "assigneeAgentId" | "assigneeUserId"
   >;
   const FINAL_DELIVERY_PREFLIGHT_TIMEOUT_MS = 20_000;
+  // SUP-25478: the budget for the live recheck that runs under the issue row lock.
+  const MERGED_FIRST_RECHECK_TIMEOUT_MS = 15_000;
 
   async function resolveFinalDeliveryResolution(issue: FinalDeliveryIssue): Promise<FinalDeliveryResolution> {
     const [summaryGeneration] = await db
@@ -5054,41 +5057,48 @@ export function issueRoutes(
       // certifies no head, and the post-commit hook records the arm as
       // skipped merged-before-verdict with that merge commit as evidence.
       if (decisionId && verdict.mergedBeforeVerdict && verdict.reason.startsWith("no-pr:")) {
-        const { mergeCommitSha, workProduct, baseRef, mergedAt } = verdict.mergedBeforeVerdict;
+        const { mergeCommitSha, workProduct, baseRef, mergedAt, coveredWorkProducts } = verdict.mergedBeforeVerdict;
         // Every door inserts the decision row in this locked transaction with the
         // default created_at = now(), the transaction timestamp, so now() here is
         // the decision row's createdAt. The unlocked pre-check defers to it.
         if (options.locked) {
           // The merge proof was taken before this transaction. Re-read the card's
-          // pull_request work products under the row lock (FOR UPDATE) so one added
-          // or reopened after the proof, still not merged, refuses the verdict.
-          const unmerged = await options.locked.tx
-            .select({ externalId: issueWorkProducts.externalId, title: issueWorkProducts.title, status: issueWorkProducts.status })
-            .from(issueWorkProducts)
-            .where(and(
-              eq(issueWorkProducts.companyId, issue.companyId),
-              eq(issueWorkProducts.issueId, issue.id),
-              eq(issueWorkProducts.type, "pull_request"),
-            ))
-            .for("update")
-            .then((rows) => rows.filter((row) => row.status !== "merged"));
-          if (unmerged.length > 0) {
-            const named = unmerged.map((row) => `${row.externalId ?? row.title} (status ${row.status})`).join(", ");
-            const reason = `pull_request work products not merged at the verdict: ${named}`;
-            const landingProofRefusal = { code: "merged_first_work_product_unmerged", reason };
+          // pull_request work products under the row lock (FOR UPDATE): one not
+          // merged refuses, and one added or changed after the proof is verified
+          // live (its stored status is never trusted). Like the zero-delta close,
+          // these GitHub reads run under the row lock, within a bounded budget.
+          const lockedTx = options.locked.tx;
+          let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+          const recheck = await Promise.race([
+            recheckMergedFirstWorkProducts(lockedTx, issue.companyId, issue.id, coveredWorkProducts, baseRef),
+            // Executor form: the server's ES2023 compiler library has no Promise.withResolvers.
+            new Promise<{ ok: false; code: string; reason: string }>((resolve) => {
+              budgetTimer = setTimeout(() => resolve({
+                ok: false,
+                code: "merged_first_pr_unreadable",
+                reason: `the live recheck of the work products added after the merge proof did not finish within ${MERGED_FIRST_RECHECK_TIMEOUT_MS / 1000} seconds`,
+              }), MERGED_FIRST_RECHECK_TIMEOUT_MS);
+            }),
+          ]).catch((err: unknown) => ({
+            ok: false as const,
+            code: "merged_first_pr_unreadable",
+            reason: `the live recheck of the work products failed: ${err instanceof Error ? err.message : String(err)}`,
+          })).finally(() => clearTimeout(budgetTimer));
+          if (!recheck.ok) {
+            const landingProofRefusal = { code: recheck.code, reason: recheck.reason };
             const disposition = finalDeliveryRefusalDisposition(verdict.reason, landingProofRefusal.code);
             throw conflict("Final repository delivery preflight refused; stage remains pending", {
               code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId,
-              remedy: `Delivery owner ${deliveryOwnerIssueId}: the merge proof covered every linked pull_request work product, but this card now links ${reason}. A merged-first verdict needs every linked pull request merged: merge it, or remove the work product if it is not this card's delivery, then submit the final verdict again. ${verdict.reason}${disposition.text}`,
+              remedy: `Delivery owner ${deliveryOwnerIssueId}: the merge proof was taken before this verdict, and the card's pull_request work products as they are now do not pass it: ${recheck.code}: ${recheck.reason}. A merged-first verdict needs every linked pull request merged and verified live: merge it, correct its record, or remove the work product if it is not this card's delivery, then submit the final verdict again. ${verdict.reason}${disposition.text}`,
               deterministic: disposition.deterministic,
               landingProofRefusal,
             });
           }
-          const [stamp] = await options.locked.tx
+          const [stamp] = await lockedTx
             .select({ decidedAtMs: sql<number>`extract(epoch from now()) * 1000`.mapWith(Number) })
             .from(issueRows)
             .where(and(eq(issueRows.companyId, issue.companyId), eq(issueRows.id, issue.id)));
-          const mergedAtMs = Date.parse(mergedAt);
+          const mergedAtMs = Math.max(Date.parse(mergedAt), recheck.latestMergedAtMs ?? Number.NEGATIVE_INFINITY);
           if (!stamp || !Number.isFinite(stamp.decidedAtMs) || !(mergedAtMs <= stamp.decidedAtMs)) {
             const decidedAt = stamp && Number.isFinite(stamp.decidedAtMs) ? new Date(stamp.decidedAtMs).toISOString() : "an unreadable time";
             const reason = `the pull request merged at ${mergedAt}, after this final verdict recorded at ${decidedAt}`;

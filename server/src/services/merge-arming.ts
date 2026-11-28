@@ -3596,7 +3596,14 @@ export type DecisionHeadResolution =
        * branch. The final-delivery preflight then admits the verdict with no
        * certified head (merged before the verdict); no other caller reads it.
        */
-      mergedBeforeVerdict?: { mergeCommitSha: string; workProduct: string; baseRef: string; mergedAt: string };
+      mergedBeforeVerdict?: {
+        mergeCommitSha: string;
+        workProduct: string;
+        baseRef: string;
+        mergedAt: string;
+        /** The pull_request work products the proof checked, as they were (id, updatedAt ISO). */
+        coveredWorkProducts: Array<{ id: string; updatedAt: string }>;
+      };
       /**
        * SUP-25478: a remedy specific to this refusal, used by the final-delivery
        * preflight instead of its generic open-PR remedy when the generic one
@@ -3997,6 +4004,8 @@ async function resolveMergedBeforeVerdictLanding(
 ): Promise<DecisionHeadResolution> {
   const products = await db
     .select({
+      id: issueWorkProducts.id,
+      updatedAt: issueWorkProducts.updatedAt,
       title: issueWorkProducts.title,
       externalId: issueWorkProducts.externalId,
       status: issueWorkProducts.status,
@@ -4110,39 +4119,10 @@ async function resolveMergedBeforeVerdictLanding(
   let latestMergedAt: { ms: number; iso: string } | null = null;
   for (const [key, claim] of claims) {
     const { pr } = claim;
-    if (`${pr.owner}/${pr.repo}`.toLowerCase() !== cardRepo.toLowerCase()) {
-      return liveRefusal(claim.label, pr, "merged_first_wrong_repository",
-        `the work product names ${pr.owner}/${pr.repo}, not this card's delivery repository ${cardRepo}`);
-    }
-    const read = await readWorkProductPullRequest(db, companyId, identity.repo.owner, identity.repo.repo, pr.pullRequestNumber);
-    if (!read.ok) return liveRefusal(claim.label, pr, "merged_first_pr_unreadable", read.reason);
-    const live = read.live;
-    if (live.merged !== true) {
-      return liveRefusal(claim.label, pr, "merged_first_pr_not_merged",
-        live.state === "closed" ? "the pull request was closed without merging" : "the pull request is still open");
-    }
-    if ((live.baseRepoFullName ?? "").toLowerCase() !== cardRepo.toLowerCase()) {
-      return liveRefusal(claim.label, pr, "merged_first_wrong_repository",
-        `the pull request targets ${live.baseRepoFullName ?? "an unreadable repository"}, not ${cardRepo}`);
-    }
-    if ((live.headRepoFullName ?? "").toLowerCase() !== cardRepo.toLowerCase()) {
-      return liveRefusal(claim.label, pr, "merged_first_fork_head",
-        `the pull request head is in ${live.headRepoFullName ?? "an unreadable repository"}, not ${cardRepo}`);
-    }
-    if (live.baseRef !== baseRef) {
-      return liveRefusal(claim.label, pr, "merged_first_wrong_base",
-        `the pull request merged into ${live.baseRef ?? "an unreadable base branch"}, not the card's base branch ${baseRef}`);
-    }
-    const mergedAt = live.mergedAt ? Date.parse(live.mergedAt) : Number.NaN;
-    if (Number.isNaN(mergedAt)) {
-      return liveRefusal(claim.label, pr, "merged_first_pr_unreadable", "GitHub reported no readable merged_at time");
-    }
+    const checked = await checkMergedPullRequestClaimLive(db, companyId, identity.repo, baseRef, pr, claim.recordedMergeShas);
+    if (!checked.ok) return liveRefusal(claim.label, pr, checked.code, checked.reason);
+    const { live, mergedAtMs: mergedAt } = checked;
     if (!latestMergedAt || mergedAt > latestMergedAt.ms) latestMergedAt = { ms: mergedAt, iso: live.mergedAt! };
-    const liveMergeSha = readFullSha(live.mergeCommitSha);
-    if (claim.recordedMergeShas.size > 1 || [...claim.recordedMergeShas].some((sha) => sha !== liveMergeSha)) {
-      return liveRefusal(claim.label, pr, "merged_first_stale_record",
-        `the recorded metadata.mergeCommitSha (${[...claim.recordedMergeShas].join(", ")}) is not the pull request's merge commit ${liveMergeSha ?? "(unreadable)"}`);
-    }
     if (key === primaryKey && readFullSha(live.headSha) !== reviewedHeadSha) {
       return liveRefusal(claim.label, pr, "merged_first_head_not_reviewed",
         `the pull request merged at head ${live.headSha}, not the reviewed head ${reviewedHeadSha} the control plane recorded`);
@@ -4179,8 +4159,131 @@ async function resolveMergedBeforeVerdictLanding(
       workProduct: label,
       baseRef: verified.proof.baseRef,
       mergedAt: latestMergedAt.iso,
+      coveredWorkProducts: products.map((product) => ({ id: product.id, updatedAt: product.updatedAt.toISOString() })),
     },
   };
+}
+
+type MergedClaimLiveCheck =
+  | { ok: true; live: HeadShaSuccess; mergedAtMs: number }
+  | { ok: false; code: string; reason: string };
+
+/**
+ * SUP-25478: one merged pull request claim checked live: it is in the card's
+ * delivery repository (the claim, the live base and the live head, so not a
+ * fork), merged into the card's base branch, with a readable `merged_at`, at
+ * the one merge commit its work products record (when they record one), and
+ * that merge commit is on the base branch by the GitHub compare
+ * (verifyMergedPullRequestOnBaseBranch). Shared by the merge proof and the
+ * under-lock recheck of work products the proof did not cover.
+ */
+async function checkMergedPullRequestClaimLive(
+  db: Db,
+  companyId: string,
+  cardRepo: { owner: string; repo: string },
+  baseRef: string,
+  pr: { owner: string; repo: string; pullRequestNumber: number },
+  recordedMergeShas: Set<string>,
+): Promise<MergedClaimLiveCheck> {
+  const cardRepoName = `${cardRepo.owner}/${cardRepo.repo}`;
+  if (`${pr.owner}/${pr.repo}`.toLowerCase() !== cardRepoName.toLowerCase()) {
+    return { ok: false, code: "merged_first_wrong_repository", reason: `the work product names ${pr.owner}/${pr.repo}, not this card's delivery repository ${cardRepoName}` };
+  }
+  const read = await readWorkProductPullRequest(db, companyId, cardRepo.owner, cardRepo.repo, pr.pullRequestNumber);
+  if (!read.ok) return { ok: false, code: "merged_first_pr_unreadable", reason: read.reason };
+  const { live, token } = read;
+  if (live.merged !== true) {
+    return { ok: false, code: "merged_first_pr_not_merged", reason: live.state === "closed" ? "the pull request was closed without merging" : "the pull request is still open" };
+  }
+  if ((live.baseRepoFullName ?? "").toLowerCase() !== cardRepoName.toLowerCase()) {
+    return { ok: false, code: "merged_first_wrong_repository", reason: `the pull request targets ${live.baseRepoFullName ?? "an unreadable repository"}, not ${cardRepoName}` };
+  }
+  if ((live.headRepoFullName ?? "").toLowerCase() !== cardRepoName.toLowerCase()) {
+    return { ok: false, code: "merged_first_fork_head", reason: `the pull request head is in ${live.headRepoFullName ?? "an unreadable repository"}, not ${cardRepoName}` };
+  }
+  if (live.baseRef !== baseRef) {
+    return { ok: false, code: "merged_first_wrong_base", reason: `the pull request merged into ${live.baseRef ?? "an unreadable base branch"}, not the card's base branch ${baseRef}` };
+  }
+  const mergedAtMs = live.mergedAt ? Date.parse(live.mergedAt) : Number.NaN;
+  if (Number.isNaN(mergedAtMs)) return { ok: false, code: "merged_first_pr_unreadable", reason: "GitHub reported no readable merged_at time" };
+  const liveMergeSha = readFullSha(live.mergeCommitSha);
+  if (recordedMergeShas.size > 1 || [...recordedMergeShas].some((sha) => sha !== liveMergeSha)) {
+    return {
+      ok: false,
+      code: "merged_first_stale_record",
+      reason: `the recorded metadata.mergeCommitSha (${[...recordedMergeShas].join(", ")}) is not the pull request's merge commit ${liveMergeSha ?? "(unreadable)"}`,
+    };
+  }
+  const onBase = await verifyMergedPullRequestOnBaseBranch(token, cardRepo.owner, cardRepo.repo, baseRef, liveMergeSha, { requireVerifiedBranch: true });
+  if (onBase.outcome === "auth-failed") {
+    return { ok: false, code: "merged_first_pr_unreadable", reason: `the merge-commit containment check returned HTTP ${onBase.status}` };
+  }
+  if (onBase.outcome !== "proven") {
+    return { ok: false, code: onBase.notOnBase ? "merged_first_not_on_base" : "merged_first_pr_unreadable", reason: onBase.reason };
+  }
+  return { ok: true, live, mergedAtMs };
+}
+
+/**
+ * SUP-25478: the merge proof is taken before the verdict's write transaction,
+ * so a `pull_request` work product added or changed after it was never
+ * checked. Under the issue row lock, re-read the card's work products
+ * (FOR UPDATE). The stored row status is never trusted: a row that is not
+ * `merged` refuses, and every row the proof did not cover as it is now (its id
+ * and `updatedAt`) is verified live with checkMergedPullRequestClaimLive, and
+ * must record the merge commit it claims. Any refusal, GitHub failure
+ * included, refuses the verdict. Returns the latest live `merged_at` of the
+ * rechecked rows so the caller can hold it to the decision timestamp.
+ */
+export async function recheckMergedFirstWorkProducts(
+  tx: Db,
+  companyId: string,
+  issueId: string,
+  covered: Array<{ id: string; updatedAt: string }>,
+  baseRef: string,
+): Promise<{ ok: true; latestMergedAtMs: number | null } | { ok: false; code: string; reason: string }> {
+  const rows = await tx
+    .select({
+      id: issueWorkProducts.id,
+      updatedAt: issueWorkProducts.updatedAt,
+      externalId: issueWorkProducts.externalId,
+      title: issueWorkProducts.title,
+      status: issueWorkProducts.status,
+      metadata: issueWorkProducts.metadata,
+    })
+    .from(issueWorkProducts)
+    .where(and(
+      eq(issueWorkProducts.companyId, companyId),
+      eq(issueWorkProducts.issueId, issueId),
+      eq(issueWorkProducts.type, "pull_request"),
+    ))
+    .for("update");
+  const unmerged = rows.filter((row) => row.status !== "merged");
+  if (unmerged.length > 0) {
+    const named = unmerged.map((row) => `${row.externalId ?? row.title} (status ${row.status})`).join(", ");
+    return { ok: false, code: "merged_first_work_product_unmerged", reason: `pull_request work products not merged at the verdict: ${named}` };
+  }
+  const coveredKeys = new Set(covered.map((entry) => `${entry.id}@${entry.updatedAt}`));
+  const uncovered = rows.filter((row) => !coveredKeys.has(`${row.id}@${row.updatedAt.toISOString()}`));
+  if (uncovered.length === 0) return { ok: true, latestMergedAtMs: null };
+  const identity = await resolveDeliveryIdentity(tx, companyId, issueId);
+  if (!identity.repo) {
+    return { ok: false, code: "merged_first_wrong_repository", reason: "this card records no delivery repository to verify the added work products against" };
+  }
+  let latestMergedAtMs: number | null = null;
+  for (const row of uncovered) {
+    const label = row.externalId ?? row.title;
+    const pr = parseWorkProductPullRequest(row.externalId, row.metadata);
+    if (!pr) return { ok: false, code: "merged_first_unparseable_work_product", reason: `the work product ${label}, added after the merge proof, names no parseable pull request` };
+    const recorded = readFullSha(row.metadata?.mergeCommitSha);
+    if (!recorded) {
+      return { ok: false, code: "merged_first_stale_record", reason: `the work product ${label}, added or changed after the merge proof, records no metadata.mergeCommitSha to verify` };
+    }
+    const checked = await checkMergedPullRequestClaimLive(tx, companyId, identity.repo, baseRef, pr, new Set([recorded]));
+    if (!checked.ok) return { ok: false, code: checked.code, reason: `${label}, added or changed after the merge proof: ${checked.reason}` };
+    if (latestMergedAtMs === null || checked.mergedAtMs > latestMergedAtMs) latestMergedAtMs = checked.mergedAtMs;
+  }
+  return { ok: true, latestMergedAtMs };
 }
 
 /**
@@ -4227,7 +4330,7 @@ async function readWorkProductPullRequest(
   owner: string,
   repo: string,
   number: number,
-): Promise<{ ok: true; live: HeadShaSuccess } | { ok: false; reason: string }> {
+): Promise<{ ok: true; live: HeadShaSuccess; token: string } | { ok: false; reason: string }> {
   let candidates: GitHubTokenResolution[];
   try {
     candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
@@ -4237,7 +4340,7 @@ async function readWorkProductPullRequest(
   if (candidates.length === 0) return { ok: false, reason: `no GitHub credential resolves ${owner}/${repo}` };
   for (let i = 0; i < candidates.length; i++) {
     const live = await fetchPullRequestHeadSha(candidates[i]!.token, owner, repo, number);
-    if (live.ok) return { ok: true, live };
+    if (live.ok) return { ok: true, live, token: candidates[i]!.token };
     if ((live.status === 401 || live.status === 403) && i < candidates.length - 1) continue;
     if (live.status === 0) return { ok: false, reason: "the GitHub read failed with a network error or timeout" };
     if (live.status === 404) return { ok: false, reason: "GitHub returned HTTP 404: the pull request was not found" };
