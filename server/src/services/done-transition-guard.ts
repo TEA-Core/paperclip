@@ -7753,30 +7753,36 @@ async function evaluateDoneTransitionGuardCore(
     );
 
     if (linkedMergedPr === null && (attribution === null || mergedPrCount === null)) {
-      // An unmeasured probe leaves no live delivery proof: the identifier search or
-      // the attribution count that could show the work landed did not run. Failing
-      // open here let a card close a foreign branch whose worktree holds never-
-      // delivered edits whenever GitHub was unreachable. Refuse instead, and ask
-      // for a retry.
       const unmeasured = attribution === null ? "attribution" : "merged_pr";
+      const probeFailedToken = `foreign_workspace_branch_probe_failed:${unmeasured}`;
       if (landingDebtOwed) {
-        // The close wrapper already turns an unverified landing into the landing-
-        // debt refusal, so these cards keep that existing refusal path.
         return fallback(
           `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
             `and the attribution probe could not be fully measured (${unmeasured}); landing is not verified`,
           true,
-          appendSkipReason(foreignToken, `foreign_workspace_branch_probe_failed:${unmeasured}`),
+          appendSkipReason(foreignToken, probeFailedToken),
+        );
+      }
+      const dirty = ctx.worktreePath ? await worktreeHasUncommittedContent(ctx.worktreePath) : null;
+      if (dirty !== true) {
+        return fallback(
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
+            `and the attribution probe could not be fully measured (${unmeasured}); transition allowed`,
+          true,
+          appendSkipReason(foreignToken, probeFailedToken),
         );
       }
       return {
         allowed: false,
         reason:
           `Branch ${branch} is ahead of ${ctx.defaultRef} by ${aheadBy} commits and does not reference ` +
-          `${identifier} (foreign/workspace-shared branch), and the delivery probe could not be measured ` +
-          `(${unmeasured}; GitHub was unreachable or the worktree could not be read), so no live delivery ` +
-          "proof exists, so the close is refused whether or not the issue's worktree holds uncommitted work. " +
-          "Retry the close once GitHub is reachable.",
+          `${identifier} (foreign/workspace-shared branch), and the issue's worktree holds uncommitted ` +
+          "work that was never delivered. " +
+          (unmeasured === "merged_pr"
+            ? `The GitHub merged-PR probe for ${identifier} could not be measured, so no live delivery ` +
+              "proof exists. Deliver or discard that work, or retry the close once GitHub is reachable."
+            : `The attribution probe could not read the branch's commits, so no delivery proof exists. ` +
+              "Deliver that work via its own branch and deliver.sh, or discard it, before marking the issue done."),
         aheadBy,
         branch,
         defaultRef: ctx.defaultRef,
@@ -7784,7 +7790,7 @@ async function evaluateDoneTransitionGuardCore(
         repo: parsed.repo,
         mechanism: "delivery",
         skipped: false,
-        skipReason: appendSkipReason(prSkipReason, `foreign_workspace_branch_probe_failed:${unmeasured}`),
+        skipReason: appendSkipReason(prSkipReason, probeFailedToken),
       };
     }
 

@@ -4577,7 +4577,7 @@ describe("evaluateDoneTransitionGuard", () => {
       expect(result.skipReason).toContain(`foreign_workspace_branch:${foreignBranch}:SUP-12345`);
     });
 
-    describe("unmeasurable foreign-branch delivery probes refuse the close", () => {
+    describe("unmeasurable foreign-branch delivery probes", () => {
       const githubUnreachable = () =>
         ghFetchMock.mockImplementation(async (url: string) => {
           if (url.includes("/compare/")) {
@@ -4585,6 +4585,16 @@ describe("evaluateDoneTransitionGuard", () => {
           }
           if (url.includes("/search/issues")) {
             return new Response("upstream error", { status: 502 });
+          }
+          return new Response(JSON.stringify({}), { status: 404 });
+        });
+      const githubNoMergedPr = () =>
+        ghFetchMock.mockImplementation(async (url: string) => {
+          if (url.includes("/compare/")) {
+            return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+          }
+          if (url.includes("/search/issues")) {
+            return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: 200 });
           }
           return new Response(JSON.stringify({}), { status: 404 });
         });
@@ -4600,41 +4610,56 @@ describe("evaluateDoneTransitionGuard", () => {
         expect(result.skipped).toBe(false);
         expect(result.mechanism).toBe("delivery");
         expect(result.reason).toContain(foreignBranch);
-        expect(result.reason).toContain("could not be measured");
-        expect(result.reason).toContain("whether or not the issue's worktree holds uncommitted work");
-        expect(result.reason).toContain("Retry");
+        expect(result.reason).toContain("uncommitted work that was never delivered");
+        expect(result.reason).toContain("retry the close once GitHub is reachable");
         expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
       });
 
-      it("refuses a CLEAN worktree too: with GitHub unreachable there is no live delivery proof", async () => {
+      it("allows a CLEAN worktree when GitHub returns 502 for the merged-PR probe", async () => {
         setupDbMock({
           executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
         });
         mockGitProbe("5", "0", "");
         githubUnreachable();
         const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-        expect(result.allowed).toBe(false);
-        expect(result.reason).toContain("no live delivery proof");
-        expect(result.reason).toContain("refused whether or not");
+        expect(result.allowed).toBe(true);
+        expect(result.skipped).toBe(true);
+        expect(result.landingVerified).toBeUndefined();
+        expect(result.skipReason).toContain(`foreign_workspace_branch:${foreignBranch}:SUP-12345`);
         expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
       });
 
-      it("refuses when the attribution probe itself cannot be measured", async () => {
+      it("refuses a DIRTY worktree when the attribution probe cannot be measured, without blaming GitHub", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+        });
+        mockExecFile.mockImplementation(
+          (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+            if (args.includes("status")) {
+              cb(null, " M server/src/x.ts");
+              return;
+            }
+            cb(new Error("git log failed"), "");
+          },
+        );
+        githubNoMergedPr();
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.mechanism).toBe("delivery");
+        expect(result.reason).toContain("uncommitted work that was never delivered");
+        expect(result.reason).not.toContain("GitHub");
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:attribution");
+      });
+
+      it("allows when the attribution probe and the worktree status are both unmeasurable", async () => {
         setupDbMock({
           executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
         });
         mockGitProbeUnavailable();
-        ghFetchMock.mockImplementation(async (url: string) => {
-          if (url.includes("/compare/")) {
-            return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
-          }
-          if (url.includes("/search/issues")) {
-            return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: 200 });
-          }
-          return new Response(JSON.stringify({}), { status: 404 });
-        });
+        githubNoMergedPr();
         const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-        expect(result.allowed).toBe(false);
+        expect(result.allowed).toBe(true);
+        expect(result.skipped).toBe(true);
         expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:attribution");
       });
     });
