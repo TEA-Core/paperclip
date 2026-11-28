@@ -50547,137 +50547,6 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     ).toHaveLength(1);
   });
 
-  it("commits an accepted Slack close control while inbound-wakeup authorization holds the endpoint", async () => {
-    const fixture = await seedCompany();
-    const { callbacks, endpoint, runtime, service } =
-      await configuredSlackEndpoint(fixture);
-    const command = endpoint.setup.command;
-    if (!command) throw new Error("Slack endpoint did not expose its command");
-    if (!callbacks.onSlashCommand) {
-      throw new Error("Slack slash command callback was not registered");
-    }
-    const providerRuntime = runtime.endpoints.get(endpoint.id);
-    if (!providerRuntime) throw new Error("Expected Slack provider runtime");
-    const starterThreadId = "slack:D09CLOSELOCK:outbound-1";
-    const slashChannel = {
-      id: "slack:D09CLOSELOCK",
-      name: "direct message",
-      isDM: false,
-      post: vi.fn(async () => ({ id: "6200.1", threadId: starterThreadId })),
-      postEphemeral: vi.fn(),
-    } as never;
-    const invoke = async (text: string) =>
-      callbacks.onSlashCommand!({
-        endpointId: endpoint.id,
-        provider: "slack",
-        event: {
-          channel: slashChannel,
-          command,
-          text,
-          triggerId: `trigger-close-lock-${text}-${randomUUID()}`,
-          user: {
-            userId: "U-CLOSE-LOCK",
-            userName: "close-lock",
-            fullName: "Close Lock User",
-            isBot: false,
-            isMe: false,
-            isSystem: false,
-          },
-          raw: { command, text },
-          adapter: {} as never,
-          openModal: async () => undefined,
-        },
-      });
-
-    await invoke("Start a task for the close lock order");
-    await waitFor(async () =>
-      expect(await service.listConversations(endpoint.id)).toHaveLength(1),
-    );
-    const [conversation] = await service.listConversations(endpoint.id);
-    await service.processPendingPublications();
-    await invoke("close");
-    const [closePublication] = await db
-      .select({ id: chatPublications.id })
-      .from(chatPublications)
-      .where(
-        and(
-          eq(chatPublications.conversationId, conversation!.id),
-          like(chatPublications.idempotencyKey, "control:close:%"),
-        ),
-      );
-    if (!closePublication) throw new Error("Expected the close publication");
-
-    // Mirror inbound-wakeup authorization on its own connection: it locks the
-    // endpoint, then the conversation. Take the endpoint after the provider
-    // accepted the close reply, so only the commit can wait behind it.
-    const deferred = <T,>() => {
-      let resolve!: (value: T) => void;
-      let reject!: (reason?: unknown) => void;
-      const promise = new Promise<T>((res, rej) => {
-        resolve = res;
-        reject = rej;
-      });
-      return { promise, resolve, reject };
-    };
-    const wakeupMayLockConversation = deferred<void>();
-    const wakeupHoldsEndpoint = deferred<number>();
-    const wakeup: { transaction?: Promise<void> } = {};
-    const postsBeforeClose = providerRuntime.posts.length;
-    providerRuntime.postHook = async () => {
-      providerRuntime.postHook = undefined;
-      wakeup.transaction = db.transaction(async (tx) => {
-        const [backend] = (await tx.execute(
-          sql`select pg_backend_pid() as pid`,
-        )) as unknown as Array<{ pid: number }>;
-        await tx
-          .select({ id: chatEndpoints.id })
-          .from(chatEndpoints)
-          .where(eq(chatEndpoints.id, endpoint.id))
-          .for("no key update");
-        wakeupHoldsEndpoint.resolve(backend!.pid);
-        await wakeupMayLockConversation.promise;
-        await tx
-          .select({ id: chatConversations.id })
-          .from(chatConversations)
-          .where(eq(chatConversations.id, conversation!.id))
-          .for("update");
-      });
-      await wakeupHoldsEndpoint.promise;
-    };
-    const publishing = service.processPendingPublications();
-    const pid = await wakeupHoldsEndpoint.promise;
-    // The accepted publication's commit is now blocked behind the endpoint.
-    await waitFor(async () => {
-      const [state] = (await db.execute(sql`select exists (
-        select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
-      ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
-      expect(state!.waiting).toBe(true);
-    });
-    wakeupMayLockConversation.resolve();
-    await wakeup.transaction;
-    await publishing;
-
-    const [published] = await db
-      .select({ state: chatPublications.state })
-      .from(chatPublications)
-      .where(eq(chatPublications.id, closePublication.id));
-    expect(published?.state).toBe("published");
-    // Exactly one provider post and one durable receipt: neither lost nor
-    // duplicated.
-    expect(providerRuntime.posts.slice(postsBeforeClose)).toEqual([
-      expect.objectContaining({ threadId: starterThreadId }),
-    ]);
-    expect(
-      await db
-        .select({ id: chatMessageLinks.id })
-        .from(chatMessageLinks)
-        .where(eq(chatMessageLinks.publicationId, closePublication.id)),
-    ).toHaveLength(1);
-    expect(await service.listConversations(endpoint.id)).toEqual([
-      expect.objectContaining({ state: "completed" }),
-    ]);
-  });
-
   it("acknowledges a Slack retry while one durable worker owns the unrecorded command root", async () => {
     const fixture = await seedCompany();
     const scheduledWork: Array<() => void> = [];
@@ -72746,5 +72615,136 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         }
       },
     );
+  });
+
+  it("commits an accepted Slack close control while inbound-wakeup authorization holds the endpoint", async () => {
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, runtime, service } =
+      await configuredSlackEndpoint(fixture);
+    const command = endpoint.setup.command;
+    if (!command) throw new Error("Slack endpoint did not expose its command");
+    if (!callbacks.onSlashCommand) {
+      throw new Error("Slack slash command callback was not registered");
+    }
+    const providerRuntime = runtime.endpoints.get(endpoint.id);
+    if (!providerRuntime) throw new Error("Expected Slack provider runtime");
+    const starterThreadId = "slack:D09CLOSELOCK:outbound-1";
+    const slashChannel = {
+      id: "slack:D09CLOSELOCK",
+      name: "direct message",
+      isDM: false,
+      post: vi.fn(async () => ({ id: "6200.1", threadId: starterThreadId })),
+      postEphemeral: vi.fn(),
+    } as never;
+    const invoke = async (text: string) =>
+      callbacks.onSlashCommand!({
+        endpointId: endpoint.id,
+        provider: "slack",
+        event: {
+          channel: slashChannel,
+          command,
+          text,
+          triggerId: `trigger-close-lock-${text}-${randomUUID()}`,
+          user: {
+            userId: "U-CLOSE-LOCK",
+            userName: "close-lock",
+            fullName: "Close Lock User",
+            isBot: false,
+            isMe: false,
+            isSystem: false,
+          },
+          raw: { command, text },
+          adapter: {} as never,
+          openModal: async () => undefined,
+        },
+      });
+
+    await invoke("Start a task for the close lock order");
+    await waitFor(async () =>
+      expect(await service.listConversations(endpoint.id)).toHaveLength(1),
+    );
+    const [conversation] = await service.listConversations(endpoint.id);
+    await service.processPendingPublications();
+    await invoke("close");
+    const [closePublication] = await db
+      .select({ id: chatPublications.id })
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.conversationId, conversation!.id),
+          like(chatPublications.idempotencyKey, "control:close:%"),
+        ),
+      );
+    if (!closePublication) throw new Error("Expected the close publication");
+
+    // Mirror inbound-wakeup authorization on its own connection: it locks the
+    // endpoint, then the conversation. Take the endpoint after the provider
+    // accepted the close reply, so only the commit can wait behind it.
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const wakeupMayLockConversation = deferred<void>();
+    const wakeupHoldsEndpoint = deferred<number>();
+    const wakeup: { transaction?: Promise<void> } = {};
+    const postsBeforeClose = providerRuntime.posts.length;
+    providerRuntime.postHook = async () => {
+      providerRuntime.postHook = undefined;
+      wakeup.transaction = db.transaction(async (tx) => {
+        const [backend] = (await tx.execute(
+          sql`select pg_backend_pid() as pid`,
+        )) as unknown as Array<{ pid: number }>;
+        await tx
+          .select({ id: chatEndpoints.id })
+          .from(chatEndpoints)
+          .where(eq(chatEndpoints.id, endpoint.id))
+          .for("no key update");
+        wakeupHoldsEndpoint.resolve(backend!.pid);
+        await wakeupMayLockConversation.promise;
+        await tx
+          .select({ id: chatConversations.id })
+          .from(chatConversations)
+          .where(eq(chatConversations.id, conversation!.id))
+          .for("update");
+      });
+      await wakeupHoldsEndpoint.promise;
+    };
+    const publishing = service.processPendingPublications();
+    const pid = await wakeupHoldsEndpoint.promise;
+    // The accepted publication's commit is now blocked behind the endpoint.
+    await waitFor(async () => {
+      const [state] = (await db.execute(sql`select exists (
+        select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
+      ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
+      expect(state!.waiting).toBe(true);
+    });
+    wakeupMayLockConversation.resolve();
+    await wakeup.transaction;
+    await publishing;
+
+    const [published] = await db
+      .select({ state: chatPublications.state })
+      .from(chatPublications)
+      .where(eq(chatPublications.id, closePublication.id));
+    expect(published?.state).toBe("published");
+    // Exactly one provider post and one durable receipt: neither lost nor
+    // duplicated.
+    expect(providerRuntime.posts.slice(postsBeforeClose)).toEqual([
+      expect.objectContaining({ threadId: starterThreadId }),
+    ]);
+    expect(
+      await db
+        .select({ id: chatMessageLinks.id })
+        .from(chatMessageLinks)
+        .where(eq(chatMessageLinks.publicationId, closePublication.id)),
+    ).toHaveLength(1);
+    expect(await service.listConversations(endpoint.id)).toEqual([
+      expect.objectContaining({ state: "completed" }),
+    ]);
   });
 });
