@@ -19,6 +19,7 @@ describe("ProviderTraceFileSink", () => {
     roots.push(root);
     const tracePath = join(root, "provider.ndjson");
     const sink = await createProviderTraceFileSink({ path: tracePath, provider: "opencode", channel: "test" });
+    // paperclip:allow-security secret-literal: synthetic Ed25519 PKCS#8 prefix plus placeholder text for the trace redaction test; not a valid key or credential
     const key = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIExamplePrivateMaterial\n-----END PRIVATE KEY-----\n";
     sink!.addSensitiveValues([key]);
     for (const delta of key) sink!.frame({

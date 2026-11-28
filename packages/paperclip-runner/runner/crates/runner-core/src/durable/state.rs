@@ -2617,6 +2617,7 @@ mod tests {
     #[test]
     fn identity_delta_redaction_buffers_every_split_and_never_serializes_pending_material() {
         use super::*;
+        // paperclip:allow-security secret-literal: synthetic Ed25519 PKCS#8 prefix plus placeholder text for the redaction test; not a valid key or credential
         let key = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIExamplePrivateMaterial\n-----END PRIVATE KEY-----\n";
         let body = key.lines().nth(1).unwrap();
         for split in 1..body.len() {
@@ -2651,6 +2652,7 @@ mod tests {
 
     #[test]
     fn identity_output_settles_item_and_turn_tails_without_retaining_fragments() {
+        // paperclip:allow-security secret-literal: synthetic Ed25519 PKCS#8 prefix plus placeholder text for the redaction test; not a valid key or credential
         let key = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEITestSecretMaterialForAnAgentIdentity\n-----END PRIVATE KEY-----\n";
         let mut output = IdentityOutputBuffer::default();
         assert_eq!(
