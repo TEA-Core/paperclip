@@ -7746,9 +7746,35 @@ async function evaluateDoneTransitionGuardCore(
     // neither probe above sees the delivery. A live-verified merged linked PR whose
     // head is this branch's head is that delivery.
     const linkedMergedPr = await verifyLinkedMergedPrDelivery(
-      db, issue, resolvedPrs, () => carrierDeliveryHead(ctx, parsed, token),
+      db,
+      issue,
+      resolvedPrs,
+      () => (deliveryHead !== undefined ? Promise.resolve(deliveryHead) : carrierDeliveryHead(ctx, parsed, token)),
     );
-    if (linkedMergedPr !== null) {
+
+    if (linkedMergedPr === null && (attribution === null || mergedPrCount === null)) {
+      const unmeasured = attribution === null ? "attribution" : "merged_pr";
+      return fallback(
+        `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
+          `and the attribution probe could not be fully measured (${unmeasured}); transition allowed`,
+        true,
+        appendSkipReason(foreignToken, `foreign_workspace_branch_probe_failed:${unmeasured}`),
+      );
+    }
+
+    // SUP-13873: with attribution and merged-PR probes both measured at zero,
+    // the branch still owes no observable repo content only when the issue's
+    // worktree itself is clean. A design/spec card whose acceptance is a
+    // recorded decision (a done-tier disposition, SUP-12693) leaves no
+    // attributable commit, no merged PR, and no uncommitted work — that is the
+    // sanctioned no-repo-deliverable close. A dirty worktree means content
+    // exists that was never delivered: keep the block and name the owed step.
+    // A verified merged linked PR delivers only the committed head, so it too
+    // stays blocked by a dirty worktree.
+    const uncommitted = ctx.worktreePath
+      ? await worktreeHasUncommittedContent(ctx.worktreePath)
+      : null;
+    if (linkedMergedPr !== null && uncommitted !== true) {
       return {
         allowed: true,
         landingVerified: true,
@@ -7766,27 +7792,6 @@ async function evaluateDoneTransitionGuardCore(
         skipReason: appendSkipReason(prSkipReason, `${foreignToken}:squash_merged_linked_pr:${linkedMergedPr.pullRequestNumber}`),
       };
     }
-
-    if (attribution === null || mergedPrCount === null) {
-      const unmeasured = attribution === null ? "attribution" : "merged_pr";
-      return fallback(
-        `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
-          `and the attribution probe could not be fully measured (${unmeasured}); transition allowed`,
-        true,
-        appendSkipReason(foreignToken, `foreign_workspace_branch_probe_failed:${unmeasured}`),
-      );
-    }
-
-    // SUP-13873: with attribution and merged-PR probes both measured at zero,
-    // the branch still owes no observable repo content only when the issue's
-    // worktree itself is clean. A design/spec card whose acceptance is a
-    // recorded decision (a done-tier disposition, SUP-12693) leaves no
-    // attributable commit, no merged PR, and no uncommitted work — that is the
-    // sanctioned no-repo-deliverable close. A dirty worktree means content
-    // exists that was never delivered: keep the block and name the owed step.
-    const uncommitted = ctx.worktreePath
-      ? await worktreeHasUncommittedContent(ctx.worktreePath)
-      : null;
     if (uncommitted === null) {
       return fallback(
         `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
@@ -7825,7 +7830,7 @@ async function evaluateDoneTransitionGuardCore(
       owner: parsed.owner,
       repo: parsed.repo,
       aheadBy,
-      attributableCommitCount: attribution.attributableCount,
+      attributableCommitCount: attributableCount,
       mergedPrCount,
       worktreeDirty: true,
     });

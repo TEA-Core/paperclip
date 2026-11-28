@@ -4668,7 +4668,18 @@ describe("evaluateDoneTransitionGuard", () => {
         mockVerifyBoardLandingProof.mockReset();
       });
 
-      it("allows a dirty-worktree close when the linked PR is verified merged with the branch head", async () => {
+      const cleanWorktree = () => {
+        mockExecFile.mockImplementation(
+          (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+            if (args.includes("show-ref")) cb(null, `${branchHead}\n`);
+            else if (args.includes("status")) cb(null, "");
+            else cb(null, args.includes("--grep") ? "0" : "5");
+          },
+        );
+      };
+
+      it("allows a clean-worktree close when the linked PR is verified merged with the branch head", async () => {
+        cleanWorktree();
         mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
         mockVerifyBoardLandingProof.mockResolvedValue(verified);
         const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
@@ -4676,13 +4687,22 @@ describe("evaluateDoneTransitionGuard", () => {
         expect(result.landingVerified).toBe(true);
         expect(result.landingProof).toEqual({ head: branchHead, source: "worktree" });
         expect(result.reason).toContain("TEA-Core/paperclip#1255");
-        expect(result.reason).not.toContain("uncommitted work");
         expect(result.skipReason).toContain("squash_merged_linked_pr:1255");
         expect(mockVerifyBoardLandingProof).toHaveBeenCalledWith(
           expect.anything(),
           expect.anything(),
           { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 1255, headSha: branchHead },
         );
+      });
+
+      it("still refuses a verified merged linked PR when the worktree holds uncommitted edits", async () => {
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+        mockVerifyBoardLandingProof.mockResolvedValue(verified);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.landingVerified).toBeUndefined();
+        expect(result.reason).toContain("uncommitted work that was never delivered");
+        expect(mockVerifyBoardLandingProof).toHaveBeenCalled();
       });
 
       it("still refuses unmerged ahead work: no linked PR means no verification", async () => {
