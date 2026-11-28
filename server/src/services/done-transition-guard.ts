@@ -7774,7 +7774,7 @@ async function evaluateDoneTransitionGuardCore(
     const uncommitted = ctx.worktreePath
       ? await worktreeHasUncommittedContent(ctx.worktreePath)
       : null;
-    if (linkedMergedPr !== null && uncommitted !== true) {
+    if (linkedMergedPr !== null && uncommitted === false) {
       return {
         allowed: true,
         landingVerified: true,

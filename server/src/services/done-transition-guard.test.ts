@@ -4649,13 +4649,7 @@ describe("evaluateDoneTransitionGuard", () => {
         setupDbMock({
           executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
         });
-        mockExecFile.mockImplementation(
-          (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
-            if (args.includes("show-ref")) cb(null, `${branchHead}\n`);
-            else if (args.includes("status")) cb(null, " M server/src/x.ts");
-            else cb(null, args.includes("--grep") ? "0" : "5");
-          },
-        );
+        worktreeStatus(" M server/src/x.ts");
         ghFetchMock.mockImplementation(async (url: string) => {
           if (url.includes("/compare/")) {
             return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
@@ -4668,32 +4662,36 @@ describe("evaluateDoneTransitionGuard", () => {
         mockVerifyBoardLandingProof.mockReset();
       });
 
-      const cleanWorktree = () => {
+      function worktreeStatus(porcelain: string) {
         mockExecFile.mockImplementation(
           (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
             if (args.includes("show-ref")) cb(null, `${branchHead}\n`);
-            else if (args.includes("status")) cb(null, "");
+            else if (args.includes("status")) cb(null, porcelain);
             else cb(null, args.includes("--grep") ? "0" : "5");
           },
         );
-      };
+      }
+      const closeOwingLanding = () => evaluateDoneTransitionGuard(mockDb, issue, null, false, undefined, true);
 
-      it("allows a clean-worktree close when the linked PR is verified merged with the branch head", async () => {
-        cleanWorktree();
-        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
-        mockVerifyBoardLandingProof.mockResolvedValue(verified);
-        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-        expect(result.allowed).toBe(true);
-        expect(result.landingVerified).toBe(true);
-        expect(result.landingProof).toEqual({ head: branchHead, source: "worktree" });
-        expect(result.reason).toContain("TEA-Core/paperclip#1255");
-        expect(result.skipReason).toContain("squash_merged_linked_pr:1255");
-        expect(mockVerifyBoardLandingProof).toHaveBeenCalledWith(
-          expect.anything(),
-          expect.anything(),
-          { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 1255, headSha: branchHead },
-        );
-      });
+      it.each([false, true])(
+        "allows a clean-worktree close when the linked PR is verified merged with the branch head (landing debt owed: %s)",
+        async (landingDebtOwed) => {
+          worktreeStatus("");
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockResolvedValue(verified);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null, false, undefined, landingDebtOwed);
+          expect(result.allowed).toBe(true);
+          expect(result.landingVerified).toBe(true);
+          expect(result.landingProof).toEqual({ head: branchHead, source: "worktree" });
+          expect(result.reason).toContain("TEA-Core/paperclip#1255");
+          expect(result.skipReason).toContain("squash_merged_linked_pr:1255");
+          expect(mockVerifyBoardLandingProof).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.anything(),
+            { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 1255, headSha: branchHead },
+          );
+        },
+      );
 
       it("still refuses a verified merged linked PR when the worktree holds uncommitted edits", async () => {
         mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
@@ -4705,47 +4703,54 @@ describe("evaluateDoneTransitionGuard", () => {
         expect(mockVerifyBoardLandingProof).toHaveBeenCalled();
       });
 
-      it("still refuses unmerged ahead work: no linked PR means no verification", async () => {
-        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-        expect(result.allowed).toBe(false);
-        expect(result.reason).toContain("uncommitted work");
-        expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
-      });
+      describe("with a clean worktree, an unverified PR leaves the landing unproven", () => {
+        beforeEach(() => worktreeStatus(""));
 
-      it("never verifies a PR that is still open", async () => {
-        mockResolveLinkedPullRequestsWithState.mockResolvedValue([
-          linkedPr({ cachedState: "open", merged: false }),
-        ]);
-        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-        expect(result.allowed).toBe(false);
-        expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
-      });
+        const expectUnproven = (result: Awaited<ReturnType<typeof evaluateDoneTransitionGuard>>) => {
+          expect(result.allowed).toBe(false);
+          expect(result.landingVerified).toBeUndefined();
+          expect(result.reason).toContain("Repository landing debt remains");
+        };
 
-      it.each<[string, { cachedState?: string; merged?: boolean; owner?: string; repo?: string }, string]>([
-        ["closed without merging", { cachedState: "closed", merged: false }, "landing_proof_pr_closed_unmerged"],
-        ["from a different repository", { owner: "someone-else", repo: "other" }, "landing_proof_wrong_repo"],
-        ["whose head is not the branch head", {}, "landing_proof_sha_mismatch"],
-        ["whose merge commit is not on the base", {}, "landing_proof_not_on_base"],
-        ["that GitHub cannot verify", {}, "landing_proof_unverifiable"],
-      ])("still refuses a linked PR %s", async (_label, prOverrides, code) => {
-        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(prOverrides)]);
-        mockVerifyBoardLandingProof.mockResolvedValue({ ok: false, code, reason: code });
-        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-        expect(result.allowed).toBe(false);
-        expect(result.reason).toContain("uncommitted work");
-        expect(mockVerifyBoardLandingProof).toHaveBeenCalledWith(
-          expect.anything(),
-          expect.anything(),
-          expect.objectContaining({ owner: prOverrides.owner ?? "TEA-Core", repo: prOverrides.repo ?? "paperclip" }),
-        );
-      });
+        it("still refuses unmerged ahead work: no linked PR means no verification", async () => {
+          expectUnproven(await closeOwingLanding());
+          expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
+        });
 
-      it("keeps the refusal when the verifier throws", async () => {
-        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
-        mockVerifyBoardLandingProof.mockRejectedValue(new Error("network down"));
-        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-        expect(result.allowed).toBe(false);
-        expect(result.reason).toContain("uncommitted work");
+        it("never verifies a PR that is still open", async () => {
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+            linkedPr({ cachedState: "open", merged: false }),
+          ]);
+          const result = await closeOwingLanding();
+          expect(result.allowed).toBe(false);
+          expect(result.landingVerified).toBeUndefined();
+          expect(result.reason).toContain("open linked PR");
+          expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
+        });
+
+        it.each<[string, { cachedState?: string; merged?: boolean; owner?: string; repo?: string }, string]>([
+          ["closed without merging", { cachedState: "closed", merged: false }, "landing_proof_pr_closed_unmerged"],
+          ["from a different repository", { owner: "someone-else", repo: "other" }, "landing_proof_wrong_repo"],
+          ["whose head is not the branch head", {}, "landing_proof_sha_mismatch"],
+          ["whose merge commit is not on the base", {}, "landing_proof_not_on_base"],
+          ["that GitHub cannot verify", {}, "landing_proof_unverifiable"],
+        ])("still refuses a linked PR %s", async (_label, prOverrides, code) => {
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(prOverrides)]);
+          mockVerifyBoardLandingProof.mockResolvedValue({ ok: false, code, reason: code });
+          expectUnproven(await closeOwingLanding());
+          expect(mockVerifyBoardLandingProof).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.anything(),
+            expect.objectContaining({ owner: prOverrides.owner ?? "TEA-Core", repo: prOverrides.repo ?? "paperclip" }),
+          );
+        });
+
+        it("keeps the refusal when the verifier throws", async () => {
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockRejectedValue(new Error("network down"));
+          expectUnproven(await closeOwingLanding());
+          expect(mockVerifyBoardLandingProof).toHaveBeenCalled();
+        });
       });
     });
 
