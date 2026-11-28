@@ -730,3 +730,46 @@ reads and server startup do not provision them. Normal backups preserve identity
 rows and need the matching secrets master key for recovery. Both development seed
 modes omit identity rows, including with live-work preservation, so copied agents
 get fresh identities. See [Agent cryptographic identity](AGENT-IDENTITY.md).
+
+## Ledger money precision (migration 0343)
+
+Migration `0343_easy_eternity.sql` (upstream `0312_easy_eternity`) changes seven
+money columns from `integer` (`agent_runtime_state.total_cost_cents` from
+`bigint`) to `numeric(24, 7)`: `cost_events.cost_cents`,
+`finance_events.amount_cents`, `agents.spent_monthly_cents`,
+`companies.spent_monthly_cents`, `agent_runtime_state.total_cost_cents`,
+`budget_incidents.amount_observed` and `status_card_updates.cost_cents`. The
+values do not change; only the precision grows. Drizzle reads these columns in
+`number` mode, so API responses keep the same JSON number shape.
+
+Each type change rewrites its table and rebuilds every index on it. The
+migration runs in one transaction, so it holds ACCESS EXCLUSIVE on these tables
+until it commits. The new `cost_events` and `heartbeat_runs` indexes are built
+without CONCURRENTLY, so writes to those tables wait as well.
+
+Measured on a synthetic dataset (embedded PostgreSQL, 1,000,000 `cost_events`
+rows / 554 MB, 500,000 `heartbeat_runs`, 100,000 `finance_events`): the whole
+migration took 24.4 s as one timed transaction and 41.3 s through the drizzle
+migrator on a second copy. The `cost_events` type change took 15.7 s (about
+16 µs per row), the `finance_events` change 3.5 s, and the four new
+`cost_events` indexes 4.8 s together. Column sums were identical before and
+after. Scale the window with the production `cost_events` row count.
+
+The new `cost_events_nonnegative_amounts` check fails on a negative amount or
+token count, which rolls the whole migration back. Run this read-only check
+before deploy; it must return no rows:
+
+```sql
+select id from cost_events
+where cost_cents < 0 or input_tokens < 0 or cached_input_tokens < 0 or output_tokens < 0;
+```
+
+The replaced `budget_incidents_policy_window_threshold_idx` is unique over open
+incidents only. The old index was unique over every incident that is not
+dismissed, so existing rows already satisfy it.
+
+Rollback: an image rollback does not revert the column types. The old schema
+declares these columns as integers, so the old image truncates fractional cents
+that the new code wrote (drizzle parses the `numeric` text with `parseInt`). It
+also does not read the new accounting tables. Restore the pre-deploy backup
+instead of an image-only rollback.
