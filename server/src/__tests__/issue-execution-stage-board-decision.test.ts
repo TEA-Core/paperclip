@@ -1397,7 +1397,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: approve the force-pushed head" });
+      .send({ decision: "approved", comment: "board: approve the force-pushed head", displacementReason: PENDING_REVIEWER_REASON });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(finalDeliveryPreflight.calls).toBe(1);
@@ -1432,7 +1432,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: approve the first stage" });
+      .send({ decision: "approved", comment: "board: approve the first stage", displacementReason: PENDING_REVIEWER_REASON });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
 
