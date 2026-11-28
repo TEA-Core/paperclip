@@ -2339,6 +2339,13 @@
       "when": 1795841735498,
       "tag": "0335_issue_monitor_arm_generation_bigint",
       "breakpoints": true
+    },
+    {
+      "idx": 334,
+      "version": "7",
+      "when": 1795853834082,
+      "tag": "0336_cost_event_token_bigint",
+      "breakpoints": true
     }
   ]
 }
