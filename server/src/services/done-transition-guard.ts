@@ -931,8 +931,9 @@ async function resolveGitHubRefHeadSha(
 // GIT_INDEX_FILE variables that would redirect which repository they read.
 // fsmonitor and hooks are forced off, and the process cwd is "/", never the
 // probed workspace. As before, no timeout applies: a slow status must finish
-// and block, not time out into a fail-open. Both callers fail open on an
-// unmeasured result.
+// and block, not time out into a fail-open. Callers fail open on an unmeasured
+// result, except the foreign-branch block, which treats an unreadable status as
+// dirty when its attribution or merged-PR probe is also unmeasured.
 function runGit(args: string[], cwd: string): Promise<string> {
   return runHardenedGit(["-C", cwd, ...args], LEGACY_WORKTREE_GIT_OPTIONS);
 }
@@ -972,8 +973,9 @@ export async function countIssueAttributableCommits(
  * attributable commits and no merged PR owes no observable repo content — the
  * no-repo-deliverable shape (design/spec cards whose acceptance is a recorded
  * decision, SUP-13873). Returns null when the probe is unreachable (path
- * missing, git failure) so callers fail open instead of blocking on an
- * unmeasured signal.
+ * missing, git failure). Callers fail open on null, except when the
+ * foreign-branch block's attribution or merged-PR probe is also unmeasured:
+ * there null counts as dirty and the close is refused.
  */
 export async function worktreeHasUncommittedContent(worktreePath: string): Promise<boolean | null> {
   try {
