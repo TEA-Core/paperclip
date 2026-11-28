@@ -5058,9 +5058,11 @@ export function issueRoutes(
       // skipped merged-before-verdict with that merge commit as evidence.
       if (decisionId && verdict.mergedBeforeVerdict && verdict.reason.startsWith("no-pr:")) {
         const { mergeCommitSha, workProduct, baseRef, mergedAt, coveredWorkProducts } = verdict.mergedBeforeVerdict;
-        // Every door inserts the decision row in this locked transaction with the
-        // default created_at = now(), the transaction timestamp, so now() here is
-        // the decision row's createdAt. The unlocked pre-check defers to it.
+        // The verdict time is the admitted decision row's createdAt. A door that
+        // reuses an earlier durable row (the board stage-decision reconcile) reads
+        // it; every other door inserts the row later in this locked transaction
+        // with the default created_at = now(), the transaction timestamp. The
+        // unlocked pre-check defers to the locked one.
         if (options.locked) {
           // The merge proof was taken before this transaction. Re-read the card's
           // pull_request work products under the row lock (FOR UPDATE): one not
@@ -5094,10 +5096,16 @@ export function issueRoutes(
               landingProofRefusal,
             });
           }
-          const [stamp] = await lockedTx
-            .select({ decidedAtMs: sql<number>`extract(epoch from now()) * 1000`.mapWith(Number) })
-            .from(issueRows)
-            .where(and(eq(issueRows.companyId, issue.companyId), eq(issueRows.id, issue.id)));
+          const [recordedDecision] = await lockedTx
+            .select({ decidedAtMs: sql<number>`extract(epoch from ${issueExecutionDecisions.createdAt}) * 1000`.mapWith(Number) })
+            .from(issueExecutionDecisions)
+            .where(and(eq(issueExecutionDecisions.companyId, issue.companyId), eq(issueExecutionDecisions.id, decisionId)));
+          const [stamp] = recordedDecision
+            ? [recordedDecision]
+            : await lockedTx
+              .select({ decidedAtMs: sql<number>`extract(epoch from now()) * 1000`.mapWith(Number) })
+              .from(issueRows)
+              .where(and(eq(issueRows.companyId, issue.companyId), eq(issueRows.id, issue.id)));
           const mergedAtMs = Math.max(Date.parse(mergedAt), recheck.latestMergedAtMs ?? Number.NEGATIVE_INFINITY);
           if (!stamp || !Number.isFinite(stamp.decidedAtMs) || !(mergedAtMs <= stamp.decidedAtMs)) {
             const decidedAt = stamp && Number.isFinite(stamp.decidedAtMs) ? new Date(stamp.decidedAtMs).toISOString() : "an unreadable time";

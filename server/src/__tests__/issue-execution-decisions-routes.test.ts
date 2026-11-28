@@ -1140,6 +1140,69 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       });
     });
 
+    // The board stage-decision reconcile reuses the stage's durable approval row
+    // instead of inserting one, so the verdict time is that row's createdAt.
+    async function reconcileDurableApproval(decisionRecordedAt: string) {
+      const fixture = await pendingDelivery({ missing: true });
+      await mergedFirstReview(fixture, [merged(4412, true, { mergeCommitSha: MERGE_SHA })]);
+      const roundStartedAt = "2026-11-27T16:05:00.000Z";
+      const current = await fixture.read();
+      await db.update(issues).set({
+        executionState: { ...current.executionState, deliveredHeadSha: HEAD_SHA, pendingSince: roundStartedAt },
+      }).where(eq(issues.id, fixture.issue.id));
+      const durableDecisionId = randomUUID();
+      await db.insert(issueExecutionDecisions).values({
+        id: durableDecisionId, companyId: fixture.company.id, issueId: fixture.issue.id,
+        stageId: fixture.stageId, stageType: "review", actorAgentId: null, actorUserId: "board-user",
+        outcome: "approved", body: "Approved before the stage completed.", createdByRunId: null,
+        createdAt: new Date(decisionRecordedAt), deliveredHeadSha: HEAD_SHA, reviewRoundStartedAt: new Date(roundStartedAt),
+      });
+      const previous = process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE;
+      process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE = "true";
+      try {
+        const response = await request(createApp(db, boardActor(fixture.company)))
+          .post(`/api/issues/${fixture.issue.id}/execution-stage/board-decision`)
+          .send({ decision: "approved", comment: "board: reconcile the recorded approval" });
+        return { fixture, response, durableDecisionId };
+      } finally {
+        if (previous === undefined) delete process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE;
+        else process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE = previous;
+      }
+    }
+
+    it("refuses a board reconcile whose durable approval row was recorded before the pull request merged", async () => {
+      const { fixture, response, durableDecisionId } = await reconcileDurableApproval("2026-11-27T16:15:00.000Z");
+
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.details).toMatchObject({
+        code: "approval_final_delivery_preflight",
+        reason: expect.stringContaining("no-pr"),
+        landingProofRefusal: {
+          code: "merged_first_merged_after_verdict",
+          reason: expect.stringContaining("2026-11-27T16:15:00.000Z"),
+        },
+      });
+      const stored = await fixture.read();
+      expect(stored.status).toBe("in_review");
+      expect(stored.executionState).toMatchObject({ status: "pending", completedStageIds: [], lastDecisionId: null });
+      expect((await db.select().from(issueExecutionDecisions)).map((row) => row.id)).toEqual([durableDecisionId]);
+      expect(fixture.writes).toEqual([]);
+    });
+
+    it("accepts a board reconcile whose durable approval row was recorded after the pull request merged", async () => {
+      const { fixture, response, durableDecisionId } = await reconcileDurableApproval("2026-11-27T16:20:00.000Z");
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({ decisionId: durableDecisionId, reconciled: true });
+      const stored = await fixture.read();
+      expect(stored.executionState).toMatchObject({
+        completedStageIds: [fixture.stageId],
+        lastDecisionId: durableDecisionId,
+        approvalStatus: { finalDeliveryUncertified: { decisionId: durableDecisionId, mergeCommitSha: MERGE_SHA } },
+      });
+      expect((await db.select().from(issueExecutionDecisions)).map((row) => row.id)).toEqual([durableDecisionId]);
+    });
+
     it("refuses when the primary merged at a head other than the recorded reviewed head, whatever metadata.headSha says", async () => {
       const fixture = await pendingDelivery({ missing: true });
       const live = livePull(4412, MERGE_SHA);
