@@ -57,7 +57,6 @@ import {
   sanitizeInheritedPaperclipEnv,
   scheduleWallClockDeadline,
   sanitizeSshRemoteEnv,
-  sanitizeInheritedPaperclipEnv,
   isForbiddenConfigEnvKey,
   signalRunningProcess,
   shapePaperclipWorkspaceEnvForExecution,

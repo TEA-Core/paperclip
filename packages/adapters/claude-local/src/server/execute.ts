@@ -1070,7 +1070,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
         usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
         billingType,
-        costUsd: parsedStream.costUsd,
         errorMessage: `Timed out after ${timeoutSec}s`,
         errorCode: "timeout",
         // Present only when the process outlived every signal we could send it,
