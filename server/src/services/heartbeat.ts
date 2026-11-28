@@ -28651,7 +28651,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                             nativeRuntimeResolution.profile.backend,
                             agent.adapterConfig,
                             issueAssigneeOverrides?.adapterConfig,
-                            managedAiRuntime ? readNonEmptyString(resolvedConfig.model) ?? undefined : undefined,
+                            managedAiRuntime ? readNonEmptyString(parseObject(resolvedConfig).model) ?? undefined : undefined,
                           )
                         : agent.adapterConfig,
                       managedProfile,
