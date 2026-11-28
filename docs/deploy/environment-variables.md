@@ -182,6 +182,27 @@ Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy
 configuration fails closed.
 
+### Router run-cap start gate
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PAPERCLIP_ROUTER_RUNCAP_MODE` | `off` | `off`, `shadow` or `enforce`. Any other value keeps the gate off and logs a warning. |
+| `PAPERCLIP_ROUTER_RUNCAP_URL` | `http://127.0.0.1:9091` | Base URL of the router control plane. The server polls `GET <url>/api/runcap`. |
+
+The gate applies only to agents whose `adapterConfig.routerRunCap` is the
+boolean `true`. When the mode is not `off`, the server polls the router every
+15 s with a 3 s timeout. Each poll reports the running count of opted-in agents
+as `?running=<n>&mode=<mode>&state=<state>`.
+
+- `shadow` logs a would-hold line and never holds a start.
+- `enforce` keeps a queued run queued while the running count of opted-in
+  agents is at the published cap. The scheduler retries it on its next pass.
+  Cap `0` means no new starts.
+- Staleness: a cap observed more than 3 min ago is held for 10 min more. After
+  that, or before the first good poll, the gate uses a fallback cap of 16. It
+  never opens fully on missing data.
+- An exception inside the gate admits the start (fail-open) and logs a warning.
+
 ## Secrets
 
 | Variable | Default | Description |
