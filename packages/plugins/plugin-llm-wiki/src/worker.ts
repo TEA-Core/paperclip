@@ -341,10 +341,9 @@ const plugin = definePlugin({
         path: requirePagePath(params),
         contents: requirePageContents(params),
         expectedHash: stringField(params.expectedHash),
-        allowShrink: !isBoardUser && params.allowShrink === true,
         summary: stringField(params.summary),
         sourceRefs: params.sourceRefs,
-        create: isBoardUser || params.create === true,
+        create: true,
         writer: isBoardUser ? "board_ui" : "agent_tool",
       });
     });

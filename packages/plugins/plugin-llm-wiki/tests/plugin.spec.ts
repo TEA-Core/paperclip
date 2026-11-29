@@ -4178,11 +4178,11 @@ Duplicate headings receive stable suffixes.
       const agentWrite = (contents: string, actorType: "agent" | "system") =>
         harness.performAction(
           "write-page",
-          { companyId: COMPANY_ID, wikiId: "default", path, contents, writer: "board_ui" },
+          { companyId: COMPANY_ID, wikiId: "default", path, contents, writer: "board_ui", allowShrink: true },
           { actor: { type: actorType, agentId: actorType === "agent" ? "agent-1" : null } },
         );
 
-      // An agent claiming board_ui is an agent write: the per-write limit applies.
+      // An agent claiming board_ui and allowShrink is an agent write: the per-write limit applies.
       await expect(agentWrite("a".repeat(6000), "agent")).rejects.toThrow("Refusing to shrink");
       expect(files.get(path)).toBe("a".repeat(20_000));
 
