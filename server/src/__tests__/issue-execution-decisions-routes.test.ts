@@ -133,7 +133,7 @@ async function seedCompany(db: Db, label = "Decisions") {
   const nonce = randomUUID().slice(0, 8);
   const [company] = await db.insert(companies).values({
     name: `${label} ${nonce}`,
-    issuePrefix: `DC${nonce.slice(0, 4).toUpperCase()}`,
+    issuePrefix: `DC${nonce.toUpperCase()}`,
     defaultResponsibleUserId: "board-user",
   }).returning();
   return company!;
@@ -1097,6 +1097,22 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         merged(4412, true, { mergeCommitSha: MERGE_SHA }),
         merged(4413, false, { mergeCommitSha: OTHER_MERGE_SHA }),
       ], { pulls: { 4413: { ...live, head: { ...live.head, repo: { full_name: "Someone/paperclip" } } } } });
+
+      await expectRefused(fixture, await review.approve(MERGE_SHA), {
+        landingProofRefusal: { code: "merged_first_fork_head" },
+      });
+    });
+
+    // The board landing proof refuses the same heads (landing_proof_repo_identity_mismatch).
+    it.each([
+      ["from a fork", { full_name: "Someone/paperclip" }],
+      ["with no readable head repository (a deleted fork)", null],
+    ])("refuses when the primary pull request was merged %s", async (_label, headRepo) => {
+      const fixture = await pendingDelivery({ missing: true });
+      const live = livePull(4412, MERGE_SHA);
+      const review = await mergedFirstReview(fixture, [
+        merged(4412, true, { mergeCommitSha: MERGE_SHA }),
+      ], { pulls: { 4412: { ...live, head: { ...live.head, repo: headRepo } } } });
 
       await expectRefused(fixture, await review.approve(MERGE_SHA), {
         landingProofRefusal: { code: "merged_first_fork_head" },

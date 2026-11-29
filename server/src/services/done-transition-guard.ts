@@ -931,8 +931,9 @@ async function resolveGitHubRefHeadSha(
 // GIT_INDEX_FILE variables that would redirect which repository they read.
 // fsmonitor and hooks are forced off, and the process cwd is "/", never the
 // probed workspace. As before, no timeout applies: a slow status must finish
-// and block, not time out into a fail-open. Both callers fail open on an
-// unmeasured result.
+// and block, not time out into a fail-open. Callers fail open on an unmeasured
+// result, except the foreign-branch block, which treats an unreadable status as
+// dirty when its attribution or merged-PR probe is also unmeasured.
 function runGit(args: string[], cwd: string): Promise<string> {
   return runHardenedGit(["-C", cwd, ...args], LEGACY_WORKTREE_GIT_OPTIONS);
 }
@@ -972,8 +973,9 @@ export async function countIssueAttributableCommits(
  * attributable commits and no merged PR owes no observable repo content — the
  * no-repo-deliverable shape (design/spec cards whose acceptance is a recorded
  * decision, SUP-13873). Returns null when the probe is unreachable (path
- * missing, git failure) so callers fail open instead of blocking on an
- * unmeasured signal.
+ * missing, git failure). Callers fail open on null, except when the
+ * foreign-branch block's attribution or merged-PR probe is also unmeasured:
+ * there null counts as dirty and the close is refused.
  */
 export async function worktreeHasUncommittedContent(worktreePath: string): Promise<boolean | null> {
   try {
@@ -1065,6 +1067,38 @@ async function carrierDeliveryHead(ctx: IssueRepoContext, parsed: CitedCommitRep
   } catch {
     return null;
   }
+}
+
+/**
+ * The merge queue squash-merges, so a delivered PR's branch always stays ahead of
+ * the base by its original commits. When one of the card's linked PRs is verified
+ * MERGED live (same repo, merge commit on the card's base, PR head equal to the
+ * branch head, PR is the card's own delivery) those commits are delivered via the
+ * squash. Returns the verified PR number, or null when none verifies, including
+ * when GitHub is unreachable: callers then keep their refusal.
+ */
+async function verifyLinkedMergedPrDelivery(
+  db: Db,
+  issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+  linkedPrs: LinkedPullRequest[],
+  resolveHead: () => Promise<LandingHeadProof | null>,
+): Promise<{ pullRequestNumber: number; head: LandingHeadProof } | null> {
+  const candidates = linkedPrs.filter((pr) => pr.cachedState !== "open" && !pr.draft);
+  if (candidates.length === 0) return null;
+  const head = await resolveHead();
+  if (!head) return null;
+  for (const pr of candidates) {
+    try {
+      const verified = await verifyBoardLandingProof(db, issue, {
+        owner: pr.owner,
+        repo: pr.repo,
+        pullRequestNumber: pr.number,
+        headSha: head.head,
+      });
+      if (verified.ok) return { pullRequestNumber: verified.proof.pullRequestNumber, head };
+    } catch { /* An unmeasured proof is not a proof. */ }
+  }
+  return null;
 }
 
 /**
@@ -7709,14 +7743,59 @@ async function evaluateDoneTransitionGuardCore(
       };
     }
 
-    if (attribution === null || mergedPrCount === null) {
+    // The fold merge queue squash-merges: a merged PR's branch stays ahead of the
+    // base by its original commits, and the PR body carries no card identifier, so
+    // neither probe above sees the delivery. A live-verified merged linked PR whose
+    // head is this branch's head is that delivery.
+    const linkedMergedPr = await verifyLinkedMergedPrDelivery(
+      db,
+      issue,
+      resolvedPrs,
+      () => (deliveryHead !== undefined ? Promise.resolve(deliveryHead) : carrierDeliveryHead(ctx, parsed, token)),
+    );
+
+    if (linkedMergedPr === null && (attribution === null || mergedPrCount === null)) {
       const unmeasured = attribution === null ? "attribution" : "merged_pr";
-      return fallback(
-        `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
-          `and the attribution probe could not be fully measured (${unmeasured}); transition allowed`,
-        true,
-        appendSkipReason(foreignToken, `foreign_workspace_branch_probe_failed:${unmeasured}`),
-      );
+      const probeFailedToken = `foreign_workspace_branch_probe_failed:${unmeasured}`;
+      if (landingDebtOwed) {
+        return fallback(
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
+            `and the attribution probe could not be fully measured (${unmeasured}); landing is not verified`,
+          true,
+          appendSkipReason(foreignToken, probeFailedToken),
+        );
+      }
+      // An unreadable worktree status is not evidence of a clean worktree: with no
+      // live delivery proof it is treated as dirty and the close is refused.
+      const dirty = ctx.worktreePath ? (await worktreeHasUncommittedContent(ctx.worktreePath)) ?? true : false;
+      if (!dirty) {
+        return fallback(
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
+            `and the attribution probe could not be fully measured (${unmeasured}); transition allowed`,
+          true,
+          appendSkipReason(foreignToken, probeFailedToken),
+        );
+      }
+      return {
+        allowed: false,
+        reason:
+          `Branch ${branch} is ahead of ${ctx.defaultRef} by ${aheadBy} commits and does not reference ` +
+          `${identifier} (foreign/workspace-shared branch), and the issue's worktree holds uncommitted ` +
+          "work that was never delivered. " +
+          (unmeasured === "merged_pr"
+            ? `The GitHub merged-PR probe for ${identifier} could not be measured, so no live delivery ` +
+              "proof exists. Deliver or discard that work, or retry the close once GitHub is reachable."
+            : `The attribution probe could not read the branch's commits, so no delivery proof exists. ` +
+              "Deliver that work via its own branch and deliver.sh, or discard it, before marking the issue done."),
+        aheadBy,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        mechanism: "delivery",
+        skipped: false,
+        skipReason: appendSkipReason(prSkipReason, probeFailedToken),
+      };
     }
 
     // SUP-13873: with attribution and merged-PR probes both measured at zero,
@@ -7726,9 +7805,29 @@ async function evaluateDoneTransitionGuardCore(
     // attributable commit, no merged PR, and no uncommitted work — that is the
     // sanctioned no-repo-deliverable close. A dirty worktree means content
     // exists that was never delivered: keep the block and name the owed step.
+    // A verified merged linked PR delivers only the committed head, so it too
+    // stays blocked by a dirty worktree.
     const uncommitted = ctx.worktreePath
       ? await worktreeHasUncommittedContent(ctx.worktreePath)
       : null;
+    if (linkedMergedPr !== null && uncommitted === false) {
+      return {
+        allowed: true,
+        landingVerified: true,
+        landingProof: linkedMergedPr.head,
+        reason:
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch), ` +
+          `but its head is the verified merged linked PR ${parsed.owner}/${parsed.repo}#${linkedMergedPr.pullRequestNumber}, ` +
+          "so its commits were delivered by the squash merge; transition allowed",
+        aheadBy,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        skipped: false,
+        skipReason: appendSkipReason(prSkipReason, `${foreignToken}:squash_merged_linked_pr:${linkedMergedPr.pullRequestNumber}`),
+      };
+    }
     if (uncommitted === null) {
       return fallback(
         `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
@@ -7767,7 +7866,7 @@ async function evaluateDoneTransitionGuardCore(
       owner: parsed.owner,
       repo: parsed.repo,
       aheadBy,
-      attributableCommitCount: attribution.attributableCount,
+      attributableCommitCount: attributableCount,
       mergedPrCount,
       worktreeDirty: true,
     });

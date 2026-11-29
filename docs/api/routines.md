@@ -188,7 +188,7 @@ POST /api/routines/{routineId}/run
 
 Fires a run immediately, bypassing the schedule. Concurrency policy still applies.
 
-A manual run whose issue would seat its creator or assignee agent as a reviewer or approver is refused with `422 execution_policy_seat_conflict` before anything is created. Routine create, update and revision restore apply the same seat rule; see `doc/execution-semantics.md`.
+A manual run whose issue would seat its creator or assignee agent as a reviewer or approver is refused with `422 execution_policy_seat_conflict` before anything is created. Scheduled and webhook runs apply the same seat rule: on a conflict they create no issue, and the run is recorded with status `failed` and the conflict as its `failureReason`. A pipeline stage-entry routine run is refused the same way; after the policy is fixed, re-trigger it with a fresh stage entry or a new run, because a plain automation retry reuses the same idempotency key and replays the recorded refusal. Routine create, update and revision restore apply the same seat rule; see `doc/execution-semantics.md`.
 
 `triggerId` is optional. When supplied, the server validates the trigger belongs to this routine (`403`) and is enabled (`409`), then records the run against that trigger and updates its `lastFiredAt`. Omit it for a generic manual run with no trigger attribution.
 

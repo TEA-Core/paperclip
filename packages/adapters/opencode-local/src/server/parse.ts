@@ -3,11 +3,15 @@ import {
   foldOpenCodeSessionCounters,
   mergeOpenCodeSessionCounters,
   mergeOpenCodeSessionTotals,
+  mergeOpenCodeUsageRecords,
   parseOpenCodeSessionUsagePart,
   readOpenCodeSessionCounters,
-  readOpenCodeStepUsage,
+  readOpenCodeUsageRecord,
+  summarizeOpenCodeRunRecords,
+  summarizeOpenCodeUsageRecord,
   type OpenCodeSessionCounters,
   type OpenCodeSessionTotals,
+  type OpenCodeUsageRecord,
 } from "./session-usage.js";
 
 function errorText(value: unknown): string {
@@ -97,11 +101,12 @@ export function createOpenCodeJsonlParser() {
   // complete update (or the transport's final session reading) restores it.
   let sessionUsageComplete = true;
   let sessionUsageFinal: OpenCodeSessionTotals | null = null;
-  // The V2 fallback's step sums: each counter validated on its own, cache
-  // writes as input. The run `usage` above drops a whole invalid step instead.
-  const stepUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-  let stepCostUsd = 0;
-  const stepUsageIssues: string[] = [];
+  // This run's own usage records, one per message, merged field by field
+  // (see session-usage.ts): each counter validated on its own, cache writes
+  // as input. The run `usage`/`costUsd` above drop a whole invalid step instead.
+  const usageRecords = new Map<string, OpenCodeUsageRecord>();
+  const openedSteps = new Set<string>();
+  let usageRecordsClosed = false;
   let stepIndex = 0;
 
   return (stdout: string) => {
@@ -141,6 +146,12 @@ export function createOpenCodeJsonlParser() {
         continue;
       }
 
+      if (type === "step_start") {
+        const messageId = asString(parseObject(event.part).messageID, "").trim();
+        if (messageId) openedSteps.add(messageId);
+        continue;
+      }
+
       if (type === "step_finish") {
         const part = parseObject(event.part);
         // Last one wins: the terminal step is the one that says how the turn ended.
@@ -158,12 +169,26 @@ export function createOpenCodeJsonlParser() {
         if (typeof part.cost === "number" && Number.isFinite(part.cost) && part.cost >= 0) costUsd = (costUsd ?? 0) + part.cost;
         else missingCost = true;
         stepIndex += 1;
-        const step = readOpenCodeStepUsage(part, `step_finish #${stepIndex}`);
-        stepUsage.inputTokens += step.usage.inputTokens;
-        stepUsage.cachedInputTokens += step.usage.cachedInputTokens;
-        stepUsage.outputTokens += step.usage.outputTokens;
-        stepCostUsd += step.costUsd;
-        stepUsageIssues.push(...step.issues);
+        const messageId = asString(part.messageID, "").trim();
+        const key = messageId || `step_finish #${stepIndex}`;
+        usageRecords.set(key, mergeOpenCodeUsageRecords(usageRecords.get(key), readOpenCodeUsageRecord(part, `step_finish #${stepIndex}`)));
+        continue;
+      }
+
+      if (type === "usage_record") {
+        // A step, compaction or message-read record the serve transport emits
+        // for a model call this run made (see mapOpenCodeServeEvent).
+        const part = parseObject(event.part);
+        const messageId = asString(part.messageID, "").trim();
+        if (messageId) {
+          const label = `${asString(part.source, "usage record")} ${messageId}`;
+          usageRecords.set(messageId, mergeOpenCodeUsageRecords(usageRecords.get(messageId), readOpenCodeUsageRecord(part, label)));
+        }
+        continue;
+      }
+
+      if (type === "usage_records_closed") {
+        usageRecordsClosed = true;
         continue;
       }
 
@@ -215,13 +240,19 @@ export function createOpenCodeJsonlParser() {
       usage: { ...usage },
       usageReported,
       usageComplete: usageReported && !missingUsage,
+      // Kept so a retried attempt's usage combines exactly as one parse of
+      // both attempts' streams would (see withEarlierAttemptUsage in execute.ts).
+      missingUsage,
+      missingCost,
       costUsd: missingCost ? null : costUsd,
       sessionUsage,
       sessionUsageComplete: sessionUsage !== null && sessionUsageComplete,
       sessionUsageFinal,
-      stepUsage: { ...stepUsage },
-      stepCostUsd,
-      stepUsageIssues: [...stepUsageIssues],
+      runUsage: summarizeOpenCodeRunRecords({
+        records: new Map([...usageRecords].map(([key, record]) => [key, summarizeOpenCodeUsageRecord(record)])),
+        opened: openedSteps,
+        turnFinished: usageRecordsClosed,
+      }),
       errorMessage: errors.length > 0 ? errors.join("\n") : null,
       toolErrors,
       paperclipToolCallCount: paperclipToolCallIds.size,
@@ -310,15 +341,39 @@ export interface OpenCodeServeEventState {
   toolInputs: Map<string, unknown>;
   /** Cumulative usage counters merged across `session.usage.updated` events. */
   sessionCounters: OpenCodeSessionCounters;
+  /** Assistant messages this run started whose usage record has not arrived. */
+  unrecordedSteps: Set<string>;
+  /** Every usage record seen for a step, merged per message. */
+  usageRecords: Map<string, OpenCodeUsageRecord>;
+  /** Compactions recorded so far, keying each compaction's record. */
+  compactions: number;
 }
 
 export function createOpenCodeServeEventState(): OpenCodeServeEventState {
-  return { toolNames: new Map(), toolInputs: new Map(), sessionCounters: {} };
+  return {
+    toolNames: new Map(),
+    toolInputs: new Map(),
+    sessionCounters: {},
+    unrecordedSteps: new Set(),
+    usageRecords: new Map(),
+    compactions: 0,
+  };
 }
 
 function serveToolErrorText(data: Record<string, unknown>): string {
   const text = errorText(data.error ?? data.message).trim();
   return text || "Tool call failed";
+}
+
+/**
+ * Merge a record into its message's earlier ones and say whether, merged,
+ * they carry every billable field valid. Until they do, the message stays
+ * unrecorded, so the transport reads it back.
+ */
+function recordUsage(state: OpenCodeServeEventState, key: string, data: Record<string, unknown>): boolean {
+  const merged = mergeOpenCodeUsageRecords(state.usageRecords.get(key), readOpenCodeUsageRecord(data, key));
+  state.usageRecords.set(key, merged);
+  return summarizeOpenCodeUsageRecord(merged).issues.length === 0;
 }
 
 /**
@@ -346,6 +401,7 @@ export function mapOpenCodeServeEvent(
 
   switch (type) {
     case "session.step.started":
+      if (messageID) state.unrecordedSteps.add(messageID);
       return { lines: [line({ type: "step_start", part: { type: "step-start", messageID } })], outcome: null };
     case "session.text.ended": {
       const ordinal = asNumber(data.ordinal, 0);
@@ -393,6 +449,7 @@ export function mapOpenCodeServeEvent(
       };
     }
     case "session.step.ended":
+      if (recordUsage(state, messageID, data)) state.unrecordedSteps.delete(messageID);
       return {
         lines: [line({
           type: "step_finish",
@@ -401,13 +458,45 @@ export function mapOpenCodeServeEvent(
             messageID,
             reason: asString(data.finish, ""),
             tokens: data.tokens,
-            // Raw, so the V2 fallback can refuse an invalid cost; the legacy
-            // step sum still reads it with asNumber(cost, 0).
+            // Raw, so the V2 usage record can refuse an invalid cost; the
+            // legacy step sum still reads it with asNumber(cost, 0).
             cost: data.cost,
           },
         })],
         outcome: null,
       };
+    case "session.step.failed":
+      // A failed step can still carry what it spent. Without counters the
+      // step stays unrecorded, so the transport reads its message back.
+      if (data.tokens === undefined) return none;
+      if (recordUsage(state, messageID, data)) state.unrecordedSteps.delete(messageID);
+      return {
+        lines: [line({
+          type: "usage_record",
+          part: { type: "usage-record", source: "step_failed", messageID, tokens: data.tokens, cost: data.cost },
+        })],
+        outcome: null,
+      };
+    case "session.compaction.ended":
+    case "session.compaction.failed": {
+      // A compaction's model calls are recorded on the compaction, not on a
+      // step. Without counters or a cost it made no model call that was
+      // recorded. Each compaction is its own model call, so it is keyed by
+      // its own ordinal: two compactions of the same input message are both
+      // charged. A cost without counters (or a refused counter) is a call
+      // whose record is incomplete: it is charged what it carries and the
+      // run's usage is never a complete zero. Its input message is the user's
+      // prompt and carries no usage, so there is nothing to read back.
+      if (data.tokens === undefined && data.cost === undefined) return none;
+      state.compactions += 1;
+      return {
+        lines: [line({
+          type: "usage_record",
+          part: { type: "usage-record", source: "compaction", messageID: `#${state.compactions}`, tokens: data.tokens, cost: data.cost },
+        })],
+        outcome: null,
+      };
+    }
     case "session.usage.updated": {
       // The session's cumulative usage and cost, emitted after each model
       // response. Durable where a dropped `step_finish` is not; carried as a

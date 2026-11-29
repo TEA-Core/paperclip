@@ -308,6 +308,11 @@ import {
 } from "../vendor/paperclip-runner/index.js";
 import { createNativeSessionHandoffLoader } from "./native-runtime/native-session-handoff.js";
 import { normalizeResponsibleUserDenialCode } from "./responsible-user-denial-run-outcomes.js";
+import {
+  getRouterRunCapGate,
+  isRouterRunCapOptedIn,
+  type RouterRunCapGate,
+} from "./router-run-cap.js";
 import { getRunLogStore, type RunLogHandle } from "./run-log-store.js";
 import {
   findLiveIssueExecutionHolder,
@@ -490,6 +495,9 @@ import {
 } from "./live-run-cap.js";
 import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort, publishActivity, publishPluginDomainEvent, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import {
+  raiseIssueRunBurstAlarmOnce as raiseIssueRunBurstAlarmForIssue,
+} from "./issue-run-burst-alarm.js";
+import {
   buildWorkspaceReadyComment,
   buildWorkspaceReadyMetadata,
   buildWorkspaceReadyPresentation,
@@ -612,7 +620,9 @@ import {
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   RUN_LIVENESS_CONTINUATION_REASON,
+  LIVENESS_CONTINUATION_ISSUE_WINDOW_MS,
   buildRunLivenessContinuationIdempotencyKey,
+  countRecentRunLivenessContinuationWakes,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
   buildSuccessfulRunHandoffRequiredNotice,
   decideRunLivenessContinuation,
@@ -10609,6 +10619,11 @@ export interface HeartbeatServiceOptions {
     runId: string;
     issueId: string;
   }) => Promise<void>;
+  /**
+   * Router run-cap start gate. Undefined uses the process gate started from the
+   * environment (null when its mode is off); null disables the gate.
+   */
+  routerRunCapGate?: RouterRunCapGate | null;
 }
 
 export async function cancelHeartbeatNativeRun(input: {
@@ -15237,6 +15252,18 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
   }
 
+  // Alarm for a run storm on one card. The lookup is advisory: a failing
+  // query is logged and never fails run finalization.
+  async function raiseIssueRunBurstAlarmOnce(run: typeof heartbeatRuns.$inferSelect) {
+    const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+    if (!issueId) return;
+    try {
+      await raiseIssueRunBurstAlarmForIssue(db, run, issueId);
+    } catch (err) {
+      logger.warn({ err, runId: run.id, issueId }, "failed to evaluate the issue run burst alarm");
+    }
+  }
+
   async function addContinuationExhaustedCommentOnce(input: {
     run: typeof heartbeatRuns.$inferSelect;
     issueId: string;
@@ -15323,12 +15350,22 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           nextAttempt,
         })
       : null;
-    const existingWake = idempotencyKey
-      ? await findExistingRunLivenessContinuationWake(db, {
-          companyId: run.companyId,
-          idempotencyKey,
-        })
-      : null;
+    const [existingWake, recentIssueContinuationCount] = await Promise.all([
+      idempotencyKey
+        ? findExistingRunLivenessContinuationWake(db, {
+            companyId: run.companyId,
+            idempotencyKey,
+          })
+        : Promise.resolve(null),
+      issue
+        ? countRecentRunLivenessContinuationWakes(db, {
+            companyId: run.companyId,
+            agentId: run.agentId,
+            issueId: issue.id,
+            since: new Date(Date.now() - LIVENESS_CONTINUATION_ISSUE_WINDOW_MS),
+          })
+        : Promise.resolve(0),
+    ]);
 
     const decision = decideRunLivenessContinuation({
       run,
@@ -15339,6 +15376,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       nextAction: run.nextAction,
       budgetBlocked: Boolean(budgetBlock),
       idempotentWakeExists: Boolean(existingWake),
+      recentIssueContinuationCount,
     });
 
     if (decision.kind === "exhausted") {
@@ -15349,6 +15387,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         run,
         issueId,
         comment: decision.comment,
+      });
+      await recovery.escalateExhaustedRunLivenessContinuation({
+        runId: run.id,
+        attemptCount: Math.max(decision.attempt, recentIssueContinuationCount),
+        maxAttempts: decision.maxAttempts,
+        terminalReason: decision.terminalReason,
       });
       return;
     }
@@ -24898,7 +24942,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
   async function startNextQueuedRunForAgent(
     agentId: string,
-    options: { fromAdmissionDrive?: boolean } = {},
+    startOptions: { fromAdmissionDrive?: boolean } = {},
   ) {
     if ((await getSchedulingSuppression()).suppressed) return [];
     const cutoff = await getWorktreeExecutionCutoff();
@@ -25040,46 +25084,70 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             liveRunCapClassRank(liveRunCapEntryFor(right).runClass))
         : prioritizedRuns;
 
+      // Router run-cap start gate, for opted-in agents only (router-run-cap.ts).
+      // The reservation is held until the claimed runs are `running` in the
+      // database, so another agent's claim loop counts them either way.
+      const routerRunCapGate = isRouterRunCapOptedIn(agent.adapterConfig)
+        ? options.routerRunCapGate !== undefined
+          ? options.routerRunCapGate
+          : getRouterRunCapGate()
+        : null;
+      const routerRunCapAdmission = routerRunCapGate
+        ? await routerRunCapGate.admit({
+            agentId,
+            companyId: agent.companyId,
+            requested: Math.min(availableSlots, admissionOrder.length),
+          })
+        : null;
+      const startSlots = routerRunCapAdmission
+        ? Math.min(availableSlots, routerRunCapAdmission.granted)
+        : availableSlots;
+
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      for (const queuedRun of admissionOrder) {
-        // A cap-deferred run keeps its per-agent slot in line, so one agent
-        // never registers more cap-waiters than it could start.
-        if (claimedRuns.length + liveRunCapDeferred.length >= availableSlots) break;
-        let releaseLiveRunCapSlot: (() => void) | null = null;
-        if (liveRunCap) {
-          // Gate BEFORE the claim: a run that does not fit is never claimed,
-          // so it is never claimed-then-released; it simply stays queued.
-          const entry = liveRunCapEntryFor(queuedRun);
-          const admission = await admitUnderLiveRunCap(entry, liveRunCap);
-          if (!admission.admitted) {
-            // A decision that overran the lock deadline (a stuck read) leaves
-            // the run queued and out of line; stop this pass for the agent so
-            // one stuck read costs one deadline, not one per queued run.
-            if (admission.timedOut) break;
-            liveRunCapDeferred.push(entry);
-            continue;
+      try {
+        for (const queuedRun of admissionOrder) {
+          if (claimedRuns.length >= startSlots) break;
+          // A cap-deferred run keeps its per-agent slot in line, so one agent
+          // never registers more cap-waiters than it could start.
+          if (claimedRuns.length + liveRunCapDeferred.length >= availableSlots) break;
+          let releaseLiveRunCapSlot: (() => void) | null = null;
+          if (liveRunCap) {
+            // Gate BEFORE the claim: a run that does not fit is never claimed,
+            // so it is never claimed-then-released; it simply stays queued.
+            const entry = liveRunCapEntryFor(queuedRun);
+            const admission = await admitUnderLiveRunCap(entry, liveRunCap);
+            if (!admission.admitted) {
+              // A decision that overran the lock deadline (a stuck read) leaves
+              // the run queued and out of line; stop this pass for the agent so
+              // one stuck read costs one deadline, not one per queued run.
+              if (admission.timedOut) break;
+              liveRunCapDeferred.push(entry);
+              continue;
+            }
+            releaseLiveRunCapSlot = admission.release;
           }
-          releaseLiveRunCapSlot = admission.release;
-        }
-        let claimed: typeof heartbeatRuns.$inferSelect | null;
-        try {
-          claimed = await claimQueuedRun(queuedRun, companyAgents);
-        } catch (err) {
-          if (isPermanentClaimRejection(err)) {
-            rejectedClaims.push({ run: queuedRun, err });
+          let claimed: typeof heartbeatRuns.$inferSelect | null;
+          try {
+            claimed = await claimQueuedRun(queuedRun, companyAgents);
+          } catch (err) {
+            if (isPermanentClaimRejection(err)) {
+              rejectedClaims.push({ run: queuedRun, err });
+              continue;
+            }
+            if (!isDeferrableClaimRejection(err)) throw err;
+            logger.warn(
+              { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
+              "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
+            );
             continue;
+          } finally {
+            // Claimed: the running row now counts. Not claimed: the slot frees.
+            releaseLiveRunCapSlot?.();
           }
-          if (!isDeferrableClaimRejection(err)) throw err;
-          logger.warn(
-            { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
-            "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
-          );
-          continue;
-        } finally {
-          // Claimed: the running row now counts. Not claimed: the slot frees.
-          releaseLiveRunCapSlot?.();
+          if (claimed) claimedRuns.push(claimed);
         }
-        if (claimed) claimedRuns.push(claimed);
+      } finally {
+        routerRunCapAdmission?.release();
       }
       if (claimedRuns.length === 0) return [];
 
@@ -25107,7 +25175,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .finally(() => {
         // A counted run that just ended (settle, cancel and reap all land
         // here) may free a slot owed to another agent's cap-waiter.
-        if (!options.fromAdmissionDrive) scheduleLiveRunCapDrain();
+        if (!startOptions.fromAdmissionDrive) scheduleLiveRunCapDrain();
       });
   }
 
@@ -30861,6 +30929,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               );
             }
           }
+          await raiseIssueRunBurstAlarmOnce(livenessRun);
           if (
             outcome === "succeeded" &&
             issueId &&

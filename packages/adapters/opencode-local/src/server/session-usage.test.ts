@@ -1,19 +1,33 @@
 import { describe, expect, it } from "vitest";
 import {
+  addOpenCodeRunUsage,
   foldOpenCodeSessionCounters,
   mergeOpenCodeSessionCounters,
   parseOpenCodeSessionTotals,
   parseOpenCodeSessionUsageEvent,
   parseOpenCodeSessionUsagePart,
   readOpenCodeSessionCounters,
-  readOpenCodeStepUsage,
+  readOpenCodeUsageRecord,
   reconcileOpenCodeRunUsage,
+  summarizeOpenCodeRunRecords,
+  summarizeOpenCodeUsageRecord,
+  type OpenCodeRunRecordsUsage,
+  type OpenCodeRunUsageReconciliation,
   type OpenCodeSessionTotals,
+  type OpenCodeSessionUsage,
 } from "./session-usage.js";
 
 const totals = (inputTokens: number, cachedInputTokens: number, outputTokens: number, costUsd: number | null): OpenCodeSessionTotals => ({
   usage: { inputTokens, cachedInputTokens, outputTokens },
   costUsd,
+});
+
+// A run's own usage records, summed; complete unless an issue is named.
+const records = (usage: OpenCodeSessionUsage, costUsd: number | null, issues: string[] = []): OpenCodeRunRecordsUsage => ({
+  usage,
+  costUsd,
+  complete: issues.length === 0,
+  issues,
 });
 
 describe("parseOpenCodeSessionTotals", () => {
@@ -78,6 +92,44 @@ describe("parseOpenCodeSessionUsagePart", () => {
   });
 });
 
+describe("summarizeOpenCodeRunRecords", () => {
+  const step = (inputTokens: number, cachedInputTokens: number, outputTokens: number, costUsd: number, issues: string[] = []) => ({
+    usage: { inputTokens, cachedInputTokens, outputTokens },
+    costUsd,
+    issues,
+  });
+
+  it("sums one record per message and is complete when every started step has one", () => {
+    const summary = summarizeOpenCodeRunRecords({
+      records: new Map([
+        ["msg_1", step(50, 5, 10, 0.05)],
+        ["compaction #1", step(3, 0, 1, 0.002)],
+      ]),
+      opened: ["msg_1"],
+      turnFinished: true,
+    });
+    expect(summary.usage).toEqual({ inputTokens: 53, cachedInputTokens: 5, outputTokens: 11 });
+    expect(summary.costUsd).toBeCloseTo(0.052, 10);
+    expect(summary.complete).toBe(true);
+    expect(summary.issues).toEqual([]);
+  });
+
+  it("names refused counters, steps without a record and an unfinished turn", () => {
+    const summary = summarizeOpenCodeRunRecords({
+      records: new Map([["msg_1", step(50, 5, 10, 0.05, ["step_finish #1: tokens.output refused (1.5)"])]]),
+      opened: ["msg_1", "msg_2"],
+      turnFinished: false,
+    });
+    expect(summary.usage).toEqual({ inputTokens: 50, cachedInputTokens: 5, outputTokens: 10 });
+    expect(summary.complete).toBe(false);
+    expect(summary.issues).toEqual([
+      "step_finish #1: tokens.output refused (1.5)",
+      "msg_2: no usage record",
+      "turn did not finish; usage after the last record may be missing",
+    ]);
+  });
+});
+
 describe("reconcileOpenCodeRunUsage", () => {
   const steps = { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 };
 
@@ -86,8 +138,7 @@ describe("reconcileOpenCodeRunUsage", () => {
       reconcileOpenCodeRunUsage({
         sessionUsage: totals(105, 20, 9, 0.5),
         resumedSession: false,
-        stepUsage: steps,
-        stepCostUsd: 0,
+        runUsage: records(steps, 0),
       }),
     ).toEqual({
       usage: { inputTokens: 105, cachedInputTokens: 20, outputTokens: 9 },
@@ -99,104 +150,97 @@ describe("reconcileOpenCodeRunUsage", () => {
     });
   });
 
-  it("charges a resumed session its own step sums", () => {
+  it("charges a resumed session its own usage records", () => {
     expect(
       reconcileOpenCodeRunUsage({
         sessionUsage: totals(505, 41, 62, 0.06),
         resumedSession: true,
-        stepUsage: steps,
-        stepCostUsd: 0.01,
+        runUsage: records(steps, 0.01),
       }),
     ).toEqual({
       usage: steps,
       costUsd: 0.01,
       usageBasis: "per_run",
-      source: "step_finish",
-      complete: false,
-      issues: ["resumed session; this run's own step sums used"],
+      source: "run_records",
+      complete: true,
+      issues: [],
     });
   });
 
-  it("charges overlapping resumed runs on one session their own steps, not each other's", () => {
+  it("charges overlapping resumed runs on one session their own records, not each other's", () => {
     // Runs A and B both resume session S at 100/10/20. A spends 50/5/10 and B
     // 30/3/6, so S reads 180/18/36 when each finishes. Each run is charged its
-    // own step sums, exactly what the step-sum reporting charged before: 80 in
-    // total, never the 110 that charging each run the session's growth since it
-    // started would charge.
+    // own records: 80 in total, never the 110 that charging each run the
+    // session's growth since it started would charge.
     const after = totals(180, 18, 36, 0.18);
     const runA = reconcileOpenCodeRunUsage({
       sessionUsage: after,
       sessionUsageFinal: after,
       resumedSession: true,
-      stepUsage: { inputTokens: 50, cachedInputTokens: 5, outputTokens: 10 },
-      stepCostUsd: 0.05,
+      runUsage: records({ inputTokens: 50, cachedInputTokens: 5, outputTokens: 10 }, 0.05),
     });
     const runB = reconcileOpenCodeRunUsage({
       sessionUsage: after,
       sessionUsageFinal: after,
       resumedSession: true,
-      stepUsage: { inputTokens: 30, cachedInputTokens: 3, outputTokens: 6 },
-      stepCostUsd: 0.03,
+      runUsage: records({ inputTokens: 30, cachedInputTokens: 3, outputTokens: 6 }, 0.03),
     });
     expect(runA.usage).toEqual({ inputTokens: 50, cachedInputTokens: 5, outputTokens: 10 });
     expect(runB.usage).toEqual({ inputTokens: 30, cachedInputTokens: 3, outputTokens: 6 });
     expect(runA.usage.inputTokens + runB.usage.inputTokens).toBe(80);
     expect(runA.costUsd! + runB.costUsd!).toBeCloseTo(0.08, 10);
     expect([runA.usageBasis, runB.usageBasis]).toEqual(["per_run", "per_run"]);
+    expect([runA.complete, runB.complete]).toEqual([true, true]);
   });
 
-  it("names refused step counters on a resumed session's step sums", () => {
+  it("names refused counters on a resumed session's records and does not mark them complete", () => {
     const reconciled = reconcileOpenCodeRunUsage({
       sessionUsage: totals(505, 41, 62, 0.06),
       resumedSession: true,
-      stepUsage: steps,
-      stepCostUsd: 0.01,
-      stepUsageIssues: ["step_finish #1: tokens.input refused (-5)"],
+      runUsage: records(steps, 0.01, ["step_finish #1: tokens.input refused (-5)"]),
     });
     expect(reconciled.usage).toEqual(steps);
-    expect(reconciled.issues).toEqual([
-      "resumed session; this run's own step sums used",
-      "step_finish #1: tokens.input refused (-5)",
-    ]);
+    expect(reconciled.complete).toBe(false);
+    expect(reconciled.issues).toEqual(["step_finish #1: tokens.input refused (-5)"]);
   });
 
-  it("charges overlapping resumes of a zero-usage session their own steps", () => {
+  it("charges overlapping resumes of a zero-usage session their own records", () => {
     // A prior run created session S and failed before any model step, so S
     // reads 0. Runs A and B both resume S at 0/0/0; A spends 50 and B 30, so S
-    // reads 80 when each finishes. Each is charged its own steps (80 in total),
-    // never the whole session total (160 in total).
+    // reads 80 when each finishes. Each is charged its own records (80 in
+    // total), never the whole session total (160 in total).
     const after = totals(80, 0, 0, 0.08);
     const charged = [
       { inputTokens: 50, cachedInputTokens: 0, outputTokens: 0 },
       { inputTokens: 30, cachedInputTokens: 0, outputTokens: 0 },
-    ].map((stepUsage) =>
+    ].map((usage) =>
       reconcileOpenCodeRunUsage({
         sessionUsage: after,
         sessionUsageFinal: after,
         resumedSession: true,
-        stepUsage,
-        stepCostUsd: stepUsage.inputTokens / 1000,
+        runUsage: records(usage, usage.inputTokens / 1000),
       }),
     );
     expect(charged.map((run) => run.usage.inputTokens)).toEqual([50, 30]);
-    expect(charged.every((run) => run.source === "step_finish")).toBe(true);
+    expect(charged.every((run) => run.source === "run_records")).toBe(true);
   });
 
-  it("falls back to step sums when the session reported no usage", () => {
+  it("falls back to the run's own records when a fresh session reported no usage", () => {
+    // The records miss a title model call, which has no record of its own, so
+    // the fallback is never complete.
     expect(
       reconcileOpenCodeRunUsage({
         sessionUsage: null,
-        resumedSession: true,
-        stepUsage: steps,
-        stepCostUsd: 0.01,
+        resumedSession: false,
+        runUsage: records(steps, 0.01),
       }),
     ).toEqual({
       usage: steps,
       costUsd: 0.01,
       usageBasis: "per_run",
-      source: "step_finish",
+      source: "run_records",
       complete: false,
-      issues: ["session reported no usage; step sums used"],
+      issues: ["session reported no usage; this run's own usage records used"],
     });
   });
 
@@ -204,8 +248,7 @@ describe("reconcileOpenCodeRunUsage", () => {
     const reconciled = reconcileOpenCodeRunUsage({
       sessionUsage: totals(105, 20, 9, 0),
       resumedSession: false,
-      stepUsage: steps,
-      stepCostUsd: 0,
+      runUsage: records(steps, 0),
     });
     expect(reconciled.costUsd).toBeNull();
     // A zero-token zero-cost session (nothing spent) is a real zero.
@@ -213,25 +256,22 @@ describe("reconcileOpenCodeRunUsage", () => {
       reconcileOpenCodeRunUsage({
         sessionUsage: totals(0, 0, 0, 0),
         resumedSession: false,
-        stepUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
-        stepCostUsd: 0,
+        runUsage: records({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, 0),
       }).costUsd,
     ).toBe(0);
-    // The step_finish fallback applies the same rule.
+    // The run-records path applies the same rule.
     expect(
       reconcileOpenCodeRunUsage({
-        sessionUsage: null,
-        resumedSession: false,
-        stepUsage: steps,
-        stepCostUsd: 0,
+        sessionUsage: totals(505, 41, 62, 0),
+        resumedSession: true,
+        runUsage: records(steps, 0),
       }).costUsd,
     ).toBeNull();
     expect(
       reconcileOpenCodeRunUsage({
         sessionUsage: null,
-        resumedSession: false,
-        stepUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
-        stepCostUsd: 0,
+        resumedSession: true,
+        runUsage: records({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, 0),
       }).costUsd,
     ).toBe(0);
   });
@@ -239,18 +279,47 @@ describe("reconcileOpenCodeRunUsage", () => {
   it("does not mark a total complete when the last usage update was partial", () => {
     // A complete total of 5/1/2, then a partial update that moved only the
     // output counter to 7. Without a final record the merged total is kept
-    // but flagged, and each counter takes the larger of delta and step sums.
+    // but flagged, and each counter takes the larger of it and the records.
     const reconciled = reconcileOpenCodeRunUsage({
       sessionUsage: totals(5, 1, 7, 0.001),
       sessionUsageComplete: false,
       resumedSession: false,
-      stepUsage: { inputTokens: 9, cachedInputTokens: 1, outputTokens: 2 },
-      stepCostUsd: 0.002,
+      runUsage: records({ inputTokens: 9, cachedInputTokens: 1, outputTokens: 2 }, 0.002),
     });
     expect(reconciled.complete).toBe(false);
     expect(reconciled.usage).toEqual({ inputTokens: 9, cachedInputTokens: 1, outputTokens: 7 });
     expect(reconciled.costUsd).toBe(0.002);
     expect(reconciled.issues).toEqual(["last session usage update was partial and no final session record was read"]);
+  });
+
+  it("never reports a partly priced run's priced records as its known cost", () => {
+    const readStep = (part: unknown, label: string) => summarizeOpenCodeUsageRecord(readOpenCodeUsageRecord(part, label));
+    const runUsage = summarizeOpenCodeRunRecords({
+      records: new Map([
+        ["msg_a", readStep({ tokens: { input: 100, output: 10 }, cost: 0.01 }, "msg_a")],
+        ["msg_b", readStep({ tokens: { input: 500, output: 0 } }, "msg_b")],
+      ]),
+      opened: ["msg_a", "msg_b"],
+      turnFinished: true,
+    });
+    expect(runUsage.costUsd).toBeNull();
+    expect(runUsage.complete).toBe(false);
+    expect(runUsage.issues).toEqual(["msg_b: cost missing"]);
+
+    const resumed = reconcileOpenCodeRunUsage({ sessionUsage: totals(900, 0, 30, 0.05), resumedSession: true, runUsage });
+    expect(resumed.usage).toEqual({ inputTokens: 600, cachedInputTokens: 0, outputTokens: 10 });
+    expect(resumed.costUsd).toBeNull();
+    expect(resumed.complete).toBe(false);
+
+    const freshPartial = reconcileOpenCodeRunUsage({
+      sessionUsage: totals(5, 0, 2, 0.001),
+      sessionUsageComplete: false,
+      resumedSession: false,
+      runUsage,
+    });
+    expect(freshPartial.costUsd).toBeNull();
+    expect(freshPartial.complete).toBe(false);
+    expect(freshPartial.issues).toContain("msg_b: cost missing");
   });
 
   it("marks the usage complete from the final session record after a partial update", () => {
@@ -259,8 +328,7 @@ describe("reconcileOpenCodeRunUsage", () => {
       sessionUsageComplete: false,
       sessionUsageFinal: totals(9, 1, 7, 0.01),
       resumedSession: false,
-      stepUsage: steps,
-      stepCostUsd: 0,
+      runUsage: records(steps, 0),
     });
     expect(reconciled.complete).toBe(true);
     expect(reconciled.issues).toEqual([]);
@@ -273,24 +341,21 @@ describe("reconcileOpenCodeRunUsage", () => {
       sessionUsage: totals(20, 2, 8, 0.2),
       sessionUsageFinal: totals(10, 2, 8, 0.1),
       resumedSession: false,
-      stepUsage: steps,
-      stepCostUsd: 0,
+      runUsage: records(steps, 0),
     });
     expect(reconciled.usage).toEqual({ inputTokens: 20, cachedInputTokens: 2, outputTokens: 8 });
     expect(reconciled.costUsd).toBe(0.2);
   });
 
-  it("names refused step counters when the step sums stand in", () => {
+  it("names refused counters when the run's records stand in", () => {
     const reconciled = reconcileOpenCodeRunUsage({
       sessionUsage: null,
       resumedSession: false,
-      stepUsage: steps,
-      stepCostUsd: 0,
-      stepUsageIssues: ["step_finish #1: tokens.input refused (-5)"],
+      runUsage: records(steps, 0, ["step_finish #1: tokens.input refused (-5)"]),
     });
     expect(reconciled.complete).toBe(false);
     expect(reconciled.issues).toEqual([
-      "session reported no usage; step sums used",
+      "session reported no usage; this run's own usage records used",
       "step_finish #1: tokens.input refused (-5)",
     ]);
   });
@@ -321,20 +386,22 @@ describe("readOpenCodeSessionCounters / mergeOpenCodeSessionCounters", () => {
   });
 });
 
-describe("readOpenCodeStepUsage", () => {
+describe("readOpenCodeUsageRecord / summarizeOpenCodeUsageRecord", () => {
+  const readStep = (part: unknown, label: string) => summarizeOpenCodeUsageRecord(readOpenCodeUsageRecord(part, label));
+
   it("counts cache writes as input and reasoning as output", () => {
     expect(
-      readOpenCodeStepUsage({ tokens: { input: 10, output: 3, reasoning: 1, cache: { read: 4, write: 6 } }, cost: 0.02 }, "step_finish #1"),
+      readStep({ tokens: { input: 10, output: 3, reasoning: 1, cache: { read: 4, write: 6 } }, cost: 0.02 }, "step_finish #1"),
     ).toEqual({ usage: { inputTokens: 16, cachedInputTokens: 4, outputTokens: 4 }, costUsd: 0.02, issues: [] });
   });
 
   it("refuses negative, fractional, unsafe and non-numeric counters and names them", () => {
-    const reading = readOpenCodeStepUsage(
+    const reading = readStep(
       { tokens: { input: -5, output: 2.5, reasoning: 2 ** 53, cache: { read: "4", write: 1 } }, cost: -1 },
       "step_finish #2",
     );
     expect(reading.usage).toEqual({ inputTokens: 1, cachedInputTokens: 0, outputTokens: 0 });
-    expect(reading.costUsd).toBe(0);
+    expect(reading.costUsd).toBeNull();
     expect(reading.issues).toEqual([
       "step_finish #2: tokens.input refused (-5)",
       "step_finish #2: tokens.output refused (2.5)",
@@ -345,7 +412,7 @@ describe("readOpenCodeStepUsage", () => {
   });
 
   it("flags a step without token counters", () => {
-    expect(readOpenCodeStepUsage({ reason: "stop" }, "step_finish #3")).toEqual({
+    expect(readStep({ reason: "stop" }, "step_finish #3")).toEqual({
       usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
       costUsd: 0,
       issues: ["step_finish #3: no token counters"],
@@ -353,7 +420,7 @@ describe("readOpenCodeStepUsage", () => {
   });
 
   it("refuses a malformed tokens.cache instead of reading it as zero cache", () => {
-    expect(readOpenCodeStepUsage({ tokens: { input: 5, output: 2, cache: 7 } }, "step_finish #4").issues).toEqual([
+    expect(readStep({ tokens: { input: 5, output: 2, cache: 7 }, cost: 0.01 }, "step_finish #4").issues).toEqual([
       "step_finish #4: tokens.cache refused (7)",
     ]);
   });
@@ -379,5 +446,44 @@ describe("malformed nested cache counters on the session path", () => {
       expect(readOpenCodeSessionCounters({ tokens }).complete).toBe(true);
       expect(parseOpenCodeSessionUsageEvent({ tokens })).toEqual(totals(5, 0, 2, null));
     }
+  });
+});
+
+describe("addOpenCodeRunUsage", () => {
+  const attempt = (costUsd: number | null, issues: string[] = []): OpenCodeRunUsageReconciliation => ({
+    usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+    costUsd,
+    usageBasis: "per_run",
+    source: "run_records",
+    complete: issues.length === 0,
+    issues,
+  });
+
+  it("sums two priced attempts", () => {
+    const sum = addOpenCodeRunUsage(attempt(0.01), attempt(0.02));
+    expect(sum.usage).toEqual({ inputTokens: 10, cachedInputTokens: 2, outputTokens: 4 });
+    expect(sum.costUsd).toBeCloseTo(0.03, 10);
+    expect(sum.complete).toBe(true);
+    expect(sum.issues).toEqual([]);
+  });
+
+  it("never reports a priced attempt's cost as the total when the other attempt is unpriced", () => {
+    const earlierUnpriced = addOpenCodeRunUsage(attempt(null), attempt(0.02));
+    expect(earlierUnpriced.usage).toEqual({ inputTokens: 10, cachedInputTokens: 2, outputTokens: 4 });
+    expect(earlierUnpriced.costUsd).toBeNull();
+    expect(earlierUnpriced.complete).toBe(false);
+    expect(earlierUnpriced.issues).toEqual(["earlier attempt: cost unknown (unpriced)"]);
+
+    const laterUnpriced = addOpenCodeRunUsage(attempt(0.01), attempt(null));
+    expect(laterUnpriced.costUsd).toBeNull();
+    expect(laterUnpriced.complete).toBe(false);
+    expect(laterUnpriced.issues).toEqual(["later attempt: cost unknown (unpriced)"]);
+  });
+
+  it("keeps the cost unknown when neither attempt is priced", () => {
+    const sum = addOpenCodeRunUsage(attempt(null), attempt(null));
+    expect(sum.costUsd).toBeNull();
+    expect(sum.complete).toBe(true);
+    expect(sum.issues).toEqual([]);
   });
 });

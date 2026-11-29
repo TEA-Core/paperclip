@@ -132,13 +132,29 @@ and the plugin host `issues.update`. Routine create, update and revision
 restore apply the same rule to the routine's policy, its assignee and the agent
 that created it.
 
+Routine dispatch with no caller refuses too (board ruling 2026-11-28): a
+scheduled or webhook dispatch and a pipeline stage-entry automation routine run
+judge the issue they would create on the policy it would carry (the routine's,
+else the inherited project or company default). On a conflict no issue is
+created; the routine run is recorded with status `failed` and the conflict
+message as its `failureReason`, and the trigger's `lastResult` reads
+`Execution failed`. A scheduled or webhook run also logs the
+`routine.run_triggered` activity with `status: "failed"` and the
+`failureReason`, so the routine's owner and the board see it in the routine's
+runs and activity. A pipeline stage-entry run also fails its automation
+execution, which writes an `automation_failed` case event with the reason. A
+webhook sender still receives `202` with the failed run. The recorded reason
+also says how to recover: after the policy is fixed, a blocked pipeline
+stage-entry automation must be re-triggered (a fresh stage entry or a new run),
+because a plain automation retry re-executes under the same idempotency key and
+replays the recorded refusal without creating an issue.
+
 Platform producers that warn instead (they create the issue and the server
-logs the conflict): scheduled and webhook routine dispatch, pipeline
-stage-entry automation routine runs, inbound email, inbound chat,
-external-service monitor recovery, exhausted-recovery escalation, task-watchdog
-review, the agent chat conversation, and the hidden bookkeeping issues (status
-card compile and refresh, summary-slot generation, the company-skills test
-harness issue, and the onboarding seed task).
+logs the conflict): inbound email, inbound chat, external-service monitor
+recovery, exhausted-recovery escalation, task-watchdog review, the agent chat
+conversation, and the hidden bookkeeping issues (status card compile and
+refresh, summary-slot generation, the company-skills test harness issue, and
+the onboarding seed task).
 
 Platform updates exempt by design (not judged): stage-machine seating of the
 active participant, recovery reassignment (behind the self-satisfying
@@ -1141,6 +1157,37 @@ when its value is `undefined`, because the update normalizes that value to
 `executionPolicy: undefined` write, with no other present key, skips the guard
 and clears the stored policy, as the paragraph above states. That behavior
 predates the field-less skip, and the field-less skip does not change it.
+
+The canonical Wiki Maintainer must be a live company agent whose metadata
+marks both `pluginKey` `paperclipai.plugin-llm-wiki` and agent key
+`wiki-maintainer`. Among marked agents, the `plugin_managed_resources` row's
+`resourceId` takes precedence, then the
+`managed:agent:<companyId>:wiki-maintainer` plugin entity binding. A live but
+unmarked resource target is not canonical. When a reference resolves to a
+live agent but none of the live referenced agents is marked, the guard fails
+closed and refuses; it never falls back to another agent that only carries the
+metadata marker. Only when no reference exists or every reference is missing
+or terminated does the guard use a unique marked live agent in the company.
+A paused canonical target is not replaced by another agent. More than one
+fallback match is ambiguous and refuses writes, including when no resource
+reference exists. A terminated agent is not live.
+
+A field write that names no assignee does not choose one. A `PATCH
+/api/issues/:id` that repairs `description`, `projectId`, `executionPolicy`, or
+`deliveryRequirement` on an unassigned Wiki handoff, with no assignee and no
+status, is refused with 422 `wiki_handoff_unassigned` and the card stays
+unassigned, whether the caller is the board or the creating Reporter agent.
+The emitter must assign the canonical Maintainer first. Historical exception:
+if there is no resource or entity reference and no marked agent, the Wiki
+guard is inactive; such a field write can return 200 and leave the card
+unassigned.
+
+When a Wiki handoff enters human review in the same write that names the
+canonical Wiki Maintainer, and the workflow seats the user reviewer, that
+Maintainer becomes the execution state's `returnAssignee`, replacing a user
+return assignee and a calling or stored non-Maintainer agent alike. The
+resulting agent assignee may be null. A write that names a different agent
+does not receive that return assignee.
 
 The board stage decision (`POST /issues/:id/execution-stage/board-decision`)
 can close the final stage of an unassigned Wiki handoff card. That hand-back

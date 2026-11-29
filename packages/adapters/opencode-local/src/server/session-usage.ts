@@ -1,15 +1,24 @@
 /**
- * OpenCode V2 session usage accounting.
+ * OpenCode V2 per-run usage accounting.
  *
  * `session.usage.updated` events and the `GET /api/session/{id}` payload carry
- * the session's cumulative tokens and cost. They are the durable record of what
- * a run spent: a `step_finish` record can be dropped from the stream entirely
- * (upstream anomalyco/opencode#53207), so stdout step sums alone can
- * under-report a turn. Only a run that started its session reports the
- * session totals; a run that resumed a session reports its own validated step
- * sums, so overlapping runs on one session are never
- * charged for each other's work. Either way the result is per-run, which is
- * what the adapter's `usageBasis: "per_run"` result promises the server.
+ * the session's cumulative tokens and cost. Only a run that started its
+ * session reports those totals: nobody else can be on a session before the run
+ * that created it hands it back, so the totals are exactly what the run spent,
+ * title generation included.
+ *
+ * A resumed session's totals include prior runs and move with any overlapping
+ * run on the same session, so a resumed run is charged its own usage records
+ * instead. Each run drives its own `opencode serve` process, and a process's
+ * event stream carries only the model calls that process made: one
+ * `session.step.ended` per assistant message (keyed by its message id) and one
+ * `session.compaction.ended`/`failed` per compaction, each with that call's
+ * tokens and cost. A step whose record never reached the stream (upstream
+ * anomalyco/opencode#53207) is read back from its message after the turn.
+ * Step records are keyed by message and compaction records by compaction, so
+ * no run is charged another run's usage and no record counts twice. Either
+ * way the result is per-run, which is what the adapter's
+ * `usageBasis: "per_run"` result promises the server.
  */
 export type OpenCodeSessionUsage = {
   inputTokens: number;
@@ -23,7 +32,7 @@ export type OpenCodeSessionTotals = {
 };
 
 /** How the reconciled usage was derived, recorded on the run result. */
-export type OpenCodeRunUsageSource = "session_usage" | "step_finish";
+export type OpenCodeRunUsageSource = "session_usage" | "run_records";
 
 export type OpenCodeRunUsageReconciliation = {
   usage: OpenCodeSessionUsage;
@@ -38,6 +47,20 @@ export type OpenCodeRunUsageReconciliation = {
    */
   complete: boolean;
   /** Why the usage is not complete, or which counters were refused. */
+  issues: string[];
+};
+
+/** The sum of one run's own usage records (see summarizeOpenCodeRunRecords). */
+export type OpenCodeRunRecordsUsage = {
+  usage: OpenCodeSessionUsage;
+  /** Null when any token-bearing record has no valid cost (unpriced). */
+  costUsd: number | null;
+  /**
+   * True when the turn finished, every step the run started has a usage
+   * record, and no record had a refused counter.
+   */
+  complete: boolean;
+  /** Refused counters, steps without a record, or an unfinished turn. */
   issues: string[];
 };
 
@@ -223,57 +246,199 @@ export function mergeOpenCodeSessionTotals(
   };
 }
 
-/** Validated per-step usage for the V2 fallback, with the steps it refused. */
+/** One message's usage, summed from its merged records, with what they refused. */
 export type OpenCodeStepUsageReading = {
   usage: OpenCodeSessionUsage;
-  costUsd: number;
+  /** Null when the message carries token counters but no valid cost. */
+  costUsd: number | null;
   issues: string[];
 };
 
+/** The billable fields of a usage record, in the order their issues are named. */
+const USAGE_RECORD_FIELDS = [
+  "tokens.input",
+  "tokens.output",
+  "tokens.reasoning",
+  "tokens.cache.read",
+  "tokens.cache.write",
+  "cost",
+] as const;
+type OpenCodeUsageRecordField = (typeof USAGE_RECORD_FIELDS)[number];
+type OpenCodeUsageRecordRefusal = OpenCodeUsageRecordField | "tokens.cache";
+const REFUSABLE_USAGE_RECORD_FIELDS: ReadonlySet<string> = new Set([...USAGE_RECORD_FIELDS, "tokens.cache"]);
+
+/** Fields a token-bearing record must carry before its message is recorded. */
+const REQUIRED_USAGE_RECORD_FIELDS: ReadonlySet<OpenCodeUsageRecordField> = new Set(["tokens.input", "tokens.output", "cost"]);
+
 /**
- * Read one `step_finish` part for the V2 fallback. A counter that is present
- * but not a non-negative safe integer (a cost that is not a non-negative
- * number) is refused and named in `issues`, never clamped or floored into the
- * total. Cache writes count as input, matching the session totals.
+ * What a run's records said about one message's usage (its step event, a
+ * failed step, a compaction, its message read back), merged field by field.
  */
-export function readOpenCodeStepUsage(part: unknown, label: string): OpenCodeStepUsageReading {
-  const record = asRecord(part) ?? {};
-  const tokens = asRecord(record.tokens);
-  const issues: string[] = [];
-  const usage: OpenCodeSessionUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-  if (!tokens) {
-    issues.push(`${label}: no token counters`);
-    return { usage, costUsd: 0, issues };
-  }
-  const cache = readCacheRecord(tokens.cache);
-  if (!cache) issues.push(`${label}: tokens.cache refused (${JSON.stringify(tokens.cache) ?? String(tokens.cache)})`);
-  const read = (name: string, value: unknown, required: boolean): number => {
-    if (value === undefined || value === null) {
-      if (required) issues.push(`${label}: ${name} missing`);
-      return 0;
-    }
-    const parsed = asNonNegativeInteger(value);
-    if (parsed === null) {
-      issues.push(`${label}: ${name} refused (${JSON.stringify(value) ?? String(value)})`);
-      return 0;
-    }
-    return parsed;
+export type OpenCodeUsageRecord = {
+  /** The first record's label, naming the message in issues. */
+  label: string;
+  /** Some record carried a token counter object. */
+  tokens: boolean;
+  /** Some record carried a valid `tokens.cache` object. */
+  cache: boolean;
+  /** The valid value of each field some record carried. */
+  values: Partial<Record<OpenCodeUsageRecordField, number>>;
+  /** Fields some record refused and no record carried valid. */
+  refused: Partial<Record<OpenCodeUsageRecordRefusal, string>>;
+};
+
+/**
+ * Read one usage record: a `step_finish` part, or a step, compaction or
+ * message record carrying `tokens` and `cost`. A counter that is present
+ * but not a non-negative safe integer (a cost that is not a non-negative
+ * number) is refused, never clamped or floored into the total. A message
+ * read back carries only its valid fields and names the refused ones in
+ * `refused` (see backfillOpenCodeUsageRecordPart).
+ */
+export function readOpenCodeUsageRecord(part: unknown, label: string): OpenCodeUsageRecord {
+  const raw = asRecord(part) ?? {};
+  const tokens = asRecord(raw.tokens);
+  const cache = tokens ? readCacheRecord(tokens.cache) : null;
+  const record: OpenCodeUsageRecord = {
+    label,
+    tokens: tokens !== null,
+    cache: cache !== null && tokens?.cache !== undefined && tokens.cache !== null,
+    values: {},
+    refused: {},
   };
-  const input = read("tokens.input", tokens.input, true);
-  const output = read("tokens.output", tokens.output, true);
-  const reasoning = read("tokens.reasoning", tokens.reasoning, false);
-  const cacheRead = read("tokens.cache.read", cache?.read, false);
-  const cacheWrite = read("tokens.cache.write", cache?.write, false);
-  usage.inputTokens = input + cacheWrite;
-  usage.cachedInputTokens = cacheRead;
-  usage.outputTokens = output + reasoning;
-  let costUsd = 0;
-  if (record.cost !== undefined && record.cost !== null) {
-    const cost = asNonNegativeNumber(record.cost);
-    if (cost === null) issues.push(`${label}: cost refused (${JSON.stringify(record.cost) ?? String(record.cost)})`);
-    else costUsd = cost;
+  const refuse = (name: OpenCodeUsageRecordRefusal, value: unknown) => {
+    record.refused[name] = `${label}: ${name} refused (${JSON.stringify(value) ?? String(value)})`;
+  };
+  const take = (name: OpenCodeUsageRecordField, value: unknown, read: (value: unknown) => number | null) => {
+    if (value === undefined || value === null) return;
+    const parsed = read(value);
+    if (parsed === null) refuse(name, value);
+    else record.values[name] = parsed;
+  };
+  if (tokens) {
+    if (!cache) refuse("tokens.cache", tokens.cache);
+    take("tokens.input", tokens.input, asNonNegativeInteger);
+    take("tokens.output", tokens.output, asNonNegativeInteger);
+    take("tokens.reasoning", tokens.reasoning, asNonNegativeInteger);
+    take("tokens.cache.read", cache?.read, asNonNegativeInteger);
+    take("tokens.cache.write", cache?.write, asNonNegativeInteger);
   }
-  return { usage, costUsd, issues };
+  take("cost", raw.cost, asNonNegativeNumber);
+  if (Array.isArray(raw.refused)) {
+    for (const name of raw.refused) {
+      if (typeof name !== "string" || !REFUSABLE_USAGE_RECORD_FIELDS.has(name)) continue;
+      record.refused[name as OpenCodeUsageRecordRefusal] ??= `${label}: ${name} refused`;
+    }
+  }
+  return record;
+}
+
+/**
+ * Merge a later record for the same message into the earlier ones, field by
+ * field. A valid value is never replaced by a missing or refused one; a
+ * refusal stands only until some record carries that field valid.
+ */
+export function mergeOpenCodeUsageRecords(
+  previous: OpenCodeUsageRecord | undefined,
+  next: OpenCodeUsageRecord,
+): OpenCodeUsageRecord {
+  if (!previous) return next;
+  const merged: OpenCodeUsageRecord = {
+    label: previous.label,
+    tokens: previous.tokens || next.tokens,
+    cache: previous.cache || next.cache,
+    values: { ...previous.values, ...next.values },
+    refused: { ...next.refused, ...previous.refused },
+  };
+  for (const name of Object.keys(merged.values) as OpenCodeUsageRecordField[]) delete merged.refused[name];
+  if (merged.cache) delete merged.refused["tokens.cache"];
+  return merged;
+}
+
+/**
+ * Sum one message's merged records. Cache writes count as input and
+ * reasoning as output, matching the session totals. The issues name a
+ * missing token counter object, a missing required field (input, output or
+ * cost: an absent cost is unpriced, never a free $0), and every field still
+ * refused; a message is recorded only when there are none. A record with
+ * token counters but no valid cost is unpriced (null cost); a record without
+ * token counters keeps the cost it carries.
+ */
+export function summarizeOpenCodeUsageRecord(record: OpenCodeUsageRecord): OpenCodeStepUsageReading {
+  const issues: string[] = [];
+  if (!record.tokens) issues.push(`${record.label}: no token counters`);
+  if (record.refused["tokens.cache"]) issues.push(record.refused["tokens.cache"]);
+  for (const name of USAGE_RECORD_FIELDS) {
+    const refused = record.refused[name];
+    if (refused) issues.push(refused);
+    else if (record.tokens && REQUIRED_USAGE_RECORD_FIELDS.has(name) && record.values[name] === undefined) {
+      issues.push(`${record.label}: ${name} missing`);
+    }
+  }
+  const values = record.values;
+  return {
+    usage: {
+      inputTokens: (values["tokens.input"] ?? 0) + (values["tokens.cache.write"] ?? 0),
+      cachedInputTokens: values["tokens.cache.read"] ?? 0,
+      outputTokens: (values["tokens.output"] ?? 0) + (values["tokens.reasoning"] ?? 0),
+    },
+    costUsd: values.cost ?? (record.tokens ? null : 0),
+    issues,
+  };
+}
+
+/**
+ * The usage-record part for a message read back: only its valid fields, plus
+ * the names of the fields it refused, so merging it never replaces a valid
+ * value and a refused field keeps the message unrecorded. Null when the
+ * message carries no token counters or no valid field.
+ */
+export function backfillOpenCodeUsageRecordPart(message: unknown): Record<string, unknown> | null {
+  const record = readOpenCodeUsageRecord(message, "message");
+  const values = record.values;
+  if (!record.tokens || Object.keys(values).length === 0) return null;
+  const refused = Object.keys(record.refused);
+  return {
+    tokens: {
+      input: values["tokens.input"],
+      output: values["tokens.output"],
+      reasoning: values["tokens.reasoning"],
+      cache: record.cache ? { read: values["tokens.cache.read"], write: values["tokens.cache.write"] } : undefined,
+    },
+    cost: values.cost,
+    refused: refused.length > 0 ? refused : undefined,
+  };
+}
+
+/**
+ * Sum one run's own usage records. `records` holds one reading per message,
+ * its records merged field by field; `opened` names every step the run
+ * started; `turnFinished` says the turn reached its outcome and the
+ * transport read back every step it could. The sum is complete only when the
+ * turn finished, every opened step has a record, and no record refused a
+ * counter. The cost is null (unpriced) when any record's cost is, so a
+ * partly priced run never reports its priced part as the known total.
+ */
+export function summarizeOpenCodeRunRecords(input: {
+  records: ReadonlyMap<string, OpenCodeStepUsageReading>;
+  opened: Iterable<string>;
+  turnFinished: boolean;
+}): OpenCodeRunRecordsUsage {
+  const usage: OpenCodeSessionUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+  let costUsd: number | null = 0;
+  const issues: string[] = [];
+  for (const record of input.records.values()) {
+    usage.inputTokens += record.usage.inputTokens;
+    usage.cachedInputTokens += record.usage.cachedInputTokens;
+    usage.outputTokens += record.usage.outputTokens;
+    costUsd = costUsd === null || record.costUsd === null ? null : costUsd + record.costUsd;
+    issues.push(...record.issues);
+  }
+  for (const key of input.opened) {
+    if (!input.records.has(key)) issues.push(`${key}: no usage record`);
+  }
+  if (!input.turnFinished) issues.push("turn did not finish; usage after the last record may be missing");
+  return { usage, costUsd, complete: issues.length === 0, issues };
 }
 
 /**
@@ -329,25 +494,29 @@ export function parseOpenCodeSessionUsagePart(part: unknown): OpenCodeSessionTot
 }
 
 /**
- * Reconcile this run's usage from the serve transport's durable session state.
+ * Reconcile this run's usage from the serve transport's durable records.
  *
  * For a run that started its session the cumulative session totals are
  * exactly what this run spent, so the result is scoped `per_run` and the
  * server's legacy session-delta heuristic steps aside. The totals are
- * `complete` only when a final record backs them: the post-turn session reading, or a last `session.usage.updated`
- * event that carried every counter. When the last update was partial and no
- * final reading arrived, the merged totals may still miss a counter's latest
- * value, so each counter takes the larger of the session total and the
- * validated step sums, and the result is flagged incomplete.
+ * `complete` only when a final record backs them: the post-turn session
+ * reading, or a last `session.usage.updated` event that carried every
+ * counter. When the last update was partial and no final reading arrived, the
+ * merged totals may still miss a counter's latest value, so each counter takes
+ * the larger of the session total and the run's own records, and the result
+ * is flagged incomplete.
  *
- * Without a session reading (an older server that never emits usage events),
- * and for any run that resumed a session, the validated per-step sums stand
- * in: a resumed session's cumulative total includes prior runs and can be
- * moved by a sibling run, so only the run's own steps are attributable to it. They cover only this run's steps, but a dropped
- * `step_finish` can under-report them, so they are never marked complete.
+ * A run that resumed a session is charged its own usage records: the
+ * session's cumulative total includes prior runs and moves with any
+ * overlapping run, so only the run's own records are attributable to it. They
+ * are complete when the run's records are (see summarizeOpenCodeRunRecords).
+ * A fresh run whose server reported no session usage (an older server) falls
+ * back to its own records too, never marked complete because a title model
+ * call has no record of its own.
  *
  * A zero cost with nonzero tokens means the model is unpriced, not free: the
  * cost is reported as null so the ledger marks it unpriced instead of $0.00.
+ * Run records with any unpriced message report a null cost the same way.
  */
 export function reconcileOpenCodeRunUsage(input: {
   sessionUsage: OpenCodeSessionTotals | null;
@@ -356,14 +525,12 @@ export function reconcileOpenCodeRunUsage(input: {
   /** The post-turn `GET /api/session/{id}` reading, when one was taken. */
   sessionUsageFinal?: OpenCodeSessionTotals | null;
   resumedSession: boolean;
-  stepUsage: OpenCodeSessionUsage;
-  stepCostUsd: number;
-  /** Step counters the fallback refused (see readOpenCodeStepUsage). */
-  stepUsageIssues?: string[];
+  /** This run's own usage records, summed. */
+  runUsage: OpenCodeRunRecordsUsage;
 }): OpenCodeRunUsageReconciliation {
   const finalRecord = input.sessionUsageFinal ?? null;
   const cumulative = mergeOpenCodeSessionTotals(input.sessionUsage, finalRecord);
-  const stepIssues = input.stepUsageIssues ?? [];
+  const run = input.runUsage;
   if (cumulative && !input.resumedSession) {
     const complete = finalRecord !== null || (input.sessionUsage !== null && input.sessionUsageComplete !== false);
     const issues: string[] = [];
@@ -371,16 +538,18 @@ export function reconcileOpenCodeRunUsage(input: {
     let costUsd = cumulative.costUsd;
     if (!complete) {
       issues.push("last session usage update was partial and no final session record was read");
-      issues.push(...stepIssues);
+      issues.push(...run.issues);
       usage = {
-        inputTokens: Math.max(usage.inputTokens, input.stepUsage.inputTokens),
-        cachedInputTokens: Math.max(usage.cachedInputTokens, input.stepUsage.cachedInputTokens),
-        outputTokens: Math.max(usage.outputTokens, input.stepUsage.outputTokens),
+        inputTokens: Math.max(usage.inputTokens, run.usage.inputTokens),
+        cachedInputTokens: Math.max(usage.cachedInputTokens, run.usage.cachedInputTokens),
+        outputTokens: Math.max(usage.outputTokens, run.usage.outputTokens),
       };
       costUsd =
-        costUsd === null
-          ? input.stepCostUsd > 0 ? input.stepCostUsd : null
-          : Math.max(costUsd, input.stepCostUsd);
+        run.costUsd === null
+          ? null
+          : costUsd === null
+            ? run.costUsd > 0 ? run.costUsd : null
+            : Math.max(costUsd, run.costUsd);
     }
     const tokens = usage.inputTokens + usage.cachedInputTokens + usage.outputTokens;
     return {
@@ -392,17 +561,46 @@ export function reconcileOpenCodeRunUsage(input: {
       issues,
     };
   }
-  const reason = cumulative
-    ? "resumed session; this run's own step sums used"
-    : "session reported no usage; step sums used";
-  const stepTokens =
-    input.stepUsage.inputTokens + input.stepUsage.cachedInputTokens + input.stepUsage.outputTokens;
+  const runTokens = run.usage.inputTokens + run.usage.cachedInputTokens + run.usage.outputTokens;
   return {
-    usage: input.stepUsage,
-    costUsd: input.stepCostUsd === 0 && stepTokens > 0 ? null : input.stepCostUsd,
+    usage: run.usage,
+    costUsd: run.costUsd === 0 && runTokens > 0 ? null : run.costUsd,
     usageBasis: "per_run",
-    source: "step_finish",
-    complete: false,
-    issues: [reason, ...stepIssues],
+    source: "run_records",
+    complete: input.resumedSession && run.complete,
+    issues: input.resumedSession
+      ? run.issues
+      : ["session reported no usage; this run's own usage records used", ...run.issues],
+  };
+}
+
+/**
+ * Add a retried attempt's usage to the attempt that replaced it. Each attempt
+ * drives its own server and is charged only its own model calls, so the sums
+ * are disjoint and the run is billed each call once. The sum is complete only
+ * when both are. When either attempt's cost is unknown (unpriced) the summed
+ * cost is unknown too; if the other attempt was priced, the sum is incomplete
+ * and names the unpriced attempt. The source is the reporting attempt's.
+ */
+export function addOpenCodeRunUsage(
+  earlier: OpenCodeRunUsageReconciliation,
+  later: OpenCodeRunUsageReconciliation,
+): OpenCodeRunUsageReconciliation {
+  const unpriced = (earlier.costUsd === null) !== (later.costUsd === null);
+  return {
+    usage: {
+      inputTokens: earlier.usage.inputTokens + later.usage.inputTokens,
+      cachedInputTokens: earlier.usage.cachedInputTokens + later.usage.cachedInputTokens,
+      outputTokens: earlier.usage.outputTokens + later.usage.outputTokens,
+    },
+    costUsd: earlier.costUsd === null || later.costUsd === null ? null : earlier.costUsd + later.costUsd,
+    usageBasis: "per_run",
+    source: later.source,
+    complete: earlier.complete && later.complete && !unpriced,
+    issues: [
+      ...earlier.issues,
+      ...later.issues,
+      ...(unpriced ? [`${earlier.costUsd === null ? "earlier" : "later"} attempt: cost unknown (unpriced)`] : []),
+    ],
   };
 }
