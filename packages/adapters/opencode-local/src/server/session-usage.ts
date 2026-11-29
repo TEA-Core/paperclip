@@ -15,8 +15,8 @@
  * `session.compaction.ended`/`failed` per compaction, each with that call's
  * tokens and cost. A step whose record never reached the stream (upstream
  * anomalyco/opencode#53207) is read back from its message after the turn.
- * Records are keyed by message, so no run is charged another run's usage and
- * no record counts twice. Either way the result is per-run, which is what the
+ * Step records are keyed by message and compaction records by compaction, so
+ * no run is charged another run's usage and no record counts twice. Either way the result is per-run, which is what the
  * adapter's `usageBasis: "per_run"` result promises the server.
  */
 export type OpenCodeSessionUsage = {
