@@ -330,7 +330,10 @@ const plugin = definePlugin({
       });
     });
 
-    ctx.actions.register("write-page", async (params) => {
+    ctx.actions.register("write-page", async (params, context) => {
+      // The writer identity comes only from the host-authenticated actor, never from a caller-supplied param: a
+      // board user session is a human edit; any other caller (agent or system) is an agent write under the guards.
+      const isBoardUser = context.actor.type === "user";
       return writeWikiPage(ctx, {
         companyId: readCompanyIdFromParams(params),
         wikiId: stringField(params.wikiId),
@@ -338,10 +341,11 @@ const plugin = definePlugin({
         path: requirePagePath(params),
         contents: requirePageContents(params),
         expectedHash: stringField(params.expectedHash),
+        allowShrink: !isBoardUser && params.allowShrink === true,
         summary: stringField(params.summary),
         sourceRefs: params.sourceRefs,
-        create: true,
-        writer: "board_ui",
+        create: isBoardUser || params.create === true,
+        writer: isBoardUser ? "board_ui" : "agent_tool",
       });
     });
 

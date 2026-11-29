@@ -1913,7 +1913,7 @@ type WikiShrinkOverride = {
  * Largest recorded page size inside the guard window, not looking past the most recent deliberate shrink: an agent
  * allowShrink override or a board UI (human) edit. Automated plugin-internal writes never reset the window.
  */
-async function readShrinkWindowBaselineBytes(
+export async function readShrinkWindowBaselineBytes(
   ctx: PluginContext,
   input: { companyId: string; wikiId: string; spaceId: string; path: string },
 ): Promise<number> {
@@ -1961,7 +1961,8 @@ function assertNoDestructiveShrink(
   const droppedBytes =
     windowBaselineBytes >= WIKI_SHRINK_GUARD_MIN_CURRENT_BYTES &&
     newBytes < windowBaselineBytes * WIKI_SHRINK_GUARD_MIN_RETAINED_RATIO;
-  if (!droppedEntries && !droppedBytes) return null;
+  if (!droppedEntries && !droppedBytes && !allowShrink) return null;
+  // Any explicit allowShrink write is recorded, even one the guard would have passed, so it resets the window.
   if (allowShrink) return { allowShrink: true, previousBytes, newBytes, previousEntries, newEntries, windowBaselineBytes };
 
   const signed = (value: number) => (value >= 0 ? `+${value}` : `${value}`);
@@ -2060,46 +2061,66 @@ async function upsertPageMetadata(ctx: PluginContext, input: {
   return { title, pageType, backlinks, hash, revisionId };
 }
 
+const pageWriteLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serializes the read-check-write sequence of one page inside this worker, so two writers that read the same old
+ * page cannot both pass the expectedHash check: the loser re-reads the winner's page and gets a hash conflict.
+ */
+async function withPageWriteLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = pageWriteLocks.get(key) ?? Promise.resolve();
+  const result = previous.then(run, run);
+  const tail = result.then(() => undefined, () => undefined);
+  pageWriteLocks.set(key, tail);
+  try {
+    return await result;
+  } finally {
+    if (pageWriteLocks.get(key) === tail) pageWriteLocks.delete(key);
+  }
+}
+
 export async function writeWikiPage(ctx: PluginContext, input: WritePageInput) {
   const wikiId = normalizeWikiId(input.wikiId);
   const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
   const path = assertPagePath(input.path);
   assertPageWriteAllowed(path, input.writer);
-  const current = await readCurrentWithHash(ctx, input.companyId, path, space);
-  if (current.hash == null && input.create !== true) {
-    throw new Error(
-      `Refusing to create ${path}: the page does not exist in this wiki space. Re-read the space and confirm the path; pass create=true if creation is intended.`,
-    );
-  }
-  assertNoNewRedactionPlaceholders(input.contents, current.contents, path);
-  assertExpectedHash(input.expectedHash, current.hash, path);
-  // Only callers that explicitly identify as the agent tool take a caller-supplied full body that may be a stale or
-  // partial projection. Board UI saves are explicit human edits; plugin_internal and unspecified writers are not guarded.
-  const shrinkOverride = input.writer === "agent_tool"
-    ? assertNoDestructiveShrink(
-      input.contents,
-      current.contents,
+  return withPageWriteLock(`${input.companyId}\u0000${wikiId}\u0000${space.id}\u0000${path}`, async () => {
+    const current = await readCurrentWithHash(ctx, input.companyId, path, space);
+    if (current.hash == null && input.create !== true) {
+      throw new Error(
+        `Refusing to create ${path}: the page does not exist in this wiki space. Re-read the space and confirm the path; pass create=true if creation is intended.`,
+      );
+    }
+    assertNoNewRedactionPlaceholders(input.contents, current.contents, path);
+    assertExpectedHash(input.expectedHash, current.hash, path);
+    // Only callers that explicitly identify as the agent tool take a caller-supplied full body that may be a stale or
+    // partial projection. Board UI saves are explicit human edits; plugin_internal and unspecified writers are not guarded.
+    const shrinkOverride = input.writer === "agent_tool"
+      ? assertNoDestructiveShrink(
+        input.contents,
+        current.contents,
+        path,
+        input.allowShrink === true,
+        current.contents == null
+          ? 0
+          : await readShrinkWindowBaselineBytes(ctx, { companyId: input.companyId, wikiId, spaceId: space.id, path }),
+      )
+      : null;
+    await ctx.localFolders.writeTextAtomic(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path), input.contents);
+    const metadata = await upsertPageMetadata(ctx, {
+      companyId: input.companyId,
+      wikiId,
+      spaceId: space.id,
       path,
-      input.allowShrink === true,
-      current.contents == null
-        ? 0
-        : await readShrinkWindowBaselineBytes(ctx, { companyId: input.companyId, wikiId, spaceId: space.id, path }),
-    )
-    : null;
-  await ctx.localFolders.writeTextAtomic(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path), input.contents);
-  const metadata = await upsertPageMetadata(ctx, {
-    companyId: input.companyId,
-    wikiId,
-    spaceId: space.id,
-    path,
-    contents: input.contents,
-    summary: input.summary,
-    sourceRefs: input.sourceRefs,
-    operationId: input.operationId,
-    revisionMetadata: { ...(shrinkOverride ? { shrinkOverride } : {}), ...(input.writer ? { writer: input.writer } : {}) },
+      contents: input.contents,
+      summary: input.summary,
+      sourceRefs: input.sourceRefs,
+      operationId: input.operationId,
+      revisionMetadata: { ...(shrinkOverride ? { shrinkOverride } : {}), ...(input.writer ? { writer: input.writer } : {}) },
+    });
+    await upsertWikiInstance(ctx, { companyId: input.companyId, wikiId });
+    return { status: "ok", wikiId, spaceSlug: space.slug, path, previousHash: current.hash, ...metadata };
   });
-  await upsertWikiInstance(ctx, { companyId: input.companyId, wikiId });
-  return { status: "ok", wikiId, spaceSlug: space.slug, path, previousHash: current.hash, ...metadata };
 }
 
 export async function captureWikiSource(ctx: PluginContext, input: CaptureSourceInput) {
