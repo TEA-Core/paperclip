@@ -1617,19 +1617,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           proc,
           rawStderr: proc.stderr,
           parsed,
-          // Only the serve transport carries the durable session usage records;
-          // the CLI paths keep the legacy step-sum reporting (no usageBasis).
+          // Only the serve transport carries the durable usage records; the
+          // CLI paths keep the legacy step-sum reporting (no usageBasis).
           usageReconciliation: useServeTransport
             ? reconcileOpenCodeRunUsage({
                 sessionUsage: parsed.sessionUsage,
                 sessionUsageComplete: parsed.sessionUsageComplete,
                 sessionUsageFinal: parsed.sessionUsageFinal,
                 resumedSession: Boolean(resumeSessionId),
-                // Validated step sums with cache writes counted as input; the
-                // legacy parsed.usage stays the V1 CLI contract.
-                stepUsage: parsed.stepUsage,
-                stepCostUsd: parsed.stepCostUsd,
-                stepUsageIssues: parsed.stepUsageIssues,
+                // This run's own usage records; the legacy parsed.usage stays
+                // the V1 CLI contract.
+                runUsage: parsed.runUsage,
               })
             : null,
         };
@@ -1669,7 +1667,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         rawStderr: string;
         parsed: ReturnType<typeof parseOpenCodeJsonl>;
         // Serve-transport runs reconcile per-run usage from the session's
-        // cumulative records; null keeps the legacy step-sum reporting.
+        // records; null keeps the legacy step-sum reporting.
         usageReconciliation: OpenCodeRunUsageReconciliation | null;
       },
       clearSessionOnMissingSession = false,
@@ -1680,7 +1678,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     ): Promise<AdapterExecutionResult> => {
       // Reconciled usage wins when the serve transport produced it: it is
       // scoped to this run (session totals for a run that started the session,
-      // its own validated step sums for a resumed one) and is
+      // its own usage records for a resumed one) and is
       // reported with `usageBasis: "per_run"` so the server passes it through.
       // Otherwise the step sums stand, exactly as before (no usageBasis).
       const reconciled = attempt.usageReconciliation;

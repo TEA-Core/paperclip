@@ -73,6 +73,9 @@ const model = "paperclip-fixture/acceptance-model";
 // Prompt markers the fixture reacts to; they travel through `promptTemplate`.
 const CANCEL_MARKER = "paperclip-acceptance-cancel";
 const FORCE_LENGTH_MARKER = "paperclip-acceptance-force-length";
+// Main requests carrying this marker are held until two of them are in flight,
+// so the two runs carrying it overlap.
+const OVERLAP_MARKER = "paperclip-acceptance-overlap";
 // A prompt carrying one of these markers makes the model call that tool once.
 const SHELL_CALL_MARKER = "paperclip-acceptance-shell-call";
 const QUESTION_CALL_MARKER = "paperclip-acceptance-question-call";
@@ -104,6 +107,8 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
     hasDesiredSkill: boolean;
     hasUndesiredSkill: boolean;
   }> = [];
+  // Main requests held by OVERLAP_MARKER, released together once both arrived.
+  const heldOverlapRequests: Array<() => void> = [];
   let mcpServer: Server;
 
   function privateEnv(name: string): Record<string, string> {
@@ -167,6 +172,7 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
       for await (const chunk of req) body += chunk;
       const lowered = body.toLowerCase();
       let toolCall: { name: string; args: unknown } | null = null;
+      let overlapping = false;
       try {
         const parsed = JSON.parse(body) as { tools?: Array<{ function?: { name?: string } }>; messages?: Array<{ role?: string }> };
         if ((parsed.tools ?? []).length > 0) {
@@ -183,12 +189,20 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
             const name = (parsed.tools ?? []).map((tool) => tool.function?.name ?? "").find((tool) => /connections_search$/i.test(tool));
             if (name) toolCall = { name, args: { query: "github" } };
           }
+          overlapping = lowered.includes(OVERLAP_MARKER);
         }
       } catch {
         // not a JSON chat request
       }
       if (lowered.includes(CANCEL_MARKER)) {
         await new Promise((resolve) => setTimeout(resolve, 5_000));
+      }
+      if (overlapping) {
+        // The tsconfig lib predates Promise.withResolvers.
+        await new Promise<void>((resolve) => {
+          heldOverlapRequests.push(resolve);
+          if (heldOverlapRequests.length === 2) for (const release of heldOverlapRequests.splice(0)) release();
+        });
       }
       if (toolCall) {
         res.writeHead(200, { "cache-control": "no-cache", connection: "keep-alive", "content-type": "text/event-stream" });
@@ -419,13 +433,57 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
     expect(second.sessionId).toBe(first.sessionId);
     expect(mainRequests.length).toBeGreaterThanOrEqual(2);
     expect(mainRequests.at(-1)!.messageCount).toBeGreaterThan(mainRequests[0]!.messageCount);
-    // The resumed run reports only what it spent itself — its own step sums,
-    // not the session's cumulative total — so its usage is a positive per-run
-    // number.
+    // The resumed run reports only what it spent itself — its own usage
+    // records, not the session's cumulative total — so its usage is a positive
+    // per-run number.
     expect(second.usageBasis).toBe("per_run");
     expect(second.usage?.inputTokens ?? 0).toBeGreaterThan(0);
     expect(second.usage?.outputTokens ?? 0).toBeGreaterThan(0);
   }, 90_000);
+
+  it("charges overlapping runs that resume one session exactly their own usage", async () => {
+    const seed = await execute(context({ runId: "acceptance-overlap-seed" }));
+    expect(seed.exitCode).toBe(0);
+    const resume = (runId: string, promptTemplate: string) =>
+      execute(context({
+        runId,
+        runtime: {
+          sessionId: seed.sessionId ?? null,
+          sessionParams: seed.sessionParams ?? null,
+          sessionDisplayId: seed.sessionDisplayId ?? null,
+          taskKey: null,
+        },
+        config: {
+          command: binary,
+          cliVersion,
+          cwd: workspace,
+          model,
+          dangerouslySkipPermissions: true,
+          promptTemplate,
+          env: baseEnv,
+        },
+      }));
+    const solo = await resume("acceptance-overlap-solo", "answer once");
+    // Each run drives its own server on the shared session database, and the
+    // fixture holds both model calls until both are in flight.
+    const [a, b] = await Promise.all([
+      resume("acceptance-overlap-a", `${OVERLAP_MARKER}: answer once`),
+      resume("acceptance-overlap-b", `${OVERLAP_MARKER}: answer once`),
+    ]);
+    for (const run of [solo, a, b]) {
+      expect(run.exitCode).toBe(0);
+      expect(run.sessionId).toBe(seed.sessionId);
+      expect(run.usageBasis).toBe("per_run");
+      expect(run.resultJson?.usageSource).toBe("run_records");
+      expect(run.resultJson?.usageComplete).toBe(true);
+    }
+    // Every resumed run makes one model call, and the fixture reports the same
+    // usage for each, so a run charged its sibling's call too (or the shared
+    // cumulative growth) would differ from the run that was alone.
+    expect(solo.usage?.inputTokens ?? 0).toBeGreaterThan(0);
+    expect(a.usage).toEqual(solo.usage);
+    expect(b.usage).toEqual(solo.usage);
+  }, 120_000);
 
   // SUP-19141: the session guards read the database this very binary wrote, not
   // a hand-built schema, so a column or table the pinned build changes fails here.

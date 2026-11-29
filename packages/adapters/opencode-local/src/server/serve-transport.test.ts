@@ -213,6 +213,27 @@ describe("OpenCode serve transport (fake server)", { timeout: 20_000 }, () => {
     expect(parsed.sessionUsage).toEqual({ usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 }, costUsd: 0 });
   });
 
+  it("reads back a started step whose usage record never reached the stream, then closes the run's records", async () => {
+    const result = await runOpenCodeServeProcess(input({ resumeSessionId: "ses_known", env: serverEnv({ FAKE_DROP_STEP_ENDED: "1" }) }));
+    expect(result.exitCode).toBe(0);
+    const parsed = parseOpenCodeJsonl(result.stdout);
+    expect(parsed.runUsage).toEqual({
+      usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+      costUsd: 0,
+      complete: true,
+      issues: [],
+    });
+    const seen = await requests();
+    expect(seen.filter((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known/message/msg_a")).toHaveLength(1);
+  });
+
+  it("reads back no message when every started step was recorded", async () => {
+    const result = await runOpenCodeServeProcess(input({ resumeSessionId: "ses_known" }));
+    expect(result.exitCode).toBe(0);
+    expect(parseOpenCodeJsonl(result.stdout).runUsage.complete).toBe(true);
+    expect((await requests()).some((entry) => entry.path.includes("/message/"))).toBe(false);
+  });
+
   it("never leaks the server password, its Authorization header or the MCP bearer token", async () => {
     // The fake echoes all three into its output, its stderr and an event text.
     const result = await runOpenCodeServeProcess(input({ env: serverEnv({ FAKE_SECRET: TOKEN }) }));

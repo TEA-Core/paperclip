@@ -339,6 +339,39 @@ export async function runOpenCodeServeProcess(input: OpenCodeServeInput): Promis
     }
   };
 
+  // Read back every step this run started whose usage record never reached
+  // the stream (upstream anomalyco/opencode#53207): the step's assistant
+  // message carries its tokens and cost. Then mark the run's records closed,
+  // so its usage counts as complete when no step is left without a record.
+  // Each read is best effort and bounded; a step that cannot be read stays
+  // named as unrecorded.
+  const emitUnrecordedStepUsage = async (sessionId: string) => {
+    for (const messageId of [...eventState.unrecordedSteps]) {
+      const limit = timeout(FINAL_USAGE_READ_TIMEOUT_MS);
+      try {
+        const reading = await Promise.race([
+          request(`/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`),
+          limit.promise,
+        ]);
+        if (reading === "timeout" || reading.status !== 200) continue;
+        const message = parseObject(parseObject(safeJson(reading.text)).data);
+        await emit(
+          "stdout",
+          `${redact(JSON.stringify({
+            type: "usage_record",
+            sessionID: sessionId,
+            part: { type: "usage-record", source: "message_record", messageID: messageId, tokens: message.tokens, cost: message.cost },
+          }))}\n`,
+        );
+      } catch {
+        // The step stays named as unrecorded.
+      } finally {
+        limit.cancel();
+      }
+    }
+    await emit("stdout", `${JSON.stringify({ type: "usage_records_closed", sessionID: sessionId })}\n`);
+  };
+
   const finish = async (exitCodeOnTurnEnd: number): Promise<RunProcessResult> => {
     abort.abort();
     const running = runningProcesses.get(input.runId);
@@ -458,7 +491,10 @@ export async function runOpenCodeServeProcess(input: OpenCodeServeInput): Promis
     // (wall-clock timeout, external cancel, crash) and the stream closes.
     await Promise.race([turnDone.promise, serverExited, pumpEnded]);
     exitCodeOnTurnEnd = outcome === "succeeded" ? 0 : 1;
-    if (outcome !== null) await emitFinalSessionUsage(sessionId);
+    if (outcome !== null) {
+      await emitFinalSessionUsage(sessionId);
+      await emitUnrecordedStepUsage(sessionId);
+    }
   } catch (error) {
     failure = redact(error instanceof Error ? error.message : String(error));
     await reportFailure(failure);

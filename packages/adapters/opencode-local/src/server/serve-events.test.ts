@@ -179,22 +179,61 @@ describe("mapOpenCodeServeEvent (recorded 2.2.4 streams)", () => {
     expect(parsed.sessionUsage).toBeNull();
   });
 
-  it("validates fallback step counters and counts cache writes, leaving the V1 step sums unchanged", () => {
+  it("validates each step's usage record and counts cache writes, leaving the V1 step sums unchanged", () => {
     const stream = [
-      JSON.stringify({ type: "step_finish", part: { reason: "tool-calls", tokens: { input: 10, output: 3, cache: { read: 2, write: 4 } }, cost: 0.01 } }),
-      JSON.stringify({ type: "step_finish", part: { reason: "stop", tokens: { input: -5, output: 1.5, cache: { read: 1, write: 0 } }, cost: 0.02 } }),
+      JSON.stringify({ type: "step_finish", part: { messageID: "msg_1", reason: "tool-calls", tokens: { input: 10, output: 3, cache: { read: 2, write: 4 } }, cost: 0.01 } }),
+      JSON.stringify({ type: "step_finish", part: { messageID: "msg_2", reason: "stop", tokens: { input: -5, output: 1.5, cache: { read: 1, write: 0 } }, cost: 0.02 } }),
+      JSON.stringify({ type: "usage_records_closed" }),
     ].join("\n");
     const parsed = parseOpenCodeJsonl(stream);
-    // The V2 fallback refuses the negative and fractional counters and adds
+    // The run's records refuse the negative and fractional counters and add
     // the cache write to input.
-    expect(parsed.stepUsage).toEqual({ inputTokens: 14, cachedInputTokens: 3, outputTokens: 3 });
-    expect(parsed.stepCostUsd).toBeCloseTo(0.03, 10);
-    expect(parsed.stepUsageIssues).toEqual([
+    expect(parsed.runUsage.usage).toEqual({ inputTokens: 14, cachedInputTokens: 3, outputTokens: 3 });
+    expect(parsed.runUsage.costUsd).toBeCloseTo(0.03, 10);
+    expect(parsed.runUsage.complete).toBe(false);
+    expect(parsed.runUsage.issues).toEqual([
       "step_finish #2: tokens.input refused (-5)",
       "step_finish #2: tokens.output refused (1.5)",
     ]);
     // The legacy sums the V1 CLI reports are exactly as before.
     expect(parsed.usage).toEqual({ inputTokens: 5, cachedInputTokens: 3, outputTokens: 4.5 });
+  });
+
+  it("records a recorded tool turn's steps per message and completes once the transport closes the records", () => {
+    const { lines } = replay("shell");
+    const open = parseOpenCodeJsonl(lines.join("\n")).runUsage;
+    expect(open.usage).toEqual({ inputTokens: 200, cachedInputTokens: 40, outputTokens: 14 });
+    expect(open.issues).toEqual(["turn did not finish; usage after the last record may be missing"]);
+    const closed = parseOpenCodeJsonl([...lines, JSON.stringify({ type: "usage_records_closed" })].join("\n")).runUsage;
+    expect(closed.usage).toEqual({ inputTokens: 200, cachedInputTokens: 40, outputTokens: 14 });
+    expect(closed.complete).toBe(true);
+  });
+
+  it("records a compaction's and a failed step's usage, and leaves a step without counters unrecorded", () => {
+    const state = createOpenCodeServeEventState();
+    const sessionID = "ses_1";
+    const events = [
+      { type: "session.step.started", data: { sessionID, assistantMessageID: "msg_1" } },
+      { type: "session.step.failed", data: { sessionID, assistantMessageID: "msg_1", error: { type: "aborted" }, tokens: { input: 7, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0.001 } },
+      { type: "session.step.started", data: { sessionID, assistantMessageID: "msg_2" } },
+      { type: "session.step.failed", data: { sessionID, assistantMessageID: "msg_2", error: { type: "aborted", message: "Step interrupted" } } },
+      // The shape a real 2.2.4 server emits for a failed manual compaction.
+      { type: "session.compaction.started", data: { sessionID, reason: "manual", inputID: "msg_c" } },
+      { type: "session.compaction.failed", data: { sessionID, reason: "manual", inputID: "msg_c", error: { type: "compaction.failed" }, cost: 0, tokens: { input: 200, output: 20, reasoning: 0, cache: { read: 0, write: 0 } } } },
+      { type: "session.compaction.started", data: { sessionID, reason: "auto" } },
+      { type: "session.compaction.ended", data: { sessionID, reason: "auto", text: "summary", cost: 0.002, tokens: { input: 3, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } } },
+    ];
+    const lines = events.flatMap((event) => mapOpenCodeServeEvent(event, state).lines);
+    expect([...state.unrecordedSteps]).toEqual(["msg_2"]);
+    const parsed = parseOpenCodeJsonl([...lines, JSON.stringify({ type: "usage_records_closed" })].join("\n"));
+    expect(parsed.runUsage.usage).toEqual({ inputTokens: 210, cachedInputTokens: 0, outputTokens: 22 });
+    expect(parsed.runUsage.costUsd).toBeCloseTo(0.003, 10);
+    expect(parsed.runUsage.issues).toEqual(["msg_2: no usage record"]);
+    // The transport's read-back of the step's message records it.
+    const readBack = JSON.stringify({ type: "usage_record", sessionID, part: { type: "usage-record", source: "message_record", messageID: "msg_2", tokens: { input: 4, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 } });
+    const complete = parseOpenCodeJsonl([...lines, readBack, JSON.stringify({ type: "usage_records_closed" })].join("\n")).runUsage;
+    expect(complete.usage.inputTokens).toBe(214);
+    expect(complete.complete).toBe(true);
   });
 
   it("keeps the last session_usage line and ignores malformed ones", () => {

@@ -1,15 +1,23 @@
 /**
- * OpenCode V2 session usage accounting.
+ * OpenCode V2 per-run usage accounting.
  *
  * `session.usage.updated` events and the `GET /api/session/{id}` payload carry
- * the session's cumulative tokens and cost. They are the durable record of what
- * a run spent: a `step_finish` record can be dropped from the stream entirely
- * (upstream anomalyco/opencode#53207), so stdout step sums alone can
- * under-report a turn. Only a run that started its session reports the
- * session totals; a run that resumed a session reports its own validated step
- * sums, so overlapping runs on one session are never
- * charged for each other's work. Either way the result is per-run, which is
- * what the adapter's `usageBasis: "per_run"` result promises the server.
+ * the session's cumulative tokens and cost. Only a run that started its
+ * session reports those totals: nobody else can be on a session before the run
+ * that created it hands it back, so the totals are exactly what the run spent,
+ * title generation included.
+ *
+ * A resumed session's totals include prior runs and move with any overlapping
+ * run on the same session, so a resumed run is charged its own usage records
+ * instead. Each run drives its own `opencode serve` process, and a process's
+ * event stream carries only the model calls that process made: one
+ * `session.step.ended` per assistant message (keyed by its message id) and one
+ * `session.compaction.ended`/`failed` per compaction, each with that call's
+ * tokens and cost. A step whose record never reached the stream (upstream
+ * anomalyco/opencode#53207) is read back from its message after the turn.
+ * Records are keyed by message, so no run is charged another run's usage and
+ * no record counts twice. Either way the result is per-run, which is what the
+ * adapter's `usageBasis: "per_run"` result promises the server.
  */
 export type OpenCodeSessionUsage = {
   inputTokens: number;
@@ -23,7 +31,7 @@ export type OpenCodeSessionTotals = {
 };
 
 /** How the reconciled usage was derived, recorded on the run result. */
-export type OpenCodeRunUsageSource = "session_usage" | "step_finish";
+export type OpenCodeRunUsageSource = "session_usage" | "run_records";
 
 export type OpenCodeRunUsageReconciliation = {
   usage: OpenCodeSessionUsage;
@@ -38,6 +46,19 @@ export type OpenCodeRunUsageReconciliation = {
    */
   complete: boolean;
   /** Why the usage is not complete, or which counters were refused. */
+  issues: string[];
+};
+
+/** The sum of one run's own usage records (see summarizeOpenCodeRunRecords). */
+export type OpenCodeRunRecordsUsage = {
+  usage: OpenCodeSessionUsage;
+  costUsd: number;
+  /**
+   * True when the turn finished, every step the run started has a usage
+   * record, and no record had a refused counter.
+   */
+  complete: boolean;
+  /** Refused counters, steps without a record, or an unfinished turn. */
   issues: string[];
 };
 
@@ -223,7 +244,7 @@ export function mergeOpenCodeSessionTotals(
   };
 }
 
-/** Validated per-step usage for the V2 fallback, with the steps it refused. */
+/** One validated usage record, with the counters it refused. */
 export type OpenCodeStepUsageReading = {
   usage: OpenCodeSessionUsage;
   costUsd: number;
@@ -231,7 +252,8 @@ export type OpenCodeStepUsageReading = {
 };
 
 /**
- * Read one `step_finish` part for the V2 fallback. A counter that is present
+ * Read one usage record: a `step_finish` part, or a step, compaction or
+ * message record carrying `tokens` and `cost`. A counter that is present
  * but not a non-negative safe integer (a cost that is not a non-negative
  * number) is refused and named in `issues`, never clamped or floored into the
  * total. Cache writes count as input, matching the session totals.
@@ -274,6 +296,36 @@ export function readOpenCodeStepUsage(part: unknown, label: string): OpenCodeSte
     else costUsd = cost;
   }
   return { usage, costUsd, issues };
+}
+
+/**
+ * Sum one run's own usage records. `records` holds one validated record per
+ * message (a later record for the same message replaces the earlier one);
+ * `opened` names every step the run started; `turnFinished` says the turn
+ * reached its outcome and the transport read back every step it could. The
+ * sum is complete only when the turn finished, every opened step has a
+ * record, and no record refused a counter.
+ */
+export function summarizeOpenCodeRunRecords(input: {
+  records: ReadonlyMap<string, OpenCodeStepUsageReading>;
+  opened: Iterable<string>;
+  turnFinished: boolean;
+}): OpenCodeRunRecordsUsage {
+  const usage: OpenCodeSessionUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+  let costUsd = 0;
+  const issues: string[] = [];
+  for (const record of input.records.values()) {
+    usage.inputTokens += record.usage.inputTokens;
+    usage.cachedInputTokens += record.usage.cachedInputTokens;
+    usage.outputTokens += record.usage.outputTokens;
+    costUsd += record.costUsd;
+    issues.push(...record.issues);
+  }
+  for (const key of input.opened) {
+    if (!input.records.has(key)) issues.push(`${key}: no usage record`);
+  }
+  if (!input.turnFinished) issues.push("turn did not finish; usage after the last record may be missing");
+  return { usage, costUsd, complete: issues.length === 0, issues };
 }
 
 /**
@@ -329,22 +381,25 @@ export function parseOpenCodeSessionUsagePart(part: unknown): OpenCodeSessionTot
 }
 
 /**
- * Reconcile this run's usage from the serve transport's durable session state.
+ * Reconcile this run's usage from the serve transport's durable records.
  *
  * For a run that started its session the cumulative session totals are
  * exactly what this run spent, so the result is scoped `per_run` and the
  * server's legacy session-delta heuristic steps aside. The totals are
- * `complete` only when a final record backs them: the post-turn session reading, or a last `session.usage.updated`
- * event that carried every counter. When the last update was partial and no
- * final reading arrived, the merged totals may still miss a counter's latest
- * value, so each counter takes the larger of the session total and the
- * validated step sums, and the result is flagged incomplete.
+ * `complete` only when a final record backs them: the post-turn session
+ * reading, or a last `session.usage.updated` event that carried every
+ * counter. When the last update was partial and no final reading arrived, the
+ * merged totals may still miss a counter's latest value, so each counter takes
+ * the larger of the session total and the run's own records, and the result
+ * is flagged incomplete.
  *
- * Without a session reading (an older server that never emits usage events),
- * and for any run that resumed a session, the validated per-step sums stand
- * in: a resumed session's cumulative total includes prior runs and can be
- * moved by a sibling run, so only the run's own steps are attributable to it. They cover only this run's steps, but a dropped
- * `step_finish` can under-report them, so they are never marked complete.
+ * A run that resumed a session is charged its own usage records: the
+ * session's cumulative total includes prior runs and moves with any
+ * overlapping run, so only the run's own records are attributable to it. They
+ * are complete when the run's records are (see summarizeOpenCodeRunRecords).
+ * A fresh run whose server reported no session usage (an older server) falls
+ * back to its own records too, never marked complete because a title model
+ * call has no record of its own.
  *
  * A zero cost with nonzero tokens means the model is unpriced, not free: the
  * cost is reported as null so the ledger marks it unpriced instead of $0.00.
@@ -356,14 +411,12 @@ export function reconcileOpenCodeRunUsage(input: {
   /** The post-turn `GET /api/session/{id}` reading, when one was taken. */
   sessionUsageFinal?: OpenCodeSessionTotals | null;
   resumedSession: boolean;
-  stepUsage: OpenCodeSessionUsage;
-  stepCostUsd: number;
-  /** Step counters the fallback refused (see readOpenCodeStepUsage). */
-  stepUsageIssues?: string[];
+  /** This run's own usage records, summed. */
+  runUsage: OpenCodeRunRecordsUsage;
 }): OpenCodeRunUsageReconciliation {
   const finalRecord = input.sessionUsageFinal ?? null;
   const cumulative = mergeOpenCodeSessionTotals(input.sessionUsage, finalRecord);
-  const stepIssues = input.stepUsageIssues ?? [];
+  const run = input.runUsage;
   if (cumulative && !input.resumedSession) {
     const complete = finalRecord !== null || (input.sessionUsage !== null && input.sessionUsageComplete !== false);
     const issues: string[] = [];
@@ -371,16 +424,16 @@ export function reconcileOpenCodeRunUsage(input: {
     let costUsd = cumulative.costUsd;
     if (!complete) {
       issues.push("last session usage update was partial and no final session record was read");
-      issues.push(...stepIssues);
+      issues.push(...run.issues);
       usage = {
-        inputTokens: Math.max(usage.inputTokens, input.stepUsage.inputTokens),
-        cachedInputTokens: Math.max(usage.cachedInputTokens, input.stepUsage.cachedInputTokens),
-        outputTokens: Math.max(usage.outputTokens, input.stepUsage.outputTokens),
+        inputTokens: Math.max(usage.inputTokens, run.usage.inputTokens),
+        cachedInputTokens: Math.max(usage.cachedInputTokens, run.usage.cachedInputTokens),
+        outputTokens: Math.max(usage.outputTokens, run.usage.outputTokens),
       };
       costUsd =
         costUsd === null
-          ? input.stepCostUsd > 0 ? input.stepCostUsd : null
-          : Math.max(costUsd, input.stepCostUsd);
+          ? run.costUsd > 0 ? run.costUsd : null
+          : Math.max(costUsd, run.costUsd);
     }
     const tokens = usage.inputTokens + usage.cachedInputTokens + usage.outputTokens;
     return {
@@ -392,17 +445,15 @@ export function reconcileOpenCodeRunUsage(input: {
       issues,
     };
   }
-  const reason = cumulative
-    ? "resumed session; this run's own step sums used"
-    : "session reported no usage; step sums used";
-  const stepTokens =
-    input.stepUsage.inputTokens + input.stepUsage.cachedInputTokens + input.stepUsage.outputTokens;
+  const runTokens = run.usage.inputTokens + run.usage.cachedInputTokens + run.usage.outputTokens;
   return {
-    usage: input.stepUsage,
-    costUsd: input.stepCostUsd === 0 && stepTokens > 0 ? null : input.stepCostUsd,
+    usage: run.usage,
+    costUsd: run.costUsd === 0 && runTokens > 0 ? null : run.costUsd,
     usageBasis: "per_run",
-    source: "step_finish",
-    complete: false,
-    issues: [reason, ...stepIssues],
+    source: "run_records",
+    complete: input.resumedSession && run.complete,
+    issues: input.resumedSession
+      ? run.issues
+      : ["session reported no usage; this run's own usage records used", ...run.issues],
   };
 }
