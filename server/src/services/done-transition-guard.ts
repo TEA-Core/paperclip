@@ -934,9 +934,11 @@ async function resolveGitHubRefHeadSha(
 // (hardened-git-probe.ts `runLegacyWorktreeProbe`): a root-owned git, a
 // from-scratch environment carrying only the server's safe.directory list, no
 // transport or lazy fetch, a snapshot git dir for the status, and a timeout
-// that kills the process group. Both callers still fail open on null (git ran
-// and could not answer) and fail closed on an unverified result (the probe
-// could not run safely or to completion).
+// that kills the process group. Callers fail open on null (git ran and could
+// not answer), except the foreign-branch block, which treats an unreadable
+// status as dirty when its attribution or merged-PR probe is also unmeasured.
+// Every caller fails closed on an unverified result (the probe could not run
+// safely or to completion).
 
 /**
  * Count commits ahead of the remote base ref that are attributable to the given
@@ -974,7 +976,9 @@ export async function countIssueAttributableCommits(
  * attributable commits and no merged PR owes no observable repo content — the
  * no-repo-deliverable shape (design/spec cards whose acceptance is a recorded
  * decision, SUP-13873). Returns null when git could not answer (path missing,
- * git failure) so callers fail open, and an unverified result, on which
+ * git failure). Callers fail open on null, except when the foreign-branch
+ * block's attribution or merged-PR probe is also unmeasured: there null counts
+ * as dirty and the close is refused. Returns an unverified result, on which
  * callers fail closed, when the probe could not run safely or to completion.
  */
 export async function worktreeHasUncommittedContent(worktreePath: string): Promise<LegacyProbeResult<boolean>> {
@@ -1106,6 +1110,38 @@ async function carrierDeliveryHead(ctx: IssueRepoContext, parsed: CitedCommitRep
 }
 
 /**
+ * The merge queue squash-merges, so a delivered PR's branch always stays ahead of
+ * the base by its original commits. When one of the card's linked PRs is verified
+ * MERGED live (same repo, merge commit on the card's base, PR head equal to the
+ * branch head, PR is the card's own delivery) those commits are delivered via the
+ * squash. Returns the verified PR number, or null when none verifies, including
+ * when GitHub is unreachable: callers then keep their refusal.
+ */
+async function verifyLinkedMergedPrDelivery(
+  db: Db,
+  issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+  linkedPrs: LinkedPullRequest[],
+  resolveHead: () => Promise<LandingHeadProof | null>,
+): Promise<{ pullRequestNumber: number; head: LandingHeadProof } | null> {
+  const candidates = linkedPrs.filter((pr) => pr.cachedState !== "open" && !pr.draft);
+  if (candidates.length === 0) return null;
+  const head = await resolveHead();
+  if (!head) return null;
+  for (const pr of candidates) {
+    try {
+      const verified = await verifyBoardLandingProof(db, issue, {
+        owner: pr.owner,
+        repo: pr.repo,
+        pullRequestNumber: pr.number,
+        headSha: head.head,
+      });
+      if (verified.ok) return { pullRequestNumber: verified.proof.pullRequestNumber, head };
+    } catch { /* An unmeasured proof is not a proof. */ }
+  }
+  return null;
+}
+
+/**
  * Result of probing a branch for a merged pull request. The boolean is the
  * guard's original decision; the number/repository are the merged PR's identity
  * so a caller (the WS-ARCHIVE T4 branch-to-merged-PR reconciler) can record a
@@ -1169,17 +1205,30 @@ export async function githubBranchHasMergedPr(
   return { hasMergedPr, mergedPrNumber, mergedPrRepository: `${owner}/${repo}` };
 }
 
+type DoneTransitionAuditProvenance = {
+  actorId: string;
+  closeRowAudits?: Array<Parameters<typeof logActivity>[1]>;
+};
+
 async function writeAuditLog(
   db: Db,
-  issue: { id: string; companyId: string; identifier: string | null },
+  issue: {
+    id: string;
+    companyId: string;
+    identifier: string | null;
+    doneTransitionAuditProvenance?: DoneTransitionAuditProvenance;
+  },
   action: string,
   details: Record<string, unknown>,
 ) {
+  const isLadderRefusal = action === "issue.done_transition_ladder_refused";
   try {
-    await logActivity(db, {
+    const audit: Parameters<typeof logActivity>[1] = {
       companyId: issue.companyId,
       actorType: "system",
-      actorId: "done-transition-guard",
+      actorId: isLadderRefusal
+        ? "done-transition-guard"
+        : issue.doneTransitionAuditProvenance?.actorId ?? "done-transition-guard",
       agentId: null,
       runId: null,
       agentApiKeyId: null,
@@ -1190,7 +1239,18 @@ async function writeAuditLog(
         identifier: issue.identifier ?? null,
         ...details,
       },
-    });
+    };
+    // Recovery evidence belongs to the successful backstop close, just like
+    // the tier audit. Writing it before settling makes every attempt look
+    // freshly active and prevents a decision-only approval from ever closing.
+    if (
+      action === "issue.done_transition_ladder_recovered_from_decisions"
+      && issue.doneTransitionAuditProvenance?.closeRowAudits
+    ) {
+      issue.doneTransitionAuditProvenance.closeRowAudits.push(audit);
+      return;
+    }
+    await logActivity(db, audit);
   } catch (err) {
     logger.warn({ err, issueId: issue.id, action }, "failed to write done-transition audit log");
   }
@@ -1301,7 +1361,7 @@ async function writeRepeatCappedAuditLog(
     signature: string;
     details: Record<string, unknown>;
   },
-): Promise<void> {
+): Promise<boolean> {
   const { action, repeatedAction, signatureKey, signature, details } = cap;
   let priorRefusals = 0;
   let priorEscalations = 0;
@@ -1331,7 +1391,7 @@ async function writeRepeatCappedAuditLog(
   }
   if (priorRefusals < LADDER_REFUSAL_REPEAT_LIMIT) {
     await writeAuditLog(db, issue, action, details);
-    return;
+    return false;
   }
   if (priorEscalations === 0) {
     await writeAuditLog(db, issue, repeatedAction, {
@@ -1341,6 +1401,7 @@ async function writeRepeatCappedAuditLog(
       windowSeconds: LADDER_REFUSAL_REPEAT_WINDOW_SECONDS,
     });
   }
+  return true;
 }
 
 async function writeLadderRefusalAuditLog(
@@ -1348,13 +1409,42 @@ async function writeLadderRefusalAuditLog(
   issue: { id: string; companyId: string; identifier: string | null },
   details: Record<string, unknown> & { reason: string },
 ): Promise<void> {
-  await writeRepeatCappedAuditLog(db, issue, {
+  const capped = await writeRepeatCappedAuditLog(db, issue, {
     action: LADDER_REFUSED_ACTION,
     repeatedAction: LADDER_REFUSAL_REPEATED_ACTION,
     signatureKey: "reason",
     signature: details.reason,
     details,
   });
+  if (!capped || typeof details.ladderStateKey !== "string") return;
+  // The audit cap limits INSERTs, not cache convergence. Keep original audit
+  // evidence and its DB timestamp intact; refresh only the independent cursor
+  // on the latest refusal, including when all rows predate keyed refusals.
+  const latestRefusal = db
+    .select({ id: activityLog.id })
+    .from(activityLog)
+    .where(and(
+      eq(activityLog.companyId, issue.companyId),
+      eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, issue.id),
+      eq(activityLog.action, LADDER_REFUSED_ACTION),
+    ))
+    .orderBy(sql`${activityLog.createdAt} desc`, sql`${activityLog.id} desc`)
+    .limit(1);
+  try {
+    await db.update(activityLog).set({
+      details: sql`jsonb_set(coalesce(${activityLog.details}, '{}'::jsonb),
+        '{lastEvaluatedLadderStateKey}', to_jsonb(${details.ladderStateKey}::text))`,
+    }).where(and(
+      eq(activityLog.id, latestRefusal),
+      sql`coalesce(${activityLog.details} ->> 'lastEvaluatedLadderStateKey',
+        ${activityLog.details} ->> 'ladderStateKey') is distinct from ${details.ladderStateKey}`,
+    ));
+  } catch (err) {
+    // Cache availability cannot replace the already-computed refusal with a
+    // database error. A later evaluation can refresh the cursor after recovery.
+    logger.warn({ err, issueId: issue.id }, "failed to refresh ladder-refusal cursor; retaining computed refusal");
+  }
 }
 
 /**
@@ -3753,7 +3843,7 @@ function noRepositoryRefusal(reason: string, remedy?: string): NoRepositoryLandi
 }
 
 /** Everything the close rests on that the database holds; `probe` aside, the measurement. */
-type NoRepositoryLandingRecord = Omit<
+export type NoRepositoryLandingRecord = Omit<
   NoRepositoryLandingWorktreeMeasurement,
   "proof" | "probe" | "recoverySourceIssueId" | "permittedSourceCard"
 > & {
@@ -4405,7 +4495,7 @@ async function readNoRepositoryLandingRecord(
     return noRepositoryRefusal("requires the project workspace to name its default branch.");
   }
 
-  const ruling = await readEntryRuling(db, issue, closingActor);
+  const ruling = await readEntryRuling(db, issue, closingActor, { lock: options.lockRuling });
   if (!ruling.ok) return ruling;
   const linkedWork = await linkedRepositoryWorkRefusal(db, issue);
   if (linkedWork) return linkedWork;
@@ -4458,6 +4548,16 @@ async function readNoRepositoryLandingRecord(
       ruling: ruling.ruling,
     },
   };
+}
+
+/** Shared database predicates only; review admission does not evaluate a Tier
+ * declaration and cannot create a terminal-close fact. */
+export async function readNoRepositoryReviewEntryRecord(
+  db: Db,
+  issue: NoRepositoryLandingSubject,
+  actor: DoneTierClosingActor,
+): Promise<NoRepositoryLandingRead> {
+  return readNoRepositoryLandingRecord(db, issue, actor, { lockRuling: true });
 }
 
 /**
@@ -5625,6 +5725,8 @@ export async function resolveCitedCommits(
  *   stays countable in the ghost-PASS census and dies with the close on
  *   rollback.
  *
+ * Tier-close audit payloads retain the supplied caller actor provenance.
+ *
  * Callers must invoke this BEFORE opening their close transaction on an
  * unlocked read: the delivery guard probes GitHub and the tier evaluator
  * reads the comment store, and running either under the sweep's row lock
@@ -5682,8 +5784,13 @@ export async function evaluateDoneTransitionGuardForBackstopClose(input: {
       conflict: tierSources.conflict,
     };
   }
+  const closeRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+  const guardIssue = {
+    ...issue,
+    doneTransitionAuditProvenance: { actorId, closeRowAudits },
+  };
   const debt = await prepareLandingDebtClose(db, issue);
-  const guardResult = await evaluateDoneTransitionGuard(db, issue, null, false, undefined, debt.owed);
+  const guardResult = await evaluateDoneTransitionGuard(db, guardIssue, null, false, undefined, debt.owed);
   if (!guardResult.allowed) {
     return {
       allowed: false,
@@ -5713,12 +5820,11 @@ export async function evaluateDoneTransitionGuardForBackstopClose(input: {
     // transaction (they used to be fire-and-forget writes here, before and
     // outside it, so a caller whose close later refused or lost the race left
     // an orphan close row on a card that never wrote status→done).
-    const closeRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
     if (tierResult.tier === "tier1") {
       closeRowAudits.push({
         companyId: issue.companyId,
         actorType: "system",
-        actorId: "done-transition-guard",
+        actorId,
         agentId: null,
         runId: null,
         agentApiKeyId: null,
@@ -5737,7 +5843,7 @@ export async function evaluateDoneTransitionGuardForBackstopClose(input: {
       closeRowAudits.push({
         companyId: issue.companyId,
         actorType: "system",
-        actorId: "done-transition-guard",
+        actorId,
         agentId: null,
         runId: null,
         agentApiKeyId: null,
@@ -5776,7 +5882,7 @@ export async function evaluateDoneTransitionGuardForBackstopClose(input: {
         systemBackstopActor: actorId,
       },
     },
-    closeRowAudits: [],
+    closeRowAudits,
     finalizeLandingDebt,
   };
 }
@@ -6084,6 +6190,46 @@ function evaluateReviewLadderSatisfaction(
     completedStageIds: [...completed],
     skippedStageIds: [...skipped],
   };
+}
+
+type ReviewLadderEvaluation = NonNullable<ReturnType<typeof evaluateReviewLadderSatisfaction>>;
+
+/** Race-free identity of the ladder state a refusal evaluated: no clocks. */
+export function reviewLadderStateKey(evaluation: ReviewLadderEvaluation): string {
+  const sorted = (values: string[]) => [...new Set(values)].sort();
+  return JSON.stringify({
+    totalStages: evaluation.totalStages,
+    firstUnsatisfiedIndex: evaluation.firstUnsatisfiedIndex,
+    firstUnsatisfiedStage: evaluation.firstUnsatisfiedStage,
+    stages: sorted([
+      ...evaluation.completedStageIds,
+      ...evaluation.skippedStageIds,
+      ...evaluation.unsatisfiedStageIds,
+    ]),
+    completedStageIds: sorted(evaluation.completedStageIds),
+    skippedStageIds: sorted(evaluation.skippedStageIds),
+    unsatisfiedStageIds: sorted(evaluation.unsatisfiedStageIds),
+  });
+}
+
+/** Current ladder-state key for an issue, or null when it carries no ladder. */
+export async function getReviewLadderStateKey(
+  db: Db,
+  issue: { id: string; companyId: string; executionPolicy?: unknown; executionState?: unknown },
+): Promise<string | null> {
+  let evaluation = evaluateReviewLadderSatisfaction(issue.executionPolicy, issue.executionState, false);
+  if (evaluation === null) return null;
+  if (!evaluation.satisfied) {
+    const decisionSatisfiedStageIds = await listDecisionSatisfiedStageIds(db, issue.companyId, issue.id);
+    const recovered = evaluateReviewLadderSatisfaction(
+      issue.executionPolicy,
+      issue.executionState,
+      false,
+      decisionSatisfiedStageIds,
+    );
+    if (recovered !== null) evaluation = recovered;
+  }
+  return reviewLadderStateKey(evaluation);
 }
 
 /**
@@ -6692,6 +6838,7 @@ async function evaluateDoneTransitionGuardCore(
     executionPolicy?: unknown;
     executionState?: unknown;
     deliveryRequirement?: IssueDeliveryRequirement | null;
+    doneTransitionAuditProvenance?: DoneTransitionAuditProvenance;
     // The status version before this close; it binds a requirement-change
     // marker to the close (SUP-24429).
     statusVersion?: number;
@@ -6823,6 +6970,11 @@ async function evaluateDoneTransitionGuardCore(
   if (reviewLadder !== null && !reviewLadder.satisfied) {
     const first = reviewLadder.firstUnsatisfiedStage;
     await writeLadderRefusalAuditLog(db, issue, {
+      ...(issue.doneTransitionAuditProvenance
+        ? {
+            callingActor: issue.doneTransitionAuditProvenance.actorId,
+          }
+        : {}),
       reason: `review_ladder_unsatisfied:${first?.id ?? "unknown"}`,
       skipReason: `review_ladder_unsatisfied:${first?.id ?? "unknown"}`,
       stageIndex: reviewLadder.firstUnsatisfiedIndex,
@@ -6830,6 +6982,7 @@ async function evaluateDoneTransitionGuardCore(
       unsatisfiedStageIds: reviewLadder.unsatisfiedStageIds,
       completedStageIds: reviewLadder.completedStageIds,
       skippedStageIds: reviewLadder.skippedStageIds,
+      ladderStateKey: reviewLadderStateKey(reviewLadder),
       decisionCarried,
     });
     return {
@@ -7657,8 +7810,20 @@ async function evaluateDoneTransitionGuardCore(
       };
     }
 
-    // SUP-23163: refuse where an unmeasured attribution would have failed open.
-    if (attributionUnverified) {
+    // The fold merge queue squash-merges: a merged PR's branch stays ahead of the
+    // base by its original commits, and the PR body carries no card identifier, so
+    // neither probe above sees the delivery. A live-verified merged linked PR whose
+    // head is this branch's head is that delivery.
+    const linkedMergedPr = await verifyLinkedMergedPrDelivery(
+      db,
+      issue,
+      resolvedPrs,
+      () => (deliveryHead !== undefined ? Promise.resolve(deliveryHead) : carrierDeliveryHead(ctx, parsed, token)),
+    );
+
+    // SUP-23163: with no live delivery proof, refuse where an unmeasured
+    // attribution would have failed open.
+    if (attributionUnverified && linkedMergedPr === null) {
       return legacyProbeUnverifiedRefusal(db, issue, "attribution", attributionUnverified, {
         aheadBy,
         branch,
@@ -7669,14 +7834,61 @@ async function evaluateDoneTransitionGuardCore(
       });
     }
 
-    if (attribution === null || mergedPrCount === null) {
+    if (linkedMergedPr === null && (attribution === null || mergedPrCount === null)) {
       const unmeasured = attribution === null ? "attribution" : "merged_pr";
-      return fallback(
-        `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
-          `and the attribution probe could not be fully measured (${unmeasured}); transition allowed`,
-        true,
-        appendSkipReason(foreignToken, `foreign_workspace_branch_probe_failed:${unmeasured}`),
-      );
+      const probeFailedToken = `foreign_workspace_branch_probe_failed:${unmeasured}`;
+      if (landingDebtOwed) {
+        return fallback(
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
+            `and the attribution probe could not be fully measured (${unmeasured}); landing is not verified`,
+          true,
+          appendSkipReason(foreignToken, probeFailedToken),
+        );
+      }
+      // An unreadable worktree status is not evidence of a clean worktree: with no
+      // live delivery proof it is treated as dirty and the close is refused.
+      // SUP-23163: a status probe that could not run safely or to completion
+      // refuses with its own reason.
+      const status = ctx.worktreePath ? await worktreeHasUncommittedContent(ctx.worktreePath) : false;
+      if (isLegacyProbeUnverified(status)) {
+        return legacyProbeUnverifiedRefusal(db, issue, "worktree status", status, {
+          aheadBy,
+          branch,
+          defaultRef: ctx.defaultRef,
+          owner: parsed.owner,
+          repo: parsed.repo,
+          skipReason: appendSkipReason(prSkipReason, probeFailedToken),
+        });
+      }
+      const dirty = status ?? true;
+      if (!dirty) {
+        return fallback(
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
+            `and the attribution probe could not be fully measured (${unmeasured}); transition allowed`,
+          true,
+          appendSkipReason(foreignToken, probeFailedToken),
+        );
+      }
+      return {
+        allowed: false,
+        reason:
+          `Branch ${branch} is ahead of ${ctx.defaultRef} by ${aheadBy} commits and does not reference ` +
+          `${identifier} (foreign/workspace-shared branch), and the issue's worktree holds uncommitted ` +
+          "work that was never delivered. " +
+          (unmeasured === "merged_pr"
+            ? `The GitHub merged-PR probe for ${identifier} could not be measured, so no live delivery ` +
+              "proof exists. Deliver or discard that work, or retry the close once GitHub is reachable."
+            : `The attribution probe could not read the branch's commits, so no delivery proof exists. ` +
+              "Deliver that work via its own branch and deliver.sh, or discard it, before marking the issue done."),
+        aheadBy,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        mechanism: "delivery",
+        skipped: false,
+        skipReason: appendSkipReason(prSkipReason, probeFailedToken),
+      };
     }
 
     // SUP-13873: with attribution and merged-PR probes both measured at zero,
@@ -7686,6 +7898,8 @@ async function evaluateDoneTransitionGuardCore(
     // attributable commit, no merged PR, and no uncommitted work — that is the
     // sanctioned no-repo-deliverable close. A dirty worktree means content
     // exists that was never delivered: keep the block and name the owed step.
+    // A verified merged linked PR delivers only the committed head, so it too
+    // stays blocked by a dirty worktree.
     const uncommitted = ctx.worktreePath
       ? await worktreeHasUncommittedContent(ctx.worktreePath)
       : null;
@@ -7700,6 +7914,24 @@ async function evaluateDoneTransitionGuardCore(
         repo: parsed.repo,
         skipReason: appendSkipReason(prSkipReason, foreignToken),
       });
+    }
+    if (linkedMergedPr !== null && uncommitted === false) {
+      return {
+        allowed: true,
+        landingVerified: true,
+        landingProof: linkedMergedPr.head,
+        reason:
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch), ` +
+          `but its head is the verified merged linked PR ${parsed.owner}/${parsed.repo}#${linkedMergedPr.pullRequestNumber}, ` +
+          "so its commits were delivered by the squash merge; transition allowed",
+        aheadBy,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        skipped: false,
+        skipReason: appendSkipReason(prSkipReason, `${foreignToken}:squash_merged_linked_pr:${linkedMergedPr.pullRequestNumber}`),
+      };
     }
     if (uncommitted === null) {
       return fallback(
@@ -7739,7 +7971,7 @@ async function evaluateDoneTransitionGuardCore(
       owner: parsed.owner,
       repo: parsed.repo,
       aheadBy,
-      attributableCommitCount: attribution.attributableCount,
+      attributableCommitCount: attributableCount,
       mergedPrCount,
       worktreeDirty: true,
     });

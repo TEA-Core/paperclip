@@ -566,6 +566,8 @@ export const issueExecutionMonitorStateSchema = z.object({
     .nullable()
     .optional()
     .default(null),
+  // Optional without a default: states that never recovered stay byte-identical.
+  exhaustionRecoveredAt: z.string().datetime().nullable().optional(),
   clearedAt: z.string().datetime().nullable(),
   clearReason: z.enum(ISSUE_EXECUTION_MONITOR_CLEAR_REASONS).nullable(),
 });
@@ -593,6 +595,20 @@ export const issueExecutionStateSchema = z.object({
    * (SUP-13899).
    */
   deliveryAuthor: issueExecutionStatePrincipalSchema.nullable().optional().default(null),
+  /**
+   * The engine's record of who seated `currentParticipant` (SUP-24563).
+   * Written only by the execution-policy engine; no route accepts an
+   * execution state, the plugin host refuses one on issue create, and a
+   * plugin issue update never writes it.
+   */
+  participantSeat: z
+    .object({
+      participant: issueExecutionStatePrincipalSchema,
+      seatedBy: issueExecutionStatePrincipalSchema.nullable(),
+    })
+    .strict()
+    .nullable()
+    .optional(),
   reviewRequest: issueReviewRequestSchema.nullable().optional().default(null),
   completedStageIds: z.array(z.string().guid()).default([]),
   skippedStageIds: z.array(z.string().guid()).optional().default([]),
@@ -601,6 +617,7 @@ export const issueExecutionStateSchema = z.object({
   monitor: issueExecutionMonitorStateSchema.optional().nullable(),
   changesRequestedCount: z.number().int().nonnegative().optional().default(0),
   pendingSince: z.string().nullable().optional(),
+  completedStageRounds: z.record(z.string(), z.string()).optional(),
   // R20 review-stall bookkeeping, written only by the server. The head keys
   // accept any string so an odd stored value never makes the state
   // unparseable; the stall trigger ignores a value that is not a full git sha.
@@ -1193,6 +1210,20 @@ export const doneTierDeclarationSchema = z.discriminatedUnion("tier", [
 
 export type DoneTierDeclaration = z.infer<typeof doneTierDeclarationSchema>;
 
+// This is a request to prove first-review admission, never a close declaration.
+const reviewEntryPreconditionSchema = z.object({
+  kind: z.literal("noRepositoryDelivery"),
+  expectedStatusVersion: z.number().int().nonnegative(),
+  expectedExecutionWorkspaceId: z.string().uuid(),
+  expectedExecutionPolicy: z.record(z.string(), z.unknown()).nullable(),
+  expectedExecutionState: z.record(z.string(), z.unknown()).nullable(),
+  entryRulingRevisionId: z.string().uuid(),
+  artifact: z.object({
+    documentKey: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+    revisionId: z.string().uuid(),
+  }).strict(),
+}).strict();
+
 export const updateIssueObjectSchema = objectWithoutDefaults(
   createIssueBaseSchema.omit({
     watchdog: true,
@@ -1205,6 +1236,7 @@ export const updateIssueObjectSchema = objectWithoutDefaults(
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
     doneTier: doneTierDeclarationSchema.optional(),
+    reviewEntryPrecondition: reviewEntryPreconditionSchema.optional(),
     commentClientRequestId: z.string().uuid().optional(),
     /** Only valid with a comment; the route binds these in the update transaction. */
     attachmentIds: issueCommentAttachmentIdsSchema.optional(),

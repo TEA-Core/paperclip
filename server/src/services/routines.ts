@@ -70,6 +70,11 @@ import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { assertIssueExecutionWorkspaceOverrideAllowed, issueService, logLostFutureMonitorCheck } from "./issues.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
+import {
+  assertExecutionPolicySeatsLawful,
+  executionPolicySeatsChanged,
+  isExecutionPolicySeatConflictError,
+} from "./execution-policy-seat-rules.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { secretService } from "./secrets.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
@@ -469,6 +474,29 @@ function assertScheduleCompatibleVariables(variables: RoutineVariable[]) {
 
 function statusRequiresDefaultAgent(status: string) {
   return status === "active";
+}
+
+/**
+ * The issues a routine dispatches carry its policy and assignee, so the
+ * routine itself may not seat its creator or its assignee as reviewer or
+ * approver. The creator is judged only when the seats change, and the
+ * assignee when the seats or the assignee change, so a stored routine stays
+ * repairable.
+ */
+function assertRoutineExecutionPolicySeatsLawful(
+  next: { executionPolicy: unknown; assigneeAgentId: string | null; createdByAgentId: string | null },
+  previous: { executionPolicy: unknown; assigneeAgentId: string | null } | null,
+) {
+  const seatsChanged = previous === null
+    || executionPolicySeatsChanged(previous.executionPolicy ?? null, next.executionPolicy ?? null);
+  const assigneeChanged = previous === null || previous.assigneeAgentId !== next.assigneeAgentId;
+  assertExecutionPolicySeatsLawful({
+    executionPolicy: next.executionPolicy ?? null,
+    creator: { agentId: next.createdByAgentId },
+    assignee: { agentId: next.assigneeAgentId },
+    judgeCreator: seatsChanged,
+    judgeAssignee: seatsChanged || assigneeChanged,
+  });
 }
 
 function normalizeDraftRoutineStatus(status: string, assigneeAgentId: string | null | undefined) {
@@ -2339,6 +2367,13 @@ export function routineService(
           return updated ?? createdRun;
         }
 
+        // Every dispatch refuses an issue that seats its creator or assignee
+        // as reviewer or approver (create() enforces by default). A manual or
+        // API run was already judged by runRoutine before anything was
+        // written. A scheduled, webhook or pipeline stage-entry dispatch has
+        // no caller to refuse, so the refusal lands in the catch below: no
+        // issue is created and the run is recorded as failed with the
+        // conflict as its failure reason.
         try {
           createdIssue = await issueSvc.create(input.routine.companyId, {
             projectId,
@@ -2459,7 +2494,12 @@ export function routineService(
           ));
           await txDb.delete(issues).where(eq(issues.id, createdIssue.id));
         }
-        const failureReason = error instanceof Error ? error.message : String(error);
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        const failureReason = isExecutionPolicySeatConflictError(error)
+          ? `${errorMessage} After fixing the policy, re-trigger the dispatch: a blocked pipeline stage-entry `
+            + "automation needs a fresh stage entry or a new run, because a plain automation retry replays "
+            + "this recorded refusal under the same idempotency key."
+          : errorMessage;
         const failed = await finalizeRun(createdRun.id, {
           status: "failed",
           failureReason,
@@ -2493,6 +2533,7 @@ export function routineService(
             triggerId: input.trigger?.id ?? null,
             source: run.source,
             status: run.status,
+            ...(run.status === "failed" && run.failureReason ? { failureReason: run.failureReason } : {}),
           },
         });
       } catch (err) {
@@ -2667,6 +2708,14 @@ export function routineService(
       await assertAssignableAgent(db, companyId, input.assigneeAgentId ?? null, { kind: "routine" });
       if (input.goalId) await assertGoal(companyId, input.goalId);
       if (input.parentIssueId) await assertParentIssue(companyId, input.parentIssueId);
+      assertRoutineExecutionPolicySeatsLawful(
+        {
+          executionPolicy: input.executionPolicy ?? null,
+          assigneeAgentId: input.assigneeAgentId ?? null,
+          createdByAgentId: actor.agentId ?? null,
+        },
+        null,
+      );
       const env = input.env === undefined || input.env === null
         ? null
         : await secretsSvc.normalizeEnvBindingsForPersistence(companyId, input.env, {
@@ -2864,6 +2913,8 @@ export function routineService(
           updatedByAgentId: actor.agentId ?? null,
           updatedByUserId: actor.userId ?? null,
         };
+
+        assertRoutineExecutionPolicySeatsLawful(candidate, locked);
 
         const folderChanged = patch.folderId !== undefined && locked.folderId !== candidate.folderId;
         if (locked.latestRevisionId && routineCurrentFieldsMatch(locked, candidate)) {
@@ -3241,6 +3292,14 @@ export function routineService(
             currentRevisionId: locked.latestRevisionId,
           });
         }
+        assertRoutineExecutionPolicySeatsLawful(
+          {
+            executionPolicy: routineSnapshot.executionPolicy ?? null,
+            assigneeAgentId: routineSnapshot.assigneeAgentId ?? null,
+            createdByAgentId: locked.createdByAgentId,
+          },
+          locked,
+        );
 
         const currentTriggers = await txDb
           .select({ id: routineTriggers.id })
@@ -3380,6 +3439,16 @@ export function routineService(
       await assertProject(routine.companyId, input.projectId ?? null);
       const assigneeAgentId = input.assigneeAgentId ?? routine.assigneeAgentId ?? null;
       await assertAssignableAgent(db, routine.companyId, assigneeAgentId, { kind: "routine" });
+      // A run has a caller: the issue it creates is judged up front, on the
+      // policy it will carry (the routine's, else the inherited project or
+      // company default), before the run or the issue exists.
+      await issueSvc.assertNewIssueSeatsLawful(routine.companyId, {
+        executionPolicy: routine.executionPolicy ?? null,
+        trustExplicitExecutionPolicy: routine.executionPolicy != null,
+        projectId: input.projectId ?? routine.projectId ?? null,
+        createdByAgentId: input.source === "manual" ? actor?.agentId ?? null : null,
+        assigneeAgentId,
+      });
       const trigger = input.triggerId ? await getTriggerById(input.triggerId) : null;
       if (trigger && trigger.routineId !== routine.id) throw forbidden("Trigger does not belong to routine");
       if (trigger && !trigger.enabled) throw conflict("Routine trigger is not active");

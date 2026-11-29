@@ -177,6 +177,7 @@ import {
   issueApprovals,
   issueAttachments,
   issueComments,
+  issueMonitorRecoveryClaims,
   issuePlanDecompositions,
   issueRecoveryActions,
   issueRelations,
@@ -207,6 +208,7 @@ import {
 import { createHostDuplexObservabilityRecorder } from "./duplex-observability-recorder.js";
 import { incrementToolRuntimeMetricCounter } from "./tool-runtime-metrics.js";
 import { logger } from "../middleware/logger.js";
+import { assertAssignableAgent } from "./agent-assignability.js";
 import {
   createGitRemoteAuthProvider,
   forkForcesHostGitHub,
@@ -298,6 +300,11 @@ import {
 } from "../vendor/paperclip-runner/index.js";
 import { createNativeSessionHandoffLoader } from "./native-runtime/native-session-handoff.js";
 import { normalizeResponsibleUserDenialCode } from "./responsible-user-denial-run-outcomes.js";
+import {
+  getRouterRunCapGate,
+  isRouterRunCapOptedIn,
+  type RouterRunCapGate,
+} from "./router-run-cap.js";
 import { getRunLogStore, type RunLogHandle } from "./run-log-store.js";
 import {
   findLiveIssueExecutionHolder,
@@ -345,7 +352,7 @@ import {
   appendWithByteCap,
   MAX_EXCERPT_BYTES,
 } from "../adapters/utils.js";
-import { costService } from "./costs.js";
+import { boundCostEventCounters, costService } from "./costs.js";
 import {
   authorizeChatConversationForBoundRun,
   isExternalChatWaitAuthorizationContention,
@@ -458,7 +465,31 @@ import {
   DEFAULT_SELF_DECLARED_RUN_TTL_MS,
 } from "./run-stillborn.js";
 import { isExternalPullAgent } from "./agent-work-delivery.js";
-import { logActivity, logActivityInTransaction, publishActivity, publishPluginDomainEvent, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import {
+  LIVE_RUN_CAP_CEILING,
+  LIVE_RUN_CAP_RESERVED_SLOTS,
+  LIVE_RUN_CAP_ROUTER_SIGNAL_SOURCE,
+  LIVE_RUN_CAP_SIGNAL_FLOOR,
+  classifyLiveRunCapRun,
+  compareLiveRunCapPrecedence,
+  computeEffectiveLiveRunCap,
+  invalidateLiveRunCapSettingCache,
+  isFreshLiveRunCapSignal,
+  isLiveRunCapExemptAgent,
+  isLiveRunCapRouterConfigured,
+  listLiveRunCapSignals,
+  liveRunCapAdmission,
+  liveRunCapClassRank,
+  readLiveRunCapSetting,
+  type EffectiveLiveRunCap,
+  type LiveRunCapClass,
+  type LiveRunCapOccupancy,
+  type LiveRunCapQueueEntry,
+} from "./live-run-cap.js";
+import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort, publishActivity, publishPluginDomainEvent, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import {
+  raiseIssueRunBurstAlarmOnce as raiseIssueRunBurstAlarmForIssue,
+} from "./issue-run-burst-alarm.js";
 import {
   buildWorkspaceReadyComment,
   buildWorkspaceReadyMetadata,
@@ -582,7 +613,9 @@ import {
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   RUN_LIVENESS_CONTINUATION_REASON,
+  LIVENESS_CONTINUATION_ISSUE_WINDOW_MS,
   buildRunLivenessContinuationIdempotencyKey,
+  countRecentRunLivenessContinuationWakes,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
   buildSuccessfulRunHandoffRequiredNotice,
   decideRunLivenessContinuation,
@@ -10565,6 +10598,11 @@ export interface HeartbeatServiceOptions {
     runId: string;
     issueId: string;
   }) => Promise<void>;
+  /**
+   * Router run-cap start gate. Undefined uses the process gate started from the
+   * environment (null when its mode is off); null disables the gate.
+   */
+  routerRunCapGate?: RouterRunCapGate | null;
 }
 
 export async function cancelHeartbeatNativeRun(input: {
@@ -12582,6 +12620,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     monitorWakeRequestedAt: issues.monitorWakeRequestedAt,
     monitorLastTriggeredAt: issues.monitorLastTriggeredAt,
     monitorAttemptCount: issues.monitorAttemptCount,
+    monitorArmGeneration: issues.monitorArmGeneration,
     monitorNotes: issues.monitorNotes,
     monitorScheduledBy: issues.monitorScheduledBy,
   };
@@ -12604,6 +12643,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     monitorWakeRequestedAt: Date | null;
     monitorLastTriggeredAt: Date | null;
     monitorAttemptCount: number | null;
+    monitorArmGeneration: number;
     monitorNotes: string | null;
     monitorScheduledBy: string | null;
   }
@@ -12713,8 +12753,130 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .then((rows) => rows[0] ?? null);
   }
 
-  async function performIssueMonitorRecovery(input: {
+  // The recovery issue records its exhaustion episode in `originFingerprint` and is
+  // created on its own connection. The episode claim records the issue right after it
+  // is created; this lookup covers only a failure between those two writes.
+  async function findIssueMonitorRecoveryIssueForExhaustion(
+    claimed: IssueMonitorDispatchRow,
+    recoveryFingerprint: string,
+  ) {
+    return db
+      .select()
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, claimed.companyId),
+          eq(issues.originKind, RECOVERY_ORIGIN_KINDS.strandedIssueRecovery),
+          eq(issues.originId, claimed.id),
+          eq(issues.originFingerprint, recoveryFingerprint),
+        ),
+      )
+      .orderBy(desc(issues.createdAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+  }
+
+  // The idempotency key of a recovery wake names one exhaustion episode (issue, clear
+  // reason, claimed schedule, episode). A queued or coalesced row with that key means an
+  // earlier attempt at this same episode already delivered the wake, so a retry must not
+  // send it again.
+  async function issueMonitorRecoveryWakeAlreadySent(input: {
+    companyId: string;
+    agentId: string;
+    idempotencyKey: string;
+  }) {
+    return db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, input.companyId),
+          eq(agentWakeupRequests.agentId, input.agentId),
+          eq(agentWakeupRequests.idempotencyKey, input.idempotencyKey),
+          ne(agentWakeupRequests.status, "skipped"),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows.length > 0);
+  }
+
+  const PERMANENT_ISSUE_MONITOR_OWNER_REFUSAL_REASONS = new Set<string>([
+    "terminated",
+    "pending_approval",
+    "missing",
+    "unknown_status",
+    "manager_missing",
+    "manager_company_mismatch",
+    "manager_terminated",
+    "reporting_cycle",
+    "reporting_chain_too_deep",
+  ]);
+
+  function isPermanentIssueMonitorOwnerRefusal(err: unknown) {
+    if (!(err instanceof HttpError)) return false;
+    if (err.status === 404) return true;
+    if (err.status !== 409) return false;
+    const details = (err.details ?? {}) as { code?: unknown; reason?: unknown; invalidOrgChain?: unknown };
+    return (
+      details.code === "agent_not_assignable" ||
+      details.invalidOrgChain === true ||
+      (typeof details.reason === "string" && PERMANENT_ISSUE_MONITOR_OWNER_REFUSAL_REASONS.has(details.reason))
+    );
+  }
+
+  type IssueMonitorRecoveryClaim = typeof issueMonitorRecoveryClaims.$inferSelect;
+
+  // The claim for one exhaustion episode is inserted (insert-or-skip on the unique
+  // issue + arm generation key) in its own transaction before the recovery effect, so
+  // it survives a failed completion transaction and a deleted recovery issue.
+  async function claimIssueMonitorRecoveryEpisode(input: {
     claimed: IssueMonitorDispatchRow;
+    clearReason: IssueExecutionMonitorClearReason;
+    recoveryPolicy: IssueExecutionMonitorRecoveryPolicy;
+  }): Promise<IssueMonitorRecoveryClaim> {
+    const [inserted] = await db
+      .insert(issueMonitorRecoveryClaims)
+      .values({
+        companyId: input.claimed.companyId,
+        issueId: input.claimed.id,
+        armGeneration: input.claimed.monitorArmGeneration,
+        clearReason: input.clearReason,
+        scheduledAt: input.claimed.monitorNextCheckAt!,
+        recoveryPolicy: input.recoveryPolicy,
+      })
+      .onConflictDoNothing({
+        target: [issueMonitorRecoveryClaims.issueId, issueMonitorRecoveryClaims.armGeneration],
+      })
+      .returning();
+    if (inserted) return inserted;
+    const [existing] = await db
+      .select()
+      .from(issueMonitorRecoveryClaims)
+      .where(
+        and(
+          eq(issueMonitorRecoveryClaims.issueId, input.claimed.id),
+          eq(issueMonitorRecoveryClaims.armGeneration, input.claimed.monitorArmGeneration),
+        ),
+      )
+      .limit(1);
+    if (!existing) throw new IssueMonitorRearmedDuringRecovery();
+    return existing;
+  }
+
+  // Records on the claim the part of the effect that committed outside the completion
+  // transaction, immediately after it committed.
+  async function recordIssueMonitorRecoveryClaim(
+    claimId: string,
+    patch: Partial<Pick<IssueMonitorRecoveryClaim, "recoveryOutcome" | "recoveryIssueId" | "recoveryWakeQueued">>,
+  ) {
+    await db.update(issueMonitorRecoveryClaims).set(patch).where(eq(issueMonitorRecoveryClaims.id, claimId));
+  }
+
+  async function performIssueMonitorRecovery(input: {
+    tx: Db;
+    postCommitPublications: ActivityPublication[];
+    claimed: IssueMonitorDispatchRow;
+    claim: IssueMonitorRecoveryClaim;
     scheduledAtIso: string;
     nextAttemptCount: number;
     clearReason: IssueExecutionMonitorClearReason;
@@ -12727,6 +12889,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     runId: string | null;
     activitySource: "manual" | "scheduled";
   }) {
+    const episodeKey = `${input.claimed.id}:${input.clearReason}:${input.scheduledAtIso}:${input.claim.armGeneration}`;
     const reviewPathLost =
       input.claimed.status === "in_review" &&
       (await issuesSvc
@@ -12752,56 +12915,119 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     });
 
     if (input.recoveryPolicy === "create_recovery_issue") {
-      let recoveryIssue = await findOpenIssueMonitorRecoveryIssue(
-        input.claimed,
-      );
-      if (!recoveryIssue) {
-        recoveryIssue = await issuesSvc.create(input.claimed.companyId, {
-          title: `Recover external-service monitor for ${input.claimed.identifier ?? input.claimed.title}`,
-          description: monitorRecoveryComment({
-            issue: input.claimed,
-            clearReason: input.clearReason,
-            recoveryPolicy: input.recoveryPolicy,
-            nextAttemptCount: input.nextAttemptCount,
-          }),
-          status: "todo",
-          priority: "high",
-          parentId: input.claimed.id,
-          projectId: input.claimed.projectId,
-          goalId: input.claimed.goalId,
-          assigneeAgentId: input.claimed.assigneeAgentId,
-          originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
-          originId: input.claimed.id,
-          originFingerprint: `issue_monitor:${input.clearReason}`,
-          billingCode: input.claimed.billingCode,
-        });
-      }
-
-      if (recoveryIssue.assigneeAgentId) {
-        await enqueueWakeup(recoveryIssue.assigneeAgentId, {
-          source: "automation",
-          triggerDetail: "system",
-          reason: "issue_monitor_recovery_issue",
-          idempotencyKey: `issue-monitor-recovery-issue:${input.claimed.id}:${input.clearReason}:${input.scheduledAtIso}`,
-          payload: withRecoveryContext(
-            { issueId: recoveryIssue.id, sourceIssueId: input.claimed.id },
-            "status_only",
-          ),
-          requestedByActorType: input.actorType,
-          requestedByActorId: input.actorId,
-          contextSnapshot: withRecoveryContext(
-            {
-              issueId: recoveryIssue.id,
-              sourceIssueId: input.claimed.id,
-              source: "issue.monitor.recovery_issue",
-              wakeReason: "issue_monitor_recovery_issue",
+      const recoveryFingerprint = `issue_monitor:${input.clearReason}:${input.scheduledAtIso}:${input.claim.armGeneration}`;
+      let recoveryIssueId = input.claim.recoveryIssueId;
+      let recoveryIssue: typeof issues.$inferSelect | null = null;
+      let reusedRecoveryIssue: boolean;
+      if (recoveryIssueId) {
+        // This episode's recovery issue already exists, or existed: the claim keeps its
+        // id after the issue is resolved or deleted, so it is never opened again.
+        recoveryIssue = await db
+          .select()
+          .from(issues)
+          .where(eq(issues.id, recoveryIssueId))
+          .then((rows) => rows[0] ?? null);
+        reusedRecoveryIssue = input.claim.recoveryOutcome === "recovery_issue_reused";
+      } else {
+        recoveryIssue =
+          (await findIssueMonitorRecoveryIssueForExhaustion(input.claimed, recoveryFingerprint)) ??
+          (await findOpenIssueMonitorRecoveryIssue(input.claimed));
+        reusedRecoveryIssue = recoveryIssue !== null && recoveryIssue.originFingerprint !== recoveryFingerprint;
+        if (!recoveryIssue) {
+          const recoveryAssigneeAgentId = await assertAssignableAgent(
+            db,
+            input.claimed.companyId,
+            input.claimed.assigneeAgentId,
+            { kind: "work" },
+          ).then(
+            () => input.claimed.assigneeAgentId,
+            (err: unknown) => {
+              if (isPermanentIssueMonitorOwnerRefusal(err)) return null;
+              throw err;
             },
-            "status_only",
-          ),
+          );
+          recoveryIssue = await issuesSvc.create(input.claimed.companyId, {
+            title: `Recover external-service monitor for ${input.claimed.identifier ?? input.claimed.title}`,
+            description: monitorRecoveryComment({
+              issue: input.claimed,
+              clearReason: input.clearReason,
+              recoveryPolicy: input.recoveryPolicy,
+              nextAttemptCount: input.nextAttemptCount,
+            }),
+            status: "todo",
+            priority: "high",
+            parentId: input.claimed.id,
+            projectId: input.claimed.projectId,
+            goalId: input.claimed.goalId,
+            assigneeAgentId: recoveryAssigneeAgentId,
+            // A recovery sweep has no caller to refuse (execution-policy-seat-rules.ts).
+            executionPolicySeatRules: "warn",
+            originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
+            originId: input.claimed.id,
+            originFingerprint: recoveryFingerprint,
+            billingCode: input.claimed.billingCode,
+          });
+        }
+        recoveryIssueId = recoveryIssue.id;
+        await recordIssueMonitorRecoveryClaim(input.claim.id, {
+          recoveryIssueId,
+          recoveryOutcome: reusedRecoveryIssue ? "recovery_issue_reused" : "recovery_issue_created",
         });
       }
 
-      await logActivity(db, {
+      // The recovery issue is the effect; waking its assignee is best effort. A paused or
+      // budget-blocked assignee must not undo or repeat the issue creation, and a recovery
+      // issue already resolved, hidden or deleted needs no wake.
+      const recoveryIssueOpen =
+        recoveryIssue !== null &&
+        recoveryIssue.hiddenAt === null &&
+        recoveryIssue.status !== "done" &&
+        recoveryIssue.status !== "cancelled";
+      let recoveryWakeQueued = input.claim.recoveryWakeQueued === true;
+      const recoveryWakeKey = `issue-monitor-recovery-issue:${episodeKey}`;
+      const recoveryAssigneeAgentId = recoveryIssue?.assigneeAgentId ?? null;
+      if (!recoveryWakeQueued && recoveryAssigneeAgentId) {
+        if (
+          await issueMonitorRecoveryWakeAlreadySent({
+            companyId: input.claimed.companyId,
+            agentId: recoveryAssigneeAgentId,
+            idempotencyKey: recoveryWakeKey,
+          })
+        ) {
+          recoveryWakeQueued = true;
+        } else if (recoveryIssueOpen) {
+          try {
+            recoveryWakeQueued = Boolean(
+              await enqueueWakeup(recoveryAssigneeAgentId, {
+                source: "automation",
+                triggerDetail: "system",
+                reason: "issue_monitor_recovery_issue",
+                idempotencyKey: recoveryWakeKey,
+                payload: withRecoveryContext(
+                  { issueId: recoveryIssueId, sourceIssueId: input.claimed.id },
+                  "status_only",
+                ),
+                requestedByActorType: input.actorType,
+                requestedByActorId: input.actorId,
+                contextSnapshot: withRecoveryContext(
+                  {
+                    issueId: recoveryIssueId,
+                    sourceIssueId: input.claimed.id,
+                    source: "issue.monitor.recovery_issue",
+                    wakeReason: "issue_monitor_recovery_issue",
+                  },
+                  "status_only",
+                ),
+              }),
+            );
+          } catch (err) {
+            if (!(err instanceof HttpError && err.status >= 400 && err.status < 500)) throw err;
+          }
+        }
+        if (recoveryWakeQueued) await recordIssueMonitorRecoveryClaim(input.claim.id, { recoveryWakeQueued });
+      }
+
+      await logActivityInTransactionBestEffort(input.tx, {
         companyId: input.claimed.companyId,
         actorType: input.actorType,
         actorId: input.actorId,
@@ -12813,15 +13039,25 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         entityId: input.claimed.id,
         details: {
           ...details,
-          recoveryIssueId: recoveryIssue.id,
-          recoveryIdentifier: recoveryIssue.identifier,
+          recoveryIssueId,
+          recoveryIdentifier: recoveryIssue?.identifier ?? null,
+          recoveryIssueReused: reusedRecoveryIssue,
+          recoveryWakeQueued,
         },
-      });
-      return;
+      }, input.postCommitPublications);
+      return {
+        recoveryOutcome: reusedRecoveryIssue ? ("recovery_issue_reused" as const) : ("recovery_issue_created" as const),
+      };
     }
 
     if (input.recoveryPolicy === "escalate_to_board") {
-      await db.insert(issueComments).values({
+      // Pure database writes: they commit or roll back with the completion transaction,
+      // so a retry after a failed completion writes them once again, never twice.
+      await input.tx
+        .update(issueMonitorRecoveryClaims)
+        .set({ recoveryOutcome: "escalated_to_board" })
+        .where(eq(issueMonitorRecoveryClaims.id, input.claim.id));
+      await input.tx.insert(issueComments).values({
         companyId: input.claimed.companyId,
         issueId: input.claimed.id,
         body: monitorRecoveryComment({
@@ -12832,7 +13068,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         }),
       });
 
-      await logActivity(db, {
+      await logActivityInTransactionBestEffort(input.tx, {
         companyId: input.claimed.companyId,
         actorType: input.actorType,
         actorId: input.actorId,
@@ -12843,48 +13079,86 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         entityType: "issue",
         entityId: input.claimed.id,
         details,
-      });
-      return;
+      }, input.postCommitPublications);
+      return { recoveryOutcome: "escalated_to_board" as const };
     }
 
-    await enqueueWakeup(input.claimed.assigneeAgentId!, {
-      source: "automation",
-      triggerDetail: "system",
-      reason: "issue_monitor_recovery",
-      idempotencyKey: `issue-monitor-recovery:${input.claimed.id}:${input.clearReason}:${input.scheduledAtIso}`,
-      payload: withRecoveryContext(
-        {
-          issueId: input.claimed.id,
-          monitorAttemptCount: input.nextAttemptCount,
-          monitorNotes: input.claimed.monitorNotes ?? null,
-          clearReason: input.clearReason,
-          serviceName: input.monitor?.serviceName ?? null,
-          timeoutAt: input.monitor?.timeoutAt ?? null,
-          maxAttempts: input.monitor?.maxAttempts ?? null,
-          ...(reviewPathContext ?? {}),
-        },
-        "status_only",
-      ),
-      requestedByActorType: input.actorType,
-      requestedByActorId: input.actorId,
-      contextSnapshot: withRecoveryContext(
-        {
-          issueId: input.claimed.id,
-          source: "issue.monitor.recovery",
-          wakeReason: "issue_monitor_recovery",
-          monitorAttemptCount: input.nextAttemptCount,
-          monitorNotes: input.claimed.monitorNotes ?? null,
-          clearReason: input.clearReason,
-          serviceName: input.monitor?.serviceName ?? null,
-          timeoutAt: input.monitor?.timeoutAt ?? null,
-          maxAttempts: input.monitor?.maxAttempts ?? null,
-          ...(reviewPathContext ?? {}),
-        },
-        "status_only",
-      ),
-    });
+    // The owner wake commits outside the completion transaction. Once the claim records
+    // its outcome, a retry of this episode reports that outcome and does not wake again.
+    let wakeOutcome: "owner_wake_queued" | "owner_wake_not_queued";
+    if (input.claim.recoveryOutcome === "owner_wake_queued" || input.claim.recoveryOutcome === "owner_wake_not_queued") {
+      wakeOutcome = input.claim.recoveryOutcome;
+    } else {
+      const ownerWakeKey = `issue-monitor-recovery:${episodeKey}`;
+      const ownerWakeAlreadySent = await issueMonitorRecoveryWakeAlreadySent({
+        companyId: input.claimed.companyId,
+        agentId: input.claimed.assigneeAgentId!,
+        idempotencyKey: ownerWakeKey,
+      });
+      const wakeResult = ownerWakeAlreadySent ? true : await (async () => {
+        const owner = await getAgent(input.claimed.assigneeAgentId!);
+        if (owner) {
+          const budgetBlock = await budgets.getInvocationBlock(input.claimed.companyId, owner.id, {
+            issueId: input.claimed.id,
+            projectId: input.claimed.projectId,
+          });
+          if (budgetBlock) {
+            throw conflict(budgetBlock.reason, { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId });
+          }
+          const invokability = await getAgentInvokability(owner);
+          if (!invokability.invokable && invokability.reason === "paused") {
+            throw conflict(invokability.message, { status: owner.status, reason: invokability.reason });
+          }
+        }
+        return enqueueWakeup(input.claimed.assigneeAgentId!, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_monitor_recovery",
+          idempotencyKey: ownerWakeKey,
+          payload: withRecoveryContext(
+            {
+              issueId: input.claimed.id,
+              monitorAttemptCount: input.nextAttemptCount,
+              monitorNotes: input.claimed.monitorNotes ?? null,
+              clearReason: input.clearReason,
+              serviceName: input.monitor?.serviceName ?? null,
+              timeoutAt: input.monitor?.timeoutAt ?? null,
+              maxAttempts: input.monitor?.maxAttempts ?? null,
+              ...(reviewPathContext ?? {}),
+            },
+            "status_only",
+          ),
+          requestedByActorType: input.actorType,
+          requestedByActorId: input.actorId,
+          contextSnapshot: withRecoveryContext(
+            {
+              issueId: input.claimed.id,
+              source: "issue.monitor.recovery",
+              wakeReason: "issue_monitor_recovery",
+              monitorAttemptCount: input.nextAttemptCount,
+              monitorNotes: input.claimed.monitorNotes ?? null,
+              clearReason: input.clearReason,
+              serviceName: input.monitor?.serviceName ?? null,
+              timeoutAt: input.monitor?.timeoutAt ?? null,
+              maxAttempts: input.monitor?.maxAttempts ?? null,
+              ...(reviewPathContext ?? {}),
+            },
+            "status_only",
+          ),
+        });
+      })().catch((err: unknown) => {
+        if (isPermanentIssueMonitorOwnerRefusal(err)) return null;
+        throw err;
+      });
+      // enqueueWakeup returns null when it skipped the wake (e.g. the owner does not accept
+      // on-demand wakes). Never record or report a queued wake that was not queued.
+      wakeOutcome = wakeResult ? "owner_wake_queued" : "owner_wake_not_queued";
+      await recordIssueMonitorRecoveryClaim(input.claim.id, { recoveryOutcome: wakeOutcome });
+    }
 
-    await logActivity(db, {
+    if (wakeOutcome === "owner_wake_not_queued") return { recoveryOutcome: "owner_wake_not_queued" as const };
+
+    await logActivityInTransactionBestEffort(input.tx, {
       companyId: input.claimed.companyId,
       actorType: input.actorType,
       actorId: input.actorId,
@@ -12895,8 +13169,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       entityType: "issue",
       entityId: input.claimed.id,
       details,
-    });
+    }, input.postCommitPublications);
+    return { recoveryOutcome: "owner_wake_queued" as const };
   }
+
+  class IssueMonitorRearmedDuringRecovery extends Error {}
 
   async function clearIssueMonitorAndRecover(input: {
     claimed: IssueMonitorDispatchRow;
@@ -12914,56 +13191,150 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     runId: string | null;
     activitySource: "manual" | "scheduled";
   }) {
-    await db
-      .update(issues)
-      .set({
-        ...buildIssueMonitorClearedPatch({
-          issue: input.claimed,
-          policy: input.policy,
+    // SUP-23786: the recovery effect runs first and the clear + the single
+    // `issue.monitor_exhausted` row commit afterwards, in one transaction, with an
+    // outcome derived from what the effect actually did. A failing effect rolls
+    // back, releases the dispatch claim and leaves the monitor armed so the next tick
+    // retries; it is never cleared with the recovery lost. A per-issue advisory
+    // lock serialises overlapping claims of the same due monitor, and the
+    // claimed-schedule check inside it means the loser writes and runs nothing.
+    //
+    // A retry after a completion failure must not repeat an effect. Before the
+    // effect, the run claims the exhaustion episode in its own transaction
+    // (`issue_monitor_recovery_claims`, unique per issue and arm generation). Every
+    // arm or re-arm increments `monitorArmGeneration`, and one arm exhausts at most
+    // once, so a later, separate exhaustion gets a new claim even while an earlier
+    // completion is still failing. The clear commits only while the claimed arm is
+    // still in place; a re-arm during the effect rolls the completion back.
+    // An effect that commits outside this transaction (the recovery issue, the
+    // wakes) is recorded on the claim right after it commits, and a retry of the
+    // same episode replays the recorded effect instead of running it again. The
+    // claim does not reference the recovery issue, so deleting that issue never
+    // erases it. The board comment and every recovery activity row are written
+    // on this transaction, so they commit or roll back with the clear and the
+    // exhaustion row. Realtime publications wait until the transaction commits.
+    const postCommitPublications: ActivityPublication[] = [];
+    try {
+      const result = await db.transaction(async (tx) => {
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${`issue-monitor-exhaustion:${input.claimed.id}`}, 0))`,
+        );
+        const [current] = await tx
+          .select({ monitorNextCheckAt: issues.monitorNextCheckAt, monitorArmGeneration: issues.monitorArmGeneration })
+          .from(issues)
+          .where(eq(issues.id, input.claimed.id))
+          .limit(1);
+        if (
+          !current ||
+          current.monitorArmGeneration !== input.claimed.monitorArmGeneration ||
+          (current.monitorNextCheckAt?.getTime() ?? null) !==
+            (input.claimed.monitorNextCheckAt?.getTime() ?? null)
+        ) {
+          return { outcome: "skipped" as const, reason: "monitor_rearmed" };
+        }
+
+        const claim = await claimIssueMonitorRecoveryEpisode({
+          claimed: input.claimed,
           clearReason: input.clearReason,
-          clearedAt: input.now,
-        }),
-        updatedAt: input.now,
-      })
-      .where(eq(issues.id, input.claimed.id));
+          recoveryPolicy: input.recoveryPolicy,
+        });
+        const recovery = await performIssueMonitorRecovery({
+          tx: tx as unknown as Db,
+          postCommitPublications,
+          claimed: input.claimed,
+          claim,
+          scheduledAtIso: input.scheduledAtIso,
+          nextAttemptCount: input.nextAttemptCount,
+          clearReason: input.clearReason,
+          recoveryPolicy: input.recoveryPolicy,
+          monitor: input.monitor,
+          actorType: input.actorType,
+          actorId: input.actorId,
+          boardApiKeyId: input.boardApiKeyId,
+          agentId: input.agentId,
+          runId: input.runId,
+          activitySource: input.activitySource,
+        });
 
-    await logActivity(db, {
-      companyId: input.claimed.companyId,
-      actorType: input.actorType,
-      actorId: input.actorId,
-      boardApiKeyId: input.boardApiKeyId ?? null,
-      agentId: input.agentId,
-      runId: input.runId,
-      action: "issue.monitor_exhausted",
-      entityType: "issue",
-      entityId: input.claimed.id,
-      details: monitorRecoveryDetails({
-        claimed: input.claimed,
-        scheduledAtIso: input.scheduledAtIso,
-        nextAttemptCount: input.nextAttemptCount,
-        clearReason: input.clearReason,
-        recoveryPolicy: input.recoveryPolicy,
-        monitor: input.monitor,
-        source: input.activitySource,
-      }),
-    });
+        const cleared = await tx
+          .update(issues)
+          .set({
+            ...buildIssueMonitorClearedPatch({
+              issue: input.claimed,
+              policy: input.policy,
+              clearReason: input.clearReason,
+              clearedAt: input.now,
+              // Only an agent-armed monitor records the sticky "recovery ran" fact that
+              // stops the owner agent from re-arming; board-armed state is unchanged.
+              exhaustionRecovered: input.monitor?.scheduledBy === "assignee",
+            }),
+            updatedAt: input.now,
+          })
+          .where(
+            and(
+              eq(issues.id, input.claimed.id),
+              eq(issues.monitorArmGeneration, input.claimed.monitorArmGeneration),
+              eq(issues.monitorNextCheckAt, input.claimed.monitorNextCheckAt!),
+            ),
+          )
+          .returning({ id: issues.id });
+        if (cleared.length === 0) throw new IssueMonitorRearmedDuringRecovery();
 
-    await performIssueMonitorRecovery({
-      claimed: input.claimed,
-      scheduledAtIso: input.scheduledAtIso,
-      nextAttemptCount: input.nextAttemptCount,
-      clearReason: input.clearReason,
-      recoveryPolicy: input.recoveryPolicy,
-      monitor: input.monitor,
-      actorType: input.actorType,
-      actorId: input.actorId,
-      boardApiKeyId: input.boardApiKeyId,
-      agentId: input.agentId,
-      runId: input.runId,
-      activitySource: input.activitySource,
-    });
-
-    return { outcome: "skipped" as const, reason: input.clearReason };
+        await logActivityInTransaction(tx as unknown as Db, {
+          companyId: input.claimed.companyId,
+          actorType: input.actorType,
+          actorId: input.actorId,
+          boardApiKeyId: input.boardApiKeyId ?? null,
+          agentId: input.agentId,
+          runId: input.runId,
+          action: "issue.monitor_exhausted",
+          entityType: "issue",
+          entityId: input.claimed.id,
+          details: {
+            ...monitorRecoveryDetails({
+              claimed: input.claimed,
+              scheduledAtIso: input.scheduledAtIso,
+              nextAttemptCount: input.nextAttemptCount,
+              clearReason: input.clearReason,
+              recoveryPolicy: input.recoveryPolicy,
+              monitor: input.monitor,
+              source: input.activitySource,
+            }),
+            attemptCount: input.claimed.monitorAttemptCount ?? 0,
+            recoveryOutcome: recovery.recoveryOutcome,
+          },
+        }, postCommitPublications);
+        return { outcome: "skipped" as const, reason: input.clearReason };
+      });
+      for (const publication of postCommitPublications) publishActivity(publication);
+      return result;
+    } catch (err) {
+      if (err instanceof IssueMonitorRearmedDuringRecovery) {
+        return { outcome: "skipped" as const, reason: "monitor_rearmed" };
+      }
+      await db
+        .update(issues)
+        .set({ monitorWakeRequestedAt: null, updatedAt: new Date() })
+        .where(eq(issues.id, input.claimed.id));
+      // Unlike a normal fire, which clears on a client error, a recovery refused with a
+      // client error defers: the monitor stays armed and a later tick retries. Permanent
+      // owner refusals are handled inside the recovery and complete the clear instead.
+      if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
+        const details = (err.details ?? {}) as { code?: unknown; reason?: unknown };
+        logger.warn(
+          {
+            issueId: input.claimed.id,
+            status: err.status,
+            code: details.code ?? null,
+            reason: details.reason ?? null,
+            error: err.message,
+          },
+          "issue monitor recovery deferred",
+        );
+        return { outcome: "skipped" as const, reason: "recovery_deferred" };
+      }
+      throw err;
+    }
   }
 
   async function dispatchClaimedIssueMonitor(
@@ -14839,6 +15210,18 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
   }
 
+  // Alarm for a run storm on one card. The lookup is advisory: a failing
+  // query is logged and never fails run finalization.
+  async function raiseIssueRunBurstAlarmOnce(run: typeof heartbeatRuns.$inferSelect) {
+    const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+    if (!issueId) return;
+    try {
+      await raiseIssueRunBurstAlarmForIssue(db, run, issueId);
+    } catch (err) {
+      logger.warn({ err, runId: run.id, issueId }, "failed to evaluate the issue run burst alarm");
+    }
+  }
+
   async function addContinuationExhaustedCommentOnce(input: {
     run: typeof heartbeatRuns.$inferSelect;
     issueId: string;
@@ -14925,12 +15308,22 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           nextAttempt,
         })
       : null;
-    const existingWake = idempotencyKey
-      ? await findExistingRunLivenessContinuationWake(db, {
-          companyId: run.companyId,
-          idempotencyKey,
-        })
-      : null;
+    const [existingWake, recentIssueContinuationCount] = await Promise.all([
+      idempotencyKey
+        ? findExistingRunLivenessContinuationWake(db, {
+            companyId: run.companyId,
+            idempotencyKey,
+          })
+        : Promise.resolve(null),
+      issue
+        ? countRecentRunLivenessContinuationWakes(db, {
+            companyId: run.companyId,
+            agentId: run.agentId,
+            issueId: issue.id,
+            since: new Date(Date.now() - LIVENESS_CONTINUATION_ISSUE_WINDOW_MS),
+          })
+        : Promise.resolve(0),
+    ]);
 
     const decision = decideRunLivenessContinuation({
       run,
@@ -14941,6 +15334,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       nextAction: run.nextAction,
       budgetBlocked: Boolean(budgetBlock),
       idempotentWakeExists: Boolean(existingWake),
+      recentIssueContinuationCount,
     });
 
     if (decision.kind === "exhausted") {
@@ -14951,6 +15345,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         run,
         issueId,
         comment: decision.comment,
+      });
+      await recovery.escalateExhaustedRunLivenessContinuation({
+        runId: run.id,
+        attemptCount: Math.max(decision.attempt, recentIssueContinuationCount),
+        maxAttempts: decision.maxAttempts,
+        terminalReason: decision.terminalReason,
       });
       return;
     }
@@ -19347,6 +19747,280 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         ),
       );
     return Number(count ?? 0);
+  }
+
+  // ─── SUP-24563 global live-run cap (see ./live-run-cap.ts) ────────────────
+
+  async function resolveLiveRunCap(): Promise<EffectiveLiveRunCap | null> {
+    const setting = await readLiveRunCapSetting(() => instanceSettings.getLiveRunCapSetting());
+    return computeEffectiveLiveRunCap({
+      setting,
+      signals: listLiveRunCapSignals(),
+      nowMs: Date.now(),
+    });
+  }
+
+  /**
+   * Counted live runs: `running` rows instance-wide (every company) whose agent
+   * is not an external session, and how many of them are priority runs
+   * (human/board, review/recovery). One query; the class and the exemption use
+   * the same predicates admission uses, so the two can never disagree.
+   */
+  async function countLiveRunCapOccupancy(): Promise<LiveRunCapOccupancy> {
+    const counted = (await listLiveRunCapCandidates(eq(heartbeatRuns.status, "running")))
+      .filter((run) => !run.exempt);
+    return {
+      total: counted.length,
+      reservedClass: counted.filter((run) => run.runClass !== "general").length,
+    };
+  }
+
+  /**
+   * Runs matching `where`, with their admission class and exemption. The
+   * class reads only server-recorded facts: the actor type and plugin stamp on
+   * the run's own wake request row, and the issue row's origin kind and
+   * execution state (see `classifyLiveRunCapRun`). No wake reason (row or
+   * merged context) and no issue status is read, so no caller can lift a run
+   * into the reserved slots by choosing a reason or a status.
+   */
+  async function listLiveRunCapCandidates(where: SQL | undefined) {
+    const rows = await db
+      .select({
+        runId: heartbeatRuns.id,
+        agentId: heartbeatRuns.agentId,
+        createdAt: heartbeatRuns.createdAt,
+        adapterType: agents.adapterType,
+        workDelivery: sql<string | null>`${agents.runtimeConfig} ->> 'workDelivery'`,
+        requestedByActorType: agentWakeupRequests.requestedByActorType,
+        wakePluginId: sql<string | null>`${agentWakeupRequests.payload} ->> 'pluginId'`,
+        issueOriginKind: issues.originKind,
+        issueOriginFingerprint: issues.originFingerprint,
+        issueExecutionState: issues.executionState,
+      })
+      .from(heartbeatRuns)
+      .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
+      .leftJoin(agentWakeupRequests, eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId))
+      .leftJoin(issues, and(
+        eq(issues.companyId, heartbeatRuns.companyId),
+        sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+      ))
+      .where(where);
+    return rows.map((row) => ({
+      runId: row.runId,
+      agentId: row.agentId,
+      createdAtMs: row.createdAt.getTime(),
+      runClass: classifyLiveRunCapRun(row),
+      exempt: isLiveRunCapExemptAgent({
+        adapterType: row.adapterType,
+        runtimeConfig: { workDelivery: row.workDelivery },
+      }),
+    }));
+  }
+
+  /**
+   * Cap-waiters of other agents that are ahead of `entry` in line, still
+   * queued, and able to take a slot that is free now: a general waiter can
+   * only use a general slot, so while no general slot is free it does not
+   * stand in front of review, recovery or human/board work. Entries whose run
+   * left `queued` meanwhile are dropped.
+   */
+  async function countLiveRunCapWaitersAhead(
+    entry: LiveRunCapQueueEntry,
+    free: { any: number; general: number },
+  ) {
+    const nowMs = Date.now();
+    const ahead = liveRunCapAdmission
+      .listWaiters(nowMs)
+      .filter((waiter) => waiter.agentId !== entry.agentId && compareLiveRunCapPrecedence(waiter, entry, nowMs) < 0);
+    if (ahead.length === 0) return 0;
+    const stillQueued = new Set(
+      (
+        await db
+          .select({ id: heartbeatRuns.id })
+          .from(heartbeatRuns)
+          .where(and(
+            inArray(heartbeatRuns.id, ahead.map((waiter) => waiter.runId)),
+            eq(heartbeatRuns.status, "queued"),
+          ))
+      ).map((row) => row.id),
+    );
+    let count = 0;
+    for (const waiter of ahead) {
+      if (!stillQueued.has(waiter.runId)) {
+        liveRunCapAdmission.removeWaiter(waiter.runId);
+      } else if (waiter.runClass !== "general" || free.general > 0) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Count-and-reserve for one queued run, before it is claimed. Admitted: the
+   * result carries the reservation release. Not admitted: the run is
+   * recorded as a cap-waiter and stays `queued`, untouched; nothing here reads
+   * or writes a running run. A decision that overruns the lock deadline is
+   * refused (`timedOut`), stays queued for the next pass and records nothing.
+   */
+  function admitUnderLiveRunCap(entry: LiveRunCapQueueEntry, cap: EffectiveLiveRunCap) {
+    return liveRunCapAdmission.admit({
+      entry,
+      cap,
+      countLive: countLiveRunCapOccupancy,
+      countAhead: (free) => countLiveRunCapWaitersAhead(entry, free),
+    });
+  }
+
+  /**
+   * `executeRun` claims a run that is still queued (workspace preparation for
+   * a self-declared run). That claim passes the same gate as the claim loop:
+   * exempt agents and a cap that is off pass at once; a counted run that does
+   * not fit is not claimed. Returns the reservation release, or null when the
+   * run must stay queued.
+   */
+  async function admitDirectClaimUnderLiveRunCap(run: typeof heartbeatRuns.$inferSelect) {
+    const noReservation = () => {};
+    const agent = await getAgent(run.agentId);
+    if (!agent || isLiveRunCapExemptAgent(agent)) return noReservation;
+    const cap = await resolveLiveRunCap();
+    if (!cap) return noReservation;
+    const [entry] = await listLiveRunCapCandidates(eq(heartbeatRuns.id, run.id));
+    const admission = await admitUnderLiveRunCap(
+      entry ?? { runId: run.id, agentId: run.agentId, runClass: "general", createdAtMs: run.createdAt.getTime() },
+      cap,
+    );
+    return admission.admitted ? admission.release : null;
+  }
+
+  /**
+   * Drives every agent's queued runs. Cap off: today's query and loop. Cap on:
+   * exempt agents first (they never wait on the cap), then counted agents in
+   * global admission order (class, then oldest) of their best queued run, so
+   * a freed slot reaches the run that has waited longest in the first class.
+   */
+  async function startQueuedRunsInAdmissionOrder(cutoff: Date | null) {
+    if (!(await resolveLiveRunCap())) {
+      const queuedRuns = await db
+        .select({ agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns)
+        .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
+        .where(
+          and(
+            eq(heartbeatRuns.status, "queued"),
+            eq(companies.status, "active"),
+            cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+          ),
+        );
+
+      const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
+      for (const agentId of agentIds) {
+        await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true });
+      }
+      return;
+    }
+    const candidates = await listLiveRunCapCandidates(and(
+      eq(heartbeatRuns.status, "queued"),
+      sql`exists (select 1 from ${companies} where ${companies.id} = ${heartbeatRuns.companyId} and ${companies.status} = 'active')`,
+      cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+    ));
+    const exemptAgentIds = candidates.filter((candidate) => candidate.exempt).map((candidate) => candidate.agentId);
+    const countedAgentIds = candidates
+      .filter((candidate) => !candidate.exempt)
+      .sort((left, right) => compareLiveRunCapPrecedence(left, right, Date.now()))
+      .map((candidate) => candidate.agentId);
+    for (const agentId of new Set([...exemptAgentIds, ...countedAgentIds])) {
+      await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true });
+    }
+  }
+
+  /**
+   * A counted run ending frees a slot that may belong to another agent's
+   * waiting run, not to the agent that just settled. When cap-waiters exist,
+   * run one single-flight pass over the queue in admission order instead of
+   * leaving them for the scheduler tick. Tracked so shutdown and tests drain it.
+   */
+  function scheduleLiveRunCapDrain() {
+    if (liveRunCapAdmission.waiterCount() === 0) return;
+    const drain = liveRunCapAdmission.scheduleDrain(async () => {
+      if ((await getSchedulingSuppression()).suppressed) return;
+      const cap = await resolveLiveRunCap();
+      if (!cap || liveRunCapAdmission.waiterCount() === 0) return;
+      const occupied = (await countLiveRunCapOccupancy()).total + liveRunCapAdmission.inFlight();
+      if (occupied >= cap.effectiveCap) return;
+      await startQueuedRunsInAdmissionOrder(await getWorktreeExecutionCutoff());
+    });
+    if (!drain) return;
+    const tracked = drain.catch((err) => {
+      logger.warn({ err }, "live-run cap drain failed; the scheduler tick retries");
+    });
+    activeRunExecutionPromises.add(tracked);
+    void tracked.finally(() => {
+      activeRunExecutionPromises.delete(tracked);
+    });
+  }
+
+  /**
+   * Applies a changed `liveRunCap` setting at once: drops the cached value and
+   * drives the queue, so raising the cap (or turning it off) starts waiting
+   * work without waiting for the tick. Lowering it starts nothing and touches
+   * no running run.
+   */
+  function applyLiveRunCapSettingChange() {
+    invalidateLiveRunCapSettingCache();
+    return redriveQueueForLiveRunCap();
+  }
+
+  /** Detached, tracked queue drive; used by setting changes and router raises. */
+  function redriveQueueForLiveRunCap() {
+    const drive = (async () => {
+      if ((await getSchedulingSuppression()).suppressed) return;
+      await startQueuedRunsInAdmissionOrder(await getWorktreeExecutionCutoff());
+    })().catch((err) => {
+      logger.warn({ err }, "live-run cap re-drive failed; the scheduler tick retries");
+    });
+    activeRunExecutionPromises.add(drive);
+    void drive.finally(() => {
+      activeRunExecutionPromises.delete(drive);
+    });
+    return drive;
+  }
+
+  /** Read-only counts for `GET /instance/live-run-cap`. */
+  async function getLiveRunCapStatus() {
+    const nowMs = Date.now();
+    const cap = await resolveLiveRunCap();
+    const router = listLiveRunCapSignals().find((signal) => signal.source === LIVE_RUN_CAP_ROUTER_SIGNAL_SOURCE);
+    const cutoff = await getWorktreeExecutionCutoff();
+    const queued = (
+      await listLiveRunCapCandidates(and(
+        eq(heartbeatRuns.status, "queued"),
+        sql`exists (select 1 from ${companies} where ${companies.id} = ${heartbeatRuns.companyId} and ${companies.status} = 'active')`,
+        cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+      ))
+    ).filter((candidate) => !candidate.exempt);
+    const waiterIds = new Set(liveRunCapAdmission.listWaiters().map((waiter) => waiter.runId));
+    const queuedByClass: Record<LiveRunCapClass, number> = { human_board: 0, review_recovery: 0, general: 0 };
+    for (const candidate of queued) queuedByClass[candidate.runClass] += 1;
+    return {
+      enabled: cap !== null,
+      setting: cap?.setting ?? null,
+      ceiling: LIVE_RUN_CAP_CEILING,
+      floor: LIVE_RUN_CAP_SIGNAL_FLOOR,
+      reserved: LIVE_RUN_CAP_RESERVED_SLOTS,
+      router: {
+        configured: isLiveRunCapRouterConfigured(),
+        cap: router?.cap ?? null,
+        fresh: router ? isFreshLiveRunCapSignal(router, nowMs) : false,
+        ageMs: router ? Math.max(0, nowMs - router.observedAtMs) : null,
+      },
+      effectiveCap: cap?.effectiveCap ?? null,
+      generalCap: cap?.generalCap ?? null,
+      liveRuns: (await countLiveRunCapOccupancy()).total,
+      admissionsInFlight: liveRunCapAdmission.inFlight(),
+      queuedRuns: queued.length,
+      queuedByClass,
+      waitingOnCap: cap ? queued.filter((candidate) => waiterIds.has(candidate.runId)).length : 0,
+    };
   }
 
   // A lapsed issue-less author whose hold the sweep already released must not
@@ -23800,22 +24474,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
     }
 
-    const queuedRuns = await db
-      .select({ agentId: heartbeatRuns.agentId })
-      .from(heartbeatRuns)
-      .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
-      .where(
-        and(
-          eq(heartbeatRuns.status, "queued"),
-          eq(companies.status, "active"),
-          cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
-        ),
-      );
-
-    const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
-    for (const agentId of agentIds) {
-      await startNextQueuedRunForAgent(agentId);
-    }
+    await startQueuedRunsInAdmissionOrder(cutoff);
   }
 
   async function recoverActiveSessionGoals() {
@@ -24179,15 +24838,27 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
   ) {
     const runtimeStateBefore = await ensureRuntimeState(agent);
     const usage = normalizedUsage ?? normalizeUsageTotals(result.usage);
-    const inputTokens = usage?.inputTokens ?? 0;
-    const outputTokens = usage?.outputTokens ?? 0;
-    const cachedInputTokens = usage?.cachedInputTokens ?? 0;
     const billingType = normalizeLedgerBillingType(result.billingType);
     const billedCostUsd = resolveCacheAdjustedCostUsd(result);
-    const additionalCostCents = normalizeBilledCostCents(
-      billedCostUsd,
-      billingType,
-    );
+    const rawCostCents = normalizeBilledCostCents(billedCostUsd, billingType);
+    // The runtime totals take the same storable values as the cost event, so
+    // an out-of-range counter cannot fail this update before the event is
+    // written. costs.createEvent bounds the raw values again and records the
+    // rejection on the event.
+    const rawCounters = {
+      inputTokens: usage?.inputTokens ?? 0,
+      cachedInputTokens: usage?.cachedInputTokens ?? 0,
+      outputTokens: usage?.outputTokens ?? 0,
+      costCents: rawCostCents,
+    };
+    const {
+      counters: {
+        inputTokens,
+        cachedInputTokens,
+        outputTokens,
+        costCents: additionalCostCents,
+      },
+    } = boundCostEventCounters(rawCounters);
     const hasTokenUsage =
       inputTokens > 0 || outputTokens > 0 || cachedInputTokens > 0;
     const costStatus = resolveLedgerCostStatus({
@@ -24237,10 +24908,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         billingType,
         costStatus,
         model: result.model ?? "unknown",
-        inputTokens,
-        cachedInputTokens,
-        outputTokens,
-        costCents: additionalCostCents,
+        ...rawCounters,
         occurredAt: new Date(),
       });
     }
@@ -24285,14 +24953,20 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
   }
 
-  async function startNextQueuedRunForAgent(agentId: string) {
+  async function startNextQueuedRunForAgent(
+    agentId: string,
+    startOptions: { fromAdmissionDrive?: boolean } = {},
+  ) {
     if ((await getSchedulingSuppression()).suppressed) return [];
     const cutoff = await getWorktreeExecutionCutoff();
     // Cancelled after the start lock is released: cancelRunInternal promotes the
     // agent's next queued run, which takes this same lock.
     const rejectedClaims: Array<{ run: typeof heartbeatRuns.$inferSelect; err: HttpError }> = [];
+    // SUP-24563: runs this evaluation leaves queued because of the global
+    // live-run cap. They replace the agent's cap-waiter entries when it ends.
+    const liveRunCapDeferred: LiveRunCapQueueEntry[] = [];
 
-    return withAgentStartLock(agentId, async () => {
+    return withAgentStartLock(agentId, () => liveRunCapAdmission.evaluateAgent(agentId, liveRunCapDeferred, async () => {
       const agent = await getAgent(agentId);
       if (!agent) return [];
       const invokability = await getAgentInvokability(agent);
@@ -24356,6 +25030,22 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         );
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
+      // SUP-24563: a counted agent admits through the global live-run cap; an
+      // external session (exempt) and a cap that is off take today's path.
+      const liveRunCap = isLiveRunCapExemptAgent(agent) ? null : await resolveLiveRunCap();
+      const liveRunCapEntries = liveRunCap
+        ? new Map(
+            (await listLiveRunCapCandidates(inArray(heartbeatRuns.id, queuedRuns.map((run) => run.id))))
+              .map((candidate) => [candidate.runId, candidate]),
+          )
+        : null;
+      const liveRunCapEntryFor = (run: typeof heartbeatRuns.$inferSelect): LiveRunCapQueueEntry =>
+        liveRunCapEntries?.get(run.id) ?? {
+          runId: run.id,
+          agentId: run.agentId,
+          runClass: "general",
+          createdAtMs: run.createdAt.getTime(),
+        };
       const prioritizedRuns = [...queuedRuns].sort((left, right) => {
         const leftIssueId = readNonEmptyString(
           parseObject(left.contextSnapshot).issueId,
@@ -24399,25 +25089,78 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         return left.createdAt.getTime() - right.createdAt.getTime();
       });
 
+      // Cap on: admission class first (human/board, then review/recovery, then
+      // general); the ranking above still orders runs inside a class.
+      const admissionOrder = liveRunCapEntries
+        ? [...prioritizedRuns].sort((left, right) =>
+            liveRunCapClassRank(liveRunCapEntryFor(left).runClass) -
+            liveRunCapClassRank(liveRunCapEntryFor(right).runClass))
+        : prioritizedRuns;
+
+      // Router run-cap start gate, for opted-in agents only (router-run-cap.ts).
+      // The reservation is held until the claimed runs are `running` in the
+      // database, so another agent's claim loop counts them either way.
+      const routerRunCapGate = isRouterRunCapOptedIn(agent.adapterConfig)
+        ? options.routerRunCapGate !== undefined
+          ? options.routerRunCapGate
+          : getRouterRunCapGate()
+        : null;
+      const routerRunCapAdmission = routerRunCapGate
+        ? await routerRunCapGate.admit({
+            agentId,
+            companyId: agent.companyId,
+            requested: Math.min(availableSlots, admissionOrder.length),
+          })
+        : null;
+      const startSlots = routerRunCapAdmission
+        ? Math.min(availableSlots, routerRunCapAdmission.granted)
+        : availableSlots;
+
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      for (const queuedRun of prioritizedRuns) {
-        if (claimedRuns.length >= availableSlots) break;
-        let claimed: typeof heartbeatRuns.$inferSelect | null;
-        try {
-          claimed = await claimQueuedRun(queuedRun, companyAgents);
-        } catch (err) {
-          if (isPermanentClaimRejection(err)) {
-            rejectedClaims.push({ run: queuedRun, err });
-            continue;
+      try {
+        for (const queuedRun of admissionOrder) {
+          if (claimedRuns.length >= startSlots) break;
+          // A cap-deferred run keeps its per-agent slot in line, so one agent
+          // never registers more cap-waiters than it could start.
+          if (claimedRuns.length + liveRunCapDeferred.length >= availableSlots) break;
+          let releaseLiveRunCapSlot: (() => void) | null = null;
+          if (liveRunCap) {
+            // Gate BEFORE the claim: a run that does not fit is never claimed,
+            // so it is never claimed-then-released; it simply stays queued.
+            const entry = liveRunCapEntryFor(queuedRun);
+            const admission = await admitUnderLiveRunCap(entry, liveRunCap);
+            if (!admission.admitted) {
+              // A decision that overran the lock deadline (a stuck read) leaves
+              // the run queued and out of line; stop this pass for the agent so
+              // one stuck read costs one deadline, not one per queued run.
+              if (admission.timedOut) break;
+              liveRunCapDeferred.push(entry);
+              continue;
+            }
+            releaseLiveRunCapSlot = admission.release;
           }
-          if (!isDeferrableClaimRejection(err)) throw err;
-          logger.warn(
-            { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
-            "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
-          );
-          continue;
+          let claimed: typeof heartbeatRuns.$inferSelect | null;
+          try {
+            claimed = await claimQueuedRun(queuedRun, companyAgents);
+          } catch (err) {
+            if (isPermanentClaimRejection(err)) {
+              rejectedClaims.push({ run: queuedRun, err });
+              continue;
+            }
+            if (!isDeferrableClaimRejection(err)) throw err;
+            logger.warn(
+              { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
+              "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
+            );
+            continue;
+          } finally {
+            // Claimed: the running row now counts. Not claimed: the slot frees.
+            releaseLiveRunCapSlot?.();
+          }
+          if (claimed) claimedRuns.push(claimed);
         }
-        if (claimed) claimedRuns.push(claimed);
+      } finally {
+        routerRunCapAdmission?.release();
       }
       if (claimedRuns.length === 0) return [];
 
@@ -24440,7 +25183,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         });
       }
       return claimedRuns;
-    }).finally(() => cancelRejectedQueuedRuns(rejectedClaims));
+    }))
+      .finally(() => cancelRejectedQueuedRuns(rejectedClaims))
+      .finally(() => {
+        // A counted run that just ended (settle, cancel and reap all land
+        // here) may free a slot owed to another agent's cap-waiter.
+        if (!startOptions.fromAdmissionDrive) scheduleLiveRunCapDrain();
+      });
   }
 
   // SUP-24238: when a run's executor settles, another agent's queued run on the
@@ -24612,7 +25361,16 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     if (run.status !== "queued" && run.status !== "running") return;
 
     if (run.status === "queued") {
-      const claimed = await claimQueuedRun(run);
+      // SUP-24563: every claim of a queued run passes the live-run cap, this
+      // one included. A run that does not fit is not claimed; it stays queued.
+      const releaseLiveRunCapSlot = await admitDirectClaimUnderLiveRunCap(run);
+      if (!releaseLiveRunCapSlot) return;
+      let claimed: typeof heartbeatRuns.$inferSelect | null;
+      try {
+        claimed = await claimQueuedRun(run);
+      } finally {
+        releaseLiveRunCapSlot();
+      }
       if (!claimed) {
         // claimQueuedRun can also leave the run queued when dependencies are unresolved.
         return;
@@ -30091,6 +30849,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               );
             }
           }
+          await raiseIssueRunBurstAlarmOnce(livenessRun);
           if (
             outcome === "succeeded" &&
             issueId &&
@@ -36860,6 +37619,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
     resumeQueuedRuns,
     expireStaleQueuedRuns,
+    // SUP-24563 global live-run cap.
+    getLiveRunCapStatus,
+    applyLiveRunCapSettingChange,
+    redriveQueueForLiveRunCap,
 
     scheduleBoundedRetry: async (
       runId: string,

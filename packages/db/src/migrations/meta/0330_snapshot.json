@@ -1,6 +1,6 @@
 {
-  "id": "411f58d7-3148-4f89-91fc-2783ade7db69",
-  "prevId": "f2e0e062-bf44-4dcf-8ad6-b0075e2f4321",
+  "id": "d37c26e9-1437-4241-ad76-bc2391a125ab",
+  "prevId": "411f58d7-3148-4f89-91fc-2783ade7db69",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -31058,6 +31058,158 @@
             "id"
           ],
           "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.issue_review_entry_receipts": {
+      "name": "issue_review_entry_receipts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "issue_id": {
+          "name": "issue_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "before_status_version": {
+          "name": "before_status_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "after_status_version": {
+          "name": "after_status_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ruling_revision_id": {
+          "name": "ruling_revision_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "artifact_revision_id": {
+          "name": "artifact_revision_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "evidence": {
+          "name": "evidence",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "captured_at": {
+          "name": "captured_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "recorded_at": {
+          "name": "recorded_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "issue_review_entry_receipts_first_entry_uq": {
+          "name": "issue_review_entry_receipts_first_entry_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "issue_review_entry_receipts_company_id_companies_id_fk": {
+          "name": "issue_review_entry_receipts_company_id_companies_id_fk",
+          "tableFrom": "issue_review_entry_receipts",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "issue_review_entry_receipts_ruling_revision_id_document_revisions_id_fk": {
+          "name": "issue_review_entry_receipts_ruling_revision_id_document_revisions_id_fk",
+          "tableFrom": "issue_review_entry_receipts",
+          "tableTo": "document_revisions",
+          "columnsFrom": [
+            "ruling_revision_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "issue_review_entry_receipts_artifact_revision_id_document_revisions_id_fk": {
+          "name": "issue_review_entry_receipts_artifact_revision_id_document_revisions_id_fk",
+          "tableFrom": "issue_review_entry_receipts",
+          "tableTo": "document_revisions",
+          "columnsFrom": [
+            "artifact_revision_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "issue_review_entry_receipts_company_issue_fk": {
+          "name": "issue_review_entry_receipts_company_issue_fk",
+          "tableFrom": "issue_review_entry_receipts",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "company_id",
+            "issue_id"
+          ],
+          "columnsTo": [
+            "company_id",
+            "id"
+          ],
+          "onDelete": "no action",
           "onUpdate": "no action"
         }
       },

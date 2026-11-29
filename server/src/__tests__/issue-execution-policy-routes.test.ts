@@ -338,6 +338,11 @@ const HANDOFF_AGENT_ROWS = [{
   // Also used for closing-run attribution by the real done-tier guard.
   startedAt: new Date("2026-11-04T09:00:00Z"),
   createdAt: new Date("2026-11-04T08:58:00Z"),
+}, {
+  // The live, marker-carrying canonical Wiki Maintainer the resolver requires.
+  id: "33333333-3333-4333-8333-333333333333",
+  status: "idle",
+  metadata: { pluginManagedAgent: { pluginKey: "paperclipai.plugin-llm-wiki", agentKey: "wiki-maintainer" } },
 }];
 
 // SUP-17410: ids that exercise the agent-reference guard. PHANTOM is the live
@@ -5621,8 +5626,10 @@ describe("issue execution policy routes", () => {
       expect(res.body.code).toBe("approval_final_delivery_preflight_stale");
       // SUP-23801 reconciliation: the fold transactional path takes two extra
       // locked reads (stage-decision lock and snapshot revalidation) before the
-      // final delivery preflight detects the replacement run.
-      expect(mockIssueService.getByIdForUpdate).toHaveBeenCalledTimes(5);
+      // final delivery preflight detects the replacement run. The assignee
+      // write adds one more: the execution-policy seat rules are re-judged
+      // against the locked row.
+      expect(mockIssueService.getByIdForUpdate).toHaveBeenCalledTimes(6);
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
     });

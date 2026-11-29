@@ -15,6 +15,7 @@ import {
   parseOpenCodeJsonl,
   type OpenCodeServeTurnOutcome,
 } from "./parse.js";
+import { backfillOpenCodeUsageRecordPart, parseOpenCodeSessionTotals } from "./session-usage.js";
 import {
   OPENCODE_MCP_QUIESCENCE_MS,
   OPENCODE_MCP_READY_DEADLINE_MS,
@@ -37,6 +38,8 @@ import {
  */
 
 const SERVE_START_TIMEOUT_MS = 30_000;
+// Bounds the post-turn session read that backs a complete usage record.
+const FINAL_USAGE_READ_TIMEOUT_MS = 5_000;
 const SERVER_USERNAME = "opencode";
 // The text `opencode run` gives the model when it auto-rejects a permission request.
 const PERMISSION_REJECT_MESSAGE =
@@ -304,6 +307,74 @@ export async function runOpenCodeServeProcess(input: OpenCodeServeInput): Promis
     }
   };
 
+  // Emit one session-usage reading as a synthetic stdout line (see
+  // session-usage.ts). A payload without complete counters emits nothing.
+  const emitSessionUsage = async (sessionId: string, text: string) => {
+    const totals = parseOpenCodeSessionTotals(text);
+    if (!totals) return;
+    await emit(
+      "stdout",
+      `${redact(JSON.stringify({
+        type: "session_usage_final",
+        sessionID: sessionId,
+        part: { type: "session-usage", usage: totals.usage, costUsd: totals.costUsd },
+      }))}\n`,
+    );
+  };
+
+  // Read the session once more after the turn ends: its cumulative totals are
+  // the final record that lets the run's usage count as complete even when the
+  // last `session.usage.updated` event was partial. Best effort and bounded;
+  // without it the run keeps its event and step evidence, flagged incomplete.
+  const emitFinalSessionUsage = async (sessionId: string) => {
+    const limit = timeout(FINAL_USAGE_READ_TIMEOUT_MS);
+    try {
+      const reading = await Promise.race([request(`/api/session/${encodeURIComponent(sessionId)}`), limit.promise]);
+      if (reading === "timeout" || reading.status !== 200) return;
+      await emitSessionUsage(sessionId, reading.text);
+    } catch {
+      // The run keeps the usage evidence it already has.
+    } finally {
+      limit.cancel();
+    }
+  };
+
+  // Read back every step this run started whose usage record never reached
+  // the stream (upstream anomalyco/opencode#53207) or refused a counter: the
+  // step's assistant message carries its tokens and cost. Then mark the run's
+  // records closed, so its usage counts as complete when no step is left
+  // without a record. Each read is best effort and bounded; a step that cannot
+  // be read, or whose message carries no valid token counter, keeps what it
+  // has. A read-back record carries only the message's valid fields and names
+  // the refused ones, so merging it never replaces a valid value.
+  const emitUnrecordedStepUsage = async (sessionId: string) => {
+    for (const messageId of [...eventState.unrecordedSteps]) {
+      const limit = timeout(FINAL_USAGE_READ_TIMEOUT_MS);
+      try {
+        const reading = await Promise.race([
+          request(`/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`),
+          limit.promise,
+        ]);
+        if (reading === "timeout" || reading.status !== 200) continue;
+        const backfill = backfillOpenCodeUsageRecordPart(parseObject(safeJson(reading.text)).data);
+        if (!backfill) continue;
+        await emit(
+          "stdout",
+          `${redact(JSON.stringify({
+            type: "usage_record",
+            sessionID: sessionId,
+            part: { type: "usage-record", source: "message_record", messageID: messageId, ...backfill },
+          }))}\n`,
+        );
+      } catch {
+        // The step stays named as unrecorded.
+      } finally {
+        limit.cancel();
+      }
+    }
+    await emit("stdout", `${JSON.stringify({ type: "usage_records_closed", sessionID: sessionId })}\n`);
+  };
+
   const finish = async (exitCodeOnTurnEnd: number): Promise<RunProcessResult> => {
     abort.abort();
     const running = runningProcesses.get(input.runId);
@@ -423,6 +494,10 @@ export async function runOpenCodeServeProcess(input: OpenCodeServeInput): Promis
     // (wall-clock timeout, external cancel, crash) and the stream closes.
     await Promise.race([turnDone.promise, serverExited, pumpEnded]);
     exitCodeOnTurnEnd = outcome === "succeeded" ? 0 : 1;
+    if (outcome !== null) {
+      await emitFinalSessionUsage(sessionId);
+      await emitUnrecordedStepUsage(sessionId);
+    }
   } catch (error) {
     failure = redact(error instanceof Error ? error.message : String(error));
     await reportFailure(failure);
