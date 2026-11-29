@@ -163,6 +163,7 @@ import {
   type TeamsFileTransferOptions,
 } from "./chat-teams-file-transfers.js";
 import { projectTeamsFilePublication } from "./chat-teams-file-publication.js";
+import { lockPublicationEndpointThenConversation } from "./chat-publication-lock-order.js";
 import type { TeamsFileConsentEvent } from "./chat-teams-file-consent.js";
 import {
   chatFileTransferResolutionActions,
@@ -29608,6 +29609,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               );
           }
           if (action === "mark_delivered") {
+            await lockPublicationEndpointThenConversation(
+              tx,
+              publication,
+              "key share",
+            );
             await tx
               .update(chatEndpoints)
               .set({ lastPublicationAt: now, updatedAt: now })
@@ -32913,6 +32919,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         )
         .for("update")
         .then((rows) => rows[0] ?? null);
+      await lockPublicationEndpointThenConversation(
+        tx,
+        {
+          endpointId: callback.endpointId,
+          conversationId: binding.conversationId,
+        },
+        "update",
+      );
       const endpoint = await runtimeCallbackEndpoint(
         tx,
         callback.endpointId,
@@ -33148,6 +33162,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           )
           .for("update")
           .then((rows) => rows[0] ?? null);
+        await lockPublicationEndpointThenConversation(
+          tx,
+          { endpointId: input.endpoint.id, conversationId: input.conversation.id },
+          "update",
+        );
         const endpoint = await runtimeCallbackEndpoint(
           tx,
           input.endpoint.id,
@@ -33926,6 +33945,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       ) {
         return null;
       }
+      await lockPublicationEndpointThenConversation(
+        tx,
+        input.publication,
+        "update",
+      );
       const endpoint = await runtimeCallbackEndpoint(
         tx,
         input.publication.endpointId,
@@ -35512,6 +35536,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           );
       }
 
+      if (
+        (runtimeContext &&
+          (disposition.kind === "endpoint_attention" ||
+            disposition.kind === "resource_unavailable")) ||
+        attachmentFailureRuntimeContext
+      )
+        await lockPublicationEndpointThenConversation(
+          tx,
+          publication,
+          "no key update",
+        );
       const currentEndpoint =
         runtimeContext &&
         (disposition.kind === "endpoint_attention" ||
@@ -37703,18 +37738,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               const receiptRemovalActionIds: string[] = [];
               await db.transaction(async (tx) => {
                 await credentialLease.assertOwned(tx);
-                // Lock order: endpoint before conversation. The message-link
-                // insert below takes a foreign-key share lock on the
-                // conversation, and inbound-wakeup authorization locks the
-                // endpoint and then the conversation. Updating the endpoint
-                // only after that insert inverts the order, and Postgres
-                // aborts this post-acceptance commit as a deadlock, which
-                // records a delivered message as delivery_unknown.
-                await tx
-                  .select({ id: chatEndpoints.id })
-                  .from(chatEndpoints)
-                  .where(eq(chatEndpoints.id, authorizationClaim.endpoint.id))
-                  .for("no key update");
                 const committedAt = new Date();
                 const [completedPublication] = await tx
                   .update(chatPublications)
@@ -37739,6 +37762,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                     "Chat publication ownership changed before commit",
                   );
                 }
+                // The link insert below takes a foreign-key share lock on
+                // the conversation; take the endpoint first, as Stop,
+                // inbound-wakeup authorization, and the other publication
+                // writers do.
+                await lockPublicationEndpointThenConversation(
+                  tx,
+                  publication,
+                  "key share",
+                );
                 if (telegramDraft) {
                   const completedDraft = await tx
                     .update(chatActions)

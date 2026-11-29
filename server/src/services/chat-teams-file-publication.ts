@@ -15,6 +15,7 @@ import {
 } from "@paperclipai/db";
 import { projectChatFileTransfer } from "./chat-publication-batches.js";
 import type { TeamsFileTransferSummary } from "./chat-teams-file-transfers.js";
+import { lockPublicationEndpointThenConversation } from "./chat-publication-lock-order.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const opaque = z
@@ -170,6 +171,7 @@ export async function projectTeamsFilePublication(
   };
   if (JSON.stringify(summarySchema.parse(expected)) !== JSON.stringify(s))
     fail();
+  await lockPublicationEndpointThenConversation(tx, s, "update");
   const endpoint = await tx
     .select({ id: chatEndpoints.id, provider: chatEndpoints.provider })
     .from(chatEndpoints)
