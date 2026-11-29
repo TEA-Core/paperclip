@@ -23,9 +23,9 @@
  *   it skips the gate for that start (fail-open, logged) and the poll reports
  *   no running count. Until the overrunning count settles, later admissions
  *   skip the gate at once instead of stacking queries on a stuck database. A
- *   count that has not settled after 3 count timeouts is abandoned and the next
- *   admission counts afresh, so a query that never settles cannot keep the
- *   gate off. The skip warning is spaced per agent like the hold log.
+ *   count still unsettled 3 count timeouts after it timed out (6 s, so 8 s
+ *   after it started) is abandoned, and the next admission or poll counts
+ *   afresh, so a query that never settles cannot keep the gate off. The skip warning is spaced per agent like the hold log.
  *
  * State is a process singleton: `heartbeatService(db)` is constructed many
  * times across routes and services, and they must share one poller and one
@@ -47,7 +47,7 @@ export const ROUTER_RUN_CAP_POLL_INTERVAL_MS = 15_000;
 export const ROUTER_RUN_CAP_FETCH_TIMEOUT_MS = 3_000;
 /** Bound on one gated running count; a count that overruns it skips the gate (fail-open). */
 export const ROUTER_RUN_CAP_COUNT_TIMEOUT_MS = 2_000;
-/** Count timeouts after which an unsettled count is abandoned and the gate counts afresh. */
+/** Count timeouts, measured from when a count timed out, after which it is abandoned and the gate counts afresh. */
 export const ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS = 3;
 /** An observation older than this is stale. */
 export const ROUTER_RUN_CAP_STALE_AFTER_MS = 3 * 60_000;
