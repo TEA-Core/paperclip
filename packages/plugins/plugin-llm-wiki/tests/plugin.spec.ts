@@ -4061,8 +4061,68 @@ Duplicate headings receive stable suffixes.
           newBytes: Buffer.byteLength(replacement.trimEnd()),
           previousEntries: 382,
           newEntries: 1,
+          windowBaselineBytes: Buffer.byteLength(original),
         },
+        contentBytes: Buffer.byteLength(replacement.trimEnd()),
       });
+    });
+
+    it("measures the shrink in UTF-8 bytes, not string length", async () => {
+      const path = "wiki/concepts/multibyte.md";
+      // 2000 chars = 6000 bytes. A .length measure sees 2000 (< the 4096 minimum) and would never refuse.
+      const original = "€".repeat(2000);
+      const { harness, files } = await setupFiles({ [path]: original });
+      // 1200 chars = 3600 bytes = 60% retained: allowed.
+      await expect(
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "€".repeat(1200) }),
+      ).resolves.toBeTruthy();
+      // 966 chars = 2898 bytes < 50% of 6000 bytes.
+      const second = await setupFiles({ [path]: original });
+      await expect(
+        second.harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "€".repeat(966) }),
+      ).rejects.toThrow("6000 to 2898 bytes");
+      expect(second.files.get(path)).toBe(original);
+      expect(files.get(path)).toBe("€".repeat(1200));
+    });
+
+    it("pins the exact-half boundary: exactly 50% is allowed, one byte less is refused", async () => {
+      const path = "wiki/concepts/boundary.md";
+      const original = "a".repeat(8192);
+      const atHalf = await setupFiles({ [path]: original });
+      await expect(
+        atHalf.harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(4096) }),
+      ).resolves.toBeTruthy();
+      const belowHalf = await setupFiles({ [path]: original });
+      await expect(
+        belowHalf.harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(4095) }),
+      ).rejects.toThrow(`Refusing to shrink ${path}`);
+    });
+
+    it("refuses sequential shrinks that are each under the per-write limit, until allowShrink resets the window", async () => {
+      const path = "wiki/concepts/sequential.md";
+      const original = "a".repeat(20_000);
+      const { harness, files } = await setupFiles({ [path]: original });
+      // Emulate the persisted revision rows the guard reads back.
+      const revisions: Array<{ metadata: string }> = [{ metadata: JSON.stringify({ contentBytes: 20_000 }) }];
+      const originalExecute = harness.ctx.db.execute.bind(harness.ctx.db);
+      harness.ctx.db.execute = async (sql: string, params?: unknown[]) => {
+        if (sql.includes("INSERT INTO") && sql.includes("wiki_page_revisions")) {
+          revisions.unshift({ metadata: params![8] as string });
+        }
+        return originalExecute(sql, params);
+      };
+      harness.ctx.db.query = async <T = Record<string, unknown>>(sql: string) => {
+        return (sql.includes("wiki_page_revisions") ? revisions : []) as T[];
+      };
+      const write = (contents: string, allowShrink?: boolean) =>
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents, allowShrink });
+
+      await write("a".repeat(12_000)); // -40%: allowed
+      await expect(write("a".repeat(7200))).rejects.toThrow(/24h/); // -40% again: 36% of the original
+      expect(files.get(path)).toBe("a".repeat(12_000));
+      await expect(write("a".repeat(7200), true)).resolves.toBeTruthy();
+      // The deliberate override resets the baseline: 4000 is 55% of 7200 (but 20% of 20000).
+      await expect(write("a".repeat(4000))).resolves.toBeTruthy();
     });
 
     it("does not treat a non-boolean allowShrink as an opt-in", async () => {
