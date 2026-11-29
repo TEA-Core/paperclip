@@ -5000,6 +5000,107 @@ describe("evaluateDoneTransitionGuard", () => {
           expect(mockVerifyBoardLandingProof).toHaveBeenCalled();
         });
       });
+
+      // SUP-25735: the foreign-branch block's unmeasured-probe handling against a live
+      // merged linked PR, executed end to end through the guard.
+      describe("unmeasured probes against a live merged linked PR", () => {
+        const probes = (status: string | Error, attributionReadable = true) => {
+          mockExecFile.mockImplementation(
+            (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+              if (args.includes("show-ref")) cb(null, `${branchHead}\n`);
+              else if (answerSnapshotStatusCall(args, cb)) return;
+              else if (args.includes("status")) status instanceof Error ? cb(status, "") : cb(null, status);
+              else if (args.includes("--grep") && !attributionReadable) cb(new Error("git log failed"), "");
+              else cb(null, args.includes("--grep") ? "0" : "5");
+            },
+          );
+        };
+        // The legacy probes refuse to run while the server inherits GIT_OBJECT_DIRECTORY
+        // (unverified). The attribution probe runs before the merged-PR search and the
+        // status probe after it, so the search flips the variable to pick which one is
+        // unverified.
+        const closeWithUnverified = async (probe: "attribution" | "status", searchStatus = 200) => {
+          const saved = process.env.GIT_OBJECT_DIRECTORY;
+          if (probe === "attribution") process.env.GIT_OBJECT_DIRECTORY = "/elsewhere/objects";
+          else delete process.env.GIT_OBJECT_DIRECTORY;
+          ghFetchMock.mockImplementation(async (url: string) => {
+            if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+            if (url.includes("/search/issues")) {
+              if (probe === "attribution") delete process.env.GIT_OBJECT_DIRECTORY;
+              else process.env.GIT_OBJECT_DIRECTORY = "/elsewhere/objects";
+              return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: searchStatus });
+            }
+            return new Response(JSON.stringify({}), { status: 404 });
+          });
+          try {
+            return await evaluateDoneTransitionGuard(mockDb, issue, null);
+          } finally {
+            if (saved === undefined) delete process.env.GIT_OBJECT_DIRECTORY;
+            else process.env.GIT_OBJECT_DIRECTORY = saved;
+          }
+        };
+
+        it("allows an unmeasured attribution when a live merged linked PR proves the delivery", async () => {
+          probes("");
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockResolvedValue(verified);
+          const result = await closeWithUnverified("attribution");
+          expect(result.allowed).toBe(true);
+          expect(result.landingVerified).toBe(true);
+          expect(result.skipReason).toContain("squash_merged_linked_pr:1255");
+          expect(result.skipReason ?? "").not.toContain("legacy_worktree_probe_unverified");
+        });
+
+        it("refuses the same unmeasured attribution when no live merged linked PR exists", async () => {
+          probes("");
+          const result = await closeWithUnverified("attribution");
+          expect(result.allowed).toBe(false);
+          expect(result.mechanism).toBe("delivery");
+          expect(result.reason).toContain("attribution probe");
+          expect(result.skipReason).toContain("legacy_worktree_probe_unverified:attribution");
+          expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
+        });
+
+        it("refuses with its own reason when the status probe is unverified and the merged-PR probe is unmeasured", async () => {
+          probes("");
+          const result = await closeWithUnverified("status", 502);
+          expect(result.allowed).toBe(false);
+          expect(result.mechanism).toBe("delivery");
+          expect(result.reason).toContain("worktree status probe");
+          expect(result.reason).not.toContain("uncommitted work that was never delivered");
+          expect(result.skipReason).toContain("legacy_worktree_probe_unverified:status");
+          expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
+        });
+
+        it("refuses with its own reason when the status probe is unverified even beside a live merged linked PR", async () => {
+          probes("");
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockResolvedValue(verified);
+          const result = await closeWithUnverified("status");
+          expect(result.allowed).toBe(false);
+          expect(result.landingVerified).toBeUndefined();
+          expect(result.reason).toContain("worktree status probe");
+          expect(result.skipReason).toContain("legacy_worktree_probe_unverified:status");
+        });
+
+        it("counts an unreadable worktree status as dirty when the attribution is unmeasured and no live proof exists", async () => {
+          probes(new Error("git status failed"), false);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(false);
+          expect(result.mechanism).toBe("delivery");
+          expect(result.reason).toContain("uncommitted work that was never delivered");
+          expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:attribution");
+        });
+
+        it("does not count an unreadable worktree status as dirty once a live merged linked PR proves the delivery", async () => {
+          probes(new Error("git status failed"), false);
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockResolvedValue(verified);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(true);
+          expect(result.skipReason).toContain("foreign_workspace_branch_status_probe_failed");
+        });
+      });
     });
 
     it("runs no identifier-attribution probes when the branch references the issue identifier (common path byte-identical)", async () => {
