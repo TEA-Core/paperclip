@@ -151,6 +151,7 @@ import {
 import { initializeCloudRuntimeIdentity } from "./services/cloud-runtime-identity.js";
 import { systemdNotify } from "./services/systemd-notify.js";
 import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { startRouterRunCapGate } from "./services/router-run-cap.js";
 import {
   createEmbeddedPostgresSupervisor,
   type EmbeddedPostgresSupervisor,
@@ -921,6 +922,9 @@ async function startServerWithDatabaseTeardown(
       databaseBackupInFlight = false;
     }
   };
+  // Every heartbeat service instance in this process reads the one gate; it
+  // stays off unless PAPERCLIP_ROUTER_RUNCAP_MODE is shadow or enforce.
+  startRouterRunCapGate(db);
   const pluginWorkerManager = createPluginWorkerManager();
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
