@@ -42,6 +42,10 @@ const stepTokens = () =>
 // a model call recorded on the compaction, not on a step.
 const compactionTokens = () => (process.env.FAKE_COMPACTION_TOKENS ? JSON.parse(process.env.FAKE_COMPACTION_TOKENS) : null);
 const compactionCost = () => Number(process.env.FAKE_COMPACTION_COST ?? "0");
+// FAKE_COMPACTION_FAILED_COST makes the turn's compaction of the prompt's
+// input message (msg_1) fail after spending that cost, its event carrying no
+// token counters.
+const failedCompactionCost = () => (process.env.FAKE_COMPACTION_FAILED_COST ? Number(process.env.FAKE_COMPACTION_FAILED_COST) : null);
 // FAKE_SESSION_LEDGER names a directory that fake servers resuming one session
 // share, the way real servers share one database: each writes its own turn's
 // usage there, and the session's cumulative usage is the prior usage plus
@@ -134,9 +138,13 @@ const server = http.createServer(async (req, res) => {
     // tokens and cost of the step it was created for.
     const messageRead = /^\/message\/([^/]+)$/.exec(rest ?? "");
     if (messageRead && req.method === "GET") {
-      return prompted.has(id) && messageRead[1] === assistantMessageId
-        ? json(200, { data: { id: assistantMessageId, type: "assistant", tokens: stepTokens(), cost: turnCost() } })
-        : json(404, { _tag: "MessageNotFoundError", message: `Message not found: ${messageRead[1]}` });
+      if (!prompted.has(id)) return json(404, { _tag: "MessageNotFoundError", message: `Message not found: ${messageRead[1]}` });
+      if (messageRead[1] === assistantMessageId) {
+        return json(200, { data: { id: assistantMessageId, type: "assistant", tokens: stepTokens(), cost: turnCost() } });
+      }
+      // The prompt's own user message carries no usage.
+      if (messageRead[1] === "msg_1") return json(200, { data: { id: "msg_1", type: "user", text: "prompt" } });
+      return json(404, { _tag: "MessageNotFoundError", message: `Message not found: ${messageRead[1]}` });
     }
     const permissionReply = /^\/permission\/([^/]+)\/reply$/.exec(rest ?? "");
     if (permissionReply && req.method === "POST") {
@@ -213,17 +221,28 @@ const server = http.createServer(async (req, res) => {
         push("session.execution.started", { sessionID: id });
         await waitForPeers();
         push("session.step.started", base);
-        push("session.text.ended", { ...base, ordinal: 0, text: `fake reply${leakToken ? ` ${password} ${leakToken}` : ""}${"x".repeat(Number(process.env.FAKE_BIG_TEXT_BYTES ?? 0))}` });
+        // FAKE_NO_TEXT ends the turn without agent output.
+        if (process.env.FAKE_NO_TEXT !== "1") {
+          push("session.text.ended", { ...base, ordinal: 0, text: `fake reply${leakToken ? ` ${password} ${leakToken}` : ""}${"x".repeat(Number(process.env.FAKE_BIG_TEXT_BYTES ?? 0))}` });
+        }
         // Partial cumulative usage mid-turn, then the full total after the
         // step: the parser must keep the last event, not sum them.
         usageEvent(id, { input: 2, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, priorCost(id));
         const step = stepTokens();
         // FAKE_DROP_STEP_ENDED loses the step's event from the stream; the
         // usage is still recorded on the session and on the step's message.
+        // FAKE_STEP_ENDED_TOKENS replaces the counters on the step's event
+        // only; its message keeps the real ones.
         if (process.env.FAKE_DROP_STEP_ENDED !== "1") {
-          push("session.step.ended", { ...base, finish: "stop", tokens: step, cost: turnCost() });
+          const ended = process.env.FAKE_STEP_ENDED_TOKENS ? JSON.parse(process.env.FAKE_STEP_ENDED_TOKENS) : step;
+          push("session.step.ended", { ...base, finish: "stop", tokens: ended, cost: turnCost() });
         }
         usageEvent(id, step, priorCost(id) + turnCost());
+        const failedCompaction = failedCompactionCost();
+        if (failedCompaction !== null) {
+          push("session.compaction.started", { sessionID: id, reason: "manual", inputID: "msg_1" });
+          push("session.compaction.failed", { sessionID: id, reason: "manual", inputID: "msg_1", error: { type: "compaction.failed" }, cost: failedCompaction });
+        }
         const compaction = compactionTokens();
         if (compaction) {
           push("session.compaction.started", { sessionID: id, reason: "auto" });

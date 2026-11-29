@@ -329,6 +329,15 @@ function serveToolErrorText(data: Record<string, unknown>): string {
 }
 
 /**
+ * A step's record closes it only when every counter it carries is valid. A
+ * step whose record refused a counter stays unrecorded, so the transport reads
+ * its message back and that record replaces this one.
+ */
+function closeStepIfRecorded(state: OpenCodeServeEventState, messageID: string, data: Record<string, unknown>) {
+  if (readOpenCodeStepUsage(data, messageID).issues.length === 0) state.unrecordedSteps.delete(messageID);
+}
+
+/**
  * Map one `GET /api/event` envelope from an OpenCode V2 server (`{ type, data }`)
  * onto the JSONL lines `opencode run --format json` prints, so the one parser
  * (`parseOpenCodeJsonl`) and every consumer of the run stdout keep a single
@@ -401,7 +410,7 @@ export function mapOpenCodeServeEvent(
       };
     }
     case "session.step.ended":
-      state.unrecordedSteps.delete(messageID);
+      closeStepIfRecorded(state, messageID, data);
       return {
         lines: [line({
           type: "step_finish",
@@ -421,7 +430,7 @@ export function mapOpenCodeServeEvent(
       // A failed step can still carry what it spent. Without counters the
       // step stays unrecorded, so the transport reads its message back.
       if (data.tokens === undefined) return none;
-      state.unrecordedSteps.delete(messageID);
+      closeStepIfRecorded(state, messageID, data);
       return {
         lines: [line({
           type: "usage_record",
@@ -432,10 +441,15 @@ export function mapOpenCodeServeEvent(
     case "session.compaction.ended":
     case "session.compaction.failed": {
       // A compaction's model calls are recorded on the compaction, not on a
-      // step. Without counters it made no model call that was recorded.
-      if (data.tokens === undefined) return none;
+      // step. Without counters or a cost it made no model call that was
+      // recorded. A cost without counters (or a refused counter) is a call
+      // whose record is incomplete: it is charged what it carries and stays
+      // unrecorded, so the transport tries to read it back and the run's
+      // usage is never a complete zero.
+      if (data.tokens === undefined && data.cost === undefined) return none;
       state.compactions += 1;
       const key = asString(data.inputID, "") || `compaction #${state.compactions}`;
+      if (readOpenCodeStepUsage(data, key).issues.length > 0) state.unrecordedSteps.add(key);
       return {
         lines: [line({
           type: "usage_record",

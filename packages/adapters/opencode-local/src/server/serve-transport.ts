@@ -340,11 +340,11 @@ export async function runOpenCodeServeProcess(input: OpenCodeServeInput): Promis
   };
 
   // Read back every step this run started whose usage record never reached
-  // the stream (upstream anomalyco/opencode#53207): the step's assistant
-  // message carries its tokens and cost. Then mark the run's records closed,
-  // so its usage counts as complete when no step is left without a record.
-  // Each read is best effort and bounded; a step that cannot be read stays
-  // named as unrecorded.
+  // the stream (upstream anomalyco/opencode#53207) or refused a counter: the
+  // step's assistant message carries its tokens and cost. Then mark the run's
+  // records closed, so its usage counts as complete when no step is left
+  // without a record. Each read is best effort and bounded; a step that cannot
+  // be read, or whose message carries no token counters, keeps what it has.
   const emitUnrecordedStepUsage = async (sessionId: string) => {
     for (const messageId of [...eventState.unrecordedSteps]) {
       const limit = timeout(FINAL_USAGE_READ_TIMEOUT_MS);
@@ -355,6 +355,7 @@ export async function runOpenCodeServeProcess(input: OpenCodeServeInput): Promis
         ]);
         if (reading === "timeout" || reading.status !== 200) continue;
         const message = parseObject(parseObject(safeJson(reading.text)).data);
+        if (message.tokens === undefined) continue;
         await emit(
           "stdout",
           `${redact(JSON.stringify({

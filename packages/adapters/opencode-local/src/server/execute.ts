@@ -70,6 +70,7 @@ import {
   parseOpenCodeJsonl,
 } from "./parse.js";
 import {
+  addOpenCodeRunUsage,
   reconcileOpenCodeRunUsage,
   type OpenCodeRunUsageReconciliation,
 } from "./session-usage.js";
@@ -1884,6 +1885,28 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
     };
 
+    // A transient retry replaces an attempt that may already have spent model
+    // calls. Each attempt is charged only its own calls, so carrying the
+    // earlier attempts' usage into the attempt that reports the run bills
+    // every call exactly once. Everything else is the later attempt's.
+    type OpenCodeAttempt = Awaited<ReturnType<typeof runAttempt>>;
+    const withEarlierAttemptUsage = (earlier: OpenCodeAttempt, later: OpenCodeAttempt): OpenCodeAttempt => ({
+      ...later,
+      parsed: {
+        ...later.parsed,
+        usage: {
+          inputTokens: earlier.parsed.usage.inputTokens + later.parsed.usage.inputTokens,
+          cachedInputTokens: earlier.parsed.usage.cachedInputTokens + later.parsed.usage.cachedInputTokens,
+          outputTokens: earlier.parsed.usage.outputTokens + later.parsed.usage.outputTokens,
+        },
+        costUsd: earlier.parsed.costUsd + later.parsed.costUsd,
+      },
+      usageReconciliation:
+        earlier.usageReconciliation && later.usageReconciliation
+          ? addOpenCodeRunUsage(earlier.usageReconciliation, later.usageReconciliation)
+          : later.usageReconciliation,
+    });
+
     try {
       const initial = await runAttempt(sessionId);
       const initialGuardResult = await databaseGuardResult(initial);
@@ -1919,7 +1942,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             "stdout",
             `[paperclip] transient opencode statement error, retry ${attemptIndex + 1}/2 after ${delay}ms: ${firstNonEmptyLine(attempt.rawStderr)}\n`,
           );
-          const retry = await runAttempt(sessionId);
+          const retry = withEarlierAttemptUsage(attempt, await runAttempt(sessionId));
           const retryGuardResult = await databaseGuardResult(retry);
           if (retryGuardResult) return retryGuardResult;
           const retryFailed =

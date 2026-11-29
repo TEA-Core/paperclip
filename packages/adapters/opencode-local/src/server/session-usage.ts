@@ -256,39 +256,39 @@ export type OpenCodeStepUsageReading = {
  * message record carrying `tokens` and `cost`. A counter that is present
  * but not a non-negative safe integer (a cost that is not a non-negative
  * number) is refused and named in `issues`, never clamped or floored into the
- * total. Cache writes count as input, matching the session totals.
+ * total. Cache writes count as input, matching the session totals. A record
+ * without token counters is flagged but keeps the cost it carries.
  */
 export function readOpenCodeStepUsage(part: unknown, label: string): OpenCodeStepUsageReading {
   const record = asRecord(part) ?? {};
   const tokens = asRecord(record.tokens);
   const issues: string[] = [];
   const usage: OpenCodeSessionUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-  if (!tokens) {
-    issues.push(`${label}: no token counters`);
-    return { usage, costUsd: 0, issues };
+  if (!tokens) issues.push(`${label}: no token counters`);
+  else {
+    const cache = readCacheRecord(tokens.cache);
+    if (!cache) issues.push(`${label}: tokens.cache refused (${JSON.stringify(tokens.cache) ?? String(tokens.cache)})`);
+    const read = (name: string, value: unknown, required: boolean): number => {
+      if (value === undefined || value === null) {
+        if (required) issues.push(`${label}: ${name} missing`);
+        return 0;
+      }
+      const parsed = asNonNegativeInteger(value);
+      if (parsed === null) {
+        issues.push(`${label}: ${name} refused (${JSON.stringify(value) ?? String(value)})`);
+        return 0;
+      }
+      return parsed;
+    };
+    const input = read("tokens.input", tokens.input, true);
+    const output = read("tokens.output", tokens.output, true);
+    const reasoning = read("tokens.reasoning", tokens.reasoning, false);
+    const cacheRead = read("tokens.cache.read", cache?.read, false);
+    const cacheWrite = read("tokens.cache.write", cache?.write, false);
+    usage.inputTokens = input + cacheWrite;
+    usage.cachedInputTokens = cacheRead;
+    usage.outputTokens = output + reasoning;
   }
-  const cache = readCacheRecord(tokens.cache);
-  if (!cache) issues.push(`${label}: tokens.cache refused (${JSON.stringify(tokens.cache) ?? String(tokens.cache)})`);
-  const read = (name: string, value: unknown, required: boolean): number => {
-    if (value === undefined || value === null) {
-      if (required) issues.push(`${label}: ${name} missing`);
-      return 0;
-    }
-    const parsed = asNonNegativeInteger(value);
-    if (parsed === null) {
-      issues.push(`${label}: ${name} refused (${JSON.stringify(value) ?? String(value)})`);
-      return 0;
-    }
-    return parsed;
-  };
-  const input = read("tokens.input", tokens.input, true);
-  const output = read("tokens.output", tokens.output, true);
-  const reasoning = read("tokens.reasoning", tokens.reasoning, false);
-  const cacheRead = read("tokens.cache.read", cache?.read, false);
-  const cacheWrite = read("tokens.cache.write", cache?.write, false);
-  usage.inputTokens = input + cacheWrite;
-  usage.cachedInputTokens = cacheRead;
-  usage.outputTokens = output + reasoning;
   let costUsd = 0;
   if (record.cost !== undefined && record.cost !== null) {
     const cost = asNonNegativeNumber(record.cost);
@@ -455,5 +455,30 @@ export function reconcileOpenCodeRunUsage(input: {
     issues: input.resumedSession
       ? run.issues
       : ["session reported no usage; this run's own usage records used", ...run.issues],
+  };
+}
+
+/**
+ * Add a retried attempt's usage to the attempt that replaced it. Each attempt
+ * drives its own server and is charged only its own model calls, so the sums
+ * are disjoint and the run is billed each call once. The sum is complete only
+ * when both are, and its cost is unknown (unpriced) only when neither attempt
+ * priced its calls. The source is the reporting attempt's.
+ */
+export function addOpenCodeRunUsage(
+  earlier: OpenCodeRunUsageReconciliation,
+  later: OpenCodeRunUsageReconciliation,
+): OpenCodeRunUsageReconciliation {
+  return {
+    usage: {
+      inputTokens: earlier.usage.inputTokens + later.usage.inputTokens,
+      cachedInputTokens: earlier.usage.cachedInputTokens + later.usage.cachedInputTokens,
+      outputTokens: earlier.usage.outputTokens + later.usage.outputTokens,
+    },
+    costUsd: earlier.costUsd === null && later.costUsd === null ? null : (earlier.costUsd ?? 0) + (later.costUsd ?? 0),
+    usageBasis: "per_run",
+    source: later.source,
+    complete: earlier.complete && later.complete,
+    issues: [...earlier.issues, ...later.issues],
   };
 }

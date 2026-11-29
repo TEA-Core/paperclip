@@ -236,6 +236,45 @@ describe("mapOpenCodeServeEvent (recorded 2.2.4 streams)", () => {
     expect(complete.complete).toBe(true);
   });
 
+  it("keeps a step whose record refused a counter unrecorded, so its message record replaces it", () => {
+    const state = createOpenCodeServeEventState();
+    const sessionID = "ses_1";
+    const events = [
+      { type: "session.step.started", data: { sessionID, assistantMessageID: "msg_1" } },
+      { type: "session.step.ended", data: { sessionID, assistantMessageID: "msg_1", finish: "stop", tokens: { input: -5, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0.01 } },
+      { type: "session.step.started", data: { sessionID, assistantMessageID: "msg_2" } },
+      { type: "session.step.failed", data: { sessionID, assistantMessageID: "msg_2", error: { type: "aborted" }, tokens: { input: 4, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, cost: "free" } },
+    ];
+    const lines = events.flatMap((event) => mapOpenCodeServeEvent(event, state).lines);
+    // Both steps stay unrecorded, so the transport reads their messages back.
+    expect([...state.unrecordedSteps]).toEqual(["msg_1", "msg_2"]);
+    const readBack = (messageID: string, input: number) =>
+      JSON.stringify({ type: "usage_record", sessionID, part: { type: "usage-record", source: "message_record", messageID, tokens: { input, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0.01 } });
+    const runUsage = parseOpenCodeJsonl([...lines, readBack("msg_1", 5), readBack("msg_2", 4), JSON.stringify({ type: "usage_records_closed" })].join("\n")).runUsage;
+    expect(runUsage.usage).toEqual({ inputTokens: 9, cachedInputTokens: 0, outputTokens: 4 });
+    expect(runUsage.costUsd).toBeCloseTo(0.02, 10);
+    expect(runUsage.complete).toBe(true);
+  });
+
+  it("keeps a compaction that reports a cost without token counters unrecorded, never a complete zero", () => {
+    const state = createOpenCodeServeEventState();
+    const sessionID = "ses_1";
+    const events = [
+      { type: "session.compaction.started", data: { sessionID, reason: "manual", inputID: "msg_c" } },
+      { type: "session.compaction.failed", data: { sessionID, reason: "manual", inputID: "msg_c", error: { type: "compaction.failed" }, cost: 0.004 } },
+      // Neither counters nor a cost: no model call was recorded.
+      { type: "session.compaction.started", data: { sessionID, reason: "auto" } },
+      { type: "session.compaction.failed", data: { sessionID, reason: "auto", error: { type: "compaction.failed" } } },
+    ];
+    const lines = events.flatMap((event) => mapOpenCodeServeEvent(event, state).lines);
+    expect([...state.unrecordedSteps]).toEqual(["msg_c"]);
+    const runUsage = parseOpenCodeJsonl([...lines, JSON.stringify({ type: "usage_records_closed" })].join("\n")).runUsage;
+    expect(runUsage.usage).toEqual({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
+    expect(runUsage.costUsd).toBeCloseTo(0.004, 10);
+    expect(runUsage.complete).toBe(false);
+    expect(runUsage.issues).toEqual(["compaction msg_c: no token counters"]);
+  });
+
   it("keeps the last session_usage line and ignores malformed ones", () => {
     const stream = [
       JSON.stringify({ type: "session_usage", sessionID: "ses_1", part: { type: "session-usage", usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 2 }, costUsd: 0.01 } }),

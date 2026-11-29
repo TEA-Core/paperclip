@@ -1163,6 +1163,24 @@ describe("execute — OpenCode V2 serve transport", () => {
     expect(resultJson.usageIssues).toBeUndefined();
   });
 
+  it("bills every transiently failed attempt's usage once, together with the attempt that reports the run", async () => {
+    // Each attempt spends a 5/2/1 step and then fails with a transient
+    // statement error before any agent output, so the adapter retries twice.
+    const { result, requests } = await runServe(
+      { FAKE_NO_TEXT: "1", FAKE_FAIL: "1", FAKE_FAIL_MESSAGE: "Failed to execute statement", FAKE_USAGE_COST: "0.001" },
+      { sessionId: "ses_known", mcp: false },
+    );
+
+    expect(requests.filter((entry) => entry.method === "POST" && entry.path === "/api/session/ses_known/prompt")).toHaveLength(3);
+    expect(result.errorCode).toBe("opencode_statement_failed");
+    expect(result.usage).toEqual({ inputTokens: 15, outputTokens: 6, cachedInputTokens: 3 });
+    expect(result.costUsd).toBeCloseTo(0.003, 10);
+    expect(result.usageBasis).toBe("per_run");
+    const resultJson = result.resultJson as Record<string, unknown>;
+    expect(resultJson.usageComplete).toBe(true);
+    expect(resultJson.usageIssues).toBeUndefined();
+  }, 20_000);
+
   describe("runs that share one resumed session", () => {
     const tokens = (input: number, output: number, cacheRead: number) =>
       JSON.stringify({ input, output, reasoning: 0, cache: { read: cacheRead, write: 0 } });
@@ -1889,6 +1907,22 @@ describe("execute — transient statement error retry", () => {
     expect(retryLogs).toHaveLength(2);
     expect(retryLogs[0]).toContain("retry 1/2 after 500ms");
     expect(retryLogs[1]).toContain("retry 2/2 after 1500ms");
+  }, 15000);
+
+  it("bills the usage a transiently failed attempt spent together with the retry's", async () => {
+    runAdapterExecutionTargetProcessMock
+      .mockImplementationOnce(async () => ({
+        ...transientResult(),
+        stdout: JSON.stringify({ type: "step_finish", part: { reason: "error", tokens: { input: 7, output: 3, reasoning: 0 }, cost: 0.002 } }),
+      }))
+      .mockImplementationOnce(async () => successResult());
+
+    const result = await execute(makeCtx());
+
+    expect(result.exitCode).toBe(0);
+    expect(runAdapterExecutionTargetProcessMock).toHaveBeenCalledTimes(2);
+    expect(result.usage).toEqual({ inputTokens: 17, cachedInputTokens: 0, outputTokens: 8 });
+    expect(result.costUsd).toBeCloseTo(0.002, 10);
   }, 15000);
 
   it("terminates after exhausting retries on a persistent statement failure", async () => {

@@ -227,6 +227,37 @@ describe("OpenCode serve transport (fake server)", { timeout: 20_000 }, () => {
     expect(seen.filter((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known/message/msg_a")).toHaveLength(1);
   });
 
+  it("reads back a step whose usage record refused a counter and charges its message record", async () => {
+    const result = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({ FAKE_STEP_ENDED_TOKENS: JSON.stringify({ input: -5, output: 2, reasoning: 0, cache: { read: 1, write: 0 } }) }),
+    }));
+    expect(result.exitCode).toBe(0);
+    expect(parseOpenCodeJsonl(result.stdout).runUsage).toEqual({
+      usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+      costUsd: 0,
+      complete: true,
+      issues: [],
+    });
+    const seen = await requests();
+    expect(seen.filter((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known/message/msg_a")).toHaveLength(1);
+  });
+
+  it("keeps a failed compaction's cost and flags it when its input message carries no usage", async () => {
+    const result = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({ FAKE_USAGE_COST: "0.001", FAKE_COMPACTION_FAILED_COST: "0.004" }),
+    }));
+    expect(result.exitCode).toBe(0);
+    const runUsage = parseOpenCodeJsonl(result.stdout).runUsage;
+    expect(runUsage.usage).toEqual({ inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 });
+    expect(runUsage.costUsd).toBeCloseTo(0.005, 10);
+    expect(runUsage.complete).toBe(false);
+    expect(runUsage.issues).toEqual(["compaction msg_1: no token counters"]);
+    const seen = await requests();
+    expect(seen.some((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known/message/msg_1")).toBe(true);
+  });
+
   it("reads back no message when every started step was recorded", async () => {
     const result = await runOpenCodeServeProcess(input({ resumeSessionId: "ses_known" }));
     expect(result.exitCode).toBe(0);
