@@ -3292,6 +3292,48 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(decisions).toHaveLength(0);
     });
 
+    it("refuses a board done close that auto-skips a stage on a pending ladder with a null stage pointer", async () => {
+      const seeded = await seedReopenedSelfReviewCard("LADN");
+      await db.update(issues).set({
+        executionState: {
+          status: "pending",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: { type: "agent", agentId: seeded.agentId, userId: null },
+          completedStageIds: [],
+          skippedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      }).where(eq(issues.id, seeded.issueId));
+      currentActor = localBoard();
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          comment: "Board close on a ladder without a resolvable pending stage.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("execution_ladder_unresolvable");
+      expect(res.body.error).toContain("/api/issues/:id/execution-stage/board-decision");
+      const [stored] = await db
+        .select({ status: issues.status, executionState: issues.executionState })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored?.status).toBe("in_progress");
+      expect(stored?.executionState).toMatchObject({ status: "pending", currentStageId: null, skippedStageIds: [] });
+      const decisions = await db
+        .select({ id: issueExecutionDecisions.id })
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, seeded.issueId));
+      expect(decisions).toHaveLength(0);
+    });
+
     it("lets a board done that skips no stage on an unresolvable ladder close through the decision-row recovery", async () => {
       const seeded = await seedReopenedSelfReviewCard("LADB");
       const reviewerId = await insertAgent(seeded.companyId, "IndependentApprover");

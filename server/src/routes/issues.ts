@@ -22072,7 +22072,7 @@ export function issueRoutes(
     // it is refused on the read row and again on the locked row.
     const unresolvableLadderConflict = () =>
       conflict(
-        "The issue's execution state is pending on no stage of its execution policy, so this close cannot auto-skip a stage. Re-arm the execution policy before closing the issue.",
+        "The issue's execution state is pending on no stage of its execution policy, so this close cannot auto-skip a stage. Re-arm the execution policy, or have the board decide the stage through POST /api/issues/:id/execution-stage/board-decision, before closing the issue.",
         { code: "execution_ladder_unresolvable", issueId: existing.id },
       );
     if (isDoneRequest && !missingApprovalStageGap) {
