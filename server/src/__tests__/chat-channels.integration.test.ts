@@ -69981,9 +69981,60 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           .where(eq(chatPublications.id, siblingId));
 
         const requestsBeforeClose = lane.requests.length;
+        // Background work from the setup and the stalled sibling can still
+        // hold the endpoint's credential-mutation lease. Let it finish so the
+        // close pass below reaches the provider instead of deferring.
+        const liveCredentialLeases = async () =>
+          (
+            await db
+              .select({ id: chatEndpointLeases.id })
+              .from(chatEndpointLeases)
+              .where(
+                and(
+                  eq(chatEndpointLeases.endpointId, lane.endpoint.id),
+                  eq(chatEndpointLeases.leaseKey, "credentials"),
+                  gte(chatEndpointLeases.expiresAt, new Date()),
+                ),
+              )
+          ).length;
+        await waitFor(async () => expect(await liveCredentialLeases()).toBe(0), 30_000);
         armed = true;
-        const closing = lane.context.service.processPendingPublications();
-        await waitFor(() => expect(raced.stop).toBeDefined());
+        let closing!: Promise<number>;
+        let closingSettled = false;
+        const startClosing = () => {
+          closingSettled = false;
+          closing = lane.context.service.processPendingPublications();
+          void closing.then(
+            () => {
+              closingSettled = true;
+            },
+            () => {
+              closingSettled = true;
+            },
+          );
+        };
+        startClosing();
+        await waitFor(
+          async () => {
+            if (closingSettled && !raced.blocker) {
+              // The pass settled before the provider saw the close, so the
+              // close was deferred as retryable (for example, a credential
+              // lease that was still busy). Requeue it and run another pass.
+              await db
+                .update(chatPublications)
+                .set({ state: "pending", nextAttemptAt: null })
+                .where(
+                  and(
+                    eq(chatPublications.id, close.id),
+                    eq(chatPublications.state, "retry"),
+                  ),
+                );
+              startClosing();
+            }
+            expect(raced.stop).toBeDefined();
+          },
+          { timeout: 40_000, interval: 50 },
+        );
         // Stop and the accepted close's commit both wait.
         await waitFor(async () => expect(await lockWaiters()).toBe(2));
         releaseBlocker.resolve();
@@ -70026,7 +70077,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await sibling?.catch(() => undefined);
         await lane.close();
       }
-    });
+    }, 90_000);
   });
 
   describe("Teams exact self-unknown source continuation", () => {
