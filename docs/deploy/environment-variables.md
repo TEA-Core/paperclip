@@ -207,10 +207,14 @@ as `?running=<n>&mode=<mode>&state=<state>`.
   overruns it or fails is unavailable for that start, and the poll goes out
   without a running report.
   - `shadow` admits the start (fail-open) and logs a warning.
-  - `enforce` decides on the latest count that finished, if that count started
-    at most 30 s ago, plus every start granted since it started. With no such
-    count, it holds the start; the scheduler retries it on its next pass.
-  - A count that finishes after its timeout still becomes the latest count.
+  - `enforce` decides on the latest-started count that finished, if that count
+    started at most 30 s ago, plus every granted start whose reservation ended
+    after it started. With no such count, it holds the start; the scheduler
+    retries it on its next pass.
+  - A count that finishes after its timeout still becomes the latest count,
+    unless a count that started later has already finished.
+  - A fresh count also adds the granted starts whose reservations ended while
+    it ran, because it may have read before those runs were running.
   - Until a timed-out count finishes, later starts do not send another query.
     A count still unfinished 6 s (3 timeouts) after it timed out, so 8 s after
     it started, is abandoned, and the next start or poll counts afresh.

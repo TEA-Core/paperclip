@@ -311,6 +311,19 @@ describe("router run cap gate admission", () => {
     expect((await h.gate.admit({ agentId: "c", companyId: "c", requested: 2 })).granted).toBe(1);
   });
 
+  it("enforce counts a grant whose reservation ended while a fresh count ran", async () => {
+    const h = harness({ mode: "enforce", cap: 1, running: 0 });
+    await h.gate.pollOnce();
+    const first = await h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    expect(first.granted).toBe(1);
+    // The count reads before the claimed run commits; the claim commits and the reservation ends while it runs.
+    h.countGatedRunning.mockImplementationOnce(async () => {
+      first.release();
+      return 0;
+    });
+    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(0);
+  });
+
   it("a failing count fails open in shadow, holds in enforce without a recent count, and the next good count gates again", async () => {
     const fail = async (): Promise<number> => {
       throw new Error("db down");
@@ -446,6 +459,88 @@ describe("router run cap gate running-count timeout", () => {
     h.countGatedRunning.mockImplementation(async () => 0);
     h.advance(50 * ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS);
     expect((await h.gate.admit({ agentId: "d", companyId: "c", requested: 1 })).granted).toBe(1);
+  });
+
+  it("enforce never drops a grant from a late count that started before the grant was running", async () => {
+    const h = harness({ mode: "enforce", cap: 1, running: 0, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    const first = await h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    expect(first.granted).toBe(1);
+    // A poll count reads before the claimed run is running, and settles after its timeout.
+    let finishPollCount!: (running: number) => void;
+    h.countGatedRunning.mockImplementationOnce(() => new Promise<number>((resolve) => {
+      finishPollCount = resolve;
+    }));
+    vi.useFakeTimers();
+    const poll = h.gate.pollOnce();
+    await vi.advanceTimersByTimeAsync(50);
+    await poll;
+    vi.useRealTimers();
+    finishPollCount(0);
+    await flushMicrotasks();
+
+    // The claimed run is running now; its reservation ends.
+    first.release();
+    h.countGatedRunning.mockImplementation(never);
+    vi.useFakeTimers();
+    const second = h.gate.admit({ agentId: "b", companyId: "c", requested: 1 });
+    await vi.advanceTimersByTimeAsync(50);
+    // The late count (0) plus the grant that ended after it started: at the cap.
+    await expect(second).resolves.toMatchObject({ granted: 0 });
+  });
+
+  it("a count that started earlier and settles later never replaces a newer settled count", async () => {
+    const h = harness({ mode: "enforce", cap: 1, running: 1, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    let finishOlderCount!: (running: number) => void;
+    h.countGatedRunning.mockImplementationOnce(() => new Promise<number>((resolve) => {
+      finishOlderCount = resolve;
+    }));
+    vi.useFakeTimers();
+    const first = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(first).resolves.toMatchObject({ granted: 0 });
+    // The older count is abandoned; a newer count sees the running run.
+    h.advance(50 * ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS);
+    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(0);
+
+    vi.useRealTimers();
+    finishOlderCount(0);
+    await flushMicrotasks();
+    h.countGatedRunning.mockImplementation(never);
+    vi.useFakeTimers();
+    const third = h.gate.admit({ agentId: "c", companyId: "c", requested: 1 });
+    await vi.advanceTimersByTimeAsync(50);
+    // Decided on the newer count (1 running), not the older one (0).
+    await expect(third).resolves.toMatchObject({ granted: 0 });
+  });
+
+  it("an older stalled count that settles does not clear a newer stalled count", async () => {
+    const h = harness({ mode: "enforce", cap: 1, running: 1, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    h.countGatedRunning.mockClear();
+    let finishOlderCount!: (running: number) => void;
+    h.countGatedRunning.mockImplementationOnce(() => new Promise<number>((resolve) => {
+      finishOlderCount = resolve;
+    }));
+    vi.useFakeTimers();
+    const first = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(first).resolves.toMatchObject({ granted: 0 });
+    // The older count is abandoned; a newer count stalls too.
+    h.advance(50 * ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS);
+    h.countGatedRunning.mockImplementationOnce(never);
+    const second = h.gate.admit({ agentId: "b", companyId: "c", requested: 1 });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(second).resolves.toMatchObject({ granted: 0 });
+    expect(h.countGatedRunning).toHaveBeenCalledTimes(2);
+
+    vi.useRealTimers();
+    finishOlderCount(1);
+    await flushMicrotasks();
+    // The newer count is still stalled: the next start decides without another query.
+    expect((await h.gate.admit({ agentId: "c", companyId: "c", requested: 1 })).granted).toBe(0);
+    expect(h.countGatedRunning).toHaveBeenCalledTimes(2);
   });
 
   it("enforce treats a count that fails at the timeout like an unavailable count, then counts afresh", async () => {
