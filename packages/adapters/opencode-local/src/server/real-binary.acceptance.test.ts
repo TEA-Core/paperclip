@@ -74,7 +74,10 @@ const model = "paperclip-fixture/acceptance-model";
 const CANCEL_MARKER = "paperclip-acceptance-cancel";
 const FORCE_LENGTH_MARKER = "paperclip-acceptance-force-length";
 // Main requests carrying this marker are held until two of them are in flight,
-// so the two runs carrying it overlap.
+// so the two runs carrying it overlap. When the two prompts land on the session
+// together, the real binary can answer both with one model call, so a lone held
+// request is released after OVERLAP_HOLD_MS instead of waiting forever.
+const OVERLAP_HOLD_MS = 5_000;
 const OVERLAP_MARKER = "paperclip-acceptance-overlap";
 // A prompt carrying one of these markers makes the model call that tool once.
 const SHELL_CALL_MARKER = "paperclip-acceptance-shell-call";
@@ -107,8 +110,10 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
     hasDesiredSkill: boolean;
     hasUndesiredSkill: boolean;
   }> = [];
-  // Main requests held by OVERLAP_MARKER, released together once both arrived.
+  // Main requests held by OVERLAP_MARKER, released together once both arrived
+  // (or after OVERLAP_HOLD_MS when only one ever arrives).
   const heldOverlapRequests: Array<() => void> = [];
+  let overlapRequestCount = 0;
   let mcpServer: Server;
 
   function privateEnv(name: string): Record<string, string> {
@@ -200,8 +205,17 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
       if (overlapping) {
         // The tsconfig lib predates Promise.withResolvers.
         await new Promise<void>((resolve) => {
+          overlapRequestCount += 1;
           heldOverlapRequests.push(resolve);
-          if (heldOverlapRequests.length === 2) for (const release of heldOverlapRequests.splice(0)) release();
+          if (heldOverlapRequests.length === 2) {
+            for (const release of heldOverlapRequests.splice(0)) release();
+          } else {
+            setTimeout(() => {
+              const index = heldOverlapRequests.indexOf(resolve);
+              if (index >= 0) heldOverlapRequests.splice(index, 1);
+              resolve();
+            }, OVERLAP_HOLD_MS);
+          }
         });
       }
       if (toolCall) {
@@ -466,6 +480,7 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
     const solo = await resume("acceptance-overlap-solo", "answer once");
     // Each run drives its own server on the shared session database, and the
     // fixture holds both model calls until both are in flight.
+    overlapRequestCount = 0;
     const [a, b] = await Promise.all([
       resume("acceptance-overlap-a", `${OVERLAP_MARKER}: answer once`),
       resume("acceptance-overlap-b", `${OVERLAP_MARKER}: answer once`),
@@ -477,12 +492,21 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
       expect(run.resultJson?.usageSource).toBe("run_records");
       expect(run.resultJson?.usageComplete).toBe(true);
     }
-    // Every resumed run makes one model call, and the fixture reports the same
-    // usage for each, so a run charged its sibling's call too (or the shared
-    // cumulative growth) would differ from the run that was alone.
+    // The fixture reports the same usage for every model call. Usually each
+    // overlapping run makes its own call; when both prompts land together the
+    // binary can answer them with one call made by one server. Either way each
+    // run is charged exactly the calls its own server made (one call's usage or
+    // none), and together they are charged exactly the calls the fixture
+    // served: no double charge, no undercount.
+    const none = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
     expect(solo.usage?.inputTokens ?? 0).toBeGreaterThan(0);
-    expect(a.usage).toEqual(solo.usage);
-    expect(b.usage).toEqual(solo.usage);
+    expect([1, 2]).toContain(overlapRequestCount);
+    for (const run of [a, b]) expect([solo.usage, none]).toContainEqual(run.usage);
+    const charged = (field: "inputTokens" | "outputTokens" | "cachedInputTokens") =>
+      (a.usage?.[field] ?? 0) + (b.usage?.[field] ?? 0);
+    for (const field of ["inputTokens", "outputTokens", "cachedInputTokens"] as const) {
+      expect(charged(field)).toBe(overlapRequestCount * (solo.usage?.[field] ?? 0));
+    }
   }, 120_000);
 
   // SUP-19141: the session guards read the database this very binary wrote, not

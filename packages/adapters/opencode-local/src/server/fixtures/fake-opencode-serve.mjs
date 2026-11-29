@@ -1,6 +1,6 @@
 // Minimal stand-in for `opencode serve` (2.2.4 API subset) used by serve-transport.test.ts.
 // Records every request to FAKE_LOG so tests can assert order and timing.
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import http from "node:http";
 
 const password = process.env.OPENCODE_SERVER_PASSWORD ?? "";
@@ -51,7 +51,10 @@ const turnName = process.env.FAKE_TURN_NAME ?? "turn";
 const zeroTokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
 const sharedTurns = (tokens, cost) => {
   mkdirSync(ledgerDir, { recursive: true });
-  writeFileSync(`${ledgerDir}/${turnName}.json`, JSON.stringify({ tokens, cost }));
+  // Write then rename so a peer server reading the ledger never sees a
+  // half-written entry.
+  writeFileSync(`${ledgerDir}/${turnName}.json.tmp`, JSON.stringify({ tokens, cost }));
+  renameSync(`${ledgerDir}/${turnName}.json.tmp`, `${ledgerDir}/${turnName}.json`);
   return readdirSync(ledgerDir)
     .filter((name) => name.endsWith(".json"))
     .map((name) => JSON.parse(readFileSync(`${ledgerDir}/${name}`, "utf8")))
