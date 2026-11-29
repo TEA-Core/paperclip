@@ -230,14 +230,17 @@ describe("countIssueAttributableCommits (repository_delivery ahead-of-base signa
       ["o.txt", "card http://paperclip.internal:3101/SUP/issues/SUP-25491#comment-1"],
       ["p.txt", "fix(SUP-25491): usage"],
       ["q.txt", "[SUP-25491] usage"],
+      ["r.txt", "#sup25491 usage"],
+      ["s.txt", "see x#SUP-25491"],
+      ["t.txt", "see ?a=SUP-25491"],
     ]) {
       writeFileSync(path.join(repo, file), `${message}\n`);
       git(repo, "add", file);
       git(repo, "commit", "-qm", message);
     }
     expect(await countIssueAttributableCommits(repo, "base", "SUP-25491")).toEqual({
-      aheadCount: 16,
-      attributableCount: 4,
+      aheadCount: 19,
+      attributableCount: 6,
     });
   });
 

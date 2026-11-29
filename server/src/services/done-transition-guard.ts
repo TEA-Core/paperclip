@@ -957,8 +957,10 @@ const BARE_ISSUE_NUMBER_MIN_DIGITS = 4;
  *   to two opening marks (`(`, `[`, `"`, `'`, a backtick, `*`), or follows an
  *   opening bracket in a token holding no `?`, `#`, `&`, `=` or `/`, so
  *   `SUP-25491`, `(SUP-25491)`, `[SUP-25491]` and `fix(SUP-25491):` match while
- *   `TSP-SUP-25491`, `#SUP-25491`, `x.SUP-25491`, `?return=SUP-25491` and
+ *   `TSP-SUP-25491`, `x#SUP-25491`, `x.SUP-25491`, `?return=SUP-25491` and
  *   `?return=(SUP-25491)` do not;
+ * - a plain-text hash mention: the prefixed id right behind a `#` that itself
+ *   starts a whitespace-separated token (`see #SUP-25491`);
  * - the card URL: `SUP-25491` as the whole final path segment of
  *   `.../SUP/issues/SUP-25491` in a token with no `?` or `#` before it, followed
  *   by the end, whitespace, `)`, `]`, `>`, `,` or a closing `.`.
@@ -984,10 +986,11 @@ export function textReferencesIssueIdentifier(
     return new RegExp(`(?:(?<![a-z0-9_])${prefixed}${bare})(?![a-z0-9])`, "i").test(text);
   }
   const freeText =
-    String.raw`(?<=(?:^|\s)(?:[^\s?#&=/]*[(\[])?[(\["'` + "`" + String.raw`*]{0,2})` +
-    `(?:${prefixed}${barePermitted ? `|${number}` : ""})(?![a-z0-9])`;
-  const cardUrl = String.raw`(?<=(?:^|\s)[^\s?#]*)/${prefix}/issues/${prefix}-${number}(?=$|[\s)\]>,]|\.(?:$|\s))`;
-  return new RegExp(`${freeText}|${cardUrl}`, "i").test(text);
+    String.raw`^(?:#${prefixed}|(?:[^?#&=/]*[(\[])?[(\["'` + "`" + String.raw`*]{0,2}` +
+    `(?:${prefixed}${barePermitted ? `|${number}` : ""}))(?![a-z0-9])`;
+  const cardUrl = String.raw`^[^?#]*/${prefix}/issues/${prefix}-${number}(?:$|[)\]>,]|\.$)`;
+  const tokenPattern = new RegExp(`${freeText}|${cardUrl}`, "i");
+  return text.split(/\s+/).some((token) => tokenPattern.test(token));
 }
 
 /** The text-mode `textReferencesIssueIdentifier` forms as `git rev-list` commit-message grep arguments. */
@@ -995,8 +998,9 @@ function issueIdentifierCommitGrepArgs(identifier: string): string[] {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   if (!form) return ["--fixed-strings", "--grep", identifier];
   const [, prefix, number] = form as unknown as [string, string, string];
-  const forms = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `${prefix}[-_]?${number}|${number}` : `${prefix}[-_]?${number}`;
-  const freeText = `(^|[[:space:]])([^[:space:]?#&=/]*[([])?[(["'\`*]{0,2}(${forms})([^A-Za-z0-9]|$)`;
+  const prefixed = `${prefix}[-_]?${number}`;
+  const forms = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `${prefixed}|${number}` : prefixed;
+  const freeText = `(^|[[:space:]])(#(${prefixed})|([^[:space:]?#&=/]*[([])?[(["'\`*]{0,2}(${forms}))([^A-Za-z0-9]|$)`;
   const cardUrl = `(^|[[:space:]])[^[:space:]?#]*/${prefix}/issues/${prefix}-${number}([]),>[:space:]]|\\.([[:space:]]|$)|$)`;
   return ["--extended-regexp", "--regexp-ignore-case", "--grep", `${freeText}|${cardUrl}`];
 }

@@ -4915,7 +4915,14 @@ describe("evaluateDoneTransitionGuard", () => {
         ["fm/2026-25491-x", "SUP-25491", false],
         ["build_25491", "SUP-25491", false],
         ["--25491", "SUP-25491", false],
-        ["#SUP-25491", "SUP-25491", false],
+        ["#SUP-25491", "SUP-25491", true],
+        [" #SUP-25491", "SUP-25491", true],
+        ["see #SUP-25491 for usage", "SUP-25491", true],
+        ["first line\n#sup25491", "SUP-25491", true],
+        ["x#SUP-25491", "SUP-25491", false],
+        ["(#SUP-25491)", "SUP-25491", false],
+        ["?a=SUP-25491", "SUP-25491", false],
+        ["see ?a=SUP-25491", "SUP-25491", false],
         [".SUP-25491", "SUP-25491", false],
         ["x.SUP-25491", "SUP-25491", false],
         ["see /issues/SUP-25491", "SUP-25491", false],
@@ -4947,6 +4954,19 @@ describe("evaluateDoneTransitionGuard", () => {
         ["http://paperclip.internal:3101/SUP/issues/SUP-25491/documents", "SUP-25491", false],
       ])("textReferencesIssueIdentifier(%j, %s) is %s", (text, identifier, expected) => {
         expect(textReferencesIssueIdentifier(text, identifier)).toBe(expected);
+      });
+
+      it.each([
+        ["(".repeat(200_000), false],
+        ["/SUP/issues/".repeat(17_000), false],
+        ["a(".repeat(100_000), false],
+        [`${"a(".repeat(100_000)}SUP-25491)`, true],
+        [`${"x".repeat(200_000)}/SUP/issues/SUP-25491`, true],
+        [`${"/SUP/issues/".repeat(17_000)}?/SUP/issues/SUP-25491`, false],
+      ])("matches a 200 KB unbroken token in linear time (case %#: %s)", (text, expected) => {
+        const started = performance.now();
+        expect(textReferencesIssueIdentifier(text, "SUP-25491")).toBe(expected);
+        expect(performance.now() - started).toBeLessThan(1_000);
       });
 
       it.each([
