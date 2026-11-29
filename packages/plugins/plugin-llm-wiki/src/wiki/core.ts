@@ -1917,15 +1917,14 @@ async function readShrinkWindowBaselineBytes(
   ctx: PluginContext,
   input: { companyId: string; wikiId: string; spaceId: string; path: string },
 ): Promise<number> {
-  const revisions = tableName(ctx.db.namespace, "wiki_page_revisions");
   const rows = await ctx.db.query<{ baseline_bytes: number | string | null }>(
     `SELECT MAX((r.metadata->>'contentBytes')::bigint) AS baseline_bytes
-       FROM ${revisions} r
+       FROM ${tableName(ctx.db.namespace, "wiki_page_revisions")} r
       WHERE r.company_id = $1 AND r.wiki_id = $2 AND r.space_id = $3 AND r.path = $4
         AND r.created_at > now() - ($5::int * interval '1 hour')
         AND r.created_at >= COALESCE((
           SELECT MAX(o.created_at)
-            FROM ${revisions} o
+            FROM ${tableName(ctx.db.namespace, "wiki_page_revisions")} o
            WHERE o.company_id = $1 AND o.wiki_id = $2 AND o.space_id = $3 AND o.path = $4
              AND o.created_at > now() - ($5::int * interval '1 hour')
              AND (o.metadata->'shrinkOverride' IS NOT NULL OR o.metadata->>'writer' = 'board_ui')
