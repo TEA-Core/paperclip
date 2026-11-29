@@ -25,7 +25,8 @@
  *   skip the gate at once instead of stacking queries on a stuck database. A
  *   count still unsettled 3 count timeouts after it timed out (6 s, so 8 s
  *   after it started) is abandoned, and the next admission or poll counts
- *   afresh, so a query that never settles cannot keep the gate off. The skip warning is spaced per agent like the hold log.
+ *   afresh, so a query that never settles cannot keep the gate off. The skip
+ *   warning is spaced per agent like the hold log.
  *
  * State is a process singleton: `heartbeatService(db)` is constructed many
  * times across routes and services, and they must share one poller and one
