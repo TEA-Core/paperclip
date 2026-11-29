@@ -36,6 +36,7 @@ import type {
   EmailPublicationSummary,
   EmailEnvelope,
 } from "@paperclipai/shared";
+import { lockPublicationScope } from "./chat-publication-lock-order.js";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { environmentService } from "./environments.js";
 import { resolveExecutionWorkspaceEnvironmentId } from "./execution-workspace-policy.js";
@@ -1076,6 +1077,15 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         throw conflict("AgentMail returned a different message for this send");
       if (send.publication.state === "published") return;
     }
+    await lockPublicationScope(
+      tx,
+      {
+        endpointId: endpoint.id,
+        conversationId: send.publication.conversationId,
+      },
+      "no key update",
+      eq(chatPublications.id, publicationId),
+    );
     await tx
       .update(chatConversations)
       .set({ externalThreadId: message.thread_id })
@@ -1757,6 +1767,12 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       );
       await db.transaction(async (tx) => {
         await lock(tx, `${endpoint.id}:${result.thread_id}`);
+        await lockPublicationScope(
+          tx,
+          { endpointId: endpoint.id, conversationId: pub.conversationId },
+          "no key update",
+          eq(chatPublications.id, pub.id),
+        );
         await tx
           .update(chatConversations)
           .set({

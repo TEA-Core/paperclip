@@ -17,6 +17,7 @@ import type {
   RequestConfirmationInteraction,
   SafeExternalChatCardAction,
 } from "@paperclipai/shared";
+import { lockPublicationScopes } from "./chat-publication-lock-order.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import { publicChatTaskUrl } from "./chat-task-url.js";
 import {
@@ -526,6 +527,24 @@ export async function enqueueTerminalIssueInteractionChatPublications(
       `interaction:${interaction.id}:${publication.endpointId}`,
   );
   if (originals.length === 0) return [];
+  // Callers can hold the issue lock, which endpoint writers take after the
+  // endpoint, so this omits the endpoints. The inserts below take the
+  // conversations (foreign keys); take them before the cancelled originals.
+  await lockPublicationScopes(
+    db,
+    {
+      endpointIds: [],
+      conversationIds: originals.map((original) => original.conversationId),
+    },
+    "key share",
+    and(
+      inArray(
+        chatPublications.id,
+        originals.map((original) => original.id),
+      ),
+      inArray(chatPublications.state, ["pending", "retry"]),
+    ),
+  );
 
   await db
     .update(chatActions)
@@ -748,6 +767,21 @@ export async function cancelPendingIssueInteractionChatPublications(
   },
 ) {
   if (input.interactionIds.length === 0) return [];
+  const superseded = and(
+    eq(chatPublications.companyId, input.companyId),
+    eq(chatPublications.issueId, input.issueId),
+    inArray(chatPublications.state, ["pending", "retry"]),
+    inArray(sql<string>`${chatPublications.payload}->>'interactionId'`, [
+      ...input.interactionIds,
+    ]),
+  )!;
+  // The rows can span conversations; lock them in the shared id order.
+  await lockPublicationScopes(
+    db,
+    { endpointIds: [], conversationIds: [] },
+    "key share",
+    superseded,
+  );
   await db
     .update(chatActions)
     .set({
@@ -779,15 +813,6 @@ export async function cancelPendingIssueInteractionChatPublications(
       redactedError: "Interaction was superseded before publication",
       updatedAt: new Date(),
     })
-    .where(
-      and(
-        eq(chatPublications.companyId, input.companyId),
-        eq(chatPublications.issueId, input.issueId),
-        inArray(chatPublications.state, ["pending", "retry"]),
-        inArray(sql<string>`${chatPublications.payload}->>'interactionId'`, [
-          ...input.interactionIds,
-        ]),
-      ),
-    )
+    .where(superseded)
     .returning();
 }

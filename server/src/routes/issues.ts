@@ -318,6 +318,7 @@ import {
   boardLandingProofCloseBlocker,
   evaluateDoneTransitionGuard,
   prepareLandingDebtClose,
+  type LandingDebtCloseRow,
   evaluateDoneTierDeclaration,
   resolveCitedCommits,
   DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS,
@@ -549,6 +550,7 @@ import {
   closeOnAcceptCardBindingIneligibleReason,
   closeOnAcceptStageIneligibleReason,
   isCloseOnAcceptReconciliationAllowlisted,
+  isNativeCompletionReview,
   resolveSelectedSuggestedTasks,
   type CloseOnAcceptResult,
 } from "../services/issue-thread-interactions.js";
@@ -7492,6 +7494,13 @@ export function issueRoutes(
         .from(agents)
         .where(eq(agents.id, issue.assigneeAgentId));
       if (assignee && DIRECT_NON_INVOKABLE_STATUSES.has(assignee.status)) {
+        return null;
+      }
+      if (
+        input.trigger === "read_projection" &&
+        input.activeRecoveryAction?.kind === "no_live_path_owner_unavailable" &&
+        input.activeRecoveryAction.evidence?.externalPullExemptionLapsed === "active_card"
+      ) {
         return null;
       }
       return `Recovery action became stale because the source issue is ${issue.status} with an agent owner.`;
@@ -22244,6 +22253,7 @@ export function issueRoutes(
     // that already-authorized stop is not rolled back.
     const assertPatchExecutionDecisionLock = async (
       tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+      { afterNoRepositoryLanding = false }: { afterNoRepositoryLanding?: boolean } = {},
     ) => {
       const readState = parseIssueExecutionState(existing.executionState);
       const recordsDecision = Boolean(transition.decision);
@@ -22255,7 +22265,13 @@ export function issueRoutes(
             nextExecutionPolicy?.stallEscalation ||
             readState?.stallHandoff,
           ));
-      if (!stallLockRequired && !recordsDecision && !durableApprovalClose) return;
+      // SUP-24240: a close to `done` that records no decision (every stage holds
+      // a durable approval, or the card has no review ladder) still writes from
+      // the unlocked read, so it takes the same snapshot compare as a decided
+      // close.
+      const doneSnapshotDeferred = noRepositoryLandingCloser !== null && !afterNoRepositoryLanding;
+      const snapshotCompareRequired = recordsDecision || (isDoneRequest && !doneSnapshotDeferred);
+      if (!stallLockRequired && !snapshotCompareRequired && !durableApprovalClose) return;
       const locked = await svc.getByIdForUpdate(id, tx);
       // SUP-24054 (release-assurance B3): the durable approvals were read
       // without the row lock. Re-read the policy, the execution state and the
@@ -22282,7 +22298,7 @@ export function issueRoutes(
           );
         }
       }
-      if (!stallLockRequired && !recordsDecision) return;
+      if (!stallLockRequired && !snapshotCompareRequired) return;
       const lockedState = parseIssueExecutionState(locked?.executionState ?? null);
       if (
         stallLockRequired && (
@@ -23158,6 +23174,11 @@ export function issueRoutes(
               issueId: existing.id,
               details: noRepositoryLandingAuditDetails(verdict.measurement),
             });
+            // The measured no-repository close refuses a racing close with its
+            // own typed outcome above, so its snapshot compare runs after it.
+            if (!transition.decision) {
+              await assertPatchExecutionDecisionLock(tx, { afterNoRepositoryLanding: true });
+            }
           }
 
           // SUP-24402: compare-and-set against the zero-delta measurement
@@ -26409,6 +26430,18 @@ export function issueRoutes(
         certifiedFinalDelivery: escalationCertifiedDelivery,
       });
       const acceptedEscalationDecision: { value: Awaited<ReturnType<typeof applyEscalationApproval>> } = { value: null };
+      // Native completion review: prepare landing proof outside any lock; the
+      // service finalizes it, or applies a board note, under the issue lock.
+      let finalizeLandingProof: ((tx: Db, locked: LandingDebtCloseRow) => Promise<void>) | undefined;
+      if (req.actor.type === "board" && isNativeCompletionReview(current) && issue.status === "in_review") {
+        const debt = await prepareLandingDebtClose(db, issue);
+        if (debt.owed) {
+          const measured = await evaluateDoneTransitionGuard(db, issue, null, true, undefined, true);
+          if (measured.allowed && measured.landingVerified) {
+            finalizeLandingProof = (tx, locked) => debt.finalize(tx, locked, measured);
+          }
+        }
+      }
       const { interaction, createdIssues, continuationIssue, closeOnAccept } = reviewEscalationAccept
         ? await interactionSvc.acceptInteraction(...acceptArgs, {
             // The decision commits in the interaction's transaction, under the issue
@@ -26467,7 +26500,7 @@ export function issueRoutes(
               // The close runs the same landing-debt finalize as every other done door.
               closeOnAcceptFinalizeLandingDebt,
             })
-          : await interactionSvc.acceptInteraction(...acceptArgs);
+          : await interactionSvc.acceptInteraction(...acceptArgs, ...(finalizeLandingProof ? [{ finalizeLandingProof }] as const : []));
       for (const publication of deferredPostCommit.activityPublications) publishActivity(publication);
       await flushIssuePostCommitActions(deferredPostCommit.postCommitActions);
       if (closeOnAccept) recordCloseOnAcceptGuardDisposition?.();
