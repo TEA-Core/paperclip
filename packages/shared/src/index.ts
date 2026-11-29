@@ -1,3 +1,4 @@
+export { futureMonitorClearedActivitySchema, issueActivityResponseSchema } from "./validators/activity.js";
 export { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppAccountInput, type ComposioAppAccount, type ComposioAppSnapshot, type ComposioAppSyncState, type ComposioAppsResponse } from "./composio-app-setup.js";
 export { agentAdapterTypeSchema, optionalAgentAdapterTypeSchema } from "./adapter-type.js";
 export {
@@ -1119,6 +1120,7 @@ export type {
   IssueBlockerDiagnosticNode,
   IssueBlockerDiagnosticsReadiness,
   IssueBlockerDiagnosticsResponse,
+  PublicationCloseEligibility,
   IssueWakeDiagnosticActivityRecord,
   IssueWakeDiagnosticEvent,
   IssueWakeDiagnosticWakeFailureClass,
@@ -1172,6 +1174,7 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionStallEscalationPolicy,
   IssueExecutionStallHandoff,
+  IssueExecutionParticipantSeat,
   IssueExecutionStallSignal,
   IssueExecutionDecision,
   IssueComment,
@@ -1252,6 +1255,9 @@ export type {
   IssueAttachment,
   IssueLabel,
   IssueTreeControlPreview,
+  RecoveryCarrierParkBinding,
+  RecoveryCarrierParkSummary,
+  RecoveryCarrierParkCandidate,
   IssueTreeHold,
   ReleaseIssueTreeHoldResponse,
   IssueTreeHoldMember,
@@ -1815,6 +1821,7 @@ export {
 } from "./execution-workspace-guards.js";
 
 export {
+  LIVE_RUN_CAP_CEILING,
   MAX_TASK_DRAIN_TTL_MS,
   startTaskDrainRequestSchema,
   type StartTaskDrainRequest,
@@ -2012,6 +2019,8 @@ export {
   issueExecutionStateSchema,
   gitCommitShaSchema,
   GIT_COMMIT_SHA_WIRE_PATTERN,
+  attachIssueLandingProofSchema,
+  type AttachIssueLandingProof,
   resolveIssueRecoveryActionSchema,
   retryWorkspaceExportSchema,
   issueReviewRequestSchema,
@@ -2112,6 +2121,10 @@ export {
   upsertIssueDocumentSchema,
   restoreIssueDocumentRevisionSchema,
   createIssueTreeHoldSchema,
+  parkRecoveryCarrierSchema,
+  releaseRecoveryCarrierParkSchema,
+  type ParkRecoveryCarrier,
+  type ReleaseRecoveryCarrierPark,
   issueTreeControlModeSchema,
   issueTreeHoldReleasePolicySchema,
   previewIssueTreeControlSchema,

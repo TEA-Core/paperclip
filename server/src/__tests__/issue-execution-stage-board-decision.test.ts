@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
@@ -9,10 +9,13 @@ import {
   companies,
   companyMemberships,
   createDb,
+  executionWorkspaces,
   heartbeatRuns,
   issueComments,
   issueExecutionDecisions,
   issues,
+  projectWorkspaces,
+  projects,
   type Db,
 } from "@paperclipai/db";
 import {
@@ -25,6 +28,29 @@ import {
   findBoardStageOverrideEchoComment,
   issueRoutes,
 } from "../routes/issues.js";
+
+// The final delivery preflight resolves the live PR head over the network. Tests
+// that set `finalDeliveryPreflight.headSha` get a resolved verdict for that head;
+// every other test keeps the real resolver (a card with no repo context never
+// calls it).
+const finalDeliveryPreflight = vi.hoisted(() => ({ headSha: null as string | null, calls: 0 }));
+
+vi.mock("../services/merge-arming.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/merge-arming.js")>();
+  return {
+    ...actual,
+    preflightFinalDelivery: async (...args: Parameters<typeof actual.preflightFinalDelivery>) => {
+      if (finalDeliveryPreflight.headSha === null) return actual.preflightFinalDelivery(...args);
+      finalDeliveryPreflight.calls += 1;
+      return {
+        kind: "resolved" as const,
+        headSha: finalDeliveryPreflight.headSha,
+        displayName: "TEA-Core/paperclip#42",
+        pr: { owner: "TEA-Core", repo: "paperclip", number: 42 },
+      };
+    },
+  };
+});
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
@@ -47,6 +73,16 @@ if (!embeddedPostgresSupport.supported) {
 const STAGE_ID = "11111111-1111-4111-8111-111111111111";
 const SECOND_STAGE_ID = "22222222-2222-4222-8222-222222222222";
 const USER_ID = "cloud-user-1";
+// SUP-25518: delivered heads and review-round arm times for decision binding.
+const HEAD_A = "a".repeat(40);
+const HEAD_B = "b".repeat(40);
+const ROUND_ONE = "2026-11-27T09:00:00.000Z";
+const ROUND_TWO = "2026-11-27T10:01:06.208Z";
+/**
+ * SUP-24612: overriding a stage whose participant is still pending on it needs
+ * the board's stated reason; the default seed is such a stage.
+ */
+const PENDING_REVIEWER_REASON = "board: the pending reviewer has been unresponsive";
 
 describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-15805)", () => {
   let db: Db;
@@ -81,6 +117,11 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issues);
+    await db.delete(executionWorkspaces);
+    await db.delete(projectWorkspaces);
+    await db.delete(projects);
+    finalDeliveryPreflight.headSha = null;
+    finalDeliveryPreflight.calls = 0;
     await db.delete(agents);
     await db.delete(companyMemberships);
     await db.delete(companies);
@@ -152,6 +193,14 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     deliveryAuthorUserId?: string;
     /** Seed a changes_requested card parked on this current stage (A2: current-stage precedence). */
     changesRequestedStageId?: string;
+    /** Seed the pending round's delivered head and arm time (SUP-25518 decision binding). */
+    binding?: { headSha: string; round: string };
+    /** Seed the review-stage participant as this board user (a pending user participant). */
+    reviewerUserId?: string;
+    /** Seed a review stage whose only participant is the return assignee (no eligible participant to displace). */
+    noEligibleParticipant?: boolean;
+    /** Back the card with a GitHub repo so the final delivery preflight runs. */
+    repoBacked?: boolean;
   }
 
   async function seedIssue(opts: SeedOptions = {}) {
@@ -205,7 +254,11 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         id: STAGE_ID,
         type: "review" as const,
         approvalsNeeded: 1,
-        participants: [{ type: "agent" as const, agentId: reviewerAgentId }],
+        participants: opts.reviewerUserId
+          ? [{ type: "user" as const, userId: opts.reviewerUserId }]
+          : opts.noEligibleParticipant
+            ? [{ type: "agent" as const, agentId: returnAssigneeAgentId }]
+            : [{ type: "agent" as const, agentId: reviewerAgentId }],
       },
       ...(opts.twoStages
         ? [
@@ -273,7 +326,9 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
             currentStageId: STAGE_ID,
             currentStageIndex: 0,
             currentStageType: "review",
-            currentParticipant: { type: "agent", agentId: reviewerAgentId, userId: null },
+            currentParticipant: opts.reviewerUserId
+              ? { type: "user", agentId: null, userId: opts.reviewerUserId }
+              : { type: "agent", agentId: reviewerAgentId, userId: null },
             returnAssignee: returnAssigneePrincipal,
             deliveryAuthor: opts.deliveryAuthorUserId
               ? { type: "user", agentId: null, userId: opts.deliveryAuthorUserId }
@@ -283,17 +338,51 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
             lastDecisionId: null,
             lastDecisionOutcome: null,
             changesRequestedCount: 0,
+            ...(opts.binding ? { deliveredHeadSha: opts.binding.headSha, pendingSince: opts.binding.round } : {}),
           };
 
+    const executionWorkspaceId = opts.repoBacked ? "77777777-7777-4777-8777-777777777777" : null;
+    if (executionWorkspaceId) {
+      const projectId = "88888888-8888-4888-8888-888888888888";
+      const projectWorkspaceId = "99999999-9999-4999-8999-999999999999";
+      await db.insert(projects).values({ id: projectId, companyId, name: "Repo Project", status: "active" });
+      await db.insert(projectWorkspaces).values({
+        id: projectWorkspaceId,
+        companyId,
+        projectId,
+        name: "Primary",
+        cwd: "/tmp/test",
+        isPrimary: true,
+      });
+      await db.insert(executionWorkspaces).values({
+        id: executionWorkspaceId,
+        companyId,
+        projectId,
+        projectWorkspaceId,
+        sourceIssueId: null,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "SUP-15805-1-test-branch",
+        status: "active",
+        cwd: "/tmp/test",
+        repoUrl: "https://github.com/TEA-Core/paperclip",
+        baseRef: "main",
+        branchName: "SUP-15805-1-test-branch",
+        providerType: "git_worktree",
+        providerRef: "/tmp/test",
+      });
+    }
     await db.insert(issues).values({
       id: issueId,
       companyId,
       identifier: "SUP-15805-1",
       issueNumber: 1,
       title: "Board stage decision target",
+      ...(executionWorkspaceId ? { executionWorkspaceId } : {}),
       status: opts.issueStatus ?? "in_review",
       priority: "medium",
-      assigneeAgentId: reviewerAgentId,
+      assigneeAgentId: opts.reviewerUserId ? null : reviewerAgentId,
+      assigneeUserId: opts.reviewerUserId ?? null,
       createdByUserId: USER_ID,
       executionPolicy: {
         mode: "normal",
@@ -408,7 +497,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
+      .send({ decision: "approved", comment: "board: approving on the reviewer's behalf", displacementReason: PENDING_REVIEWER_REASON });
 
     expect(res.status).toBe(200);
     expect(res.body.outcome).toBe("approved");
@@ -451,7 +540,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "changes_requested", comment: "board: needs more error handling" });
+      .send({ decision: "changes_requested", comment: "board: needs more error handling", displacementReason: PENDING_REVIEWER_REASON });
 
     expect(res.status).toBe(200);
     expect(res.body.outcome).toBe("changes_requested");
@@ -484,7 +573,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: approving the active stage" });
+      .send({ decision: "approved", comment: "board: approving the active stage", displacementReason: PENDING_REVIEWER_REASON });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -540,7 +629,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const approved = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
+      .send({ decision: "approved", comment: "board: approving on the reviewer's behalf", displacementReason: PENDING_REVIEWER_REASON });
     expect(approved.status, JSON.stringify(approved.body)).toBe(200);
 
     const closed = await request(app)
@@ -578,7 +667,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
       const approved = await request(app)
         .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-        .send({ decision: "approved", comment: note });
+        .send({ decision: "approved", comment: note, displacementReason: PENDING_REVIEWER_REASON });
       expect(approved.status, JSON.stringify(approved.body)).toBe(200);
 
       const closed = await request(app)
@@ -596,13 +685,49 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       expect(rows[0]!.id).toBe(approved.body.commentId);
     });
 
+    it("a reconciled stage approval and the closing PATCH carrying the same note write one comment", async () => {
+      const { companyId, issueId } = await seedIssue({ binding: { headSha: HEAD_A, round: ROUND_ONE } });
+      currentActor = boardActor(companyId);
+      await db.insert(issueExecutionDecisions).values({
+        id: "c2000000-0000-4000-8000-000000000001",
+        companyId,
+        issueId,
+        stageId: STAGE_ID,
+        stageType: "review",
+        actorAgentId: null,
+        actorUserId: USER_ID,
+        outcome: "approved",
+        body: "prior board approval",
+        createdByRunId: null,
+        deliveredHeadSha: HEAD_A,
+        reviewRoundStartedAt: new Date(ROUND_ONE),
+      });
+
+      const approved = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({ decision: "approved", comment: note });
+      expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+      expect(approved.body.reconciled).toBe(true);
+
+      const closed = await request(app)
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "done", ...override, comment: note });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      expect(closed.body.commentDeduplicated).toBe(true);
+      expect(closed.body.deduplicatedFromCommentId).toBe(approved.body.commentId);
+      expect(closed.body.comment).toBeNull();
+
+      const rows = await userComments(issueId);
+      expect(rows.map((r) => r.body)).toEqual([note]);
+    });
+
     it("a closing PATCH with a different note still appends beside the stage decision note", async () => {
       const { companyId, issueId } = await seedIssue();
       currentActor = boardActor(companyId);
 
       const approved = await request(app)
         .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-        .send({ decision: "approved", comment: note });
+        .send({ decision: "approved", comment: note, displacementReason: PENDING_REVIEWER_REASON });
       expect(approved.status, JSON.stringify(approved.body)).toBe(200);
 
       const closed = await request(app)
@@ -624,7 +749,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
       const approved = await request(app)
         .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-        .send({ decision: "approved", comment: note });
+        .send({ decision: "approved", comment: note, displacementReason: PENDING_REVIEWER_REASON });
       expect(approved.status, JSON.stringify(approved.body)).toBe(200);
       // Seeded directly: the comments route wakes the return assignee, and the real
       // heartbeat service would leave agent_runtime_state rows behind for cleanup.
@@ -659,7 +784,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
       const approved = await request(app)
         .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-        .send({ decision: "approved", comment: note });
+        .send({ decision: "approved", comment: note, displacementReason: PENDING_REVIEWER_REASON });
       expect(approved.status, JSON.stringify(approved.body)).toBe(200);
       const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
       await db
@@ -918,7 +1043,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
+      .send({ decision: "approved", comment: "board: approving on the reviewer's behalf", displacementReason: PENDING_REVIEWER_REASON });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
 
     const [decisionRow] = await db
@@ -1068,7 +1193,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(localApp)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
+      .send({ decision: "approved", comment: "board: approving on the reviewer's behalf", displacementReason: PENDING_REVIEWER_REASON });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
 
     expect(calls).toHaveLength(1);
@@ -1077,14 +1202,17 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     expect(calls[0]!.issueId).toBe(issueId);
   });
 
-  it("skips a stage that already has a durable approved decision row", async () => {
-    const { companyId, issueId } = await seedIssue({ twoStages: true });
+  it("reconciles a drifted first stage from its durable approved row and re-pends the second stage", async () => {
+    const { companyId, issueId } = await seedIssue({ twoStages: true, binding: { headSha: HEAD_A, round: ROUND_ONE } });
     currentActor = boardActor(companyId);
-    // The projection can lose completedStageIds (a board `done` PATCH clears it)
-    // while the durable approved row survives. The target selector must consult
-    // the row and never re-decide the stage.
+    const secondStageAgentId = "66666666-6666-4666-8666-666666666666";
+    // The drift shape: stage 1 carries a durable approved row bound to the
+    // current head and round while the projection is still pending on it
+    // (lastDecisionId null). The board approval applies that recorded approval
+    // to stage 1 only and hands stage 2 to its own participant.
+    const durableDecisionId = "77777777-7777-4777-8777-777777777777";
     await db.insert(issueExecutionDecisions).values({
-      id: "77777777-7777-4777-8777-777777777777",
+      id: durableDecisionId,
       companyId,
       issueId,
       stageId: STAGE_ID,
@@ -1094,20 +1222,236 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       outcome: "approved",
       body: "prior board approval",
       createdByRunId: null,
+      deliveredHeadSha: HEAD_A,
+      reviewRoundStartedAt: new Date(ROUND_ONE),
     });
 
     const res = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
+      .send({ decision: "approved", comment: "board: reconcile the recorded approval" });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.stageId).toBe(SECOND_STAGE_ID);
+    expect(res.body.stageId).toBe(STAGE_ID);
+    expect(res.body.decisionId).toBe(durableDecisionId);
+    expect(res.body.reconciled).toBe(true);
+
+    const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(row!.status).toBe("in_review");
+    expect(row!.assigneeAgentId).toBe(secondStageAgentId);
+    expect(row!.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: SECOND_STAGE_ID,
+      currentParticipant: { type: "agent", agentId: secondStageAgentId },
+      completedStageIds: [STAGE_ID],
+      lastDecisionId: durableDecisionId,
+    });
+
+    const decisions = await db
+      .select()
+      .from(issueExecutionDecisions)
+      .where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions.map((decision) => decision.id)).toEqual([durableDecisionId]);
+  });
+
+  it("completes a pending stage from its durable approved row instead of refusing no_undecided_stage", async () => {
+    const { companyId, issueId, returnAssigneeAgentId } = await seedIssue({ binding: { headSha: HEAD_A, round: ROUND_ONE } });
+    currentActor = boardActor(companyId);
+    // The drift shape: the stage's latest durable verdict is `approved` and
+    // bound to the current head and round, but a later write re-pended it
+    // (pending, lastDecisionId null). A board approval reconciles the
+    // projection from that row and writes no second row.
+    const durableDecisionId = "c1000000-0000-4000-8000-000000000001";
+    await db.insert(issueExecutionDecisions).values({
+      id: durableDecisionId,
+      companyId,
+      issueId,
+      stageId: STAGE_ID,
+      stageType: "review",
+      actorAgentId: null,
+      actorUserId: USER_ID,
+      outcome: "approved",
+      body: "prior board approval",
+      createdByRunId: null,
+      createdAt: new Date("2026-09-01T00:00:00Z"),
+      deliveredHeadSha: HEAD_A,
+      reviewRoundStartedAt: new Date(ROUND_ONE),
+    });
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+      .send({ decision: "approved", comment: "board: reconcile the recorded approval" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.stageId).toBe(STAGE_ID);
+    expect(res.body.decisionId).toBe(durableDecisionId);
+    expect(res.body.reconciled).toBe(true);
+
+    const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(row!.status).toBe("in_progress");
+    expect(row!.assigneeAgentId).toBe(returnAssigneeAgentId);
+    expect(row!.executionState).toMatchObject({
+      status: "completed",
+      currentStageId: null,
+      completedStageIds: [STAGE_ID],
+      lastDecisionId: durableDecisionId,
+      lastDecisionOutcome: "approved",
+    });
+
+    const decisions = await db
+      .select()
+      .from(issueExecutionDecisions)
+      .where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions.map((decision) => decision.id)).toEqual([durableDecisionId]);
+
+    const reconciledActivity = await db
+      .select()
+      .from(activityLog)
+      .where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_stage_reconciled")));
+    expect(reconciledActivity).toHaveLength(1);
+    expect(reconciledActivity[0]!.details).toMatchObject({
+      stageId: STAGE_ID,
+      reconciledDecisionId: durableDecisionId,
+    });
+  });
+
+  it.each([
+    {
+      name: "the head moved after the approval",
+      row: { deliveredHeadSha: HEAD_A, reviewRoundStartedAt: new Date(ROUND_ONE) },
+    },
+    {
+      name: "the approval is an unbound (legacy) row",
+      row: { deliveredHeadSha: null, reviewRoundStartedAt: null },
+    },
+  ])("records a fresh head-bound board approval, never the old id, when $name", async ({ row: binding }) => {
+    // The stage re-armed for a new round on a new head after the old approval.
+    const { companyId, issueId, returnAssigneeAgentId } = await seedIssue({ binding: { headSha: HEAD_B, round: ROUND_TWO } });
+    currentActor = boardActor(companyId);
+    const staleDecisionId = "c1000000-0000-4000-8000-000000000002";
+    await db.insert(issueExecutionDecisions).values({
+      id: staleDecisionId,
+      companyId,
+      issueId,
+      stageId: STAGE_ID,
+      stageType: "review",
+      actorAgentId: "33333333-3333-4333-8333-333333333333",
+      actorUserId: null,
+      outcome: "approved",
+      body: "reviewer approval of the old head",
+      createdByRunId: null,
+      createdAt: new Date("2026-09-01T00:00:00Z"),
+      ...binding,
+    });
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+      .send({ decision: "approved", comment: "board: approve the current head", displacementReason: PENDING_REVIEWER_REASON });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.stageId).toBe(STAGE_ID);
+    expect(res.body.decisionId).not.toBe(staleDecisionId);
+    expect(res.body.reconciled).not.toBe(true);
 
     const decisions = await db
       .select()
       .from(issueExecutionDecisions)
       .where(eq(issueExecutionDecisions.issueId, issueId));
     expect(decisions).toHaveLength(2);
+    const fresh = decisions.find((decision) => decision.id !== staleDecisionId)!;
+    expect(fresh).toMatchObject({
+      id: res.body.decisionId,
+      stageId: STAGE_ID,
+      outcome: "approved",
+      actorAgentId: null,
+      actorUserId: USER_ID,
+      deliveredHeadSha: HEAD_B,
+      reviewRoundStartedAt: new Date(ROUND_TWO),
+    });
+
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issueRow!.status).toBe("in_progress");
+    expect(issueRow!.assigneeAgentId).toBe(returnAssigneeAgentId);
+    expect(issueRow!.executionState).toMatchObject({
+      status: "completed",
+      completedStageIds: [STAGE_ID],
+      lastDecisionId: fresh.id,
+    });
+
+    const reconciledActivity = await db
+      .select()
+      .from(activityLog)
+      .where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_stage_reconciled")));
+    expect(reconciledActivity).toHaveLength(0);
+  });
+
+  it("binds the fresh approval to the head the final delivery preflight certifies when the head moved", async () => {
+    // The state records head A, but the live PR head was force-pushed to B (same
+    // tree) before the board decided. The head is read once, by the preflight,
+    // and both the recorded decision and the certification carry that value.
+    const { companyId, issueId } = await seedIssue({
+      binding: { headSha: HEAD_A, round: ROUND_ONE },
+      repoBacked: true,
+    });
+    currentActor = boardActor(companyId);
+    finalDeliveryPreflight.headSha = HEAD_B;
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+      .send({ decision: "approved", comment: "board: approve the force-pushed head", displacementReason: PENDING_REVIEWER_REASON });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(finalDeliveryPreflight.calls).toBe(1);
+
+    const decisions = await db
+      .select()
+      .from(issueExecutionDecisions)
+      .where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({
+      id: res.body.decisionId,
+      deliveredHeadSha: HEAD_B,
+      reviewRoundStartedAt: new Date(ROUND_ONE),
+    });
+
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const approvalStatus = (issueRow!.executionState as Record<string, unknown>).approvalStatus as Record<string, unknown>;
+    expect(approvalStatus.approvedHeadSha).toBe(HEAD_B);
+    expect(approvalStatus.finalDelivery).toMatchObject({ headSha: HEAD_B, decisionId: decisions[0]!.id });
+  });
+
+  it("binds a non-final board approval to the state head, not the live head, when the head moved", async () => {
+    // The approval advances to a later stage, so it certifies no head: the
+    // decision keeps the head the state recorded for the round.
+    const { companyId, issueId } = await seedIssue({
+      twoStages: true,
+      binding: { headSha: HEAD_A, round: ROUND_ONE },
+      repoBacked: true,
+    });
+    currentActor = boardActor(companyId);
+    finalDeliveryPreflight.headSha = HEAD_B;
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+      .send({ decision: "approved", comment: "board: approve the first stage", displacementReason: PENDING_REVIEWER_REASON });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+    const decisions = await db
+      .select()
+      .from(issueExecutionDecisions)
+      .where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({
+      id: res.body.decisionId,
+      deliveredHeadSha: HEAD_A,
+      reviewRoundStartedAt: new Date(ROUND_ONE),
+    });
+
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const approvalStatus = (issueRow!.executionState as Record<string, unknown>).approvalStatus as
+      | Record<string, unknown>
+      | undefined;
+    expect(approvalStatus?.finalDelivery).toBeUndefined();
   });
 
   it("wakes the return assignee when a board decision requests changes", async () => {
@@ -1123,7 +1467,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(localApp)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "changes_requested", comment: "board: needs more error handling" });
+      .send({ decision: "changes_requested", comment: "board: needs more error handling", displacementReason: PENDING_REVIEWER_REASON });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
 
     expect(calls).toHaveLength(1);
@@ -1149,7 +1493,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(localApp)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: final stage approved" });
+      .send({ decision: "approved", comment: "board: final stage approved", displacementReason: PENDING_REVIEWER_REASON });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
 
     // The ladder completed, so no execution-stage wake exists. The handback must
@@ -1176,7 +1520,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(localApp)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: final stage approved, no owner" });
+      .send({ decision: "approved", comment: "board: final stage approved, no owner", displacementReason: PENDING_REVIEWER_REASON });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
 
     const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -1209,7 +1553,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     try {
       const res = await request(app)
         .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-        .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
+        .send({ decision: "approved", comment: "board: approving on the reviewer's behalf", displacementReason: PENDING_REVIEWER_REASON });
       expect(res.status).toBe(500);
     } finally {
       await db.execute(sql.raw(`
@@ -1247,7 +1591,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(localApp)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "changes_requested", comment: "board: needs more error handling" });
+      .send({ decision: "changes_requested", comment: "board: needs more error handling", displacementReason: PENDING_REVIEWER_REASON });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const commentId = res.body.commentId as string;
 
@@ -1339,7 +1683,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     }
     for (const stageId of [STAGE_ID, SECOND_STAGE_ID]) {
       const response = await request(localApp).post(`/api/issues/${controlIssueId}/execution-stage/board-decision`)
-        .send({ decision: "approved", comment: `board: sequential ${stageId}` });
+        .send({ decision: "approved", comment: `board: sequential ${stageId}`, displacementReason: PENDING_REVIEWER_REASON });
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(response.body.stageId).toBe(stageId);
     }
@@ -1366,10 +1710,10 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       const [first, second] = await Promise.all([
         request(localApp)
           .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-          .send({ decision: "approved", comment: "board: concurrent A" }),
+          .send({ decision: "approved", comment: "board: concurrent A", displacementReason: PENDING_REVIEWER_REASON }),
         request(localApp)
           .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-          .send({ decision: "approved", comment: "board: concurrent B" }),
+          .send({ decision: "approved", comment: "board: concurrent B", displacementReason: PENDING_REVIEWER_REASON }),
       ]);
       expect([first, second].filter((response) => response.status === 200 && response.body.stageId === STAGE_ID))
         .toHaveLength(1);
@@ -1391,7 +1735,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
           expect(wakes).toHaveLength(1);
           const retry = await request(localApp)
             .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-            .send({ decision: "approved", comment: "board: concurrent retry" });
+            .send({ decision: "approved", comment: "board: concurrent retry", displacementReason: PENDING_REVIEWER_REASON });
           expect(retry.status, JSON.stringify(retry.body)).toBe(200);
           successes.push(retry);
         } else {
@@ -1479,7 +1823,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: re-decide the bounced stage" });
+      .send({ decision: "approved", comment: "board: re-decide the bounced stage", displacementReason: PENDING_REVIEWER_REASON });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.stageId).toBe(STAGE_ID);
@@ -1541,7 +1885,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(app)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: approve the approval stage" });
+      .send({ decision: "approved", comment: "board: approve the approval stage", displacementReason: PENDING_REVIEWER_REASON });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.stageId).toBe(SECOND_STAGE_ID);
@@ -1572,7 +1916,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
 
     const res = await request(localApp)
       .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-      .send({ decision: "approved", comment: "board: final stage approved on a blocked card" });
+      .send({ decision: "approved", comment: "board: final stage approved on a blocked card", displacementReason: PENDING_REVIEWER_REASON });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
 
     const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -1613,7 +1957,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     try {
       const res = await request(localApp)
         .post(`/api/issues/${issueId}/execution-stage/board-decision`)
-        .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
+        .send({ decision: "approved", comment: "board: approving on the reviewer's behalf", displacementReason: PENDING_REVIEWER_REASON });
       // The override audit write shares the decision's transaction. Failing it
       // must roll the whole mutation back. This is what pins the post-commit
       // relocation mutant: moving the override audit write AFTER commit would let
@@ -1647,5 +1991,316 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     expect(comments).toHaveLength(0);
 
     expect(calls).toHaveLength(0);
+  });
+
+  describe("displacing a mid-flight review participant needs a board reason (SUP-24612)", () => {
+    const REVIEWER_RUN_ID = "00000000-0000-4000-8000-000000000000";
+    const REVIEWER_USER_ID = "cloud-reviewer-user";
+
+    async function overrideRows(issueId: string) {
+      const decisions = await db
+        .select()
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, issueId));
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+      const activity = await db
+        .select()
+        .from(activityLog)
+        .where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_stage_override")));
+      return { decisions, comments, activity };
+    }
+
+    async function expectRefusedUntouched(
+      res: request.Response,
+      issueId: string,
+      before: typeof issues.$inferSelect,
+    ) {
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.outcome).toBe("rejected");
+      expect(res.body.reason).toBe("displacement_reason_required");
+      const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(after!.status).toBe(before.status);
+      expect(after!.assigneeAgentId).toBe(before.assigneeAgentId);
+      expect(after!.assigneeUserId).toBe(before.assigneeUserId);
+      expect(after!.executionState).toEqual(before.executionState);
+      const rows = await overrideRows(issueId);
+      expect(rows.decisions).toHaveLength(0);
+      expect(rows.comments).toHaveLength(0);
+      expect(rows.activity).toHaveLength(0);
+    }
+
+    // The return assignee is a user in the tests where the displaced reviewer
+    // writes: its verdict hands the card back to the return assignee, and a user
+    // assignee keeps the real heartbeat service from waking a seeded agent.
+    const AUTHOR_USER_ID = "cloud-author-user";
+
+    async function seedWithUserReturnAssignee() {
+      const seeded = await seedIssue({ returnAssigneeUserId: AUTHOR_USER_ID });
+      await db.insert(companyMemberships).values({
+        companyId: seeded.companyId,
+        principalType: "user",
+        principalId: AUTHOR_USER_ID,
+        status: "active",
+        membershipRole: "member",
+        updatedAt: new Date(),
+      });
+      return seeded;
+    }
+
+    it("refuses an override without a reason while the agent reviewer is pending, so its verdict still lands", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedWithUserReturnAssignee();
+      const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+      currentActor = boardActor(companyId);
+
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
+      await expectRefusedUntouched(res, issueId, before!);
+
+      // The lockout shape: at base the override closed the stage, so the
+      // displaced reviewer's verdict arriving afterwards was refused and the stage
+      // closed with no reviewer decision on the record. With the override refused,
+      // the reviewer is still the pending participant and its own verdict lands.
+      await db.insert(heartbeatRuns).values({ id: REVIEWER_RUN_ID, companyId, agentId: reviewerAgentId, status: "running" });
+      currentActor = agentActor(companyId, reviewerAgentId);
+      const verdict = await request(app)
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "in_progress", comment: "Request changes: the guard misses the empty-head case." });
+      expect(verdict.status, JSON.stringify(verdict.body)).toBe(200);
+      const { decisions } = await overrideRows(issueId);
+      expect(decisions).toHaveLength(1);
+      expect(decisions[0]!.actorAgentId).toBe(reviewerAgentId);
+      expect(decisions[0]!.outcome).toBe("changes_requested");
+    });
+
+    it("treats a whitespace-only reason as missing", async () => {
+      const { companyId, issueId } = await seedIssue();
+      const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+      currentActor = boardActor(companyId);
+
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({ decision: "changes_requested", comment: "board: needs work", displacementReason: " \n\t " });
+      await expectRefusedUntouched(res, issueId, before!);
+    });
+
+    it("refuses an override without a reason while a board-user reviewer is pending", async () => {
+      const { companyId, issueId } = await seedIssue({ reviewerUserId: REVIEWER_USER_ID });
+      const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+      currentActor = boardActor(companyId);
+
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
+      await expectRefusedUntouched(res, issueId, before!);
+    });
+
+    it("accepts an override with a reason and records the pending state and reason on the one audit row", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue();
+      const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+      currentActor = boardActor(companyId);
+
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({
+          decision: "approved",
+          comment: "board: approving on the reviewer's behalf",
+          displacementReason: "  Reviewer run has been silent for two days; owner accepts the delivery.  ",
+        });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+      const rows = await overrideRows(issueId);
+      expect(rows.decisions).toHaveLength(1);
+      expect(rows.activity).toHaveLength(1);
+      const beforeState = before!.executionState as Record<string, unknown>;
+      expect(rows.activity[0]!.details).toEqual({
+        stageId: STAGE_ID,
+        stageType: "review",
+        decision: "approved",
+        displacedParticipant: { type: "agent", agentId: reviewerAgentId, userId: null },
+        commentId: res.body.commentId,
+        pendingState: {
+          status: "pending",
+          stageId: STAGE_ID,
+          stageIndex: 0,
+          stageType: "review",
+          participant: { type: "agent", agentId: reviewerAgentId, userId: null },
+          pendingSince: (beforeState.pendingSince as string | undefined) ?? null,
+        },
+        reason: "Reviewer run has been silent for two days; owner accepts the delivery.",
+      });
+    });
+
+    it("leaves an override that displaces nobody unchanged", async () => {
+      const { companyId, issueId, returnAssigneeAgentId } = await seedIssue({
+        noEligibleParticipant: true,
+        noExecutionState: true,
+      });
+      currentActor = boardActor(companyId);
+
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({ decision: "changes_requested", comment: "board: needs work" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(Object.keys(res.body).sort()).toEqual(["commentId", "decisionId", "executionState", "outcome", "reconciled", "stageId", "stageType"]);
+
+      const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(row!.status).toBe("todo");
+      expect(row!.assigneeAgentId).toBe(returnAssigneeAgentId);
+      const rows = await overrideRows(issueId);
+      expect(rows.decisions).toHaveLength(1);
+      expect(rows.activity).toHaveLength(1);
+      expect(rows.activity[0]!.details).toEqual({
+        stageId: STAGE_ID,
+        stageType: "review",
+        decision: "changes_requested",
+        displacedParticipant: null,
+        commentId: res.body.commentId,
+      });
+    });
+
+    it("leaves an override of a participant who already decided unchanged", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue({ changesRequestedStageId: STAGE_ID });
+      currentActor = boardActor(companyId);
+
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({ decision: "approved", comment: "board: the requested changes landed" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(Object.keys(res.body).sort()).toEqual(["commentId", "decisionId", "executionState", "outcome", "reconciled", "stageId", "stageType"]);
+
+      const rows = await overrideRows(issueId);
+      expect(rows.decisions).toHaveLength(1);
+      expect(rows.activity).toHaveLength(1);
+      expect(rows.activity[0]!.details).toEqual({
+        stageId: STAGE_ID,
+        stageType: "review",
+        decision: "approved",
+        displacedParticipant: { type: "agent", agentId: reviewerAgentId, userId: null },
+        commentId: res.body.commentId,
+      });
+    });
+
+    it("still refuses an agent caller at the board-only gate even with a reason", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedIssue();
+      const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+      currentActor = agentActor(companyId, reviewerAgentId);
+
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({ decision: "approved", comment: "lgtm", displacementReason: "I am the reviewer" });
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe("Board access required");
+      const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(after!.executionState).toEqual(before!.executionState);
+      const rows = await overrideRows(issueId);
+      expect(rows.decisions).toHaveLength(0);
+      expect(rows.activity).toHaveLength(0);
+    });
+
+    it("still refuses a non-owner/admin board caller and an unopted route even with a reason", async () => {
+      const { companyId, issueId } = await seedIssue({ membershipRole: "operator" });
+      currentActor = boardActor(companyId);
+      const body = { decision: "approved", comment: "lgtm", displacementReason: "board reason" };
+
+      const notAdmin = await request(app).post(`/api/issues/${issueId}/execution-stage/board-decision`).send(body);
+      expect(notAdmin.status).toBe(403);
+      expect(notAdmin.body.error).toBe("Company owner or admin required to decide an execution stage");
+
+      process.env.PAPERCLIP_BOARD_STAGE_OVERRIDE = "0";
+      const flagOff = await request(app).post(`/api/issues/${issueId}/execution-stage/board-decision`).send(body);
+      expect(flagOff.status).toBe(404);
+
+      const rows = await overrideRows(issueId);
+      expect(rows.decisions).toHaveLength(0);
+      expect(rows.comments).toHaveLength(0);
+      expect(rows.activity).toHaveLength(0);
+    });
+
+    it("does not accept displacementReason on the PATCH path from a board user or the reviewer agent", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedWithUserReturnAssignee();
+      const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+      currentActor = boardActor(companyId);
+      // The PATCH body schema rejects the field outright, so it can neither
+      // satisfy nor bypass any PATCH-path guard.
+      const boardClose = await request(app)
+        .patch(`/api/issues/${issueId}`)
+        .send({
+          status: "done",
+          doneTransitionOverride: { disposition: "upstream-equivalent-fix-no-deliverable-head", reason: "Tier 1" },
+          comment: "Closed at Tier 2 (live): board close attempt on a pending stage.",
+          displacementReason: "board reason",
+        });
+      expect(boardClose.status, JSON.stringify(boardClose.body)).toBe(400);
+
+      await db.insert(heartbeatRuns).values({ id: REVIEWER_RUN_ID, companyId, agentId: reviewerAgentId, status: "running" });
+      currentActor = agentActor(companyId, reviewerAgentId);
+      const agentVerdict = await request(app)
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "in_progress", comment: "Request changes: missing test.", displacementReason: "agent reason" });
+      expect(agentVerdict.status, JSON.stringify(agentVerdict.body)).toBe(400);
+
+      const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(after!.status).toBe(before!.status);
+      expect(after!.executionState).toEqual(before!.executionState);
+      const rows = await overrideRows(issueId);
+      expect(rows.decisions).toHaveLength(0);
+      expect(rows.comments).toHaveLength(0);
+      expect(rows.activity).toHaveLength(0);
+    });
+
+    it("keeps the displaced reviewer's late verdict refused and its later comment on the closed card a plain comment", async () => {
+      const { companyId, issueId, reviewerAgentId } = await seedWithUserReturnAssignee();
+      // The reviewer filed the card, so it keeps the creator's comment grant after
+      // the board hands the card back and closes it.
+      await db.update(issues).set({ createdByAgentId: reviewerAgentId }).where(eq(issues.id, issueId));
+      currentActor = boardActor(companyId);
+      const approved = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({
+          decision: "approved",
+          comment: "board: approving on the reviewer's behalf",
+          displacementReason: "Owner accepts the delivery without the pending review.",
+        });
+      expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+
+      await db.insert(heartbeatRuns).values({ id: REVIEWER_RUN_ID, companyId, agentId: reviewerAgentId, status: "running" });
+      // Unchanged: once the board decided the stage, the displaced reviewer's own
+      // request-changes verdict has no machine consequence: no decision row, and
+      // the completed ladder is not re-opened.
+      currentActor = agentActor(companyId, reviewerAgentId);
+      await request(app)
+        .patch(`/api/issues/${issueId}`)
+        .send({ status: "in_progress", comment: "Request changes: the guard misses the empty-head case." });
+      expect((await overrideRows(issueId)).decisions).toHaveLength(1);
+      const [afterVerdict] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect((afterVerdict!.executionState as Record<string, unknown>).status).toBe("completed");
+
+      currentActor = boardActor(companyId);
+      const closed = await request(app)
+        .patch(`/api/issues/${issueId}`)
+        .send({
+          status: "done",
+          doneTransitionOverride: { disposition: "upstream-equivalent-fix-no-deliverable-head", reason: "Tier 1" },
+          comment: "Closed at Tier 2 (live): board accepted the delivery.",
+        });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      const issueCountBefore = (await db.select().from(issues).where(eq(issues.companyId, companyId))).length;
+
+      // Unchanged: the displaced reviewer's later comment is a plain comment. It
+      // neither reopens the card nor writes a decision row nor spawns a redo child.
+      currentActor = agentActor(companyId, reviewerAgentId);
+      const comment = await request(app)
+        .post(`/api/issues/${issueId}/comments`)
+        .send({ body: "Request changes: the guard misses the empty-head case in server/src/x.ts." });
+      expect(comment.status, JSON.stringify(comment.body)).toBe(201);
+
+      const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(row!.status).toBe("done");
+      const { decisions } = await overrideRows(issueId);
+      expect(decisions).toHaveLength(1);
+      expect(decisions[0]!.actorUserId).toBe(USER_ID);
+      expect((await db.select().from(issues).where(eq(issues.companyId, companyId))).length).toBe(issueCountBefore);
+    });
   });
 });

@@ -4,6 +4,7 @@ import type {
   IssueExecutionMonitorClearReason,
   IssueExecutionMonitorPolicy,
   IssueExecutionMonitorState,
+  IssueExecutionParticipantSeat,
   IssueExecutionPolicy,
   IssueExecutionStage,
   IssueExecutionStagePrincipal,
@@ -199,7 +200,7 @@ const CODE_ACCEPTABLE_MARKER =
 const COMPLETED_STATUS: IssueExecutionState["status"] = "completed";
 const PENDING_STATUS: IssueExecutionState["status"] = "pending";
 const CHANGES_REQUESTED_STATUS: IssueExecutionState["status"] = "changes_requested";
-const MONITOR_INVALID_MESSAGE = "Monitor can only be scheduled on issues assigned to an agent in in_progress or in_review";
+const MONITOR_INVALID_MESSAGE = "Monitor can only be scheduled on issues assigned to an agent in in_progress, in_review, or blocked";
 const MONITOR_BOUNDS_EXHAUSTED_MESSAGE = "Monitor bounds are already exhausted";
 const STAGE_DECISION_COMMENT_HINT = "Include the decision comment in the same PATCH request; prior comments are not considered.";
 export const REDACTED_ISSUE_MONITOR_EXTERNAL_REF = "[redacted]";
@@ -240,6 +241,10 @@ function monitorMetadataFromState(state: IssueExecutionMonitorState | null | und
     maxAttempts: state?.maxAttempts ?? null,
     recoveryPolicy: state?.recoveryPolicy ?? null,
   };
+}
+
+function recoveredFact(state: IssueExecutionMonitorState | null | undefined) {
+  return state?.exhaustionRecoveredAt ? { exhaustionRecoveredAt: state.exhaustionRecoveredAt } : {};
 }
 
 function blankExecutionState(): IssueExecutionState {
@@ -319,6 +324,8 @@ function derivePersistedMonitorState(input: {
   const scheduledBy =
     scheduledByRaw === "assignee" || scheduledByRaw === "board" ? scheduledByRaw : null;
   const metadata = scheduledMonitor ? monitorMetadataFromPolicy(scheduledMonitor) : monitorMetadataFromState(fromState);
+  // The sticky "a recovery already ran" fact lives only in the persisted state.
+  const recovered = recoveredFact(fromState);
 
   if (nextCheckAt) {
     return {
@@ -329,6 +336,7 @@ function derivePersistedMonitorState(input: {
       notes,
       scheduledBy,
       ...metadata,
+      ...recovered,
       clearedAt: null,
       clearReason: null,
     };
@@ -342,6 +350,7 @@ function derivePersistedMonitorState(input: {
       attemptCount,
       lastTriggeredAt,
       ...metadata,
+      ...recovered,
     };
   }
 
@@ -354,6 +363,7 @@ function derivePersistedMonitorState(input: {
       notes,
       scheduledBy,
       ...metadata,
+      ...recovered,
       clearedAt: null,
       clearReason: null,
     };
@@ -374,6 +384,8 @@ function buildScheduledMonitorState(
     notes: monitor.notes ?? null,
     scheduledBy: monitor.scheduledBy,
     ...monitorMetadataFromPolicy(monitor),
+    // Only a board-armed write ends the epoch; an agent re-arm keeps the fact (it is refused anyway).
+    ...(monitor.scheduledBy === "board" ? {} : recoveredFact(previous)),
     clearedAt: null,
     clearReason: null,
   };
@@ -391,6 +403,7 @@ function buildTriggeredMonitorState(input: {
     notes: input.previous?.notes ?? null,
     scheduledBy: input.previous?.scheduledBy ?? null,
     ...monitorMetadataFromState(input.previous),
+    ...recoveredFact(input.previous),
     clearedAt: null,
     clearReason: null,
   };
@@ -400,6 +413,8 @@ function buildClearedMonitorState(input: {
   previous: IssueExecutionMonitorState | null;
   clearReason: IssueExecutionMonitorClearReason;
   clearedAt: Date;
+  /** The exhaustion recovery ran for an agent-armed monitor: record the sticky fact. */
+  exhaustionRecovered?: boolean;
 }): IssueExecutionMonitorState {
   return {
     status: "cleared",
@@ -409,6 +424,8 @@ function buildClearedMonitorState(input: {
     notes: input.previous?.notes ?? null,
     scheduledBy: input.previous?.scheduledBy ?? null,
     ...monitorMetadataFromState(input.previous),
+    ...recoveredFact(input.previous),
+    ...(input.exhaustionRecovered ? { exhaustionRecoveredAt: input.clearedAt.toISOString() } : {}),
     clearedAt: input.clearedAt.toISOString(),
     clearReason: input.clearReason,
   };
@@ -1050,6 +1067,8 @@ export function applyExecutionPolicyReArm(input: {
   issue: IssueLike;
   policy: IssueExecutionPolicy;
   executionState: IssueExecutionState;
+  /** The actor of the policy write that re-arms the pointer (SUP-24563 seat record). */
+  seatedBy?: IssueExecutionStagePrincipal | null;
 }): TransitionResult {
   const { issue, policy, executionState } = input;
   const rearm = rearmExecutionPolicyPointer({ policy, executionState });
@@ -1080,6 +1099,7 @@ export function applyExecutionPolicyReArm(input: {
     participant,
     returnAssignee,
     changesRequestedCount: 0,
+    seatedBy: input.seatedBy ?? null,
   });
   return { patch, workflowControlledAssignment: true };
 }
@@ -1581,6 +1601,18 @@ function carriedStallFields(
   };
 }
 
+function recordCompletedStageRounds(
+  previous: IssueExecutionState | null,
+  completedStageIds: readonly string[],
+): Pick<IssueExecutionState, "completedStageRounds"> {
+  const rounds = { ...(previous?.completedStageRounds ?? {}) };
+  const roundStageId = previous?.status === PENDING_STATUS ? previous.currentStageId : null;
+  if (roundStageId && previous?.pendingSince && completedStageIds.includes(roundStageId)) {
+    rounds[roundStageId] = previous.pendingSince;
+  }
+  return Object.keys(rounds).length > 0 ? { completedStageRounds: rounds } : {};
+}
+
 function buildCompletedState(
   previous: IssueExecutionState | null,
   currentStage: IssueExecutionStage,
@@ -1606,6 +1638,8 @@ function buildCompletedState(
     changesRequestedCount: 0,
     approvalStatus: previous?.approvalStatus,
     delivery: previous?.delivery,
+    childCarrierClaim: previous?.childCarrierClaim,
+    ...recordCompletedStageRounds(previous, completedStageIds),
     ...carriedStallFields(previous, null),
   };
 }
@@ -1632,6 +1666,8 @@ function buildStateWithCompletedStages(input: {
     monitor: input.previous?.monitor ?? null,
     approvalStatus: input.previous?.approvalStatus,
     delivery: input.previous?.delivery,
+    childCarrierClaim: input.previous?.childCarrierClaim,
+    ...recordCompletedStageRounds(input.previous, input.completedStageIds),
     ...carriedStallFields(input.previous, input.previous?.currentStageId ?? null),
   };
 }
@@ -1658,8 +1694,29 @@ function buildSkippedStageCompletedState(input: {
     monitor: input.previous?.monitor ?? null,
     approvalStatus: input.previous?.approvalStatus,
     delivery: input.previous?.delivery,
+    childCarrierClaim: input.previous?.childCarrierClaim,
+    ...recordCompletedStageRounds(input.previous, input.completedStageIds),
     ...carriedStallFields(input.previous, null),
   };
+}
+
+function toStagePrincipal(principal: IssueExecutionStagePrincipal): IssueExecutionStagePrincipal {
+  return principal.type === "agent"
+    ? { type: "agent", agentId: principal.agentId ?? null, userId: null }
+    : { type: "user", userId: principal.userId ?? null, agentId: null };
+}
+
+/**
+ * SUP-24563: the record of who seated `participant`: always the actor of the
+ * seating transition. A participant that re-seats itself is recorded as its
+ * own seater, whoever seated it before, so a seat another principal gave it
+ * never carries over to work the participant itself moved back into review.
+ */
+function buildParticipantSeat(
+  participant: IssueExecutionStagePrincipal,
+  seatedBy: IssueExecutionStagePrincipal | null,
+): IssueExecutionParticipantSeat {
+  return { participant: toStagePrincipal(participant), seatedBy: seatedBy ? toStagePrincipal(seatedBy) : null };
 }
 
 function buildPendingState(input: {
@@ -1671,6 +1728,7 @@ function buildPendingState(input: {
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
   deliveryAuthor?: IssueExecutionStagePrincipal | null;
+  seatedBy: IssueExecutionStagePrincipal | null;
 }): IssueExecutionState {
   return {
     status: PENDING_STATUS,
@@ -1680,6 +1738,7 @@ function buildPendingState(input: {
     currentParticipant: input.participant,
     returnAssignee: input.returnAssignee,
     deliveryAuthor: input.deliveryAuthor ?? input.previous?.deliveryAuthor ?? null,
+    participantSeat: buildParticipantSeat(input.participant, input.seatedBy),
     reviewRequest: input.reviewRequest ?? null,
     completedStageIds: input.previous?.completedStageIds ?? [],
     skippedStageIds: mergeSkippedStageIds(input.previous),
@@ -1688,8 +1747,10 @@ function buildPendingState(input: {
     monitor: input.previous?.monitor ?? null,
     changesRequestedCount: input.changesRequestedCount ?? input.previous?.changesRequestedCount ?? 0,
     pendingSince: new Date().toISOString(),
+    ...recordCompletedStageRounds(input.previous, []),
     approvalStatus: input.previous?.approvalStatus,
     delivery: input.previous?.delivery,
+    childCarrierClaim: input.previous?.childCarrierClaim,
     ...carriedStallFields(input.previous, input.stage.id),
   };
 }
@@ -1740,6 +1801,8 @@ function buildPendingStagePatch(input: {
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
   deliveryAuthor?: IssueExecutionStagePrincipal | null;
+  /** The actor of the seating transition; null when there is none (SUP-24563). */
+  seatedBy: IssueExecutionStagePrincipal | null;
 }) {
   input.patch.status = "in_review";
   Object.assign(input.patch, patchForPrincipal(input.participant));
@@ -1752,6 +1815,7 @@ function buildPendingStagePatch(input: {
     reviewRequest: input.reviewRequest,
     changesRequestedCount: input.changesRequestedCount,
     deliveryAuthor: input.deliveryAuthor,
+    seatedBy: input.seatedBy,
   });
 }
 
@@ -1972,6 +2036,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           participant: currentParticipant,
           returnAssignee: existingState?.returnAssignee ?? null,
           reviewRequest: effectiveReviewRequest,
+          seatedBy: actor,
         });
       }
       return { patch };
@@ -2021,6 +2086,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           currentAssignee,
         }) ?? actor,
         reviewRequest: effectiveReviewRequest,
+        seatedBy: actor,
       });
       return {
         patch,
@@ -2095,6 +2161,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             currentAssignee,
           }) ?? actor,
           reviewRequest: input.reviewRequest ?? null,
+          seatedBy: actor,
         });
         return {
           patch,
@@ -2175,6 +2242,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
               returnAssignee,
               reviewRequest: effectiveReviewRequest,
               changesRequestedCount: nextRounds,
+              seatedBy: actor,
             });
             return {
               patch,
@@ -2233,6 +2301,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             returnAssignee,
             reviewRequest: effectiveReviewRequest,
             changesRequestedCount: nextRounds,
+            seatedBy: actor,
           });
           return {
             patch,
@@ -2299,6 +2368,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           participant: explicitAssignee,
           returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
           reviewRequest: effectiveReviewRequest,
+          seatedBy: actor,
         });
         return { patch };
       }
@@ -2348,6 +2418,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           currentAssignee,
         }) ?? actor,
         reviewRequest: effectiveReviewRequest,
+        seatedBy: actor,
       });
       return {
         patch,
@@ -2464,6 +2535,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     returnAssignee,
     reviewRequest: input.reviewRequest ?? null,
     deliveryAuthor: currentAssignee,
+    seatedBy: actor,
   });
   return {
     patch,
@@ -2518,7 +2590,30 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
         attemptCount: currentMonitorState?.attemptCount ?? 0,
         now: new Date(),
       });
-      if (exhaustedReason) {
+      // Recovery is evaluated only by a due dispatch, and after the last
+      // permitted fire the owner's re-arm is the only way a later dispatch can
+      // exist. So an agent-armed re-arm of a monitor that has fired before and
+      // names a `recoveryPolicy` is persisted like any other schedule (refusing
+      // it would leave the configured recovery unreachable): the due dispatch
+      // sees attemptCount + 1 over the bounds and runs exhaustion + recovery
+      // instead of a check. Board-armed monitors, monitors without an explicit
+      // recoveryPolicy, and the initial arm (nothing fired) keep the refusal.
+      // Once the exhaustion recovery ran (`exhaustionRecoveredAt`, recorded when it
+      // runs and kept by every clear, re-arm and bound change), the owner agent
+      // cannot re-arm this issue's monitor again: one recovery per epoch, so an agent
+      // cannot cycle re-arm -> exhaustion -> recovery. Only a board-armed write
+      // (which drops the fact) starts a new epoch.
+      if (currentMonitorState?.exhaustionRecoveredAt && input.policy.monitor.scheduledBy === "assignee") {
+        throw unprocessable(MONITOR_BOUNDS_EXHAUSTED_MESSAGE, {
+          clearReason: exhaustedReason ?? "max_attempts_exhausted",
+          recoveryAlreadyRan: true,
+        });
+      }
+      const exhaustionReachesRecovery =
+        (currentMonitorState?.attemptCount ?? 0) > 0 &&
+        input.policy.monitor.scheduledBy === "assignee" &&
+        input.policy.monitor.recoveryPolicy != null;
+      if (exhaustedReason && !exhaustionReachesRecovery) {
         throw unprocessable(MONITOR_BOUNDS_EXHAUSTED_MESSAGE, { clearReason: exhaustedReason });
       }
       patch.monitorNextCheckAt = new Date(input.policy.monitor.nextCheckAt);
@@ -2616,6 +2711,7 @@ export function buildIssueMonitorClearedPatch(input: {
   policy: IssueExecutionPolicy | null;
   clearReason: IssueExecutionMonitorClearReason;
   clearedAt?: Date;
+  exhaustionRecovered?: boolean;
 }) {
   const existingState = parseIssueExecutionState(input.issue.executionState);
   const currentMonitorState = derivePersistedMonitorState({
@@ -2627,6 +2723,7 @@ export function buildIssueMonitorClearedPatch(input: {
     previous: currentMonitorState,
     clearReason: input.clearReason,
     clearedAt: input.clearedAt ?? new Date(),
+    exhaustionRecovered: input.exhaustionRecovered,
   });
 
   return {
@@ -2705,6 +2802,7 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
       issue: scopedInput.issue,
       policy: input.policy,
       executionState: pruned.state,
+      seatedBy: actorPrincipal(input.actor),
     });
     if (pruned.droppedStageIds.length > 0) rearmed.droppedStageIds = pruned.droppedStageIds;
     return rearmed;
@@ -2845,6 +2943,16 @@ export interface BoardStageDecisionInput {
    * (SUP-15805 addendum item 4).
    */
   actorUserId?: string | null;
+  /**
+   * SUP-25518: the id of the latest durable `approved` row for each stage in
+   * `decidedStageIds` whose row is bound to the current delivered head and
+   * review round ({@link executionDecisionBindingMatches}). An approval whose
+   * current stage is still pending on such a row reconciles that stage from
+   * this row before any later stage is targeted, and writes no second decision
+   * row. A pending current stage whose approval is absent here (unbound or
+   * stale) is decided afresh by the board approval.
+   */
+  durableApprovalIds?: ReadonlyMap<string, string>;
 }
 
 export interface BoardStageDecisionResult {
@@ -2857,6 +2965,14 @@ export interface BoardStageDecisionResult {
    */
   displacedParticipant: IssueExecutionStagePrincipal | null;
   workflowControlledAssignment: boolean;
+  /**
+   * SUP-25518: the existing durable decision, bound to the current head and
+   * round, that the patch reconciles the projection from. When set, the caller
+   * records this id as `lastDecisionId` and inserts no decision row. Null for
+   * a fresh decision, including a fresh approval of a pending stage whose
+   * durable approval is bound to another head or round.
+   */
+  reconciledDecisionId: string | null;
 }
 
 /**
@@ -2922,6 +3038,98 @@ function resolveBoardTargetStage(
 }
 
 /**
+ * SUP-25518: the head and review round an execution decision is made on. The
+ * head is the delivery identity recorded for the round (`delivery.headSha`,
+ * else the stall bookkeeping `deliveredHeadSha`); the round is the current
+ * stage's `pendingSince`, stamped each time a stage arms. Either is null when
+ * the state records none.
+ */
+export interface ExecutionDecisionBinding {
+  deliveredHeadSha: string | null;
+  reviewRoundStartedAt: Date | null;
+}
+
+export function executionDecisionBinding(
+  state: IssueExecutionState | Record<string, unknown> | null | undefined,
+): ExecutionDecisionBinding {
+  const parsed = parseIssueExecutionState(state);
+  const deliveryHead = deliveryBindingValue(parsed?.delivery, "headSha");
+  const head =
+    typeof deliveryHead === "string" && deliveryHead.length > 0 ? deliveryHead : parsed?.deliveredHeadSha ?? null;
+  const roundMs = parsed?.pendingSince ? Date.parse(parsed.pendingSince) : Number.NaN;
+  return {
+    deliveredHeadSha: head && head.length > 0 ? head : null,
+    reviewRoundStartedAt: Number.isNaN(roundMs) ? null : new Date(roundMs),
+  };
+}
+
+/**
+ * The binding for a decision whose own request certified a delivered head.
+ * When the written state stamps `approvalStatus.finalDelivery` for this
+ * decision, the decision is bound to that stamped head, the one value the
+ * final delivery preflight read, so the decision and the certification cannot
+ * name different heads. Otherwise the state's recorded head binds it.
+ */
+export function certifiedExecutionDecisionBinding(
+  state: IssueExecutionState | Record<string, unknown> | null | undefined,
+  writtenState: unknown,
+  decisionId: string,
+): ExecutionDecisionBinding {
+  const binding = executionDecisionBinding(state);
+  const approvalStatus =
+    writtenState && typeof writtenState === "object"
+      ? (writtenState as { approvalStatus?: unknown }).approvalStatus
+      : null;
+  const finalDelivery =
+    approvalStatus && typeof approvalStatus === "object"
+      ? (approvalStatus as { finalDelivery?: unknown }).finalDelivery
+      : null;
+  if (!finalDelivery || typeof finalDelivery !== "object") return binding;
+  const { headSha, decisionId: stampedDecisionId } = finalDelivery as { headSha?: unknown; decisionId?: unknown };
+  if (stampedDecisionId !== decisionId || typeof headSha !== "string" || headSha.length === 0) return binding;
+  return { ...binding, deliveredHeadSha: headSha };
+}
+
+/**
+ * SUP-25518: whether a durable decision row may be reused for the current
+ * round. Both bindings must be recorded and equal, and the head the final
+ * delivery preflight would certify (`certifiedHeadSha`, when one resolved)
+ * must be the row's head. An unbound (legacy) row never matches.
+ */
+export function executionDecisionBindingMatches(
+  row: { deliveredHeadSha: string | null; reviewRoundStartedAt: Date | null },
+  current: ExecutionDecisionBinding,
+  certifiedHeadSha: string | null,
+): boolean {
+  if (!row.deliveredHeadSha || !row.reviewRoundStartedAt) return false;
+  if (!current.deliveredHeadSha || !current.reviewRoundStartedAt) return false;
+  if (row.deliveredHeadSha !== current.deliveredHeadSha) return false;
+  if (row.reviewRoundStartedAt.getTime() !== current.reviewRoundStartedAt.getTime()) return false;
+  return certifiedHeadSha === null || certifiedHeadSha === row.deliveredHeadSha;
+}
+
+/**
+ * SUP-25518: the pending current stage whose latest durable verdict is already
+ * `approved`. This is the drift shape left when a write re-pends a stage after
+ * its approval committed (a non-terminal status write dissolves the completed
+ * projection, then an `in_review` write re-arms the ladder). The target
+ * selector treats the stage as decided, so without this the board cannot act.
+ * `decisionId` is the row to reconcile from when it is bound to the current
+ * head and round, else null: the board approval is then a fresh decision.
+ */
+function resolveDurablyApprovedPendingStage(
+  policy: IssueExecutionPolicy,
+  previous: IssueExecutionState | null,
+  decidedStageIds?: readonly string[],
+  durableApprovalIds?: ReadonlyMap<string, string>,
+): { stage: IssueExecutionStage; decisionId: string | null } | null {
+  if (previous?.status !== PENDING_STATUS || !previous.currentStageId) return null;
+  const stage = findStageById(policy, previous.currentStageId);
+  if (!stage || !(decidedStageIds ?? []).includes(stage.id)) return null;
+  return { stage, decisionId: durableApprovalIds?.get(stage.id) ?? null };
+}
+
+/**
  * SUP-15805: a board user approves or requests changes on an execution stage on
  * behalf of an (unresponsive or absent) agent participant. Unlike the PATCH
  * decision path this function is NOT bound to `principalsEqual(participant,
@@ -2953,7 +3161,19 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     input.policy.stages.map((stage) => stage.id),
   ).state;
   const currentAssignee = assigneePrincipal(input.issue);
-  const targetStage = resolveBoardTargetStage(input.policy, previous, input.decidedStageIds);
+  // SUP-25518: an approval on a current stage still pending on a durable
+  // approval acts on that stage before any later stage is targeted, so a later
+  // stage's own approver is never skipped. A row bound to the current head and
+  // round is applied exactly as it would have applied when it was recorded (the
+  // caller writes no new row); an unbound or stale row is never reused, and the
+  // board approval is recorded as a fresh decision.
+  const durablyApproved =
+    input.decision === "approved"
+      ? resolveDurablyApprovedPendingStage(input.policy, previous, input.decidedStageIds, input.durableApprovalIds)
+      : null;
+  const targetStage =
+    durablyApproved?.stage ?? resolveBoardTargetStage(input.policy, previous, input.decidedStageIds);
+  const reconciledDecisionId = durablyApproved?.decisionId ?? null;
   if (!targetStage) throw new BoardStageNoUndecidedStageError();
 
   const returnAssignee = resolveReturnAssignee({
@@ -3003,6 +3223,7 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
         stage: nextStage,
         participant,
         returnAssignee: returnAssignee ?? null,
+        seatedBy: input.actorUserId ? { type: "user", userId: input.actorUserId, agentId: null } : null,
       });
     } else {
       // Final stage: complete the ladder and hand the card back to its return
@@ -3025,6 +3246,7 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
       targetStage,
       displacedParticipant,
       workflowControlledAssignment: true,
+      reconciledDecisionId,
     };
   }
 
@@ -3046,6 +3268,49 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     targetStage,
     displacedParticipant,
     workflowControlledAssignment: true,
+    reconciledDecisionId: null,
+  };
+}
+
+/**
+ * SUP-24612: the pending state of a stage participant a board decision would
+ * displace while it is still being asked for its verdict. Recorded on the
+ * `issue.board_stage_override` audit row beside the board's stated reason.
+ */
+export interface DisplacedParticipantPendingState {
+  status: "pending";
+  stageId: string;
+  stageIndex: number | null;
+  stageType: IssueExecutionStage["type"];
+  participant: IssueExecutionStagePrincipal;
+  pendingSince: string | null;
+}
+
+/**
+ * SUP-24612: a displaced participant is mid-flight when the (locked) execution
+ * state is still `pending` on the very stage the board is deciding AND that
+ * stage's current participant is the one being displaced. The state row is the
+ * record's own statement that the stage still awaits this participant's verdict,
+ * it covers agent and user participants alike, and it costs no extra read.
+ * Returns null when the board displaces nobody or a participant who already
+ * decided (any non-pending state, or a pending state on another stage).
+ */
+export function resolveDisplacedParticipantPendingState(
+  previous: IssueExecutionState | null,
+  targetStage: IssueExecutionStage,
+  displaced: IssueExecutionStagePrincipal | null,
+): DisplacedParticipantPendingState | null {
+  if (!previous || previous.status !== PENDING_STATUS) return null;
+  if (previous.currentStageId !== targetStage.id) return null;
+  const participant = previous.currentParticipant;
+  if (!participant || !principalsEqual(participant, displaced)) return null;
+  return {
+    status: "pending",
+    stageId: targetStage.id,
+    stageIndex: previous.currentStageIndex ?? null,
+    stageType: targetStage.type,
+    participant,
+    pendingSince: previous.pendingSince ?? null,
   };
 }
 

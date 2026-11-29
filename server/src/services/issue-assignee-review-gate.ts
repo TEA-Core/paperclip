@@ -1,7 +1,7 @@
 import type { IssueExecutionStage } from "@paperclipai/shared";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { pluginManagedResources } from "@paperclipai/db";
+import { agents, pluginEntities, pluginManagedResources, plugins } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import {
@@ -150,6 +150,36 @@ export function isWikiHandoffTitle(title: unknown): boolean {
   );
 }
 
+const WIKI_MAINTAINER_QUALIFIED_RESOURCE_KEY =
+  `${WIKI_LLM_WIKI_PLUGIN_KEY}:agent:${WIKI_MAINTAINER_AGENT_KEY}` as const;
+
+const AMBIGUOUS_WIKI_MAINTAINER_AGENT_ID = "ambiguous-wiki-maintainer";
+const UNRESOLVED_WIKI_MAINTAINER_AGENT_ID = "unresolved-wiki-maintainer";
+
+function metadataMarksWikiMaintainer(metadata: unknown): boolean {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return false;
+  const record = metadata as Record<string, unknown>;
+  return [record.paperclipManagedResource, record.pluginManagedAgent].some((marker) => {
+    if (!marker || typeof marker !== "object" || Array.isArray(marker)) return false;
+    const row = marker as Record<string, unknown>;
+    const agentKey = row.agentKey ?? row.resourceKey;
+    const resourceKind = row.resourceKind;
+    return (
+      row.pluginKey === WIKI_LLM_WIKI_PLUGIN_KEY &&
+      agentKey === WIKI_MAINTAINER_AGENT_KEY &&
+      (resourceKind === undefined || resourceKind === "agent")
+    );
+  });
+}
+
+function bindingAgentId(data: unknown): string | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const record = data as Record<string, unknown>;
+  if (record.pluginKey !== undefined && record.pluginKey !== WIKI_LLM_WIKI_PLUGIN_KEY) return null;
+  if (record.resourceKey !== undefined && record.resourceKey !== WIKI_MAINTAINER_AGENT_KEY) return null;
+  return typeof record.agentId === "string" && record.agentId.length > 0 ? record.agentId : null;
+}
+
 export async function resolveCanonicalWikiMaintainerAgentId(
   db: Db,
   companyId: string,
@@ -157,19 +187,65 @@ export async function resolveCanonicalWikiMaintainerAgentId(
 ): Promise<string | null> {
   if (!issue?.title?.trim() && !issue?.description?.trim()) return null;
   if (!isWikiHandoffTitle(issue.title)) return null;
-  const rows = await db
-    .select({ resourceId: pluginManagedResources.resourceId })
-    .from(pluginManagedResources)
-    .where(
-      and(
+  const [resourceRows, bindings] = await Promise.all([
+    db
+      .select({
+        resourceKey: pluginManagedResources.resourceKey,
+        resourceId: pluginManagedResources.resourceId,
+      })
+      .from(pluginManagedResources)
+      .where(and(
         eq(pluginManagedResources.companyId, companyId),
         eq(pluginManagedResources.pluginKey, WIKI_LLM_WIKI_PLUGIN_KEY),
         eq(pluginManagedResources.resourceKind, "agent"),
-        eq(pluginManagedResources.resourceKey, WIKI_MAINTAINER_AGENT_KEY),
-      ),
-    )
-    .then((found) => found);
-  return rows[0]?.resourceId ?? null;
+        inArray(pluginManagedResources.resourceKey, [
+          WIKI_MAINTAINER_AGENT_KEY,
+          WIKI_MAINTAINER_QUALIFIED_RESOURCE_KEY,
+        ]),
+      )),
+    db
+      .select({ data: pluginEntities.data })
+      .from(pluginEntities)
+      .innerJoin(plugins, eq(pluginEntities.pluginId, plugins.id))
+      .where(and(
+        eq(pluginEntities.companyId, companyId),
+        eq(pluginEntities.entityType, "managed_agent"),
+        eq(pluginEntities.externalId, `managed:agent:${companyId}:${WIKI_MAINTAINER_AGENT_KEY}`),
+        eq(plugins.pluginKey, WIKI_LLM_WIKI_PLUGIN_KEY),
+      )),
+  ]);
+  const resourceId = resourceRows.find((row) => row.resourceKey === WIKI_MAINTAINER_AGENT_KEY)?.resourceId
+    ?? resourceRows[0]?.resourceId
+    ?? null;
+  const boundIds = bindings.map((row) => bindingAgentId(row.data)).filter((id): id is string => id !== null);
+  const candidateIds = [resourceId, ...boundIds].filter((id): id is string => id !== null);
+  const liveCandidates = candidateIds.length === 0
+    ? []
+    : await db
+      .select({ id: agents.id, metadata: agents.metadata })
+      .from(agents)
+      .where(and(
+        eq(agents.companyId, companyId),
+        ne(agents.status, "terminated"),
+        inArray(agents.id, candidateIds),
+      ));
+  if (liveCandidates.length > 0) {
+    const markedIds = new Set(liveCandidates
+      .filter((agent) => metadataMarksWikiMaintainer(agent.metadata))
+      .map((agent) => agent.id));
+    return candidateIds.find((id) => markedIds.has(id)) ?? UNRESOLVED_WIKI_MAINTAINER_AGENT_ID;
+  }
+  const liveAgents = await db
+    .select({ id: agents.id, metadata: agents.metadata })
+    .from(agents)
+    .where(and(
+      eq(agents.companyId, companyId),
+      ne(agents.status, "terminated"),
+    ));
+  const marked = liveAgents.filter((agent) => metadataMarksWikiMaintainer(agent.metadata));
+  if (marked.length === 1) return marked[0]!.id;
+  if (marked.length > 1) return AMBIGUOUS_WIKI_MAINTAINER_AGENT_ID;
+  return candidateIds.length > 0 ? UNRESOLVED_WIKI_MAINTAINER_AGENT_ID : null;
 }
 
 function isWorkflowControlledPendingReviewParticipant(input: {
@@ -240,6 +316,68 @@ export function isUnassignedWikiHandoffCancellation(input: {
   );
 }
 
+// Request attribution an issue write carries without setting an issue field.
+const ISSUE_WRITE_ATTRIBUTION_KEYS: ReadonlySet<string> = new Set([
+  "actorAgentId",
+  "actorAgentApiKeyId",
+  "actorRunId",
+  "actorRunStopId",
+  "actorUserId",
+  "boardApiKeyId",
+  "expectedUpdatedAt",
+]);
+
+/**
+ * SUP-24762: true when an issue write sets no issue field: every present key
+ * is undefined or request attribution. A comment-only PATCH is such a write.
+ * It cannot change who holds a Wiki handoff or what the handoff is, so the
+ * Wiki handoff guard must not judge the stored assignee as if it were written
+ * (a human reviewer's seat stores assigneeAgentId null). A write with any
+ * other key, including null values and bookkeeping keys, is not field-less.
+ */
+export function isFieldlessIssueWrite(data: Record<string, unknown>): boolean {
+  return Object.entries(data).every(
+    ([key, value]) => value === undefined || ISSUE_WRITE_ATTRIBUTION_KEYS.has(key),
+  );
+}
+
+/**
+ * SUP-24632: the second and only other write the Wiki handoff guard admits
+ * without the canonical Maintainer as the resulting assignee. The board stage
+ * decision (`POST /issues/:id/execution-stage/board-decision`) closing the final
+ * stage of an unowned handoff hands the card back to a null return-to; nobody is
+ * assigned before or after. All conditions hold together:
+ * - the caller marks the write as that route's decision (the guard's
+ *   `boardStageDecision` input, fed by an internal field no request schema accepts);
+ * - the write carries no assignee field (`assigneeAgentId`/`assigneeUserId`);
+ * - the stored row has no agent and no user assignee (both exactly null).
+ * With no assignee field written, the row keeps its stored null assignees, so
+ * the exemption can only leave an unassigned handoff unassigned. Any assignee
+ * write, any owned row, and any unknown (undefined) stored assignee stay guarded.
+ */
+export function isUnassignedWikiHandoffBoardStageDecision(input: {
+  assigneeFieldWritten: boolean;
+  currentAssigneeAgentId: string | null | undefined;
+  currentAssigneeUserId: string | null | undefined;
+}): boolean {
+  return (
+    input.assigneeFieldWritten === false &&
+    input.currentAssigneeAgentId === null &&
+    input.currentAssigneeUserId === null
+  );
+}
+
+function wikiReviewKeepsCanonicalReturnAssignee(input: {
+  canonical: string;
+  executionState: unknown;
+  workflowControlledAssignment?: boolean;
+}): boolean {
+  if (input.workflowControlledAssignment !== true) return false;
+  const state = parseIssueExecutionState(input.executionState);
+  if (state?.currentParticipant?.type !== "user") return false;
+  return state.returnAssignee?.type === "agent" && state.returnAssignee.agentId === input.canonical;
+}
+
 export async function assertWikiHandoffWriteIntegrity(input: {
   db: Db | { select: unknown };
   companyId: string;
@@ -261,6 +399,15 @@ export async function assertWikiHandoffWriteIntegrity(input: {
    */
   cancellation?: {
     requestedStatus: unknown;
+    assigneeFieldWritten: boolean;
+    currentAssigneeUserId: string | null | undefined;
+  };
+  /**
+   * SUP-24632: the board stage decision's marker and assignee shape, so the
+   * guard can admit a final-stage close of an unassigned handoff. Omit it at
+   * doors that cannot be that decision; without it the exemption never applies.
+   */
+  boardStageDecision?: {
     assigneeFieldWritten: boolean;
     currentAssigneeUserId: string | null | undefined;
   };
@@ -293,6 +440,14 @@ export async function assertWikiHandoffWriteIntegrity(input: {
       assigneeFieldWritten: input.cancellation.assigneeFieldWritten,
       currentAssigneeAgentId: input.currentAssigneeAgentId,
       currentAssigneeUserId: input.cancellation.currentAssigneeUserId,
+    })
+  ) return;
+  if (
+    input.boardStageDecision &&
+    isUnassignedWikiHandoffBoardStageDecision({
+      assigneeFieldWritten: input.boardStageDecision.assigneeFieldWritten,
+      currentAssigneeAgentId: input.currentAssigneeAgentId,
+      currentAssigneeUserId: input.boardStageDecision.currentAssigneeUserId,
     })
   ) return;
   if (
@@ -342,6 +497,14 @@ export function wikiHandoffWriteWouldViolate(input: {
     ? input.incomingAssigneeAgentId
     : null;
   if (incoming !== canonical) {
+    if (
+      incoming === null &&
+      wikiReviewKeepsCanonicalReturnAssignee({
+        canonical,
+        executionState: input.executionState,
+        workflowControlledAssignment: input.workflowControlledAssignment,
+      })
+    ) return null;
     if (
       (incoming !== null || (
         input.actorAgentId === canonical &&

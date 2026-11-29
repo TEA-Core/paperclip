@@ -1,5 +1,13 @@
+import { runIsIssueAuthor } from "../services/issue-execution-lease.js";
 import { setIssueTitle } from "../services/issue-title.js";
+import {
+  assertReviewEntryRequest,
+  listReviewEntryBlockers,
+  prepareReviewEntry,
+  verifyReviewEntryAtTransition,
+} from "../services/review-entry-precondition.js";
 import { setIssueTitleSchema } from "@paperclipai/shared";
+import type { DoneTierDeclaration } from "@paperclipai/shared/validators/issue";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
@@ -38,6 +46,7 @@ import {
   gt,
   inArray,
   isNull,
+  ne,
   not,
   notInArray,
   sql,
@@ -45,6 +54,13 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
+import {
+  BOARD_LANDING_PROOF_ACTION,
+  BOARD_LANDING_PROOF_WORK_PRODUCT_SOURCE,
+  boardLandingProofIneligibility,
+  loadAttachedBoardLandingProof,
+  verifyBoardLandingProof,
+} from "../services/board-landing-proof.js";
 import {
   activityLog,
   agentSessionGoalActions,
@@ -65,6 +81,7 @@ import {
   issueComments,
   issueDocuments,
   issueExecutionDecisions,
+  issueReviewEntryReceipts,
   issueRelations,
   issueRecoveryActions,
   issueThreadInteractions,
@@ -104,6 +121,7 @@ import {
   resolveCreateIssueStatusDefault,
   resolveIssueRecoveryActionSchema,
   retryWorkspaceExportSchema,
+  attachIssueLandingProofSchema,
   runnerGoalActionRequestSchema,
   feedbackTargetTypeSchema,
   feedbackTraceStatusSchema,
@@ -208,27 +226,40 @@ import {
   documentAnnotationService,
   logActivity,
   logActivityInTransaction,
+  logActivityInTransactionBestEffort,
   publishActivity,
   persistActivity,
   projectService,
   routineService,
   workProductService,
 } from "../services/index.js";
-import { redactIssueCommentBody } from "../services/issues.js";
+import { recordedLostFutureMonitorCheck, redactIssueCommentBody } from "../services/issues.js";
 import { isValidGitBranchName } from "../services/execution-workspace-branch-ownership.js";
 import { toIssueWorkProduct } from "../services/work-products.js";
+import {
+  carrierArmBlock,
+  classifyAncestorCarrierHead,
+  recordChildCarrierDecision,
+} from "../services/child-carrier-attribution.js";
 import {
   armMergeOnApproval,
   parseRepoUrl,
   publishApprovalStatus,
   recordApprovalAnchor,
   readCertifiedFinalDelivery,
+  readUncertifiedFinalDelivery,
+  recheckMergedFirstWorkProducts,
   recordApprovalPublishOutcome,
   resolveApprovalDecisionHead,
   preflightFinalDelivery,
   type DecisionHeadResolution,
   resolveIssueRepoContext,
   resolveCardDeliveryBranchOwnership,
+  // SUP-23026 (AS-05): the write path shares the approval-time verifiers so a
+  // recorded bound-PR identity is proven by the exact same checks that will
+  // re-verify it at publish/arming time.
+  deliveryBindingValidationError,
+  resolveExactBoundPullRequest,
   resolveLinkedPullRequestsWithState,
   publishHeadBoundRelease,
   DEFAULT_RELEASE_DEADLINES,
@@ -246,10 +277,12 @@ import {
   type ArmingOutcome,
   type MergeArmingDecision,
 } from "../services/merge-arming.js";
+import { readPublicationCloseEligibility } from "../services/publication-close-eligibility.js";
 import { evaluateApprovingLadder, evaluateCertificateProvenance } from "../services/release-ladder.js";
 import {
   evaluateStageIntegrity,
   resolveSelfApprovalPrincipals,
+  latestDecisionPerStage,
   listDurablyApprovedStageIds,
   readApprovalHeadDelta,
   readApprovalPullRequest,
@@ -282,7 +315,9 @@ import {
 } from "../services/plan-review-context.js";
 import {
   countLadderedChildren,
+  boardLandingProofCloseBlocker,
   evaluateDoneTransitionGuard,
+  prepareLandingDebtClose,
   evaluateDoneTierDeclaration,
   resolveCitedCommits,
   DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS,
@@ -290,13 +325,15 @@ import {
   TIER2_FORM,
   TIER2_RECORD_ONLY_FORM,
   findMissingAdr072CloseLadderStages,
-  renderDoneTierDeclaration,
+  resolveDoneTierDeclarationSources,
+  DONE_TIER_DUAL_SOURCE_CONFLICT_CODE,
   measureNoRepositoryLandingForClose,
   noRepositoryLandingAuditDetails,
   noRepositoryStructuredFormSuffix,
   noRepositoryTier1FormSuffix,
   TIER1_FORM,
   verifyNoRepositoryLandingAtTransition,
+  verifyZeroDeltaCloseAtTransition,
   writeAuditLog,
   writeGuardSkippedAuditLog,
   writeDoneTransitionRefusedAuditLog,
@@ -304,6 +341,7 @@ import {
   type DoneTransitionOverride,
   type NoRepositoryLandingCloseRequest,
   type NoRepositoryLandingMeasurement,
+  type ZeroDeltaCloseMeasurement,
 } from "../services/done-transition-guard.js";
 import {
   decideIssueReviewPathRecovery,
@@ -438,7 +476,10 @@ import {
   assertPatchableExecutionPolicyWrite,
   BoardStageNoUndecidedStageError,
   BoardStageSelfApprovalError,
+  certifiedExecutionDecisionBinding,
   diagnoseMissingApprovalStage,
+  executionDecisionBinding,
+  executionDecisionBindingMatches,
   listCurrentPolicyApprovedStageIds,
   type DurableApprovalIssue,
   isReviewChangesRequestedTransition,
@@ -448,8 +489,10 @@ import {
   redactIssueMonitorExternalRef,
   REVIEW_STALL_ESCALATED_ACTION,
   resolvePatchExecutionPolicy,
+  resolveDisplacedParticipantPendingState,
   isSeatedStallArbiter,
   setIssueExecutionPolicyMonitorScheduledBy,
+  stripMonitorFromExecutionPolicy,
   assertExecutionDecisionSnapshotCurrent,
   foldExecutionPolicyAgentIds,
   foldExecutionStateAgentIds,
@@ -458,7 +501,8 @@ import {
 } from "../services/issue-execution-policy.js";
 import { resolveSummaryGenerationReturnAssignee } from "../services/summary-slots.js";
 import { applyReviewEscalationDecision } from "../services/issue-stage-decision.js";
-import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage } from "../services/issue-assignee-review-gate.js";
+import { assertIssueUpdateSeatsLawful } from "../services/execution-policy-seat-rules.js";
+import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isWikiHandoffTitle, resolveCanonicalWikiMaintainerAgentId } from "../services/issue-assignee-review-gate.js";
 import {
   type CallerSeat,
   type RefusalCaller,
@@ -519,6 +563,12 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../services/issue-queued-comment-queue.js";
+import {
+  deletedIssueActivityDetails,
+  issueAccessDecisionInput,
+  type IssueAccessAction,
+  type IssueAccessTarget,
+} from "../services/issue-access-input.js";
 
 const MAX_ISSUE_COMMENT_LIMIT = 500;
 // Strip must be re-applied after `.extend()`: the handler below rest-spreads the parsed body into
@@ -3035,7 +3085,8 @@ export const BOARD_STAGE_OVERRIDE_ECHO_WINDOW_SECONDS = 60;
  *   1. this PATCH closes the issue: it was not terminal before (`wasClosed` false), the new
  *      status is done/cancelled, and the caller is a user;
  *   2. the newest non-system, non-deleted comment on the thread is the comment an
- *      `issue.board_stage_override` activity row of this issue recorded (`details.commentId`),
+ *      `issue.board_stage_override` or `issue.board_stage_reconciled` activity row of this issue
+ *      recorded (`details.commentId`),
  *      and that row is inside the window — a comment posted since keeps the close note visible;
  *   3. that comment was authored by the same user as the closing request; and
  *   4. the closing note — trimmed and redacted exactly as `addComment` stores it — is
@@ -3084,7 +3135,7 @@ export async function findBoardStageOverrideEchoComment(
       and(
         eq(activityLog.entityType, "issue"),
         eq(activityLog.entityId, input.issueId),
-        eq(activityLog.action, "issue.board_stage_override"),
+        inArray(activityLog.action, ["issue.board_stage_override", "issue.board_stage_reconciled"]),
         sql`${activityLog.details} ->> 'commentId' = ${latest.id}`,
         sql`${activityLog.createdAt} > now() - (${BOARD_STAGE_OVERRIDE_ECHO_WINDOW_SECONDS}::int * interval '1 second')`,
       ),
@@ -4476,6 +4527,62 @@ function parseStrictIsoTimestampMs(value: unknown): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+/** Fields of the just-written issue row the landing-debt discharge re-checks. */
+type IssueRowForLandingDebt = {
+  statusVersion: number;
+  deliveryRequirement: string;
+  executionWorkspaceId: string | null;
+  projectWorkspaceId: string | null;
+  projectId: string | null;
+};
+
+// SUP-25478: refusals that rest on a GitHub read or a timing that can change.
+// Every other final-delivery preflight refusal repeats for the same delivery.
+const TRANSIENT_FINAL_DELIVERY_REASON_PREFIXES = ["head_unverifiable:", "unreadable_mention:", "head_moved:"];
+const TRANSIENT_LANDING_PROOF_CODES: Record<string, true> = {
+  merged_first_pr_unreadable: true,
+  merged_first_merged_after_verdict: true,
+  landing_proof_unverifiable: true,
+};
+
+/**
+ * SUP-25478: whether a final-delivery preflight refusal is deterministic for
+ * this delivery, and the remedy sentence that says so and names the lawful
+ * dispositions, so a retrying agent does not turn a refusal into a
+ * changes_requested bounce or a wake loop.
+ */
+function finalDeliveryRefusalDisposition(
+  reason: string,
+  landingProofCode: string | undefined,
+  deterministic?: boolean,
+): { deterministic: boolean; text: string } {
+  const transient = deterministic === undefined
+    ? TRANSIENT_FINAL_DELIVERY_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix)) ||
+      (landingProofCode !== undefined && TRANSIENT_LANDING_PROOF_CODES[landingProofCode] === true)
+    : !deterministic;
+  if (transient) {
+    return {
+      deterministic: false,
+      text:
+        " This refusal is not deterministic for this delivery: it rests on a GitHub read or a timing that can change, " +
+        "so the same final verdict may be submitted again once. Do not turn it into a changes_requested decision. " +
+        "If it refuses again, the lawful dispositions are: park the card blocked with an unblock descriptor that names " +
+        "this refusal; have a board user close the card through the board route; or re-issue the final verdict after " +
+        "the cause clears or a server fix for it deploys.",
+    };
+  }
+  return {
+    deterministic: true,
+    text:
+      " This refusal is deterministic for this delivery: the same final verdict is refused again until the delivery " +
+      "record or the pull request changes, so do not retry it unchanged and do not turn it into a changes_requested " +
+      "decision or a wake loop. The lawful dispositions are: fix what this refusal names, then submit the final " +
+      "verdict again; park the card blocked with an unblock descriptor that names this refusal; have a board user " +
+      "close the card through the board route (for example with an accepted doneTransitionOverride); or re-issue the " +
+      "final verdict after a server fix for this refusal deploys.",
+  };
+}
+
 export function issueRoutes(
   db: Db,
   storage: StorageService,
@@ -4538,12 +4645,16 @@ export function issueRoutes(
   } = {},
 ) {
   const router = Router();
-  const svc = issueService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
   const access = accessService(db);
   const secretProposals = createSecretProposalsService(db);
   const heartbeat = heartbeatService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
+  });
+  const svc = issueService(db, {
+    onExecutionLockCleared: async ({ run, issueId }) => {
+      await heartbeat.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId);
+    },
   });
   const commentWasCreatedByAssigneeRun = async (
     comment: { companyId: string; createdByRunId?: string | null },
@@ -4751,6 +4862,8 @@ export function issueRoutes(
     "assigneeAgentId" | "assigneeUserId"
   >;
   const FINAL_DELIVERY_PREFLIGHT_TIMEOUT_MS = 20_000;
+  // SUP-25478: the budget for the live recheck that runs under the issue row lock.
+  const MERGED_FIRST_RECHECK_TIMEOUT_MS = 15_000;
 
   async function resolveFinalDeliveryResolution(issue: FinalDeliveryIssue): Promise<FinalDeliveryResolution> {
     const [summaryGeneration] = await db
@@ -4839,12 +4952,28 @@ export function issueRoutes(
     };
   }
 
+  // SUP-24085: card completion, not stamp eligibility. `ladderIsTerminallyApproved`
+  // ignores post_merge stages so a pending post-merge stage cannot hold the merge
+  // stamp; an ADR-072 close ladder (pre_merge review, then post_merge stages) is
+  // therefore stamp-eligible after its first approve. A stage decision whose
+  // resulting state is pending on a stage that is neither completed nor skipped
+  // (post_merge included) redirects the requested close to that later stage: it
+  // does not complete the card and is not a delivery transition.
+  function leavesLadderPendingOnUndecidedStage(
+    policy: Parameters<typeof ladderIsTerminallyApproved>[0],
+    state: { status?: string | null; currentStageId?: string | null; completedStageIds?: string[]; skippedStageIds?: string[] } | undefined,
+  ): boolean {
+    if (state?.status !== "pending" || !state.currentStageId) return false;
+    const decided = new Set([...(state.completedStageIds ?? []), ...(state.skippedStageIds ?? [])]);
+    return (policy?.stages ?? []).some((stage) => stage.id === state.currentStageId && !decided.has(stage.id));
+  }
+
   async function preflightTerminalApproval(
     issue: FinalDeliveryIssue & { status?: string; updatedAt?: Date },
     patch: Record<string, unknown>,
     decision: MergeArmingDecision | null | undefined,
     policy: Parameters<typeof ladderIsTerminallyApproved>[0] = issue.executionPolicy,
-    options: { overrideAccepted?: boolean; prefetched?: FinalDeliveryPrefetch | null; locked?: { prefetch: FinalDeliveryPrefetch | null; tx: Db } } = {},
+    options: { overrideAccepted?: boolean; zeroDeltaProven?: boolean; prefetched?: FinalDeliveryPrefetch | null; locked?: { prefetch: FinalDeliveryPrefetch | null; tx: Db } } = {},
   ): Promise<void> {
     const rawPatchState = patch.executionState as Record<string, unknown> | undefined;
     const priorApprovalStatus = rawPatchState?.approvalStatus as Record<string, unknown> | undefined;
@@ -4853,7 +4982,14 @@ export function issueRoutes(
       patch.executionState = { ...rawPatchState, approvalStatus: rest };
     }
     const state = patch.executionState as
-      | { completedStageIds?: string[]; lastDecisionOutcome?: string | null; lastDecisionId?: string | null }
+      | {
+          status?: string | null;
+          currentStageId?: string | null;
+          completedStageIds?: string[];
+          skippedStageIds?: string[];
+          lastDecisionOutcome?: string | null;
+          lastDecisionId?: string | null;
+        }
       | undefined;
     if (!shouldPublishApprovalStatus(decision) || !ladderIsTerminallyApproved(policy, state)) return;
     if (issue.deliveryRequirement === "record_only") {
@@ -4895,26 +5031,147 @@ export function issueRoutes(
     }
     if (issue.deliveryRequirement === "record_only" || !resolution.repoBacked) return;
     const { verdict, deliveryOwnerIssueId } = resolution;
-    if (verdict.kind !== "resolved") {
-      if (options.overrideAccepted) return;
-      const remedy = `Delivery owner ${deliveryOwnerIssueId}: provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again. ${verdict.reason}`;
-      throw conflict("Final repository delivery preflight refused; stage remains pending", {
-        code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId, remedy,
-      });
-    }
     const rawState = patch.executionState as Record<string, unknown>;
     const prior = rawState.approvalStatus as Record<string, unknown> | undefined;
     const decisionId = state?.lastDecisionId;
+    if (verdict.kind !== "resolved") {
+      if (options.overrideAccepted) return;
+      if (options.zeroDeltaProven && verdict.reason.startsWith("no-pr:")) {
+        if (decisionId) {
+          patch.executionState = {
+            ...rawState,
+            approvalStatus: { ...prior, finalDeliveryUncertified: { decisionId, reason: `zero-delta: ${verdict.reason}` } },
+          };
+        }
+        return;
+      }
+      // SUP-24085: a stage approval that leaves the ladder pending on a later stage
+      // does not complete the card, so a card that owns no open PR is not refused.
+      // The decision certifies no head: the tag stops the post-commit hook from
+      // stamping a live head the preflight never saw. Every other unresolved
+      // verdict (draft, unreadable or moved head, ambiguous, ...) still refuses.
+      if (decisionId && verdict.reason.startsWith("no-pr:") && leavesLadderPendingOnUndecidedStage(policy, state)) {
+        patch.executionState = {
+          ...rawState,
+          approvalStatus: { ...prior, finalDeliveryUncertified: { decisionId, reason: verdict.reason } },
+        };
+        return;
+      }
+      // SUP-25478: every pull_request work product merged before the final
+      // verdict, and the primary's recorded merge commit is proven on the
+      // card's base branch. The verdict is recordable post-merge; the decision
+      // certifies no head, and the post-commit hook records the arm as
+      // skipped merged-before-verdict with that merge commit as evidence.
+      if (decisionId && verdict.mergedBeforeVerdict && verdict.reason.startsWith("no-pr:")) {
+        const { mergeCommitSha, workProduct, baseRef, mergedAt, coveredWorkProducts } = verdict.mergedBeforeVerdict;
+        // The verdict time is the admitted decision row's createdAt. A door that
+        // reuses an earlier durable row (the board stage-decision reconcile) reads
+        // it; every other door inserts the row later in this locked transaction
+        // with the default created_at = now(), the transaction timestamp. The
+        // unlocked pre-check defers to the locked one.
+        if (options.locked) {
+          // The merge proof was taken before this transaction. Re-read the card's
+          // pull_request work products under the row lock (FOR UPDATE): one not
+          // merged refuses, and one added or changed after the proof is verified
+          // live (its stored status is never trusted). Like the zero-delta close,
+          // these GitHub reads run under the row lock, within a bounded budget.
+          const lockedTx = options.locked.tx;
+          let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+          const recheck = await Promise.race([
+            recheckMergedFirstWorkProducts(lockedTx, issue.companyId, issue.id, coveredWorkProducts, baseRef),
+            // Executor form: the server's ES2023 compiler library has no Promise.withResolvers.
+            new Promise<{ ok: false; code: string; reason: string }>((resolve) => {
+              budgetTimer = setTimeout(() => resolve({
+                ok: false,
+                code: "merged_first_pr_unreadable",
+                reason: `the live recheck of the work products added after the merge proof did not finish within ${MERGED_FIRST_RECHECK_TIMEOUT_MS / 1000} seconds`,
+              }), MERGED_FIRST_RECHECK_TIMEOUT_MS);
+            }),
+          ]).catch((err: unknown) => ({
+            ok: false as const,
+            code: "merged_first_pr_unreadable",
+            reason: `the live recheck of the work products failed: ${err instanceof Error ? err.message : String(err)}`,
+          })).finally(() => clearTimeout(budgetTimer));
+          if (!recheck.ok) {
+            const landingProofRefusal = { code: recheck.code, reason: recheck.reason };
+            const disposition = finalDeliveryRefusalDisposition(verdict.reason, landingProofRefusal.code);
+            throw conflict("Final repository delivery preflight refused; stage remains pending", {
+              code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId,
+              remedy: `Delivery owner ${deliveryOwnerIssueId}: the merge proof was taken before this verdict, and the card's pull_request work products as they are now do not pass it: ${recheck.code}: ${recheck.reason}. A merged-first verdict needs every linked pull request merged and verified live: merge it, correct its record, or remove the work product if it is not this card's delivery, then submit the final verdict again. ${verdict.reason}${disposition.text}`,
+              deterministic: disposition.deterministic,
+              landingProofRefusal,
+            });
+          }
+          const [recordedDecision] = await lockedTx
+            .select({ decidedAtMs: sql<number>`extract(epoch from ${issueExecutionDecisions.createdAt}) * 1000`.mapWith(Number) })
+            .from(issueExecutionDecisions)
+            .where(and(eq(issueExecutionDecisions.companyId, issue.companyId), eq(issueExecutionDecisions.id, decisionId)));
+          const [stamp] = recordedDecision
+            ? [recordedDecision]
+            : await lockedTx
+              .select({ decidedAtMs: sql<number>`extract(epoch from now()) * 1000`.mapWith(Number) })
+              .from(issueRows)
+              .where(and(eq(issueRows.companyId, issue.companyId), eq(issueRows.id, issue.id)));
+          const mergedAtMs = Math.max(Date.parse(mergedAt), recheck.latestMergedAtMs ?? Number.NEGATIVE_INFINITY);
+          if (!stamp || !Number.isFinite(stamp.decidedAtMs) || !(mergedAtMs <= stamp.decidedAtMs)) {
+            const decidedAt = stamp && Number.isFinite(stamp.decidedAtMs) ? new Date(stamp.decidedAtMs).toISOString() : "an unreadable time";
+            const mergedAtText = Number.isFinite(mergedAtMs) ? new Date(mergedAtMs).toISOString() : "an unreadable time";
+            const reason = `the pull request merged at ${mergedAtText}, after this final verdict recorded at ${decidedAt}`;
+            const landingProofRefusal = { code: "merged_first_merged_after_verdict", reason };
+            const disposition = finalDeliveryRefusalDisposition(
+              verdict.reason,
+              landingProofRefusal.code,
+              recordedDecision ? true : undefined,
+            );
+            const nextStep = recordedDecision
+              ? `this verdict reuses decision row ${decisionId}, recorded before that merge, so reusing it refuses again. A merged-first verdict must follow every merge: have the stage participant submit a fresh final verdict, which records a new decision row, or have a board user close the card with an accepted doneTransitionOverride.`
+              : "A merged-first verdict must follow every merge; submit the final verdict again.";
+            throw conflict("Final repository delivery preflight refused; stage remains pending", {
+              code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId,
+              remedy: `Delivery owner ${deliveryOwnerIssueId}: every linked pull_request work product is MERGED, but ${reason}; ${nextStep} ${verdict.reason}${disposition.text}`,
+              deterministic: disposition.deterministic,
+              landingProofRefusal,
+            });
+          }
+        }
+        patch.executionState = {
+          ...rawState,
+          approvalStatus: {
+            ...prior,
+            finalDeliveryUncertified: {
+              decisionId,
+              reason: `merged-before-verdict: every linked pull_request work product merged before the final verdict; merge commit ${mergeCommitSha} recorded on ${workProduct} is on base branch ${baseRef}`,
+              mergeCommitSha,
+            },
+          },
+        };
+        return;
+      }
+      const disposition = finalDeliveryRefusalDisposition(verdict.reason, verdict.landingProofRefusal?.code);
+      const remedy = `Delivery owner ${deliveryOwnerIssueId}: ${verdict.remedy ?? "provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again."} ${verdict.reason}${disposition.text}`;
+      throw conflict("Final repository delivery preflight refused; stage remains pending", {
+        code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId, remedy,
+        deterministic: disposition.deterministic,
+        ...(verdict.landingProofRefusal ? { landingProofRefusal: verdict.landingProofRefusal } : {}),
+      });
+    }
     patch.executionState = {
       ...rawState,
       approvalStatus: {
         ...prior, approvedHeadSha: verdict.headSha,
         ...(decisionId
-          ? { finalDelivery: { ...verdict.pr, headSha: verdict.headSha, displayName: verdict.displayName, decisionId } }
+          ? { finalDelivery: {
+            ...verdict.pr, headSha: verdict.headSha, displayName: verdict.displayName, decisionId,
+            ...(verdict.childCarrierProof ? { childCarrierProof: verdict.childCarrierProof } : {}),
+          } }
           : {}),
       },
     };
   }
+
+  // SUP-24085: readUncertifiedFinalDelivery is shared from merge-arming.ts so
+  // every later stamp writer (this hook, merge-arming republish, and the
+  // approval-status reconciler) reads the tag the same way.
 
   // SUP-13904 / SUP-17163: shared post-transition merge-arming hook, run by every
   // door that records an approved review decision:
@@ -4949,6 +5206,11 @@ export function issueRoutes(
     closingTransition: boolean;
   }): Promise<void> => {
     if (!shouldPublishApprovalStatus(decision)) return;
+    try {
+      await recordChildCarrierDecision(db, issue.companyId, issue.id);
+    } catch (err) {
+      logger.warn({ err, issueId: issue.id }, "child carrier decision was not attached; stamp and arm still follow the attribution row");
+    }
     // ADR-092 D4: enforce stage-integrity at decision time. Both call sites
     // invoke this hook after the transaction commits, so the decision row and
     // completedStageIds are already durable — the predicate is evaluable here.
@@ -5084,6 +5346,26 @@ export function issueRoutes(
         );
       }
       // SUP-16081 fix #2: record the refusal before returning (total outcome).
+      await recordGuardOutcome("skipped", msg);
+      return;
+    }
+    // SUP-24085: the final-delivery preflight admitted this stage approval over a
+    // card with no open PR and certified no head. Re-resolving here would stamp
+    // (and claim or invalidate receipts for) a live head the preflight never saw.
+    const uncertifiedReason = readUncertifiedFinalDelivery(candidate.executionState);
+    if (uncertifiedReason !== undefined) {
+      // SUP-25478: a merged-first landing names its own skip and merge commit.
+      const msg = uncertifiedReason.startsWith("merged-before-verdict:")
+        ? `status:skipped:${uncertifiedReason}`
+        : `status:skipped:head_uncertified: the final-delivery preflight certified no head for this decision (${uncertifiedReason})`;
+      try {
+        await svc.addComment(issue.id, `[Merge-arming] ${msg}`, {}, { authorType: "system" });
+      } catch (commentErr) {
+        logger.warn(
+          { err: commentErr, issueId: issue.id },
+          "head_uncertified refusal comment write failed; still refusing to stamp/arm",
+        );
+      }
       await recordGuardOutcome("skipped", msg);
       return;
     }
@@ -5258,12 +5540,25 @@ export function issueRoutes(
         // `errored` outcome so the miss is diagnosable from GET /api/issues/{id} alone.
         let armingOutcome: ArmingOutcome | { kind: "errored"; message: string };
         try {
-          // Bound to the head the stamp was just published on, when the publisher named one: GitHub then
-          // refuses to enable auto-merge if the PR has moved on since.
-          armingOutcome = await armMergeOnApproval(
-            db, issue.companyId, issue.id, decision, statusOutcome.certifiedPr,
-            /^[0-9a-f]{40}$/.test(statusOutcome.headSha ?? "") ? { expectedHeadOid: statusOutcome.headSha as string } : {},
+          const armBlock = await carrierArmBlock(
+            db,
+            issue.companyId,
+            issue.id,
+            statusOutcome.certifiedPr
+              ? {
+                  owner: statusOutcome.certifiedPr.owner,
+                  repo: statusOutcome.certifiedPr.repo,
+                  number: statusOutcome.certifiedPr.number,
+                  headSha: statusOutcome.headSha ?? null,
+                }
+              : null,
           );
+          armingOutcome = armBlock
+            ? { kind: "skipped", message: armBlock }
+            : await armMergeOnApproval(
+                db, issue.companyId, issue.id, decision, statusOutcome.certifiedPr,
+                /^[0-9a-f]{40}$/.test(statusOutcome.headSha ?? "") ? { expectedHeadOid: statusOutcome.headSha as string } : {},
+              );
         } catch (armingErr) {
           logger.warn({ err: armingErr, issueId: issue.id }, "armMergeOnApproval threw; recording errored outcome");
           armingOutcome = {
@@ -5473,9 +5768,51 @@ export function issueRoutes(
         ok: true;
         overrideAccepted?: boolean;
         noRepositoryLanding?: boolean;
+        zeroDeltaMeasurement?: ZeroDeltaCloseMeasurement;
+        finalizeLandingDebt: (tx: Db, locked: IssueRowForLandingDebt) => Promise<void>;
         recordGuardSkipDisposition?: () => void;
+        // SUP-23925: the tier1/tier2 close rows are returned, not written. The
+        // door that lands the terminal write persists them on the SAME
+        // transaction as status→done + completedAt, so a refused or raced
+        // close can never leave an orphan close row behind.
+        closeRowAudits: Array<Parameters<typeof logActivity>[1]>;
       }
     | { ok: false; status: number; body: Record<string, unknown> };
+
+  // SUP-25336: every door that accepts a structured doneTier resolves the comment
+  // and structured sources here, BEFORE any rendering, status write or comment
+  // write. A dual-source conflict leaves one refusal row and throws a typed 422
+  // whose details carry only source status, differing fields and sanitized
+  // excerpts. Returns the comment body to evaluate and persist.
+  async function resolveDoneTierSourcesOrRefuse(input: {
+    issue: { id: string; companyId: string; identifier: string | null };
+    commentBody: string | null | undefined;
+    doneTier: DoneTierDeclaration | null | undefined;
+    door: "patch" | "comment_auto_approval" | "recovery_action_resolution";
+    runId: string | null;
+  }): Promise<string | null> {
+    const resolution = resolveDoneTierDeclarationSources(input.commentBody, input.doneTier);
+    if (resolution.ok) return resolution.commentBody;
+    const { conflict } = resolution;
+    await writeDoneTransitionRefusedAuditLog(db, input.issue, {
+      code: DONE_TIER_DUAL_SOURCE_CONFLICT_CODE,
+      httpStatus: 422,
+      reason: conflict.message,
+      runId: input.runId,
+      door: input.door,
+      conflicts: conflict.conflicts,
+      differingFields: conflict.differingFields,
+    });
+    throw unprocessable(conflict.message, {
+      code: conflict.code,
+      issueId: input.issue.id,
+      identifier: input.issue.identifier ?? null,
+      conflicts: conflict.conflicts,
+      sources: conflict.sources,
+      differingFields: conflict.differingFields,
+      remedy: conflict.remedy,
+    });
+  }
 
   // Single evaluator for BOTH done-transition guards, shared by every route that can
   // land an issue on `done`: the status PATCH and the comment auto-approval path.
@@ -5523,6 +5860,10 @@ export function issueRoutes(
     // record-only Tier 2 close whose closing run cannot be resolved, so an
     // agent cannot skip the lifetime gate by dropping the run id header.
     closingAgentId?: string | null;
+    // SUP-24402: only a door that re-runs verifyZeroDeltaCloseAtTransition
+    // inside its status write sets this; every other door leaves it unset, and
+    // the zero-delta repository_delivery Tier 2 form then refuses.
+    zeroDeltaRecheckedAtWrite?: boolean;
     // SUP-24429: the requirement stored before the request, passed by a door
     // whose request can change it. The guard's record-only skip then applies
     // only when this is record_only too.
@@ -5540,13 +5881,22 @@ export function issueRoutes(
       storedDeliveryRequirement,
     } = input;
 
+    // Fresh-create IDs cannot carry pre-existing debt.
+    const debt = await prepareLandingDebtClose(db, issue, input.createDoor);
     const guardResult = await evaluateDoneTransitionGuard(
       db,
       issue,
       override,
       decisionCarried,
       storedDeliveryRequirement,
+      debt.owed,
+      // SUP-25193: a board-attached landing proof counts only on a board close.
+      { acceptBoardLandingProof: boardActor },
     );
+    // `locked` is the row the terminal write just returned: that UPDATE holds the
+    // issue row lock until commit, so the debt rows read here are serialized.
+    const finalizeLandingDebt = (tx: Db, locked: IssueRowForLandingDebt) =>
+      debt.finalize(tx, locked, guardResult);
     const overrideAccepted =
       !!override && guardResult.allowed && guardResult.reason === `Override accepted: ${override.disposition}`;
     // SUP-24298: `issue.done_transition_guard_skipped` is the guard's "transition
@@ -5684,7 +6034,7 @@ export function issueRoutes(
         skipReason: "board_actor_bypass",
         decisionCarried,
       });
-      return { ok: true, overrideAccepted };
+      return { ok: true, overrideAccepted, closeRowAudits: [], finalizeLandingDebt };
     }
 
     const tierResult = await evaluateDoneTierDeclaration(
@@ -5695,6 +6045,15 @@ export function issueRoutes(
       (issueId) => svc.listComments(issueId, { order: "desc", limit: 100 }),
       input.noRepositoryLandingCloser ?? null,
       input.closingAgentId ?? null,
+      {
+        allowTier0DecisionOnly: override?.disposition === "decision-only-no-repository-deliverable",
+        zeroDeltaRecheckedAtWrite: input.zeroDeltaRecheckedAtWrite === true,
+        recordOnlyReviewDecision:
+          issue.deliveryRequirement === "record_only" &&
+          decisionCarried &&
+          guardResult.skipped &&
+          guardResult.skipReason === "record_only_delivery_skipped",
+      },
     );
     if (tierResult.skipped) {
       void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
@@ -5721,6 +6080,9 @@ export function issueRoutes(
       const tier2CommentForm = issue.deliveryRequirement === "record_only"
         ? TIER2_RECORD_ONLY_FORM
         : TIER2_FORM;
+      const tier0Alternative = override?.disposition === "decision-only-no-repository-deliverable"
+        ? ` or "Closed at Tier 0 (decision-only): <reason>"`
+        : "";
       const remedy = tierResult.remedy ?? (input.createDoor
         ? "An issue cannot be created already done with a done-tier declaration: createIssueSchema accepts neither a close comment nor the structured doneTier field. Create the issue in a non-terminal status first, then close it via PATCH /api/issues/{id} with the structured doneTier field in the same request body: " +
           `${structuredForms}` +
@@ -5729,6 +6091,7 @@ export function issueRoutes(
           `${tier2CommentForm}` +
           ` or ${TIER1_FORM}` +
           noRepositoryTier1FormSuffix(issue) +
+          tier0Alternative +
           ` — per SUP-12693.`
         : "Provide a done-tier declaration, preferably as the structured doneTier field in this same request body: " +
           `${structuredForms}` +
@@ -5737,12 +6100,13 @@ export function issueRoutes(
           `${tier2CommentForm}` +
           ` or ${TIER1_FORM}` +
           noRepositoryTier1FormSuffix(issue) +
+          tier0Alternative +
           ` — per SUP-12693.`);
       // SUP-24298: one refusal row per refused write, written before the deduped
       // thread comment (a coalesced remedy comment must not erase the write's own
       // trace) and whether or not this door persists the comment.
       await writeDoneTransitionRefusedAuditLog(db, issue, {
-        code: "done_transition_missing_tier_declaration",
+        code: tierResult.code ?? "done_transition_missing_tier_declaration",
         httpStatus: 422,
         reason: tierResult.reason,
         decisionCarried,
@@ -5774,25 +6138,56 @@ export function issueRoutes(
         },
       };
     }
+    // SUP-23925: the tier1/tier2 close rows are no longer written here. They
+    // used to be written per request, before and outside the close transaction
+    // (base branch f012e6fb1), so any refusal or lost race AFTER this point —
+    // a preflight throw, a lost compare-and-set, a rolled-back update — left
+    // an orphan close row on a card that never wrote status→done (audit #52:
+    // 8 orphan tier1 rows on cards with completedAt=null). The rows are now
+    // returned to the door, which persists them on the same transaction as the
+    // terminal write; the one-per-transition verification row written inside
+    // the close transaction is unaffected.
+    const closeRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
     if (tierResult.tier === "tier1") {
-      // Written per request, before and outside the close transaction, exactly as
-      // on the base branch (f012e6fb1): concurrent closes of one issue each write
-      // one row here even though only the first commits (the others refuse at the
-      // compare-and-set). Left in place on purpose; only the verification row,
-      // which is written in the transaction, is one per transition.
-      void writeAuditLog(db, issue, "issue.done_transition_tier1_close", {
-        reason: tierResult.reason,
-        decisionCarried,
-        ...(tierResult.noRepositoryMeasurement
-          ? { noRepositoryLanding: noRepositoryLandingAuditDetails(tierResult.noRepositoryMeasurement) }
-          : {}),
+      closeRowAudits.push({
+        companyId: issue.companyId,
+        actorType: "system",
+        actorId: "done-transition-guard",
+        agentId: null,
+        runId: null,
+        agentApiKeyId: null,
+        action: "issue.done_transition_tier1_close",
+        entityType: "issue",
+        entityId: issue.id,
+        issueId: issue.id,
+        details: {
+          identifier: issue.identifier ?? null,
+          reason: tierResult.reason,
+          decisionCarried,
+          ...(tierResult.noRepositoryMeasurement
+            ? { noRepositoryLanding: noRepositoryLandingAuditDetails(tierResult.noRepositoryMeasurement) }
+            : {}),
+        },
       });
     }
     if (tierResult.tier === "tier2" && tierResult.tier2Audit) {
-      void writeAuditLog(db, issue, "issue.done_transition_tier2_close", {
-        reason: tierResult.reason,
-        decisionCarried,
-        ...tierResult.tier2Audit,
+      closeRowAudits.push({
+        companyId: issue.companyId,
+        actorType: "system",
+        actorId: "done-transition-guard",
+        agentId: null,
+        runId: null,
+        agentApiKeyId: null,
+        action: "issue.done_transition_tier2_close",
+        entityType: "issue",
+        entityId: issue.id,
+        issueId: issue.id,
+        details: {
+          identifier: issue.identifier ?? null,
+          reason: tierResult.reason,
+          decisionCarried,
+          ...tierResult.tier2Audit,
+        },
       });
     }
     // SUP-20525 (SUP-18110 ask 1): resolve the close comment's cited commit
@@ -5854,10 +6249,15 @@ export function issueRoutes(
     // A no-repository close is still re-probed inside the write transaction, so
     // its skip row is handed to the caller to write once that close commits.
     if (tierResult.landing === "noRepositoryLanding") {
-      return { ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition };
+      return { ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition, closeRowAudits, finalizeLandingDebt };
+    }
+    // A zero-delta close is likewise re-checked inside the write transaction,
+    // so its measurement, close rows and skip row are handed to the caller the same way.
+    if (tierResult.zeroDeltaMeasurement) {
+      return { ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, finalizeLandingDebt };
     }
     recordGuardSkipDisposition();
-    return { ok: true, overrideAccepted, noRepositoryLanding: false };
+    return { ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, finalizeLandingDebt };
   }
 
   // Every route that can resolve a blocker routes its dependent wake through these
@@ -6059,7 +6459,7 @@ export function issueRoutes(
       }),
       resolvesInCompany: async (agentId) => {
         const agent = await agentsSvc.getById(agentId);
-        return Boolean(agent && agent.companyId === input.companyId);
+        return Boolean(agent && agent.companyId === input.companyId && agent.status !== "deleted");
       },
     });
   // R20: whether the policy's stall arbiter can take work right now. The engine
@@ -6090,7 +6490,7 @@ export function issueRoutes(
       agent &&
         agent.companyId === input.companyId &&
         agent.status !== "paused" &&
-        agent.status !== "terminated" &&
+        agent.status !== "terminated" && agent.status !== "deleted" &&
         agent.status !== "pending_approval",
     );
   };
@@ -7805,42 +8205,13 @@ export function issueRoutes(
 
   async function decideIssueAccess(
     req: Request,
-    issue: {
-      id: string;
-      companyId: string;
-      projectId: string | null;
-      parentId: string | null;
-      assigneeAgentId: string | null;
-      assigneeUserId: string | null;
-      status: string;
-      createdByAgentId: string | null;
-    },
-    action: "issue:comment" | "issue:read" | "issue:mutate",
+    issue: IssueAccessTarget,
+    action: IssueAccessAction,
     options: { allowCreatorDocumentWrite?: boolean } = {},
   ) {
     return access.decide({
       actor: req.actor,
-      action,
-      resource: {
-        type: "issue",
-        companyId: issue.companyId,
-        issueId: issue.id,
-        projectId: issue.projectId,
-        parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-        status: issue.status,
-        createdByAgentId: issue.createdByAgentId,
-      },
-      scope: {
-        issueId: issue.id,
-        projectId: issue.projectId,
-        parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-        createdByAgentId: issue.createdByAgentId,
-        ...(options.allowCreatorDocumentWrite ? { issueDocumentWrite: true } : {}),
-      },
+      ...issueAccessDecisionInput(issue, action, options),
     });
   }
 
@@ -8341,6 +8712,20 @@ export function issueRoutes(
     // every assignee write surface, in every status — ahead of the
     // in_progress early return that previously let it write until close.
     if (!(await assertNotOrphanedDuplicateRunWrite(req, res, issue))) return false;
+    if (
+      issue.status === "in_review" &&
+      issue.executionRunId &&
+      issue.executionRunId !== req.actor.runId
+    ) {
+      const holder = await heartbeat.getRun(issue.executionRunId);
+      if (holder?.status === "running" && holder.agentId !== actorAgentId) {
+        throw conflict("Issue run ownership conflict", {
+          issueId: issue.id,
+          executionRunId: holder.id,
+          actorRunId: req.actor.runId ?? null,
+        });
+      }
+    }
     if (issue.status !== "in_progress") {
       return true;
     }
@@ -10031,12 +10416,37 @@ export function issueRoutes(
 
   async function resolveActiveIssueRun(issue: {
     id: string;
+    companyId?: string | null;
     assigneeAgentId: string | null;
     executionRunId?: string | null;
+    checkoutRunId?: string | null;
   }) {
     let runToInterrupt = issue.executionRunId
       ? await heartbeat.getRun(issue.executionRunId)
       : null;
+
+    // An issue-less author run adopted through the SUP-20121 stamp is not the
+    // card's own run: the adoption stamps both pointers, but the run is only
+    // interruptible here when it is not the card's recorded author, or when
+    // a server-recorded context names this card. Authorship is the recorded
+    // origin/activity proof, never the pointer alone: a null or empty
+    // context says nothing either way, and a checked-out run that did not
+    // author the card keeps the base interrupt behavior.
+    if (runToInterrupt) {
+      const contextSnapshot = runToInterrupt.contextSnapshot;
+      const stampedIssueId =
+        contextSnapshot && typeof contextSnapshot === "object" &&
+        typeof (contextSnapshot as Record<string, unknown>).issueId === "string"
+          ? ((contextSnapshot as Record<string, unknown>).issueId as string)
+          : null;
+      if (
+        stampedIssueId !== issue.id &&
+        issue.companyId &&
+        (await runIsIssueAuthor(db, issue.companyId, issue.id, runToInterrupt.id))
+      ) {
+        runToInterrupt = null;
+      }
+    }
 
     if (
       (!runToInterrupt || runToInterrupt.status !== "running") &&
@@ -10560,7 +10970,7 @@ export function issueRoutes(
     if (resolved.agent.status === "pending_approval") {
       throw conflict("Cannot assign work to pending approval agents");
     }
-    if (resolved.agent.status === "terminated") {
+    if ((resolved.agent.status === "terminated" || resolved.agent.status === "deleted")) {
       throw conflict("Cannot assign work to terminated agents");
     }
     // Agents must not route work to a paused peer/manager: the assignment is
@@ -12148,6 +12558,19 @@ export function issueRoutes(
       return;
     }
 
+    // SUP-24085 F1-later: the current decision was admitted over a card with
+    // no open PR and certified no head. Re-resolving a later-linked PR here
+    // would stamp a head the final-delivery preflight never certified.
+    const uncertifiedReason = readUncertifiedFinalDelivery(state);
+    if (uncertifiedReason !== undefined) {
+      res.status(409).json({
+        outcome: "rejected",
+        reason: "head_uncertified",
+        message: `status:skipped:head_uncertified: the final-delivery preflight certified no head for this decision (${uncertifiedReason}); refusing to stamp a head it never saw`,
+      });
+      return;
+    }
+
     // Guard B: ADR-073/092 stage-integrity, reused verbatim from the reconciler
     // (exported specifically so this route does not reimplement it).
     const candidate: CandidateRow = {
@@ -12593,6 +13016,7 @@ export function issueRoutes(
     try {
       outcome = await publishHeadBoundRelease(rdb, existing.companyId, target, {
         headSha, description, expectedBranch: target.branch, revalidate: resolveTarget,
+        issueId: existing.id,
         deadlines: opts.mergeReleaseDeadlines, signal: envelope, confirmedStatusId, recordConfirmation,
         abandon: scope ? ctx.cancelScope : undefined,
       });
@@ -12656,6 +13080,19 @@ export function issueRoutes(
 
   router.get("/issues/:id/merge-arming/head-review", (req, res) => reviewCompletedIssueHead(req, res, false));
   router.post("/issues/:id/merge-arming/approve-head", (req, res) => reviewCompletedIssueHead(req, res, true));
+
+  router.get("/issues/:id/publication-close-eligibility", async (req, res) => {
+    const id = req.params.id as string;
+    const issue = await getAccessibleResource(
+      req,
+      res,
+      getIssueById(req, id),
+      "Issue not found",
+    );
+    if (!issue) return;
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    res.json(await readPublicationCloseEligibility(db, issue));
+  });
 
   router.get("/issues/:id/runner-goal", async (req, res) => {
     const id = req.params.id as string;
@@ -12753,7 +13190,12 @@ export function issueRoutes(
    */
   class BoardDecisionRejection extends Error {
     constructor(
-      readonly reason: "terminal_status" | "not_in_review" | "no_undecided_stage" | "self_approval",
+      readonly reason:
+        | "terminal_status"
+        | "not_in_review"
+        | "no_undecided_stage"
+        | "self_approval"
+        | "displacement_reason_required",
       message: string,
     ) {
       super(message);
@@ -12812,20 +13254,25 @@ export function issueRoutes(
     // Gate 3: body. `decision` must be a known outcome and a non-empty comment is
     // required (a decision without reasoning is not auditable). A ZodError here
     // surfaces as the generic 400 via the global error handler.
+    // `displacementReason` (SUP-24612) is the board's reason for displacing a
+    // participant still pending on the decided stage; blank after trim = absent.
     const boardStageDecisionBody = z.object({
       decision: z.enum(["approved", "changes_requested"]),
       comment: z.string().trim().min(1),
+      displacementReason: z.string().trim().max(2_000).optional(),
     });
-    const { decision, comment } = boardStageDecisionBody.parse(req.body);
+    const { decision, comment, displacementReason } = boardStageDecisionBody.parse(req.body);
 
     const actor = getActorInfo(req);
     const decisionId = randomUUID();
     const postCommitActivityPublications: ActivityPublication[] = [];
+    const postCommitIssueActions: IssuePostCommitAction[] = [];
 
     type BoardDecisionTransactionResult = {
       updated: NonNullable<Awaited<ReturnType<typeof svc.update>>>;
       result: ReturnType<typeof applyBoardStageDecision>;
       commentRow: Awaited<ReturnType<typeof svc.addComment>>;
+      recordedDecisionId: string;
       previousState: ReturnType<typeof parseIssueExecutionState>;
       nextExecutionState: Record<string, unknown>;
       previousAssigneeAgentId: string | null;
@@ -12900,6 +13347,8 @@ export function issueRoutes(
             stageId: issueExecutionDecisions.stageId,
             outcome: issueExecutionDecisions.outcome,
             createdAt: issueExecutionDecisions.createdAt,
+            deliveredHeadSha: issueExecutionDecisions.deliveredHeadSha,
+            reviewRoundStartedAt: issueExecutionDecisions.reviewRoundStartedAt,
           })
           .from(issueExecutionDecisions)
           .where(
@@ -12909,6 +13358,24 @@ export function issueRoutes(
             ),
           );
         const decidedStageIds = listDurablyApprovedStageIds(decidedRows, policyStageIdSet);
+        // SUP-25518: the row behind each durably approved stage, kept only when
+        // it is bound to the current delivered head and review round, and to the
+        // head the final delivery preflight certifies. Only such a row can
+        // reconcile a stage still pending on it; an unbound or stale row is never
+        // reused, so the board approval is recorded afresh on the current round.
+        const latestDecisionByStage = latestDecisionPerStage(decidedRows);
+        const stateBinding = executionDecisionBinding(previousState);
+        const certifiedHeadSha =
+          finalDeliveryPrefetch?.resolution.repoBacked && finalDeliveryPrefetch.resolution.verdict.kind === "resolved"
+            ? finalDeliveryPrefetch.resolution.verdict.headSha
+            : null;
+        const durableApprovalIds = new Map<string, string>();
+        for (const stageId of decidedStageIds) {
+          const row = latestDecisionByStage.get(stageId)!;
+          if (executionDecisionBindingMatches(row, stateBinding, certifiedHeadSha)) {
+            durableApprovalIds.set(stageId, row.id);
+          }
+        }
 
         let result: ReturnType<typeof applyBoardStageDecision>;
         try {
@@ -12918,6 +13385,7 @@ export function issueRoutes(
             decision,
             commentBody: comment,
             decidedStageIds,
+            durableApprovalIds,
             actorUserId: boardUserId,
           });
         } catch (err) {
@@ -12930,13 +13398,33 @@ export function issueRoutes(
           throw err;
         }
 
+        const recordedDecisionId = result.reconciledDecisionId ?? decisionId;
+
+        // SUP-24612: deciding a stage while its participant is still pending on it
+        // makes that participant's verdict inert (it arrives after the stage
+        // closed). The board must say why. Refused before any write. A reconciled
+        // stage displaces nobody: its participant already approved it on this round.
+        const displacedPendingState = result.reconciledDecisionId
+          ? null
+          : resolveDisplacedParticipantPendingState(
+              previousState,
+              result.targetStage,
+              result.displacedParticipant,
+            );
+        if (displacedPendingState && !displacementReason) {
+          throw new BoardDecisionRejection(
+            "displacement_reason_required",
+            "This decision displaces a participant whose verdict on the stage is still pending; supply a non-empty displacementReason to proceed",
+          );
+        }
+
         const rawExecutionState = result.patch.executionState;
         if (!rawExecutionState || typeof rawExecutionState !== "object") {
           throw new Error("Board stage decision patch is missing executionState");
         }
         result.patch.executionState = {
           ...(rawExecutionState as Record<string, unknown>),
-          lastDecisionId: decisionId,
+          lastDecisionId: recordedDecisionId,
         };
         await preflightTerminalApproval(
           lockedIssue,
@@ -12948,35 +13436,62 @@ export function issueRoutes(
 
         const nextExecutionState = result.patch.executionState as Record<string, unknown>;
 
+        // SUP-24632: the final-stage hand-back of an unowned card has no return-to,
+        // so the engine patch asks for assigneeAgentId/assigneeUserId = null on a
+        // row that already has both null. That write changes nothing, but the Wiki
+        // handoff guard reads any resulting null assignee as non-canonical and
+        // refuses the whole decision. Skip exactly that no-op write (Wiki handoff
+        // title only) and flag the decision so the guard admits it. A patch that
+        // names any agent or user, canonical or not, keeps its assignee keys and
+        // goes through the guard unchanged.
+        const unassignedWikiHandoffNoopAssigneeWrite =
+          isWikiHandoffTitle(lockedIssue.title) &&
+          previousAssigneeAgentId === null &&
+          previousAssigneeUserId === null &&
+          result.patch.assigneeAgentId === null &&
+          result.patch.assigneeUserId === null;
+        const stagePatch: Record<string, unknown> = { ...result.patch };
+        if (unassignedWikiHandoffNoopAssigneeWrite) {
+          delete stagePatch.assigneeAgentId;
+          delete stagePatch.assigneeUserId;
+        }
+
         const updated = await svc.update(
           id,
           {
-            ...result.patch,
+            ...stagePatch,
             executionState: nextExecutionState,
             ...(result.workflowControlledAssignment
               ? { workflowControlledAssignment: true }
               : {}),
+            ...(unassignedWikiHandoffNoopAssigneeWrite ? { boardStageDecision: true } : {}),
             actorAgentId: null,
             actorUserId: boardUserId,
             boardApiKeyId: actor.boardApiKeyId,
           } as Parameters<typeof svc.update>[1],
           tx,
           postCommitActivityPublications,
+          postCommitIssueActions,
         );
         if (!updated) return null;
 
-        await tx.insert(issueExecutionDecisions).values({
-          id: decisionId,
-          companyId: updated.companyId,
-          issueId: updated.id,
-          stageId: result.decision.stageId,
-          stageType: result.decision.stageType,
-          actorAgentId: null,
-          actorUserId: boardUserId,
-          outcome: result.decision.outcome,
-          body: result.decision.body,
-          createdByRunId: actor.runId ?? null,
-        });
+        // SUP-25518: a reconciled approval records the existing durable row as
+        // `lastDecisionId`; the decision itself is already on the table.
+        if (!result.reconciledDecisionId) {
+          await tx.insert(issueExecutionDecisions).values({
+            id: decisionId,
+            companyId: updated.companyId,
+            issueId: updated.id,
+            stageId: result.decision.stageId,
+            stageType: result.decision.stageType,
+            actorAgentId: null,
+            actorUserId: boardUserId,
+            outcome: result.decision.outcome,
+            body: result.decision.body,
+            createdByRunId: actor.runId ?? null,
+            ...certifiedExecutionDecisionBinding(previousState, nextExecutionState, decisionId),
+          });
+        }
 
         // SUP-15805 CR-2: the visible comment shares the decision's transaction —
         // a comment referencing a decision that then rolls back (or a decision
@@ -13003,7 +13518,7 @@ export function issueRoutes(
             actorType: actor.actorType,
             boardApiKeyId: actor.boardApiKeyId,
             actorId: boardUserId,
-            action: "issue.board_stage_override",
+            action: result.reconciledDecisionId ? "issue.board_stage_reconciled" : "issue.board_stage_override",
             entityType: "issue",
             entityId: updated.id,
             agentId: null,
@@ -13014,6 +13529,10 @@ export function issueRoutes(
               decision: result.decision.outcome,
               displacedParticipant: result.displacedParticipant,
               commentId: commentRow.id,
+              ...(result.reconciledDecisionId ? { reconciledDecisionId: result.reconciledDecisionId } : {}),
+              ...(displacedPendingState
+                ? { pendingState: displacedPendingState, reason: displacementReason }
+                : {}),
             },
           },
           postCommitActivityPublications,
@@ -13023,6 +13542,7 @@ export function issueRoutes(
           updated,
           result,
           commentRow,
+          recordedDecisionId,
           previousState,
           nextExecutionState,
           previousAssigneeAgentId,
@@ -13047,6 +13567,7 @@ export function issueRoutes(
     }
 
     for (const publication of postCommitActivityPublications) publishActivity(publication);
+    await flushIssuePostCommitActions(postCommitIssueActions);
 
     // SUP-15805 CR-1: the board decision is a real stage transition. Enqueue the
     // same execution-stage wake the PATCH path would, so an approved-next-stage
@@ -13122,7 +13643,8 @@ export function issueRoutes(
       outcome: outcome.result.decision.outcome,
       stageId: outcome.result.targetStage.id,
       stageType: outcome.result.targetStage.type,
-      decisionId,
+      decisionId: outcome.recordedDecisionId,
+      reconciled: outcome.result.reconciledDecisionId !== null,
       commentId: outcome.commentRow.id,
       executionState: outcome.nextExecutionState,
     });
@@ -14093,6 +14615,190 @@ export function issueRoutes(
     res.status(202).json(receipt);
   });
 
+  // SUP-25193: board-only landing proof. A delivered card whose completed review
+  // stage names only a user (or a record_only card with an independent agent
+  // approval bound to the merged PR head; eligibility is owned by
+  // boardLandingProofIneligibility), and which records no deliveryIdentity, has no other
+  // way to prove its landing, so landing debt from an earlier record_only
+  // reclassification blocks `done` for good. The board names the merged PR; the
+  // server verifies it against GitHub and records it. Attaching discharges
+  // nothing: a later board close re-verifies the proof and discharges the debt
+  // atomically with the accepted close (prepareLandingDebtClose). Agents are refused.
+  router.post("/issues/:id/landing-proof", validate(attachIssueLandingProofSchema), async (req, res) => {
+    assertBoard(req);
+    const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!existing || !(await assertIssueReadAllowed(req, res, existing))) return;
+    const decision = await decideIssueAccess(req, existing, "issue:mutate");
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    const body = req.body as {
+      owner: string; repo: string; pullRequestNumber: number;
+      mergeCommitSha?: string; headSha?: string; reason: string;
+    };
+    const refusalDetails = {
+      issueId: existing.id,
+      identifier: existing.identifier ?? null,
+      owner: body.owner,
+      repo: body.repo,
+      pullRequestNumber: body.pullRequestNumber,
+    };
+    const ineligible = await boardLandingProofIneligibility(db, existing);
+    if (ineligible) {
+      res.status(409).json({
+        error: `Landing proof refused: ${ineligible}`,
+        code: "landing_proof_not_applicable",
+        details: { ...refusalDetails, reason: ineligible },
+      });
+      return;
+    }
+    const landingDebtOwed = (await prepareLandingDebtClose(db, existing)).owed;
+    const cannotClose = await boardLandingProofCloseBlocker(db, existing, landingDebtOwed);
+    if (cannotClose) {
+      res.status(409).json({
+        error: `Landing proof refused: ${cannotClose}`,
+        code: "landing_proof_cannot_close",
+        details: { ...refusalDetails, reason: cannotClose },
+      });
+      return;
+    }
+    const verified = await verifyBoardLandingProof(db, existing, body);
+    if (!verified.ok) {
+      res.status(422).json({
+        error: `Landing proof refused: ${verified.reason}`,
+        code: verified.code,
+        details: { ...refusalDetails, reason: verified.reason },
+      });
+      return;
+    }
+    const proof = verified.proof;
+    const actor = getActorInfo(req);
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx.select().from(issueRows)
+        .where(and(eq(issueRows.id, existing.id), eq(issueRows.companyId, existing.companyId)))
+        .for("update");
+      const lockedIneligible = locked
+        ? await boardLandingProofIneligibility(tx as unknown as Db, locked, proof.headSha)
+        : "the card no longer exists";
+      if (lockedIneligible) return { kind: "ineligible" as const, reason: lockedIneligible };
+      if (
+        locked!.projectId !== existing.projectId ||
+        locked!.projectWorkspaceId !== existing.projectWorkspaceId ||
+        locked!.executionWorkspaceId !== existing.executionWorkspaceId
+      ) {
+        return { kind: "ineligible" as const, reason: "the card's repository binding changed during verification; retry" };
+      }
+      // Replaying the same verified evidence returns the recorded proof and writes nothing.
+      const latest = await loadAttachedBoardLandingProof(tx as unknown as Db, existing);
+      if (
+        latest &&
+        latest.evidence.owner === proof.owner &&
+        latest.evidence.repo === proof.repo &&
+        latest.evidence.pullRequestNumber === proof.pullRequestNumber &&
+        latest.evidence.mergeCommitSha === proof.mergeCommitSha &&
+        latest.evidence.headSha === proof.headSha
+      ) {
+        return { kind: "replayed" as const, activityId: latest.activityId };
+      }
+      const activity = await logActivityInTransaction(tx as unknown as Db, {
+        companyId: existing.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        boardApiKeyId: actor.boardApiKeyId,
+        responsibleUserIdOverride: authenticatedActorResponsibleUserId(req),
+        action: BOARD_LANDING_PROOF_ACTION,
+        entityType: "issue",
+        entityId: existing.id,
+        issueId: existing.id,
+        details: {
+          identifier: existing.identifier ?? null,
+          owner: proof.owner,
+          repo: proof.repo,
+          pullRequestNumber: proof.pullRequestNumber,
+          prUrl: proof.prUrl,
+          mergeCommitSha: proof.mergeCommitSha,
+          headSha: proof.headSha,
+          headRef: proof.headRef,
+          headRepoFullName: proof.headRepoFullName,
+          baseRef: proof.baseRef,
+          repoUrl: proof.repoUrl,
+          repositoryId: proof.repositoryId,
+          repositoryNodeId: proof.repositoryNodeId,
+          possession: proof.possession,
+          reason: body.reason,
+          verifiedAt: new Date().toISOString(),
+          landingDebtOwed,
+          // Discharge happens only on the accepted close, never here.
+          landingDebtDischarged: false,
+        },
+      });
+      // The SUP-23031 possession shape: a pull_request work product carrying the
+      // merge commit and head. Existing recorded values are never overwritten.
+      const externalId = `${proof.owner}/${proof.repo}#${proof.pullRequestNumber}`;
+      const [product] = await tx.select().from(issueWorkProducts).where(and(
+        eq(issueWorkProducts.companyId, existing.companyId),
+        eq(issueWorkProducts.issueId, existing.id),
+        eq(issueWorkProducts.type, "pull_request"),
+        eq(issueWorkProducts.externalId, externalId),
+      ));
+      if (product) {
+        const metadata = (product.metadata ?? {}) as Record<string, unknown>;
+        await tx.update(issueWorkProducts).set({
+          metadata: {
+            ...metadata,
+            mergeCommitSha: metadata.mergeCommitSha ?? proof.mergeCommitSha,
+            headSha: metadata.headSha ?? proof.headSha,
+            landingProofActivityId: activity.id,
+          },
+          updatedAt: new Date(),
+        }).where(eq(issueWorkProducts.id, product.id));
+      } else {
+        await tx.insert(issueWorkProducts).values({
+          companyId: existing.companyId,
+          issueId: existing.id,
+          type: "pull_request",
+          provider: "github",
+          externalId,
+          title: `PR #${proof.pullRequestNumber} ${proof.owner}/${proof.repo}`,
+          url: proof.prUrl,
+          status: "merged",
+          reviewState: "none",
+          isPrimary: false,
+          healthStatus: "unknown",
+          metadata: {
+            prNumber: proof.pullRequestNumber,
+            repository: `${proof.owner}/${proof.repo}`,
+            mergeCommitSha: proof.mergeCommitSha,
+            headSha: proof.headSha,
+            landingProofActivityId: activity.id,
+            // Never counts as prior evidence that this PR is the card's delivery.
+            source: BOARD_LANDING_PROOF_WORK_PRODUCT_SOURCE,
+          },
+        });
+      }
+      return { kind: "attached" as const, activityId: activity.id };
+    });
+    if (outcome.kind === "ineligible") {
+      res.status(409).json({
+        error: `Landing proof refused: ${outcome.reason}`,
+        code: "landing_proof_not_applicable",
+        details: { ...refusalDetails, reason: outcome.reason },
+      });
+      return;
+    }
+    res.status(outcome.kind === "attached" ? 201 : 200).json({
+      issueId: existing.id,
+      identifier: existing.identifier ?? null,
+      proofActivityId: outcome.activityId,
+      replayed: outcome.kind === "replayed",
+      proof,
+      landingDebtOwed,
+      landingDebtDischarged: false,
+      next: "Close the card with a board PATCH {\"status\":\"done\"}; the close re-verifies this proof and discharges any landing debt atomically.",
+    });
+  });
+
   router.post(
     "/issues/:id/recovery-actions/resolve",
     validate(resolveIssueRecoveryActionSchema),
@@ -14240,10 +14946,10 @@ export function issueRoutes(
       const actionStatus = outcome === "cancelled" ? "cancelled" : "resolved";
       const postCommitActivityPublications: ActivityPublication[] = [];
       const postCommitIssueActions: IssuePostCommitAction[] = [];
-      const finalDeliveryPrefetch =
-        sourceIssueStatus === "done" && existing.status !== "done" && existing.deliveryRequirement !== "record_only"
-          ? await prefetchFinalDelivery((await svc.getById(existing.id)) ?? existing)
-          : null;
+      // SUP-25336 (RA F1): the authenticated final-delivery prefetch runs only
+      // after the done-tier source resolver below, so a dual-source conflict
+      // refuses with its 422 before this door spends any GitHub read.
+      let finalDeliveryPrefetch: Awaited<ReturnType<typeof prefetchFinalDelivery>> | null = null;
       // SUP-21910 (parent SUP-21901 audit F1): this door can land a card on
       // `done` — an owner restore after a manual landing (owner_completed) or an
       // agent's final-stage approval restore (SUP-17163), which then runs the
@@ -14267,6 +14973,8 @@ export function issueRoutes(
       let doneTierResolutionNote = resolutionNote ?? null;
       let structuredDoneTierRendered = false;
       let recoveryOverrideAccepted = false;
+      let pendingRecoveryCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+      let finalizeRecoveryLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
       if (sourceIssueStatus === "done" && existing.status !== "done") {
         const preTxsRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
           existing.companyId,
@@ -14284,11 +14992,17 @@ export function issueRoutes(
           );
         }
         if (doneTier !== undefined && doneTier !== null) {
-          doneTierResolutionNote = renderDoneTierDeclaration(
-            doneTierResolutionNote,
+          doneTierResolutionNote = await resolveDoneTierSourcesOrRefuse({
+            issue: existing,
+            commentBody: doneTierResolutionNote,
             doneTier,
-          );
+            door: "recovery_action_resolution",
+            runId: actor.runId ?? null,
+          });
           structuredDoneTierRendered = true;
+        }
+        if (existing.deliveryRequirement !== "record_only") {
+          finalDeliveryPrefetch = await prefetchFinalDelivery((await svc.getById(existing.id)) ?? existing);
         }
         const recoveryDonePolicy = normalizeIssueExecutionPolicy(
           existing.executionPolicy ?? null,
@@ -14327,6 +15041,10 @@ export function issueRoutes(
           return;
         }
         recoveryOverrideAccepted = recoveryDoneOutcome.overrideAccepted === true;
+        // SUP-23925: close rows deferred by the guard evaluator; persisted on
+        // the resolution's transaction below, only after the terminal write.
+        pendingRecoveryCloseRowAudits = recoveryDoneOutcome.closeRowAudits;
+        finalizeRecoveryLandingDebt = recoveryDoneOutcome.finalizeLandingDebt;
       }
       const result = await db.transaction(async (tx) => {
         const lockedIssue = await tx
@@ -14341,6 +15059,9 @@ export function issueRoutes(
           .for("update")
           .then((rows) => rows[0] ?? null);
         if (!lockedIssue) throw notFound("Issue not found");
+        if (sourceIssueStatus === "done" && lockedIssue.status !== "done") {
+          if (!finalizeRecoveryLandingDebt) throw conflict("Issue reopened before close; retry.");
+        }
 
         let recoveryEscalationPayload: {
           escalation: ReviewEscalationSignal;
@@ -14469,7 +15190,7 @@ export function issueRoutes(
             !sourceOwner ||
             sourceOwner.companyId !== lockedIssue.companyId ||
             sourceOwner.status === "paused" ||
-            sourceOwner.status === "terminated"
+            (sourceOwner.status === "terminated" || sourceOwner.status === "deleted")
           ) {
             throw conflict(
               "The assigned agent is unavailable. Resume or review the agent before retrying.",
@@ -14739,6 +15460,7 @@ export function issueRoutes(
                 outcome: transition.decision.outcome,
                 body: transition.decision.body,
                 createdByRunId: actor.runId ?? null,
+                ...certifiedExecutionDecisionBinding(lockedIssue.executionState, updateFields.executionState, decisionId),
               });
               if (transition.stallEscalation) {
                 await logActivityInTransaction(tx as unknown as Db, {
@@ -14789,6 +15511,15 @@ export function issueRoutes(
                 );
           if (!updatedIssue) throw notFound("Issue not found");
           issue = updatedIssue;
+          if (issue.status === "done") await finalizeRecoveryLandingDebt?.(tx as unknown as Db, issue);
+          // SUP-23925: the deferred tier close rows commit on THIS
+          // transaction, only after the terminal write landed, so a refused or
+          // raced close cannot leave an orphan close row behind.
+          if (pendingRecoveryCloseRowAudits.length > 0 && issue.status === "done") {
+            for (const audit of pendingRecoveryCloseRowAudits) {
+              await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
+            }
+          }
           // SUP-21910: persist a structured done-tier declaration as an issue
           // comment, the same durable record the PATCH close door writes, so the
           // declaration and its evidence survive on the card, not only on the
@@ -17082,6 +17813,37 @@ export function issueRoutes(
     res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, decisions));
   });
 
+  router.get("/issues/:id/review-entry-receipts", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const receipts = await db.select().from(issueReviewEntryReceipts).where(and(
+      eq(issueReviewEntryReceipts.companyId, issue.companyId),
+      eq(issueReviewEntryReceipts.issueId, issue.id),
+    ));
+    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, receipts));
+  });
+
+  router.get("/issues/:id/review-entry-blockers", async (req, res) => {
+    assertBoard(req);
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    if (req.actor.boardKeyScope === "read_only") {
+      throw forbidden("Review-entry blockers require a board operator, not a read-only key.");
+    }
+    if (req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin) {
+      const [operator] = await db.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+        eq(companyMemberships.companyId, issue.companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, req.actor.userId ?? ""),
+        eq(companyMemberships.status, "active"),
+        ne(companyMemberships.membershipRole, "viewer"),
+      )).limit(1);
+      if (!operator) throw forbidden("Review-entry blockers require an active board company operator.");
+    }
+    const blockers = await listReviewEntryBlockers(db, issue);
+    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, blockers));
+  });
+
   router.post(
     "/issues/:id/approvals",
     validate(linkIssueApprovalSchema),
@@ -17520,6 +18282,7 @@ export function issueRoutes(
         Boolean(executionPolicy?.monitor),
       );
       const issueId = randomUUID();
+      let pendingCreateCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
       if (createBody.status === "done") {
         const outcome = await evaluateDoneTransitionGuards({
           issue: {
@@ -17549,6 +18312,11 @@ export function issueRoutes(
           res.status(outcome.status).json(outcome.body);
           return;
         }
+        // SUP-23925: close rows deferred by the guard evaluator; the create door
+        // has no transaction handle to join, so the rows are written only AFTER
+        // the terminal create commits — a refused or failed create can never
+        // leave an orphan close row behind.
+        pendingCreateCloseRowAudits = outcome.closeRowAudits;
       }
       const sourceTrust = await sourceTrustForActorWrite(
         {
@@ -17566,7 +18334,11 @@ export function issueRoutes(
         projectId: createAssignmentScope.projectId,
         ...(taskBridgeOriginForActor(req) ?? {}),
         id: issueId,
-        originRunId: createBody.originRunId ?? actor.runId,
+        // originRunId is ownership proof: only an authenticated agent run
+        // (an agent JWT is minted for one run) may stamp it. A board request
+        // or an agent API key can only claim a run through an unauthenticated
+        // header, which is never copied into originRunId.
+        originRunId: createBody.originRunId ?? (actor.actorType === "agent" && actor.actorSource === "agent_jwt" ? actor.runId : null),
         originIdentityContextId: req.actor.identityContextId ?? null,
         executionPolicy,
         ...(sourceTrust ? { sourceTrust } : {}),
@@ -17597,6 +18369,14 @@ export function issueRoutes(
         const { originKind: _onboardingOriginKind, ...ordinaryCreateInput } =
           createInput;
         issue = await svc.create(companyId, ordinaryCreateInput);
+      }
+      // SUP-23925: the deferred tier close rows are written only after the
+      // terminal create committed, and never on a deduplicated replay (which
+      // can return a pre-existing non-done issue).
+      if (pendingCreateCloseRowAudits.length > 0 && issue.status === "done" && !deduplicationReason) {
+        for (const audit of pendingCreateCloseRowAudits) {
+          await logActivity(db, audit);
+        }
       }
       if (deduplicationReason) {
         const referenceSummary =
@@ -17636,6 +18416,9 @@ export function issueRoutes(
         details: {
           title: issue.title,
           identifier: issue.identifier,
+          projectId: issue.projectId ?? null,
+          projectWorkspaceId: issue.projectWorkspaceId ?? null,
+          description: issue.description ?? null,
           ...(watchdogProductBugFollowUp
             ? {
                 watchdogDiscovery: {
@@ -19271,6 +20054,7 @@ export function issueRoutes(
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
     if (!existing) return;
+    if (req.body.reviewEntryPrecondition !== undefined) assertReviewEntryRequest(req.body);
     assertNoAgentHostWorkspaceCommandMutation(req, collectIssueWorkspaceCommandPaths(req.body));
     if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {
       await auditAgentIssueCommentAttributionSpoof({
@@ -19349,7 +20133,7 @@ export function issueRoutes(
         } else if (boundaryDecision.allowed) {
           mutationAccess = await assertAgentIssueMutationAllowed(req, res, existing, {
             allowVisibleIssueWrite: true,
-            noCheckoutAdoption: req.body.expectedUpdatedAt !== undefined,
+            noCheckoutAdoption: req.body.expectedUpdatedAt !== undefined || req.body.reviewEntryPrecondition !== undefined,
           });
           if (!mutationAccess) return;
         } else if (
@@ -19458,6 +20242,7 @@ export function issueRoutes(
       hiddenAt: hiddenAtRaw,
       onBehalfOfUserId: _requestedOnBehalfOfUserId,
       doneTier,
+      reviewEntryPrecondition,
       deliveryIdentity: requestedDeliveryIdentity,
       // SUP-16525 §4: request-level flag, not an issue column — keep it out of
       // `updateFields` so it never reaches svc.update as a spurious write.
@@ -19664,6 +20449,42 @@ export function issueRoutes(
         );
       }
     };
+    // SUP-23801: a run-link change is only unexpected when a DIFFERENT run
+    // takes ownership of the card between admission and persistence. The
+    // request's own effects are expected: releasing the outgoing run clears
+    // both links, and the actor's authenticated mutation may adopt its own
+    // live run onto the card before the write commits.
+    const hasUnexpectedRunLink = (
+      candidate: {
+        checkoutRunId?: string | null;
+        executionRunId?: string | null;
+      },
+    ) => {
+      const checkoutRunId = candidate.checkoutRunId ?? null;
+      const executionRunId = candidate.executionRunId ?? null;
+      if (
+        checkoutRunId === (existing.checkoutRunId ?? null) &&
+        executionRunId === (existing.executionRunId ?? null)
+      ) return false;
+      if (checkoutRunId === null && executionRunId === null) return false;
+      // SUP-23801: an authenticated actor may adopt its own live run onto the
+      // card while the outgoing links are cleared in the same write. The
+      // adoption takes either link; the link it does not take may only be
+      // cleared or stay unchanged. Any other live id still means a different
+      // run took ownership of the card.
+      if (
+        actor.runId !== null &&
+        (checkoutRunId === actor.runId || executionRunId === actor.runId)
+      ) {
+        const otherCheckoutRunId = checkoutRunId === actor.runId ? null : checkoutRunId;
+        const otherExecutionRunId = executionRunId === actor.runId ? null : executionRunId;
+        return !(
+          (otherCheckoutRunId === null || otherCheckoutRunId === (existing.checkoutRunId ?? null)) &&
+          (otherExecutionRunId === null || otherExecutionRunId === (existing.executionRunId ?? null))
+        );
+      }
+      return true;
+    };
     const closedExecutionWorkspace = await getClosedIssueExecutionWorkspace(existing);
     const isAgentWorkUpdate =
       req.actor.type === "agent" &&
@@ -19687,6 +20508,23 @@ export function issueRoutes(
       commentBody &&
       !(await assertCrossIssueInfluenceWithinRunCap(req, res, existing, "comment"))
     ) return;
+
+    // SUP-25336: a close that carries a structured doneTier resolves its comment
+    // and structured declaration sources after this request's authorization
+    // checks and before its first side effect (the board interrupt below). A
+    // dual-source conflict refuses here with a typed 422. The resolved body is
+    // rendered into the transition and the persisted comment below, only once
+    // the requested/effective status is known to be `done`.
+    const resolvedDoneTierCommentBody =
+      doneTier !== undefined && updateFields.status === "done"
+        ? await resolveDoneTierSourcesOrRefuse({
+          issue: existing,
+          commentBody,
+          doneTier,
+          door: "patch",
+          runId: actor.runId ?? null,
+        })
+        : undefined;
 
     if (interruptRequested) {
       if (!commentBody) {
@@ -19739,6 +20577,9 @@ export function issueRoutes(
     if (hiddenAtRaw !== undefined) {
       updateFields.hiddenAt = hiddenAtRaw ? new Date(hiddenAtRaw) : null;
     }
+    // Set only when the comment itself moves the card to `todo`; an explicit
+    // `status` in the request never sets it, so the monitor guard still applies.
+    let implicitCommentReopenToTodo = false;
     if (
       commentBody &&
       effectiveMoveToTodoRequested &&
@@ -19746,6 +20587,7 @@ export function issueRoutes(
       updateFields.status === undefined
     ) {
       updateFields.status = "todo";
+      implicitCommentReopenToTodo = true;
     }
     let cancelledScheduledRetryRunId: string | null = null;
     if (
@@ -19901,10 +20743,23 @@ export function issueRoutes(
         actor.actorType,
       );
     }
+    // A `todo` card cannot hold a monitor and a comment-only PATCH never requests
+    // one: when the comment implicitly reopens the card, drop the stored monitor so
+    // the transition clears it (`invalid_status`) instead of 422-ing the comment.
     const nextExecutionPolicy =
       updateFields.executionPolicy !== undefined
         ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
-        : previousExecutionPolicy;
+        : implicitCommentReopenToTodo
+          ? (stripMonitorFromExecutionPolicy(previousExecutionPolicy) as NormalizedExecutionPolicy | null)
+          : previousExecutionPolicy;
+    // Board ruling 2026-11-27: the creator and the assignee never hold a
+    // reviewer or approver seat. Judged on the client's own fields, before the
+    // stage transition below moves the assignee onto a seated participant.
+    const seatRuleWrite = { executionPolicy: updateFields.executionPolicy, assigneeAgentId: normalizedAssigneeAgentId };
+    const seatRulesJudged = seatRuleWrite.executionPolicy !== undefined || seatRuleWrite.assigneeAgentId !== undefined;
+    if (seatRulesJudged) {
+      assertIssueUpdateSeatsLawful({ ...existing, executionPolicy: previousExecutionPolicy }, seatRuleWrite);
+    }
     if (updateFields.executionPolicy !== undefined) {
       const prevReturnAssignee = previousExecutionPolicy?.returnAssigneeAgentId ?? null;
       const nextReturnAssignee = nextExecutionPolicy?.returnAssigneeAgentId ?? null;
@@ -20078,7 +20933,13 @@ export function issueRoutes(
     const originalCommentBody = commentBody;
     const transitionCommentBody =
       doneTier !== undefined && requestedTransitionStatus === "done"
-        ? renderDoneTierDeclaration(originalCommentBody, doneTier)
+        ? resolvedDoneTierCommentBody ?? await resolveDoneTierSourcesOrRefuse({
+          issue: existing,
+          commentBody: originalCommentBody,
+          doneTier,
+          door: "patch",
+          runId: actor.runId ?? null,
+        })
         : originalCommentBody;
     // A summary-generation issue must always bounce back to the Summarizer
     // agent, never to a policy `returnAssigneeAgentId` (SUP-15768). The
@@ -20103,6 +20964,14 @@ export function issueRoutes(
       requestedStatus: requestedTransitionStatus,
       closer: doneCloser,
     });
+    const reviewEntryActor = {
+      agentId: actor.agentId ?? null,
+      userId: actor.actorType === "user" ? actor.actorId : null,
+      runId: actor.runId ?? null,
+    };
+    const preparedReviewEntry = reviewEntryPrecondition === undefined ? null : await prepareReviewEntry(
+      db, existing, reviewEntryPrecondition, reviewEntryActor,
+    );
     const transition = applyIssueExecutionPolicyTransition({
       issue: existing,
       policy: nextExecutionPolicy,
@@ -20146,6 +21015,11 @@ export function issueRoutes(
       };
     }
     Object.assign(updateFields, transition.patch);
+    // Reject a precondition that would otherwise degrade to close, auto-skip or
+    // a reviewer decision before any goal/run side effect can occur.
+    if (preparedReviewEntry && (transition.patch.status !== "in_review" || transition.decision)) {
+      throw conflict("Conditional first entry must produce an independent review handoff.", { code: "review_entry_precondition_failed" });
+    }
     // SUP-13526 / SUP-21752: check the assignee and execution state the write
     // will persist. The gate is keyed on the request explicitly supplying an
     // assignee; a workflow-owned assignment is exempt for an implicit handoff
@@ -20160,13 +21034,42 @@ export function issueRoutes(
       updateFields.executionState !== undefined
         ? updateFields.executionState
         : existing.executionState;
+    const requestedMaintainerId =
+      typeof normalizedAssigneeAgentId === "string" && normalizedAssigneeAgentId.length > 0
+        ? normalizedAssigneeAgentId
+        : null;
+    const handoffTitle = updateFields.title !== undefined ? updateFields.title : existing.title;
+    let guardedExecutionState = resultingExecutionState;
+    let wikiReviewKeepsRequestedAssignee = false;
+    if (
+      transition.workflowControlledAssignment === true &&
+      isWikiHandoffTitle(handoffTitle) &&
+      requestedMaintainerId &&
+      resultingAssigneeAgentId === null &&
+      guardedExecutionState &&
+      typeof guardedExecutionState === "object" &&
+      requestedMaintainerId === await resolveCanonicalWikiMaintainerAgentId(db, existing.companyId, {
+        title: handoffTitle,
+        description:
+          updateFields.description !== undefined
+            ? updateFields.description
+            : existing.description,
+      })
+    ) {
+      guardedExecutionState = {
+        ...guardedExecutionState,
+        returnAssignee: { type: "agent", agentId: requestedMaintainerId, userId: null },
+      };
+      updateFields.executionState = guardedExecutionState;
+      wikiReviewKeepsRequestedAssignee = true;
+    }
     if (
       typeof normalizedAssigneeAgentId === "string" &&
       normalizedAssigneeAgentId.length > 0
     ) {
       assertAssigneeWriteDoesNotSelfSatisfyReviewStage({
         executionPolicy: nextExecutionPolicy,
-        executionState: resultingExecutionState,
+        executionState: guardedExecutionState,
         incomingAssigneeAgentId: resultingAssigneeAgentId,
         refusalContext:
           req.actor.type === "board"
@@ -20174,45 +21077,58 @@ export function issueRoutes(
             : { caller: refusalCaller, issue: existing as unknown as RefusalIssue },
       });
     }
-    await assertWikiHandoffWriteIntegrity({
-      db,
-      companyId: existing.companyId,
-      issue: {
-        title:
-          updateFields.title !== undefined ? updateFields.title : existing.title,
-        description:
-          updateFields.description !== undefined
-            ? updateFields.description
-            : existing.description,
-        executionPolicy: nextExecutionPolicy,
-        executionState: resultingExecutionState,
-      },
-      incomingAssigneeAgentId: resultingAssigneeAgentId,
-      actorAgentId: actor.agentId ?? null,
-      currentAssigneeAgentId: existing.assigneeAgentId,
-      checkReviewStage: false,
-      workflowControlledAssignment:
-        transition.workflowControlledAssignment === true &&
-        (normalizedAssigneeAgentId === undefined || (
-          resultingAssigneeAgentId === null &&
-          typeof normalizedAssigneeAgentId === "string" &&
-          normalizedAssigneeAgentId === actor.agentId &&
-          normalizedAssigneeAgentId === existing.assigneeAgentId
-        )),
-      cancellation: {
-        requestedStatus: updateFields.status,
-        // updateFields carries the request's assignee keys plus any assignee
-        // the workflow transition adds.
-        assigneeFieldWritten:
-          updateFields.assigneeAgentId !== undefined ||
-          updateFields.assigneeUserId !== undefined,
-        currentAssigneeUserId: existing.assigneeUserId,
-      },
-      refusalContext:
-        req.actor.type === "board"
-          ? undefined
-          : { caller: refusalCaller, issue: existing as unknown as RefusalIssue },
-    });
+    // SUP-24762: a field-less write (comment-only PATCH) cannot change who
+    // holds the handoff or what it is; judging the stored assignee would
+    // refuse a comment while a human reviewer holds the review seat.
+    // reviewRequest and deliveryIdentity add executionState after this check,
+    // so a request that carries either still runs the guard here: a refused
+    // write must not reach the closed-workspace reopen below.
+    if (
+      !isFieldlessIssueWrite(updateFields)
+      || reviewRequest !== undefined
+      || requestedDeliveryIdentity !== undefined
+    ) {
+      await assertWikiHandoffWriteIntegrity({
+        db,
+        companyId: existing.companyId,
+        issue: {
+          title: handoffTitle,
+          description:
+            updateFields.description !== undefined
+              ? updateFields.description
+              : existing.description,
+          executionPolicy: nextExecutionPolicy,
+          executionState: guardedExecutionState,
+        },
+        incomingAssigneeAgentId: resultingAssigneeAgentId,
+        actorAgentId: actor.agentId ?? null,
+        currentAssigneeAgentId: existing.assigneeAgentId,
+        checkReviewStage: false,
+        workflowControlledAssignment:
+          wikiReviewKeepsRequestedAssignee || (
+            transition.workflowControlledAssignment === true &&
+            (normalizedAssigneeAgentId === undefined || (
+              resultingAssigneeAgentId === null &&
+              typeof normalizedAssigneeAgentId === "string" &&
+              normalizedAssigneeAgentId === actor.agentId &&
+              normalizedAssigneeAgentId === existing.assigneeAgentId
+            ))
+          ),
+        cancellation: {
+          requestedStatus: updateFields.status,
+          // updateFields carries the request's assignee keys plus any assignee
+          // the workflow transition adds.
+          assigneeFieldWritten:
+            updateFields.assigneeAgentId !== undefined ||
+            updateFields.assigneeUserId !== undefined,
+          currentAssigneeUserId: existing.assigneeUserId,
+        },
+        refusalContext:
+          req.actor.type === "board"
+            ? undefined
+            : { caller: refusalCaller, issue: existing as unknown as RefusalIssue },
+      });
+    }
 
     // SUP-15543: authorized in-place re-provision of a mis-provisioned card's
     // execution workspace. When an authorized actor corrects the card's
@@ -20495,59 +21411,264 @@ export function issueRoutes(
         && requestedDeliveryIdentity.prUrl !== undefined
         && branchOwnership.branch !== null
         && requestedDeliveryIdentity.branch === branchOwnership.branch;
-      const recordedBranchMismatch =
-        (!canRecordProjectPrimaryBranch && !boardOrphanDeliveryRecord && !boardTerminalCarrierRecord && branchOwnership.branch === null)
-        || (branchOwnership.branch !== null
-          // Git refs are case-sensitive: the recorded branch must equal the control-plane branch exactly.
-          && requestedDeliveryIdentity.branch !== branchOwnership.branch);
-      if (
-        !canRecordProjectPrimaryBranch
-        && !boardOrphanDeliveryRecord
-        && !boardTerminalCarrierRecord
-        && (!branchOwnership.legitimate || recordedBranchMismatch)
-      ) {
-        const branchReason =
-          branchOwnership.branch === null
-            ? "card has no execution-workspace delivery branch to validate the recorded branch against"
-            : !branchOwnership.legitimate
-              ? branchOwnership.refusalReason ?? "recorded branch is owned by an unrelated issue"
-              : "recorded branch does not match this card's control-plane delivery branch";
-        res.status(422).json({
-          error: "deliveryIdentity.branch must be this card's own branch or a legitimate ADR-083 carrier owner's branch",
-          code: "delivery_identity_branch_write_rejected",
-          details: {
-            issueId: existing.id,
-            identifier: existing.identifier ?? null,
-            holdsLease,
-            enteringReview,
-            recordedBranch: requestedDeliveryIdentity.branch,
-            controlPlaneBranch: branchOwnership.branch,
-            ownerIssueId: branchOwnership.ownerIssueId,
-            reason: branchReason,
-          },
-        });
-        return;
-      }
       // SUP-14824 F2: base the delivery write on the STORED execution state (not
       // just the patch) so a patch that omits executionState cannot drop stored
       // fields — same pattern as the execution-state patch paths.
       const currentExecState = (updateFields.executionState ?? existing.executionState ?? {}) as Record<string, unknown>;
-      updateFields.executionState = {
-        ...currentExecState,
-        delivery: {
-          ...requestedDeliveryIdentity,
-          recordedByRunId: actor.runId,
-          recordedAt: new Date().toISOString(),
-        },
-        // R20: the structured head of this review round, compared by the
-        // review-stall trigger against the head the last bounce rejected.
-        // Written only for a policy that names a stall arbiter, so a policy
-        // without one keeps its persisted state unchanged.
-        ...(nextExecutionPolicy?.stallEscalation
-          ? { deliveredHeadSha: requestedDeliveryIdentity.headSha }
-          : {}),
-      };
-      deliveryIdentityWorkspaceBranchWrite = canRecordProjectPrimaryBranch;
+      // SUP-23026 (AS-05 bind-existing-pr): when the client binds a PR (both
+      // prNumber and prUrl), `branch` is the PR HEAD branch, which on an
+      // isolated-workspace card is never the card's own worktree branch — so the
+      // D1 exact-branch equality below cannot be applied to it. Instead the route
+      // derives the card branch from the control plane, proves the exact PR with
+      // the SAME shared verifier approval time uses, and stamps
+      // kind=as05_bound_pr + cardBranch server-side. The client never asserts the
+      // representation: the strict schema rejects kind/cardBranch outright.
+      // The board merged-only refresh shapes (no execution workspace at all, or a
+      // terminal ADR-083 carrier) keep their pre-AS-05 both-fields record shape:
+      // they are stamped WITHOUT the AS-05 kind and stay subject to the
+      // approval-time requireMerged merged-on-base proof. Every OTHER board
+      // refresh of a complete PR binding (SUP-14824) also keeps its pre-AS-05
+      // write contract: the recorded branch is accepted by exact equality with
+      // the control-plane branch, with NO mandatory live GitHub verification at
+      // write time — approval time re-verifies the binding as before. The
+      // write-time live proof is the AS-05 producer contract for the executor's
+      // own entry-into-review write, the only other shape that can reach here.
+      const boundPrRequested =
+        requestedDeliveryIdentity.prNumber !== undefined || requestedDeliveryIdentity.prUrl !== undefined;
+      if (boundPrRequested) {
+        if (requestedDeliveryIdentity.prNumber === undefined || requestedDeliveryIdentity.prUrl === undefined) {
+          res.status(422).json({
+            error: "deliveryIdentity PR binding requires both prNumber and prUrl",
+            code: "delivery_identity_write_rejected",
+            details: {
+              issueId: existing.id,
+              identifier: existing.identifier ?? null,
+              holdsLease,
+              enteringReview,
+              reason: "prNumber and prUrl must be sent together to bind an existing pull request",
+            },
+          });
+          return;
+        }
+        if (requestedDeliveryIdentity.sourceIssueId !== undefined && requestedDeliveryIdentity.sourceIssueId !== existing.id) {
+          res.status(422).json({
+            error: "deliveryIdentity.sourceIssueId must name this card",
+            code: "delivery_identity_write_rejected",
+            details: {
+              issueId: existing.id,
+              identifier: existing.identifier ?? null,
+              holdsLease,
+              enteringReview,
+              reason: "recorded delivery identity source issue does not match this card",
+            },
+          });
+          return;
+        }
+      }
+      const boardMergedOnlyRecord = boardOrphanDeliveryRecord || boardTerminalCarrierRecord;
+      // A board refresh keeps its pre-AS-05 contract, except when the recorded
+      // branch is an ancestor carrier's: that record can only be a child carrier
+      // claim, which needs the same exact live proof as the executor's write.
+      const boardCarrierClaim =
+        boardDeliveryRefresh
+        && boundPrRequested
+        && !boardMergedOnlyRecord
+        && requestedDeliveryIdentity.branch !== branchOwnership.branch
+        && (await classifyAncestorCarrierHead(
+          db,
+          existing.companyId,
+          existing.id,
+          requestedDeliveryIdentity.branch,
+        )) !== "absent";
+      if (boundPrRequested && !boardMergedOnlyRecord && (!boardDeliveryRefresh || boardCarrierClaim)) {
+        // The card boundary first (no network): a bound-PR record still needs a
+        // control-plane branch this card may lawfully deliver on. The
+        // project_primary null-branch carve-out does NOT apply here — an AS-05
+        // record names its card branch explicitly (cardBranch), so there is no
+        // null branch to record.
+        if (!branchOwnership.legitimate || branchOwnership.branch === null) {
+          const branchReason = !branchOwnership.legitimate
+            ? branchOwnership.refusalReason ?? "card branch is owned by an unrelated issue"
+            : "card has no execution-workspace delivery branch to bind the pull request on";
+          res.status(422).json({
+            error: "deliveryIdentity bound-PR branch must be this card's own branch or a legitimate ADR-083 carrier owner's branch",
+            code: "delivery_identity_branch_write_rejected",
+            details: {
+              issueId: existing.id,
+              identifier: existing.identifier ?? null,
+              holdsLease,
+              enteringReview,
+              recordedBranch: requestedDeliveryIdentity.branch,
+              controlPlaneBranch: branchOwnership.branch,
+              ownerIssueId: branchOwnership.ownerIssueId,
+              reason: branchReason,
+            },
+          });
+          return;
+        }
+        // Then the exact-PR proof with the shared approval-time verifiers: static
+        // binding validation plus the live open-state/head-branch/head-SHA check.
+        // What is recorded is exactly what publish/arming time will re-verify.
+        const binding = {
+          branch: requestedDeliveryIdentity.branch,
+          prNumber: requestedDeliveryIdentity.prNumber,
+          prUrl: requestedDeliveryIdentity.prUrl,
+          headSha: requestedDeliveryIdentity.headSha,
+          sourceIssueId: existing.id,
+        };
+        const bindingError = deliveryBindingValidationError(binding, recordedRepo, existing.id);
+        if (bindingError) {
+          res.status(422).json({
+            error: bindingError,
+            code: "delivery_identity_write_rejected",
+            details: {
+              issueId: existing.id,
+              identifier: existing.identifier ?? null,
+              holdsLease,
+              enteringReview,
+              reason: bindingError,
+            },
+          });
+          return;
+        }
+        // Fail-closed is a designed 4xx, never an unhandled exception: the live
+        // verifier may throw on transport or credential failures, and a 500 is
+        // not a refusal a producer can act on.
+        let exact: Awaited<ReturnType<typeof resolveExactBoundPullRequest>>;
+        try {
+          exact = await resolveExactBoundPullRequest(db, existing.companyId, existing.id, binding, recordedRepo);
+        } catch (err) {
+          res.status(422).json({
+            error: "deliveryIdentity bound PR failed live verification",
+            code: "delivery_identity_write_rejected",
+            details: {
+              issueId: existing.id,
+              identifier: existing.identifier ?? null,
+              holdsLease,
+              enteringReview,
+              reason: `recorded delivery identity PR live verification threw: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          });
+          return;
+        }
+        if (!exact.pr) {
+          const reason = exact.reason ?? "recorded delivery identity PR cannot be verified";
+          res.status(422).json({
+            error: "deliveryIdentity bound PR failed live verification",
+            code: "delivery_identity_write_rejected",
+            details: {
+              issueId: existing.id,
+              identifier: existing.identifier ?? null,
+              holdsLease,
+              enteringReview,
+              reason,
+            },
+          });
+          return;
+        }
+        const carrierClass = exact.pr.headRefName
+          ? await classifyAncestorCarrierHead(db, existing.companyId, existing.id, exact.pr.headRefName)
+          : "absent";
+        if (carrierClass === "many") {
+          res.status(422).json({
+            error: "deliveryIdentity bound PR matches more than one ancestor carrier",
+            code: "delivery_identity_write_rejected",
+            details: {
+              issueId: existing.id,
+              identifier: existing.identifier ?? null,
+              reason: "multiple ancestor carrier candidates",
+            },
+          });
+          return;
+        }
+        if (carrierClass === "one") {
+          updateFields.executionState = {
+            ...currentExecState,
+            childCarrierClaim: {
+              prNumber: requestedDeliveryIdentity.prNumber,
+              prUrl: requestedDeliveryIdentity.prUrl,
+              headSha: requestedDeliveryIdentity.headSha,
+              claimedAt: new Date().toISOString(),
+            },
+            ...(nextExecutionPolicy?.stallEscalation
+              ? { deliveredHeadSha: requestedDeliveryIdentity.headSha }
+              : {}),
+          };
+          delete updateFields.executionState.delivery;
+        } else {
+          const withoutClaim = { ...(currentExecState as Record<string, unknown>) };
+          delete withoutClaim.childCarrierClaim;
+          updateFields.executionState = {
+            ...withoutClaim,
+            delivery: {
+              ...requestedDeliveryIdentity,
+              kind: "as05_bound_pr",
+              cardBranch: branchOwnership.branch,
+              sourceIssueId: existing.id,
+              recordedByRunId: actor.runId,
+              recordedAt: new Date().toISOString(),
+            },
+            ...(nextExecutionPolicy?.stallEscalation
+              ? { deliveredHeadSha: requestedDeliveryIdentity.headSha }
+              : {}),
+          };
+        }
+        // deliveryIdentityWorkspaceBranchWrite stays false: a bound-PR record
+        // names its card branch explicitly (cardBranch), so the generic
+        // project-primary branch-write carve-out never applies.
+      } else {
+        const recordedBranchMismatch =
+          (!canRecordProjectPrimaryBranch && !boardOrphanDeliveryRecord && !boardTerminalCarrierRecord && branchOwnership.branch === null)
+          || (branchOwnership.branch !== null
+            // Git refs are case-sensitive: the recorded branch must equal the control-plane branch exactly.
+            && requestedDeliveryIdentity.branch !== branchOwnership.branch);
+        if (
+          !canRecordProjectPrimaryBranch
+          && !boardOrphanDeliveryRecord
+          && !boardTerminalCarrierRecord
+          && (!branchOwnership.legitimate || recordedBranchMismatch)
+        ) {
+          const branchReason =
+            branchOwnership.branch === null
+              ? "card has no execution-workspace delivery branch to validate the recorded branch against"
+              : !branchOwnership.legitimate
+                ? branchOwnership.refusalReason ?? "recorded branch is owned by an unrelated issue"
+                : "recorded branch does not match this card's control-plane delivery branch";
+          res.status(422).json({
+            error: "deliveryIdentity.branch must be this card's own branch or a legitimate ADR-083 carrier owner's branch",
+            code: "delivery_identity_branch_write_rejected",
+            details: {
+              issueId: existing.id,
+              identifier: existing.identifier ?? null,
+              holdsLease,
+              enteringReview,
+              recordedBranch: requestedDeliveryIdentity.branch,
+              controlPlaneBranch: branchOwnership.branch,
+              ownerIssueId: branchOwnership.ownerIssueId,
+              reason: branchReason,
+            },
+          });
+          return;
+        }
+        const withoutClaim = { ...(currentExecState as Record<string, unknown>) };
+        delete withoutClaim.childCarrierClaim;
+        updateFields.executionState = {
+          ...withoutClaim,
+          delivery: {
+            ...requestedDeliveryIdentity,
+            recordedByRunId: actor.runId,
+            recordedAt: new Date().toISOString(),
+          },
+          // R20: the structured head of this review round, compared by the
+          // review-stall trigger against the head the last bounce rejected.
+          // Written only for a policy that names a stall arbiter, so a policy
+          // without one keeps its persisted state unchanged.
+          ...(nextExecutionPolicy?.stallEscalation
+            ? { deliveredHeadSha: requestedDeliveryIdentity.headSha }
+            : {}),
+        };
+        deliveryIdentityWorkspaceBranchWrite = canRecordProjectPrimaryBranch;
+      }
     }
 
     const nextStatus = updateFields.status ?? existing.status;
@@ -20651,7 +21772,7 @@ export function issueRoutes(
         }
       } else {
         updateFields.executionState = {
-          ...existingExecutionState,
+          ...(updateFields.executionState ?? existingExecutionState),
           reviewRequest,
         };
       }
@@ -20728,7 +21849,13 @@ export function issueRoutes(
     const effectiveStatus =
       typeof transition.patch.status === "string" ? transition.patch.status : requestedStatus;
     if (doneTier !== undefined && effectiveStatus === "done") {
-      commentBody = renderDoneTierDeclaration(commentBody, doneTier);
+      commentBody = resolvedDoneTierCommentBody ?? await resolveDoneTierSourcesOrRefuse({
+        issue: existing,
+        commentBody,
+        doneTier,
+        door: "patch",
+        runId: actor.runId ?? null,
+      });
     }
     if (commentAttachmentIds !== undefined && !commentBody) {
       res.status(400).json({ error: "Attachment ids require a comment" });
@@ -20811,9 +21938,16 @@ export function issueRoutes(
     // certify the issue until that request-owned mutation has finished.
     let deferFinalDeliveryPrefetch = false;
     let doneOverrideAccepted = false;
+    // SUP-23925: close rows deferred by the guard evaluator; persisted on the
+    // same transaction as the terminal write below.
+    let pendingCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+    let finalizePatchLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
     // SUP-22570: the closer of an accepted record_only no-repository close; the
     // same checks re-run inside the update transaction below.
     let noRepositoryLandingCloser: DoneTierClosingActor | null = null;
+    // SUP-24402: the measurement of an accepted zero-delta close; re-checked
+    // inside the update transaction below.
+    let zeroDeltaCloseMeasurement: ZeroDeltaCloseMeasurement | null = null;
     let recordDeferredGuardSkipDisposition: (() => void) | undefined;
     let originalDeliveryBinding: string | null = null;
     // Refuse before evaluateDoneTransitionGuards. That guard writes
@@ -20916,6 +22050,7 @@ export function issueRoutes(
         caller: refusalCaller,
         closingAgentId: actor.agentId ?? null,
         noRepositoryLandingCloser: closingActor,
+        zeroDeltaRecheckedAtWrite: true,
         storedDeliveryRequirement: existing.deliveryRequirement,
       });
       if (!outcome.ok) {
@@ -20923,8 +22058,14 @@ export function issueRoutes(
         return;
       }
       doneOverrideAccepted = outcome.overrideAccepted === true;
+      pendingCloseRowAudits = outcome.closeRowAudits;
+      finalizePatchLandingDebt = outcome.finalizeLandingDebt;
       if (outcome.noRepositoryLanding === true) {
         noRepositoryLandingCloser = closingActor;
+        recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
+      }
+      if (outcome.zeroDeltaMeasurement) {
+        zeroDeltaCloseMeasurement = outcome.zeroDeltaMeasurement;
         recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
       }
       if (terminalApprovalNeedsClassificationCheck) {
@@ -20937,6 +22078,7 @@ export function issueRoutes(
       if (!deferFinalDeliveryPrefetch) {
         await preflightTerminalApproval(finalDeliveryIssue, updateFields, transition.decision, nextExecutionPolicy, {
           overrideAccepted: outcome.overrideAccepted === true,
+          zeroDeltaProven: outcome.zeroDeltaMeasurement != null,
           prefetched: finalDeliveryPrefetch,
         });
       }
@@ -21044,53 +22186,55 @@ export function issueRoutes(
     const issueMutationStopId = randomUUID();
     if (assigneeWillChange && existing.assigneeAgentId) {
       rejectExpectedUpdatedAtBeforeSideEffect();
-      await stopRunnerGoalForOwnershipChange({
-        companyId: existing.companyId,
-        issueId: existing.id,
-        agentId: existing.assigneeAgentId,
-      });
-      const runToStopForReassignment = await resolveActiveIssueRun(existing);
-      const isIssuingRunStageHandoff = transition.workflowControlledAssignment &&
-        !terminalApprovalNeedsClassificationCheck &&
-        actor.runId !== null &&
-        runToStopForReassignment?.id === actor.runId &&
-        runToStopForReassignment.contextSnapshot?.issueId === existing.id;
-      // A stage issuer must finish its own PATCH. Its running execution still
-      // holds the issue lock, so the next stage waits for normal finalization.
-      // Admission rediscovers that lock by the run's context issueId, so an
-      // issuer scoped to no issue or another issue takes the post-commit cancel.
-      if (!isIssuingRunStageHandoff && runToStopForReassignment) {
-        if (terminalApprovalNeedsClassificationCheck) {
-          const cancelled = await heartbeat.cancelRun(
-            runToStopForReassignment.id,
-            "Cancelled before issue reassignment",
-            {
-              errorCode: "issue_reassigned",
-              suppressImmediateRecovery: true,
-              resultJson: { reassignmentStopConfirmed: true, issueMutationStopId },
-              eventMessage: "run cancelled before issue reassignment",
-              eventPayload: { issueId: existing.id },
-            },
-          );
-          if (!cancelled || cancelled.status !== "cancelled") {
-            throw conflict(
-              "The active agent run could not be stopped before reassignment",
-              {
-                code: "runner_goal_reassignment_stop_unconfirmed",
-                runId: runToStopForReassignment.id,
-              },
-            );
+      if (!preparedReviewEntry) {
+        await stopRunnerGoalForOwnershipChange({
+          companyId: existing.companyId,
+          issueId: existing.id,
+          agentId: existing.assigneeAgentId,
+        });
+      }
+      // SUP-23801: every retained reassignment stop is deferred until the
+      // issue update commits. Only the execution run link carries
+      // cancellation authority: target a run that still holds the execution
+      // lock, is still running, and is still owned by the outgoing assignee.
+      // An issuer scoped to this issue finishes its own PATCH; an issuer
+      // scoped to no issue or another issue takes the post-commit cancel, so
+      // a replacement run that takes ownership during the final delivery
+      // preflight is not cancelled, and a checkout-only binding never
+      // borrows cancellation authority.
+      // SUP-20121: an adopted issue-less author is never interrupted this
+      // way either: the recorded authorship proof spares it, mirroring
+      // resolveActiveIssueRun, with no exception here.
+      const linkedRunIds = [existing.executionRunId].filter(
+        (runId): runId is string => typeof runId === "string" && runId.length > 0,
+      );
+      for (const linkedRunId of linkedRunIds) {
+        const linkedRun = await heartbeat.getRun(linkedRunId);
+        const linkedIssueId =
+          linkedRun?.contextSnapshot && typeof linkedRun.contextSnapshot === "object"
+            ? (linkedRun.contextSnapshot as Record<string, unknown>).issueId
+            : null;
+        if (
+          linkedRun?.status === "running" &&
+          linkedRun.agentId === existing.assigneeAgentId
+        ) {
+          // A stage issuer must finish its own PATCH. Its running execution
+          // still holds the issue lock, so the next stage waits for normal
+          // finalization. Admission rediscovers that lock by the run's
+          // context issueId, so an issuer scoped to no issue or another
+          // issue takes the post-commit cancel.
+          const isIssuingRunStageHandoff = transition.workflowControlledAssignment &&
+            !terminalApprovalNeedsClassificationCheck &&
+            actor.runId !== null &&
+            linkedRun.id === actor.runId &&
+            linkedIssueId === existing.id;
+          const isAdoptedAuthor =
+            linkedIssueId !== existing.id &&
+            (await runIsIssueAuthor(db, existing.companyId, existing.id, linkedRun.id));
+          if (!isIssuingRunStageHandoff && !isAdoptedAuthor) {
+            pendingReassignmentStopRunId = linkedRun.id;
           }
-          interruptedRunId = cancelled.id;
-          suppressedReassignmentCancelledRun = cancelled;
-          // One compensation scope for every exit between this cancel and
-          // the commit: eager rewakes at the known exits below call the same
-          // helper, and this finish/close fallback covers any exit that
-          // responds without reaching them. It disarms on commit.
-          res.once("finish", () => { void rewakeSuppressedReassignmentRun(); });
-          res.once("close", () => { void rewakeSuppressedReassignmentRun(); });
-        } else {
-          pendingReassignmentStopRunId = runToStopForReassignment.id;
+          break;
         }
       }
     }
@@ -21159,7 +22303,8 @@ export function issueRoutes(
         if (
           !afterStop ||
           !isDeepStrictEqual(issueRowWithFoldedDecisionAgentIds(withoutRunRelease(afterStop)), issueRowWithFoldedDecisionAgentIds(withoutRunRelease(existing))) ||
-          (interruptedRunId === null && !adoptedOwnCheckout && !isDeepStrictEqual(issueRowWithFoldedDecisionAgentIds(afterStop), issueRowWithFoldedDecisionAgentIds(existing))) ||
+          (!adoptedOwnCheckout && !isDeepStrictEqual(issueRowWithFoldedDecisionAgentIds(afterStop), issueRowWithFoldedDecisionAgentIds(existing))) ||
+          hasUnexpectedRunLink(afterStop) ||
           (await readFinalDeliveryBinding(db, afterStop)) !== originalDeliveryBinding
         ) {
           throw conflict("Card or delivery binding changed before the final delivery preflight; retry the final verdict", {
@@ -21181,7 +22326,7 @@ export function issueRoutes(
           updateFields,
           transition.decision,
           nextExecutionPolicy,
-          { overrideAccepted: doneOverrideAccepted, prefetched: finalDeliveryPrefetch },
+          { overrideAccepted: doneOverrideAccepted, zeroDeltaProven: zeroDeltaCloseMeasurement !== null, prefetched: finalDeliveryPrefetch },
         );
       } catch (err) {
         await rewakeSuppressedReassignmentRun();
@@ -21249,6 +22394,7 @@ export function issueRoutes(
       actorRunId: actor.agentId ? actor.runId : null,
       actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
       actorUserId: actor.actorType === "user" ? actor.actorId : null,
+      actorAgentApiKeyId: actor.agentApiKeyId ?? null,
       boardApiKeyId: actor.actorType === "user" ? actor.boardApiKeyId : null,
       ...(expectedUpdatedAtRaw !== undefined
         ? { expectedUpdatedAt: new Date(expectedUpdatedAtRaw) }
@@ -21389,6 +22535,7 @@ export function issueRoutes(
     let commentDeduplicated = false;
     let deduplicatedFromCommentId: string | null = null;
     let commentHandledInTransaction = false;
+    let reviewEntryReceiptId: string | undefined;
     let attachmentCommentSourceTrust;
     try {
       attachmentCommentSourceTrust = commentAttachmentIds?.length
@@ -21427,7 +22574,12 @@ export function issueRoutes(
       )
     );
     const shouldUseTransactionalIssueUpdate =
-      plainCommentJoinsUpdate
+      // SUP-23925: a close that passed the done-guard evaluator must commit its
+      // tier close rows on the same transaction as the terminal write, so the
+      // update is forced onto the transactional path whenever rows are pending.
+      pendingCloseRowAudits.length > 0
+      || effectiveStatus === "done"
+      || plainCommentJoinsUpdate
       || Boolean(commentBody && isClosed && !effectiveMoveToTodoRequested)
       || Boolean(commentAttachmentIds?.length)
       || Boolean(decision)
@@ -21436,6 +22588,7 @@ export function issueRoutes(
       || reviewPolicySensitiveMutationRequested
       || workspaceReprovisionCloseId !== null
       || deliveryIdentityWorkspaceBranchWrite
+      || assigneeWillChange
       || terminalApprovalNeedsClassificationCheck
       // ADR-103 M4: a re-parent must commit atomically with its close-ladder
       // check, so force every parent-edge mutation through the transactional
@@ -21446,11 +22599,16 @@ export function issueRoutes(
       // SUP-16525 / SUP-24000: a policy write is re-checked against the
       // locked row, so it has to run on the transactional path.
       || executionPolicyNeedsLockedRevalidation
+      // The seat rules are re-judged against the locked row.
+      || seatRulesJudged
       // Both monitor spellings must recheck policy and ownership under the lock.
       || monitorKeyExplicit
       || monitorChanged
       // SUP-22570: a record_only no-repository close re-probes inside the write.
       || noRepositoryLandingCloser !== null
+      || preparedReviewEntry !== null
+      // SUP-24402: a zero-delta close re-checks its measured worktree inside the write.
+      || zeroDeltaCloseMeasurement !== null
       // SUP-24429: a record_only request reads the stored requirement under the
       // row lock (close re-check and reclassification audit).
       || recordOnlyRequested
@@ -21477,6 +22635,9 @@ export function issueRoutes(
       requestedDeliveryRequirement: updateFields.deliveryRequirement,
       requestedExecutionWorkspaceId: updateFields.executionWorkspaceId,
       requestedProjectWorkspaceId: updateFields.projectWorkspaceId,
+      requestedProjectId: updateFields.projectId,
+      requestedTitle: updateFields.title,
+      requestedDescription: updateFields.description,
     };
     const noRepositoryLandingRefusal = (reason: string) =>
       unprocessable(reason, {
@@ -21484,6 +22645,13 @@ export function issueRoutes(
         issueId: existing.id,
         identifier: existing.identifier ?? null,
         stage: "no_repository_landing_transition_recheck",
+      });
+    const zeroDeltaTransitionRefusal = (reason: string) =>
+      unprocessable(`Tier 2 declaration could not be verified at the close write (merge_commit_unrecorded): ${reason}`, {
+        code: "done_transition_missing_tier_declaration",
+        issueId: existing.id,
+        identifier: existing.identifier ?? null,
+        stage: "zero_delta_transition_recheck",
       });
     let noRepositoryMeasurement: NoRepositoryLandingMeasurement | null = null;
     try {
@@ -21499,6 +22667,20 @@ export function issueRoutes(
       }
       if (shouldUseTransactionalIssueUpdate) {
         issue = await db.transaction(async (tx) => {
+          let entryProof;
+          if (preparedReviewEntry && reviewEntryPrecondition) {
+            await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+            const locked = await svc.getByIdForUpdate(existing.id, tx);
+            if (!locked) return null;
+            entryProof = await verifyReviewEntryAtTransition(
+              tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor, preparedReviewEntry, commentBody!,
+            );
+            // Recompute from the locked state; never persist an unlocked
+            // stage selection even if its expected policy still matches.
+            Object.assign(issueUpdateData, entryProof.transition.patch);
+            Object.assign(updateFields, entryProof.transition.patch);
+            Object.assign(transition, entryProof.transition);
+          }
           // SUP-24429: re-read the stored requirement and status under the issue
           // row lock. A request that changed either after the unlocked read above
           // must not let this write store `done` together with record_only on a
@@ -21523,6 +22705,13 @@ export function issueRoutes(
               deliveryRequirement: lockedForRequirement.deliveryRequirement,
               status: lockedForRequirement.status,
             };
+          }
+          // A close the guard never evaluated (the unlocked read saw `done`) must
+          // not land on a row that is open again under the lock.
+          if (effectiveStatus === "done" && !missingApprovalStageGap && !finalizePatchLandingDebt) {
+            const locked = await svc.getByIdForUpdate(id, tx);
+            if (!locked) return null;
+            if (locked.status !== "done") throw conflict("Issue reopened before close; retry.");
           }
           // ADR-103 M4: validate the re-parent edge inside the write
           // transaction. The gate takes an exclusive lock on the parent row so
@@ -21739,6 +22928,12 @@ export function issueRoutes(
             }
           }
 
+          if (seatRulesJudged) {
+            const lockedForSeats = await svc.getByIdForUpdate(id, tx);
+            if (!lockedForSeats) return null;
+            assertIssueUpdateSeatsLawful(lockedForSeats, seatRuleWrite);
+          }
+
           if (deliveryIdentityWorkspaceBranchWrite && existing.executionWorkspaceId) {
             await tx
               .update(executionWorkspaces)
@@ -21754,17 +22949,29 @@ export function issueRoutes(
               ));
           }
 
+          if (assigneeWillChange) {
+            const lockedIssue = await svc.getByIdForUpdate(id, tx);
+            if (!lockedIssue) return null;
+            if (hasUnexpectedRunLink(lockedIssue)) {
+              throw conflict("Card run ownership changed before reassignment persistence; retry the reassignment", {
+                code: "issue_reassignment_run_stale",
+                runId: pendingReassignmentStopRunId,
+              });
+            }
+          }
+
           // Revalidate the external certification against the locked row and
           // delivery binding before persisting the final decision or its receipt.
           if (terminalApprovalNeedsClassificationCheck) {
             const lockedIssue = await svc.getByIdForUpdate(id, tx);
             if (!lockedIssue) return null;
             if (
-              lockedIssue.deliveryRequirement !== existing.deliveryRequirement
+              lockedIssue.deliveryRequirement !== existing.deliveryRequirement ||
+              hasUnexpectedRunLink(lockedIssue)
             ) {
-              throw conflict("Card delivery classification changed before the final delivery preflight; retry the final verdict", {
+              throw conflict("Card delivery classification or run ownership changed before the final delivery preflight; retry the final verdict", {
                 code: "approval_final_delivery_preflight_stale",
-                reason: "head_moved: delivery classification changed before final delivery preflight",
+                reason: "head_moved: delivery classification or run ownership changed before final delivery preflight",
               });
             }
             const effectiveLockedIssue =
@@ -21777,6 +22984,7 @@ export function issueRoutes(
               const lockedPrefetch = finalDeliveryPrefetch ?? await prefetchFinalDelivery(effectiveLockedIssue);
               await preflightTerminalApproval(effectiveLockedIssue, updateFields, transition.decision, nextExecutionPolicy, {
                 overrideAccepted: doneOverrideAccepted,
+                zeroDeltaProven: zeroDeltaCloseMeasurement !== null,
                 locked: { prefetch: lockedPrefetch, tx: tx as unknown as Db },
               });
             }
@@ -21784,10 +22992,10 @@ export function issueRoutes(
           }
 
           // SUP-22570: compare-and-set against the measurement taken before
-          // this transaction. It re-reads the database half of the proof,
+          // this transaction. It re-reads the database half of the proof and
           // re-checks the measured worktree with a Git status under one
-          // shared 15 s budget (no GitHub call), and refuses if anything moved,
-          // got dirty or ran out of budget since the measurement.
+          // shared 15 s budget. The record_only path makes no GitHub call.
+          // It refuses if anything moved, got dirty, or ran out of budget.
           if (noRepositoryLandingCloser !== null && noRepositoryMeasurement !== null) {
             const lockedForLanding = await svc.getByIdForUpdate(id, tx);
             if (!lockedForLanding) return null;
@@ -21816,9 +23024,63 @@ export function issueRoutes(
             });
           }
 
+          // SUP-24402: compare-and-set against the zero-delta measurement
+          // taken before this transaction. It re-reads the database half,
+          // re-checks the worktree, and re-reads the forge snapshot under a
+          // 20 s budget while the issue row is held. A changed digest refuses.
+          if (zeroDeltaCloseMeasurement !== null) {
+            const lockedForZeroDelta = await svc.getByIdForUpdate(id, tx);
+            if (!lockedForZeroDelta) return null;
+            // The proof covers the measured workspace binding only, so the
+            // same request may not move the card's project, project
+            // workspace or execution workspace.
+            const rebound = (["projectId", "projectWorkspaceId", "executionWorkspaceId"] as const).find(
+              (field) => updateFields[field] !== undefined && updateFields[field] !== (lockedForZeroDelta[field] ?? null),
+            );
+            if (rebound) {
+              throw zeroDeltaTransitionRefusal(
+                `a zero-delta close cannot change the card's ${rebound} from the measured binding`,
+              );
+            }
+            const verdict = await verifyZeroDeltaCloseAtTransition(
+              tx as unknown as Db,
+              lockedForZeroDelta,
+              zeroDeltaCloseMeasurement,
+            );
+            if (!verdict.ok) throw zeroDeltaTransitionRefusal(verdict.reason);
+          }
+
           const updated = await updateIssue(tx);
 
           if (!updated) return null;
+          if (entryProof && reviewEntryPrecondition && preparedReviewEntry) {
+            const [receipt] = await tx.insert(issueReviewEntryReceipts).values({
+              companyId: updated.companyId, issueId: updated.id,
+              beforeStatusVersion: reviewEntryPrecondition.expectedStatusVersion,
+              afterStatusVersion: updated.statusVersion,
+              rulingRevisionId: reviewEntryPrecondition.entryRulingRevisionId,
+              artifactRevisionId: reviewEntryPrecondition.artifact.revisionId,
+              evidence: entryProof.evidence, capturedAt: preparedReviewEntry.capturedAt,
+              recordedAt: sql`clock_timestamp()`,
+            }).returning({ id: issueReviewEntryReceipts.id });
+            reviewEntryReceiptId = receipt!.id;
+            await logActivityInTransaction(tx as unknown as Db, {
+              companyId: updated.companyId, actorType: actor.actorType, actorId: actor.actorId,
+              boardApiKeyId: actor.boardApiKeyId,
+              agentId: actor.agentId, runId: actor.runId,
+              action: "issue.review_entry_accepted", entityType: "issue", entityId: updated.id, issueId: updated.id,
+              details: { receiptId: reviewEntryReceiptId, stageId: entryProof.evidence.stageId },
+            }, postCommitActivityPublications);
+          }
+          if (updated.status === "done") await finalizePatchLandingDebt?.(tx as unknown as Db, updated);
+          // SUP-23925: the tier1/tier2 close rows commit on THIS transaction,
+          // only after the terminal write landed, so a refused or raced close
+          // cannot leave an orphan close row behind.
+          if (pendingCloseRowAudits.length > 0 && updated.status === "done") {
+            for (const audit of pendingCloseRowAudits) {
+              await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
+            }
+          }
           if (commentAttachmentIds?.length) {
             // Reassignment, comment creation and upload binding commit together.
             // An invalid or already-bound receipt rolls back the issue update.
@@ -21905,6 +23167,7 @@ export function issueRoutes(
               outcome: decision.outcome,
               body: decision.body,
               createdByRunId: actor.runId ?? null,
+              ...certifiedExecutionDecisionBinding(existing.executionState, updated.executionState, decisionId),
             });
             // R20: the hand-off to the stall arbiter commits with the
             // reviewer's decision that triggered it, never without it.
@@ -21968,26 +23231,18 @@ export function issueRoutes(
             });
           }
 
-          // SUP-24429: a request that reclassifies a repository_delivery issue
-          // as record_only without closing it stays lawful, but a later close
-          // then takes the record-only skip. Record the reclassification as its
-          // own event, in the activity log and in the thread the next run reads,
-          // in this write transaction: the flip, the row and the comment commit
-          // together or not at all. (A close in the same request was refused
-          // above.) The stored side is the value this request read under the
-          // row lock, so a concurrent flip never attributes the change to an
-          // unrelated request.
+          // Reclassification records durable landing debt in this issue-locked
+          // transaction. Only a verified, accepted close may discharge the row.
           if (
             lockedRequirementRead !== null &&
             lockedRequirementRead.deliveryRequirement !== "record_only" &&
             updated.deliveryRequirement === "record_only"
           ) {
             const storedDeliveryRequirement = lockedRequirementRead.deliveryRequirement;
-            // A closed issue owes no later close; its landing check is not skipped by this change.
             const landingCheckOwed =
               storedDeliveryRequirement === "repository_delivery" &&
-              !isClosedIssueStatus(lockedRequirementRead.status);
-            await logActivityInTransaction(tx as unknown as Db, {
+              (!isClosedIssueStatus(lockedRequirementRead.status) || !isClosedIssueStatus(updated.status));
+            const reclassification = await logActivityInTransaction(tx as unknown as Db, {
               companyId: updated.companyId,
               actorType: actor.actorType,
               boardApiKeyId: actor.boardApiKeyId,
@@ -22007,18 +23262,32 @@ export function issueRoutes(
                 actorType: actor.actorType,
                 actorId: actor.actorId,
                 landingCheckOwed,
+                landingDebtDisposition: landingCheckOwed ? "outstanding" : "not_owed",
               },
             });
+            if (landingCheckOwed) {
+              // Independent of deletable actor/run links: loss of the source
+              // event cannot make an outstanding obligation look debt-free.
+              await logActivityInTransaction(tx as unknown as Db, {
+                companyId: updated.companyId, actorType: "system", actorId: "landing-debt",
+                action: "issue.repository_landing_debt", entityType: "issue",
+                entityId: updated.id, issueId: updated.id,
+                details: {
+                  reclassificationActivityId: reclassification.id,
+                  landingCheckOwed: true, landingDebtDisposition: "outstanding",
+                },
+              });
+            }
             await svc.addComment(
               updated.id,
               [
                 "**Delivery requirement reclassified** (`issue.delivery_requirement_reclassified`)",
                 "",
-                `The landing obligation of this issue was reclassified from \`${storedDeliveryRequirement}\` to ` +
-                  `\`record_only\` by ${actor.actorType} \`${actor.actorId}\`, in a request that did not close the issue.`,
+                `The delivery requirement changed from \`${storedDeliveryRequirement}\` to ` +
+                  `\`record_only\` by ${actor.actorType} \`${actor.actorId}\`.`,
                 landingCheckOwed
-                  ? "A later close of this issue takes the record-only skip: no repository landing check runs at that close."
-                  : "The issue was already closed; this reclassification skips no landing check.",
+                  ? "Repository landing remains owed until verified proof discharges it atomically with an accepted close."
+                  : "This closed-issue reclassification creates no new landing debt; any existing debt remains owed.",
               ].join("\n"),
               {},
               // The comment touches issues.updatedAt; the response carries that
@@ -22050,6 +23319,12 @@ export function issueRoutes(
       }
     } catch (err) {
       await rewakeSuppressedReassignmentRun();
+      const databaseError = err as { code?: string; cause?: { code?: string } };
+      if (preparedReviewEntry && ["55P03", "40P01", "57014"].includes(databaseError.cause?.code ?? databaseError.code ?? "")) {
+        throw conflict("Review-entry authority is busy or changed; read the issue and receipts before submitting again.", {
+          code: "review_entry_workspace_busy",
+        });
+      }
       if (recordOnlyCloseFlipLockedStored !== null) {
         await recordRecordOnlyCloseFlipRefusal(recordOnlyCloseFlipLockedStored, "locked_recheck");
       }
@@ -22158,6 +23433,35 @@ export function issueRoutes(
           runId: actor.runId ?? null,
         });
       }
+      if (
+        zeroDeltaCloseMeasurement !== null
+        && err instanceof HttpError
+        && err.status === 422
+        && (err.details as Record<string, unknown> | null | undefined)?.stage
+          === "zero_delta_transition_recheck"
+      ) {
+        // SUP-24402 / SUP-17125: the transactional re-check refused and the
+        // update rolled back; leave the same thread-readable refusal record.
+        await writeDoneTransitionRefusedAuditLog(db, existing, {
+          code: "done_transition_missing_tier_declaration",
+          httpStatus: 422,
+          reason: err.message,
+          decisionCarried: !!transition.decision,
+          runId: actor.runId ?? null,
+          stage: "zero_delta_transition_recheck",
+        });
+        await postTerminalStatusRefusalComment(svc, existing.id, {
+          httpStatus: 422,
+          code: "done_transition_missing_tier_declaration",
+          error: err.message,
+          remedy: err.message.includes("timed out at the close write")
+            ? "The worktree re-check at the close write ran out of its time budget before it finished; that is " +
+              "not a dirty-worktree finding. Retry the close, or use the board close path."
+            : "Fix what the refusal names, or retry if it says the worktree could not be verified; " +
+              "keep the issue repository_delivery and close again; the board close path stays available.",
+          runId: actor.runId ?? null,
+        });
+      }
       throw err;
     }
     if (!issue) {
@@ -22169,6 +23473,11 @@ export function issueRoutes(
     // compensation scope above is disarmed.
     suppressedReassignmentCancelledRun = null;
     recordDeferredGuardSkipDisposition?.();
+    if (preparedReviewEntry && existing.assigneeAgentId) {
+      await stopRunnerGoalForOwnershipChange({
+        companyId: existing.companyId, issueId: existing.id, agentId: existing.assigneeAgentId,
+      });
+    }
     if (pendingReassignmentStopRunId) {
       let cancellationFailed = false;
       let cancellationError: unknown;
@@ -22259,6 +23568,19 @@ export function issueRoutes(
     }
     for (const publication of postCommitActivityPublications) publishActivity(publication);
     await flushIssuePostCommitActions(postCommitIssueActions);
+    // A transactional update that cleared the execution lock without the
+    // post-commit list (a comment-joined status change) still promotes the
+    // held wake here, once the route transaction has committed.
+    if (existing.executionRunId && !issue.executionRunId) {
+      try {
+        const clearedRun = await heartbeat.getRun(existing.executionRunId);
+        if (clearedRun) {
+          await heartbeat.releaseIssueExecutionAndPromote(clearedRun, { suppressImmediateRecovery: true }, issue.id);
+        }
+      } catch (err) {
+        logger.warn({ err, issueId: issue.id, runId: existing.executionRunId }, "failed to promote wakes after a transactional lock clear");
+      }
+    }
 
     if (transition.droppedStageIds?.length) {
       void logActivity(db, {
@@ -22691,7 +24013,11 @@ export function issueRoutes(
           recoveryPolicy: nextMonitor.recoveryPolicy,
         },
       });
-    } else if (!nextMonitor.nextCheckAt && previousMonitor.nextCheckAt) {
+    } else if (
+      !nextMonitor.nextCheckAt &&
+      previousMonitor.nextCheckAt &&
+      !recordedLostFutureMonitorCheck(issue)
+    ) {
       await logActivity(db, {
         companyId: issue.companyId,
         actorType: actor.actorType,
@@ -23577,6 +24903,7 @@ export function issueRoutes(
       comment != null || commentDeduplicated
         ? { commentDeduplicated, deduplicatedFromCommentId }
         : {};
+    const entryReceipt = reviewEntryReceiptId ? { reviewEntryReceiptId } : {};
     if (prefersMinimalIssueUpdateResponse(req)) {
       res.setHeader("Preference-Applied", "return=minimal");
       res.json({
@@ -23586,10 +24913,11 @@ export function issueRoutes(
         changes,
         comment,
         ...commentReceipt,
+        ...entryReceipt,
       });
       return;
     }
-    res.json({ ...issueResponse, changes, comment, ...commentReceipt });
+    res.json({ ...issueResponse, changes, comment, ...commentReceipt, ...entryReceipt });
   });
 
   router.delete("/issues/:id", async (req, res) => {
@@ -23633,6 +24961,7 @@ export function issueRoutes(
       action: "issue.deleted",
       entityType: "issue",
       entityId: issue.id,
+      details: deletedIssueActivityDetails(issue),
     });
 
     await queueTaskWatchdogEvaluation(existing, actor.runId);
@@ -23681,6 +25010,9 @@ export function issueRoutes(
           assigneeAgentId: req.body.agentId,
           assigneeUserId: null,
         });
+        // Board ruling 2026-11-27: a checkout that moves the issue onto the
+        // caller makes it the assignee, which never holds a seat.
+        assertIssueUpdateSeatsLawful(issue, { assigneeAgentId: req.body.agentId });
       }
 
       // SUP-15888 / SUP-15832: a card whose CURRENT status is terminal (done /
@@ -23730,6 +25062,7 @@ export function issueRoutes(
           req.body.agentId,
           req.body.expectedStatuses,
           checkoutRunId,
+          { enforceExecutionPolicySeatRules: true },
         );
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
@@ -23852,6 +25185,22 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!existing) return;
+    if (req.actor.type === "agent" && req.actor.source !== "agent_jwt") {
+      const heldRunId = existing.executionRunId ?? existing.checkoutRunId;
+      if (heldRunId) {
+        const holder = await heartbeat.getRun(heldRunId);
+        const holderIssueId = typeof holder?.contextSnapshot?.issueId === "string"
+          ? holder.contextSnapshot.issueId.trim()
+          : null;
+        if (
+          holder?.status === "running" &&
+          !holderIssueId &&
+          await runIsIssueAuthor(db, existing.companyId, existing.id, heldRunId)
+        ) {
+          throw forbidden("An authenticated author run is required to release an adopted hold");
+        }
+      }
+    }
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const actorRunId = await requireAgentRunId(req, res, { checkoutRunId: existing.checkoutRunId });
     if (req.actor.type === "agent" && !actorRunId) return;
@@ -24784,6 +26133,8 @@ export function issueRoutes(
           policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
           executionState: parseIssueExecutionState(issue.executionState),
         });
+      let pendingInteractionCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+      let finalizeInteractionLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
       let escalationApproval: {
         prefetch: FinalDeliveryPrefetch | null;
         patch: Record<string, unknown>;
@@ -24808,6 +26159,11 @@ export function issueRoutes(
           res.status(closeOutcome.status).json(closeOutcome.body);
           return;
         }
+        // SUP-23925: close rows deferred by the guard evaluator; persisted on
+        // the escalation decision's transaction below, only after the terminal
+        // write.
+        pendingInteractionCloseRowAudits = closeOutcome.closeRowAudits;
+        finalizeInteractionLandingDebt = closeOutcome.finalizeLandingDebt;
         const projected = applyIssueExecutionPolicyTransition({
           issue, policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
           requestedStatus: "done", requestedAssigneePatch: {},
@@ -24864,12 +26220,15 @@ export function issueRoutes(
           agentId: actor.agentId,
           userId: actor.actorType === "user" ? actor.actorId : null,
           runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId ?? null,
+          boardApiKeyId: actor.actorType === "user" ? actor.boardApiKeyId : null,
         },
         // SUP-17552: a final-stage escalation approval closes the card (the
         // guard above already allowed it); a non-final stage still only advances
         // the pointer via the engine's `in_review` patch.
         finalStageDisposition: reviewEscalationCompletesLadder ? "done" : "handback",
         deferredPostCommit,
+        certifiedFinalDelivery: escalationCertifiedDelivery,
       });
       const acceptedEscalationDecision: { value: Awaited<ReturnType<typeof applyEscalationApproval>> } = { value: null };
       const { interaction, createdIssues, continuationIssue } = reviewEscalationAccept
@@ -24878,6 +26237,19 @@ export function issueRoutes(
             // lock taken by the revalidation, so a stale verdict leaves both pending.
             afterResolveInTransaction: async (tx) => {
               acceptedEscalationDecision.value = await applyEscalationApproval(tx as unknown as Db);
+              if (acceptedEscalationDecision.value?.issue.status === "done") {
+                await finalizeInteractionLandingDebt?.(tx as unknown as Db, acceptedEscalationDecision.value.issue);
+              }
+              // SUP-23925: the deferred tier close rows commit on THIS
+              // transaction, only after the terminal write landed.
+              if (
+                pendingInteractionCloseRowAudits.length > 0 &&
+                acceptedEscalationDecision.value?.issue.status === "done"
+              ) {
+                for (const audit of pendingInteractionCloseRowAudits) {
+                  await logActivityInTransactionBestEffort(tx as unknown as Db, audit, deferredPostCommit.activityPublications);
+                }
+              }
               if (acceptedEscalationDecision.value && escalationCertifiedDelivery) {
                 const finalDelivery = {
                   ...escalationCertifiedDelivery,
@@ -24895,9 +26267,8 @@ export function issueRoutes(
             },
             ...(escalationApproval ? {
               beforeResolveInTransaction: async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => {
-                const [lockedIssue] = await tx.select().from(issueRows)
-                  .where(and(eq(issueRows.companyId, issue.companyId), eq(issueRows.id, issue.id)))
-                  .for("update");
+                const lockedIssue = await svc.getByIdForUpdate(issue.id, tx as unknown as Db);
+
                 if (!lockedIssue) throw notFound("Issue not found");
                 if (lockedIssue.deliveryRequirement !== issue.deliveryRequirement) {
                   throw conflict("Card delivery classification changed before the final delivery preflight; retry the final verdict", {
@@ -25331,6 +26702,9 @@ export function issueRoutes(
                       userId:
                         actor.actorType === "user" ? actor.actorId : null,
                       runId: actor.runId,
+                      agentApiKeyId: actor.agentApiKeyId ?? null,
+                      boardApiKeyId:
+                        actor.actorType === "user" ? actor.boardApiKeyId : null,
                     },
                     deferredPostCommit: rejectDeferredPostCommit,
                     skipStatusCompare: true,
@@ -26256,6 +27630,9 @@ export function issueRoutes(
         title: `Chat with ${agent.name}`, assigneeAgentId: agent.id,
         conversationAgentId: agent.id, conversationUserId: req.actor.userId,
         conversationState: "waiting", status: "in_review", createdByUserId: req.actor.userId,
+        // A conversation is not review work: opening a chat with an agent the
+        // inherited ladder seats is logged, never refused (execution-policy-seat-rules.ts).
+        executionPolicySeatRules: "warn",
       });
       await logActivity(db, { companyId, actorType: "user", actorId: req.actor.userId,
         boardApiKeyId: getActorInfo(req).boardApiKeyId,
@@ -26461,6 +27838,21 @@ export function issueRoutes(
       return;
     }
     if (!(await assertCrossIssueInfluenceWithinRunCap(req, res, issue, "comment"))) return;
+    const issueExecutionStateBeforeComment = parseIssueExecutionState(issue.executionState);
+    const resolvedDoneTierCommentBody =
+      doneTier !== undefined &&
+      issue.status === "in_review" &&
+      issueExecutionStateBeforeComment?.status === "pending" &&
+      actorMatchesExecutionParticipant(actor, issueExecutionStateBeforeComment.currentParticipant ?? null) &&
+      isApprovalReviewComment(req.body.body)
+        ? await resolveDoneTierSourcesOrRefuse({
+          issue,
+          commentBody,
+          doneTier,
+          door: "comment_auto_approval",
+          runId: actor.runId ?? null,
+        })
+        : undefined;
     // Reopen the closed isolated workspace only after every access, resume-intent,
     // blocker, and run-cap gate passes. A rejected comment must not rebuild and
     // republish the workspace as active, because the issue stays terminal and the
@@ -26528,10 +27920,15 @@ export function issueRoutes(
       // -> non-terminal reset is keyed on the pre-reopen status, no later PATCH could
       // ever clear it. Route the status write through the same transition the PATCH
       // route uses so the reset lands in this single write.
+      //
+      // A `todo` card cannot hold a monitor, and a plain comment never requests one.
+      // Drop the stored monitor from the next policy so the transition clears it
+      // (`invalid_status`) instead of refusing the comment with the monitor-schedule
+      // 422; explicit monitor requests still go through the PATCH route's guard.
       const reopenPolicy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
       const reopenTransition = applyIssueExecutionPolicyTransition({
         issue,
-        policy: reopenPolicy,
+        policy: stripMonitorFromExecutionPolicy(reopenPolicy),
         previousPolicy: reopenPolicy,
         requestedStatus: "todo",
         requestedAssigneePatch: {},
@@ -26661,6 +28058,8 @@ export function issueRoutes(
 
     const currentExecutionState = parseIssueExecutionState(currentIssue.executionState);
     const currentExecutionPolicy = normalizeIssueExecutionPolicy(currentIssue.executionPolicy ?? null);
+    let pendingAutoApproveCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
+    let finalizeAutoApproveLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
     const shouldAutoApproveReviewComment =
       currentIssue.status === "in_review" &&
       currentExecutionState?.status === "pending" &&
@@ -26703,7 +28102,15 @@ export function issueRoutes(
       const autoApproveEffectiveStatus =
         typeof transition.patch.status === "string" ? transition.patch.status : "done";
       if (doneTier !== undefined && autoApproveEffectiveStatus === "done") {
-        commentBody = renderDoneTierDeclaration(commentBody, doneTier);
+        commentBody = resolvedDoneTierCommentBody !== undefined
+          ? resolvedDoneTierCommentBody
+          : await resolveDoneTierSourcesOrRefuse({
+            issue: currentIssue,
+            commentBody,
+            doneTier,
+            door: "comment_auto_approval",
+            runId: actor.runId ?? null,
+          });
         if (transition.decision) transition.decision.body = commentBody;
       }
       if (autoApproveEffectiveStatus === "done" && currentIssue.status !== "done") {
@@ -26729,6 +28136,10 @@ export function issueRoutes(
           res.status(outcome.status).json(outcome.body);
           return;
         }
+        // SUP-23925: close rows deferred by the guard evaluator; persisted on
+        // the auto-approval transaction below, only after the terminal write.
+        pendingAutoApproveCloseRowAudits = outcome.closeRowAudits;
+        finalizeAutoApproveLandingDebt = outcome.finalizeLandingDebt;
       }
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
@@ -26764,7 +28175,9 @@ export function issueRoutes(
           ? { workflowControlledAssignment: true }
           : {}),
         actorAgentId: actor.agentId ?? null,
+        actorRunId: actor.agentId ? actor.runId ?? null : null,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
+        actorAgentApiKeyId: actor.agentApiKeyId ?? null,
         boardApiKeyId: actor.actorType === "user" ? actor.boardApiKeyId : null,
       };
 
@@ -26834,6 +28247,14 @@ export function issueRoutes(
           // Throw (not return null) so drizzle rolls back the inserted comment when the issue
           // has been concurrently deleted between the initial fetch and the in-transaction update.
           if (!updated) throw new AutoApprovalIssueMissingError();
+          if (updated.status === "done") await finalizeAutoApproveLandingDebt?.(tx as unknown as Db, updated);
+          // SUP-23925: the deferred tier close rows commit on THIS
+          // transaction, only after the terminal write landed.
+          if (pendingAutoApproveCloseRowAudits.length > 0 && updated.status === "done") {
+            for (const audit of pendingAutoApproveCloseRowAudits) {
+              await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
+            }
+          }
 
           if (transition.decision && decisionId) {
             await tx.insert(issueExecutionDecisions).values({
@@ -26847,6 +28268,7 @@ export function issueRoutes(
               outcome: transition.decision.outcome,
               body: transition.decision.body,
               createdByRunId: actor.runId ?? null,
+              ...certifiedExecutionDecisionBinding(currentExecutionState, updated.executionState, decisionId),
             });
           }
 

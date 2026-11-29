@@ -12,6 +12,7 @@ import {
   runOpenCodeServeProcess,
   type OpenCodeServeInput,
 } from "./serve-transport.js";
+import { reconcileOpenCodeRunUsage } from "./session-usage.js";
 
 const fakeServer = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-opencode-serve.mjs");
 const TOKEN = "paperclip-mcp-bearer-token-value";
@@ -178,9 +179,165 @@ describe("OpenCode serve transport (fake server)", { timeout: 20_000 }, () => {
     const seen = await requests();
     const switched = seen.find((entry) => entry.path === "/api/session/ses_known/model")!;
     expect(JSON.parse(switched.body)).toEqual({ model: { providerID: "fx", id: "m1", variant: "high" } });
-    expect(seen.filter((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known")).toHaveLength(2);
+    // Each run reads the session before the prompt (to confirm it exists) and
+    // after the turn (final usage record).
+    expect(seen.filter((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known")).toHaveLength(4);
     expect(seen.filter((entry) => entry.method === "POST" && entry.path === "/api/session/ses_known/prompt")).toHaveLength(2);
     expect(seen.some((entry) => entry.method === "POST" && entry.path === "/api/session")).toBe(false);
+  });
+
+  it("reads the session after the turn and emits it as the final usage record", async () => {
+    const result = await runOpenCodeServeProcess(input({ resumeSessionId: "ses_known" }));
+    expect(result.exitCode).toBe(0);
+    const parsed = parseOpenCodeJsonl(result.stdout);
+    expect(parsed.sessionUsageFinal).toEqual({ usage: { inputTokens: 505, cachedInputTokens: 41, outputTokens: 62 }, costUsd: 0.05 });
+    const seen = await requests();
+    const prompt = seen.findIndex((entry) => entry.path === "/api/session/ses_known/prompt");
+    expect(seen.slice(prompt + 1).some((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known")).toBe(true);
+  });
+
+  it("keeps a partial later usage update instead of the earlier total", async () => {
+    const result = await runOpenCodeServeProcess(input({ env: serverEnv({ FAKE_USAGE_PARTIAL_LAST: "1" }) }));
+    expect(result.exitCode).toBe(0);
+    const parsed = parseOpenCodeJsonl(result.stdout);
+    // The partial update moved output to 7; input stays at the last known 5.
+    expect(parsed.sessionUsage).toEqual({ usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 7 }, costUsd: 0 });
+    expect(parsed.sessionUsageComplete).toBe(false);
+    // The post-turn session read carries the real final total.
+    expect(parsed.sessionUsageFinal).toEqual({ usage: { inputTokens: 9, cachedInputTokens: 1, outputTokens: 7 }, costUsd: 0 });
+  });
+
+  it("reports a fresh session's cumulative usage from its usage events", async () => {
+    const result = await runOpenCodeServeProcess(input());
+    expect(result.exitCode).toBe(0);
+    const parsed = parseOpenCodeJsonl(result.stdout);
+    expect(parsed.sessionUsage).toEqual({ usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 }, costUsd: 0 });
+  });
+
+  it("reads back a started step whose usage record never reached the stream, then closes the run's records", async () => {
+    const result = await runOpenCodeServeProcess(input({ resumeSessionId: "ses_known", env: serverEnv({ FAKE_DROP_STEP_ENDED: "1" }) }));
+    expect(result.exitCode).toBe(0);
+    const parsed = parseOpenCodeJsonl(result.stdout);
+    expect(parsed.runUsage).toEqual({
+      usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+      costUsd: 0,
+      complete: true,
+      issues: [],
+    });
+    const seen = await requests();
+    expect(seen.filter((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known/message/msg_a")).toHaveLength(1);
+  });
+
+  it("reads back a step whose usage record refused a counter and charges its message record", async () => {
+    const result = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({ FAKE_STEP_ENDED_TOKENS: JSON.stringify({ input: -5, output: 2, reasoning: 0, cache: { read: 1, write: 0 } }) }),
+    }));
+    expect(result.exitCode).toBe(0);
+    expect(parseOpenCodeJsonl(result.stdout).runUsage).toEqual({
+      usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+      costUsd: 0,
+      complete: true,
+      issues: [],
+    });
+    const seen = await requests();
+    expect(seen.filter((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known/message/msg_a")).toHaveLength(1);
+  });
+
+  it("backfills only a message's valid fields, merged into the step's record", async () => {
+    // The step's event refuses its input; the message refuses its output.
+    const result = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({
+        FAKE_STEP_ENDED_TOKENS: JSON.stringify({ input: -5, output: 2, reasoning: 0, cache: { read: 1, write: 0 } }),
+        FAKE_MESSAGE_RECORD: JSON.stringify({ tokens: { input: 5, output: "2", reasoning: 0, cache: { read: 1, write: 0 } }, cost: 0 }),
+      }),
+    }));
+    expect(result.exitCode).toBe(0);
+    const backfill = result.stdout.split("\n").filter((line) => line.includes('"message_record"')).map((line) => JSON.parse(line).part);
+    expect(backfill).toEqual([{
+      type: "usage-record",
+      source: "message_record",
+      messageID: "msg_a",
+      tokens: { input: 5, reasoning: 0, cache: { read: 1, write: 0 } },
+      cost: 0,
+      refused: ["tokens.output"],
+    }]);
+    expect(parseOpenCodeJsonl(result.stdout).runUsage).toEqual({
+      usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+      costUsd: 0,
+      complete: true,
+      issues: [],
+    });
+  });
+
+  it("keeps a dropped step unrecorded when its message refuses a field, and backfills nothing without a valid field", async () => {
+    const partial = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({
+        FAKE_DROP_STEP_ENDED: "1",
+        FAKE_MESSAGE_RECORD: JSON.stringify({ tokens: { input: 5, output: 2, cache: 7 }, cost: 0.01 }),
+      }),
+    }));
+    const runUsage = parseOpenCodeJsonl(partial.stdout).runUsage;
+    expect(runUsage.usage).toEqual({ inputTokens: 5, cachedInputTokens: 0, outputTokens: 2 });
+    expect(runUsage.costUsd).toBeCloseTo(0.01, 10);
+    expect(runUsage.complete).toBe(false);
+    expect(runUsage.issues).toEqual(["message_record msg_a: tokens.cache refused"]);
+
+    const invalid = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({ FAKE_DROP_STEP_ENDED: "1", FAKE_MESSAGE_RECORD: JSON.stringify({ tokens: { input: "5", output: -2 }, cost: "free" }) }),
+    }));
+    expect(invalid.stdout).not.toContain('"message_record"');
+    expect(parseOpenCodeJsonl(invalid.stdout).runUsage).toMatchObject({ complete: false, issues: ["msg_a: no usage record"] });
+  });
+
+  it("keeps a token-bearing message without a cost incomplete and unpriced, never a complete zero", async () => {
+    const result = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({
+        FAKE_DROP_STEP_ENDED: "1",
+        FAKE_MESSAGE_RECORD: JSON.stringify({ tokens: { input: 5, output: 2, reasoning: 0, cache: { read: 1, write: 0 } } }),
+      }),
+    }));
+    expect(result.exitCode).toBe(0);
+    const parsed = parseOpenCodeJsonl(result.stdout);
+    expect(parsed.runUsage).toMatchObject({
+      usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+      complete: false,
+      issues: ["message_record msg_a: cost missing"],
+    });
+    const reconciled = reconcileOpenCodeRunUsage({
+      sessionUsage: parsed.sessionUsage,
+      sessionUsageComplete: parsed.sessionUsageComplete,
+      sessionUsageFinal: parsed.sessionUsageFinal,
+      resumedSession: true,
+      runUsage: parsed.runUsage,
+    });
+    expect(reconciled.costUsd).toBeNull();
+    expect(reconciled.complete).toBe(false);
+  });
+
+  it("keeps a failed compaction's cost and flags it without reading back its input message", async () => {
+    const result = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({ FAKE_USAGE_COST: "0.001", FAKE_COMPACTION_FAILED_COST: "0.004" }),
+    }));
+    expect(result.exitCode).toBe(0);
+    const runUsage = parseOpenCodeJsonl(result.stdout).runUsage;
+    expect(runUsage.usage).toEqual({ inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 });
+    expect(runUsage.costUsd).toBeCloseTo(0.005, 10);
+    expect(runUsage.complete).toBe(false);
+    expect(runUsage.issues).toEqual(["compaction #1: no token counters"]);
+    expect((await requests()).some((entry) => entry.path.includes("/message/"))).toBe(false);
+  });
+
+  it("reads back no message when every started step was recorded", async () => {
+    const result = await runOpenCodeServeProcess(input({ resumeSessionId: "ses_known" }));
+    expect(result.exitCode).toBe(0);
+    expect(parseOpenCodeJsonl(result.stdout).runUsage.complete).toBe(true);
+    expect((await requests()).some((entry) => entry.path.includes("/message/"))).toBe(false);
   });
 
   it("never leaks the server password, its Authorization header or the MCP bearer token", async () => {
@@ -205,6 +362,10 @@ describe("OpenCode serve transport (fake server)", { timeout: 20_000 }, () => {
   it("keeps the wall-clock timeout and frees the server", async () => {
     const result = await runOpenCodeServeProcess(input({ env: serverEnv({ FAKE_HANG_TURN: "1" }), timeoutSec: 1 }));
     expect(result.timedOut).toBe(true);
+    // The turn's usage records were already emitted; a timed-out run keeps
+    // them so the result can still report what was spent.
+    const parsed = parseOpenCodeJsonl(result.stdout);
+    expect(parsed.sessionUsage).toEqual({ usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 }, costUsd: 0 });
     await expectServerStopped();
   });
 
