@@ -30,6 +30,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` | `/opt/paperclip-runner/provider-pack` in Docker; otherwise unset | Host-local path to the immutable provider pack built by `pnpm --filter @paperclipai/paperclip-runner build:provider-pack`. Stamped standard Docker images include the pack; downstream compositions and the `cloud` target inherit it. Unstamped local Docker builds skip pack generation. The pack includes its target-built Node 24.11+ runtime, locked production dependencies, OpenCode proxy/executable, and ACPX sidecar. Remote OpenCode and ACPX fail closed without it. A preinstalled pack is accepted only when its complete digested manifest matches this build-owned pack; otherwise Paperclip stages this pack into the sandbox. |
 | `PAPERCLIP_HIDDEN_SETTINGS` | (unset) | Comma-separated settings surfaces to hide from the UI and floor at the API, for operators hosting Paperclip for others (managed cloud, internal shared server). See [Hiding settings surfaces](#hiding-settings-surfaces). |
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
+| `PAPERCLIP_LIVE_RUN_CAP_ROUTER_URL` | (unset) | Full URL of the router's `/api/runcap`, polled every 15 s as a lower-only input to the instance live-run cap (`liveRunCap`). Unset means no router input. See [Instance-wide live-run cap](../agents-runtime.md#36-instance-wide-live-run-cap). |
 
 Daytona connectivity for `paperclip_runner` uses authenticated provider
 WebSocket ingress and follows the instance experimental setting
@@ -180,6 +181,27 @@ also hides the control and floors value-changing writes.
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy
 configuration fails closed.
+
+### Router run-cap start gate
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PAPERCLIP_ROUTER_RUNCAP_MODE` | `off` | `off`, `shadow` or `enforce`. Any other value keeps the gate off and logs a warning. |
+| `PAPERCLIP_ROUTER_RUNCAP_URL` | none | Base URL of the router control plane, for example `http://router.internal:9091`. Required when the mode is `shadow` or `enforce`: without a valid http(s) URL the gate stays off and the server logs an error. The server polls `GET <url>/api/runcap`. Credentials, a query and a fragment in the URL are ignored and never logged. |
+
+The gate applies only to agents whose `adapterConfig.routerRunCap` is the
+boolean `true`. When the mode is not `off`, the server polls the router every
+15 s with a 3 s timeout. Each poll reports the running count of opted-in agents
+as `?running=<n>&mode=<mode>&state=<state>`.
+
+- `shadow` logs a would-hold line and never holds a start.
+- `enforce` keeps a queued run queued while the running count of opted-in
+  agents is at the published cap. The scheduler retries it on its next pass.
+  Cap `0` means no new starts.
+- Staleness: a cap observed more than 3 min ago is held for 10 min more. After
+  that, or before the first good poll, the gate uses a fallback cap of 16. It
+  never opens fully on missing data.
+- An exception inside the gate admits the start (fail-open) and logs a warning.
 
 ## Secrets
 

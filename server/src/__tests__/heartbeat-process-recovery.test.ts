@@ -6,6 +6,7 @@ import * as controllerLeases from "../services/legacy-controller-lease.js";
 import * as instructionWorkingCopies from "../services/agent-instruction-working-copies.js";
 import * as runEvents from "../services/heartbeat-run-events.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { invalidateLiveRunCapSettingCache, liveRunCapAdmission } from "../services/live-run-cap.js";
 import { createHash, randomUUID } from "node:crypto";
 import { legacyExecutionNeedsReconciliation, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { issueService } from "../services/issues.js";
@@ -654,6 +655,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       await db.delete(documents);
       await db.delete(companySecretBindings);
       await db.delete(companySecrets);
+      // A late background write can add an activity_log row after the earlier
+      // clear; re-clear it each attempt so it cannot hold the companies FK.
+      await db.delete(activityLog);
       try {
         await db.delete(companies);
         break;
@@ -12414,6 +12418,56 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(comments[0]?.metadata).toMatchObject({ version: 1 });
   });
 
+  it("leaves a terminal recovery issue done when a stale snapshot asks to block it in place", async () => {
+    const { companyId, issueId, runId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      retryReason: "assignment_recovery",
+    });
+    const sourceIssueId = randomUUID();
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    await db.insert(issues).values({
+      id: sourceIssueId,
+      companyId,
+      title: "Original source issue",
+      status: "blocked",
+      priority: "medium",
+      issueNumber: 2,
+      identifier: `${issuePrefix}-2`,
+    });
+    await db
+      .update(issues)
+      .set({
+        status: "in_review",
+        parentId: sourceIssueId,
+        originKind: "stranded_issue_recovery",
+        originId: sourceIssueId,
+      })
+      .where(eq(issues.id, issueId));
+    // The sweep captured this in_review snapshot before the accepted close landed.
+    const [staleSnapshot] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const completedAt = new Date("2026-03-19T01:00:00.000Z");
+    await db
+      .update(issues)
+      .set({ status: "done", completedAt, blockedTransitionAt: null })
+      .where(eq(issues.id, issueId));
+    const [latestRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+
+    const updated = await recoveryService(db, { enqueueWakeup: vi.fn() }).escalateStrandedRecoveryIssueInPlace({
+      issue: staleSnapshot!,
+      previousStatus: "in_review",
+      latestRun: latestRun!,
+    });
+
+    expect(updated).toBeNull();
+    const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(after).toMatchObject({ status: "done", blockedTransitionAt: null });
+    expect(after?.completedAt?.toISOString()).toBe(completedAt.toISOString());
+    expect(
+      await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)),
+    ).toHaveLength(0);
+  });
+
   it("assigns open unassigned blockers back to their creator agent", async () => {
     const companyId = randomUUID();
     const creatorAgentId = randomUUID();
@@ -14464,9 +14518,16 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .set({ state: "pending" })
       .where(eq(chatPublications.id, source.publicationId));
     const child = await seedChatAutomaticChild(source);
+    // A two-run lineage cycle: unresolved at claim, so the claim defers. A run
+    // that names itself is no longer deferred; the staleness gate cancels it
+    // as retry_lineage_invalid.
+    const partner = await seedChatAutomaticChild(source, {
+      parentId: child.runId,
+      status: "succeeded",
+    });
     await db
       .update(heartbeatRuns)
-      .set({ retryOfRunId: child.runId })
+      .set({ retryOfRunId: partner.runId })
       .where(eq(heartbeatRuns.id, child.runId));
     const heartbeat = heartbeatService(db);
     await heartbeat.resumeQueuedRuns();
@@ -14482,6 +14543,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       .update(heartbeatRuns)
       .set({ retryOfRunId: source.runId })
       .where(eq(heartbeatRuns.id, child.runId));
+    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, partner.runId));
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, partner.runId));
+    await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, partner.wakeupRequestId));
     const finalHeartbeat = heartbeatService(db, {
       beforeChatControlRecoveryCheck: async ({ stage, runId }) => {
         if (stage === "dispatch")
@@ -14727,6 +14791,42 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       });
     },
   );
+
+  // SUP-24563 (h): the global live-run cap is admission only. Native restart
+  // recovery re-attaches a run that is already running, so a full cap must not
+  // hold it back, and the cap's gate never evaluates it.
+  it("re-attaches native restart recovery while the global live-run cap is full", async () => {
+    await withTempPaperclipHome(async () => {
+      await fs.mkdir(resolvePaperclipInstanceRoot(), { recursive: true });
+      const { child } = await seedPreparedChatRecovery("historical");
+      // The recovered run is itself a counted live run, so cap 1 is full.
+      await instanceSettingsService(db).updateGeneral({ liveRunCap: 1 });
+      invalidateLiveRunCapSettingCache();
+      // Reservations and waiter records only happen inside an admission.
+      const admit = vi.spyOn(liveRunCapAdmission, "admit");
+      const factory = vi.fn(() => {
+        throw new NativeRunnerOwnershipUnverifiedError();
+      });
+      const heartbeat = heartbeatService(db, {
+        nativeSessionBackendFactory: factory,
+      });
+      try {
+        expect((await heartbeat.recoverNativeRunsAfterRestart()).claims).toEqual([
+          expect.objectContaining({
+            runId: child.runId,
+            kind: "bootstrap_incomplete",
+          }),
+        ]);
+        await heartbeat.drainActiveRunExecutions();
+        expect(factory).toHaveBeenCalledTimes(1);
+        expect(admit.mock.calls.map(([input]) => input.entry.runId)).not.toContain(child.runId);
+      } finally {
+        admit.mockRestore();
+        await instanceSettingsService(db).updateGeneral({ liveRunCap: null });
+        invalidateLiveRunCapSettingCache();
+      }
+    });
+  });
 
   it.each(["admitted", "historical"] as const)(
     "does not acquire a new chat gate lock for protected native recovery: %s",

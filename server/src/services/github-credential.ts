@@ -126,6 +126,28 @@ interface CachedAppToken {
 
 export const appTokenCache = new Map<string, CachedAppToken>();
 
+/**
+ * Cache key for one minted installation token. It is a JSON tuple, not a `:`-joined
+ * string, so no company, App, owner, repo or permission value can bleed into a
+ * neighbouring field and make two distinct requests share one key. The permission set is
+ * canonicalised (sorted by name) so order never splits a key, while any difference in the
+ * requested permissions always does: a read-only token is never served to a request for a
+ * different permission set, nor the reverse. No permission set (the installation's full
+ * grant) is its own key.
+ */
+export function appTokenCacheKey(
+  companyId: string,
+  appId: string,
+  owner: string | undefined,
+  repo: string | undefined,
+  permissions?: Record<string, unknown>,
+): string {
+  const permissionsKey = permissions
+    ? JSON.stringify(Object.entries(permissions).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+    : "";
+  return JSON.stringify([companyId, appId, owner ?? "", repo ?? "", permissionsKey]);
+}
+
 const CACHE_SAFETY_MARGIN_MS = 5 * 60 * 1000;
 
 const GH_API_BASE = "https://api.github.com";
@@ -215,7 +237,7 @@ export function peekWarmAppInstallationToken(
   repo: string,
   app: GitHubAppDescriptor = DEFAULT_GITHUB_APP,
 ): GitHubTokenResolution | null {
-  const wanted = `${companyId}:${app.appId}:${owner}:${repo}:`.toLowerCase();
+  const wanted = appTokenCacheKey(companyId, app.appId, owner, repo).toLowerCase();
   const now = Date.now();
   for (const [key, cached] of appTokenCache) {
     if (key.toLowerCase() !== wanted || isExpired(cached, now)) continue;
@@ -240,10 +262,7 @@ export async function resolveAppInstallationToken(
   permissions?: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<GitHubTokenResolution | null> {
-  const permissionsKey = permissions
-    ? JSON.stringify(Object.entries(permissions).sort(([a], [b]) => a.localeCompare(b)))
-    : "";
-  const cacheKey = `${companyId}:${app.appId}:${owner ?? ""}:${repo ?? ""}:${permissionsKey}`;
+  const cacheKey = appTokenCacheKey(companyId, app.appId, owner, repo, permissions);
   const now = Date.now();
 
   // Refuse, before any secret read or network call, an owner/repo the wire could read
@@ -442,19 +461,26 @@ async function resolveTokenSecretFailSoft(
 export async function resolveGitHubToken(
   db: Db,
   companyId: string,
+  signal?: AbortSignal,
 ): Promise<GitHubTokenResult> {
+  signal?.throwIfAborted();
   const secrets = secretService(db);
 
-  const appResult = await resolveAppInstallationToken(companyId, secrets);
+  const appResult = await resolveAppInstallationToken(
+    companyId, secrets, undefined, undefined, undefined, DEFAULT_GITHUB_APP, undefined, signal,
+  );
+  signal?.throwIfAborted();
   if (appResult) return appResult;
 
   for (const secretName of GITHUB_TOKEN_SECRET_NAMES) {
     const secret = await secrets.getByName(companyId, secretName);
+    signal?.throwIfAborted();
     if (!secret) continue;
     const token = await resolveTokenSecretFailSoft(secrets, companyId, secret.id, "latest", {
       scope: "company",
       secretName,
     });
+    signal?.throwIfAborted();
     const trimmed = token?.trim();
     if (trimmed) return { token: trimmed, scope: "company", secretName };
   }

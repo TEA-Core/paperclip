@@ -655,6 +655,7 @@ export type {
   IssueBlockerDiagnosticNode,
   IssueBlockerDiagnosticsReadiness,
   IssueBlockerDiagnosticsResponse,
+  PublicationCloseEligibility,
   IssueWakeDiagnosticActivityRecord,
   IssueWakeDiagnosticEvent,
   IssueWakeDiagnosticWakeFailureClass,
@@ -705,6 +706,7 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionStallEscalationPolicy,
   IssueExecutionStallHandoff,
+  IssueExecutionParticipantSeat,
   IssueExecutionStallSignal,
   IssueReviewRequest,
   IssueExecutionDecision,
@@ -794,6 +796,9 @@ export type {
 } from "./issue.js";
 export type {
   IssueTreeControlPreview,
+  RecoveryCarrierParkBinding,
+  RecoveryCarrierParkSummary,
+  RecoveryCarrierParkCandidate,
   IssueTreeHold,
   ReleaseIssueTreeHoldResponse,
   IssueTreeHoldMember,

@@ -94,6 +94,7 @@ import {
   toolAccessService,
   workspaceOperationService,
 } from "./services/index.js";
+import { startLiveRunCapRouterPoller, type LiveRunCapRouterPoller } from "./services/live-run-cap.js";
 import { formatTerminalWorkspaceReaperSkipLogLine } from "./services/execution-workspaces.js";
 import { deliverNativeQuestionResponse } from "./services/native-runtime/native-question-bridge.js";
 import { queueIssueAssignmentWakeup } from "./services/issue-assignment-wakeup.js";
@@ -150,6 +151,7 @@ import {
 import { initializeCloudRuntimeIdentity } from "./services/cloud-runtime-identity.js";
 import { systemdNotify } from "./services/systemd-notify.js";
 import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { startRouterRunCapGate } from "./services/router-run-cap.js";
 import {
   createEmbeddedPostgresSupervisor,
   type EmbeddedPostgresSupervisor,
@@ -920,6 +922,9 @@ async function startServerWithDatabaseTeardown(
       databaseBackupInFlight = false;
     }
   };
+  // Every heartbeat service instance in this process reads the one gate; it
+  // stays off unless PAPERCLIP_ROUTER_RUNCAP_MODE is shadow or enforce.
+  startRouterRunCapGate(db);
   const pluginWorkerManager = createPluginWorkerManager();
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
@@ -1027,7 +1032,7 @@ async function startServerWithDatabaseTeardown(
         cloudActorHeaderSourceFromHeaders(req.headers),
       );
       if (!actor?.userId || !actor.companyIds) return null;
-      return { userId: actor.userId, companyIds: actor.companyIds };
+      return { userId: actor.userId, companyIds: actor.companyIds, authorizationActor: actor };
     },
   });
 
@@ -1191,6 +1196,7 @@ async function startServerWithDatabaseTeardown(
   }>) | null = null;
   let heartbeatSchedulerStopped = false;
   let heartbeatSchedulerInterval: ReturnType<typeof setInterval> | null = null;
+  let liveRunCapRouterPoller: LiveRunCapRouterPoller | null = null;
   const heartbeatSchedulerInFlight = new Set<Promise<void>>();
   // SUP-14227: arm the process-wide sweep-liveness registry so the /health
   // surface exposes a last-run-per-sweep timestamp/counter readable without a
@@ -1845,6 +1851,12 @@ async function startServerWithDatabaseTeardown(
 
         const promotion = await heartbeat.promoteDueScheduledRetries();
         await heartbeat.resumeQueuedRuns();
+        // After resume, so a claimable run starts instead of expiring; before the
+        // stranded-issue reconciler, so a released issue is re-woken this pass.
+        const expiredQueuedRuns = await heartbeat.expireStaleQueuedRuns();
+        if (expiredQueuedRuns.expired > 0 || expiredQueuedRuns.pageCapReached) {
+          logger.warn({ ...expiredQueuedRuns }, "startup queued-run age bound expired never-started runs");
+        }
         const recoveredGoalActions = await heartbeat.recoverPendingSessionGoalActions();
         if (
           recoveredGoalActions.enqueued > 0 ||
@@ -2040,6 +2052,19 @@ async function startServerWithDatabaseTeardown(
     };
     await runRetentionSweep();
 
+    // SUP-24563: the router's run cap is a lower-only input to the global
+    // live-run cap. Admission reads the cached sample and never awaits a poll;
+    // a rise (higher value, or the sample went stale) drives the queue at once.
+    if (config.liveRunCapRouterUrl) {
+      liveRunCapRouterPoller = startLiveRunCapRouterPoller({
+        url: config.liveRunCapRouterUrl,
+        onRaise: () => {
+          if (heartbeatSchedulerStopped || isWarmStandby()) return;
+          trackHeartbeatSchedulerWork(heartbeat.redriveQueueForLiveRunCap());
+        },
+      });
+    }
+
     startHeartbeatSchedulerInterval(() => {
       // Track the outer async callback as well as the work it starts. Shutdown
       // can then wait through an already-running suppression check before it
@@ -2209,6 +2234,10 @@ async function startServerWithDatabaseTeardown(
             .then(() => heartbeat.promoteDueScheduledRetries())
             .then(async (promotion) => {
               await heartbeat.resumeQueuedRuns();
+              const expiredQueuedRuns = await heartbeat.expireStaleQueuedRuns();
+              if (expiredQueuedRuns.expired > 0 || expiredQueuedRuns.pageCapReached) {
+                logger.warn({ ...expiredQueuedRuns }, "periodic queued-run age bound expired never-started runs");
+              }
               const reconciled = await heartbeat.reconcileStrandedAssignedIssues();
               if (
                 promotion.promoted > 0 ||
@@ -2513,6 +2542,7 @@ async function startServerWithDatabaseTeardown(
   ) => {
     await systemdNotify(["--stopping", `--status=Stopping after ${signal}`]);
     heartbeatSchedulerStopped = true;
+    liveRunCapRouterPoller?.stop();
     // SUP-14227: surface the latch in the liveness snapshot so a reader can
     // tell "scheduler stopped (all sweeps frozen)" from "ran, found nothing".
     sweepLivenessTracker.setSchedulerStopped(true);
