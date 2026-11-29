@@ -73235,4 +73235,548 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await raced.writer?.catch(() => undefined);
     }
   });
+
+  async function slackCloseControl(label: string) {
+    const fixture = await seedCompany();
+    const slackFetch = fakeSlackFetch() as typeof globalThis.fetch;
+    const { callbacks, endpoint, runtime, service } =
+      await configuredSlackEndpoint(fixture, { fetch: slackFetch });
+    const command = endpoint.setup.command;
+    if (!command) throw new Error("Slack endpoint did not expose its command");
+    if (!callbacks.onSlashCommand) {
+      throw new Error("Slack slash command callback was not registered");
+    }
+    const providerRuntime = runtime.endpoints.get(endpoint.id);
+    if (!providerRuntime) throw new Error("Expected Slack provider runtime");
+    const channelId = `slack:D09${label.toUpperCase()}`;
+    const starterThreadId = `${channelId}:outbound-1`;
+    const slashChannel = {
+      id: channelId,
+      name: "direct message",
+      isDM: false,
+      post: vi.fn(async () => ({ id: "6400.1", threadId: starterThreadId })),
+      postEphemeral: vi.fn(),
+    } as never;
+    const invoke = async (text: string) =>
+      callbacks.onSlashCommand!({
+        endpointId: endpoint.id,
+        provider: "slack",
+        event: {
+          channel: slashChannel,
+          command,
+          text,
+          triggerId: `trigger-${label}-${text}-${randomUUID()}`,
+          user: {
+            userId: `U-${label.toUpperCase()}`,
+            userName: label,
+            fullName: `${label} user`,
+            isBot: false,
+            isMe: false,
+            isSystem: false,
+          },
+          raw: { command, text },
+          adapter: {} as never,
+          openModal: async () => undefined,
+        },
+      });
+
+    await invoke(`Start a task for the ${label} lock order`);
+    await waitFor(async () =>
+      expect(await service.listConversations(endpoint.id)).toHaveLength(1),
+    );
+    await service.processPendingPublications();
+    await invoke("close");
+    const [conversation] = await db
+      .select()
+      .from(chatConversations)
+      .where(eq(chatConversations.endpointId, endpoint.id));
+    if (!conversation) throw new Error("Expected the task conversation");
+    const [closePublication] = await db
+      .select()
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.conversationId, conversation.id),
+          like(chatPublications.idempotencyKey, "control:close:%"),
+        ),
+      );
+    if (!closePublication) throw new Error("Expected the close publication");
+    // Setup work can still hold the endpoint's credential-mutation lease.
+    // Let it finish so the close reaches the provider instead of deferring.
+    await waitFor(
+      async () =>
+        expect(
+          await db
+            .select({ id: chatEndpointLeases.id })
+            .from(chatEndpointLeases)
+            .where(
+              and(
+                eq(chatEndpointLeases.endpointId, endpoint.id),
+                eq(chatEndpointLeases.leaseKey, "credentials"),
+                gte(chatEndpointLeases.expiresAt, new Date()),
+              ),
+            ),
+        ).toHaveLength(0),
+      30_000,
+    );
+    const insertSibling = async (
+      key: string,
+      values: Partial<typeof chatPublications.$inferInsert> = {},
+    ) => {
+      const [row] = await db
+        .insert(chatPublications)
+        .values({
+          companyId: closePublication.companyId,
+          endpointId: endpoint.id,
+          conversationId: conversation.id,
+          issueId: conversation.issueId,
+          idempotencyKey: `${label}-sibling:${key}:${randomUUID()}`,
+          payload: { text: `Queued ${key} reply.` },
+          state: "pending",
+          ...values,
+        })
+        .returning();
+      return row!;
+    };
+    return {
+      closePublication,
+      conversation,
+      endpoint,
+      insertSibling,
+      providerRuntime,
+      service,
+      slackFetch,
+      starterThreadId,
+    };
+  }
+
+  function pgErrorCode(error: unknown): string | undefined {
+    let current = error;
+    while (current && typeof current === "object") {
+      if (
+        "code" in current &&
+        typeof current.code === "string" &&
+        /^[0-9A-Z]{5}$/.test(current.code)
+      )
+        return current.code;
+      current = "cause" in current ? current.cause : undefined;
+    }
+    return undefined;
+  }
+
+  type LockProbe = (
+    tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  ) => Promise<unknown>;
+
+  /** True when another transaction holds a lock that conflicts with `probe`. */
+  async function lockIsHeld(probe: LockProbe) {
+    try {
+      await db.transaction(async (tx) => {
+        await probe(tx);
+      });
+      return false;
+    } catch (error) {
+      if (pgErrorCode(error) === "55P03") return true;
+      throw error;
+    }
+  }
+
+  const publicationLockProbe =
+    (id: string): LockProbe =>
+    (tx) =>
+      tx
+        .select({ id: chatPublications.id })
+        .from(chatPublications)
+        .where(eq(chatPublications.id, id))
+        .for("key share", { noWait: true });
+
+  const conversationLockProbe =
+    (id: string): LockProbe =>
+    (tx) =>
+      tx
+        .select({ id: chatConversations.id })
+        .from(chatConversations)
+        .where(eq(chatConversations.id, id))
+        .for("key share", { noWait: true });
+
+  const backendPidOf = async (tx: { execute: typeof db.execute }) => {
+    const [backend] = (await tx.execute(
+      sql`select pg_backend_pid() as pid`,
+    )) as unknown as Array<{ pid: number }>;
+    return backend!.pid;
+  };
+
+  const blocksAnotherBackend = async (pid: number) => {
+    const [state] = (await db.execute(sql`select exists (
+      select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
+    ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
+    return state!.waiting;
+  };
+
+  function settable<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  type HeldTaskControlAuthorization = {
+    held: Promise<number>;
+    release: () => void;
+    transaction: Promise<void>;
+  };
+
+  /** Holds a task-control authorization action so its writer stops there. */
+  function holdTaskControlAuthorization(
+    endpointId: string,
+    publicationId: string,
+  ): HeldTaskControlAuthorization {
+    const held = settable<number>();
+    const release = settable<void>();
+    const transaction = db.transaction(async (tx) => {
+      const pid = await backendPidOf(tx);
+      await tx
+        .select({ id: chatActions.id })
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.endpointId, endpointId),
+            eq(
+              chatActions.providerActionId,
+              `task-control-authorization:${publicationId}`,
+            ),
+          ),
+        )
+        .for("update");
+      held.resolve(pid);
+      await release.promise;
+    });
+    return { held: held.promise, release: release.resolve, transaction };
+  }
+
+  it("commits an accepted Slack close while a worker splits its later sibling", async () => {
+    const {
+      closePublication,
+      conversation,
+      endpoint,
+      insertSibling,
+      providerRuntime,
+      service,
+      slackFetch,
+      starterThreadId,
+    } = await slackCloseControl("split");
+    const blockerHoldsSibling = settable<number>();
+    const releaseBlocker = settable<void>();
+    const raced: { blocker?: Promise<void>; splitting?: Promise<number> } = {};
+    let sibling: typeof chatPublications.$inferSelect | undefined;
+    const splitterRuntime = new FakeChatSdkRuntime();
+    // A second server process whose publication worker splits the sibling.
+    const splitter = chatChannelService(db, {
+      fetch: slackFetch,
+      heartbeat: {
+        wakeup: receiptBackedWakeup(async () => ({ accepted: true })),
+      },
+      publicBaseUrl: "https://paperclip.example",
+      runtime: splitterRuntime as unknown as ChatSdkRuntime,
+      publicationTransportPreparationBarrier: async ({ publicationId }) => {
+        if (publicationId !== sibling?.id || raced.blocker) return;
+        // The worker selected the sibling while it was its conversation's
+        // head. Make it a later reply that the close commit cancels, then
+        // hold it on a separate connection so the split queues on it.
+        await db
+          .update(chatPublications)
+          .set({ createdAt: new Date(closePublication.createdAt.getTime() + 1) })
+          .where(eq(chatPublications.id, publicationId));
+        raced.blocker = db.transaction(async (tx) => {
+          const pid = await backendPidOf(tx);
+          await tx
+            .select({ id: chatPublications.id })
+            .from(chatPublications)
+            .where(eq(chatPublications.id, publicationId))
+            .for("share");
+          blockerHoldsSibling.resolve(pid);
+          await releaseBlocker.promise;
+        });
+        await blockerHoldsSibling.promise;
+      },
+    });
+    fixtureServices.add(splitter);
+    const lockWaiters = async () => {
+      const [row] = (await db.execute(sql`select count(*)::int as waiting
+        from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`)) as unknown as Array<{
+        waiting: number;
+      }>;
+      return row!.waiting;
+    };
+    const postsBeforeClose = providerRuntime.posts.length;
+    providerRuntime.postHook = async () => {
+      providerRuntime.postHook = undefined;
+      // The provider accepted the close reply. A long reply that Slack must
+      // split into several messages is queued for the same conversation.
+      sibling = await insertSibling("long", {
+        createdAt: new Date(closePublication.createdAt.getTime() - 1),
+        payload: {
+          text: Array.from(
+            { length: 3 },
+            (_, index) => `Part ${index}: ${"x".repeat(9_000)}`,
+          ).join("\n\n"),
+        },
+      });
+      raced.splitting = splitter.processPendingPublications();
+      const pid = await blockerHoldsSibling.promise;
+      // The split waits on the held sibling before the close commit starts.
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(pid)).toBe(true),
+      );
+    };
+    try {
+      const publishing = service.processPendingPublications();
+      await waitFor(() => expect(raced.blocker).toBeDefined());
+      // The split and the accepted close's commit both wait.
+      await waitFor(async () => expect(await lockWaiters()).toBe(2));
+      releaseBlocker.resolve();
+      await raced.blocker;
+      await Promise.all([publishing, raced.splitting]);
+
+      const [closed] = await db
+        .select({ state: chatPublications.state })
+        .from(chatPublications)
+        .where(eq(chatPublications.id, closePublication.id));
+      expect(closed?.state).toBe("published");
+      // One provider close reply and one durable receipt: neither lost nor
+      // duplicated.
+      expect(providerRuntime.posts.slice(postsBeforeClose)).toEqual([
+        expect.objectContaining({ threadId: starterThreadId }),
+      ]);
+      expect(
+        await db
+          .select({ id: chatMessageLinks.id })
+          .from(chatMessageLinks)
+          .where(eq(chatMessageLinks.publicationId, closePublication.id)),
+      ).toHaveLength(1);
+      expect(await service.listConversations(endpoint.id)).toEqual([
+        expect.objectContaining({ state: "completed" }),
+      ]);
+      // The split committed, and the close cancelled every part of it.
+      const parts = await db
+        .select({
+          state: chatPublications.state,
+          transportPart: sql<unknown>`${chatPublications.payload}->'transportPart'`,
+        })
+        .from(chatPublications)
+        .where(
+          and(
+            eq(chatPublications.conversationId, conversation.id),
+            or(
+              eq(chatPublications.id, sibling!.id),
+              like(
+                chatPublications.idempotencyKey,
+                `${sibling!.idempotencyKey}:slack-part:%`,
+              ),
+            ),
+          ),
+        );
+      expect(parts.length).toBeGreaterThan(1);
+      expect(parts).toEqual(
+        parts.map(() => ({
+          state: "cancelled",
+          transportPart: expect.objectContaining({ batchId: sibling!.id }),
+        })),
+      );
+      expect(splitterRuntime.endpoints.get(endpoint.id)?.posts ?? []).toEqual(
+        [],
+      );
+    } finally {
+      releaseBlocker.resolve();
+      await raced.blocker?.catch(() => undefined);
+      await raced.splitting?.catch(() => undefined);
+    }
+  });
+
+  it("locks the endpoint, the conversation, and every sibling a Slack close cancels before its commit writes", async () => {
+    const {
+      closePublication,
+      conversation,
+      endpoint,
+      insertSibling,
+      providerRuntime,
+      service,
+    } = await slackCloseControl("lockset");
+    // The service compares siblings with the close's creation time as a
+    // JavaScript Date (millisecond precision). Store it at that precision so
+    // the same-time sibling below exercises the transport-order comparison.
+    await db
+      .update(chatPublications)
+      .set({
+        createdAt: sql`date_trunc('milliseconds', ${chatPublications.createdAt})`,
+      })
+      .where(eq(chatPublications.id, closePublication.id));
+    const later = new Date(closePublication.createdAt.getTime() + 1_000);
+    // Parked rows stay queued: no worker sends them during this test.
+    const parked = new Date(Date.now() + 60 * 60_000);
+    const superseded = [
+      await insertSibling("pending", { createdAt: later, nextAttemptAt: parked }),
+      await insertSibling("retry", {
+        createdAt: later,
+        nextAttemptAt: parked,
+        state: "retry",
+      }),
+      await insertSibling("streaming", {
+        attempts: 1,
+        createdAt: later,
+        state: "streaming",
+      }),
+      // Same creation time as the close, later in transport order.
+      await insertSibling("same-time", {
+        createdAt: later,
+        nextAttemptAt: parked,
+        payload: {
+          text: "Queued same-time reply.",
+          transportPart: {
+            batchId: closePublication.id,
+            count: 2,
+            index: 1,
+            orderKey: `${closePublication.id}:0001`,
+          },
+        },
+      }),
+    ];
+    // The close's stored time has sub-millisecond precision; copy it exactly.
+    await db
+      .update(chatPublications)
+      .set({
+        createdAt: sql`(select ${chatPublications.createdAt} from ${chatPublications} where ${chatPublications.id} = ${closePublication.id})`,
+      })
+      .where(eq(chatPublications.id, superseded[3]!.id));
+    // An explicit Board send is never cancelled by a task control.
+    const explicit = await insertSibling("explicit", {
+      createdAt: later,
+      idempotencyKey: `explicit:lockset:${randomUUID()}`,
+      nextAttemptAt: parked,
+    });
+    const authorization: { hold?: HeldTaskControlAuthorization } = {};
+    providerRuntime.postHook = async () => {
+      providerRuntime.postHook = undefined;
+      // The provider accepted the close reply; stop its commit at the
+      // task-control authorization, after it has taken its row locks.
+      authorization.hold = holdTaskControlAuthorization(
+        endpoint.id,
+        closePublication.id,
+      );
+      await authorization.hold.held;
+    };
+    try {
+      const publishing = service.processPendingPublications();
+      await waitFor(() => expect(authorization.hold).toBeDefined());
+      const blockerPid = await authorization.hold!.held;
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(blockerPid)).toBe(true),
+      );
+
+      expect(
+        await lockIsHeld((tx) =>
+          tx
+            .select({ id: chatEndpoints.id })
+            .from(chatEndpoints)
+            .where(eq(chatEndpoints.id, endpoint.id))
+            .for("no key update", { noWait: true }),
+        ),
+      ).toBe(true);
+      // FOR UPDATE: even a foreign-key check on the conversation waits.
+      expect(await lockIsHeld(conversationLockProbe(conversation.id))).toBe(
+        true,
+      );
+      const lockedSiblings: Record<string, boolean> = {};
+      for (const row of [...superseded, explicit])
+        lockedSiblings[row.idempotencyKey] = await lockIsHeld(
+          publicationLockProbe(row.id),
+        );
+      expect(lockedSiblings).toEqual({
+        ...Object.fromEntries(superseded.map((row) => [row.idempotencyKey, true])),
+        [explicit.idempotencyKey]: false,
+      });
+
+      authorization.hold!.release();
+      await authorization.hold!.transaction;
+      await publishing;
+
+      const states = await db
+        .select({ id: chatPublications.id, state: chatPublications.state })
+        .from(chatPublications)
+        .where(
+          inArray(
+            chatPublications.id,
+            [closePublication, ...superseded, explicit].map((row) => row.id),
+          ),
+        );
+      expect(Object.fromEntries(states.map((row) => [row.id, row.state]))).toEqual({
+        [closePublication.id]: "published",
+        ...Object.fromEntries(superseded.map((row) => [row.id, "cancelled"])),
+        [explicit.id]: "pending",
+      });
+      expect(await service.listConversations(endpoint.id)).toEqual([
+        expect.objectContaining({ state: "completed" }),
+      ]);
+    } finally {
+      authorization.hold?.release();
+      await authorization.hold?.transaction.catch(() => undefined);
+    }
+  });
+
+  it("locks the conversation for update and the cancelled siblings when an operator marks a close delivered", async () => {
+    const { closePublication, conversation, endpoint, insertSibling, service } =
+      await slackCloseControl("operator");
+    // The provider outcome of the close reply is unknown.
+    await db
+      .update(chatPublications)
+      .set({ attempts: 1, state: "delivery_unknown" })
+      .where(eq(chatPublications.id, closePublication.id));
+    const sibling = await insertSibling("pending", {
+      createdAt: new Date(closePublication.createdAt.getTime() + 1_000),
+      nextAttemptAt: new Date(Date.now() + 60 * 60_000),
+    });
+    // Stop the operator's transaction at the task-control authorization,
+    // after it has taken its row locks.
+    const hold = holdTaskControlAuthorization(endpoint.id, closePublication.id);
+    try {
+      const blockerPid = await hold.held;
+      const resolving = service.resolvePublication(
+        endpoint.id,
+        closePublication.id,
+        "mark_delivered",
+        "owner-user",
+      );
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(blockerPid)).toBe(true),
+      );
+
+      // Completing the conversation needs FOR UPDATE from the start; a weaker
+      // lock upgraded later can deadlock with another writer.
+      expect(await lockIsHeld(conversationLockProbe(conversation.id))).toBe(
+        true,
+      );
+      expect(await lockIsHeld(publicationLockProbe(sibling.id))).toBe(true);
+
+      hold.release();
+      await hold.transaction;
+      await resolving;
+
+      const states = await db
+        .select({ id: chatPublications.id, state: chatPublications.state })
+        .from(chatPublications)
+        .where(inArray(chatPublications.id, [closePublication.id, sibling.id]));
+      expect(Object.fromEntries(states.map((row) => [row.id, row.state]))).toEqual({
+        [closePublication.id]: "published",
+        [sibling.id]: "cancelled",
+      });
+      expect(await service.listConversations(endpoint.id)).toEqual([
+        expect.objectContaining({ state: "completed" }),
+      ]);
+    } finally {
+      hold.release();
+      await hold.transaction.catch(() => undefined);
+    }
+  });
 });
