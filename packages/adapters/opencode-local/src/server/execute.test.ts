@@ -1146,19 +1146,169 @@ describe("execute — OpenCode V2 serve transport", () => {
     expect(result.usageBasis).toBe("per_run");
   });
 
-  it("charges a resumed session its own step sums", async () => {
+  it("charges a resumed session its own usage records", async () => {
     const { result, requests } = await runServe({}, { sessionId: "ses_known" });
 
     expect(requests.some((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known")).toBe(true);
     // The run resumed a session (500/60/40 already spent), so a sibling run
-    // could move its cumulative total; only this run's own steps (5/2/1) are
-    // charged, never the cumulative total or its delta.
+    // could move its cumulative total; only this run's own step (5/2/1) is
+    // charged, never the cumulative total or its delta. Every step it started
+    // has a record and the turn ended, so the usage is complete.
     expect(result.usage).toEqual({ inputTokens: 5, outputTokens: 2, cachedInputTokens: 1 });
     expect(result.usageBasis).toBe("per_run");
     expect(result.costUsd).toBeNull();
     const resultJson = result.resultJson as Record<string, unknown>;
-    expect(resultJson.usageSource).toBe("step_finish");
-    expect(resultJson.usageIssues).toEqual(["resumed session; this run's own step sums used"]);
+    expect(resultJson.usageSource).toBe("run_records");
+    expect(resultJson.usageComplete).toBe(true);
+    expect(resultJson.usageIssues).toBeUndefined();
+  });
+
+  it("bills every transiently failed attempt's usage once, together with the attempt that reports the run", async () => {
+    // Each attempt spends a 5/2/1 step and then fails with a transient
+    // statement error before any agent output, so the adapter retries twice.
+    const { result, requests } = await runServe(
+      { FAKE_NO_TEXT: "1", FAKE_FAIL: "1", FAKE_FAIL_MESSAGE: "Failed to execute statement", FAKE_USAGE_COST: "0.001" },
+      { sessionId: "ses_known", mcp: false },
+    );
+
+    expect(requests.filter((entry) => entry.method === "POST" && entry.path === "/api/session/ses_known/prompt")).toHaveLength(3);
+    expect(result.errorCode).toBe("opencode_statement_failed");
+    expect(result.usage).toEqual({ inputTokens: 15, outputTokens: 6, cachedInputTokens: 3 });
+    expect(result.costUsd).toBeCloseTo(0.003, 10);
+    expect(result.usageBasis).toBe("per_run");
+    const resultJson = result.resultJson as Record<string, unknown>;
+    expect(resultJson.usageComplete).toBe(true);
+    expect(resultJson.usageIssues).toBeUndefined();
+  }, 20_000);
+
+  describe("runs that share one resumed session", () => {
+    const tokens = (input: number, output: number, cacheRead: number) =>
+      JSON.stringify({ input, output, reasoning: 0, cache: { read: cacheRead, write: 0 } });
+    let shared: string;
+
+    beforeEach(async () => {
+      shared = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-v2-shared-session-"));
+    });
+
+    afterEach(async () => {
+      await fs.rm(shared, { recursive: true, force: true });
+    });
+
+    // Each run gets its own server, as in production; the servers share the
+    // session's cumulative usage the way real servers share one database.
+    const sharedSession = (name: string, peers: string[], fake: Record<string, string>) => ({
+      FAKE_SESSION_LEDGER: path.join(shared, "ledger"),
+      FAKE_TURN_BARRIER: path.join(shared, "barrier"),
+      FAKE_TURN_NAME: name,
+      FAKE_TURN_PEERS: peers.join(","),
+      FAKE_ASSISTANT_MESSAGE_ID: `msg_${name}`,
+      ...fake,
+    });
+
+    it("charges overlapping runs exactly their own usage", async () => {
+      // Both runs resume ses_known (500/60/40, $0.05) and are in flight
+      // together. A spends a 50/10/5 step and a 3/1/0 compaction; B spends a
+      // 30/6/3 step whose step event is lost from B's stream. The session ends
+      // at 583/77/48, and each run's stream also sees the other's spend in the
+      // cumulative usage updates.
+      const [a, b] = await Promise.all([
+        runServe(
+          sharedSession("a", ["a", "b"], {
+            FAKE_STEP_TOKENS: tokens(50, 10, 5),
+            FAKE_USAGE_COST: "0.05",
+            FAKE_COMPACTION_TOKENS: tokens(3, 1, 0),
+            FAKE_COMPACTION_COST: "0.002",
+          }),
+          { sessionId: "ses_known", mcp: false },
+        ),
+        runServe(
+          sharedSession("b", ["a", "b"], {
+            FAKE_STEP_TOKENS: tokens(30, 6, 3),
+            FAKE_USAGE_COST: "0.03",
+            FAKE_DROP_STEP_ENDED: "1",
+          }),
+          { sessionId: "ses_known", mcp: false },
+        ),
+      ]);
+
+      expect(a.result.usage).toEqual({ inputTokens: 53, outputTokens: 11, cachedInputTokens: 5 });
+      expect(a.result.costUsd).toBeCloseTo(0.052, 10);
+      // B's lost step is read back from its own message record.
+      expect(b.requests.some((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known/message/msg_b")).toBe(true);
+      expect(b.result.usage).toEqual({ inputTokens: 30, outputTokens: 6, cachedInputTokens: 3 });
+      expect(b.result.costUsd).toBeCloseTo(0.03, 10);
+      // Together the runs are charged exactly the session's growth: no double
+      // charge, no undercount.
+      expect(a.result.usage!.inputTokens + b.result.usage!.inputTokens).toBe(583 - 500);
+      expect(a.result.usage!.outputTokens + b.result.usage!.outputTokens).toBe(77 - 60);
+      expect((a.result.usage!.cachedInputTokens ?? 0) + (b.result.usage!.cachedInputTokens ?? 0)).toBe(48 - 40);
+      for (const run of [a, b]) {
+        expect(run.result.usageBasis).toBe("per_run");
+        const resultJson = run.result.resultJson as Record<string, unknown>;
+        expect(resultJson.usageSource).toBe("run_records");
+        expect(resultJson.usageComplete).toBe(true);
+        expect(resultJson.usageIssues).toBeUndefined();
+      }
+    });
+
+    it("charges sequential runs exactly their own usage", async () => {
+      const first = await runServe(
+        sharedSession("first", [], { FAKE_STEP_TOKENS: tokens(40, 8, 4), FAKE_USAGE_COST: "0.04" }),
+        { sessionId: "ses_known", mcp: false },
+      );
+      const second = await runServe(
+        sharedSession("second", [], { FAKE_STEP_TOKENS: tokens(20, 4, 2), FAKE_USAGE_COST: "0.02", FAKE_DROP_STEP_ENDED: "1" }),
+        { sessionId: "ses_known", mcp: false },
+      );
+
+      expect(first.result.usage).toEqual({ inputTokens: 40, outputTokens: 8, cachedInputTokens: 4 });
+      expect(first.result.costUsd).toBeCloseTo(0.04, 10);
+      expect(second.result.usage).toEqual({ inputTokens: 20, outputTokens: 4, cachedInputTokens: 2 });
+      expect(second.result.costUsd).toBeCloseTo(0.02, 10);
+      for (const run of [first, second]) {
+        expect((run.result.resultJson as Record<string, unknown>).usageComplete).toBe(true);
+      }
+    });
+
+    it("charges a run that ends without a final reading only its own records, and its sibling only its own", async () => {
+      // A's event stream closes right after its step, before the turn ends,
+      // so A takes no final reading; B overlaps it and finishes normally.
+      const [a, b] = await Promise.all([
+        runServe(
+          sharedSession("a", ["a", "b"], { FAKE_STEP_TOKENS: tokens(50, 10, 5), FAKE_ENDS_MID_TURN: "close-stream" }),
+          { sessionId: "ses_known", mcp: false },
+        ),
+        runServe(
+          sharedSession("b", ["a", "b"], { FAKE_STEP_TOKENS: tokens(30, 6, 3) }),
+          { sessionId: "ses_known", mcp: false },
+        ),
+      ]);
+
+      expect(a.result.usage).toEqual({ inputTokens: 50, outputTokens: 10, cachedInputTokens: 5 });
+      const aJson = a.result.resultJson as Record<string, unknown>;
+      expect(aJson.usageComplete).toBe(false);
+      expect(aJson.usageIssues).toEqual(["turn did not finish; usage after the last record may be missing"]);
+      expect(b.result.usage).toEqual({ inputTokens: 30, outputTokens: 6, cachedInputTokens: 3 });
+      expect((b.result.resultJson as Record<string, unknown>).usageComplete).toBe(true);
+    });
+
+    it("names a step whose usage was never recorded when the run had no final reading", async () => {
+      // The step's event is lost and the stream closes before the turn ends,
+      // so the run never reads the step's message back: it is charged nothing
+      // for that step and says so, and nothing is moved onto another run.
+      const { result } = await runServe(
+        sharedSession("a", [], { FAKE_STEP_TOKENS: tokens(50, 10, 5), FAKE_DROP_STEP_ENDED: "1", FAKE_ENDS_MID_TURN: "close-stream" }),
+        { sessionId: "ses_known", mcp: false },
+      );
+
+      expect(result.usage).toEqual({ inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 });
+      const resultJson = result.resultJson as Record<string, unknown>;
+      expect(resultJson.usageComplete).toBe(false);
+      expect(resultJson.usageIssues).toEqual([
+        "msg_a: no usage record",
+        "turn did not finish; usage after the last record may be missing",
+      ]);
+    });
   });
 
   it("reports the final session record when the last usage update was partial", async () => {
@@ -1757,6 +1907,22 @@ describe("execute — transient statement error retry", () => {
     expect(retryLogs).toHaveLength(2);
     expect(retryLogs[0]).toContain("retry 1/2 after 500ms");
     expect(retryLogs[1]).toContain("retry 2/2 after 1500ms");
+  }, 15000);
+
+  it("bills the usage a transiently failed attempt spent together with the retry's", async () => {
+    runAdapterExecutionTargetProcessMock
+      .mockImplementationOnce(async () => ({
+        ...transientResult(),
+        stdout: JSON.stringify({ type: "step_finish", part: { reason: "error", tokens: { input: 7, output: 3, reasoning: 0 }, cost: 0.002 } }),
+      }))
+      .mockImplementationOnce(async () => successResult());
+
+    const result = await execute(makeCtx());
+
+    expect(result.exitCode).toBe(0);
+    expect(runAdapterExecutionTargetProcessMock).toHaveBeenCalledTimes(2);
+    expect(result.usage).toEqual({ inputTokens: 17, cachedInputTokens: 0, outputTokens: 8 });
+    expect(result.costUsd).toBeCloseTo(0.002, 10);
   }, 15000);
 
   it("terminates after exhausting retries on a persistent statement failure", async () => {
