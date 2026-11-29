@@ -22068,18 +22068,13 @@ export function issueRoutes(
       }
     };
     // A pending ladder with a null or unknown stage pointer cannot name the
-    // stage that still needs a decision. Fail closed: a requested close is
-    // refused on the read row here, even when the transition would divert it,
-    // and again on the locked row below.
-    const closeRequested = requestedTransitionStatus === "done" && existing.status !== "done";
+    // stage that still needs a decision, so a close that auto-skips a stage on
+    // it is refused on the read row and again on the locked row.
     const unresolvableLadderConflict = () =>
       conflict(
-        "The issue's execution state is pending on no stage of its execution policy, so no stage can be skipped or approved. Re-arm the execution policy before closing the issue.",
+        "The issue's execution state is pending on no stage of its execution policy, so this close cannot auto-skip a stage. Re-arm the execution policy before closing the issue.",
         { code: "execution_ladder_unresolvable", issueId: existing.id },
       );
-    if (closeRequested && isPendingExecutionLadderUnresolvable(previousExecutionPolicy, existing.executionState)) {
-      throw unresolvableLadderConflict();
-    }
     if (isDoneRequest && !missingApprovalStageGap) {
       const override: DoneTransitionOverride | null =
         req.body.doneTransitionOverride && typeof req.body.doneTransitionOverride === "object"
@@ -22104,6 +22099,12 @@ export function issueRoutes(
         ? recomputedSkippedStageIds(existing, previousExecutionPolicy)
         : transitionSkips;
       trustedSameRequestSkippedIds = transitionSkips.filter((id) => storedPolicySkips.includes(id));
+      if (
+        trustedSameRequestSkippedIds.length > 0 &&
+        isPendingExecutionLadderUnresolvable(previousExecutionPolicy, existing.executionState)
+      ) {
+        throw unresolvableLadderConflict();
+      }
       const patchState = transition.patch.executionState;
       const guardedPatch = requestRewritesPolicy
         && patchState != null
@@ -22213,7 +22214,7 @@ export function issueRoutes(
       if (!stallLockRequired && !snapshotCompareRequired && !durableApprovalClose && !computedSkipClose) return;
       const locked = await svc.getByIdForUpdate(id, tx);
       if (
-        (closeRequested || isDoneRequest) &&
+        computedSkipClose &&
         locked &&
         isPendingExecutionLadderUnresolvable(
           normalizeIssueExecutionPolicy(locked.executionPolicy ?? null),
