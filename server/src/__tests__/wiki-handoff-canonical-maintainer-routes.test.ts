@@ -699,6 +699,132 @@ describeEmbeddedPostgres("Wiki handoff canonical maintainer lookup (SUP-24936)",
     const stored = await readAssignee(stub.id);
     expect(stored?.assigneeAgentId).toBeNull();
   });
+
+  async function patchAsAgent(
+    companyId: string,
+    agentId: string,
+    issueId: string,
+    body: Record<string, unknown>,
+  ) {
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "running",
+      startedAt: new Date(),
+      contextSnapshot: { issueId },
+    });
+    try {
+      return await request(createApp(db, { type: "agent", agentId, companyId, source: "agent_key", runId }))
+        .patch(`/api/issues/${issueId}`)
+        .set("X-Paperclip-Run-Id", runId)
+        .send(body);
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    }
+  }
+
+  it("refuses a non-Maintainer agent that reasserts itself into human review and would keep itself as the return assignee", async () => {
+    const { company, intruder } = await seedWikiCompany("maintainer");
+    const stub = await seedUnassignedHandoff(company.id);
+    await db.update(issues).set({ assigneeAgentId: intruder.id }).where(eq(issues.id, stub.id));
+
+    const res = await patchAsAgent(company.id, intruder.id, stub.id, {
+      assigneeAgentId: intruder.id,
+      status: "in_review",
+      executionPolicy: userReviewPolicy(),
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ guard: "assignee_review_gate", subGuard: "wiki_handoff" });
+    expect(await readAssignee(stub.id)).toMatchObject({
+      status: "backlog",
+      assigneeAgentId: intruder.id,
+      executionState: null,
+    });
+  });
+
+  it("grants no field authority after the return-assignee stamp: a later agent field write on the stamped card is refused", async () => {
+    const { company, maintainer, intruder } = await seedWikiCompany("maintainer");
+    const stub = await seedUnassignedHandoff(company.id);
+    const stamped = await request(createApp(db, boardActor(company.id)))
+      .patch(`/api/issues/${stub.id}`)
+      .send({ assigneeAgentId: maintainer.id, status: "in_review", executionPolicy: userReviewPolicy() });
+    expect(stamped.status, JSON.stringify(stamped.body)).toBe(200);
+    expect((await readAssignee(stub.id))?.assigneeAgentId).toBeNull();
+
+    const res = await patchAsAgent(company.id, intruder.id, stub.id, { description: "Rewritten by an unrelated agent" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ guard: "assignee_review_gate", subGuard: "wiki_handoff" });
+    const [stored] = await db.select({ description: issues.description }).from(issues).where(eq(issues.id, stub.id));
+    expect(stored?.description).toBe(stub.description);
+  });
+
+  it("refuses an assignment of either marked agent when two agents are marked and no resource references exist", async () => {
+    const { company, maintainer, intruder } = await seedWikiCompany("maintainer");
+    await db.delete(pluginManagedResources);
+    await db.delete(pluginEntities);
+    await db.update(agents).set({ metadata: maintainerMetadata(randomUUID()) }).where(eq(agents.id, intruder.id));
+    const app = createApp(db, boardActor(company.id));
+    const stub = await seedUnassignedHandoff(company.id);
+
+    for (const candidate of [maintainer, intruder]) {
+      const res = await request(app).patch(`/api/issues/${stub.id}`).send({ assigneeAgentId: candidate.id });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+    }
+    expect((await readAssignee(stub.id))?.assigneeAgentId).toBeNull();
+  });
+
+  it("refuses a live unmarked resource target even when no other agent is marked", async () => {
+    const { company, intruder } = await seedWikiCompany("maintainer");
+    await db.delete(pluginEntities);
+    await db.update(agents).set({ metadata: {} }).where(eq(agents.companyId, company.id));
+    await db.update(pluginManagedResources).set({ resourceId: intruder.id });
+    const stub = await seedUnassignedHandoff(company.id);
+
+    const res = await request(createApp(db, boardActor(company.id)))
+      .patch(`/api/issues/${stub.id}`).send({ assigneeAgentId: intruder.id });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect((await readAssignee(stub.id))?.assigneeAgentId).toBeNull();
+  });
+
+  it("does not count an agent marked by another plugin as a marked Wiki Maintainer", async () => {
+    const { company, maintainer, intruder } = await seedWikiCompany("maintainer");
+    await db.delete(pluginManagedResources);
+    await db.delete(pluginEntities);
+    await db.update(agents).set({
+      metadata: {
+        pluginManagedAgent: { pluginId: randomUUID(), pluginKey: "other.plugin", agentKey: AGENT_KEY },
+      },
+    }).where(eq(agents.id, intruder.id));
+    const app = createApp(db, boardActor(company.id));
+    const stub = await seedUnassignedHandoff(company.id);
+
+    const foreign = await request(app).patch(`/api/issues/${stub.id}`).send({ assigneeAgentId: intruder.id });
+    expect(foreign.status, JSON.stringify(foreign.body)).toBe(422);
+    const canonical = await request(app).patch(`/api/issues/${stub.id}`).send({ assigneeAgentId: maintainer.id });
+    expect(canonical.status, JSON.stringify(canonical.body)).toBe(200);
+    expect((await readAssignee(stub.id))?.assigneeAgentId).toBe(maintainer.id);
+  });
+
+  it("prefers the managed-resource row over a plugin entity binding that names a different marked agent", async () => {
+    const { company, maintainer, intruder } = await seedWikiCompany("maintainer");
+    await db.update(agents).set({ metadata: maintainerMetadata(randomUUID()) }).where(eq(agents.id, intruder.id));
+    await db.update(pluginEntities).set({
+      data: { pluginKey: PLUGIN_KEY, resourceKind: "agent", resourceKey: AGENT_KEY, agentId: intruder.id },
+    });
+    const app = createApp(db, boardActor(company.id));
+    const stub = await seedUnassignedHandoff(company.id);
+
+    const bound = await request(app).patch(`/api/issues/${stub.id}`).send({ assigneeAgentId: intruder.id });
+    expect(bound.status, JSON.stringify(bound.body)).toBe(422);
+    expect(bound.body.details).toMatchObject({ canonicalMaintainerAgentId: maintainer.id });
+    const resource = await request(app).patch(`/api/issues/${stub.id}`).send({ assigneeAgentId: maintainer.id });
+    expect(resource.status, JSON.stringify(resource.body)).toBe(200);
+  });
   it.each([
     ["description-only", "noncreator Reporter"],
     ["four-field", "noncreator Reporter"],

@@ -638,6 +638,77 @@ describe("wiki handoff write integrity (SUP-21752, pure helpers)", () => {
     ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
   });
 
+  describe("canonical return-assignee exemption boundary", () => {
+    function stampedHumanReview(overrides: Record<string, unknown> = {}) {
+      const workflow = humanReviewWorkflow();
+      return {
+        ...workflow,
+        executionState: incompleteState({
+          currentStageId: STAGE_ID,
+          currentParticipant: { type: "user", userId: USER_ID },
+          returnAssignee: { type: "agent", agentId: CANONICAL, userId: null },
+          ...overrides,
+        }),
+      };
+    }
+
+    it("admits a workflow-controlled human review whose return assignee is the canonical Maintainer", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview(),
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: null,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toBeNull();
+    });
+
+    it("refuses when the return assignee is not the canonical Maintainer", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview({ returnAssignee: { type: "agent", agentId: INTRUDER_AGENT, userId: null } }),
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: null,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
+    });
+
+    it("refuses when the write is not a workflow-controlled assignment", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview(),
+          workflowControlledAssignment: false,
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: null,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
+    });
+
+    it("refuses when the current review participant is an agent", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview({ currentParticipant: { type: "agent", agentId: INTRUDER_AGENT, userId: null } }),
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: null,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
+    });
+
+    it("refuses when the write names a non-canonical agent assignee", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview(),
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: INTRUDER_AGENT,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
+    });
+  });
+
   it("is a no-op when there is no canonical binding", () => {
     expect(
       wikiHandoffWriteWouldViolate({
