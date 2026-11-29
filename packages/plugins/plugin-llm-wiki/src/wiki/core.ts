@@ -1895,7 +1895,7 @@ const WIKI_SHRINK_GUARD_MIN_CURRENT_BYTES = 4096;
 const WIKI_SHRINK_GUARD_MIN_RETAINED_RATIO = 0.5;
 /**
  * Sequential shrinks must not each slip under the per-write ratio: a write is also measured against the largest
- * page size recorded in this window (since the last deliberate allowShrink override).
+ * page size recorded in this window (since the last allowShrink override or board UI edit).
  */
 const WIKI_SHRINK_GUARD_WINDOW_HOURS = 24;
 const WIKI_LOG_ENTRY_PATTERN = /^## \[/gm;
