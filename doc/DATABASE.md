@@ -117,6 +117,11 @@ If your hosted database requires transaction-pooling-only connections (pgbouncer
 
 The head-release deadline (`POST /issues/:id/merge-arming/release`, `/release-override`) runs each request on its own dedicated connection. On a direct or session-mode connection the deadline ends that session on the server, which cancels the statement or lock wait, rolls back the transaction and frees its locks. With `DATABASE_PREPARED_STATEMENTS=false` (a transaction-mode pooler: startup parameters are rejected and no client maps to one backend) the connection is tracked instead: at the deadline every statement the request started is cancelled with the driver's cancel request and the connection is destroyed, which needs the pooler to forward cancel requests, and the server-side `statement_timeout`/`lock_timeout` are not applied. Board-key authentication of these requests uses its own cancellable connection; the browser-session lookup runs on the session library's pool and is abandoned, not cancelled. See `docs/approval-reconciliation.md`.
 
+All release checks inside the publication transaction, including the child-carrier
+stamp gate, must use that transaction's connection. The request client has one
+connection. A check on its parent client would wait for the connection that the
+publication transaction already holds.
+
 ### Client tuning (optional)
 
 All of these are optional; when unset, the driver defaults apply and behavior is unchanged — typical self-hosted setups need none of them:
@@ -193,6 +198,52 @@ retries. Each of its four read-only lookups rebuilds only the failed query;
 completed lookups and the separate liveness backfill are not replayed. Projection
 callers that use a transaction retain single-attempt reads. The opt-in is only
 for a pooled database handle outside a transaction.
+
+### Tool invocation replay compatibility
+
+The tool gateway hashes full arguments for derived side-effect replay keys.
+New invocations reserve the unversioned legacy key when it is free and store
+their full, principal-scoped identity in the server-owned
+`arguments_summary.sideEffectReplayKey` JSONB field. The actual invocation,
+including its approval, dispatch and outcome state, lives at that key; there
+is no separate outcome copy to synchronize. If another call owns the legacy
+key, a distinct call uses its full `side_effect:v2:` key.
+
+Run UUIDs use one strict parser before run lookup, gateway context creation,
+derived replay-key construction and legacy receipt ownership checks. Hex case,
+omitted hyphens, hyphens after four-digit groups, matching braces and the
+`urn:uuid:` prefix all map to lowercase `8-4-4-4-12` form. Invalid provided
+run IDs (including arrays, objects, numbers and malformed strings) fail with
+HTTP 400 and code `invalid_run_id` before any database query, replay key or
+dispatch. Null or omitted optional policy/actor context stays unbound.
+Required null run context retains its existing service 403 / HTTP 400 refusal.
+
+Caller-supplied keys have a different contract: within a company, the same
+principal replays its stored outcome even with changed arguments or from a
+later run. They are not argument- or run-scoped. Another principal gets HTTP
+409 `idempotency_key_conflict`; another company has a separate key namespace.
+
+Recording holds a transaction-scoped advisory lock for the full identity
+across both possible storage keys. Releasing a legacy key cannot let two
+retries of one full identity dispatch through different keys.
+
+This needs no column or migration. During mixed-version operation or rollback,
+the pre-change binary finds the legacy row instead of dispatching again.
+It retains its old truncated-argument replay behavior, including null failure
+replays. The new binary checks the marker and principal before replay and
+reports in-progress calls as HTTP 409. An unmarked earlier-build row belonging
+to the same caller and run remains ambiguous: the new binary returns HTTP 409
+without replay or dispatch. Distinct full arguments remain distinct on new
+binaries even when their legacy hashes collide.
+
+If a pre-dispatch denial expires, its legacy row remains in place while a
+successful retry can be recorded at the v2 key. After rollback, the old
+binary can return that stale denial even for identical arguments. This
+response does not prove that the successful retry did not execute.
+
+Failures can expire after five minutes only before dispatch, without a human
+approval decision. A call that might have reached its tool, including a landed
+effect followed by a failure, never expires into automatic dispatch.
 
 ## Execution identity row locks
 
@@ -589,3 +640,42 @@ reservation cannot silently disappear. Failed cleanup or an ambiguous storage
 write requires operator reconciliation before an unattached reservation is
 removed. The table stores no response bodies. See `doc/runner-api-tools.md` for
 limits and the operator override.
+
+## Issue monitor recovery claims
+
+`issue_monitor_recovery_claims` holds one row per exhaustion of an issue's
+external-service monitor, unique per issue and `arm_generation`. The
+`issues_bump_monitor_arm_generation` trigger increments
+`issues.monitor_arm_generation` (`bigint`, never reset) on every monitor arm or
+re-arm. In the same transaction, it deletes the issue's claims for earlier
+generations. Only the current arm's claim is read, so superseded claims do not
+accumulate. The trigger skips a claim that a recovery tick holds locked, so the
+re-arm does not wait on that tick. A skipped claim, and a claim that a tick
+inserts for an arm that a concurrent re-arm has just replaced, stay until a later
+arm of the issue.
+
+`company_id` keeps ON DELETE NO ACTION, like the other issue-keyed bookkeeping
+tables (`issue_recovery_actions`, `issue_read_states`, `issue_relations`). A claim
+is deleted with its issue (`issue_id` cascades), and company deletion deletes
+the company's issues before the company row.
+
+Migration 0335 widens `monitor_arm_generation` to `bigint` without a table
+rewrite. It adds a `bigint` column with a constant default, copies only the
+generations that are not 0, drops the `integer` column, and renames the new
+column. It holds ACCESS EXCLUSIVE on `issues` for its whole transaction. With
+1,000,000 issues, the measured window is 0.33 s when no generation is set yet,
+0.81 s with 1,000 armed issues, and 18.4 s with 50,000 armed issues (about
+0.35 ms per armed issue, with every `issues` index updated). An `ALTER COLUMN ...
+TYPE bigint` rewrote the same table in 86-95 s.
+
+On the same dataset, migration 0333 holds ACCESS EXCLUSIVE on `issues` for
+10-16 ms. It does not rewrite the table and does not backfill rows. The new
+column has a constant default, and `pg_relation_filenode('issues')` does not
+change.
+
+The 1,000,000-row dataset is synthetic. A synthetic dataset is the accepted
+method for a production-size measurement. The operator measured the real
+production scale with read-only queries: 16,408 issues, of which 35 are armed
+(`monitor_next_check_at` is set). Production is far below the 1,000,000-row and
+50,000-armed test sizes. Thus, by extrapolation and not by measurement, the
+0335 window in production is expected to be in the low milliseconds.

@@ -155,7 +155,7 @@ Invariant: every business record belongs to exactly one company.
 - `role` text not null
 - `title` text null
 - `icon` text null
-- `status` enum: `active | paused | idle | running | error | pending_approval | terminated`
+- `status` enum: `active | paused | idle | running | error | pending_approval | terminated | deleted`
 - `reports_to` uuid fk `agents.id` null
 - `capabilities` text null
 - `adapter_type` text; built-ins include `process`, `http`, `claude_local`, `codex_local`, `gemini_local`, `opencode_local`, `pi_local`, `cursor`, `hermes_local`, `hermes_gateway`, and `openclaw_gateway`
@@ -174,7 +174,7 @@ Invariants:
 
 - agent and manager must be in same company
 - no cycles in reporting tree
-- `terminated` agents cannot be resumed
+- `terminated` and `deleted` agents cannot be resumed (`deleted` is the tombstone left by agent delete: comments, activity, runs and sessions are kept, the row is anonymized)
 
 ## 7.3 `agent_api_keys`
 
@@ -277,6 +277,112 @@ retain their titles and default to no generation request.
 - `cancelled_at` timestamptz null
 - `hidden_at` timestamptz null
 
+Repository landing debt survives a change from `repository_delivery` to
+`record_only` while an issue is open. The reclassification activity row records
+`landingCheckOwed` and an outstanding/discharged disposition. Every existing-issue
+done door, including automatic reconciliation backstops, rechecks that debt under
+the issue-row lock and discharges it only in the transaction that accepts a close
+with positive repository landing evidence. The proof's repository, base, and
+branch binding is locked and checked before discharge. Merged-PR evidence must
+cover the checked delivery head; an older merge on the same branch is insufficient.
+Every positive debt-bearing proof records its immutable delivery head and source.
+Before discharge, the close transaction rechecks that same remote or worktree
+branch head under the issue/workspace locks; a detached checkout's HEAD is not
+the branch proof. GitHub App credential requests and the remote head lookup share
+one 15-second deadline. Local branch probes are bounded to 15 seconds.
+Mismatch, expiry, or lookup failure refuses the close. The discharged marker
+retains the head and repository/base/branch evidence. Database locks do not freeze
+external Git refs. Carrier search, PR-detail requests, and content comparisons
+also share one 15-second deadline.
+Reopening and status-version changes never waive unpaid debt. The landing backstop
+includes debt-bearing record-only cards without expiring the obligation.
+A legacy reclassification row without a disposition, older than the issue's latest
+accepted done transition, is settled history: it is ignored on read, never
+rewritten. The close audit must record a non-done `_previous.status`; a repeated
+done write is not a transition and cannot settle legacy debt. A later close audit
+cannot settle explicit outstanding debt. A debt-bearing issue with no probe-able
+repository/branch or merged PR is refused fail-closed; the refusal names the exits
+(verify landing, or cancel).
+An unavailable or malformed carrier-head lookup remains unverified and produces
+the same HTTP 409 delivery refusal, including auth errors and rejected requests;
+it must not escape as HTTP 500 or authorize a close.
+Board tier-form bypass and delivery overrides cannot discharge this debt;
+genuine record-only cards without debt retain their existing close behavior.
+An owing reclassification also writes a system-owned
+`issue.repository_landing_debt` marker linked to its source audit ID, without
+agent/run foreign keys. A missing source event cannot make that outstanding marker
+debt-free. Agent cleanup detaches actor/run foreign keys rather than deleting
+landing-debt or accepted-done audit evidence. Company deletion removes the owing
+issue and its evidence in one transaction. No-repository close rechecks use a
+monotonic 15-second budget, so wall-clock adjustments do not cause false timeouts.
+
+Board landing proof (SUP-25193). Some delivered cards have no other landing proof.
+Such a card is not done or cancelled. Its execution workflow is completed, and
+either at least one completed review stage names only users, or the card is
+`record_only` with every stage approved or skipped and at least one completed
+review stage whose latest durable decision is an approval recorded by an agent
+participant of that stage (an agent-reviewed card). The approving agent must not
+be the card's executor, assignee, return assignee, delivery author or creating
+agent, and the board must not have recorded the decision in its place. An old
+board-user approval, a self-review and a stage with no participants do not
+qualify. The approving decision must also be bound to the merged pull request:
+its recorded `delivered_head_sha` must equal the pull request head the server
+verified live, and its recorded `review_round_started_at` must equal the start
+of the review round in which that stage completed, which the execution state
+records per stage in `completedStageRounds` (keyed by stage id, carried forward
+as later stages arm and complete). When the state records no round for that
+stage (a card completed before rounds were recorded), the proof is refused 409
+`landing_proof_not_applicable` (fail closed, no guess); the board then closes the
+card through its own board route. An unbound, legacy, old-head or old-round decision does not qualify.
+The pull request must have been opened from the card's own repository, not a
+fork or a head with no readable repository (a deleted fork), and its live base branch must be the card's control-plane base branch
+(`landing_proof_repo_identity_mismatch`, `landing_proof_not_on_base`). It records no
+`deliveryIdentity`. For such a card a board actor may call
+`POST /api/issues/:id/landing-proof` with one merged pull request in the card's
+project repository, its merge or head commit, and a reason. An agent key is
+refused with 403, including the assignee or the lease holder. The proof is
+debt-only. It answers outstanding repository landing debt and never overrides
+another done-guard refusal, such as an execution-workspace branch ahead of base
+with no merged PR or a foreign branch. When the card owes no landing debt, or the
+done guard refuses the close for such another reason, the call is refused 409
+`landing_proof_cannot_close` and nothing is recorded. The server verifies
+the proof live against GitHub before it records anything. The PR must be merged,
+the supplied sha must match the PR, the repository must be the card's project
+repository, and the merge commit must be contained in the card's control-plane
+base branch. The live repository identity must be the card's repository. GitHub
+must resolve the name to the same full name, so a renamed or transferred
+repository is refused. The PR's base repository must carry the same immutable
+repository id. The attach records that id, and the close re-checks it
+(`landing_proof_repo_identity_mismatch`). The PR must be this card's own
+delivery, shown by evidence the board wrote. A `pull_request` work product on
+the card counts only when its create and update activity rows all name a board
+user, and the work product the attach creates never counts. The merge sweep's
+merge record (a `system` `pr-delivery` update to status `merged`) does not count
+against a board link; any other non-board update does. A board user's comment on
+the card that names the PR also links it. A head or merge commit recorded on
+such a board-written work product also ties the PR, when that commit is the PR
+head or merge commit or is one of the PR's own commits. Evidence an
+agent can write does not count: an agent can link a PR to its own card, and the
+active run writes the card's delivery identity, so a link or comment from an
+agent, a server fan-out row and `executionState.deliveredHeadSha` are not ties.
+A head branch name is not a tie, because any pull request can carry the card
+identifier in its branch name. Otherwise the call is refused
+`landing_proof_not_card_delivery`. The close re-checks this tie
+too.
+A failed check is a typed 4xx refusal. `landing_proof_not_on_base` means a
+readable compare showed the merge commit outside the base branch. A network
+error, a non-OK GitHub answer or an unresolvable base branch is
+`landing_proof_unverifiable`, which may succeed on retry. A success records an
+`issue.landing_proof_attached` activity row and a `pull_request` work product.
+The call is idempotent for retries: the same evidence again returns 200 with
+`replayed: true` and writes nothing.
+Attaching discharges no debt. Only a board close accepts the proof. That close
+re-verifies the latest attached proof on its door, and again under the issue-row
+lock with the same 15-second bound. The debt rows are discharged in the
+transaction that accepts the close, with source `board_merged_pr`, the merge
+commit, the PR number and the proof activity ID. Agent and backstop close doors
+do not accept the proof.
+
 For a terminal approval, `execution_state.approvalStatus.finalDelivery` binds
 the approving decision to its certified pull request and head, including when
 the decision comes from a final-stage escalation. Publish outcomes retain this
@@ -286,6 +392,163 @@ that binding matches the current decision and the same PR. Legacy or mismatched
 bindings require a board delivery receipt. An existing receipt for the PR must
 still authorize the published head. A later head on the certified PR may be
 re-stamped only after Guard A verifies unchanged content.
+
+### Conditional first review entry for recorded deliverables
+
+`PATCH /api/issues/{id}` accepts an entry-only `reviewEntryPrecondition` with
+`status: done` and one inline submission `comment`. No other mutation may ride
+that request, including `doneTier`, classification, policy, assignment or delivery
+identity. The operation must leave the issue `in_review` at its first pending
+independent review stage. It is not a close, review decision, approval stamp,
+acceptance ruling or waiver of repository landing debt.
+
+The strict request pins:
+
+```json
+{
+  "status": "done",
+  "comment": "Submit the recorded summary for independent review.",
+  "reviewEntryPrecondition": {
+    "kind": "noRepositoryDelivery",
+    "expectedStatusVersion": 7,
+    "expectedExecutionWorkspaceId": "<workspace UUID>",
+    "expectedExecutionPolicy": {},
+    "expectedExecutionState": null,
+    "entryRulingRevisionId": "<revision UUID>",
+    "artifact": { "documentKey": "summary", "revisionId": "<revision UUID>" }
+  }
+}
+```
+
+Use the exact stored policy and execution state from the issue read, not the
+illustrative empty policy above. The current assignee must submit the request.
+An agent must own the issue's live execution and checkout run. The issue must
+already be `record_only`, with a never-entered ladder, an eligible independent
+reviewer, no linked repository delivery and no outstanding landing debt.
+The current `entry-ruling` revision must be substantive and independently authored.
+The current reviewed document revision must be separate from that ruling.
+
+Only the card's own active, managed isolated Git worktree is supported.
+Entry is checked, optimistic admission: the server observes the tree and its
+possible writers and refuses what it sees, but it does not exclude writers.
+Inside the locked transaction the server resolves the physical path (realpath and device:inode, including
+aliases) of every possible local writer across companies: live local execution
+workspaces, project workspaces of non-archived projects (not remote-managed),
+live non-adapter-managed runtime services, live operations and queued/running
+runs outside remote environments. It refuses another card, workspace or run
+sharing that directory, a directory inside it, or an ancestor directory from
+which it can write the tree. Only the card's own project-workspace binding is
+exempt metadata; a live run or another workspace at that primary checkout is
+still a writer. Missing suffixes are resolved component by component, following
+each symlink target before consuming a later `..`. A missing path overlapping the
+worktree refuses. A dangling link or other resolution error refuses with
+`review_entry_workspace_unverified` when a resolved hop or target's deepest
+existing ancestor reaches the managed projects root. Outside links into that
+root are not an escape; genuinely outside links and targets do not block.
+Concrete managed-tree aliases remain cross-company blockers. Valid broad
+ancestors at or above the managed projects root constrain their own company only,
+so another company's `/` configuration is not an invisible instance-wide blocker.
+`review_entry_workspace_not_isolated` names the remedy: provision an isolated
+worktree for this card. A `project_primary` directory cannot qualify, even clean.
+Provision summary-routine cards with their own fresh isolated-worktree workspace
+after deployment. Provisioning records the canonical Git admin-directory pathname
+and device/inode in workspace metadata; reuse retains that baseline, never learns
+a replacement from mutable Git files. Ordinary agent keys cannot set it. Legacy
+workspaces without it refuse entry with `review_entry_workspace_unverified` and
+must be reprovisioned. This change does not edit or migrate live routines.
+
+The owner yields its isolated directory while its conditional PATCH runs.
+This is a sole-owner local-worktree contract, not a privileged host freeze or a
+claim that database locks fence host filesystem writers or other database
+writers. Do not use it for shared folders or out-of-band writers. The
+transaction bounds lock waits, locks the issue row, then row-locks the workspace
+binding, ruling, owning run, artifact and reviewer rows in one fixed order.
+Ordinary workspace, runtime-service, operation and run writers take no
+review-entry lock and never refuse one another; row-lock contention on the
+entry's own rows fails closed as `review_entry_workspace_busy`. Disjoint
+admissions, including different worktrees of one checkout, remain concurrent.
+
+Accepted residual: a writer can start on, or write to, the card-owned isolated
+worktree after the final in-transaction check and before commit. The receipt
+records the state observed at that check; it is neither an exclusion guarantee
+nor close evidence.
+
+Each linked-worktree admin directory must have a bounded regular `gitdir`
+back-pointer and a consistent forward `.git` pointer to the same admin-directory
+device/inode. Entry requires the submitting admin pathname and device/inode to
+match its provisioned baseline, including at the locked fingerprint recheck.
+Rewriting both pointers to borrow a sibling's index/HEAD refuses even if the old
+registration is prunable or removed. Another registration's HEAD symref to the
+submitting branch also refuses. A deleted sibling on an independent branch may
+remain registered: its missing linked `.git` target (ENOENT) is skipped after the
+HEAD check. Other unreadable or inconsistent registrations fail closed, and the
+submitting tree always needs its valid back-pointer. Relative pointers resolve
+against their containing directory, as Git does.
+
+Accepted filesystem residuals: tracked-file hardlinks can alias bytes outside
+the tree. A copied worktree directory or a hand-written `.git` file outside the
+registration mapping can share the submitting admin directory, index, HEAD or
+branch (through a hand-written admin directory whose `commondir` names the
+managed common directory) without a path overlap or a changed provisioned
+identity. Entry does not discover these unregistered aliases. These limits do not provide an exclusion guarantee.
+
+GitHub credentialed reads pin the project's published base to a commit before
+the transaction. Every checked tip must be positively covered by that base;
+local default refs, equal trees and synthetic merge histories are not authority.
+The issue-locked transaction rechecks classification, debt, policy/state, owning
+run, repository binding, pinned revisions and observed writers and recomputes
+the ordinary stage transition. The full hardened clean/index/ignored-file,
+branch-attribution and `git fsck --strict` proof runs before the transaction;
+inside it a cheap recheck requires the same HEAD, branch, Git admin identity, index
+digest, refs digest and status-manifest digest (porcelain status plus the allowed
+ignored entries), under one 15-second Git budget. A provider refusal keeps its typed code
+(`review_entry_repository_work_owed`, `review_entry_published_base_unavailable`);
+a tip the provider does not know (404/422 compare) is owed repository work.
+A `refs/tags/*` ref is admitted only when its peeled target is a commit reachable
+from the provider-attested compared tips (or from the pinned published base when
+that commit exists locally), checked in one batched traversal against private
+snapshot metadata; a provider base newer than the local clone does not block a
+tag already in proven ancestry. Any other tag,
+and any private ref outside branches, remote-tracking refs and covered tags
+(including a sibling worktree's `refs/stash`), refuses with
+`review_entry_git_refused`. Ownership is never inferred from equal content.
+Disclosed residuals: the refs digest and locked recheck cover the whole shared
+common Git directory, so a sibling worktree's commit or fetch between capture and
+the transaction yields a retriable `review_entry_git_changed`, and a sibling
+`refs/stash` keeps refusing until it is removed.
+
+The handoff, submission comment, `issue.review_entry_accepted` activity and
+append-only `issue_review_entry_receipts` row commit together. The response
+includes `reviewEntryReceiptId`, also with `Prefer: return=minimal`.
+`GET /api/issues/{id}/review-entry-receipts` is an ordinary company-scoped evidence
+read. It retains the immutable ruling and artifact revisions, actor/run, before
+and after versions, selected reviewer, repository/base identities and bounded Git
+snapshot digests. `capturedAt` and `recordedAt` are capture and transaction-write
+times, not an external clock's assertion of the exact commit instant.
+Receipt and pinned revision content updates/deletes are refused by the database;
+foreign-key `SET NULL` of a revision's run/agent provenance still applies.
+Deleting a company, issue or document whose evidence a receipt retains returns
+409 `review_entry_receipt_retained` with the receipt ID before any delete work.
+As with the release-assurance ledger, a serving role cannot truncate it;
+privileged database administration remains outside the append-only guarantee.
+
+A stale, busy or unverified request returns a typed `review_entry_*` conflict
+without a successful receipt, inline comment or handoff. If the transport outcome
+is unknown, read the issue and receipts before deciding what to do; never resend
+without the precondition. A receipt cannot be consumed again after reopening,
+changes requested, policy edits or reassignment. Revised-artifact resubmission
+uses the existing review workflow. Final closure still needs fresh, lawful Tier
+evidence and all existing landing checks; an entry receipt is not that evidence.
+
+`GET /api/issues/{id}/review-entry-blockers` is a board-operator diagnostic for an
+active isolated-worktree binding. Local/instance operators and active non-viewer
+company board members may read it; viewer sessions and read-only board keys may
+not. It lists this company's blockers using admission's liveness and physical-path
+predicates: source table, row id, recorded path (null for an issue/workspace claim),
+code and reason. Broad root ancestors are company-scoped; concrete managed-tree
+writers are still checked across companies without exposing foreign IDs or paths.
+The read performs no Git command/provider proof, locking or mutation and grants
+no admission token.
 
 For a stranded pending execution-policy review/approval stage whose recorded
 agent participant is not its assignee, a board actor authorized to assign to
@@ -424,12 +687,15 @@ IDs; older runs are not included in this thread response.
 - `provider` text not null
 - `model` text not null
 - `cost_status` text not null default `reported`; `unpriced` when usage exists but no price was reported
-- `input_tokens` int not null default 0
-- `output_tokens` int not null default 0
+- `input_tokens` bigint not null default 0
+- `cached_input_tokens` bigint not null default 0
+- `output_tokens` bigint not null default 0
 - `cost_cents` int not null
 - `occurred_at` timestamptz not null
 
 Invariant: each event must attach to agent and company; rollups are aggregation, never manually edited.
+A counter beyond what its column can store is rejected, not allowed to fail the insert: the event is kept with the counter bounded to the column limit (0 for a negative or non-numeric value) and a `cost_event.counters_rejected` activity entry records the rejected value.
+Ingestion also refreshes the cached `agents`/`companies` `spent_monthly_cents` totals; a total above the int column limit is saturated at that limit (recorded as a `cost_event.spent_monthly_saturated` activity entry) rather than failing ingestion, and budget evaluation still runs because it sums `cost_events` directly.
 
 ## 7.10 `approvals`
 
@@ -611,6 +877,7 @@ Allowed transitions:
 - `running -> paused` (requires cancel flow)
 - `paused -> idle`
 - `* -> terminated` (board only, irreversible)
+- `* -> deleted` (board only, irreversible; tombstone, evidence rows kept)
 
 ## 8.2 Issue Status
 
@@ -644,6 +911,7 @@ V1 non-terminal liveness rule:
 - the source fingerprint, source-attempt count, next due time, source owner, and return owner persist in the recovery action; startup and periodic reconciliation resume that exact lineage without duplicate wakes, fold it when a current typed wait appears, and reschedule or escalate an expired action that has no live scheduled run
 - source-attempt exhaustion opens one board-owned source-scoped recovery action without changing the source assignee and without waking a substitute agent; the board explicitly chooses whether to repair, retry the original owner, reassign, or resolve
 - an active recovery action counts as a live source or blocker-chain path only while its owner has a live run, queued wake, scheduled retry, typed wait, or explicit board escalation; source and blocker projections consume the same nested recovery-path result
+- a board-accepted recovery carrier park is a separate lawful nonterminal stop: an exact source/action/decision binding plus a manual pause hold; it preserves source escalation and real blocker facts, stops exact-action automation, and requires explicit board release without source repair or wake (see `doc/execution-semantics.md`)
 - when Paperclip cannot safely infer the next action, it surfaces the problem through visible blocked/recovery work instead of silently completing or reassigning work
 - explicit recovery actions are the liveness primitive; source-scoped actions are the default form, issue-backed recovery is a fallback for independent repair work or safety boundaries, and comments alone are evidence rather than a healthy liveness path
 - recovery-action ownership is separate from source-task ownership: automatic repair and board escalation preserve both source assignee fields; reassignment requires an explicit board decision or a policy-defined serious failure

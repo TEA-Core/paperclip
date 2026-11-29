@@ -3,6 +3,7 @@ import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpError } from "../errors.js";
 import { evaluateIssueContinuationPath } from "../routes/issues.js";
+import { buildIssueBlockersResolvedWakeStateKey } from "../services/issue-dependency-wakeups.js";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 
 const mockIssueService = vi.hoisted(() => ({
@@ -201,6 +202,7 @@ vi.mock("../services/instance-settings.js", () => ({
 
 vi.mock("../services/issues.js", () => ({
   redactIssueCommentBody: (body: string) => body,
+  recordedLostFutureMonitorCheck: () => false,
   issueService: () => mockIssueService,
 }));
 
@@ -1194,6 +1196,80 @@ describe("issue comment reopen routes", () => {
         expect.anything(),
         expect.objectContaining({ action: "issue.execution_stage_ids_pruned" }),
       );
+    });
+  });
+
+  describe("comment-reopen of a blocked card that carries an armed monitor", () => {
+    function blockedMonitoredIssue() {
+      return {
+        ...makeIssue("blocked"),
+        executionPolicy: {
+          mode: "normal",
+          commentRequired: true,
+          stages: [],
+          monitor: {
+            nextCheckAt: "2099-01-01T00:00:00.000Z",
+            notes: "Waiting on the external deploy",
+            scheduledBy: "assignee",
+          },
+        },
+        executionState: null,
+        monitorNextCheckAt: new Date("2099-01-01T00:00:00.000Z"),
+      };
+    }
+
+    it("stores a plain board comment, reopens to todo, and clears the monitor instead of refusing with 422", async () => {
+      const issue = blockedMonitoredIssue();
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
+        makeIssueUpdateReceipt(issue, patch));
+
+      const res = await request(await installActor(createApp()))
+        .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+        .send({ body: "unblocking note" });
+
+      expect(res.status).toBe(201);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      const [, patch] = mockIssueService.update.mock.calls[0] as unknown as [string, Record<string, unknown>];
+      expect(patch.status).toBe("todo");
+      expect(patch.monitorNextCheckAt).toBeNull();
+      expect(patch.executionPolicy).not.toHaveProperty("monitor");
+    });
+
+    it("stores a comment-only board PATCH, reopens to todo, and clears the monitor instead of refusing with 422", async () => {
+      const issue = blockedMonitoredIssue();
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.getByIdForUpdate.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
+        makeIssueUpdateReceipt(issue, patch));
+
+      const res = await request(await installActor(createApp()))
+        .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+        .send({ comment: "unblocking note" });
+
+      expect(res.status).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      const [, patch] = mockIssueService.update.mock.calls[0] as unknown as [string, Record<string, unknown>];
+      expect(patch.status).toBe("todo");
+      expect(patch.monitorNextCheckAt).toBeNull();
+      expect(patch.executionPolicy).not.toHaveProperty("monitor");
+    });
+
+    it("still refuses an explicit PATCH status=todo that keeps the monitor", async () => {
+      const issue = blockedMonitoredIssue();
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.getByIdForUpdate.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
+        makeIssueUpdateReceipt(issue, patch));
+
+      const res = await request(await installActor(createApp()))
+        .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+        .send({ status: "todo", comment: "moving to todo" });
+
+      expect(res.status).toBe(422);
+      expect(res.body.error).toContain("Monitor can only be scheduled");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
     });
   });
 
@@ -3707,13 +3783,33 @@ describe("issue comment reopen routes", () => {
         _tx: tx,
       }),
     );
+    // The dependent re-blocked (generation 2) after a completed canonical wake
+    // that was requested in its earlier generation; that wake must not
+    // suppress the comment-path cascade for the current generation.
+    const generationTwoAt = new Date("2026-08-01T15:00:00.000Z");
     mockIssueService.listWakeableBlockedDependents.mockResolvedValue([
       {
         id: "dependent-1",
         assigneeAgentId: dependentAgentId,
         blockerIssueIds: [issue.id],
+        blockedTransitionAt: generationTwoAt,
       },
     ]);
+    const earlierGenerationWake = {
+      id: "wake-earlier-generation",
+      runId: null,
+      status: "completed",
+      idempotencyKey: buildIssueBlockersResolvedWakeStateKey({
+        dependentIssueId: "dependent-1",
+        blockerIssueIds: [issue.id],
+      }),
+      requestedAt: new Date("2026-08-01T14:00:00.000Z"),
+      updatedAt: new Date("2026-08-01T15:30:00.000Z"),
+    };
+    mockDbSelectFrom.mockImplementation(((table: object) =>
+      (table as Record<symbol, unknown>)[Symbol.for("drizzle:Name")] === "agent_wakeup_requests"
+        ? { where: () => Promise.resolve([earlierGenerationWake]), innerJoin: mockDbSelectJoined }
+        : { where: mockDbSelectWhere, innerJoin: mockDbSelectJoined }) as never);
 
     const res = await request(
       await installActor(createApp(), {

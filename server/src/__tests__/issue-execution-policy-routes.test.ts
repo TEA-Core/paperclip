@@ -74,8 +74,12 @@ const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
 // (`resolveLinkedPullRequestsWithState`), which runs on every done transition.
 // Without it the guard throws and the route answers 500 instead of the
 // authorization status under test.
-const mockDbSelectFrom = vi.hoisted(() => vi.fn(() => ({
-  where: mockDbSelectWhere,
+// The landing-debt probe reads activity_log; these fixtures have no debt rows.
+const mockDbSelectFrom = vi.hoisted(() => vi.fn((table?: unknown) => ({
+  where: (...args: unknown[]) =>
+    (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")] === "activity_log"
+      ? Promise.resolve([])
+      : (mockDbSelectWhere as (...a: unknown[]) => unknown)(...args),
   innerJoin: () => ({ where: () => Promise.resolve([]) }),
 })));
 const mockDbSelect = vi.hoisted(() => vi.fn(() => ({ from: mockDbSelectFrom })));
@@ -334,6 +338,11 @@ const HANDOFF_AGENT_ROWS = [{
   // Also used for closing-run attribution by the real done-tier guard.
   startedAt: new Date("2026-11-04T09:00:00Z"),
   createdAt: new Date("2026-11-04T08:58:00Z"),
+}, {
+  // The live, marker-carrying canonical Wiki Maintainer the resolver requires.
+  id: "33333333-3333-4333-8333-333333333333",
+  status: "idle",
+  metadata: { pluginManagedAgent: { pluginKey: "paperclipai.plugin-llm-wiki", agentKey: "wiki-maintainer" } },
 }];
 
 // SUP-17410: ids that exercise the agent-reference guard. PHANTOM is the live
@@ -399,8 +408,11 @@ describe("issue execution policy routes", () => {
     mockIssueThreadInteractionService.rejectInteraction.mockResolvedValue(null);
     mockIssueApprovalService.listApprovalsForIssue.mockResolvedValue([]);
     mockDbSelect.mockImplementation(() => ({ from: mockDbSelectFrom }));
-    mockDbSelectFrom.mockImplementation(() => ({
-      where: mockDbSelectWhere,
+    mockDbSelectFrom.mockImplementation((table?: unknown) => ({
+      where: (...args: unknown[]) =>
+        (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")] === "activity_log"
+          ? dbChainNode([])
+          : (mockDbSelectWhere as (...a: unknown[]) => unknown)(...args),
       // See the hoisted default above: the fork's merge-arming done-transition
       // guard joins external_object_mentions to external_objects, and the GET
       // read path also chains three innerJoins (listIssueLinkedCases).
@@ -4310,6 +4322,7 @@ describe("issue execution policy routes", () => {
       const patch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, unknown>;
       const attributionKeys = new Set([
         "actorAgentId",
+        "actorAgentApiKeyId",
         "actorRunId",
         "actorRunStopId",
         "actorUserId",
@@ -5613,8 +5626,10 @@ describe("issue execution policy routes", () => {
       expect(res.body.code).toBe("approval_final_delivery_preflight_stale");
       // SUP-23801 reconciliation: the fold transactional path takes two extra
       // locked reads (stage-decision lock and snapshot revalidation) before the
-      // final delivery preflight detects the replacement run.
-      expect(mockIssueService.getByIdForUpdate).toHaveBeenCalledTimes(5);
+      // final delivery preflight detects the replacement run. The assignee
+      // write adds one more: the execution-policy seat rules are re-judged
+      // against the locked row.
+      expect(mockIssueService.getByIdForUpdate).toHaveBeenCalledTimes(6);
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
     });

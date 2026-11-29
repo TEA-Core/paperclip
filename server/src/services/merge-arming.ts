@@ -10,6 +10,7 @@ import {
   externalObjectMentions,
   externalObjects,
   issueExecutionDecisions,
+  issueWorkProducts,
   issueDeliveryReceiptLinks,
   issueDeliveryReceipts,
   issues,
@@ -33,6 +34,12 @@ import {
   invalidateDeliveryReceipt,
   type DeliveryReceiptClaim,
 } from "./delivery-receipt-recovery.js";
+import {
+  childCarrierAttributionMatches,
+  childCarrierStampBlock,
+  resolveChildCarrierDecisionHead,
+  type ChildCarrierProof,
+} from "./child-carrier-attribution.js";
 
 export {
   isGitHubTokenResolution,
@@ -1073,8 +1080,10 @@ async function fetchGitHubNodeIdOnce(
 }
 
 /**
- * Each enable request is given up on (and its HTTP request aborted) after this long, so a call is over within
- * `ENABLE_WORST_CASE_MS` (attempts, back-off included), well under the in-flight record's grace (`disarmTiming.inFlightGraceMs`).
+ * Each enable attempt, including its authority callback and HTTP request, is bounded by this deadline.
+ * On expiry the request is aborted and a late callback cannot send an enable mutation.
+ * `ENABLE_WORST_CASE_MS` includes callbacks, requests and back-off under default options,
+ * well under the in-flight record's grace (`disarmTiming.inFlightGraceMs`).
  */
 export const ENABLE_ATTEMPT_TIMEOUT_MS = 10_000;
 export const ENABLE_WORST_CASE_MS = 3 * ENABLE_ATTEMPT_TIMEOUT_MS + 250 + 500;
@@ -1082,7 +1091,7 @@ export const ENABLE_WORST_CASE_MS = 3 * ENABLE_ATTEMPT_TIMEOUT_MS + 250 + 500;
 export const enableTiming: { attemptTimeoutMs: number } = { attemptTimeoutMs: ENABLE_ATTEMPT_TIMEOUT_MS };
 
 export interface EnableAutoMergeOptions {
-  /** Per-request bound in ms (the request is aborted at it); defaults to ENABLE_ATTEMPT_TIMEOUT_MS. */
+  /** Per-attempt bound in ms, covering authority validation and the request; the request is aborted at expiry. */
   attemptTimeoutMs?: number;
   /** Total attempts for the arming mutation; the first call counts as attempt 1. Defaults to 3. */
   maxAttempts?: number;
@@ -1344,7 +1353,7 @@ export function isArmRecordRefusal(message: string): boolean {
 }
 
 export type ArmRecordOpening =
-  | { ok: true; forget: () => Promise<void>; settleEnable: (result: { success: boolean; error: string | null; status: number }) => Promise<void> }
+  | { ok: true; forget: () => Promise<void>; settleEnable: (result: { success: boolean; error: string | null; status: number; mayHaveApplied: boolean }) => Promise<void> }
   | { ok: false; kind: "failed" | "skipped"; message: string };
 
 /**
@@ -1434,7 +1443,7 @@ export async function openArmRecord(
     forget: settle,
     settleEnable: async (result) => {
       if (result.success) return;
-      if (result.error === "network_error" || result.error?.startsWith("timeout after ") || isTransientArmingStatus(result.status)) {
+      if (result.mayHaveApplied) {
         await startRetries();
       } else {
         await settle();
@@ -1547,25 +1556,26 @@ export async function disableAutoMerge(
   return { success: result.success, error: result.error };
 }
 
+function mutationMayHaveApplied(result: { success: boolean; error: string | null; status: number }): boolean {
+  return result.success || result.error === "network_error"
+    || result.error?.startsWith("timeout after ") === true
+    || result.status === 408 || isTransientArmingStatus(result.status);
+}
+
 export async function enableAutoMerge(
   token: string,
   nodeId: string,
   options: EnableAutoMergeOptions = {},
-): Promise<{ success: boolean; alreadyQueued: boolean; error: string | null; status: number }> {
+): Promise<{ success: boolean; alreadyQueued: boolean; error: string | null; status: number; mayHaveApplied: boolean }> {
   const maxAttempts = options.maxAttempts ?? 3;
   const baseDelay = options.retryDelayMs ?? 250;
   const attemptTimeoutMs = options.attemptTimeoutMs ?? enableTiming.attemptTimeoutMs;
   const sleep = options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
 
   if (options.expectedHeadOid !== undefined && !/^[0-9a-f]{40}$/i.test(options.expectedHeadOid)) {
-    return { success: false, alreadyQueued: false, error: "invalid expectedHeadOid", status: 0 };
+    return { success: false, alreadyQueued: false, error: "invalid expectedHeadOid", status: 0, mayHaveApplied: false };
   }
   const attempt = async (): Promise<{ success: boolean; alreadyQueued: boolean; error: string | null; status: number }> => {
-    const refusal = await options.beforeAttempt?.();
-    if (refusal) return { success: false, alreadyQueued: false, error: `authority_changed: ${refusal}`, status: 0 };
-    const headBinding = options.expectedHeadOid ? `, expectedHeadOid: "${options.expectedHeadOid}"` : "";
-    const query = `mutation { enablePullRequestAutoMerge(input: { pullRequestId: "${nodeId}"${headBinding} }) { clientMutationId } }`;
-
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<"timeout">((resolve) => {
@@ -1574,6 +1584,12 @@ export async function enableAutoMerge(
     type Answer = { success: boolean; alreadyQueued: boolean; error: string | null; status: number };
     const work = (async (): Promise<Answer> => {
       try {
+        const refusal = await options.beforeAttempt?.();
+        if (controller.signal.aborted) return { success: false, alreadyQueued: false, error: `timeout after ${attemptTimeoutMs}ms`, status: 0 };
+        if (refusal) return { success: false, alreadyQueued: false, error: `authority_changed: ${refusal}`, status: 0 };
+        const headBinding = options.expectedHeadOid ? `, expectedHeadOid: "${options.expectedHeadOid}"` : "";
+        const query = `mutation { enablePullRequestAutoMerge(input: { pullRequestId: "${nodeId}"${headBinding} }) { clientMutationId } }`;
+
         const response = await ghFetch(GITHUB_GRAPHQL_URL, {
           method: "POST",
           headers: {
@@ -1619,11 +1635,13 @@ export async function enableAutoMerge(
   };
 
   let result = await attempt();
+  let mayHaveApplied = mutationMayHaveApplied(result);
   for (let attemptNo = 1; attemptNo < maxAttempts && isTransientArmingStatus(result.status); attemptNo++) {
     await sleep(baseDelay * 2 ** (attemptNo - 1));
     result = await attempt();
+    mayHaveApplied ||= mutationMayHaveApplied(result);
   }
-  return result;
+  return { ...result, mayHaveApplied };
 }
 
 /**
@@ -1671,6 +1689,8 @@ export interface MergePullRequestOptions {
   maxAttempts?: number;
   retryDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** Revalidate caller authority before every mutation, including retries. */
+  beforeAttempt?: () => Promise<string | null>;
 }
 
 /**
@@ -1691,6 +1711,13 @@ export async function mergePullRequest(
   const sleep = options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
 
   const attempt = async (): Promise<{ success: boolean; error: string | null; status: number }> => {
+    let refusal: string | null;
+    try {
+      refusal = await options.beforeAttempt?.() ?? null;
+    } catch {
+      refusal = "authority could not be verified";
+    }
+    if (refusal) return { success: false, error: `authority_changed:${refusal}`, status: 0 };
     const query = `mutation { mergePullRequest(input: { pullRequestId: "${nodeId}", expectedHeadOid: "${expectedHeadOid}", mergeMethod: ${mergeMethod} }) { clientMutationId pullRequest { merged } } }`;
 
     try {
@@ -2585,7 +2612,7 @@ export function deliveryBindingValidationError(
 
 type MergedDeliveryVerification =
   | { outcome: "proven" }
-  | { outcome: "unproven"; reason: string }
+  | { outcome: "unproven"; reason: string; notOnBase?: true }
   | { outcome: "auth-failed"; status: number };
 
 /**
@@ -2647,12 +2674,14 @@ export async function verifyMergedPullRequestOnBaseBranch(
   if (typeof aheadBy === "number" ? aheadBy === 0 : status === "identical" || status === "behind") {
     return { outcome: "proven" };
   }
-  return {
-    outcome: "unproven",
-    reason: status
-      ? `merge commit ${mergeCommitSha.slice(0, 7)} is not on base branch ${baseRef} (compare status: ${status})`
-      : "merge-commit containment check returned an unreadable compare response",
-  };
+  if (status) {
+    return {
+      outcome: "unproven",
+      reason: `merge commit ${mergeCommitSha.slice(0, 7)} is not on base branch ${baseRef} (compare status: ${status})`,
+      notOnBase: true,
+    };
+  }
+  return { outcome: "unproven", reason: "merge-commit containment check returned an unreadable compare response" };
 }
 
 /**
@@ -3020,6 +3049,15 @@ export async function narrowToDelivered<
   const delivered = usePrefixPredicate
     ? candidates.filter((pr) => isDeliveredByCardIdentifierPrefix(pr, repo, identifier as string))
     : candidates.filter((pr) => isDeliveredByCard(pr, repo, branch));
+  if (delivered.length === 0 && branchIsOwn) {
+    const attributed = [];
+    for (const pr of candidates) {
+      if (await childCarrierAttributionMatches(db, companyId, issueId, pr)) attributed.push(pr);
+    }
+    if (attributed.length === 1) {
+      return { outcome: "narrowed", delivered: attributed, deliveryBranch: branch };
+    }
+  }
   if (delivered.length === 0) {
     return {
       outcome: "not-delivered",
@@ -3030,6 +3068,56 @@ export async function narrowToDelivered<
     };
   }
   return { outcome: "narrowed", delivered, deliveryBranch: branch };
+}
+
+async function refuseChildCarrierPublication(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  pr: { owner: string; repo: string; number: number; headRefName?: string | null },
+  headSha: string,
+): Promise<ArmingOutcome | null> {
+  const block = await childCarrierStampBlock(db, companyId, {
+    owner: pr.owner,
+    repo: pr.repo,
+    number: pr.number,
+    headSha,
+    headRef: pr.headRefName ?? null,
+  }, issueId);
+  if (block) return { kind: "skipped", message: block, headSha };
+  return null;
+}
+
+async function writeAttributionGuardedApprovalStatus(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  pr: { owner: string; repo: string; number: number; headRefName?: string | null },
+  headSha: string,
+  issueIdentifier: string,
+  token: string,
+): Promise<WriteCommitStatusResult> {
+  const authority = () => childCarrierStampBlock(db, companyId, {
+    owner: pr.owner, repo: pr.repo, number: pr.number, headSha, headRef: pr.headRefName ?? null,
+  }, issueId);
+  const result = await writeCommitStatusWithRetry(token, pr.owner, pr.repo, headSha, issueIdentifier, { beforeAttempt: authority });
+  if (!result.success && !result.mayHaveApplied) return result;
+  let changed: string | null;
+  try {
+    changed = await authority();
+  } catch {
+    changed = "child attribution could not be verified after publication";
+  }
+  if (!changed) return result;
+  // PostgreSQL and GitHub cannot commit atomically. Void a confirmed or possible
+  // publication after revocation, and explicitly report unconfirmed compensation.
+  const voided = await writeCommitStatusWithRetry(token, pr.owner, pr.repo, headSha, issueIdentifier, {
+    state: "failure", description: `approval voided: ${changed}`.slice(0, COMMIT_STATUS_DESCRIPTION_MAX),
+  });
+  return {
+    ...result, success: false, transient: false,
+    error: `child_authority_changed:${voided.success ? "status-voided" : `void-unconfirmed:${voided.error ?? "unknown"}`}:${changed}`,
+  };
 }
 
 export async function publishApprovalStatus(
@@ -3237,6 +3325,8 @@ export async function publishApprovalStatus(
           headSha,
         };
       }
+      const childCarrierBlock = await refuseChildCarrierPublication(db, companyId, issueId, pr, headSha);
+      if (childCarrierBlock) return childCarrierBlock;
       const receipt = certification && options?.requireDeliveryReceipt !== true ? null : await claimReceiptForPublication(
         db,
         companyId,
@@ -3261,13 +3351,7 @@ export async function publishApprovalStatus(
       if (receipt && "kind" in receipt) return receipt;
       // SUP-16081 fix #2: retry the transient class (network/5xx/429) before
       // recording a failure; a deterministic refusal returns after one attempt.
-      const result = await writeCommitStatusWithRetry(
-        pr.candidate.token,
-        pr.owner,
-        pr.repo,
-        headSha,
-        issueIdentifier,
-      );
+      const result = await writeAttributionGuardedApprovalStatus(db, companyId, issueId, pr, headSha, issueIdentifier, pr.candidate.token);
       if (result.success) {
         if (receipt) {
           const consumed = await consumeDeliveryReceipt(db, receipt.claim);
@@ -3416,6 +3500,8 @@ export async function publishApprovalStatus(
         headSha,
       };
     }
+    const childCarrierBlock = await refuseChildCarrierPublication(db, companyId, issueId, pr, headSha);
+    if (childCarrierBlock) return childCarrierBlock;
     const receipt = certification && options?.requireDeliveryReceipt !== true ? null : await claimReceiptForPublication(
       db,
       companyId,
@@ -3427,7 +3513,7 @@ export async function publishApprovalStatus(
     if (receipt && "kind" in receipt) return receipt;
     // SUP-16081 fix #2: retry the transient class (network/5xx/429) before
     // recording a failure; a deterministic refusal returns after one attempt.
-    const result = await writeCommitStatusWithRetry(token, pr.owner, pr.repo, headSha, issueIdentifier);
+    const result = await writeAttributionGuardedApprovalStatus(db, companyId, issueId, pr, headSha, issueIdentifier, token);
     if (result.success) {
       if (receipt) {
         const consumed = await consumeDeliveryReceipt(db, receipt.claim);
@@ -3456,7 +3542,13 @@ export async function publishApprovalStatus(
 }
 
 export type DecisionHeadResolution =
-  | { kind: "resolved"; headSha: string; displayName: string; pr: { owner: string; repo: string; number: number } }
+  | {
+      kind: "resolved";
+      headSha: string;
+      displayName: string;
+      pr: { owner: string; repo: string; number: number };
+      childCarrierProof?: ChildCarrierProof;
+    }
   | {
       kind: "unresolvable";
       reason: string;
@@ -3497,6 +3589,29 @@ export type DecisionHeadResolution =
         displayName: string;
         headRefName: string | null;
       }>;
+      /**
+       * SUP-25478: set only by preflightFinalDelivery on a `no-pr` refusal when
+       * every `pull_request` work product of the card is MERGED and the primary
+       * one's recorded `metadata.mergeCommitSha` is proven on the card's base
+       * branch. The final-delivery preflight then admits the verdict with no
+       * certified head (merged before the verdict); no other caller reads it.
+       */
+      mergedBeforeVerdict?: {
+        mergeCommitSha: string;
+        workProduct: string;
+        baseRef: string;
+        mergedAt: string;
+        /** The pull_request work products the proof checked, as they were (id, updatedAt ISO). */
+        coveredWorkProducts: Array<{ id: string; updatedAt: string }>;
+      };
+      /**
+       * SUP-25478: a remedy specific to this refusal, used by the final-delivery
+       * preflight instead of its generic open-PR remedy when the generic one
+       * cannot be satisfied (every work product is already merged).
+       */
+      remedy?: string;
+      /** SUP-25478: the live landing-proof refusal behind a merged-before-verdict remedy. */
+      landingProofRefusal?: { code: string; reason: string };
     };
 
 /**
@@ -3562,6 +3677,11 @@ export async function resolveApprovalDecisionHead(
   closingTransition: boolean,
 ): Promise<DecisionHeadResolution> {
   const deliveryIdentity = await resolveDeliveryIdentity(db, companyId, issueId);
+  const childCarrier = await resolveChildCarrierDecisionHead(db, companyId, issueId);
+  if (childCarrier.kind === "resolved") return childCarrier;
+  if (childCarrier.kind === "unresolvable") {
+    return { kind: "unresolvable", reason: childCarrier.reason };
+  }
   if (deliveryIdentity.binding && deliveryIdentity.repo) {
     const bindingError = deliveryBindingValidationError(deliveryIdentity.binding, deliveryIdentity.repo, issueId);
     if (bindingError) {
@@ -3782,6 +3902,11 @@ const finalDeliveryLiveSchema = z.object({
  * stands unless exactly one card-owned draft mention is live-merged and passes
  * the same verification. Every other resolution path (approval publication, merge arming, reconciliation) stays
  * open-PR-only.
+ *
+ * SUP-25478: when the mention fallback finds no merged carrier, a card whose
+ * pull_request work products are all MERGED and whose primary passes the live
+ * board landing proof returns the no-pr refusal tagged
+ * `mergedBeforeVerdict` (resolveMergedBeforeVerdictLanding).
  */
 export async function preflightFinalDelivery(
   db: Db, companyId: string, issueId: string, identifier: string,
@@ -3802,11 +3927,447 @@ export async function preflightFinalDelivery(
   if (resolved.reason.startsWith("no-pr:")) {
     const carrier = await resolveSingleMergedMentionCarrier(db, companyId, issueId);
     if (carrier.kind === "resolved") {
-      return verifyLiveFinalDeliveryHead(db, companyId, issueId, carrier);
+      const verified = await verifyLiveFinalDeliveryHead(db, companyId, issueId, carrier);
+      if (verified.kind === "unresolvable" && verified.reason === NOT_DELIVERED_LIVE_REASON) {
+        return mergedFirstOverNotDelivered(db, companyId, issueId, resolved, verified, carrier.pr);
+      }
+      return verified;
     }
     if (carrier.kind === "unresolvable") return carrier;
+    return resolveMergedBeforeVerdictLanding(db, companyId, issueId, resolved);
   }
   return resolved;
+}
+
+const NOT_DELIVERED_LIVE_REASON = "not_delivered: live PR is not the owner's recorded repo delivery";
+
+/**
+ * SUP-25478: the single live-merged mentioned carrier resolved, but its head
+ * branch is not the card's recorded delivery branch (a merge-first delivery
+ * made from another, now spent branch), so verifyLiveFinalDeliveryHead refuses
+ * with `not_delivered`. The merged-first admission then applies with the same
+ * verification, and only when that carrier is the card's primary
+ * `pull_request` work product. Admission returns the merged-first result;
+ * otherwise the `not_delivered` refusal stands, with the merged-first remedy
+ * when that check ran and refused.
+ */
+async function mergedFirstOverNotDelivered(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  noPr: Extract<DecisionHeadResolution, { kind: "unresolvable" }>,
+  notDelivered: Extract<DecisionHeadResolution, { kind: "unresolvable" }>,
+  carrierPr: { owner: string; repo: string; number: number },
+): Promise<DecisionHeadResolution> {
+  const mergedFirst = await resolveMergedBeforeVerdictLanding(db, companyId, issueId, noPr, { carrierPr });
+  if (mergedFirst.kind === "unresolvable" && mergedFirst.mergedBeforeVerdict) return mergedFirst;
+  if (mergedFirst.kind === "unresolvable" && mergedFirst.remedy) {
+    return {
+      ...notDelivered,
+      remedy: mergedFirst.remedy,
+      ...(mergedFirst.landingProofRefusal ? { landingProofRefusal: mergedFirst.landingProofRefusal } : {}),
+    };
+  }
+  return notDelivered;
+}
+
+/**
+ * SUP-25478: merged-first landing. A delivery flow that merges every PR before
+ * the final review stage arms leaves no open PR, so the decision-head resolver
+ * and the SUP-22346 mention fallback both end in `no-pr`. The card's own
+ * `pull_request` work products are then the delivery record, but every field
+ * of it is agent-writable, so it only names the claim. Every distinct PR the
+ * work products name is read live, and each must be: in the card's delivery
+ * repository (base and head, so not a fork), MERGED into the card's base
+ * branch, and merged at any merge commit its work product records. The
+ * primary must also record a full 40-hex `metadata.mergeCommitSha` and must
+ * have merged at the reviewed head the control plane recorded
+ * (readRecordedReviewedHead); the board landing proof (verifyBoardLandingProof)
+ * then verifies that the PR merged at that head and that merge commit, that
+ * the merge commit is on the card's base branch, and that board-written
+ * evidence ties the PR to the card. Only then is the `no-pr` refusal returned
+ * with `mergedBeforeVerdict` set, carrying the latest live `merged_at`; the
+ * final-delivery preflight compares it with the decision row's timestamp under
+ * the write transaction and admits the verdict with no certified head. No
+ * work product, or any work product not recorded as merged, returns the
+ * refusal unchanged. Every other gap, live mismatch or GitHub failure keeps
+ * refusing, with a named `landingProofRefusal` where a live check refused and
+ * a remedy that names the gap.
+ */
+async function resolveMergedBeforeVerdictLanding(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  refusal: Extract<DecisionHeadResolution, { kind: "unresolvable" }>,
+  // Set when a merged mentioned carrier was refused as not_delivered: it must be the primary.
+  options: { carrierPr?: { owner: string; repo: string; number: number } } = {},
+): Promise<DecisionHeadResolution> {
+  const products = await db
+    .select({
+      id: issueWorkProducts.id,
+      updatedAt: issueWorkProducts.updatedAt,
+      title: issueWorkProducts.title,
+      externalId: issueWorkProducts.externalId,
+      status: issueWorkProducts.status,
+      isPrimary: issueWorkProducts.isPrimary,
+      metadata: issueWorkProducts.metadata,
+    })
+    .from(issueWorkProducts)
+    .where(
+      and(
+        eq(issueWorkProducts.companyId, companyId),
+        eq(issueWorkProducts.issueId, issueId),
+        eq(issueWorkProducts.type, "pull_request"),
+      ),
+    );
+  if (products.length === 0 || products.some((product) => product.status !== "merged")) return refusal;
+  const gap = (remedy: string): DecisionHeadResolution => ({
+    ...refusal,
+    remedy: `every linked pull_request work product is MERGED, but ${remedy} Do not open a replacement PR.`,
+  });
+  const primaries = products.filter((product) => product.isPrimary);
+  const primary = primaries.length === 1 ? primaries[0]! : products.length === 1 ? products[0]! : null;
+  if (!primary) {
+    return gap(
+      "no single primary work product names the delivery. Mark the delivering pull_request work product primary, " +
+        "record its merge commit as metadata.mergeCommitSha, then submit the final verdict again.",
+    );
+  }
+  const label = primary.externalId ?? primary.title;
+  const mergeCommitSha = readFullSha(primary.metadata?.mergeCommitSha);
+  if (!mergeCommitSha) {
+    return gap(
+      `the primary work product ${label} has no recorded metadata.mergeCommitSha (a full 40-hex merge commit SHA). ` +
+        "Record its merge commit as metadata.mergeCommitSha, then submit the final verdict again.",
+    );
+  }
+  const claims = new Map<string, {
+    pr: { owner: string; repo: string; pullRequestNumber: number };
+    label: string;
+    recordedMergeShas: Set<string>;
+  }>();
+  for (const product of products) {
+    const productLabel = product.externalId ?? product.title;
+    const pr = parseWorkProductPullRequest(product.externalId, product.metadata);
+    if (!pr) {
+      return gap(
+        `the work product ${productLabel} names no parseable pull request (externalId owner/repo#N, or ` +
+          "metadata.repository with metadata.prNumber). Record the delivering pull request on that work product, " +
+          "then submit the final verdict again.",
+      );
+    }
+    const key = `${pr.owner}/${pr.repo}#${pr.pullRequestNumber}`.toLowerCase();
+    const claim = claims.get(key) ?? { pr, label: productLabel, recordedMergeShas: new Set<string>() };
+    const recorded = product.metadata?.mergeCommitSha;
+    if (recorded !== undefined && recorded !== null) {
+      claim.recordedMergeShas.add(readFullSha(recorded) ?? String(recorded));
+    }
+    claims.set(key, claim);
+  }
+  const primaryPr = parseWorkProductPullRequest(primary.externalId, primary.metadata)!;
+  const primaryKey = `${primaryPr.owner}/${primaryPr.repo}#${primaryPr.pullRequestNumber}`.toLowerCase();
+  const carrier = options.carrierPr;
+  if (carrier && `${carrier.owner}/${carrier.repo}#${carrier.number}`.toLowerCase() !== primaryKey) return refusal;
+  const identity = await resolveDeliveryIdentity(db, companyId, issueId);
+  const baseRef = await resolveCardDeliveryBaseRef(db, companyId, issueId);
+  if (!identity.repo || !baseRef) {
+    return gap(
+      "this card records no delivery repository or base branch to verify the merges against. Bind the card to its " +
+        "project repository and base branch, then submit the final verdict again.",
+    );
+  }
+  const cardRepo = `${identity.repo.owner}/${identity.repo.repo}`;
+  const [issue] = await db
+    .select({
+      id: issues.id,
+      companyId: issues.companyId,
+      projectId: issues.projectId,
+      projectWorkspaceId: issues.projectWorkspaceId,
+      executionWorkspaceId: issues.executionWorkspaceId,
+      executionState: issues.executionState,
+    })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+  if (!issue) return refusal;
+  const reviewed = readRecordedReviewedHead(issue.executionState);
+  if (!reviewed) {
+    return {
+      ...refusal,
+      landingProofRefusal: {
+        code: "merged_first_reviewed_head_unrecorded",
+        reason: "the control plane recorded no reviewed head with its approval time (executionState.approvalStatus.approvedHeadSha and approvedAt) for this card",
+      },
+      remedy:
+        "every linked pull_request work product is MERGED, but the control plane recorded no reviewed head for this " +
+        "card: executionState.approvalStatus.approvedHeadSha or its approvedAt is missing. It is written only when a " +
+        "review stage is approved over a live, certified PR head; work-product metadata.headSha is agent-writable and " +
+        "is not used. This path cannot admit the verdict; close the card with an accepted doneTransitionOverride " +
+        "(disposition merged-elsewhere) instead. Do not open a replacement PR.",
+    };
+  }
+  const reviewedHeadSha = reviewed.sha;
+  const liveRefusal = (claimLabel: string, pr: { owner: string; repo: string; pullRequestNumber: number }, code: string, reason: string): DecisionHeadResolution => ({
+    ...refusal,
+    landingProofRefusal: { code, reason },
+    remedy:
+      `every linked pull_request work product is MERGED, but the live GitHub check of ${claimLabel} ` +
+      `(${pr.owner}/${pr.repo}#${pr.pullRequestNumber}) refused with ${code}: ${reason}. Every linked pull request ` +
+      `must be MERGED from ${cardRepo} into the card's base branch ${baseRef} before the final verdict, at any merge ` +
+      `commit its work product records, and the primary must be merged at the recorded reviewed head ${reviewedHeadSha}. ` +
+      "Fix the record, then submit the final verdict again. Do not open a replacement PR.",
+  });
+  let latestMergedAt: { ms: number; iso: string } | null = null;
+  for (const [key, claim] of claims) {
+    const { pr } = claim;
+    const checked = await checkMergedPullRequestClaimLive(db, companyId, identity.repo, baseRef, pr, claim.recordedMergeShas);
+    if (!checked.ok) return liveRefusal(claim.label, pr, checked.code, checked.reason);
+    const { live, mergedAtMs: mergedAt } = checked;
+    if (!latestMergedAt || mergedAt > latestMergedAt.ms) latestMergedAt = { ms: mergedAt, iso: live.mergedAt! };
+    if (key === primaryKey && readFullSha(live.headSha) !== reviewedHeadSha) {
+      return liveRefusal(claim.label, pr, "merged_first_head_not_reviewed",
+        `the pull request merged at head ${live.headSha}, not the reviewed head ${reviewedHeadSha} the control plane recorded`);
+    }
+    // The reviewed-head record must predate the merge: an attestation written after the merge
+    // did not review the head before it landed. GitHub's merged_at is second-granular, so the
+    // record is compared at second precision and the same second is accepted.
+    if (key === primaryKey && Math.floor(reviewed.approvedAtMs / 1000) * 1000 > mergedAt) {
+      return liveRefusal(claim.label, pr, "merged_first_reviewed_head_after_merge",
+        `the reviewed head ${reviewedHeadSha} was recorded at ${reviewed.approvedAt}, after the pull request merged at ${live.mergedAt}`);
+    }
+  }
+  if (!latestMergedAt) return refusal;
+  // Dynamic: board-landing-proof.ts statically imports this module, so a static import would be circular.
+  const { verifyBoardLandingProof } = await import("./board-landing-proof.js");
+  const verified = await verifyBoardLandingProof(db, issue, { ...primaryPr, mergeCommitSha, headSha: reviewedHeadSha });
+  if (!verified.ok) {
+    return {
+      ...refusal,
+      landingProofRefusal: { code: verified.code, reason: verified.reason },
+      remedy:
+        `every linked pull_request work product is MERGED, but the live GitHub landing proof for ${label} ` +
+        `(${primaryPr.owner}/${primaryPr.repo}#${primaryPr.pullRequestNumber}, recorded metadata.mergeCommitSha ` +
+        `${mergeCommitSha}, reviewed head ${reviewedHeadSha}) refused with ${verified.code}: ${verified.reason}. ` +
+        "The pull request must be MERGED in the card's delivery repository at that head and with that merge commit " +
+        "on the card's base branch, and a board user must tie it to the card by writing a pull_request work product " +
+        "for it. Fix the record, then submit the final verdict again. Do not open a replacement PR.",
+    };
+  }
+  return {
+    ...refusal,
+    mergedBeforeVerdict: {
+      mergeCommitSha: verified.proof.mergeCommitSha,
+      workProduct: label,
+      baseRef: verified.proof.baseRef,
+      mergedAt: latestMergedAt.iso,
+      coveredWorkProducts: products.map((product) => ({ id: product.id, updatedAt: product.updatedAt.toISOString() })),
+    },
+  };
+}
+
+type MergedClaimLiveCheck =
+  | { ok: true; live: HeadShaSuccess; mergedAtMs: number }
+  | { ok: false; code: string; reason: string };
+
+/**
+ * SUP-25478: one merged pull request claim checked live: it is in the card's
+ * delivery repository (the claim, the live base and the live head, so not a
+ * fork), merged into the card's base branch, with a readable `merged_at`, at
+ * the one merge commit its work products record (when they record one), and
+ * that merge commit is on the base branch by the GitHub compare
+ * (verifyMergedPullRequestOnBaseBranch). Shared by the merge proof and the
+ * under-lock recheck of work products the proof did not cover.
+ */
+async function checkMergedPullRequestClaimLive(
+  db: Db,
+  companyId: string,
+  cardRepo: { owner: string; repo: string },
+  baseRef: string,
+  pr: { owner: string; repo: string; pullRequestNumber: number },
+  recordedMergeShas: Set<string>,
+): Promise<MergedClaimLiveCheck> {
+  const cardRepoName = `${cardRepo.owner}/${cardRepo.repo}`;
+  if (`${pr.owner}/${pr.repo}`.toLowerCase() !== cardRepoName.toLowerCase()) {
+    return { ok: false, code: "merged_first_wrong_repository", reason: `the work product names ${pr.owner}/${pr.repo}, not this card's delivery repository ${cardRepoName}` };
+  }
+  const read = await readWorkProductPullRequest(db, companyId, cardRepo.owner, cardRepo.repo, pr.pullRequestNumber);
+  if (!read.ok) return { ok: false, code: "merged_first_pr_unreadable", reason: read.reason };
+  const { live, token } = read;
+  if (live.merged !== true) {
+    return { ok: false, code: "merged_first_pr_not_merged", reason: live.state === "closed" ? "the pull request was closed without merging" : "the pull request is still open" };
+  }
+  if ((live.baseRepoFullName ?? "").toLowerCase() !== cardRepoName.toLowerCase()) {
+    return { ok: false, code: "merged_first_wrong_repository", reason: `the pull request targets ${live.baseRepoFullName ?? "an unreadable repository"}, not ${cardRepoName}` };
+  }
+  if ((live.headRepoFullName ?? "").toLowerCase() !== cardRepoName.toLowerCase()) {
+    return { ok: false, code: "merged_first_fork_head", reason: `the pull request head is in ${live.headRepoFullName ?? "an unreadable repository"}, not ${cardRepoName}` };
+  }
+  if (live.baseRef !== baseRef) {
+    return { ok: false, code: "merged_first_wrong_base", reason: `the pull request merged into ${live.baseRef ?? "an unreadable base branch"}, not the card's base branch ${baseRef}` };
+  }
+  const mergedAtMs = live.mergedAt ? Date.parse(live.mergedAt) : Number.NaN;
+  if (Number.isNaN(mergedAtMs)) return { ok: false, code: "merged_first_pr_unreadable", reason: "GitHub reported no readable merged_at time" };
+  const liveMergeSha = readFullSha(live.mergeCommitSha);
+  if (recordedMergeShas.size > 1 || [...recordedMergeShas].some((sha) => sha !== liveMergeSha)) {
+    return {
+      ok: false,
+      code: "merged_first_stale_record",
+      reason: `the recorded metadata.mergeCommitSha (${[...recordedMergeShas].join(", ")}) is not the pull request's merge commit ${liveMergeSha ?? "(unreadable)"}`,
+    };
+  }
+  const onBase = await verifyMergedPullRequestOnBaseBranch(token, cardRepo.owner, cardRepo.repo, baseRef, liveMergeSha, { requireVerifiedBranch: true });
+  if (onBase.outcome === "auth-failed") {
+    return { ok: false, code: "merged_first_pr_unreadable", reason: `the merge-commit containment check returned HTTP ${onBase.status}` };
+  }
+  if (onBase.outcome !== "proven") {
+    return { ok: false, code: onBase.notOnBase ? "merged_first_not_on_base" : "merged_first_pr_unreadable", reason: onBase.reason };
+  }
+  return { ok: true, live, mergedAtMs };
+}
+
+/**
+ * SUP-25478: the merge proof is taken before the verdict's write transaction,
+ * so a `pull_request` work product added or changed after it was never
+ * checked. Under the issue row lock, re-read the card's work products
+ * (FOR UPDATE). The stored row status is never trusted: a row that is not
+ * `merged` refuses, and every row the proof did not cover as it is now (its id
+ * and `updatedAt`) is verified live with checkMergedPullRequestClaimLive, and
+ * must record the merge commit it claims. Any refusal, GitHub failure
+ * included, refuses the verdict. Returns the latest live `merged_at` of the
+ * rechecked rows so the caller can hold it to the decision timestamp.
+ */
+export async function recheckMergedFirstWorkProducts(
+  tx: Db,
+  companyId: string,
+  issueId: string,
+  covered: Array<{ id: string; updatedAt: string }>,
+  baseRef: string,
+): Promise<{ ok: true; latestMergedAtMs: number | null } | { ok: false; code: string; reason: string }> {
+  const rows = await tx
+    .select({
+      id: issueWorkProducts.id,
+      updatedAt: issueWorkProducts.updatedAt,
+      externalId: issueWorkProducts.externalId,
+      title: issueWorkProducts.title,
+      status: issueWorkProducts.status,
+      metadata: issueWorkProducts.metadata,
+    })
+    .from(issueWorkProducts)
+    .where(and(
+      eq(issueWorkProducts.companyId, companyId),
+      eq(issueWorkProducts.issueId, issueId),
+      eq(issueWorkProducts.type, "pull_request"),
+    ))
+    .for("update");
+  const unmerged = rows.filter((row) => row.status !== "merged");
+  if (unmerged.length > 0) {
+    const named = unmerged.map((row) => `${row.externalId ?? row.title} (status ${row.status})`).join(", ");
+    return { ok: false, code: "merged_first_work_product_unmerged", reason: `pull_request work products not merged at the verdict: ${named}` };
+  }
+  const coveredKeys = new Set(covered.map((entry) => `${entry.id}@${entry.updatedAt}`));
+  const uncovered = rows.filter((row) => !coveredKeys.has(`${row.id}@${row.updatedAt.toISOString()}`));
+  if (uncovered.length === 0) return { ok: true, latestMergedAtMs: null };
+  const identity = await resolveDeliveryIdentity(tx, companyId, issueId);
+  if (!identity.repo) {
+    return { ok: false, code: "merged_first_wrong_repository", reason: "this card records no delivery repository to verify the added work products against" };
+  }
+  let latestMergedAtMs: number | null = null;
+  for (const row of uncovered) {
+    const label = row.externalId ?? row.title;
+    const pr = parseWorkProductPullRequest(row.externalId, row.metadata);
+    if (!pr) return { ok: false, code: "merged_first_unparseable_work_product", reason: `the work product ${label}, added after the merge proof, names no parseable pull request` };
+    const recorded = readFullSha(row.metadata?.mergeCommitSha);
+    if (!recorded) {
+      return { ok: false, code: "merged_first_stale_record", reason: `the work product ${label}, added or changed after the merge proof, records no metadata.mergeCommitSha to verify` };
+    }
+    const checked = await checkMergedPullRequestClaimLive(tx, companyId, identity.repo, baseRef, pr, new Set([recorded]));
+    if (!checked.ok) return { ok: false, code: checked.code, reason: `${label}, added or changed after the merge proof: ${checked.reason}` };
+    if (latestMergedAtMs === null || checked.mergedAtMs > latestMergedAtMs) latestMergedAtMs = checked.mergedAtMs;
+  }
+  return { ok: true, latestMergedAtMs };
+}
+
+/**
+ * SUP-25478: the reviewed head of a merged-first landing and the time it was
+ * recorded, taken only from a record agents cannot write. `executionState` is
+ * not part of any issue update validator, so no agent PATCH sets it; the
+ * server alone writes it, and `approvalStatus.approvedHeadSha` only from a
+ * head it resolved live on GitHub (the final-delivery preflight, the
+ * merge-arming anchor, which also stamps `approvedAt`, the approval-status
+ * reconciler, the board head-approval route). A
+ * review-entry delivery record is not used: a branch-only record carries a
+ * head the agent asserted, and a live-verified bound-PR record routes the
+ * decision-head resolver to the bound PR, so this `no-pr` path never sees it.
+ * Work-product `metadata.headSha` is agent-writable and is never used. A head
+ * without a readable `approvedAt` is not a usable record.
+ */
+function readRecordedReviewedHead(
+  executionState: unknown,
+): { sha: string; approvedAt: string; approvedAtMs: number } | null {
+  const state = executionState && typeof executionState === "object" ? executionState as Record<string, unknown> : {};
+  const approval = state.approvalStatus && typeof state.approvalStatus === "object"
+    ? state.approvalStatus as Record<string, unknown>
+    : {};
+  const sha = readFullSha(approval.approvedHeadSha);
+  const approvedAt = typeof approval.approvedAt === "string" ? approval.approvedAt : null;
+  const approvedAtMs = approvedAt ? Date.parse(approvedAt) : Number.NaN;
+  return sha && approvedAt && Number.isFinite(approvedAtMs) ? { sha, approvedAt, approvedAtMs } : null;
+}
+
+/** A full 40-hex SHA, lower-cased, or null. */
+function readFullSha(value: unknown): string | null {
+  const sha = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+}
+
+/**
+ * SUP-25478: one work-product PR read live across the repository's token
+ * candidates (401/403 advances to the next candidate). Any other failure is a
+ * named refusal reason: the caller never accepts a PR it could not read.
+ */
+async function readWorkProductPullRequest(
+  db: Db,
+  companyId: string,
+  owner: string,
+  repo: string,
+  number: number,
+): Promise<{ ok: true; live: HeadShaSuccess; token: string } | { ok: false; reason: string }> {
+  let candidates: GitHubTokenResolution[];
+  try {
+    candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
+  } catch (err) {
+    return { ok: false, reason: `GitHub credential resolution failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (candidates.length === 0) return { ok: false, reason: `no GitHub credential resolves ${owner}/${repo}` };
+  for (let i = 0; i < candidates.length; i++) {
+    const live = await fetchPullRequestHeadSha(candidates[i]!.token, owner, repo, number);
+    if (live.ok) return { ok: true, live, token: candidates[i]!.token };
+    if ((live.status === 401 || live.status === 403) && i < candidates.length - 1) continue;
+    if (live.status === 0) return { ok: false, reason: "the GitHub read failed with a network error or timeout" };
+    if (live.status === 404) return { ok: false, reason: "GitHub returned HTTP 404: the pull request was not found" };
+    if (live.status === 429 || /rate limit/i.test(live.message ?? "")) {
+      return { ok: false, reason: `GitHub returned HTTP ${live.status}: rate limited` };
+    }
+    return { ok: false, reason: `GitHub returned HTTP ${live.status}${live.message ? `: ${live.message}` : ""}` };
+  }
+  return { ok: false, reason: "no GitHub credential could read the pull request" };
+}
+
+/** The pull request a `pull_request` work product names: externalId `owner/repo#N`, else metadata repository + prNumber. */
+function parseWorkProductPullRequest(
+  externalId: string | null,
+  metadata: Record<string, unknown> | null,
+): { owner: string; repo: string; pullRequestNumber: number } | null {
+  const fromExternal = externalId?.trim().match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9][0-9]*)$/);
+  if (fromExternal) {
+    return { owner: fromExternal[1]!, repo: fromExternal[2]!, pullRequestNumber: Number(fromExternal[3]) };
+  }
+  const repository = typeof metadata?.repository === "string" ? metadata.repository.trim() : "";
+  const fromMetadata = repository.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+  const prNumber = metadata?.prNumber;
+  if (fromMetadata && typeof prNumber === "number" && Number.isSafeInteger(prNumber) && prNumber > 0) {
+    return { owner: fromMetadata[1]!, repo: fromMetadata[2]!, pullRequestNumber: prNumber };
+  }
+  return null;
 }
 
 /**
@@ -3820,7 +4381,7 @@ async function verifyLiveFinalDeliveryHead(
   db: Db,
   companyId: string,
   issueId: string,
-  resolved: { kind: "resolved"; headSha: string; displayName: string; pr: { owner: string; repo: string; number: number } },
+  resolved: Extract<DecisionHeadResolution, { kind: "resolved" }>,
 ): Promise<DecisionHeadResolution> {
   const { pr } = resolved;
   const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, pr.owner, pr.repo);
@@ -3834,6 +4395,9 @@ async function verifyLiveFinalDeliveryHead(
     const parsed = finalDeliveryLiveSchema.safeParse(await response.json());
     if (!parsed.success) return { kind: "unresolvable", reason: "head_unverifiable: incomplete live PR response" };
     const live = parsed.data;
+    if (resolved.childCarrierProof && (live.merged || live.state !== "open")) {
+      return { kind: "unresolvable", reason: "head_not_open: child carrier delivery must remain OPEN and unmerged" };
+    }
     if (live.merged === true) {
       // SUP-21513: a merged delivery whose merge commit is proven on the
       // recorded base branch is a completed delivery — accept it. No status is
@@ -3868,7 +4432,7 @@ async function verifyLiveFinalDeliveryHead(
     }]);
     if (live.head.repo?.full_name?.toLowerCase() !== `${pr.owner}/${pr.repo}`.toLowerCase() ||
         narrowed.outcome !== "narrowed") {
-      return { kind: "unresolvable", reason: "not_delivered: live PR is not the owner's recorded repo delivery" };
+      return { kind: "unresolvable", reason: NOT_DELIVERED_LIVE_REASON };
     }
     return resolved;
   }
@@ -3885,6 +4449,8 @@ const MAX_STALE_DRAFT_MENTION_READS = 5;
  *  - the refusal came from cached drafts alone (no live-discovered draft);
  *  - every cached draft is the card's own delivery (cached repo+branch pass
  *    narrowToDelivered), so a foreign PR the card merely cites cannot carry it;
+ *    SUP-25333: a draft cached without a head branch is narrowed on the head
+ *    branch its live read reports (a cached branch is never overridden);
  *  - the card cites at most MAX_STALE_DRAFT_MENTION_READS PRs (bounded reads);
  *  - every mention reads live (no unreadable), none is a live open draft, and
  *    exactly one is live-merged;
@@ -3901,11 +4467,24 @@ async function resolveStaleDraftMergedCarrier(
   if (!drafts || drafts.length === 0) return null;
   const mentioned = await resolveLinkedPullRequestsWithState(db, companyId, issueId, { includeDrafts: true });
   if (mentioned.length > MAX_STALE_DRAFT_MENTION_READS) return null;
-  const owned = await narrowToDelivered(db, companyId, issueId, drafts);
-  if (owned.outcome !== "narrowed" || owned.delivered.length !== drafts.length) return null;
-  const carrier = await resolveSingleMergedMentionCarrier(db, companyId, issueId, refusal.reason, mentioned);
+  const liveHeadRefs = new Map<string, string>();
+  const carrier = await resolveSingleMergedMentionCarrier(
+    db, companyId, issueId, refusal.reason, mentioned, liveHeadRefs,
+  );
   if (carrier.kind !== "resolved") return null;
+  // SUP-25333: narrow after the live reads so a draft cached without a head
+  // branch is judged on its live head branch instead of failing on null.
+  const anchored = drafts.map((draft) => ({
+    ...draft,
+    headRefName: draft.headRefName ?? liveHeadRefs.get(pullRequestKey(draft)) ?? null,
+  }));
+  const owned = await narrowToDelivered(db, companyId, issueId, anchored);
+  if (owned.outcome !== "narrowed" || owned.delivered.length !== drafts.length) return null;
   return drafts.some((draft) => samePullRequest(draft, carrier.pr)) ? carrier : null;
+}
+
+function pullRequestKey(pr: { owner: string; repo: string; number: number }): string {
+  return `${pr.owner}/${pr.repo}#${pr.number}`.toLowerCase();
 }
 
 /**
@@ -3932,6 +4511,8 @@ async function resolveSingleMergedMentionCarrier(
   // SUP-24033: the stale-draft path passes the list it already cap-checked so the
   // live reads cannot run over a second, uncapped read of the mentions.
   checkedMentions?: LinkedPullRequest[],
+  // SUP-25333: when given, receives each successfully read mention's live head branch.
+  liveHeadRefs?: Map<string, string>,
 ): Promise<
   | { kind: "none" }
   | { kind: "resolved"; headSha: string; displayName: string; pr: { owner: string; repo: string; number: number } }
@@ -3955,6 +4536,7 @@ async function resolveSingleMergedMentionCarrier(
       const live = await fetchPullRequestHeadSha(candidates[i]!.token, pr.owner, pr.repo, pr.number);
       if (live.ok) {
         unreadable = null;
+        if (live.headRef) liveHeadRefs?.set(pullRequestKey(pr), live.headRef);
         if (liveDraftRefusal !== null && live.merged !== true && live.open === true && live.draft === true) {
           liveDraft = true;
         }
@@ -4578,6 +5160,12 @@ export interface HeadShaSuccess extends GitHubFetchResult {
   baseRef: string | null;
   /** The head repository (body.head.repo.full_name); a fork head differs from the base repo. */
   headRepoFullName?: string | null;
+  /** SUP-25193: the base repository's immutable identity (body.base.repo.id / node_id / full_name). */
+  baseRepoId?: number | null;
+  baseRepoNodeId?: string | null;
+  baseRepoFullName?: string | null;
+  /** SUP-25478: when the PR merged (body.merged_at), else null. */
+  mergedAt?: string | null;
 }
 
 export interface HeadShaFailure extends GitHubFetchResult {
@@ -4667,6 +5255,7 @@ async function fetchPullRequestHeadShaOnce(
     typeof headRepo?.full_name === "string" && headRepo.full_name.length > 0 ? headRepo.full_name : null;
   const base = body.base as Record<string, unknown> | undefined;
   const baseRef = typeof base?.ref === "string" && base.ref.length > 0 ? base.ref : null;
+  const baseRepo = base?.repo as Record<string, unknown> | undefined;
   const mergeCommitSha =
     typeof body.merge_commit_sha === "string" && body.merge_commit_sha.length > 0
       ? body.merge_commit_sha
@@ -4685,6 +5274,11 @@ async function fetchPullRequestHeadShaOnce(
       mergeCommitSha,
       baseRef,
       headRepoFullName,
+      baseRepoId: typeof baseRepo?.id === "number" ? baseRepo.id : null,
+      baseRepoNodeId: typeof baseRepo?.node_id === "string" && baseRepo.node_id.length > 0 ? baseRepo.node_id : null,
+      baseRepoFullName:
+        typeof baseRepo?.full_name === "string" && baseRepo.full_name.length > 0 ? baseRepo.full_name : null,
+      mergedAt: typeof body.merged_at === "string" && body.merged_at.length > 0 ? body.merged_at : null,
     };
   }
   return {
@@ -4707,7 +5301,7 @@ async function fetchPullRequestHeadShaOnce(
  * HeadShaResult. A deterministic result (success, 4xx, malformed body) returns
  * after the first attempt — byte-for-byte unchanged from the single-attempt read.
  */
-async function fetchPullRequestHeadSha(
+export async function fetchPullRequestHeadSha(
   token: string,
   owner: string,
   repo: string,
@@ -5008,9 +5602,8 @@ async function writeCommitStatus(
       signal,
     });
   } catch {
-    // No response at all — the request never reached GitHub. Transient by
-    // definition: the network path is the only thing standing between us and a
-    // write, so a retry is warranted (SUP-16081 fix #2).
+    // A lost response does not prove that GitHub rejected the write. Retry the
+    // transport failure, while retaining that it may already have applied.
     return { success: false, error: "network_error", status: 0, transient: true };
   }
 
@@ -5150,6 +5743,8 @@ export interface WriteCommitStatusRetryOptions {
   signal?: AbortSignal;
   /** The status context to write (default `paperclip/approved`). */
   context?: string;
+  /** Fail closed before each external write; a refusal is not retried. */
+  beforeAttempt?: () => Promise<string | null>;
 }
 
 export interface WriteCommitStatusResult {
@@ -5159,8 +5754,10 @@ export interface WriteCommitStatusResult {
   status: number;
   /** Whether the last attempt's failure was transient. */
   transient: boolean;
-  /** How many attempts were actually made (1 for a deterministic refusal). */
+  /** HTTP attempts actually made; zero when authority refuses before the first write. */
   attempts: number;
+  /** Any sent attempt accepted the write or could have applied despite a failed response. */
+  mayHaveApplied: boolean;
   /** GitHub's id for the status it accepted, when the answer carried one. */
   statusId?: string | null;
 }
@@ -5185,15 +5782,28 @@ export async function writeCommitStatusWithRetry(
   const delayMs = options.delayMs ?? 1000;
   const delay = options.delay ?? ((ms: number) => abortableDelay(ms, options.signal));
 
-  let result = await writeCommitStatus(token, owner, repo, headSha, issueIdentifier, options.description, options.state, options.signal, options.context);
-  let made = 1;
+  let made = 0;
+  let mayHaveApplied = false;
+  const attempt = async () => {
+    let refusal: string | null;
+    try {
+      refusal = await options.beforeAttempt?.() ?? null;
+    } catch {
+      refusal = "authority could not be verified";
+    }
+    if (refusal) return { success: false, error: `authority_changed:${refusal}`, status: 0, transient: false };
+    made += 1;
+    const result = await writeCommitStatus(token, owner, repo, headSha, issueIdentifier, options.description, options.state, options.signal, options.context);
+    mayHaveApplied ||= mutationMayHaveApplied(result);
+    return result;
+  };
+  let result = await attempt();
   while (!result.success && result.transient && made < attempts && !options.signal?.aborted) {
     await delay(delayMs);
     if (options.signal?.aborted) break;
-    result = await writeCommitStatus(token, owner, repo, headSha, issueIdentifier, options.description, options.state, options.signal, options.context);
-    made += 1;
+    result = await attempt();
   }
-  return { ...result, attempts: made };
+  return { ...result, attempts: made, mayHaveApplied };
 }
 
 // GitHub rejects a commit-status description over 140 characters.
@@ -5404,6 +6014,8 @@ export async function publishHeadBoundRelease(
       | { ok: true; target: { owner: string; repo: string; number: number; branch: string } }
       | { ok: false; reason: string }
     >;
+    /** The card being released. Every stamp door runs the same child-attribution gate for this card. */
+    issueId?: string;
     /**
      * Destroys the request's database connection (see createRequestScopedDb). Called when the release is
      * abandoned: an open transaction then rolls back on the server and its lock is freed, so work that was
@@ -5493,7 +6105,7 @@ export async function publishHeadBoundRelease(
         delayMs: input.retryDelayMs ?? 1000,
         signal,
       }),
-      { success: false, error: `timeout: the status write did not answer within ${deadlines.fetchMs}ms; it may have been written`, status: 0, transient: false, attempts: 1 },
+      { success: false, error: `timeout: the status write did not answer within ${deadlines.fetchMs}ms; it may have been written`, status: 0, transient: false, attempts: 1, mayHaveApplied: true },
       compensation(),
     );
   const timedOut = (what: string) => ({ ok: false as const, status: 0, message: `timeout: ${what} did not answer within ${deadlines.fetchMs}ms` });
@@ -5540,7 +6152,17 @@ export async function publishHeadBoundRelease(
   };
   // The PR's liveness and the card's eligibility, both as they are now.
   // `conn` is the lock's own connection: eligibility is read on it, never on a second pool connection.
-  const recheck = async (conn: Db): Promise<HeadBoundReleaseOutcome | null> => (await liveRefusal()) ?? (await eligibilityRefusal(conn));
+  const recheck = async (conn: Db): Promise<HeadBoundReleaseOutcome | null> => {
+    const childBlock = await childCarrierStampBlock(conn, companyId, {
+      owner,
+      repo,
+      number,
+      headSha: input.headSha,
+      headRef: input.expectedBranch,
+    }, input.issueId);
+    if (childBlock) return { kind: "refused", message: childBlock };
+    return (await liveRefusal()) ?? (await eligibilityRefusal(conn));
+  };
   // A success that cannot be confirmed is voided by a failure status; the answer says whether that worked.
   // Single-flight: the deadline's void and the release's own never both write a failure status.
   let voiding: Promise<string> | undefined;
@@ -5612,7 +6234,7 @@ export async function publishHeadBoundRelease(
         delayMs: input.retryDelayMs ?? 1000,
         signal,
       }),
-      { success: false, error: `timeout: the marker write did not answer within ${deadlines.fetchMs}ms`, status: 0, transient: false, attempts: 1 },
+      { success: false, error: `timeout: the marker write did not answer within ${deadlines.fetchMs}ms`, status: 0, transient: false, attempts: 1, mayHaveApplied: true },
       compensation(),
     );
   let confirmedStatusId: string | null = null;
@@ -5655,9 +6277,18 @@ export async function publishHeadBoundRelease(
     const attempts = 3;
     for (let attempt = 1; ; attempt += 1) {
       const refusal = await recheck(conn);
-      if (refusal) return refusal;
+      if (refusal) {
+        if (!statusMayExist) return refusal;
+        const outcome = await voidSuccess("the release's authority changed before a retry");
+        return {
+          kind: refusal.kind === "refused" ? "stale" : "failed",
+          headSha: input.headSha,
+          message: `${refusal.message}; the status may have been written; ${outcome}`,
+        };
+      }
       // Nothing is written once the release's clock has run out.
       if (envelope.aborted) return deadlineOutcome();
+      const previouslyMayExist = statusMayExist;
       statusMayExist = true;
       let inFlight: ReturnType<typeof writeCommitStatusWithRetry> | undefined;
       const write = await bounded(
@@ -5666,8 +6297,9 @@ export async function publishHeadBoundRelease(
           attempts: 1,
           signal,
         })),
-        { success: false, error: `timeout: the status write did not answer within ${deadlines.fetchMs}ms; it may have been written`, status: 0, transient: false, attempts: 1 },
+        { success: false, error: `timeout: the status write did not answer within ${deadlines.fetchMs}ms; it may have been written`, status: 0, transient: false, attempts: 1, mayHaveApplied: true },
       );
+      statusMayExist = previouslyMayExist || write.mayHaveApplied;
       if (write.success) {
         // Confirm the PR is still the live, open, non-draft head on the bound branch, not only the SHA.
         const after = await liveRefusal(true);
@@ -5692,6 +6324,11 @@ export async function publishHeadBoundRelease(
                 ? `the status written to ${input.headSha} was followed by a failure status`
                 : `a failure status on ${input.headSha} could NOT be written (${marked.error ?? `HTTP ${marked.status}`})`),
           };
+        }
+        const childBlock = await childCarrierStampBlock(conn, companyId, { owner, repo, number, headSha: input.headSha }, input.issueId);
+        if (childBlock) {
+          const outcome = await voidSuccess("child attribution changed while the release was written");
+          return { kind: "stale", headSha: input.headSha, message: `status:stale:child-authority-changed-after-write: ${childBlock}; ${outcome}` };
         }
         // The head is still live, but the card's authority is read once more: a decision reversed, a card
         // cancelled or a delivery retargeted while the write was in flight must not stay released.
@@ -5740,13 +6377,13 @@ export async function publishHeadBoundRelease(
             compensateLateSuccess(inFlight);
             recheckAfterNoAnswer();
           }
-          const outcome = await voidSuccess("the release's status write did not answer");
-          return { kind: "failed", message: `status:failed:status_write: ${write.error ?? "no answer"}; the status may have been written; ${outcome}` };
         }
-        statusMayExist = false;
+        if (statusMayExist) {
+          const outcome = await voidSuccess("the release's status write could not be confirmed");
+          return { kind: "failed", message: `status:failed:status_write: ${write.error ?? `HTTP ${write.status}`}; the status may have been written; ${outcome}` };
+        }
         return { kind: "failed", message: `status:failed:status_write: ${write.error ?? `HTTP ${write.status}`}` };
       }
-      statusMayExist = false;
       await new Promise<void>((resolve) => setTimeout(resolve, input.retryDelayMs ?? 1000));
     }
   };
@@ -6114,7 +6751,7 @@ export async function computeAuthorityFingerprint(db: Db, companyId: string, iss
     ));
   const agentStanding = agentIds.map((id) => {
     const agent = agentRows.find((candidate) => candidate.id === id);
-    return [id, !!agent && agent.companyId === companyId && agent.status !== "terminated" && agent.status !== "pending_approval" && !(lapsePaused && agent.status === "paused")];
+    return [id, !!agent && agent.companyId === companyId && agent.status !== "terminated" && agent.status !== "deleted" && agent.status !== "pending_approval" && !(lapsePaused && agent.status === "paused")];
   });
   memberRows.sort((a, b) => a.principalId.localeCompare(b.principalId));
   return JSON.stringify([
@@ -6169,7 +6806,7 @@ async function decisionStandingProblem(db: Db, companyId: string, issueId: strin
           .select({ companyId: agents.companyId, status: agents.status })
           .from(agents)
           .where(eq(agents.id, decision.actorAgentId));
-        if (!agent || agent.companyId !== companyId || agent.status === "terminated" || agent.status === "pending_approval") {
+        if (!agent || agent.companyId !== companyId || (agent.status === "terminated" || agent.status === "deleted") || agent.status === "pending_approval") {
           return `the agent that decided stage ${stageId} is no longer a current agent of the company`;
         }
         if (lapsePaused && agent.status === "paused") {
@@ -6259,7 +6896,13 @@ export async function armMergeOnApproval(
   // lookups take time, and a card whose decision, ladder, head, certificate or release changed in that
   // time is not what was authorized. It is read again right before the merge lever is pulled.
   const guard = options.authorityGuard ?? await createAuthorityGuard(db, companyId, issueId, { requireApprovedLadder: true, headSha: options.expectedHeadOid });
-  const authorityChanged = () => guard.stillHolds();
+  let attributionPr: LinkedPullRequest | undefined;
+  const authorityChanged = async () => (await guard.stillHolds()) ?? (attributionPr
+    ? await childCarrierStampBlock(db, companyId, {
+        owner: attributionPr.owner, repo: attributionPr.repo, number: attributionPr.number,
+        headSha: options.expectedHeadOid ?? null, headRef: attributionPr.headRefName ?? null,
+      }, issueId)
+    : null);
 
   const deliveryIdentity = await resolveDeliveryIdentity(db, companyId, issueId);
   if (deliveryIdentity.recordedUnusable) {
@@ -6314,6 +6957,16 @@ export async function armMergeOnApproval(
       message: `skipped:ambiguous: Multiple linked PRs (${linkedPRs.length}): ${prList}`,
     };
   }
+  const linked = linkedPRs[0]!;
+  attributionPr = linked;
+  const childBlock = await childCarrierStampBlock(db, companyId, {
+    owner: linked.owner,
+    repo: linked.repo,
+    number: linked.number,
+    headSha: options.expectedHeadOid ?? null,
+    headRef: linked.headRefName ?? null,
+  }, issueId);
+  if (childBlock) return { kind: "skipped", message: childBlock };
 
   const pr = linkedPRs[0]!;
 
@@ -6473,6 +7126,12 @@ export async function armMergeOnApproval(
         message: `armed: Auto-merge enabled for ${pr.displayName}`,
       };
     }
+    if (result.mayHaveApplied) {
+      return {
+        kind: "failed",
+        message: `failed:arm-unconfirmed: ${pr.displayName} — an enable attempt may have applied (${result.error ?? "unknown"}); the take-back record is retained`,
+      };
+    }
     if (result.error?.startsWith("authority_changed:")) {
       return { kind: "skipped", message: `skipped:authority-changed: ${pr.displayName} — ${result.error.slice("authority_changed:".length).trim()}; nothing was armed` };
     }
@@ -6530,7 +7189,7 @@ export async function armMergeOnApproval(
       if (changedBeforeMerge) {
         return { kind: "skipped", message: `skipped:authority-changed: ${pr.displayName} — ${changedBeforeMerge}; no direct merge` };
       }
-      const mergeResult = await mergePullRequest(token, nodeId, mergeHead, defaultMergeMethod);
+      const mergeResult = await mergePullRequest(token, nodeId, mergeHead, defaultMergeMethod, { beforeAttempt: authorityChanged });
 
       if (mergeResult.success) {
         return {
