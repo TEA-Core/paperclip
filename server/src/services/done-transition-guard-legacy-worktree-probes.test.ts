@@ -132,6 +132,25 @@ describe("countIssueAttributableCommits (repository_delivery ahead-of-base signa
     });
   });
 
+  it("counts commits naming the issue in any normalized id form, but not a longer id (SUP-25717)", async () => {
+    const repo = plainRepo("repo");
+    git(repo, "branch", "base");
+    for (const [file, message] of [
+      ["b.txt", "per-run usage (sup9)"],
+      ["c.txt", "Sup_9 follow-up"],
+      ["d.txt", "chore: SUP-90 is another card"],
+      ["e.txt", "unrelated work"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-9")).toEqual({
+      aheadCount: 4,
+      attributableCount: 2,
+    });
+  });
+
   it("ignores inherited GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE that point at another repository", async () => {
     const repo = repoWithCommitsAhead();
     const other = plainRepo("other");

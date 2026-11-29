@@ -46,6 +46,7 @@ import {
   TIER2_RECORD_ONLY_FORM,
   DONE_TRANSITION_TIER_CONFLICT_CODE,
   GitHubAuthError,
+  textReferencesIssueIdentifier,
   type DoneTransitionOverride,
 } from "./done-transition-guard.js";
 import { logActivity } from "./activity-log.js";
@@ -4495,6 +4496,9 @@ describe("evaluateDoneTransitionGuard", () => {
         if (url.includes("/search/issues")) {
           return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: 200 });
         }
+        if (url.includes("/pulls?")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
         return new Response(JSON.stringify({}), { status: 404 });
       });
       const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
@@ -4734,6 +4738,117 @@ describe("evaluateDoneTransitionGuard", () => {
       expect(result.reason).toContain("merged PR");
       expect(result.reason).toContain("SUP-12345");
       expect(result.skipReason).toContain(`foreign_workspace_branch:${foreignBranch}:SUP-12345`);
+    });
+
+    describe("card-id attribution blind spots (SUP-25717)", () => {
+      // The measured shape: the PR merged minutes before the close, carries no
+      // textual card reference, and its work-product row is registered only
+      // after the close.
+      const mergedPull = { number: 1316, merged: true, merged_at: "2026-11-29T11:56:17Z" };
+      const routes = (pulls: unknown[], search: (url: string) => unknown = () => ({ total_count: 0, items: [] })) =>
+        ghFetchMock.mockImplementation(async (url: string) => {
+          if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+          if (url.includes("/pulls?")) return new Response(JSON.stringify(pulls), { status: 200 });
+          if (url.includes("/search/issues")) return new Response(JSON.stringify(search(url)), { status: 200 });
+          return new Response(JSON.stringify({}), { status: 404 });
+        });
+
+      it("attributes a branch named with the normalized card id to the card and accepts its merged PR", async () => {
+        const branch = "fm/paperclip-sup12345-per-run-usage";
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: branch })] });
+        mockGitProbe("5", "0", "");
+        routes([{ ...mergedPull, number: 1311 }]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.landingVerified).toBe(true);
+        expect(result.reason).toContain("has a merged PR");
+        expect(result.skipReason ?? "").not.toContain("foreign_workspace_branch");
+        expect(result.skipReason ?? "").not.toContain("no_repo_deliverable_clean_worktree");
+      });
+
+      it("does not assert no_repo_deliverable when the workspace branch's PR merged before its work product was registered", async () => {
+        const branch = "fm/paperclip-per-run-usage";
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: branch })] });
+        mockGitProbe("5", "0", "");
+        routes([mergedPull]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.reason).toContain("TEA-Core/paperclip#1316");
+        expect(result.reason).not.toContain("no repo deliverable is owed");
+        expect(result.skipReason).not.toContain("no_repo_deliverable_clean_worktree");
+        expect(result.skipReason).toContain("attribution_pending:branch_merged_pr:TEA-Core/paperclip#1316");
+        expect(result.skipReason).toContain("attribution_sources:");
+      });
+
+      it("does not assert no_repo_deliverable when the card has a registered PR work product the text probes cannot see", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+          issueWorkProducts: [{ status: "merged", metadata: { repository: "TEA-Core/paperclip", prNumber: 1316 } }],
+        });
+        mockGitProbe("5", "0", "");
+        routes([]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.skipReason).not.toContain("no_repo_deliverable_clean_worktree");
+        expect(result.skipReason).toContain("attribution_pending:pr_work_products:1");
+      });
+
+      it("names every attribution source it consulted when it does conclude no repo deliverable is owed", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", "");
+        routes([]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.skipReason).toContain("no_repo_deliverable_clean_worktree:SUP-12345");
+        expect(result.skipReason).toContain(
+          "attribution_sources:branch_name=0,commit_messages=0,merged_pr_text=0,linked_merged_prs=0,pr_work_products=0,branch_merged_pr=0",
+        );
+        expect(result.reason).toContain("Attribution sources consulted");
+      });
+
+      it("does not conclude no repo deliverable is owed when the branch merged-PR probe cannot be measured", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", "");
+        ghFetchMock.mockImplementation(async (url: string) => {
+          if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+          if (url.includes("/search/issues")) return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: 200 });
+          return new Response("upstream error", { status: 502 });
+        });
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.skipped).toBe(true);
+        expect(result.skipReason).not.toContain("no_repo_deliverable_clean_worktree");
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:branch_merged_pr");
+      });
+
+      it("attributes a merged PR whose title or body carries only the compact card id", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", "");
+        routes([], (url) =>
+          url.includes("sup12345")
+            ? { total_count: 2, items: [{ number: 7, title: "Per-run usage (sup12345)", body: null }, { number: 8, title: "sup123456 other card", body: "" }] }
+            : { total_count: 0, items: [] },
+        );
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.reason).toContain("1 merged PR references SUP-12345");
+      });
+
+      it.each([
+        ["SUP-12345", true],
+        ["sup-12345", true],
+        ["fm/paperclip-sup12345-per-run-usage", true],
+        ["sup_12345", true],
+        ["fix 12345 usage", true],
+        ["feat(SUP-12345): usage", true],
+        ["SUP-123456", false],
+        ["sup-1234", false],
+        ["xsup12345", false],
+        ["v12345", false],
+        ["112345", false],
+      ])("textReferencesIssueIdentifier(%j, SUP-12345) is %s", (text, expected) => {
+        expect(textReferencesIssueIdentifier(text, "SUP-12345")).toBe(expected);
+      });
     });
 
     describe("unmeasurable foreign-branch delivery probes", () => {

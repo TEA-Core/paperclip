@@ -940,12 +940,50 @@ async function resolveGitHubRefHeadSha(
 // Every caller fails closed on an unverified result (the probe could not run
 // safely or to completion).
 
+const ISSUE_IDENTIFIER_FORM = /^([A-Za-z][A-Za-z0-9]*)-([0-9]+)$/;
+
+/**
+ * SUP-25717: card-id attribution normalizes the identifier form. For `SUP-25491`
+ * the forms `SUP-25491`, `sup-25491`, `sup25491`, `sup_25491` and the bare
+ * `25491` all name the card, at alphanumeric boundaries, so `SUP-254910`,
+ * `xsup25491` and `v25491` do not. An identifier outside the PREFIX-NUMBER
+ * shape keeps the case-insensitive substring match.
+ */
+export function textReferencesIssueIdentifier(text: string, identifier: string): boolean {
+  const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
+  if (!form) return text.toLowerCase().includes(identifier.toLowerCase());
+  return new RegExp(`(?<![a-z0-9])(?:${form[1]}[-_]?)?${form[2]}(?![0-9])`, "i").test(text);
+}
+
+/** The `textReferencesIssueIdentifier` forms as `git rev-list` commit-message grep arguments. */
+function issueIdentifierCommitGrepArgs(identifier: string): string[] {
+  const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
+  if (!form) return ["--fixed-strings", "--grep", identifier];
+  return [
+    "--extended-regexp",
+    "--regexp-ignore-case",
+    "--grep",
+    `(^|[^A-Za-z0-9])(${form[1]}[-_]?)?${form[2]}([^0-9]|$)`,
+  ];
+}
+
+/**
+ * GitHub search terms covering the normalized identifier forms; the first is the
+ * exact identifier. GitHub tokenizes the looser terms, so callers must re-check
+ * each hit's own title and body with `textReferencesIssueIdentifier`.
+ */
+function issueIdentifierSearchTerms(identifier: string): string[] {
+  const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
+  const exact = `"${identifier}"`;
+  return form ? [exact, `${form[1]}${form[2]}`.toLowerCase(), form[2]!] : [exact];
+}
+
 /**
  * Count commits ahead of the remote base ref that are attributable to the given
- * issue identifier (subject or trailer match). Returns null when git could not
- * answer (missing worktree, git failure, unresolvable base ref) so callers can
- * fail open, and an unverified result, on which callers fail closed, when the
- * probe could not run safely or to completion.
+ * issue identifier (subject, body or trailer match in any normalized id form).
+ * Returns null when git could not answer (missing worktree, git failure,
+ * unresolvable base ref) so callers can fail open, and an unverified result, on
+ * which callers fail closed, when the probe could not run safely or to completion.
  */
 export async function countIssueAttributableCommits(
   worktreePath: string,
@@ -957,7 +995,7 @@ export async function countIssueAttributableCommits(
     const range = `${defaultRef}..HEAD`;
     const aheadRaw = await runHardenedGit(["-C", worktreePath, "rev-list", "--count", range], options);
     const attributableRaw = await runHardenedGit(
-      ["-C", worktreePath, "rev-list", "--fixed-strings", "--count", "--grep", identifier, range],
+      ["-C", worktreePath, "rev-list", ...issueIdentifierCommitGrepArgs(identifier), "--count", range],
       options,
     );
     const aheadCount = Number.parseInt(aheadRaw.trim(), 10);
@@ -1027,7 +1065,8 @@ function legacyProbeUnverifiedRefusal(
 }
 
 /**
- * Count merged PRs in the repo whose title or body references the issue identifier.
+ * Count merged PRs in the repo whose title or body references the issue identifier
+ * in any normalized id form (SUP-25717).
  *
  * This is the carrier-delivery discriminator: work is routinely landed on a shared
  * carrier branch (or a differently-named head) while the issue's own execution
@@ -1050,8 +1089,6 @@ async function githubMergedPrCountForIdentifier(
 ): Promise<number | null> {
   if (expectedHead !== undefined && (!expectedHead || !defaultRef)) return null;
   const apiBase = gitHubApiBase(hostname);
-  const query = `repo:${owner}/${repo} is:pr is:merged in:title,body "${identifier}"`;
-  const url = `${apiBase}/search/issues?q=${encodeURIComponent(query)}&per_page=${expectedHead === undefined ? 1 : 100}`;
   const headers: Record<string, string> = {
     accept: "application/vnd.github+json",
     "user-agent": "paperclip-done-transition-guard",
@@ -1060,25 +1097,43 @@ async function githubMergedPrCountForIdentifier(
   };
   const signal = AbortSignal.timeout(GITHUB_BASE_COMPARE_TIMEOUT_MS);
   try {
-    const response = await ghFetch(url, { headers, signal });
-    if (!response.ok) return null;
-    const body = await response.json().catch(() => null);
-    signal.throwIfAborted();
-    const total = (body as Record<string, unknown> | null)?.total_count;
-    if (expectedHead === undefined) return typeof total === "number" ? total : null;
-    if (!Array.isArray(body?.items)) return null;
-    for (const item of body.items) {
-      if (!Number.isSafeInteger(item?.number)) continue;
-      const response = await ghFetch(`${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${item.number}`, { headers, signal });
+    for (const [index, term] of issueIdentifierSearchTerms(identifier).entries()) {
+      const exact = index === 0;
+      const countOnly = exact && expectedHead === undefined;
+      const query = `repo:${owner}/${repo} is:pr is:merged in:title,body ${term}`;
+      const url = `${apiBase}/search/issues?q=${encodeURIComponent(query)}&per_page=${countOnly ? 1 : 100}`;
+      const response = await ghFetch(url, { headers, signal });
       if (!response.ok) return null;
-      const pr = await response.json();
+      const body = await response.json().catch(() => null);
       signal.throwIfAborted();
-      if (!pr?.merged || !pr.head?.sha || pr.base?.ref !== defaultRef?.replace(/^origin\//, "")) continue;
-      // The carrier may have a different branch and may have been squash-merged.
-      // Its pre-merge head must contain the checked delivery, not just its identifier.
-      const ahead = await githubCompareAheadBy(hostname, owner, repo, pr.head.sha, expectedHead!, token, signal);
-      signal.throwIfAborted();
-      if (ahead === 0) return 1;
+      if (countOnly) {
+        const total = (body as Record<string, unknown> | null)?.total_count;
+        if (typeof total !== "number") return null;
+        if (total > 0) return total;
+        continue;
+      }
+      if (!Array.isArray(body?.items)) return null;
+      const items: Array<Record<string, unknown> | null> = exact
+        ? body.items
+        : body.items.filter((item: Record<string, unknown> | null) =>
+          textReferencesIssueIdentifier(`${item?.title ?? ""}\n${item?.body ?? ""}`, identifier));
+      if (expectedHead === undefined) {
+        if (items.length > 0) return items.length;
+        continue;
+      }
+      for (const item of items) {
+        if (!Number.isSafeInteger(item?.number)) continue;
+        const response = await ghFetch(`${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${item!.number}`, { headers, signal });
+        if (!response.ok) return null;
+        const pr = await response.json();
+        signal.throwIfAborted();
+        if (!pr?.merged || !pr.head?.sha || pr.base?.ref !== defaultRef?.replace(/^origin\//, "")) continue;
+        // The carrier may have a different branch and may have been squash-merged.
+        // Its pre-merge head must contain the checked delivery, not just its identifier.
+        const ahead = await githubCompareAheadBy(hostname, owner, repo, pr.head.sha, expectedHead!, token, signal);
+        signal.throwIfAborted();
+        if (ahead === 0) return 1;
+      }
     }
     return 0;
   } catch {
@@ -2069,6 +2124,33 @@ async function readPullRequestWorkProductLinks(
           : "unknown";
     return { kind, pr };
   });
+}
+
+const NON_DELIVERING_WORK_PRODUCT_STATUSES = new Set(["closed", "failed", "archived"]);
+
+/**
+ * SUP-25717: the card's registered pull-request work products that still name a
+ * delivery (any status but closed, failed or archived). Null when the read fails.
+ */
+async function countDeliveringPullRequestWorkProducts(
+  db: Db,
+  issue: { id: string; companyId: string },
+): Promise<number | null> {
+  try {
+    const rows = await db
+      .select({ status: issueWorkProducts.status })
+      .from(issueWorkProducts)
+      .where(
+        and(
+          eq(issueWorkProducts.companyId, issue.companyId),
+          eq(issueWorkProducts.issueId, issue.id),
+          eq(issueWorkProducts.type, "pull_request"),
+        ),
+      );
+    return rows.filter((row) => !NON_DELIVERING_WORK_PRODUCT_STATUSES.has(row.status)).length;
+  } catch {
+    return null;
+  }
 }
 
 async function proveLandingDelegated(
@@ -7718,8 +7800,10 @@ async function evaluateDoneTransitionGuardCore(
   }
 
   const identifier = issue.identifier;
+  // SUP-25717: the branch name matches the identifier in any normalized form
+  // (`fm/paperclip-sup25491-...` names SUP-25491).
   const branchReferencesIdentifier =
-    identifier !== null && branch.toLowerCase().includes(identifier.toLowerCase());
+    identifier !== null && textReferencesIssueIdentifier(branch, identifier);
 
   // SUP-13337: when the workspace branch does not reference the issue identifier, it
   // may belong to a different issue (shared/inherited worktrees, merge-X cards,
@@ -7945,14 +8029,81 @@ async function evaluateDoneTransitionGuardCore(
       );
     }
     if (!uncommitted) {
+      // SUP-25717: the text probes above miss a PR that names no card id, and
+      // its work-product row is often registered only after the close. Before
+      // concluding that nothing is owed, consult the registered work products,
+      // the linked merged PRs and the merged PRs from this branch, and name
+      // every source in the note.
+      const linkedMergedPrs = resolvedPrs.filter((pr) => pr.merged === true).length;
+      const workProducts = await countDeliveringPullRequestWorkProducts(db, issue);
+      let branchProbe: BranchMergedPrProbe | null = null;
+      try {
+        branchProbe = await githubBranchHasMergedPr(parsed.hostname, parsed.owner, parsed.repo, branch, token);
+      } catch { /* An unmeasured probe is not evidence that nothing merged. */ }
+      const sourcesToken =
+        `attribution_sources:branch_name=0,commit_messages=${attributableCount},merged_pr_text=${mergedPrCount},` +
+        `linked_merged_prs=${linkedMergedPrs},pr_work_products=${workProducts ?? "unmeasured"},` +
+        `branch_merged_pr=${branchProbe === null ? "unmeasured" : branchProbe.hasMergedPr ? 1 : 0}`;
+      const sourcesText =
+        "Attribution sources consulted: branch name, commit messages and merged-PR titles/bodies " +
+        "(normalized card id), linked PR mentions, registered PR work products, and merged PRs from the branch.";
+      const branchPr = branchProbe?.hasMergedPr
+        ? `${parsed.owner}/${parsed.repo}${branchProbe.mergedPrNumber !== null ? `#${branchProbe.mergedPrNumber}` : ""}`
+        : null;
+      const pendingTokens: string[] = [];
+      const pendingText: string[] = [];
+      if (branchPr !== null) {
+        pendingTokens.push(`branch_merged_pr:${branchPr}`);
+        pendingText.push(`merged PR ${branchPr} from branch ${branch}`);
+      }
+      if (linkedMergedPrs > 0) {
+        pendingTokens.push(`linked_merged_prs:${linkedMergedPrs}`);
+        pendingText.push(`${linkedMergedPrs} linked merged PR${linkedMergedPrs === 1 ? "" : "s"}`);
+      }
+      if (workProducts !== null && workProducts > 0) {
+        pendingTokens.push(`pr_work_products:${workProducts}`);
+        pendingText.push(`${workProducts} registered PR work product${workProducts === 1 ? "" : "s"}`);
+      }
+      if (pendingTokens.length > 0) {
+        return {
+          allowed: true,
+          reason:
+            `Branch ${branch} does not reference ${identifier} and no commit or merged-PR text names it, ` +
+            `but a repository deliverable exists that is not yet attributed to ${identifier}: ${pendingText.join("; ")}. ` +
+            "Its attribution or work-product registration may still be pending, so this close is not " +
+            `treated as the no-repo-deliverable case. ${sourcesText}`,
+          aheadBy,
+          branch,
+          defaultRef: ctx.defaultRef,
+          owner: parsed.owner,
+          repo: parsed.repo,
+          skipped: false,
+          skipReason: appendSkipReason(
+            appendSkipReason(foreignToken, `attribution_pending:${pendingTokens.join(",")}`),
+            sourcesToken,
+          ),
+        };
+      }
+      if (branchProbe === null || workProducts === null) {
+        const unmeasured = branchProbe === null ? "branch_merged_pr" : "pr_work_products";
+        return fallback(
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
+            `and the ${unmeasured} attribution probe could not be measured; transition allowed. ${sourcesText}`,
+          true,
+          appendSkipReason(
+            appendSkipReason(foreignToken, `foreign_workspace_branch_probe_failed:${unmeasured}`),
+            sourcesToken,
+          ),
+        );
+      }
       return {
         allowed: true,
         reason:
           `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch); ` +
           `no commit on it is attributable to ${identifier}, no merged PR references ${identifier}, ` +
-          "and the issue's worktree is clean — no repo deliverable is owed. " +
+          "no merged or registered PR is linked to it, and the issue's worktree is clean — no repo deliverable is owed. " +
           "This is the sanctioned no-repo-deliverable close; the done-tier disposition " +
-          "records the outcome.",
+          `records the outcome. ${sourcesText}`,
         aheadBy,
         branch,
         defaultRef: ctx.defaultRef,
@@ -7960,8 +8111,8 @@ async function evaluateDoneTransitionGuardCore(
         repo: parsed.repo,
         skipped: false,
         skipReason: appendSkipReason(
-          foreignToken,
-          `no_repo_deliverable_clean_worktree:${identifier}`,
+          appendSkipReason(foreignToken, `no_repo_deliverable_clean_worktree:${identifier}`),
+          sourcesToken,
         ),
       };
     }
