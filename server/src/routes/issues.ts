@@ -473,6 +473,7 @@ import {
   applyIssueExecutionPolicyTransition,
   executionStateWithSameRequestSkips,
   skippedStageIdsFromExecutionState,
+  isPendingExecutionLadderUnresolvable,
   applyBoardStageDecision,
   approvingCurrentStageCompletesLadder,
   assertNoStageInsertedBehindPointer,
@@ -22066,6 +22067,19 @@ export function issueRoutes(
         return [];
       }
     };
+    // A pending ladder with a null or unknown stage pointer cannot name the
+    // stage that still needs a decision. Fail closed: a requested close is
+    // refused on the read row here, even when the transition would divert it,
+    // and again on the locked row below.
+    const closeRequested = requestedTransitionStatus === "done" && existing.status !== "done";
+    const unresolvableLadderConflict = () =>
+      conflict(
+        "The issue's execution state is pending on no stage of its execution policy, so no stage can be skipped or approved. Re-arm the execution policy before closing the issue.",
+        { code: "execution_ladder_unresolvable", issueId: existing.id },
+      );
+    if (closeRequested && isPendingExecutionLadderUnresolvable(previousExecutionPolicy, existing.executionState)) {
+      throw unresolvableLadderConflict();
+    }
     if (isDoneRequest && !missingApprovalStageGap) {
       const override: DoneTransitionOverride | null =
         req.body.doneTransitionOverride && typeof req.body.doneTransitionOverride === "object"
@@ -22198,6 +22212,16 @@ export function issueRoutes(
       const computedSkipClose = trustedSameRequestSkippedIds.length > 0;
       if (!stallLockRequired && !snapshotCompareRequired && !durableApprovalClose && !computedSkipClose) return;
       const locked = await svc.getByIdForUpdate(id, tx);
+      if (
+        (closeRequested || isDoneRequest) &&
+        locked &&
+        isPendingExecutionLadderUnresolvable(
+          normalizeIssueExecutionPolicy(locked.executionPolicy ?? null),
+          locked.executionState,
+        )
+      ) {
+        throw unresolvableLadderConflict();
+      }
       if (computedSkipClose && locked) {
         const rowMoved =
           !isDeepStrictEqual(locked.executionPolicy ?? null, existing.executionPolicy ?? null) ||

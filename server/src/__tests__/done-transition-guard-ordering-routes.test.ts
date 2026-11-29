@@ -3215,12 +3215,16 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       // The board seats an independent reviewer on the stage while the close
       // is in flight. The assignee and its run stay, so only the lock-time
       // revalidation can refuse the stale same-request skip.
-      currentActor = localBoard();
-      const armed = await request(app)
-        .patch(`/api/issues/${seeded.identifier}`)
-        .send({ executionPolicy: policy });
-      expect(armed.status, JSON.stringify(armed.body)).toBe(200);
-      releaseLock();
+      try {
+        currentActor = localBoard();
+        const armed = await request(app)
+          .patch(`/api/issues/${seeded.identifier}`)
+          .send({ executionPolicy: policy });
+        expect(armed.status, JSON.stringify(armed.body)).toBe(200);
+      } finally {
+        // An unexpected board response must not leave the close parked at the lock.
+        releaseLock();
+      }
       const res = await pendingClose;
       expect(res.status, JSON.stringify(res.body)).toBe(409);
       expect(res.body.code).toBe("execution_skip_close_conflict");
@@ -3237,6 +3241,69 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(stored?.assigneeAgentId).toBe(seeded.agentId);
       expect(JSON.stringify(stored?.executionPolicy)).toContain(reviewerId);
       expect(JSON.stringify(stored?.executionState ?? null)).not.toContain(seeded.stageId);
+      const decisions = await db
+        .select({ id: issueExecutionDecisions.id })
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, seeded.issueId));
+      expect(decisions).toHaveLength(0);
+    });
+
+    // A persisted ladder that is pending on no stage, or on a stage the policy
+    // no longer has, cannot say which stage still needs a decision. The done
+    // transition must refuse it instead of auto-skipping past an appended,
+    // never-approved approval stage.
+    it.each([
+      { label: "a null stage pointer", pointer: "null" as const, closer: "assignee" as const },
+      { label: "a null stage pointer", pointer: "null" as const, closer: "board" as const },
+      { label: "a pointer to a stage the policy does not have", pointer: "unknown" as const, closer: "assignee" as const },
+      { label: "a pointer to a stage the policy does not have", pointer: "unknown" as const, closer: "board" as const },
+    ])("refuses a done close on a pending ladder with $label ($closer close)", async ({ pointer, closer }) => {
+      const seeded = await seedReopenedSelfReviewCard(closer === "board" ? "LADB" : "LADA");
+      const reviewerId = await insertAgent(seeded.companyId, "IndependentApprover");
+      const approvalId = randomUUID();
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [
+          { id: seeded.stageId, type: "review", participants: [{ type: "agent", agentId: seeded.agentId }] },
+          { id: approvalId, type: "approval", participants: [{ type: "agent", agentId: reviewerId }] },
+        ],
+      });
+      if (!policy || policy.stages.length !== 2) throw new Error("expected a two-stage policy");
+      const unknownStageId = randomUUID();
+      await db.update(issues).set({
+        executionPolicy: policy as unknown as Record<string, unknown>,
+        executionState: {
+          status: "pending",
+          currentStageId: pointer === "null" ? null : unknownStageId,
+          currentStageIndex: pointer === "null" ? null : 0,
+          currentStageType: pointer === "null" ? null : "review",
+          currentParticipant: null,
+          returnAssignee: { type: "agent", agentId: seeded.agentId, userId: null },
+          completedStageIds: [],
+          skippedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      }).where(eq(issues.id, seeded.issueId));
+      currentActor = closer === "board"
+        ? localBoard()
+        : agentActor(seeded.companyId, seeded.agentId, seeded.runId);
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          comment: "Close on a ladder without a resolvable pending stage.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("execution_ladder_unresolvable");
+      const [stored] = await db
+        .select({ status: issues.status, executionState: issues.executionState })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored?.status).toBe("in_progress");
+      expect(stored?.executionState).toMatchObject({ status: "pending", completedStageIds: [] });
       const decisions = await db
         .select({ id: issueExecutionDecisions.id })
         .from(issueExecutionDecisions)

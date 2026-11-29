@@ -1581,6 +1581,22 @@ function mergeSkippedStageIds(
   return Array.from(new Set([...(previous?.skippedStageIds ?? []), ...(added ?? [])]));
 }
 
+/**
+ * A persisted ladder that is `pending` on no stage, or on a stage the policy
+ * does not have. Such a ladder cannot name the stage that still needs a
+ * decision, so a done transition must not run on it: a computed auto-skip
+ * could pass an unapproved stage. A state that does not parse is not covered.
+ */
+export function isPendingExecutionLadderUnresolvable(
+  policy: Pick<IssueExecutionPolicy, "stages"> | null,
+  executionState: unknown,
+): boolean {
+  const state = parseIssueExecutionState(executionState);
+  if (state?.status !== "pending") return false;
+  const pointer = state.currentStageId;
+  return !pointer || !(policy?.stages ?? []).some((stage) => stage.id === pointer);
+}
+
 /** String stage ids in a transition patch's `skippedStageIds`. Other shapes contribute none. */
 export function skippedStageIdsFromExecutionState(executionState: unknown): string[] {
   if (executionState == null || typeof executionState !== "object" || Array.isArray(executionState)) {
