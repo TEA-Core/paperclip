@@ -10,14 +10,31 @@
  *   `enforce` (holds queued runs while the gated running count is at the cap).
  *   An unknown value keeps the gate off. Shadow and enforce need
  *   `PAPERCLIP_ROUTER_RUNCAP_URL`; without it the gate stays off. The URL is
- *   logged only without credentials, query and fragment.
+ *   logged only as its origin: credentials, query and fragment are dropped and
+ *   the path (which may carry a token) is redacted.
  * - Poll: every 15 s with a 3 s timeout. Each poll reports the gated running
  *   count R to the router as query parameters on the same GET.
  * - Staleness: an observation older than 3 min is stale. A stale cap is held for
  *   10 min, then the gate uses the bounded consumer fallback (16). With no
  *   observation at all the gate also uses the fallback. Missing data never
  *   opens the gate fully.
- * - Fail-open: an exception inside the gate admits the start and logs.
+ * - Fail-open: an exception inside the gate admits the start and logs, except
+ *   that an unavailable count in enforce follows the count rule below.
+ * - Count timeout: one gated running count may take 2 s. A count that overruns
+ *   it, or fails, makes the count unavailable for that start, and the poll
+ *   reports no running count. Shadow then admits the start (fail-open, logged).
+ *   Enforce decides on the latest-started settled count if it started at most
+ *   30 s ago, plus every granted start whose reservation ended after it
+ *   started; with no such count it holds the start (fail-closed for that
+ *   start; the scheduler retries on its next pass). A count that settles after
+ *   its timeout still becomes the latest settled count unless a later-started
+ *   count already settled. A fresh count adds the same reservation ends, since
+ *   it may read before those runs are running. Until an overrunning count
+ *   settles, later admissions do not send another query to a stuck database.
+ *   A count still unsettled 3 count timeouts after it timed out (6 s, so 8 s
+ *   after it started) is abandoned, and the next admission or poll counts
+ *   afresh. The count-unavailable warning is spaced per agent like the hold
+ *   log.
  *
  * State is a process singleton: `heartbeatService(db)` is constructed many
  * times across routes and services, and they must share one poller and one
@@ -37,6 +54,12 @@ export const ROUTER_RUN_CAP_MODE_ENV = "PAPERCLIP_ROUTER_RUNCAP_MODE";
 export const ROUTER_RUN_CAP_URL_ENV = "PAPERCLIP_ROUTER_RUNCAP_URL";
 export const ROUTER_RUN_CAP_POLL_INTERVAL_MS = 15_000;
 export const ROUTER_RUN_CAP_FETCH_TIMEOUT_MS = 3_000;
+/** Bound on one gated running count; an overrunning count is unavailable to that admission. */
+export const ROUTER_RUN_CAP_COUNT_TIMEOUT_MS = 2_000;
+/** Count timeouts, measured from when a count timed out, after which it is abandoned and the gate counts afresh. */
+export const ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS = 3;
+/** Enforce decides on a settled count that started at most this long ago when a fresh count is unavailable. */
+export const ROUTER_RUN_CAP_RECENT_COUNT_MAX_AGE_MS = 30_000;
 /** An observation older than this is stale. */
 export const ROUTER_RUN_CAP_STALE_AFTER_MS = 3 * 60_000;
 /** How long a stale cap is held before the fallback applies. */
@@ -82,6 +105,36 @@ export interface RouterRunCapGate {
 }
 
 type GateLogger = Pick<typeof logger, "info" | "warn" | "error">;
+
+/** The gated running count timed out, or an earlier count that timed out has not settled yet. */
+class RouterRunCapCountUnavailableError extends Error {}
+
+const REDACTED = "[REDACTED]";
+
+/** The router base URL for logs: the origin only, since the path may carry a token. */
+function routerRunCapUrlForLog(baseUrl: string): string {
+  const url = new URL(baseUrl);
+  return url.pathname === "/" ? `${url.origin}/` : `${url.origin}/${REDACTED}`;
+}
+
+/**
+ * Returns `value` with every occurrence of the router base path replaced, so a
+ * token in the path never reaches a log through an error that echoes the
+ * request URL. Errors are copied with their message, stack, string own
+ * properties and cause chain redacted.
+ */
+function redactRouterPath(value: unknown, basePath: string | null, depth = 0): unknown {
+  if (basePath === null) return value;
+  const redact = (text: string) => text.split(basePath).join(`/${REDACTED}`);
+  if (typeof value === "string") return redact(value);
+  if (!(value instanceof Error)) return value;
+  const copy = new Error(redact(value.message)) as Error & Record<string, unknown>;
+  copy.name = value.name;
+  copy.stack = value.stack === undefined ? undefined : redact(value.stack);
+  for (const [key, field] of Object.entries(value)) copy[key] = typeof field === "string" ? redact(field) : field;
+  if (value.cause !== undefined) copy.cause = depth < 5 ? redactRouterPath(value.cause, basePath, depth + 1) : REDACTED;
+  return copy;
+}
 
 export function parseRouterRunCapMode(raw: string | undefined): { mode: RouterRunCapMode; invalid: boolean } {
   const value = raw?.trim().toLowerCase() ?? "";
@@ -172,6 +225,7 @@ export function createRouterRunCapGate(input: {
   log?: GateLogger;
   pollIntervalMs?: number;
   fetchTimeoutMs?: number;
+  countTimeoutMs?: number;
 }): RouterRunCapGate {
   const mode = input.mode;
   const fetchImpl = input.fetchImpl ?? fetch;
@@ -179,6 +233,9 @@ export function createRouterRunCapGate(input: {
   const log = input.log ?? logger;
   const pollIntervalMs = input.pollIntervalMs ?? ROUTER_RUN_CAP_POLL_INTERVAL_MS;
   const fetchTimeoutMs = input.fetchTimeoutMs ?? ROUTER_RUN_CAP_FETCH_TIMEOUT_MS;
+  const countTimeoutMs = input.countTimeoutMs ?? ROUTER_RUN_CAP_COUNT_TIMEOUT_MS;
+  // Redacted from poll-failure logs; a root path carries nothing to hide.
+  const basePath = new URL(input.baseUrl).pathname.replace(/\/+$/, "") || null;
 
   let last: RouterRunCapObservation | null = null;
   let reserved = 0;
@@ -186,8 +243,20 @@ export function createRouterRunCapGate(input: {
   let pollInFlight: Promise<void> | null = null;
   let timer: NodeJS.Timeout | null = null;
   const lastHoldLogAt = new Map<string, number>();
+  const lastSkipLogAt = new Map<string, number>();
   // Serialises count + reserve so two agents' claim loops cannot both take the last slot.
   let admissionTail: Promise<unknown> = Promise.resolve();
+  // A count that overran its timeout and has not settled yet.
+  let stalledCount: { settled: Promise<void>; sinceMs: number } | null = null;
+  // The latest-started settled count (also one that settled after its
+  // timeout), with the release total when it started. Enforce falls back on
+  // it when a fresh count is unavailable.
+  let latestCount: { running: number; seq: number; startedAtMs: number; releasedBefore: number } | null = null;
+  let countSeq = 0;
+  // Every granted start whose reservation has ended. The heartbeat ends a
+  // reservation only after its claims commit, so a count that started before
+  // a release may miss those runs, and one that started after it sees them.
+  let releasedTotal = 0;
 
   function ceiling(): RouterRunCapCeiling {
     const current = resolveRouterRunCapCeiling(last, now());
@@ -202,10 +271,79 @@ export function createRouterRunCapGate(input: {
     return current;
   }
 
+  /**
+   * The gated running count, bounded by `countTimeoutMs`, with the release
+   * total when it started. An overrunning count is left to settle in the
+   * background; until it does, later calls fail at once instead of stacking
+   * another query on a stuck database, until the stall expires and a fresh
+   * count is tried.
+   */
+  async function countGatedRunningBounded(): Promise<{ running: number; releasedBefore: number }> {
+    if (stalledCount) {
+      if (now() - stalledCount.sinceMs < countTimeoutMs * ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS) {
+        throw new RouterRunCapCountUnavailableError("an earlier running count has not finished");
+      }
+      stalledCount = null;
+    }
+    const seq = ++countSeq;
+    const startedAtMs = now();
+    const releasedBefore = releasedTotal;
+    const count = input.countGatedRunning();
+    // Record every settled result, also one that lands after the timeout, so it
+    // feeds later decisions; a result never replaces one from a later-started count.
+    count.then(
+      (running) => {
+        if (!latestCount || seq > latestCount.seq) latestCount = { running, seq, startedAtMs, releasedBefore };
+      },
+      () => {},
+    );
+    let timeout: NodeJS.Timeout | undefined;
+    // Executor form: the server tsconfig lib predates Promise.withResolvers.
+    const timedOut = new Promise<never>((_resolve, reject) => {
+      timeout = setTimeout(() => {
+        const settled: Promise<void> = count.then(
+          () => {},
+          () => {},
+        ).then(() => {
+          if (stalledCount?.settled === settled) stalledCount = null;
+        });
+        stalledCount = { settled, sinceMs: now() };
+        reject(new RouterRunCapCountUnavailableError(`running count did not finish within ${countTimeoutMs} ms`));
+      }, countTimeoutMs);
+      timeout.unref?.();
+    });
+    try {
+      return { running: await Promise.race([count, timedOut]), releasedBefore };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /**
+   * A count plus every grant whose reservation ended after the count started:
+   * those runs may be missing from the count. Grants still reserved are in
+   * `reserved`. A run the count already saw is counted twice, which errs
+   * toward holding.
+   */
+  function runningSince(count: { running: number; releasedBefore: number }): number {
+    return count.running + (releasedTotal - count.releasedBefore);
+  }
+
+  /**
+   * Running estimate from the latest-started settled count when it started at
+   * most `ROUTER_RUN_CAP_RECENT_COUNT_MAX_AGE_MS` ago. Null with no recent count.
+   */
+  function recentRunningEstimate(): { running: number; countAgeMs: number } | null {
+    if (!latestCount) return null;
+    const countAgeMs = now() - latestCount.startedAtMs;
+    if (countAgeMs > ROUTER_RUN_CAP_RECENT_COUNT_MAX_AGE_MS) return null;
+    return { running: runningSince(latestCount), countAgeMs };
+  }
+
   async function poll() {
     let running: number | null = null;
     try {
-      running = await input.countGatedRunning();
+      running = (await countGatedRunningBounded()).running;
     } catch (err) {
       log.warn({ err, mode }, "router run cap gate: could not count gated running runs; polling without a report");
     }
@@ -227,7 +365,7 @@ export function createRouterRunCapGate(input: {
         log.warn({ mode }, "router run cap gate: router marked its snapshot stale; keeping the last cap");
       }
     } catch (err) {
-      log.warn({ err, mode }, "router run cap gate: poll failed; keeping the last cap");
+      log.warn({ err: redactRouterPath(err, basePath), mode }, "router run cap gate: poll failed; keeping the last cap");
     }
     ceiling();
   }
@@ -241,22 +379,53 @@ export function createRouterRunCapGate(input: {
     return pollInFlight;
   }
 
-  function logHold(fields: Record<string, unknown>, agentId: string, message: string) {
+  /** True at most once per agent per `ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS` for the given log. */
+  function shouldLog(lastLogAt: Map<string, number>, agentId: string): boolean {
     const at = now();
-    const previous = lastHoldLogAt.get(agentId);
-    if (previous !== undefined && at - previous < ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS) return;
-    lastHoldLogAt.set(agentId, at);
-    log.info(fields, message);
+    const previous = lastLogAt.get(agentId);
+    if (previous !== undefined && at - previous < ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS) return false;
+    lastLogAt.set(agentId, at);
+    return true;
+  }
+
+  function logHold(fields: Record<string, unknown>, agentId: string, message: string) {
+    if (shouldLog(lastHoldLogAt, agentId)) log.info(fields, message);
   }
 
   async function reserve(agentId: string, companyId: string, requested: number): Promise<RouterRunCapAdmission> {
-    const running = await input.countGatedRunning();
+    let running: number;
+    let countBasis: "fresh" | "recent" = "fresh";
+    try {
+      running = runningSince(await countGatedRunningBounded());
+    } catch (err) {
+      // Shadow never holds: `admit` fails it open.
+      if (mode !== "enforce") throw err;
+      const detail = err instanceof RouterRunCapCountUnavailableError ? { reason: err.message } : { err };
+      const recent = recentRunningEstimate();
+      if (!recent) {
+        if (shouldLog(lastSkipLogAt, agentId)) {
+          log.warn(
+            { mode, agentId, companyId, requested, ...detail },
+            "router run cap gate: running count unavailable and no recent count; holding queued runs",
+          );
+        }
+        return { granted: 0, release: () => {} };
+      }
+      if (shouldLog(lastSkipLogAt, agentId)) {
+        log.warn(
+          { mode, agentId, companyId, requested, estimatedRunning: recent.running, countAgeMs: recent.countAgeMs, ...detail },
+          "router run cap gate: running count unavailable; deciding on a recent count",
+        );
+      }
+      running = recent.running;
+      countBasis = "recent";
+    }
     const current = ceiling();
     const room = Math.max(0, current.cap - running - reserved);
     const allowed = Math.min(requested, room);
     if (allowed < requested) {
       const fields = {
-        mode, agentId, companyId, requested, allowed, running, reserved,
+        mode, agentId, companyId, requested, allowed, running, countBasis, reserved,
         cap: current.cap, capState: current.state, capReason: current.reason,
       };
       if (mode === "enforce") logHold(fields, agentId, "router run cap gate: holding queued runs at the cap");
@@ -271,6 +440,7 @@ export function createRouterRunCapGate(input: {
         if (released) return;
         released = true;
         reserved -= granted;
+        releasedTotal += granted;
       },
     };
   }
@@ -283,7 +453,16 @@ export function createRouterRunCapGate(input: {
     try {
       return await result;
     } catch (err) {
-      log.warn({ err, mode, agentId, companyId }, "router run cap gate failed; admitting the start (fail-open)");
+      if (err instanceof RouterRunCapCountUnavailableError) {
+        if (shouldLog(lastSkipLogAt, agentId)) {
+          log.warn(
+            { mode, agentId, companyId, requested, reason: err.message },
+            "router run cap gate: running count unavailable; skipping the gate and admitting the start (fail-open)",
+          );
+        }
+      } else {
+        log.warn({ err, mode, agentId, companyId }, "router run cap gate failed; admitting the start (fail-open)");
+      }
       return passThrough;
     }
   }
@@ -382,6 +561,6 @@ export function startRouterRunCapGate(
     log,
   });
   processGate.start();
-  log.info({ mode, routerUrl: baseUrl.url }, "router run cap gate started");
+  log.info({ mode, routerUrl: routerRunCapUrlForLog(baseUrl.url) }, "router run cap gate started");
   return processGate;
 }
