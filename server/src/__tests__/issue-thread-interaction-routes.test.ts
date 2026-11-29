@@ -4031,6 +4031,7 @@ describe("issue thread interaction routes", () => {
       expect(mockInteractionService.acceptInteraction.mock.calls[0]?.[4]).toEqual({
         closeIssueOnAccept: true,
         closeOnAcceptGuardSnapshot: "guard-snapshot",
+        closeOnAcceptFinalizeLandingDebt: expect.any(Function),
       });
       expect(mockLogActivity).toHaveBeenCalledWith(
         expect.anything(),
@@ -4238,6 +4239,7 @@ describe("issue thread interaction routes", () => {
           ALLOWLISTED_INTERACTION_ID,
           { userId: "local-board", boardApiKeyId: null },
           "guard-snapshot",
+          expect.any(Function),
         );
         expect(mockInteractionService.acceptInteraction).not.toHaveBeenCalled();
         expect(mockIssueService.update).not.toHaveBeenCalled();

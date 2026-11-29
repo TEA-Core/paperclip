@@ -42,7 +42,9 @@ import { issueService } from "../services/issues.js";
 import {
   issueThreadInteractionService,
   readCloseOnAcceptGuardSnapshot,
+  type CloseOnAcceptFinalizeLandingDebt,
 } from "../services/issue-thread-interactions.js";
+import { evaluateDoneTransitionGuard, prepareLandingDebtClose } from "../services/done-transition-guard.js";
 import { agentService } from "../services/agents.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -6097,6 +6099,17 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
           resourceId: maintainerAgentId,
           defaultsJson: {},
         });
+        // The canonical Wiki Maintainer is the live agent that carries the
+        // plugin-managed metadata marker, not only the resource row.
+        await db.update(agents).set({
+          metadata: {
+            paperclipManagedResource: {
+              pluginKey: "paperclipai.plugin-llm-wiki",
+              resourceKind: "agent",
+              resourceKey: "wiki-maintainer",
+            },
+          },
+        }).where(eq(agents.id, maintainerAgentId));
       }
       if (card.reportDocument ?? true) {
         const documentId = randomUUID();
@@ -6181,6 +6194,24 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       );
     }
 
+    // The route's done-transition preflight returns this finalize: the guard
+    // runs on the stored row as the board closer of a decision-carrying close,
+    // and the debt read here is checked again on the closed row.
+    async function landingDebtFinalize(issueId: string): Promise<CloseOnAcceptFinalizeLandingDebt> {
+      const issue = await readIssueRow(issueId);
+      const debt = await prepareLandingDebtClose(db, issue);
+      const guardResult = await evaluateDoneTransitionGuard(
+        db,
+        issue,
+        null,
+        true,
+        issue.deliveryRequirement,
+        debt.owed,
+        { acceptBoardLandingProof: true },
+      );
+      return (tx, closed) => debt.finalize(tx, closed, guardResult);
+    }
+
     async function closeOptions(seeded: { companyId: string; issueId: string }) {
       return {
         closeIssueOnAccept: true as const,
@@ -6188,7 +6219,20 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
           id: seeded.issueId,
           companyId: seeded.companyId,
         }),
+        closeOnAcceptFinalizeLandingDebt: await landingDebtFinalize(seeded.issueId),
       };
+    }
+
+    async function recordLandingDebt(seeded: { companyId: string; issueId: string }) {
+      await db.insert(activityLog).values({
+        companyId: seeded.companyId,
+        actorType: "system",
+        actorId: "repository-landing-debt",
+        action: "issue.repository_landing_debt",
+        entityType: "issue",
+        entityId: seeded.issueId,
+        details: { landingCheckOwed: true, landingDebtDisposition: "outstanding" },
+      });
     }
 
     async function readIssueRow(issueId: string) {
@@ -6306,6 +6350,56 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       expect(await readInteractionRow(created.id)).toEqual(interactionBefore);
       expect(interactionBefore.status).toBe("pending");
       expect(await db.select().from(issueExecutionDecisions)).toEqual([]);
+    });
+
+    // Every other done door runs the landing-debt finalize on the closed row.
+    // Close-on-accept runs it too, so a card that owes a repository landing
+    // never closes on an accept.
+    it.each([
+      { label: "the debt was owed when the preflight ran", debtBeforePreflight: true },
+      { label: "the debt was recorded after the preflight", debtBeforePreflight: false },
+    ])("does not close a card with repository landing debt when $label", async ({ debtBeforePreflight }) => {
+      const seeded = await seedPublicationIssue();
+      const created = await createPublicationConfirmation(seeded);
+      if (debtBeforePreflight) await recordLandingDebt(seeded);
+      const options = await closeOptions(seeded);
+      if (!debtBeforePreflight) await recordLandingDebt(seeded);
+      const issueBefore = await readIssueRow(seeded.issueId);
+      const interactionBefore = await readInteractionRow(created.id);
+
+      await expect(interactionsSvc.acceptInteraction(
+        { id: seeded.issueId, companyId: seeded.companyId, projectId: null, goalId: null },
+        created.id,
+        {},
+        { userId: REVIEWER_ID },
+        options,
+      )).rejects.toMatchObject({ status: 409, details: { code: "done_transition_missing_delivery" } });
+
+      expect(await readIssueRow(seeded.issueId)).toEqual(issueBefore);
+      expect(issueBefore.status).toBe("in_review");
+      expect(await readInteractionRow(created.id)).toEqual(interactionBefore);
+      expect(interactionBefore.status).toBe("pending");
+      expect(await db.select().from(issueExecutionDecisions)).toEqual([]);
+    });
+
+    it("refuses a close-on-accept that carries no landing-debt finalize", async () => {
+      const seeded = await seedPublicationIssue();
+      const created = await createPublicationConfirmation(seeded);
+      const { closeOnAcceptFinalizeLandingDebt: _finalize, ...options } = await closeOptions(seeded);
+
+      await expect(interactionsSvc.acceptInteraction(
+        { id: seeded.issueId, companyId: seeded.companyId, projectId: null, goalId: null },
+        created.id,
+        {},
+        { userId: REVIEWER_ID },
+        options,
+      )).rejects.toMatchObject({
+        status: 409,
+        details: { code: "close_on_accept_refused", reason: "landing_debt_finalize_missing" },
+      });
+
+      expect((await readIssueRow(seeded.issueId)).status).toBe("in_review");
+      expect((await readInteractionRow(created.id)).status).toBe("pending");
     });
 
     // RA B2-ii: a stage decision only for the pending FINAL review stage whose
@@ -6690,6 +6784,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         ALLOWLISTED_INTERACTION_ID,
         { userId: REVIEWER_ID },
         await readCloseOnAcceptGuardSnapshot(db, issue),
+        await landingDebtFinalize(issue.id),
       );
 
       expect(first.outcome).toBe("applied");
@@ -6716,6 +6811,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         ALLOWLISTED_INTERACTION_ID,
         { userId: REVIEWER_ID },
         await readCloseOnAcceptGuardSnapshot(db, issue),
+        await landingDebtFinalize(issue.id),
       );
 
       expect(second).toEqual({ outcome: "already_applied" });
@@ -6764,6 +6860,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         ALLOWLISTED_INTERACTION_ID,
         { userId: userId ?? REVIEWER_ID },
         await readCloseOnAcceptGuardSnapshot(db, issue),
+        await landingDebtFinalize(issue.id),
       )).rejects.toMatchObject(refusal);
 
       expect(await readIssueRow(ALLOWLISTED_ISSUE_ID)).toEqual(issueBefore);

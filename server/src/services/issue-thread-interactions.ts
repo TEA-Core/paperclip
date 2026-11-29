@@ -230,6 +230,10 @@ type InteractionResolutionMutationOptions = {
    * done-transition preflight. Re-read under the issue lock; a change refuses
    * the accept so the guard never approves a state that is no longer stored. */
   closeOnAcceptGuardSnapshot?: string;
+  /** The landing-debt finalize of the route's done-transition preflight. The
+   * close runs it on the closed row in the acceptance transaction, as every
+   * other done door does; a close-on-accept without it refuses. */
+  closeOnAcceptFinalizeLandingDebt?: CloseOnAcceptFinalizeLandingDebt;
 };
 
 const GITHUB_PULL_REQUEST_URL_PATTERN =
@@ -1089,6 +1093,16 @@ export type CloseOnAcceptResult = {
   decision: CloseOnAcceptDecision | null;
 };
 
+/**
+ * The landing-debt finalize that the done-transition preflight returns. The
+ * close runs it on the row its terminal write returned, inside the same
+ * transaction, so outstanding repository landing debt refuses the close.
+ */
+export type CloseOnAcceptFinalizeLandingDebt = (
+  tx: Db,
+  closed: typeof issues.$inferSelect,
+) => Promise<void>;
+
 function closeOnAcceptStageRefusedError(reason: string, message: string) {
   return unprocessable(message, { code: "close_on_accept_stage_refused", reason });
 }
@@ -1263,7 +1277,17 @@ async function closeIssueForAcceptedConfirmation(args: {
     activityPublications: ActivityPublication[];
     postCommitActions: IssuePostCommitAction[];
   };
+  // Required on every call. A missing finalize refuses the close, so no
+  // close-on-accept skips the landing-debt check.
+  finalizeLandingDebt: CloseOnAcceptFinalizeLandingDebt | undefined;
 }): Promise<CloseOnAcceptResult> {
+  const finalizeLandingDebt = args.finalizeLandingDebt;
+  if (!finalizeLandingDebt) {
+    throw closeOnAcceptRefusedError(
+      "landing_debt_finalize_missing",
+      "The close has no landing-debt check; retry the acceptance",
+    );
+  }
   const issueSvc = issueService(args.db);
   const locked = await issueSvc.getByIdForUpdate(args.issueId, args.tx);
   if (!locked || locked.companyId !== args.companyId) throw notFound("Issue not found");
@@ -1323,6 +1347,7 @@ async function closeIssueForAcceptedConfirmation(args: {
     if (!closed || closed.status !== "done") {
       throw closeOnAcceptRefusedError("done_transition_refused", "The execution stage decision did not close the issue");
     }
+    await finalizeLandingDebt(args.tx, closed);
     return {
       issue: closed,
       previous: locked,
@@ -1349,6 +1374,7 @@ async function closeIssueForAcceptedConfirmation(args: {
   if (!closed || closed.status !== "done") {
     throw closeOnAcceptRefusedError("done_transition_refused", "The done transition did not close the issue");
   }
+  await finalizeLandingDebt(args.tx, closed);
   return { issue: closed, previous: locked, decision: null };
 }
 
@@ -2994,6 +3020,7 @@ export function issueThreadInteractionService(
             activityPublications: postCommitActivityPublications,
             postCommitActions,
           },
+          finalizeLandingDebt: args.mutationOptions?.closeOnAcceptFinalizeLandingDebt,
         });
         continuationIssue = {
           id: closeOnAccept.issue.id,
@@ -4672,6 +4699,7 @@ export function issueThreadInteractionService(
       interactionId: string,
       actor: { userId: string; boardApiKeyId?: string | null },
       guardSnapshot?: string,
+      finalizeLandingDebt?: CloseOnAcceptFinalizeLandingDebt,
     ): Promise<
       | { outcome: "already_applied" }
       | { outcome: "applied"; closeOnAccept: CloseOnAcceptResult }
@@ -4744,6 +4772,7 @@ export function issueThreadInteractionService(
             createdByUserId: row.createdByUserId ?? null,
           },
           deferredPostCommit: { activityPublications, postCommitActions },
+          finalizeLandingDebt,
         });
         await logActivityInTransaction(
           txDb,

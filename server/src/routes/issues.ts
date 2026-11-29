@@ -26356,6 +26356,7 @@ export function issueRoutes(
         (await closeOnAcceptCardBindingIneligibleReason(db, issue, current)) === null;
       let closeOnAcceptGuardSnapshot: string | undefined;
       let recordCloseOnAcceptGuardDisposition: (() => void) | undefined;
+      let closeOnAcceptFinalizeLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
       if (closeIssueOnAccept) {
         // Snapshot first, then let the guard read a fresh row: any change after
         // the snapshot refuses under the lock instead of being baked into it.
@@ -26375,6 +26376,7 @@ export function issueRoutes(
             return;
           }
           recordCloseOnAcceptGuardDisposition = closeOutcome.recordGuardSkipDisposition;
+          closeOnAcceptFinalizeLandingDebt = closeOutcome.finalizeLandingDebt;
         }
       }
       const acceptActor = {
@@ -26459,7 +26461,12 @@ export function issueRoutes(
             } : {}),
           })
         : closeIssueOnAccept
-          ? await interactionSvc.acceptInteraction(...acceptArgs, { closeIssueOnAccept: true, closeOnAcceptGuardSnapshot })
+          ? await interactionSvc.acceptInteraction(...acceptArgs, {
+              closeIssueOnAccept: true,
+              closeOnAcceptGuardSnapshot,
+              // The close runs the same landing-debt finalize as every other done door.
+              closeOnAcceptFinalizeLandingDebt,
+            })
           : await interactionSvc.acceptInteraction(...acceptArgs);
       for (const publication of deferredPostCommit.activityPublications) publishActivity(publication);
       await flushIssuePostCommitActions(deferredPostCommit.postCommitActions);
@@ -26819,6 +26826,7 @@ export function issueRoutes(
         interactionId,
         { userId, boardApiKeyId: getActorInfo(req).boardApiKeyId },
         guardSnapshot,
+        closeOutcome.finalizeLandingDebt,
       );
       if (reconciled.outcome === "applied") {
         closeOutcome.recordGuardSkipDisposition?.();
