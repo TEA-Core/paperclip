@@ -18189,10 +18189,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           }
         }
 
-        if (
-          (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) && issueId &&
-          !isNonAssigneeWorkspaceBusyRetry(retryReason, contextSnapshot)
-        ) {
+        // Upstream subscription-wait retries keep the task claim: the assignee's
+        // successor must hold the execution lock the cancelled run held.
+        const handsLockToAiConnectionRetry =
+          (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) && !!issueId &&
+          !isNonAssigneeWorkspaceBusyRetry(retryReason, contextSnapshot);
+        if (handsLockToAiConnectionRetry) {
           // The issue row is locked above. Recheck after the preflight gate so
           // cancellation or recovery cannot leave a successor without its lock.
           const [lockedIssue] = await tx.select({ executionRunId: issues.executionRunId })
@@ -18406,8 +18408,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             .update(issues)
             .set({
               // Upstream #14987: an explicit-continuation retry keeps the task claim by
-              // handing it to the scheduled run. Every other retry claims on promotion.
-              ...(contextSnapshot.explicitUserContinuation
+              // handing it to the scheduled run, as does an assignee's subscription-wait
+              // retry. Every other retry claims on promotion.
+              ...(contextSnapshot.explicitUserContinuation || handsLockToAiConnectionRetry
                 ? {
                     executionRunId: scheduledRun.id,
                     executionAgentNameKey: normalizeAgentNameKey(agent.name),
