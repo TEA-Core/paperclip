@@ -185,6 +185,31 @@ describe("countIssueAttributableCommits (repository_delivery ahead-of-base signa
     });
   });
 
+  it("counts a card id only between identifier boundaries on both sides (SUP-25717)", async () => {
+    const repo = plainRepo("repo");
+    git(repo, "branch", "base");
+    for (const [file, message] of [
+      ["b.txt", "bump v2.25491"],
+      ["c.txt", "see /25491/ for details"],
+      ["d.txt", "follow https://github.com/o/r/pull/25491/files"],
+      ["e.txt", "SUP-25491x is another card"],
+      ["f.txt", "rename sup25491x"],
+      ["g.txt", "bump 125491"],
+      ["h.txt", "TSP-25491 is another card"],
+      ["i.txt", "closes #25491"],
+      ["j.txt", "lands SUP-25491."],
+      ["k.txt", "usage (25491)"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-25491")).toEqual({
+      aheadCount: 10,
+      attributableCount: 2,
+    });
+  });
+
   it("ignores inherited GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE that point at another repository", async () => {
     const repo = repoWithCommitsAhead();
     const other = plainRepo("other");

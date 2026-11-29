@@ -2656,7 +2656,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
     });
 
     it.each(["search", "detail", "compare"] as const)("refuses close when the carrier deadline expires during %s", async (stage) => {
-      const { issueId, executionWorkspaceId, defaultRef } = await seedIssue("CARRIERDEADLINE");
+      const { issueId, identifier, executionWorkspaceId, defaultRef } = await seedIssue("CARRIERDEADLINE");
       await db.update(executionWorkspaces).set({ branchName: "shared-carrier" })
         .where(eq(executionWorkspaces.id, executionWorkspaceId));
       board();
@@ -2681,7 +2681,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           });
         }
         return new Response(JSON.stringify(
-          search ? { total_count: 1, items: [{ number: 404 }] } :
+          search ? { total_count: 1, items: [{ number: 404, title: `Deliver ${identifier}` }] } :
             detail ? { merged: true, base: { ref: defaultRef }, head: { sha: carrierHead } } :
               url.includes("/compare/") ? { ahead_by: compare ? 0 : 1 } : [],
         ), { status: 200 });
@@ -2729,7 +2729,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         landing(1);
         mockGhFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
           url.includes("/compare/") ? { ahead_by: url.endsWith(`...${head}`) ? 0 : 1 } :
-            url.includes("/search/issues") ? { total_count: 1, items: [{ number: 404 }] } :
+            url.includes("/search/issues") ? { total_count: 1, items: [{ number: 404, title: `Deliver ${identifier}` }] } :
               url.endsWith("/pulls/404") ? { merged: true, base: { ref: "main" }, head: { sha: head } } : [],
         ), { status: 200 }));
         mockEvaluateDoneTransitionGuard.mockImplementation(async (...args) => {
@@ -2842,7 +2842,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         landing(1);
         mockGhFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
           url.includes("/compare/") ? { ahead_by: url.endsWith(`...${head}`) && landed ? 0 : 1 } :
-            url.includes("/search/issues") ? { total_count: 1, items: [{ number: 404 }] } :
+            url.includes("/search/issues") ? { total_count: 1, items: [{ number: 404, title: `Deliver ${identifier}` }] } :
               url.endsWith("/pulls/404") ? { merged: true, base: { ref: "main" }, head: { sha: landed ? head : base } } : [],
         ), { status: 200 }));
         expect((await patch(issueId, { status: "done" })).status).toBe(landed ? 200 : 409);

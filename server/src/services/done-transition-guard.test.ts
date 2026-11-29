@@ -4728,7 +4728,10 @@ describe("evaluateDoneTransitionGuard", () => {
           return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
         }
         if (url.includes("/search/issues")) {
-          return new Response(JSON.stringify({ total_count: 2, items: [] }), { status: 200 });
+          return new Response(JSON.stringify({
+            total_count: 2,
+            items: [{ number: 7, title: "Land SUP-12345", body: null }, { number: 8, title: "Follow-up", body: "Refs SUP-12345" }],
+          }), { status: 200 });
         }
         return new Response(JSON.stringify({}), { status: 404 });
       });
@@ -4854,12 +4857,21 @@ describe("evaluateDoneTransitionGuard", () => {
         ["SUP-25491", "SUP-25491", true],
         ["sup25491", "SUP-25491", true],
         ["fm/paperclip-sup25491-x", "SUP-25491", true],
-        ["fm/25491-per-run-usage", "SUP-25491", true],
+        ["fm/25491-per-run-usage", "SUP-25491", false],
+        ["SUP-25491.", "SUP-25491", true],
+        ["(25491)", "SUP-25491", true],
         ["landed 25491 usage", "SUP-25491", true],
         ["TSP-25491", "SUP-25491", false],
         ["tsp25491", "SUP-25491", false],
         ["fm/tsp-25491-x", "SUP-25491", false],
         ["#25491", "SUP-25491", false],
+        ["bump v2.25491", "SUP-25491", false],
+        ["see /25491/", "SUP-25491", false],
+        ["https://github.com/o/r/pull/25491/files", "SUP-25491", false],
+        ["SUP-25491x", "SUP-25491", false],
+        ["sup25491x", "SUP-25491", false],
+        ["25491x", "SUP-25491", false],
+        ["125491", "SUP-25491", false],
         ["SUP-42", "SUP-42", true],
         ["fm/sup42-fix", "SUP-42", true],
         ["v1.42", "SUP-42", false],
@@ -4890,6 +4902,25 @@ describe("evaluateDoneTransitionGuard", () => {
         const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
         expect(result.reason).toContain("no merged PR references SUP-12345");
         expect(result.skipReason).toContain("no_repo_deliverable_clean_worktree:SUP-12345");
+      });
+
+      it("still refuses a dirty worktree whose only merged-PR hits name the number inside another token", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", " M server/src/x.ts");
+        routes([], () => ({
+          total_count: 6,
+          items: [
+            { number: 7, title: "Bump v2.12345", body: null },
+            { number: 8, title: "Follow-up", body: "see https://github.com/o/r/pull/12345/files" },
+            { number: 9, title: "SUP-12345x other card", body: "" },
+            { number: 10, title: "rename 112345", body: "" },
+            { number: 11, title: "TSP-12345 other card", body: "" },
+            { number: 12, title: "see #12345", body: "" },
+          ],
+        }));
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
       });
     });
 
@@ -5344,7 +5375,10 @@ describe("evaluateDoneTransitionGuard", () => {
           return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
         }
         if (url.includes("/search/issues")) {
-          return new Response(JSON.stringify({ total_count: 2, items: [] }), { status: 200 });
+          return new Response(JSON.stringify({
+            total_count: 2,
+            items: [{ number: 7, title: "Land SUP-12345", body: null }, { number: 8, title: "Follow-up", body: "Refs SUP-12345" }],
+          }), { status: 200 });
         }
         return new Response(JSON.stringify({}), { status: 200 });
       });

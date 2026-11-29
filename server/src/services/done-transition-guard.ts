@@ -948,17 +948,19 @@ const BARE_ISSUE_NUMBER_MIN_DIGITS = 4;
  * SUP-25717: card-id attribution normalizes the identifier form. For `SUP-25491`
  * the forms `SUP-25491`, `sup-25491`, `sup25491` and `sup_25491` always name the
  * card. The bare `25491` names it only when the number has at least four digits
- * and is not preceded by `#` or by another letter prefix (`TSP-25491`,
- * `tsp25491`, `fix/issue-25491`). All forms stop at alphanumeric boundaries, so
- * `SUP-254910`, `xsup25491` and `v25491` do not match. An identifier outside the
- * PREFIX-NUMBER shape keeps the case-insensitive substring match.
+ * and is not preceded by `#`, `.`, `/` or another letter prefix (`TSP-25491`,
+ * `tsp25491`, `fix/issue-25491`, `v2.25491`, `/pull/25491/`). Every form needs
+ * an identifier boundary on both sides (no letter or digit before or after), so
+ * `SUP-254910`, `SUP-25491x`, `xsup25491`, `v25491` and `125491` do not match.
+ * An identifier outside the PREFIX-NUMBER shape keeps the case-insensitive
+ * substring match.
  */
 export function textReferencesIssueIdentifier(text: string, identifier: string): boolean {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   if (!form) return text.toLowerCase().includes(identifier.toLowerCase());
   const [, prefix, number] = form as unknown as [string, string, string];
-  const bare = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `|(?<![a-z][-_]|#)${number}` : "";
-  return new RegExp(`(?<![a-z0-9])(?:${prefix}[-_]?${number}${bare})(?![0-9])`, "i").test(text);
+  const bare = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `|(?<![a-z][-_]|[#./])${number}` : "";
+  return new RegExp(`(?<![a-z0-9])(?:${prefix}[-_]?${number}${bare})(?![a-z0-9])`, "i").test(text);
 }
 
 /** The `textReferencesIssueIdentifier` forms as `git rev-list` commit-message grep arguments. */
@@ -966,8 +968,8 @@ function issueIdentifierCommitGrepArgs(identifier: string): string[] {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   if (!form) return ["--fixed-strings", "--grep", identifier];
   const [, prefix, number] = form as unknown as [string, string, string];
-  const prefixed = `(^|[^A-Za-z0-9])${prefix}[-_]?${number}([^0-9]|$)`;
-  const bare = `(^|[^A-Za-z0-9#_-]|(^|[^A-Za-z])[-_])${number}([^0-9]|$)`;
+  const prefixed = `(^|[^A-Za-z0-9])${prefix}[-_]?${number}([^A-Za-z0-9]|$)`;
+  const bare = `(^|[^A-Za-z0-9#./_-]|(^|[^A-Za-z])[-_])${number}([^A-Za-z0-9]|$)`;
   return [
     "--extended-regexp",
     "--regexp-ignore-case",
@@ -978,8 +980,8 @@ function issueIdentifierCommitGrepArgs(identifier: string): string[] {
 
 /**
  * GitHub search terms covering the normalized identifier forms; the first is the
- * exact identifier. GitHub tokenizes the looser terms, so callers must re-check
- * each hit's own title and body with `textReferencesIssueIdentifier`.
+ * exact identifier. GitHub tokenizes every term, so callers must re-check each
+ * hit's own title and body with `textReferencesIssueIdentifier`.
  */
 function issueIdentifierSearchTerms(identifier: string): string[] {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
@@ -1111,26 +1113,18 @@ async function githubMergedPrCountForIdentifier(
   const signal = AbortSignal.timeout(GITHUB_BASE_COMPARE_TIMEOUT_MS);
   const checkedPrNumbers = new Set<number>();
   try {
-    for (const [index, term] of issueIdentifierSearchTerms(identifier).entries()) {
-      const exact = index === 0;
-      const countOnly = exact && expectedHead === undefined;
+    for (const term of issueIdentifierSearchTerms(identifier)) {
       const query = `repo:${owner}/${repo} is:pr is:merged in:title,body ${term}`;
-      const url = `${apiBase}/search/issues?q=${encodeURIComponent(query)}&per_page=${countOnly ? 1 : 100}`;
+      const url = `${apiBase}/search/issues?q=${encodeURIComponent(query)}&per_page=100`;
       const response = await ghFetch(url, { headers, signal });
       if (!response.ok) return null;
       const body = await response.json().catch(() => null);
       signal.throwIfAborted();
-      if (countOnly) {
-        const total = (body as Record<string, unknown> | null)?.total_count;
-        if (typeof total !== "number") return null;
-        if (total > 0) return total;
-        continue;
-      }
       if (!Array.isArray(body?.items)) return null;
-      const items: Array<Record<string, unknown> | null> = exact
-        ? body.items
-        : body.items.filter((item: Record<string, unknown> | null) =>
-          textReferencesIssueIdentifier(`${item?.title ?? ""}\n${item?.body ?? ""}`, identifier));
+      // A search hit counts only when its own title or body names the card
+      // between identifier boundaries, whichever term found it.
+      const items: Array<Record<string, unknown> | null> = body.items.filter((item: Record<string, unknown> | null) =>
+        textReferencesIssueIdentifier(`${item?.title ?? ""}\n${item?.body ?? ""}`, identifier));
       if (expectedHead === undefined) {
         if (items.length > 0) return items.length;
         continue;
