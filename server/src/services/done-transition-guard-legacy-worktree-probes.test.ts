@@ -151,6 +151,40 @@ describe("countIssueAttributableCommits (repository_delivery ahead-of-base signa
     });
   });
 
+  it("counts a bare card number only without another prefix and only for ids of four or more digits (SUP-25717)", async () => {
+    const repo = plainRepo("repo");
+    git(repo, "branch", "base");
+    for (const [file, message] of [
+      ["b.txt", "per-run usage for 25491"],
+      ["c.txt", "body line\n\nRefs: sup25491"],
+      ["d.txt", "TSP-25491 is another card"],
+      ["e.txt", "merge fm/tsp-25491-x"],
+      ["f.txt", "closes #25491"],
+      ["g.txt", "bump tsp25491"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-25491")).toEqual({
+      aheadCount: 6,
+      attributableCount: 2,
+    });
+    for (const [file, message] of [
+      ["h.txt", "bump node 22.42"],
+      ["i.txt", "fix/issue-42 and v1.42"],
+      ["j.txt", "SUP-42: fix"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-42")).toEqual({
+      aheadCount: 9,
+      attributableCount: 1,
+    });
+  });
+
   it("ignores inherited GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE that point at another repository", async () => {
     const repo = repoWithCommitsAhead();
     const other = plainRepo("other");

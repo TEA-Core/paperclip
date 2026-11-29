@@ -942,28 +942,37 @@ async function resolveGitHubRefHeadSha(
 
 const ISSUE_IDENTIFIER_FORM = /^([A-Za-z][A-Za-z0-9]*)-([0-9]+)$/;
 
+const BARE_ISSUE_NUMBER_MIN_DIGITS = 4;
+
 /**
  * SUP-25717: card-id attribution normalizes the identifier form. For `SUP-25491`
- * the forms `SUP-25491`, `sup-25491`, `sup25491`, `sup_25491` and the bare
- * `25491` all name the card, at alphanumeric boundaries, so `SUP-254910`,
- * `xsup25491` and `v25491` do not. An identifier outside the PREFIX-NUMBER
- * shape keeps the case-insensitive substring match.
+ * the forms `SUP-25491`, `sup-25491`, `sup25491` and `sup_25491` always name the
+ * card. The bare `25491` names it only when the number has at least four digits
+ * and is not preceded by `#` or by another letter prefix (`TSP-25491`,
+ * `tsp25491`, `fix/issue-25491`). All forms stop at alphanumeric boundaries, so
+ * `SUP-254910`, `xsup25491` and `v25491` do not match. An identifier outside the
+ * PREFIX-NUMBER shape keeps the case-insensitive substring match.
  */
 export function textReferencesIssueIdentifier(text: string, identifier: string): boolean {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   if (!form) return text.toLowerCase().includes(identifier.toLowerCase());
-  return new RegExp(`(?<![a-z0-9])(?:${form[1]}[-_]?)?${form[2]}(?![0-9])`, "i").test(text);
+  const [, prefix, number] = form as unknown as [string, string, string];
+  const bare = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `|(?<![a-z][-_]|#)${number}` : "";
+  return new RegExp(`(?<![a-z0-9])(?:${prefix}[-_]?${number}${bare})(?![0-9])`, "i").test(text);
 }
 
 /** The `textReferencesIssueIdentifier` forms as `git rev-list` commit-message grep arguments. */
 function issueIdentifierCommitGrepArgs(identifier: string): string[] {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   if (!form) return ["--fixed-strings", "--grep", identifier];
+  const [, prefix, number] = form as unknown as [string, string, string];
+  const prefixed = `(^|[^A-Za-z0-9])${prefix}[-_]?${number}([^0-9]|$)`;
+  const bare = `(^|[^A-Za-z0-9#_-]|(^|[^A-Za-z])[-_])${number}([^0-9]|$)`;
   return [
     "--extended-regexp",
     "--regexp-ignore-case",
     "--grep",
-    `(^|[^A-Za-z0-9])(${form[1]}[-_]?)?${form[2]}([^0-9]|$)`,
+    number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `${prefixed}|${bare}` : prefixed,
   ];
 }
 
@@ -975,7 +984,11 @@ function issueIdentifierCommitGrepArgs(identifier: string): string[] {
 function issueIdentifierSearchTerms(identifier: string): string[] {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   const exact = `"${identifier}"`;
-  return form ? [exact, `${form[1]}${form[2]}`.toLowerCase(), form[2]!] : [exact];
+  if (!form) return [exact];
+  const [, prefix, number] = form as unknown as [string, string, string];
+  const terms = [exact, `${prefix}${number}`.toLowerCase()];
+  if (number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS) terms.push(number);
+  return terms;
 }
 
 /**
@@ -1096,6 +1109,7 @@ async function githubMergedPrCountForIdentifier(
     authorization: `Bearer ${token}`,
   };
   const signal = AbortSignal.timeout(GITHUB_BASE_COMPARE_TIMEOUT_MS);
+  const checkedPrNumbers = new Set<number>();
   try {
     for (const [index, term] of issueIdentifierSearchTerms(identifier).entries()) {
       const exact = index === 0;
@@ -1122,7 +1136,8 @@ async function githubMergedPrCountForIdentifier(
         continue;
       }
       for (const item of items) {
-        if (!Number.isSafeInteger(item?.number)) continue;
+        if (!Number.isSafeInteger(item?.number) || checkedPrNumbers.has(item!.number as number)) continue;
+        checkedPrNumbers.add(item!.number as number);
         const response = await ghFetch(`${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${item!.number}`, { headers, signal });
         if (!response.ok) return null;
         const pr = await response.json();
@@ -8069,7 +8084,7 @@ async function evaluateDoneTransitionGuardCore(
           allowed: true,
           reason:
             `Branch ${branch} does not reference ${identifier} and no commit or merged-PR text names it, ` +
-            `but a repository deliverable exists that is not yet attributed to ${identifier}: ${pendingText.join("; ")}. ` +
+            `but a repository deliverable that may belong to ${identifier} exists: ${pendingText.join("; ")}. ` +
             "Its attribution or work-product registration may still be pending, so this close is not " +
             `treated as the no-repo-deliverable case. ${sourcesText}`,
           aheadBy,

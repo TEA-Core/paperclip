@@ -4849,6 +4849,48 @@ describe("evaluateDoneTransitionGuard", () => {
       ])("textReferencesIssueIdentifier(%j, SUP-12345) is %s", (text, expected) => {
         expect(textReferencesIssueIdentifier(text, "SUP-12345")).toBe(expected);
       });
+
+      it.each([
+        ["SUP-25491", "SUP-25491", true],
+        ["sup25491", "SUP-25491", true],
+        ["fm/paperclip-sup25491-x", "SUP-25491", true],
+        ["fm/25491-per-run-usage", "SUP-25491", true],
+        ["landed 25491 usage", "SUP-25491", true],
+        ["TSP-25491", "SUP-25491", false],
+        ["tsp25491", "SUP-25491", false],
+        ["fm/tsp-25491-x", "SUP-25491", false],
+        ["#25491", "SUP-25491", false],
+        ["SUP-42", "SUP-42", true],
+        ["fm/sup42-fix", "SUP-42", true],
+        ["v1.42", "SUP-42", false],
+        ["node 22.42", "SUP-42", false],
+        ["fix/issue-42", "SUP-42", false],
+        ["42", "SUP-42", false],
+      ])("textReferencesIssueIdentifier(%j, %s) is %s", (text, identifier, expected) => {
+        expect(textReferencesIssueIdentifier(text, identifier)).toBe(expected);
+      });
+
+      it("treats a branch carrying another prefix's card number as foreign", async () => {
+        const branch = "fm/tsp-12345-other-card";
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: branch })] });
+        mockGitProbe("5", "0", "");
+        routes([]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.skipReason).toContain(`foreign_workspace_branch:${branch}:SUP-12345`);
+      });
+
+      it("rejects merged-PR hits that name the number under another prefix", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", "");
+        routes([], (url) =>
+          url.includes("q=") && !url.includes("%22")
+            ? { total_count: 2, items: [{ number: 7, title: "TSP-12345 other card", body: null }, { number: 8, title: "see #12345", body: "" }] }
+            : { total_count: 0, items: [] },
+        );
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.reason).toContain("no merged PR references SUP-12345");
+        expect(result.skipReason).toContain("no_repo_deliverable_clean_worktree:SUP-12345");
+      });
     });
 
     describe("unmeasurable foreign-branch delivery probes", () => {
