@@ -114,13 +114,29 @@ and the plugin host `issues.update`. Routine create, update and revision
 restore apply the same rule to the routine's policy, its assignee and the agent
 that created it.
 
+Routine dispatch with no caller refuses too (board ruling 2026-11-28): a
+scheduled or webhook dispatch and a pipeline stage-entry automation routine run
+judge the issue they would create on the policy it would carry (the routine's,
+else the inherited project or company default). On a conflict no issue is
+created; the routine run is recorded with status `failed` and the conflict
+message as its `failureReason`, and the trigger's `lastResult` reads
+`Execution failed`. A scheduled or webhook run also logs the
+`routine.run_triggered` activity with `status: "failed"` and the
+`failureReason`, so the routine's owner and the board see it in the routine's
+runs and activity. A pipeline stage-entry run also fails its automation
+execution, which writes an `automation_failed` case event with the reason. A
+webhook sender still receives `202` with the failed run. The recorded reason
+also says how to recover: after the policy is fixed, a blocked pipeline
+stage-entry automation must be re-triggered (a fresh stage entry or a new run),
+because a plain automation retry re-executes under the same idempotency key and
+replays the recorded refusal without creating an issue.
+
 Platform producers that warn instead (they create the issue and the server
-logs the conflict): scheduled and webhook routine dispatch, pipeline
-stage-entry automation routine runs, inbound email, inbound chat,
-external-service monitor recovery, exhausted-recovery escalation, task-watchdog
-review, the agent chat conversation, and the hidden bookkeeping issues (status
-card compile and refresh, summary-slot generation, the company-skills test
-harness issue, and the onboarding seed task).
+logs the conflict): inbound email, inbound chat, external-service monitor
+recovery, exhausted-recovery escalation, task-watchdog review, the agent chat
+conversation, and the hidden bookkeeping issues (status card compile and
+refresh, summary-slot generation, the company-skills test harness issue, and
+the onboarding seed task).
 
 Platform updates exempt by design (not judged): stage-machine seating of the
 active participant, recovery reassignment (behind the self-satisfying
@@ -968,7 +984,7 @@ When an execution-policy review stage has a pending agent participant, the parti
 
 ### Issue monitors
 
-An issue monitor is a one-shot deferred action path for agent-owned issues in `in_progress` or `in_review`.
+An issue monitor is a one-shot deferred action path for agent-owned issues in `in_progress`, `in_review`, or `blocked`.
 
 Use a monitor when the current assignee owns a future check against an async system or external service. Examples include Greptile review loops, GitHub checks, Vercel deployments, or provider jobs where the agent should come back later and decide what happens next.
 
@@ -979,6 +995,17 @@ Monitor policy lives under `executionPolicy.monitor` and includes:
 - `serviceName`: optional non-secret external-service context
 - `externalRef`: optional external-service reference input; Paperclip treats it as secret-adjacent, redacts it before persistence/visibility, and omits it from activity and wake payloads
 - `timeoutAt`, `maxAttempts`, and `recoveryPolicy`: optional recovery hints for bounded waits
+
+On creation, send these fields inside `executionPolicy.monitor`. The create
+response and a fresh issue read expose the saved policy there, with its scheduled
+time also in `monitorNextCheckAt`. Top-level create inputs such as
+`monitorNextCheckAt`, `monitorRecoveryPolicy`, `monitorServiceName`, and
+`monitorMaxAttempts` are rejected with a validation error naming the fields;
+they are not monitor-setting aliases. This applies to REST requests and MCP tool
+calls. MCP create and update calls return `isError: true` for unsupported fields,
+before any issue write. The served OpenAPI and MCP create schema advertise the
+nested policy. `scheduledBy` is derived from the authenticated actor, and
+`externalRef` retains the redaction behavior above.
 
 `PATCH /api/issues/{id}` also accepts a top-level `monitor` alias for `executionPolicy.monitor`. The route normalizes it into a partial `executionPolicy` write that preserves the other stored policy fields, and it passes the same authorization gates as the nested spelling. A body that sends both `monitor` and `executionPolicy` (even `null`) is rejected with a validation error. The alias is update-only; issue creation uses `executionPolicy.monitor`.
 

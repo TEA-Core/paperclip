@@ -51,8 +51,8 @@ import {
   agentSkillSyncSchema,
   testAdapterEnvironmentSchema,
   // Issue
+  createIssueInputSchema,
   issueActivityResponseSchema,
-  createIssueSchema,
   setIssueTitleSchema,
   updateIssueObjectSchema,
   approveIssueHeadSchema,
@@ -402,10 +402,17 @@ function applyStringChecks(
   jsonSchema: JsonSchema,
   checks: ReadonlyArray<unknown>,
 ) {
+  let trimmed = false;
+  let trimmedBeforeMin = false;
   for (const check of checks) {
     const def = checkDef(check);
     if (!def) continue;
-    if (def.check === "min_length") jsonSchema.minLength = def.minimum;
+    if (def.check === "overwrite" && typeof def.tx === "function") {
+      trimmed ||= def.tx(" ") === "";
+    } else if (def.check === "min_length") {
+      jsonSchema.minLength = def.minimum;
+      trimmedBeforeMin = trimmed;
+    }
     else if (def.check === "max_length") jsonSchema.maxLength = def.maximum;
     else if (def.check === "string_format") {
       if (def.format === "email") jsonSchema.format = "email";
@@ -415,7 +422,10 @@ function applyStringChecks(
       // change.
       else if (def.format === "uuid" || def.format === "guid")
         jsonSchema.format = "uuid";
-      else if (def.format === "datetime") jsonSchema.format = "date-time";
+      else if (def.format === "datetime") {
+        jsonSchema.format = "date-time";
+        if (def.pattern instanceof RegExp) jsonSchema.pattern = def.pattern.source;
+      }
       // Zod 4 stores a `.regex()` pattern as a `RegExp`; publish its source.
       else if (def.format === "regex") {
         if (def.pattern instanceof RegExp)
@@ -424,6 +434,14 @@ function applyStringChecks(
           jsonSchema.pattern = def.pattern;
       }
     }
+  }
+  if (
+    trimmedBeforeMin &&
+    typeof jsonSchema.minLength === "number" &&
+    jsonSchema.minLength > 0 &&
+    jsonSchema.pattern === undefined
+  ) {
+    jsonSchema.pattern = "\\S";
   }
 }
 
@@ -4347,7 +4365,22 @@ registry.registerPath({
   description: "Title is optional when description contains the task prompt. The server seeds a provisional title from the first 120 characters of the whitespace-normalized prompt and asks the assigned agent to refine it early. Explicit titles are preserved.",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(createIssueSchema),
+    // The route's status-default preprocessor has an unconstrained input
+    // schema. Publish the same wire object as MCP, not that transform.
+    body: {
+      content: {
+        "application/json": {
+          schema: {
+            ...zodToOpenApiSchema(createIssueInputSchema),
+            anyOf: (["title", "description"] as const).map((field) => ({
+              required: [field],
+              properties: { [field]: { type: "string", pattern: "\\S" } },
+            })),
+          },
+        },
+      },
+      required: true as const,
+    },
   },
   responses: {
     200: r.ok(),
@@ -7157,6 +7190,17 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
+// ─── Global live-run cap (SUP-24563) ─────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/instance/live-run-cap",
+  tags: ["instance"],
+  summary:
+    "Get the global live-run cap status: setting, router input, effective cap, live run count and queued-waiting counts (counts only)",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
 // ─── Task drain (upstream run-admission hold) ────────────────────────────────
 
 registry.registerPath({
@@ -8635,13 +8679,18 @@ registry.registerPath({
     "reconciles the execution state from it: it records the row's id as lastDecisionId, writes no second " +
     "decision row, logs issue.board_stage_reconciled and responds with `reconciled: true`. An unbound or " +
     "stale row is never reused: the approval is recorded as a fresh decision by the board user, bound to the " +
-    "current head and round. Any other policy with no undecided stage returns 409 reason no_undecided_stage.",
+    "current head and round. Any other policy with no undecided stage returns 409 reason no_undecided_stage. " +
+    "When the decided stage is still pending on its participant (agent or user), a non-empty " +
+    "`displacementReason` is required (409 reason displacement_reason_required otherwise, nothing " +
+    "written); the participant's pending state and the reason are recorded on the " +
+    "issue.board_stage_override activity row.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(
       z.object({
         decision: z.enum(["approved", "changes_requested"]),
         comment: z.string().trim().min(1),
+        displacementReason: z.string().trim().max(2_000).optional(),
       }),
     ),
   },

@@ -489,8 +489,10 @@ import {
   redactIssueMonitorExternalRef,
   REVIEW_STALL_ESCALATED_ACTION,
   resolvePatchExecutionPolicy,
+  resolveDisplacedParticipantPendingState,
   isSeatedStallArbiter,
   setIssueExecutionPolicyMonitorScheduledBy,
+  stripMonitorFromExecutionPolicy,
   assertExecutionDecisionSnapshotCurrent,
   foldExecutionPolicyAgentIds,
   foldExecutionStateAgentIds,
@@ -13188,7 +13190,12 @@ export function issueRoutes(
    */
   class BoardDecisionRejection extends Error {
     constructor(
-      readonly reason: "terminal_status" | "not_in_review" | "no_undecided_stage" | "self_approval",
+      readonly reason:
+        | "terminal_status"
+        | "not_in_review"
+        | "no_undecided_stage"
+        | "self_approval"
+        | "displacement_reason_required",
       message: string,
     ) {
       super(message);
@@ -13247,11 +13254,14 @@ export function issueRoutes(
     // Gate 3: body. `decision` must be a known outcome and a non-empty comment is
     // required (a decision without reasoning is not auditable). A ZodError here
     // surfaces as the generic 400 via the global error handler.
+    // `displacementReason` (SUP-24612) is the board's reason for displacing a
+    // participant still pending on the decided stage; blank after trim = absent.
     const boardStageDecisionBody = z.object({
       decision: z.enum(["approved", "changes_requested"]),
       comment: z.string().trim().min(1),
+      displacementReason: z.string().trim().max(2_000).optional(),
     });
-    const { decision, comment } = boardStageDecisionBody.parse(req.body);
+    const { decision, comment, displacementReason } = boardStageDecisionBody.parse(req.body);
 
     const actor = getActorInfo(req);
     const decisionId = randomUUID();
@@ -13389,6 +13399,25 @@ export function issueRoutes(
         }
 
         const recordedDecisionId = result.reconciledDecisionId ?? decisionId;
+
+        // SUP-24612: deciding a stage while its participant is still pending on it
+        // makes that participant's verdict inert (it arrives after the stage
+        // closed). The board must say why. Refused before any write. A reconciled
+        // stage displaces nobody: its participant already approved it on this round.
+        const displacedPendingState = result.reconciledDecisionId
+          ? null
+          : resolveDisplacedParticipantPendingState(
+              previousState,
+              result.targetStage,
+              result.displacedParticipant,
+            );
+        if (displacedPendingState && !displacementReason) {
+          throw new BoardDecisionRejection(
+            "displacement_reason_required",
+            "This decision displaces a participant whose verdict on the stage is still pending; supply a non-empty displacementReason to proceed",
+          );
+        }
+
         const rawExecutionState = result.patch.executionState;
         if (!rawExecutionState || typeof rawExecutionState !== "object") {
           throw new Error("Board stage decision patch is missing executionState");
@@ -13501,6 +13530,9 @@ export function issueRoutes(
               displacedParticipant: result.displacedParticipant,
               commentId: commentRow.id,
               ...(result.reconciledDecisionId ? { reconciledDecisionId: result.reconciledDecisionId } : {}),
+              ...(displacedPendingState
+                ? { pendingState: displacedPendingState, reason: displacementReason }
+                : {}),
             },
           },
           postCommitActivityPublications,
@@ -20546,6 +20578,9 @@ export function issueRoutes(
     if (hiddenAtRaw !== undefined) {
       updateFields.hiddenAt = hiddenAtRaw ? new Date(hiddenAtRaw) : null;
     }
+    // Set only when the comment itself moves the card to `todo`; an explicit
+    // `status` in the request never sets it, so the monitor guard still applies.
+    let implicitCommentReopenToTodo = false;
     if (
       commentBody &&
       effectiveMoveToTodoRequested &&
@@ -20553,6 +20588,7 @@ export function issueRoutes(
       updateFields.status === undefined
     ) {
       updateFields.status = "todo";
+      implicitCommentReopenToTodo = true;
     }
     let cancelledScheduledRetryRunId: string | null = null;
     if (
@@ -20708,10 +20744,15 @@ export function issueRoutes(
         actor.actorType,
       );
     }
+    // A `todo` card cannot hold a monitor and a comment-only PATCH never requests
+    // one: when the comment implicitly reopens the card, drop the stored monitor so
+    // the transition clears it (`invalid_status`) instead of 422-ing the comment.
     const nextExecutionPolicy =
       updateFields.executionPolicy !== undefined
         ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
-        : previousExecutionPolicy;
+        : implicitCommentReopenToTodo
+          ? (stripMonitorFromExecutionPolicy(previousExecutionPolicy) as NormalizedExecutionPolicy | null)
+          : previousExecutionPolicy;
     // Board ruling 2026-11-27: the creator and the assignee never hold a
     // reviewer or approver seat. Judged on the client's own fields, before the
     // stage transition below moves the assignee onto a seated participant.
@@ -27964,10 +28005,15 @@ export function issueRoutes(
       // -> non-terminal reset is keyed on the pre-reopen status, no later PATCH could
       // ever clear it. Route the status write through the same transition the PATCH
       // route uses so the reset lands in this single write.
+      //
+      // A `todo` card cannot hold a monitor, and a plain comment never requests one.
+      // Drop the stored monitor from the next policy so the transition clears it
+      // (`invalid_status`) instead of refusing the comment with the monitor-schedule
+      // 422; explicit monitor requests still go through the PATCH route's guard.
       const reopenPolicy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
       const reopenTransition = applyIssueExecutionPolicyTransition({
         issue,
-        policy: reopenPolicy,
+        policy: stripMonitorFromExecutionPolicy(reopenPolicy),
         previousPolicy: reopenPolicy,
         requestedStatus: "todo",
         requestedAssigneePatch: {},

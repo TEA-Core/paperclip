@@ -4,6 +4,7 @@ import type {
   IssueExecutionMonitorClearReason,
   IssueExecutionMonitorPolicy,
   IssueExecutionMonitorState,
+  IssueExecutionParticipantSeat,
   IssueExecutionPolicy,
   IssueExecutionStage,
   IssueExecutionStagePrincipal,
@@ -199,7 +200,7 @@ const CODE_ACCEPTABLE_MARKER =
 const COMPLETED_STATUS: IssueExecutionState["status"] = "completed";
 const PENDING_STATUS: IssueExecutionState["status"] = "pending";
 const CHANGES_REQUESTED_STATUS: IssueExecutionState["status"] = "changes_requested";
-const MONITOR_INVALID_MESSAGE = "Monitor can only be scheduled on issues assigned to an agent in in_progress or in_review";
+const MONITOR_INVALID_MESSAGE = "Monitor can only be scheduled on issues assigned to an agent in in_progress, in_review, or blocked";
 const MONITOR_BOUNDS_EXHAUSTED_MESSAGE = "Monitor bounds are already exhausted";
 const STAGE_DECISION_COMMENT_HINT = "Include the decision comment in the same PATCH request; prior comments are not considered.";
 export const REDACTED_ISSUE_MONITOR_EXTERNAL_REF = "[redacted]";
@@ -1066,6 +1067,8 @@ export function applyExecutionPolicyReArm(input: {
   issue: IssueLike;
   policy: IssueExecutionPolicy;
   executionState: IssueExecutionState;
+  /** The actor of the policy write that re-arms the pointer (SUP-24563 seat record). */
+  seatedBy?: IssueExecutionStagePrincipal | null;
 }): TransitionResult {
   const { issue, policy, executionState } = input;
   const rearm = rearmExecutionPolicyPointer({ policy, executionState });
@@ -1096,6 +1099,7 @@ export function applyExecutionPolicyReArm(input: {
     participant,
     returnAssignee,
     changesRequestedCount: 0,
+    seatedBy: input.seatedBy ?? null,
   });
   return { patch, workflowControlledAssignment: true };
 }
@@ -1696,6 +1700,25 @@ function buildSkippedStageCompletedState(input: {
   };
 }
 
+function toStagePrincipal(principal: IssueExecutionStagePrincipal): IssueExecutionStagePrincipal {
+  return principal.type === "agent"
+    ? { type: "agent", agentId: principal.agentId ?? null, userId: null }
+    : { type: "user", userId: principal.userId ?? null, agentId: null };
+}
+
+/**
+ * SUP-24563: the record of who seated `participant`: always the actor of the
+ * seating transition. A participant that re-seats itself is recorded as its
+ * own seater, whoever seated it before, so a seat another principal gave it
+ * never carries over to work the participant itself moved back into review.
+ */
+function buildParticipantSeat(
+  participant: IssueExecutionStagePrincipal,
+  seatedBy: IssueExecutionStagePrincipal | null,
+): IssueExecutionParticipantSeat {
+  return { participant: toStagePrincipal(participant), seatedBy: seatedBy ? toStagePrincipal(seatedBy) : null };
+}
+
 function buildPendingState(input: {
   previous: IssueExecutionState | null;
   stage: IssueExecutionStage;
@@ -1705,6 +1728,7 @@ function buildPendingState(input: {
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
   deliveryAuthor?: IssueExecutionStagePrincipal | null;
+  seatedBy: IssueExecutionStagePrincipal | null;
 }): IssueExecutionState {
   return {
     status: PENDING_STATUS,
@@ -1714,6 +1738,7 @@ function buildPendingState(input: {
     currentParticipant: input.participant,
     returnAssignee: input.returnAssignee,
     deliveryAuthor: input.deliveryAuthor ?? input.previous?.deliveryAuthor ?? null,
+    participantSeat: buildParticipantSeat(input.participant, input.seatedBy),
     reviewRequest: input.reviewRequest ?? null,
     completedStageIds: input.previous?.completedStageIds ?? [],
     skippedStageIds: mergeSkippedStageIds(input.previous),
@@ -1776,6 +1801,8 @@ function buildPendingStagePatch(input: {
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
   deliveryAuthor?: IssueExecutionStagePrincipal | null;
+  /** The actor of the seating transition; null when there is none (SUP-24563). */
+  seatedBy: IssueExecutionStagePrincipal | null;
 }) {
   input.patch.status = "in_review";
   Object.assign(input.patch, patchForPrincipal(input.participant));
@@ -1788,6 +1815,7 @@ function buildPendingStagePatch(input: {
     reviewRequest: input.reviewRequest,
     changesRequestedCount: input.changesRequestedCount,
     deliveryAuthor: input.deliveryAuthor,
+    seatedBy: input.seatedBy,
   });
 }
 
@@ -2008,6 +2036,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           participant: currentParticipant,
           returnAssignee: existingState?.returnAssignee ?? null,
           reviewRequest: effectiveReviewRequest,
+          seatedBy: actor,
         });
       }
       return { patch };
@@ -2057,6 +2086,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           currentAssignee,
         }) ?? actor,
         reviewRequest: effectiveReviewRequest,
+        seatedBy: actor,
       });
       return {
         patch,
@@ -2131,6 +2161,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             currentAssignee,
           }) ?? actor,
           reviewRequest: input.reviewRequest ?? null,
+          seatedBy: actor,
         });
         return {
           patch,
@@ -2211,6 +2242,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
               returnAssignee,
               reviewRequest: effectiveReviewRequest,
               changesRequestedCount: nextRounds,
+              seatedBy: actor,
             });
             return {
               patch,
@@ -2269,6 +2301,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             returnAssignee,
             reviewRequest: effectiveReviewRequest,
             changesRequestedCount: nextRounds,
+            seatedBy: actor,
           });
           return {
             patch,
@@ -2335,6 +2368,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           participant: explicitAssignee,
           returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
           reviewRequest: effectiveReviewRequest,
+          seatedBy: actor,
         });
         return { patch };
       }
@@ -2384,6 +2418,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           currentAssignee,
         }) ?? actor,
         reviewRequest: effectiveReviewRequest,
+        seatedBy: actor,
       });
       return {
         patch,
@@ -2500,6 +2535,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     returnAssignee,
     reviewRequest: input.reviewRequest ?? null,
     deliveryAuthor: currentAssignee,
+    seatedBy: actor,
   });
   return {
     patch,
@@ -2766,6 +2802,7 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
       issue: scopedInput.issue,
       policy: input.policy,
       executionState: pruned.state,
+      seatedBy: actorPrincipal(input.actor),
     });
     if (pruned.droppedStageIds.length > 0) rearmed.droppedStageIds = pruned.droppedStageIds;
     return rearmed;
@@ -3186,6 +3223,7 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
         stage: nextStage,
         participant,
         returnAssignee: returnAssignee ?? null,
+        seatedBy: input.actorUserId ? { type: "user", userId: input.actorUserId, agentId: null } : null,
       });
     } else {
       // Final stage: complete the ladder and hand the card back to its return
@@ -3231,6 +3269,48 @@ export function applyBoardStageDecision(input: BoardStageDecisionInput): BoardSt
     displacedParticipant,
     workflowControlledAssignment: true,
     reconciledDecisionId: null,
+  };
+}
+
+/**
+ * SUP-24612: the pending state of a stage participant a board decision would
+ * displace while it is still being asked for its verdict. Recorded on the
+ * `issue.board_stage_override` audit row beside the board's stated reason.
+ */
+export interface DisplacedParticipantPendingState {
+  status: "pending";
+  stageId: string;
+  stageIndex: number | null;
+  stageType: IssueExecutionStage["type"];
+  participant: IssueExecutionStagePrincipal;
+  pendingSince: string | null;
+}
+
+/**
+ * SUP-24612: a displaced participant is mid-flight when the (locked) execution
+ * state is still `pending` on the very stage the board is deciding AND that
+ * stage's current participant is the one being displaced. The state row is the
+ * record's own statement that the stage still awaits this participant's verdict,
+ * it covers agent and user participants alike, and it costs no extra read.
+ * Returns null when the board displaces nobody or a participant who already
+ * decided (any non-pending state, or a pending state on another stage).
+ */
+export function resolveDisplacedParticipantPendingState(
+  previous: IssueExecutionState | null,
+  targetStage: IssueExecutionStage,
+  displaced: IssueExecutionStagePrincipal | null,
+): DisplacedParticipantPendingState | null {
+  if (!previous || previous.status !== PENDING_STATUS) return null;
+  if (previous.currentStageId !== targetStage.id) return null;
+  const participant = previous.currentParticipant;
+  if (!participant || !principalsEqual(participant, displaced)) return null;
+  return {
+    status: "pending",
+    stageId: targetStage.id,
+    stageIndex: previous.currentStageIndex ?? null,
+    stageType: targetStage.type,
+    participant,
+    pendingSince: previous.pendingSince ?? null,
   };
 }
 
