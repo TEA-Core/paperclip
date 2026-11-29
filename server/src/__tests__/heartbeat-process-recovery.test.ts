@@ -6674,6 +6674,140 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(comments.some((comment) => comment.body === SUCCESSFUL_RUN_HANDOFF_REQUIRED_NOTICE_BODY)).toBe(false);
   });
 
+  describe("bounded liveness continuation on an out-of-band agent", () => {
+    async function seedPlanOnlyExternalPullFixture() {
+      const fixture = await seedQueuedIssueRunFixture();
+      await db
+        .update(agents)
+        .set({
+          runtimeConfig: {
+            heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 },
+            workDelivery: "external_pull",
+          },
+        })
+        .where(eq(agents.id, fixture.agentId));
+      mockAdapterExecute.mockImplementation(async () => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        errorMessage: null,
+        summary: "I will inspect the repo next and then implement the fix.",
+        provider: "test",
+        model: "test-model",
+      }));
+      return fixture;
+    }
+
+    async function runUntilIdle() {
+      const heartbeat = heartbeatService(db);
+      for (let round = 0; round < 6; round += 1) {
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+      }
+    }
+
+    async function continuationWakes(agentId: string) {
+      const rows = await db
+        .select()
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.agentId, agentId));
+      return rows.filter((row) => row.reason === "run_liveness_continuation");
+    }
+
+    async function activeRecoveryAction(issueId: string) {
+      return db
+        .select()
+        .from(issueRecoveryActions)
+        .where(
+          and(
+            eq(issueRecoveryActions.sourceIssueId, issueId),
+            eq(issueRecoveryActions.status, "active"),
+          ),
+        )
+        .then((rows) => rows[0] ?? null);
+    }
+
+    it("parks the card blocked under a board-owned action once the bounded continuation is spent", async () => {
+      const { agentId, issueId } = await seedPlanOnlyExternalPullFixture();
+      await runUntilIdle();
+
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+      expect(runs).toHaveLength(3);
+      expect(runs.every((row) => row.livenessState === "plan_only")).toBe(true);
+      expect(await continuationWakes(agentId)).toHaveLength(2);
+
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue.status).toBe("blocked");
+      const action = await activeRecoveryAction(issueId);
+      expect(action?.ownerType).toBe("board");
+      expect(action?.evidence).toMatchObject({ terminalReason: "liveness_continuation_exhausted" });
+    }, 30_000);
+
+    it("does not start a fresh continuation chain once the card spent its hourly continuations", async () => {
+      const { companyId, agentId, issueId } = await seedPlanOnlyExternalPullFixture();
+      // Two continuations from an earlier chain on this card. The queued run
+      // is a new chain head at continuationAttempt 0.
+      const earlier = new Date(Date.now() - 10 * 60_000);
+      await db.insert(agentWakeupRequests).values([1, 2].map((attempt) => ({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        source: "automation",
+        triggerDetail: "system",
+        reason: "run_liveness_continuation",
+        payload: { issueId, continuationAttempt: attempt },
+        status: "completed",
+        idempotencyKey: `run_liveness_continuation:${issueId}:${randomUUID()}:plan_only:${attempt}`,
+        requestedAt: earlier,
+        finishedAt: earlier,
+        updatedAt: earlier,
+      })));
+      await runUntilIdle();
+
+      expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+      expect(await continuationWakes(agentId)).toHaveLength(2);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue.status).toBe("blocked");
+      const action = await activeRecoveryAction(issueId);
+      expect(action?.ownerType).toBe("board");
+      expect(action?.evidence).toMatchObject({
+        terminalReason: "liveness_continuation_issue_window_exhausted",
+      });
+    }, 30_000);
+
+    it("raises one run burst alarm when one agent runs on one card more than 20 times in an hour", async () => {
+      const { companyId, agentId, issueId } = await seedPlanOnlyExternalPullFixture();
+      const recent = new Date(Date.now() - 5 * 60_000);
+      await db.insert(heartbeatRuns).values(Array.from({ length: 20 }, () => ({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        invocationSource: "automation",
+        triggerDetail: "system",
+        status: "succeeded",
+        contextSnapshot: { issueId, taskId: issueId },
+        startedAt: recent,
+        finishedAt: recent,
+        createdAt: recent,
+        updatedAt: recent,
+      })));
+      await runUntilIdle();
+
+      const alarms = await db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.entityId, issueId),
+            eq(activityLog.action, "issue.run_burst_alarm"),
+          ),
+        );
+      expect(alarms).toHaveLength(1);
+      expect(alarms[0].details).toMatchObject({ threshold: 20, runCount: expect.any(Number) });
+      expect(alarms[0].details?.runCount).toBeGreaterThan(20);
+    }, 30_000);
+  });
+
   it("requeues a missing-disposition handoff when the previous corrective wake was cancelled", async () => {
     const { companyId, agentId, runId, issueId } =
       await seedQueuedIssueRunFixture();

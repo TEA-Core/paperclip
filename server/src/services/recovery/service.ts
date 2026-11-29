@@ -5758,6 +5758,39 @@ export function recoveryService(
     return reconcileDispositionRepair(issue, run, { legacyEpisode: legacyDispositionEpisode(run) });
   }
 
+  // Bounded liveness continuation (native and external-pull finalization) that
+  // is exhausted ends on the card the way the legacy disposition repair does:
+  // a board-owned action and `blocked`. A comment alone left the card
+  // `in_progress`, so the next wake on it started a fresh chain at attempt 0
+  // and the same card re-armed its assignee every few minutes.
+  async function escalateExhaustedRunLivenessContinuation(input: {
+    runId: string;
+    attemptCount: number;
+    maxAttempts: number;
+    terminalReason: string;
+  }) {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).limit(1);
+    if (!run) return null;
+    const context = parseObject(run.contextSnapshot);
+    const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
+    if (!issueId) return null;
+    const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).limit(1);
+    if (
+      !issue ||
+      !["todo", "in_progress"].includes(issue.status) ||
+      issue.assigneeAgentId !== run.agentId ||
+      issue.assigneeUserId
+    ) return null;
+    return escalateDispositionRepair({
+      issue,
+      latestRun: run,
+      fingerprint: `run_liveness_continuation_exhausted:${issue.companyId}:${issue.id}:${run.id}`,
+      attemptCount: input.attemptCount,
+      terminalReason: input.terminalReason,
+      legacyEpisode: { id: run.id, attempt: input.attemptCount, maxAttempts: input.maxAttempts },
+    });
+  }
+
   async function reconcileDispositionRepair(
     issue: typeof issues.$inferSelect,
     latestRun: LatestIssueRun,
@@ -13377,6 +13410,7 @@ export function recoveryService(
     scanTerminableSilentActiveRuns,
     reconcileStrandedAssignedIssues,
     reconcileLegacyContinuation,
+    escalateExhaustedRunLivenessContinuation,
     legacyRepairDispatchBlock,
     sweepStaleIssueLocks,
     reconcileBlockedWithoutBlockers,
