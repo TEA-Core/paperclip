@@ -10,7 +10,7 @@ import {
 } from "./test-embedded-postgres.js";
 
 const migration = await readFile(
-  new URL("./migrations/0332_breezy_harrier.sql", import.meta.url), "utf8",
+  new URL("./migrations/0344_breezy_harrier.sql", import.meta.url), "utf8",
 );
 const statements = migration.split("--> statement-breakpoint").map((s) => s.trim()).filter(Boolean);
 const support = await getEmbeddedPostgresTestSupport();

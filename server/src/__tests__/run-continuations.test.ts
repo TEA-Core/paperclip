@@ -142,6 +142,44 @@ describe("run liveness continuations", () => {
     if (decision.kind !== "exhausted") return;
     expect(decision.comment).toContain("Bounded liveness continuation exhausted");
     expect(decision.comment).toContain("Attempts used: 2/2");
+    expect(decision.terminalReason).toBe("liveness_continuation_exhausted");
+  });
+
+  it("does not re-arm a fresh chain once the issue spent its hourly continuations", () => {
+    // A new wake starts a chain at attempt 0; the per-chain counter alone
+    // re-armed the same card once per chain without bound.
+    const decision = decideRunLivenessContinuation({
+      run: run({ continuationAttempt: 0 }),
+      issue: issue(),
+      agent: agent(),
+      livenessState: "plan_only",
+      livenessReason: "Still planning",
+      nextAction: null,
+      budgetBlocked: false,
+      idempotentWakeExists: false,
+      recentIssueContinuationCount: 2,
+    });
+
+    expect(decision.kind).toBe("exhausted");
+    if (decision.kind !== "exhausted") return;
+    expect(decision.terminalReason).toBe("liveness_continuation_issue_window_exhausted");
+    expect(decision.comment).toContain("Continuations on this issue in the last hour: 2/2");
+  });
+
+  it("still re-arms while the issue has hourly continuations left", () => {
+    const decision = decideRunLivenessContinuation({
+      run: run({ continuationAttempt: 0 }),
+      issue: issue(),
+      agent: agent(),
+      livenessState: "plan_only",
+      livenessReason: "Still planning",
+      nextAction: null,
+      budgetBlocked: false,
+      idempotentWakeExists: false,
+      recentIssueContinuationCount: 1,
+    });
+
+    expect(decision.kind).toBe("enqueue");
   });
 
   it("skips non-actionable and guarded issues", () => {
