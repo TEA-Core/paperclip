@@ -22,7 +22,10 @@
  * - Count timeout: one gated running count may take 2 s. A count that overruns
  *   it skips the gate for that start (fail-open, logged) and the poll reports
  *   no running count. Until the overrunning count settles, later admissions
- *   skip the gate at once instead of stacking queries on a stuck database.
+ *   skip the gate at once instead of stacking queries on a stuck database. A
+ *   count that has not settled after 3 count timeouts is abandoned and the next
+ *   admission counts afresh, so a query that never settles cannot keep the
+ *   gate off. The skip warning is spaced per agent like the hold log.
  *
  * State is a process singleton: `heartbeatService(db)` is constructed many
  * times across routes and services, and they must share one poller and one
@@ -44,6 +47,8 @@ export const ROUTER_RUN_CAP_POLL_INTERVAL_MS = 15_000;
 export const ROUTER_RUN_CAP_FETCH_TIMEOUT_MS = 3_000;
 /** Bound on one gated running count; a count that overruns it skips the gate (fail-open). */
 export const ROUTER_RUN_CAP_COUNT_TIMEOUT_MS = 2_000;
+/** Count timeouts after which an unsettled count is abandoned and the gate counts afresh. */
+export const ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS = 3;
 /** An observation older than this is stale. */
 export const ROUTER_RUN_CAP_STALE_AFTER_MS = 3 * 60_000;
 /** How long a stale cap is held before the fallback applies. */
@@ -227,10 +232,11 @@ export function createRouterRunCapGate(input: {
   let pollInFlight: Promise<void> | null = null;
   let timer: NodeJS.Timeout | null = null;
   const lastHoldLogAt = new Map<string, number>();
+  const lastSkipLogAt = new Map<string, number>();
   // Serialises count + reserve so two agents' claim loops cannot both take the last slot.
   let admissionTail: Promise<unknown> = Promise.resolve();
   // A count that overran its timeout and has not settled yet.
-  let stalledCount: Promise<void> | null = null;
+  let stalledCount: { settled: Promise<void>; sinceMs: number } | null = null;
 
   function ceiling(): RouterRunCapCeiling {
     const current = resolveRouterRunCapCeiling(last, now());
@@ -248,10 +254,16 @@ export function createRouterRunCapGate(input: {
   /**
    * The gated running count, bounded by `countTimeoutMs`. An overrunning count
    * is left to settle in the background; until it does, later calls fail at
-   * once instead of stacking another query on a stuck database.
+   * once instead of stacking another query on a stuck database, until the
+   * stall expires and a fresh count is tried.
    */
   async function countGatedRunningBounded(): Promise<number> {
-    if (stalledCount) throw new RouterRunCapCountUnavailableError("an earlier running count has not finished");
+    if (stalledCount) {
+      if (now() - stalledCount.sinceMs < countTimeoutMs * ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS) {
+        throw new RouterRunCapCountUnavailableError("an earlier running count has not finished");
+      }
+      stalledCount = null;
+    }
     const count = input.countGatedRunning();
     let timeout: NodeJS.Timeout | undefined;
     // Executor form: the server tsconfig lib predates Promise.withResolvers.
@@ -261,9 +273,9 @@ export function createRouterRunCapGate(input: {
           () => {},
           () => {},
         ).then(() => {
-          if (stalledCount === settled) stalledCount = null;
+          if (stalledCount?.settled === settled) stalledCount = null;
         });
-        stalledCount = settled;
+        stalledCount = { settled, sinceMs: now() };
         reject(new RouterRunCapCountUnavailableError(`running count did not finish within ${countTimeoutMs} ms`));
       }, countTimeoutMs);
       timeout.unref?.();
@@ -314,12 +326,17 @@ export function createRouterRunCapGate(input: {
     return pollInFlight;
   }
 
-  function logHold(fields: Record<string, unknown>, agentId: string, message: string) {
+  /** True at most once per agent per `ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS` for the given log. */
+  function shouldLog(lastLogAt: Map<string, number>, agentId: string): boolean {
     const at = now();
-    const previous = lastHoldLogAt.get(agentId);
-    if (previous !== undefined && at - previous < ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS) return;
-    lastHoldLogAt.set(agentId, at);
-    log.info(fields, message);
+    const previous = lastLogAt.get(agentId);
+    if (previous !== undefined && at - previous < ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS) return false;
+    lastLogAt.set(agentId, at);
+    return true;
+  }
+
+  function logHold(fields: Record<string, unknown>, agentId: string, message: string) {
+    if (shouldLog(lastHoldLogAt, agentId)) log.info(fields, message);
   }
 
   async function reserve(agentId: string, companyId: string, requested: number): Promise<RouterRunCapAdmission> {
@@ -357,10 +374,12 @@ export function createRouterRunCapGate(input: {
       return await result;
     } catch (err) {
       if (err instanceof RouterRunCapCountUnavailableError) {
-        log.warn(
-          { mode, agentId, companyId, requested, reason: err.message },
-          "router run cap gate: running count unavailable; skipping the gate and admitting the start (fail-open)",
-        );
+        if (shouldLog(lastSkipLogAt, agentId)) {
+          log.warn(
+            { mode, agentId, companyId, requested, reason: err.message },
+            "router run cap gate: running count unavailable; skipping the gate and admitting the start (fail-open)",
+          );
+        }
       } else {
         log.warn({ err, mode, agentId, companyId }, "router run cap gate failed; admitting the start (fail-open)");
       }

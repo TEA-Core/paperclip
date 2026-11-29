@@ -205,7 +205,9 @@ as `?running=<n>&mode=<mode>&state=<state>`.
 - The running count of opted-in agents has a 2 s timeout. A count that overruns
   it skips the gate for that start (fail-open, logged as a warning), and the
   poll goes out without a running report. Until that count finishes, later
-  starts also skip the gate without another query; then gating resumes.
+  starts also skip the gate without another query; then gating resumes. A
+  count still unfinished after 6 s (3 timeouts) is abandoned and the next start
+  counts afresh. The skip warning is logged at most once a minute per agent.
 
 ## Secrets
 

@@ -3,9 +3,11 @@ import type { Db } from "@paperclipai/db";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ROUTER_RUN_CAP_CONSUMER_FALLBACK,
+  ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS,
   ROUTER_RUN_CAP_MODE_ENV,
   ROUTER_RUN_CAP_STALE_AFTER_MS,
   ROUTER_RUN_CAP_STALE_HOLD_MS,
+  ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS,
   ROUTER_RUN_CAP_URL_ENV,
   createRouterRunCapGate,
   getRouterRunCapGate,
@@ -395,6 +397,48 @@ describe("router run cap gate running-count timeout", () => {
     failStalledCount(new Error("connection terminated"));
     await flushMicrotasks();
     expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(0);
+  });
+
+  it("abandons a count that never settles after the expiry bound and gates again with a fresh count", async () => {
+    const h = harness({ mode: "enforce", cap: 1, running: 1, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    h.countGatedRunning.mockClear();
+    h.countGatedRunning.mockImplementationOnce(never);
+    vi.useFakeTimers();
+    const stalled = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(stalled).resolves.toMatchObject({ granted: 1 });
+
+    h.advance(50 * ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS - 1);
+    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(1);
+    expect(h.countGatedRunning).toHaveBeenCalledTimes(1);
+
+    h.advance(1);
+    expect((await h.gate.admit({ agentId: "c", companyId: "c", requested: 1 })).granted).toBe(0);
+    expect(h.countGatedRunning).toHaveBeenCalledTimes(2);
+  });
+
+  it("spaces the skip warning per agent", async () => {
+    const h = harness({ mode: "enforce", cap: 0, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    h.countGatedRunning.mockImplementation(never);
+    vi.useFakeTimers();
+    const first = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    await vi.advanceTimersByTimeAsync(50);
+    await first;
+    await h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    await h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    const skipped = () => h.log.warn.mock.calls.filter((call) => call[1] === SKIPPED).map((call) => call[0].agentId);
+    expect(skipped()).toEqual(["a"]);
+
+    await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 });
+    expect(skipped()).toEqual(["a", "b"]);
+
+    h.advance(ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS);
+    const later = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(later).resolves.toMatchObject({ granted: 1 });
+    expect(skipped()).toEqual(["a", "b", "a"]);
   });
 
   it("polls without a running report while the count is stalled, and reports again once it settles", async () => {
