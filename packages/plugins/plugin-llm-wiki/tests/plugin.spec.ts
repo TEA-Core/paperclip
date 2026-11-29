@@ -4063,6 +4063,7 @@ Duplicate headings receive stable suffixes.
           newEntries: 1,
           windowBaselineBytes: Buffer.byteLength(original),
         },
+        writer: "agent_tool",
         contentBytes: Buffer.byteLength(replacement.trimEnd()),
       });
     });
@@ -4098,22 +4099,33 @@ Duplicate headings receive stable suffixes.
       ).rejects.toThrow(`Refusing to shrink ${path}`);
     });
 
-    it("refuses sequential shrinks that are each under the per-write limit, until allowShrink resets the window", async () => {
-      const path = "wiki/concepts/sequential.md";
-      const original = "a".repeat(20_000);
-      const { harness, files } = await setupFiles({ [path]: original });
-      // Emulate the persisted revision rows the guard reads back.
-      const revisions: Array<{ metadata: string }> = [{ metadata: JSON.stringify({ contentBytes: 20_000 }) }];
+    async function setupWindowedFiles(path: string, original: string) {
+      const setup = await setupFiles({ [path]: original });
+      const { harness } = setup;
+      // Emulate the persisted revision rows (newest first) and the guard's window aggregate over them.
+      const revisions: Array<Record<string, unknown>> = [{ contentBytes: Buffer.byteLength(original) }];
       const originalExecute = harness.ctx.db.execute.bind(harness.ctx.db);
       harness.ctx.db.execute = async (sql: string, params?: unknown[]) => {
         if (sql.includes("INSERT INTO") && sql.includes("wiki_page_revisions")) {
-          revisions.unshift({ metadata: params![8] as string });
+          revisions.unshift(JSON.parse(params![8] as string));
         }
         return originalExecute(sql, params);
       };
       harness.ctx.db.query = async <T = Record<string, unknown>>(sql: string) => {
-        return (sql.includes("wiki_page_revisions") ? revisions : []) as T[];
+        if (!sql.includes("wiki_page_revisions")) return [] as T[];
+        let baseline = 0;
+        for (const metadata of revisions) {
+          baseline = Math.max(baseline, metadata.contentBytes as number);
+          if (metadata.shrinkOverride || metadata.writer === "board_ui" || metadata.writer === "plugin_internal") break;
+        }
+        return [{ baseline_bytes: String(baseline) }] as T[];
       };
+      return setup;
+    }
+
+    it("refuses sequential shrinks that are each under the per-write limit, until allowShrink resets the window", async () => {
+      const path = "wiki/concepts/sequential.md";
+      const { harness, files } = await setupWindowedFiles(path, "a".repeat(20_000));
       const write = (contents: string, allowShrink?: boolean) =>
         harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents, allowShrink });
 
@@ -4123,6 +4135,24 @@ Duplicate headings receive stable suffixes.
       await expect(write("a".repeat(7200), true)).resolves.toBeTruthy();
       // The deliberate override resets the baseline: 4000 is 55% of 7200 (but 20% of 20000).
       await expect(write("a".repeat(4000))).resolves.toBeTruthy();
+    });
+
+    it("never refuses a growing write, and a deliberate non-agent shrink resets the window", async () => {
+      const path = "wiki/concepts/board-trimmed.md";
+      const { harness, files } = await setupWindowedFiles(path, "a".repeat(20_000));
+      const agentWrite = (contents: string) =>
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents });
+
+      // An agent shrink to 12000 is within the per-write limit; growing from there is never a shrink.
+      await agentWrite("a".repeat(12_000));
+      await expect(agentWrite("a".repeat(9000).concat("b".repeat(3100)))).resolves.toBeTruthy();
+      expect(files.get(path)).toHaveLength(12_100);
+
+      // A board user deliberately trims the page; the agent then grows and lightly edits it.
+      await harness.performAction("write-page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(6000) });
+      await expect(agentWrite("a".repeat(6100))).resolves.toBeTruthy();
+      await expect(agentWrite("a".repeat(5900))).resolves.toBeTruthy();
+      expect(files.get(path)).toBe("a".repeat(5900));
     });
 
     it("does not treat a non-boolean allowShrink as an opt-in", async () => {

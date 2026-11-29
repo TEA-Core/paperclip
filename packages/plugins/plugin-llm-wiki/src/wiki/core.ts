@@ -1909,28 +1909,30 @@ type WikiShrinkOverride = {
   windowBaselineBytes: number;
 };
 
-/** Largest recorded page size inside the guard window, not looking past the most recent deliberate shrink override. */
+/**
+ * Largest recorded page size inside the guard window, not looking past the most recent deliberate shrink: an agent
+ * allowShrink override, or a board UI or plugin-internal write.
+ */
 async function readShrinkWindowBaselineBytes(
   ctx: PluginContext,
   input: { companyId: string; wikiId: string; spaceId: string; path: string },
 ): Promise<number> {
-  const rows = await ctx.db.query<{ metadata: unknown }>(
-    `SELECT metadata
-       FROM ${tableName(ctx.db.namespace, "wiki_page_revisions")}
-      WHERE company_id = $1 AND wiki_id = $2 AND space_id = $3 AND path = $4
-        AND created_at > now() - ($5::int * interval '1 hour')
-      ORDER BY created_at DESC`,
+  const revisions = tableName(ctx.db.namespace, "wiki_page_revisions");
+  const rows = await ctx.db.query<{ baseline_bytes: number | string | null }>(
+    `SELECT MAX((r.metadata->>'contentBytes')::bigint) AS baseline_bytes
+       FROM ${revisions} r
+      WHERE r.company_id = $1 AND r.wiki_id = $2 AND r.space_id = $3 AND r.path = $4
+        AND r.created_at > now() - ($5::int * interval '1 hour')
+        AND r.created_at >= COALESCE((
+          SELECT MAX(o.created_at)
+            FROM ${revisions} o
+           WHERE o.company_id = $1 AND o.wiki_id = $2 AND o.space_id = $3 AND o.path = $4
+             AND o.created_at > now() - ($5::int * interval '1 hour')
+             AND (o.metadata->'shrinkOverride' IS NOT NULL OR o.metadata->>'writer' IN ('board_ui', 'plugin_internal'))
+        ), '-infinity'::timestamptz)`,
     [input.companyId, input.wikiId, input.spaceId, input.path, WIKI_SHRINK_GUARD_WINDOW_HOURS],
   );
-  let baseline = 0;
-  for (const row of rows) {
-    const metadata = (typeof row.metadata === "string" ? JSON.parse(row.metadata) : row.metadata) as
-      | { contentBytes?: unknown; shrinkOverride?: unknown }
-      | null;
-    if (typeof metadata?.contentBytes === "number") baseline = Math.max(baseline, metadata.contentBytes);
-    if (metadata?.shrinkOverride) break;
-  }
-  return baseline;
+  return Number(rows[0]?.baseline_bytes ?? 0);
 }
 
 function countLogEntries(contents: string): number {
@@ -1956,7 +1958,7 @@ function assertNoDestructiveShrink(
   const previousEntries = isAppendOnlyLog ? countLogEntries(currentContents) : 0;
   const newEntries = isAppendOnlyLog ? countLogEntries(incomingContents) : 0;
   const droppedEntries = newEntries < previousEntries;
-  const windowBaselineBytes = Math.max(previousBytes, windowMaxBytes);
+  const windowBaselineBytes = newBytes < previousBytes ? Math.max(previousBytes, windowMaxBytes) : previousBytes;
   const droppedBytes =
     windowBaselineBytes >= WIKI_SHRINK_GUARD_MIN_CURRENT_BYTES &&
     newBytes < windowBaselineBytes * WIKI_SHRINK_GUARD_MIN_RETAINED_RATIO;
@@ -2095,7 +2097,7 @@ export async function writeWikiPage(ctx: PluginContext, input: WritePageInput) {
     summary: input.summary,
     sourceRefs: input.sourceRefs,
     operationId: input.operationId,
-    revisionMetadata: shrinkOverride ? { shrinkOverride } : undefined,
+    revisionMetadata: { ...(shrinkOverride ? { shrinkOverride } : {}), ...(input.writer ? { writer: input.writer } : {}) },
   });
   await upsertWikiInstance(ctx, { companyId: input.companyId, wikiId });
   return { status: "ok", wikiId, spaceSlug: space.slug, path, previousHash: current.hash, ...metadata };
