@@ -581,13 +581,12 @@ jobs:
     # timeout-minutes below; it drives the 80%-of-cap early warning.
     env:
       GENERAL_SERVER_SHARD_CAP_MINUTES: 30
-    # Raised from 20 on 2026-09-18 (SUP-16686). The worst server shard measured
-    # 17m33s on the fully green run 35289958945 (merge_group for #722) after the
-    # duration manifest was refreshed, and shard 3/5 was cancelled at 20m15s on
-    # run 35281312708 when its suite mix ran slower. 30 leaves the worst observed
-    # shard at 58% of the cap and sets the 80%-of-cap warning line at 24m, above
-    # every observed shard. The refreshed general-server-shard-durations.json
-    # brings the predicted worst general-server shard to ~15.0m.
+    # Raised from 20 on 2026-09-18. The 30m cap is unchanged; headroom now
+    # comes from the shard count and a refreshed duration manifest (see the
+    # matrix comment). Worst observed shard before the 2026-11-29 rebalance:
+    # 30m10s (cancelled, merge_group run 46208210352), with the five 5-way
+    # shards averaging 22.6m across 23 recent runs. The 80%-of-cap warning line
+    # stays at 24m.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -597,42 +596,48 @@ jobs:
           # so it can only be parallelized across runners. Shard it to keep this
           # lane off the PR critical path.
           #
-          # Re-evaluated 2026-09-18 (SUP-16681) against the refreshed duration
-          # manifest (SUP-16686): the suite is now 749 suites / ~74.5m of serial
-          # wall time (was ~946s on 2026-08-04, ~4.5x growth). The chat cohort
-          # (chat-channels.integration.test.ts) is reserved at 15m on its own
-          # shard by design to bound its 377s-645s run-to-run variance, so the
-          # LPT partition keeps it alone at 5+ shards. Five shards therefore
-          # balances the 59.5m of non-chat suites to ~14.9m each across the four
-          # remaining shards, putting the predicted worst shard at ~15m = 50% of
-          # the 30m cap. Four shards is worse: it packs the chat shard up to
-          # ~18.6m and drops the chat-alone invariant; six+ only shrinks the
-          # non-chat shards while the chat shard stays the ~15m worst, for one
-          # extra runner per PR. Five is the right width; the 2026-09-18
-          # cancellation was the stale manifest, not the shard count. The
-          # general-server shard balance now warns at 80% of the cap (see
-          # GENERAL_SERVER_SHARD_CAP_MINUTES above and scripts/run-vitest-stable.mjs)
-          # so the next drift is caught here, not at the cap.
+          # Re-evaluated 2026-11-29 against a manifest refreshed from three
+          # green runs (46235095439, 46233723288, 46232519735): the suite is now
+          # 1000 suites / ~111.5m of serial wall time (was ~74.5m on 2026-09-18
+          # and ~103m in the 2026-11-24 manifest). At five shards the predicted
+          # worst shard is 22.3m and the measured per-shard job times over 23
+          # recent runs ranged 15.4m-30.2m (worst-shard mean 26.0m), so the
+          # merge-queue run 46208210352 lost shard 4/5 to the 30m cap while still
+          # passing. Seven shards predict a 15.9m worst shard (~53% of the cap;
+          # 14.3m-17.5m when replayed against each source run's actual per-suite
+          # times). Six leaves the worst shard at ~18.6m, eight only trims it to
+          # ~13.9m for another runner per PR. The general-server shard balance
+          # warns at 80% of the cap (see GENERAL_SERVER_SHARD_CAP_MINUTES above
+          # and scripts/run-vitest-stable.mjs) so the next drift is caught here,
+          # not at the cap.
           - group: general-server
-            group_label: server (1/5)
+            group_label: server (1/7)
             shard_index: 0
-            shard_count: 5
+            shard_count: 7
           - group: general-server
-            group_label: server (2/5)
+            group_label: server (2/7)
             shard_index: 1
-            shard_count: 5
+            shard_count: 7
           - group: general-server
-            group_label: server (3/5)
+            group_label: server (3/7)
             shard_index: 2
-            shard_count: 5
+            shard_count: 7
           - group: general-server
-            group_label: server (4/5)
+            group_label: server (4/7)
             shard_index: 3
-            shard_count: 5
+            shard_count: 7
           - group: general-server
-            group_label: server (5/5)
+            group_label: server (5/7)
             shard_index: 4
-            shard_count: 5
+            shard_count: 7
+          - group: general-server
+            group_label: server (6/7)
+            shard_index: 5
+            shard_count: 7
+          - group: general-server
+            group_label: server (7/7)
+            shard_index: 6
+            shard_count: 7
           # workspaces-a was the slowest check in the fully-green PR run
           # 31371439296 (2026-08-10) at 319s, with the ui project's single
           # vitest invocation accounting for ~224s and the paperclipai CLI
