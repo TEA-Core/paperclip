@@ -873,6 +873,112 @@ describe("resolveAppInstallationToken — App identity selection", () => {
     }
   });
 
+  describe("owner and repo are part of the token cache key", () => {
+    const permissions = { contents: "read" };
+
+    function mockMintingFetch() {
+      let mintCount = 0;
+      const originalFetch = global.fetch;
+      global.fetch = vi.fn((input: string | URL) => {
+        const target = typeof input === "string" ? input : input.toString();
+        if (/\/repos\/[^/]+\/[^/]+\/installation/.test(target)) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ id: Number(FIXTURE_INSTALLATION_ID) }), { status: 200 }),
+          );
+        }
+        if (target.includes("/access_tokens")) {
+          mintCount += 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                token: `ghs_scope_token_mint_${mintCount}`,
+                expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }) as unknown as typeof fetch;
+      return {
+        mintCount: () => mintCount,
+        restore: () => {
+          global.fetch = originalFetch;
+        },
+      };
+    }
+
+    beforeEach(() => {
+      mockSecretService.getByName.mockImplementation((_companyId, name) => {
+        if (name === GITHUB_APP_PRIVATE_KEY_SECRET_NAME) {
+          return { id: "app-key-1", name: GITHUB_APP_PRIVATE_KEY_SECRET_NAME };
+        }
+        return null;
+      });
+      mockSecretService.resolveSecretValue.mockResolvedValue(FIXTURE_PRIVATE_KEY);
+    });
+
+    it("mints a distinct token for the same permission set on two repos of one owner", async () => {
+      const fetchMock = mockMintingFetch();
+      try {
+        const first = await resolveAppInstallationToken(
+          company, mockSecretService, "owner", "repo-a", undefined, DEFAULT_GITHUB_APP, permissions,
+        );
+        const second = await resolveAppInstallationToken(
+          company, mockSecretService, "owner", "repo-b", undefined, DEFAULT_GITHUB_APP, permissions,
+        );
+        expect(isGitHubTokenResolution(first!)).toBe(true);
+        expect(isGitHubTokenResolution(second!)).toBe(true);
+        if (isGitHubTokenResolution(first!) && isGitHubTokenResolution(second!)) {
+          expect(first.token).toBe("ghs_scope_token_mint_1");
+          expect(second.token).toBe("ghs_scope_token_mint_2");
+        }
+        expect(fetchMock.mintCount()).toBe(2);
+
+        // Each repo's own repeat request is still a cache hit.
+        const firstAgain = await resolveAppInstallationToken(
+          company, mockSecretService, "owner", "repo-a", undefined, DEFAULT_GITHUB_APP, permissions,
+        );
+        if (isGitHubTokenResolution(firstAgain!)) {
+          expect(firstAgain.token).toBe("ghs_scope_token_mint_1");
+        }
+        expect(fetchMock.mintCount()).toBe(2);
+      } finally {
+        fetchMock.restore();
+      }
+    });
+
+    it("mints a distinct token for the same repo name and permission set under two owners", async () => {
+      const fetchMock = mockMintingFetch();
+      try {
+        const first = await resolveAppInstallationToken(
+          company, mockSecretService, "owner-a", "shared-repo", undefined, DEFAULT_GITHUB_APP, permissions,
+        );
+        const second = await resolveAppInstallationToken(
+          company, mockSecretService, "owner-b", "shared-repo", undefined, DEFAULT_GITHUB_APP, permissions,
+        );
+        expect(isGitHubTokenResolution(first!)).toBe(true);
+        expect(isGitHubTokenResolution(second!)).toBe(true);
+        if (isGitHubTokenResolution(first!) && isGitHubTokenResolution(second!)) {
+          expect(first.token).toBe("ghs_scope_token_mint_1");
+          expect(second.token).toBe("ghs_scope_token_mint_2");
+        }
+        expect(fetchMock.mintCount()).toBe(2);
+
+        // Each owner's own repeat request is still a cache hit.
+        const firstAgain = await resolveAppInstallationToken(
+          company, mockSecretService, "owner-a", "shared-repo", undefined, DEFAULT_GITHUB_APP, permissions,
+        );
+        if (isGitHubTokenResolution(firstAgain!)) {
+          expect(firstAgain.token).toBe("ghs_scope_token_mint_1");
+        }
+        expect(fetchMock.mintCount()).toBe(2);
+      } finally {
+        fetchMock.restore();
+      }
+    });
+  });
+
   it("keys the token cache by the selected App id, including the default 4595159", async () => {
     mockSecretService.getByName.mockImplementation((_companyId, name) => {
       if (name === GITHUB_APP_PRIVATE_KEY_SECRET_NAME) {
