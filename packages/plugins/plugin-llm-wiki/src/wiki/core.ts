@@ -1911,7 +1911,7 @@ type WikiShrinkOverride = {
 
 /**
  * Largest recorded page size inside the guard window, not looking past the most recent deliberate shrink: an agent
- * allowShrink override, or a board UI or plugin-internal write.
+ * allowShrink override or a board UI (human) edit. Automated plugin-internal writes never reset the window.
  */
 async function readShrinkWindowBaselineBytes(
   ctx: PluginContext,
@@ -1928,7 +1928,7 @@ async function readShrinkWindowBaselineBytes(
             FROM ${revisions} o
            WHERE o.company_id = $1 AND o.wiki_id = $2 AND o.space_id = $3 AND o.path = $4
              AND o.created_at > now() - ($5::int * interval '1 hour')
-             AND (o.metadata->'shrinkOverride' IS NOT NULL OR o.metadata->>'writer' IN ('board_ui', 'plugin_internal'))
+             AND (o.metadata->'shrinkOverride' IS NOT NULL OR o.metadata->>'writer' = 'board_ui')
         ), '-infinity'::timestamptz)`,
     [input.companyId, input.wikiId, input.spaceId, input.path, WIKI_SHRINK_GUARD_WINDOW_HOURS],
   );
