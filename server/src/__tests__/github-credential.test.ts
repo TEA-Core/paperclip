@@ -786,22 +786,32 @@ describe("resolveAppInstallationToken — App identity selection", () => {
   function installMintingFetch(prefix: string) {
     let mintCount = 0;
     const mintBodies: unknown[] = [];
+    let installationOwner = "";
     const originalFetch = global.fetch;
     global.fetch = vi.fn((input: string | URL, init?: RequestInit) => {
       const target = typeof input === "string" ? input : input.toString();
       if (target.endsWith("/installation")) {
+        installationOwner = decodeURIComponent(/\/repos\/([^/]+)\/[^/]+\/installation$/.exec(target)?.[1] ?? "");
         return Promise.resolve(
           new Response(JSON.stringify({ id: Number(FIXTURE_INSTALLATION_ID) }), { status: 200 }),
         );
       }
       if (target.includes("/access_tokens")) {
         mintCount += 1;
-        mintBodies.push(init?.body ? JSON.parse(String(init.body)) : null);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        mintBodies.push(body);
+        // Like GitHub, the mint response names the permissions and repositories it granted;
+        // a read-only single-repo mint is refused unless they match the request exactly.
         return Promise.resolve(
           new Response(
             JSON.stringify({
               token: `${prefix}_${mintCount}`,
               expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+              permissions: body?.permissions,
+              repositories: (body?.repositories as string[] | undefined)?.map((name) => ({
+                name,
+                full_name: `${installationOwner}/${name}`,
+              })),
             }),
             { status: 200 },
           ),
