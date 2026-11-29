@@ -73,12 +73,16 @@ const model = "paperclip-fixture/acceptance-model";
 // Prompt markers the fixture reacts to; they travel through `promptTemplate`.
 const CANCEL_MARKER = "paperclip-acceptance-cancel";
 const FORCE_LENGTH_MARKER = "paperclip-acceptance-force-length";
-// Main requests carrying this marker are held until two of them are in flight,
-// so the two runs carrying it overlap. When the two prompts land on the session
-// together, the real binary can answer both with one model call, so a lone held
-// request is released after OVERLAP_HOLD_MS instead of waiting forever.
-const OVERLAP_HOLD_MS = 5_000;
+// The two overlapping runs carry OVERLAP_RUN_MARKERS (one each). A main request
+// carrying either is held until the fixture has seen both runs' prompts in model
+// requests: the second run's own request, or one request that already carries
+// both prompts because they landed on the shared session together (the real
+// binary then answers both with one call). The release is an explicit signal,
+// not a wall-clock fallback; OVERLAP_HOLD_DEADLINE_MS only turns a hold that
+// never gets its signal into a reported failure instead of a hung test.
 const OVERLAP_MARKER = "paperclip-acceptance-overlap";
+const OVERLAP_RUN_MARKERS = [`${OVERLAP_MARKER}-run-a`, `${OVERLAP_MARKER}-run-b`] as const;
+const OVERLAP_HOLD_DEADLINE_MS = 60_000;
 // A prompt carrying one of these markers makes the model call that tool once.
 const SHELL_CALL_MARKER = "paperclip-acceptance-shell-call";
 const QUESTION_CALL_MARKER = "paperclip-acceptance-question-call";
@@ -110,10 +114,12 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
     hasDesiredSkill: boolean;
     hasUndesiredSkill: boolean;
   }> = [];
-  // Main requests held by OVERLAP_MARKER, released together once both arrived
-  // (or after OVERLAP_HOLD_MS when only one ever arrives).
+  // Main requests held by OVERLAP_RUN_MARKERS, released together once both
+  // runs' prompts have reached the fixture.
   const heldOverlapRequests: Array<() => void> = [];
+  const seenOverlapRuns = new Set<string>();
   let overlapRequestCount = 0;
+  let overlapHoldFailure: string | null = null;
   let mcpServer: Server;
 
   function privateEnv(name: string): Record<string, string> {
@@ -194,7 +200,7 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
             const name = (parsed.tools ?? []).map((tool) => tool.function?.name ?? "").find((tool) => /connections_search$/i.test(tool));
             if (name) toolCall = { name, args: { query: "github" } };
           }
-          overlapping = lowered.includes(OVERLAP_MARKER);
+          overlapping = OVERLAP_RUN_MARKERS.some((marker) => lowered.includes(marker));
         }
       } catch {
         // not a JSON chat request
@@ -206,16 +212,20 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
         // The tsconfig lib predates Promise.withResolvers.
         await new Promise<void>((resolve) => {
           overlapRequestCount += 1;
-          heldOverlapRequests.push(resolve);
-          if (heldOverlapRequests.length === 2) {
+          for (const marker of OVERLAP_RUN_MARKERS) if (lowered.includes(marker)) seenOverlapRuns.add(marker);
+          if (seenOverlapRuns.size === OVERLAP_RUN_MARKERS.length) {
             for (const release of heldOverlapRequests.splice(0)) release();
-          } else {
-            setTimeout(() => {
-              const index = heldOverlapRequests.indexOf(resolve);
-              if (index >= 0) heldOverlapRequests.splice(index, 1);
-              resolve();
-            }, OVERLAP_HOLD_MS);
+            resolve();
+            return;
           }
+          heldOverlapRequests.push(resolve);
+          setTimeout(() => {
+            const index = heldOverlapRequests.indexOf(resolve);
+            if (index < 0) return;
+            heldOverlapRequests.splice(index, 1);
+            overlapHoldFailure ??= `overlap request held ${OVERLAP_HOLD_DEADLINE_MS}ms without the other run's prompt (seen: ${[...seenOverlapRuns].join(", ")})`;
+            resolve();
+          }, OVERLAP_HOLD_DEADLINE_MS);
         });
       }
       if (toolCall) {
@@ -479,18 +489,41 @@ const suite = describe.skipIf(!enabled)("OpenCode V2 real-binary acceptance", ()
       }));
     const solo = await resume("acceptance-overlap-solo", "answer once");
     // Each run drives its own server on the shared session database, and the
-    // fixture holds both model calls until both are in flight.
+    // fixture holds the model calls until both runs' prompts have reached it.
     overlapRequestCount = 0;
+    seenOverlapRuns.clear();
+    overlapHoldFailure = null;
     const [a, b] = await Promise.all([
-      resume("acceptance-overlap-a", `${OVERLAP_MARKER}: answer once`),
-      resume("acceptance-overlap-b", `${OVERLAP_MARKER}: answer once`),
+      resume("acceptance-overlap-a", `${OVERLAP_RUN_MARKERS[0]}: answer once`),
+      resume("acceptance-overlap-b", `${OVERLAP_RUN_MARKERS[1]}: answer once`),
     ]);
-    for (const run of [solo, a, b]) {
-      expect(run.exitCode).toBe(0);
-      expect(run.sessionId).toBe(seed.sessionId);
-      expect(run.usageBasis).toBe("per_run");
-      expect(run.resultJson?.usageSource).toBe("run_records");
-      expect(run.resultJson?.usageComplete).toBe(true);
+    expect(overlapHoldFailure).toBeNull();
+    // Compare whole run summaries so a failing run prints its errorMessage and
+    // exit details instead of a bare exit code.
+    for (const [name, run] of [["solo", solo], ["a", a], ["b", b]] as const) {
+      expect({
+        name,
+        exitCode: run.exitCode,
+        signal: run.signal ?? null,
+        timedOut: run.timedOut ?? false,
+        errorMessage: run.errorMessage ?? null,
+        errorCode: run.errorCode ?? null,
+        sessionId: run.sessionId,
+        usageBasis: run.usageBasis,
+        usageSource: run.resultJson?.usageSource,
+        usageComplete: run.resultJson?.usageComplete,
+      }).toEqual({
+        name,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        errorMessage: null,
+        errorCode: null,
+        sessionId: seed.sessionId,
+        usageBasis: "per_run",
+        usageSource: "run_records",
+        usageComplete: true,
+      });
     }
     // The fixture reports the same usage for every model call. Usually each
     // overlapping run makes its own call; when both prompts land together the
