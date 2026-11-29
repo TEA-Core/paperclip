@@ -1,3 +1,4 @@
+import { readRecoveryCarrierParkSnapshot, recoveryActionIdentityMatches } from "./recovery-carrier-park-state.js";
 import { recordChatHandoff, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -64,6 +65,7 @@ import {
   issueWatchdogs,
   issuePlanDecompositions,
   issueRecoveryActions,
+  issueReviewEntryReceipts,
   issueRelations,
   issueComments,
   issueDocuments,
@@ -80,6 +82,7 @@ import {
   projects,
   toolConnections,
   workspaceOperations,
+  issueTreeHolds,
 } from "@paperclipai/db";
 import type {
   AcceptedPlanDecomposition,
@@ -108,7 +111,7 @@ import {
   isUuidLike,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
 } from "@paperclipai/shared";
-import { badRequest, conflict, HttpError, notFound, unprocessable } from "../errors.js";
+import { badRequest, conflict, HttpError, notFound, reviewEntryReceiptRetained, unprocessable } from "../errors.js";
 import { isForeignKeyViolation } from "../db-errors.js";
 import { pendingReviewParticipantGraceMsFromEnv, pendingReviewRearmWindowMsFromEnv } from "../config.js";
 import { logger } from "../middleware/logger.js";
@@ -157,6 +160,7 @@ import {
 import {
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
   resolveProjectDefaultIssueExecutionPolicy,
 } from "./issue-execution-policy.js";
 import { isTerminalRecoveryAction as isTerminalRecoveryActionShared } from "./issue-continuation-path.js";
@@ -187,6 +191,49 @@ import { redactSensitiveText } from "../redaction.js";
  */
 export function redactIssueCommentBody(body: string, opts: CurrentUserRedactionOptions) {
   return redactSecretTokens(redactCurrentUserText(body, opts));
+}
+
+const issuesWithRecordedLostFutureMonitorCheck = new WeakSet<object>();
+
+export function recordedLostFutureMonitorCheck(issue: object | null | undefined): boolean {
+  return !!issue && issuesWithRecordedLostFutureMonitorCheck.has(issue);
+}
+
+export async function logLostFutureMonitorCheck(
+  tx: Db,
+  before: typeof issues.$inferSelect,
+  after: typeof issues.$inferSelect,
+  attribution: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "boardApiKeyId" | "agentApiKeyId">,
+  activityPublications?: ActivityPublication[],
+): Promise<boolean> {
+  const lostAt = before.monitorNextCheckAt;
+  if (
+    before.status === after.status ||
+    (after.status !== "done" && after.status !== "cancelled") ||
+    after.monitorNextCheckAt ||
+    !lostAt ||
+    lostAt.getTime() <= after.updatedAt.getTime()
+  ) {
+    return false;
+  }
+  const lostMonitorPolicy = normalizeIssueExecutionPolicy(before.executionPolicy ?? null)?.monitor;
+  const lostMonitorState = parseIssueExecutionState(before.executionState)?.monitor;
+  await logActivityInTransaction(tx, {
+    companyId: after.companyId,
+    ...attribution,
+    boardApiKeyId: attribution.boardApiKeyId,
+    action: "issue.monitor_cleared",
+    entityType: "issue",
+    entityId: after.id,
+    details: {
+      identifier: after.identifier ?? null,
+      previousNextCheckAt: lostAt.toISOString(),
+      recoveryPolicy: lostMonitorPolicy?.recoveryPolicy ?? lostMonitorState?.recoveryPolicy ?? null,
+      reason: "cleared_by_close_future_check",
+      notes: lostMonitorPolicy?.notes ?? before.monitorNotes ?? lostMonitorState?.notes ?? null,
+    },
+  }, activityPublications);
+  return true;
 }
 
 export const ISSUE_VERSION_CONFLICT_CODE = "issue_version_conflict";
@@ -268,12 +315,19 @@ import {
   logActivityInTransaction,
   publishActivity,
   type ActivityPublication,
+  type LogActivityInput,
 } from "./activity-log.js";
 import { isTransactionHandle } from "./db-handle.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
 import { findLiveIssueExecutionHolder, runIsIssueAuthor } from "./issue-execution-lease.js";
+import {
+  assertExecutionPolicySeatsLawful,
+  assertIssueUpdateSeatsLawful,
+  findExecutionPolicySeatConflicts,
+  newIssueSeatRuleInput,
+} from "./execution-policy-seat-rules.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -2178,6 +2232,15 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   assertCanReuseIssue?: (issue: typeof issues.$inferSelect) => Promise<void>;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
   parkDeliberately?: boolean;
+  /**
+   * Internal only, never part of an API schema. Every create judges the policy
+   * the issue will carry (its own, or the project or company default applied
+   * below): it may not seat the issue's creator or assignee as reviewer or
+   * approver (execution-policy-seat-rules.ts). "enforce" (the default)
+   * refuses with 422. "warn" creates the issue and logs the conflict; only the
+   * platform producers listed in execution-policy-seat-rules.ts use it.
+   */
+  executionPolicySeatRules?: "enforce" | "warn";
 };
 type IssueChildCreateInput = IssueCreateInput & {
   acceptanceCriteria?: string[];
@@ -2488,6 +2551,50 @@ function normalizeAcceptedPlanDecompositionFingerprintChild(
         !ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS.has(key),
     ),
   );
+}
+
+/**
+ * The execution policy an issue created without one inherits: the project
+ * default, else the company default, else none (SUP-10835).
+ */
+async function resolveDefaultIssueExecutionPolicy(
+  dbOrTx: DbReader,
+  companyId: string,
+  projectId: string | null,
+): Promise<ReturnType<typeof resolveProjectDefaultIssueExecutionPolicy>> {
+  let normalized: ReturnType<typeof resolveProjectDefaultIssueExecutionPolicy> = null;
+  if (projectId) {
+    const projectDefaultPolicy = await dbOrTx
+      .select({ defaultExecutionPolicy: projects.defaultExecutionPolicy })
+      .from(projects)
+      .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
+      .then((rows) => rows[0]?.defaultExecutionPolicy ?? null);
+    normalized = resolveProjectDefaultIssueExecutionPolicy(projectDefaultPolicy);
+  }
+  if (!normalized) {
+    const companyDefaultPolicy = await dbOrTx
+      .select({ defaultExecutionPolicy: companies.defaultExecutionPolicy })
+      .from(companies)
+      .where(eq(companies.id, companyId))
+      .then((rows) => rows[0]?.defaultExecutionPolicy ?? null);
+    normalized = resolveProjectDefaultIssueExecutionPolicy(companyDefaultPolicy);
+  }
+  return normalized;
+}
+
+/**
+ * The execution policy a new issue will carry, as create() resolves it: its
+ * own policy, normalized, else the project or company default.
+ */
+async function resolveNewIssueExecutionPolicy(
+  dbOrTx: DbReader,
+  companyId: string,
+  input: { executionPolicy?: unknown; trustExplicitExecutionPolicy?: boolean; projectId?: string | null },
+) {
+  return normalizeIssueExecutionPolicy(
+    input.executionPolicy ?? null,
+    { preserveEmptyPolicy: input.trustExplicitExecutionPolicy === true },
+  ) ?? await resolveDefaultIssueExecutionPolicy(dbOrTx, companyId, input.projectId ?? null);
 }
 
 function createAcceptedPlanDecompositionRequestFingerprint(input: {
@@ -4189,6 +4296,7 @@ function createIssueBlockerAttention(
     directBlockerIssueId: input.directBlockerIssueId ?? null,
     terminalBlockerIssueId: input.terminalBlockerIssueId ?? null,
     terminalBlocker: input.terminalBlocker ?? null,
+    ...(input.carrierPark ? { carrierPark: input.carrierPark } : {}),
   };
 }
 
@@ -4341,9 +4449,14 @@ async function listIssueBlockerAttentionMap(
     (row) => row.companyId === companyId && row.status === "blocked",
   );
   const attentionMap = new Map<string, IssueBlockerAttention>();
+  const { parks: carrierParks, blockers: rootBlockers } = await readRecoveryCarrierParkSnapshot(
+    dbOrTx, companyId, issueRows.map(row => row.id),
+  );
   for (const row of issueRows) {
     if (row.status !== "blocked") {
-      attentionMap.set(row.id, createIssueBlockerAttention({ computed: false }));
+      const carrierPark = carrierParks.get(row.id);
+      attentionMap.set(row.id, createIssueBlockerAttention({ computed: Boolean(carrierPark), carrierPark,
+        ...(carrierPark?.state === "stale" ? { state: "needs_attention", reason: "attention_required" } : {}) }));
     }
   }
   if (roots.length === 0) return attentionMap;
@@ -4378,7 +4491,11 @@ async function listIssueBlockerAttentionMap(
       }
       const explicitBlockerRowsPromise: Promise<
         IssueBlockerAttentionQueryRow[]
-      > = dbOrTx
+      > = depth === 0
+        ? Promise.resolve(chunk.flatMap(issueId => (rootBlockers.get(issueId) ?? []).map(row => ({
+            ...row, issueId, blockerIssueId: row.id,
+          }))))
+        : dbOrTx
         .select({
           issueId: issueRelations.relatedIssueId,
           blockerIssueId: issues.id,
@@ -4949,6 +5066,11 @@ async function listIssueBlockerAttentionMap(
     });
     if (topLevelEdges.length === 0) {
       const allEdges = edgesByIssueId.get(root.id) ?? [];
+      const carrierPark = carrierParks.get(root.id);
+      if (carrierPark?.state === "accepted") {
+        attentionMap.set(root.id, createIssueBlockerAttention({ computed: true, carrierPark }));
+        continue;
+      }
       if (allEdges.length > 0) {
         const terminalSampleNode = nodesById.get(allEdges[0].blockerIssueId);
         attentionMap.set(root.id, createIssueBlockerAttention({
@@ -5054,6 +5176,15 @@ async function listIssueBlockerAttentionMap(
     }));
   }
 
+  for (const [id, carrierPark] of carrierParks) {
+    const attention = attentionMap.get(id);
+    if (!attention) continue;
+    attention.carrierPark = carrierPark;
+    if (carrierPark.state === "stale" && attention.state === "covered") {
+      attention.state = "needs_attention";
+      attention.reason = "attention_required";
+    }
+  }
   return attentionMap;
 }
 
@@ -5607,6 +5738,7 @@ const issueListSelect = {
   monitorWakeRequestedAt: issues.monitorWakeRequestedAt,
   monitorLastTriggeredAt: issues.monitorLastTriggeredAt,
   monitorAttemptCount: issues.monitorAttemptCount,
+  monitorArmGeneration: issues.monitorArmGeneration,
   monitorNotes: issues.monitorNotes,
   monitorScheduledBy: issues.monitorScheduledBy,
   executionWorkspaceId: issues.executionWorkspaceId,
@@ -10268,6 +10400,28 @@ export function issueService(
       };
     },
 
+    /**
+     * Refuses a planned create whose resulting policy (its own, or the
+     * inherited project or company default) seats its creator or assignee:
+     * the rule create() applies, for a caller that must refuse before it
+     * writes anything else (accepted-plan decomposition, a routine run).
+     */
+    assertNewIssueSeatsLawful: async (
+      companyId: string,
+      input: {
+        executionPolicy?: unknown;
+        trustExplicitExecutionPolicy?: boolean;
+        projectId?: string | null;
+        createdByAgentId?: string | null;
+        assigneeAgentId?: string | null;
+      },
+    ) => {
+      assertExecutionPolicySeatsLawful(newIssueSeatRuleInput({
+        ...input,
+        executionPolicy: await resolveNewIssueExecutionPolicy(db, companyId, input),
+      }));
+    },
+
     createChild: async (parentIssueId: string, data: IssueChildCreateInput) => {
       const parent = await db
         .select()
@@ -10423,6 +10577,16 @@ export function issueService(
         .where(eq(issues.id, sourceIssueId))
         .then((rows) => rows[0] ?? null);
       if (!sourceIssue) throw notFound("Source issue not found");
+
+      // Board ruling 2026-11-27: judge every child's resulting policy before
+      // the first child exists. Children are created one transaction each, so
+      // a refusal in create() for child N would leave children 1..N-1 behind.
+      for (const child of data.children) {
+        await issueService(db).assertNewIssueSeatsLawful(sourceIssue.companyId, {
+          ...child,
+          projectId: child.projectId ?? sourceIssue.projectId ?? null,
+        });
+      }
 
       const requestFingerprint =
         createAcceptedPlanDecompositionRequestFingerprint({
@@ -10793,6 +10957,7 @@ export function issueService(
         assertCanReuseIssue,
         onDeduplicated,
         parkDeliberately: _parkDeliberately,
+        executionPolicySeatRules = "enforce",
         ...issueData
       } = data;
       const explicitTitle = issueData.title?.trim();
@@ -11230,25 +11395,25 @@ export function issueService(
         // no path to a terminal state once a disposition is missed (SUP-10835).
         // Project default wins over company default when both are set.
         if (!issueData.executionPolicy) {
-          let normalized: ReturnType<typeof resolveProjectDefaultIssueExecutionPolicy> = null;
-          if (issueData.projectId) {
-            const projectDefaultPolicy = await tx
-              .select({ defaultExecutionPolicy: projects.defaultExecutionPolicy })
-              .from(projects)
-              .where(and(eq(projects.id, issueData.projectId), eq(projects.companyId, companyId)))
-              .then((rows) => rows[0]?.defaultExecutionPolicy ?? null);
-            normalized = resolveProjectDefaultIssueExecutionPolicy(projectDefaultPolicy);
-          }
-          if (!normalized) {
-            const companyDefaultPolicy = await tx
-              .select({ defaultExecutionPolicy: companies.defaultExecutionPolicy })
-              .from(companies)
-              .where(eq(companies.id, companyId))
-              .then((rows) => rows[0]?.defaultExecutionPolicy ?? null);
-            normalized = resolveProjectDefaultIssueExecutionPolicy(companyDefaultPolicy);
-          }
+          const normalized = await resolveDefaultIssueExecutionPolicy(
+            tx,
+            companyId,
+            issueData.projectId ?? null,
+          );
           if (normalized) {
             issueData.executionPolicy = normalized as unknown as Record<string, unknown>;
+          }
+        }
+        const seatRuleInput = newIssueSeatRuleInput(issueData);
+        if (executionPolicySeatRules === "enforce") {
+          assertExecutionPolicySeatsLawful(seatRuleInput);
+        } else {
+          const seatConflicts = findExecutionPolicySeatConflicts(seatRuleInput);
+          if (seatConflicts.length > 0) {
+            logger.warn(
+              { companyId, originKind: issueData.originKind, originId: issueData.originId, conflicts: seatConflicts },
+              "new issue's execution policy seats its creator or assignee as reviewer or approver; platform producer warns, creating anyway",
+            );
           }
         }
         await assertIssueExecutionPolicyAgentReferencesResolve(
@@ -11987,6 +12152,7 @@ export function issueService(
         actorRunId?: string | null;
         actorRunStopId?: string | null;
         actorUserId?: string | null;
+        actorAgentApiKeyId?: string | null;
         boardApiKeyId?: string | null;
         /**
          * Internal only. Set by `provisionIssueExecutionWorkspace` when it writes
@@ -12068,6 +12234,7 @@ export function issueService(
         actorRunId,
         actorRunStopId,
         actorUserId,
+        actorAgentApiKeyId,
         boardApiKeyId,
         systemWorkspaceBinding,
         companyGuard,
@@ -12475,7 +12642,16 @@ export function issueService(
             parseProjectExecutionWorkspacePolicy(projectRow?.executionWorkspacePolicy),
             isolatedWorkspacesEnabled,
           ),
-          suppliedExecutionWorkspaceId: issueData.executionWorkspaceId,
+          // SUP-24798: re-supplying the id the issue already holds changes no
+          // binding, so it is not an override. The delivery-identity stamp on a
+          // project_primary row re-supplies the stored id (board refresh and the
+          // agent's entry into review); counting it refused that write in every
+          // allowIssueOverride:false project. A different id, or any
+          // preference, is still checked as before.
+          suppliedExecutionWorkspaceId:
+            issueData.executionWorkspaceId === existing.executionWorkspaceId
+              ? undefined
+              : issueData.executionWorkspaceId,
           suppliedExecutionWorkspacePreference: issueData.executionWorkspacePreference,
         });
       }
@@ -12519,6 +12695,7 @@ export function issueService(
       // the pre-transaction read. A lock that appears between those reads is
       // still cleared by the write, and the held wake must be promoted.
       const clearedExecutionRunId: { value: string | null } = { value: null };
+      const lostFutureMonitorCheckRecorded = { value: false };
 
       const runUpdate = async (tx: any) => {
         // The receipt baseline must be read under the same row lock as the
@@ -12774,6 +12951,16 @@ export function issueService(
           return null;
         }
         await recordChatCompletion(tx, receiptExisting, updated);
+        if (await logLostFutureMonitorCheck(tx as unknown as Db, receiptExisting, updated, {
+          actorType: actorAgentId ? "agent" : actorUserId ? "user" : "system",
+          actorId: actorAgentId ?? actorUserId ?? "issue_service",
+          boardApiKeyId: boardApiKeyId ?? null,
+          agentApiKeyId: actorAgentApiKeyId ?? null,
+          agentId: actorAgentId ?? null,
+          runId: actorAgentId ? actorRunId ?? null : null,
+        }, activityPublications)) {
+          lostFutureMonitorCheckRecorded.value = true;
+        }
         // An operator explicitly choosing a disposition owns that decision,
         // including choosing In Review while the conversation is Idle.
         if (actorUserId && issueData.status !== undefined) {
@@ -13201,6 +13388,9 @@ export function issueService(
       if (!isTransactionHandle(dbOrTx) && !postCommitActions) {
         await executeIssuePostCommitActions(db, ownedPostCommitActions);
       }
+      if (result && lostFutureMonitorCheckRecorded.value) {
+        issuesWithRecordedLostFutureMonitorCheck.add(result);
+      }
       return result;
     },
 
@@ -13242,27 +13432,55 @@ export function issueService(
 
     remove: (id: string) =>
       db.transaction(async (tx) => {
-        const [lockedIssue] = await tx
-          .select({ companyId: issues.companyId, status: issues.status })
-          .from(issues)
-          .where(eq(issues.id, id))
-          .for("update");
-        if (!lockedIssue) return null;
+        const [carrier] = await tx.select({ companyId: issues.companyId }).from(issues).where(eq(issues.id, id));
+        if (!carrier) return null;
+        // Match park admission's source-before-carrier lock order, including released fences.
+        const actionSources = await tx.select({ sourceId: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, carrier.companyId),
+          or(eq(issueRecoveryActions.recoveryIssueId, id), sql`exists (
+            select 1 from ${issueTreeHolds}
+            where ${issueTreeHolds.companyId} = ${carrier.companyId} and ${issueTreeHolds.rootIssueId} = ${id}
+              and ${issueTreeHolds.mode} = 'pause' and ${issueTreeHolds.status} in ('active', 'released')
+              and ${recoveryActionIdentityMatches(sql`${issueTreeHolds.recoveryCarrierPark} ->> 'recoveryActionId'`, sql`${issueRecoveryActions.id}`)}
+          )`),
+        ));
+        const sourceIds = [...new Set(actionSources.map(row => row.sourceId))].sort();
+        if (sourceIds.length) await tx.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.companyId, carrier.companyId), inArray(issues.id, sourceIds),
+        )).orderBy(asc(issues.id)).for("update");
+        const [lockedCarrier] = await tx.select({ status: issues.status }).from(issues).where(and(
+          eq(issues.id, id), eq(issues.companyId, carrier.companyId),
+        )).for("update");
+        if (!lockedCarrier) return null;
+        const [entryReceipt] = await tx.select({ id: issueReviewEntryReceipts.id }).from(issueReviewEntryReceipts)
+          .where(and(eq(issueReviewEntryReceipts.companyId, carrier.companyId), eq(issueReviewEntryReceipts.issueId, id))).limit(1);
+        if (entryReceipt) throw reviewEntryReceiptRetained("Issue", entryReceipt.id);
+        const parks = await tx.select({ status: issueTreeHolds.status, actionStatus: issueRecoveryActions.status,
+          actionSourceId: issueRecoveryActions.sourceIssueId }).from(issueTreeHolds).leftJoin(issueRecoveryActions, and(
+          eq(issueRecoveryActions.companyId, carrier.companyId),
+          recoveryActionIdentityMatches(sql`${issueTreeHolds.recoveryCarrierPark} ->> 'recoveryActionId'`, sql`${issueRecoveryActions.id}`),
+        )).where(and(eq(issueTreeHolds.companyId, carrier.companyId), eq(issueTreeHolds.rootIssueId, id),
+          eq(issueTreeHolds.mode, "pause"), inArray(issueTreeHolds.status, ["active", "released"]),
+          sql`${issueTreeHolds.recoveryCarrierPark} is not null`));
+        if (parks.some(hold => hold.status === "active" || !hold.actionSourceId || !sourceIds.includes(hold.actionSourceId) ||
+            !hold.actionStatus || !["resolved", "cancelled"].includes(hold.actionStatus))) {
+          throw conflict("Recovery carrier cannot be deleted while its board park has pending effects.");
+        }
         // The issue lock serializes this check with attribution FK insertion.
         // Invalidating proof does not make its child contribution disposable.
         const [attribution] = await tx
           .select({ id: issueChildCarrierAttributions.id })
           .from(issueChildCarrierAttributions)
           .where(and(
-            eq(issueChildCarrierAttributions.companyId, lockedIssue.companyId),
+            eq(issueChildCarrierAttributions.companyId, carrier.companyId),
             or(
-              lockedIssue.status !== "cancelled" ? eq(issueChildCarrierAttributions.childIssueId, id) : sql`false`,
+              lockedCarrier.status !== "cancelled" ? eq(issueChildCarrierAttributions.childIssueId, id) : sql`false`,
               and(
                 eq(issueChildCarrierAttributions.ancestorIssueId, id),
                 sql`EXISTS (
                   SELECT 1 FROM ${issues}
                   WHERE ${issues.id} = ${issueChildCarrierAttributions.childIssueId}
-                    AND ${issues.companyId} = ${lockedIssue.companyId} AND ${issues.status} <> 'cancelled'
+                    AND ${issues.companyId} = ${carrier.companyId} AND ${issues.status} <> 'cancelled'
                 )`,
               ),
             ),
@@ -13332,6 +13550,7 @@ export function issueService(
       agentId: string,
       expectedStatuses: string[],
       checkoutRunId: string | null,
+      options: { enforceExecutionPolicySeatRules?: boolean } = {},
     ) => {
       const issueCompany = await db
         .select({ companyId: issues.companyId, status: issues.status })
@@ -13400,7 +13619,13 @@ export function issueService(
       await clearCheckoutRunIfTerminal(id);
 
       return db.transaction(async (tx) => {
-        const lockedIssue = await tx.select({ status: issues.status }).from(issues)
+        const lockedIssue = await tx.select({
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+          createdByAgentId: issues.createdByAgentId,
+          executionPolicy: issues.executionPolicy,
+          executionState: issues.executionState,
+        }).from(issues)
           .where(and(eq(issues.id, id), eq(issues.companyId, issueCompany.companyId)))
           .for("update").then((rows) => rows[0] ?? null);
         if (!lockedIssue) throw notFound("Issue not found");
@@ -13408,6 +13633,9 @@ export function issueService(
           throw conflict("Issue cannot be checked out because it is already closed", {
             code: "checkout_refused_terminal_status", issueId: id, status: lockedIssue.status,
           });
+        }
+        if (options.enforceExecutionPolicySeatRules === true) {
+          assertIssueUpdateSeatsLawful(lockedIssue, { assigneeAgentId: agentId });
         }
         // Keep every acquisition read and fallback stamp on this connection.
         const db = tx as unknown as Db;

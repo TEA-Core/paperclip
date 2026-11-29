@@ -33,8 +33,10 @@ export {
 } from "./service.js";
 export {
   DEFAULT_MAX_LIVENESS_CONTINUATION_ATTEMPTS,
+  LIVENESS_CONTINUATION_ISSUE_WINDOW_MS,
   RUN_LIVENESS_CONTINUATION_REASON,
   buildRunLivenessContinuationIdempotencyKey,
+  countRecentRunLivenessContinuationWakes,
   decideRunLivenessContinuation,
   findExistingRunLivenessContinuationWake,
   readContinuationAttempt,

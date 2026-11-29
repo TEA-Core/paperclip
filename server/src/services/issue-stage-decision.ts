@@ -4,6 +4,7 @@ import type { IssueExecutionDecisionOutcome } from "@paperclipai/shared";
 import {
   applyIssueExecutionPolicyTransition,
   assertExecutionDecisionSnapshotCurrent,
+  certifiedExecutionDecisionBinding,
   isReviewChangesRequestedTransition,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
@@ -65,7 +66,13 @@ export async function applyReviewEscalationDecision(args: {
   issue: ReviewEscalationDecisionIssue;
   requestedStatus: "done" | "in_progress";
   decisionBody: string;
-  actor: { agentId: string | null; userId: string | null; runId: string | null };
+  actor: {
+    agentId: string | null;
+    userId: string | null;
+    runId: string | null;
+    agentApiKeyId?: string | null;
+    boardApiKeyId?: string | null;
+  };
   // SUP-17552: how a final-stage approval (the ladder completed) lands the card.
   // "handback" (default) keeps the return-assignee in_progress hand-back; "done"
   // renders the final-stage `done` close. The caller is responsible for running
@@ -78,6 +85,9 @@ export async function applyReviewEscalationDecision(args: {
   // The caller already compared the full snapshot, status included, under the
   // issue row lock it still holds, and its own resolver wrote the status since.
   skipStatusCompare?: boolean;
+  // The final delivery this request's preflight certified, stamped with the
+  // decision's id after it commits. The decision is bound to its head.
+  certifiedFinalDelivery?: Record<string, unknown> | null;
 }): Promise<{
   id: string;
   status: string;
@@ -157,7 +167,10 @@ export async function applyReviewEscalationDecision(args: {
     }
   }
   updateFields.actorAgentId = actor.agentId ?? null;
+  updateFields.actorRunId = actor.agentId ? actor.runId ?? null : null;
   updateFields.actorUserId = actor.userId ?? null;
+  updateFields.actorAgentApiKeyId = actor.agentId ? actor.agentApiKeyId ?? null : null;
+  updateFields.boardApiKeyId = actor.userId ? actor.boardApiKeyId ?? null : null;
   if (transition.workflowControlledAssignment) {
     updateFields.workflowControlledAssignment = true;
   }
@@ -188,6 +201,13 @@ export async function applyReviewEscalationDecision(args: {
       outcome: decision.outcome,
       body: decision.body,
       createdByRunId: actor.runId ?? null,
+      ...certifiedExecutionDecisionBinding(
+        existingState,
+        args.certifiedFinalDelivery
+          ? { approvalStatus: { finalDelivery: { ...args.certifiedFinalDelivery, decisionId } } }
+          : null,
+        decisionId,
+      ),
     });
     return issueService(db).update(
       issue.id,

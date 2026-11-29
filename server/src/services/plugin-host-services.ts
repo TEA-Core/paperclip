@@ -45,6 +45,15 @@ import { issueApprovalService } from "./issue-approvals.js";
 import { approvalService } from "./approvals.js";
 import { getStorageService } from "../storage/index.js";
 import { subscribeCompanyLiveEvents } from "./live-events.js";
+import {
+  pluginCanReadIssues,
+  pluginEntityPayloadForRecipient,
+  pluginEventForRecipient,
+  pluginIssueRecordForRecipient,
+  pluginIssueRelationsForRecipient,
+  pluginRunPayloadForRecipient,
+} from "./plugin-event-issue-visibility.js";
+import { createRunIssueLookup } from "./run-issue-lookup.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
 import { pluginRegistryService } from "./plugin-registry.js";
@@ -76,6 +85,7 @@ import type { IncomingMessage, RequestOptions as HttpRequestOptions } from "node
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
@@ -87,6 +97,7 @@ import {
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { recordProviderPluginSpan, type ParsedTraceparent } from "../instrumentation.js";
+import { assertIssueUpdateSeatsLawful } from "./execution-policy-seat-rules.js";
 
 // ---------------------------------------------------------------------------
 // SSRF protection for plugin HTTP fetch
@@ -735,6 +746,7 @@ export function buildHostServices(
   } = {},
 ): HostServices & { dispose(): void } {
   const registry = pluginRegistryService(db);
+  const runIssueId = createRunIssueLookup(db);
   const stateStore = pluginStateStore(db);
   const pluginDb = pluginDatabaseService(db);
   const secretsHandler = createPluginSecretsHandler({ db, pluginId });
@@ -897,6 +909,39 @@ export function buildHostServices(
   };
 
   /**
+   * SUP-24563: the execution state (which review stage is pending, who is
+   * seated in it and who seated them) is written only by the execution-policy
+   * engine. A plugin issue create may not carry it, not even `null`: it could
+   * seat any agent in a review stage. (An issue update never writes it: only
+   * the declared `PLUGIN_ISSUE_UPDATE_PATCH_FIELDS` pass.)
+   */
+  const refusePluginExecutionStateWrite = (fields: Record<string, unknown>) => {
+    if (Object.prototype.hasOwnProperty.call(fields, "executionState")) {
+      throw unprocessable("executionState is written only by the execution policy; a plugin issue write cannot set it");
+    }
+  };
+
+  /**
+   * SUP-24563 N1: a monitor's `scheduledBy: "board"` stamp is reserved for
+   * monitors a board user scheduled through the HTTP routes (which restamp it
+   * from the authenticated actor). A plugin principal is never a board user,
+   * so a plugin issue create can never carry that stamp: any monitor it
+   * schedules is assignee-scheduled. This keeps a plugin-created monitor's
+   * recovery card out of the reserved live-run lane.
+   */
+  const restampPluginMonitorScheduledBy = (fields: Record<string, unknown>): Record<string, unknown> => {
+    let next = fields;
+    const policy = fields.executionPolicy;
+    if (isRecord(policy) && isRecord(policy.monitor) && policy.monitor.scheduledBy !== "assignee") {
+      next = { ...next, executionPolicy: { ...policy, monitor: { ...policy.monitor, scheduledBy: "assignee" } } };
+    }
+    if (next.monitorScheduledBy !== undefined && next.monitorScheduledBy !== "assignee") {
+      next = { ...next, monitorScheduledBy: "assignee" };
+    }
+    return next;
+  };
+
+  /**
    * Verify `userId` is an active human member of `companyId` before letting a
    * plugin attribute a mutation to them. Mirrors the authorization bar the
    * web app's own board routes apply — a plugin can only ever attribute an
@@ -1009,6 +1054,10 @@ export function buildHostServices(
         sourceRunId: interaction.sourceRunId ?? null,
         ...(planReviewInteraction ? { planReviewInteraction } : {}),
         mutation: "interaction",
+        // SUP-24563: a human action a plugin relays is attributed to that
+        // human, but the live-run cap keeps it out of the human/board slots.
+        pluginId,
+        pluginKey,
       },
       requestedByActorType: "user",
       requestedByActorId: args.actorUserId,
@@ -1186,7 +1235,9 @@ export function buildHostServices(
         previousBlockedByIssueIds: previous.blockedBy.map((relation) => relation.id),
       },
     });
-    return relations;
+    // A plugin without issues.read gets relation summaries reduced to titles
+    // and allow-listed metadata, the same as from issues.relations.get.
+    return pluginCanReadIssues(options.manifest) ? relations : pluginIssueRelationsForRecipient(relations);
   };
 
   const getIssueCostSummary = async (
@@ -1593,9 +1644,10 @@ export function buildHostServices(
         await scopedBus.emit(params.name, params.companyId, params.payload);
       },
       async subscribe(params: { eventPattern: string; filter?: Record<string, unknown> | null }) {
+        const canReadIssues = pluginCanReadIssues(options.manifest);
         const handler = async (event: import("@paperclipai/plugin-sdk").PluginEvent) => {
           if (notifyWorker) {
-            notifyWorker("onEvent", { event });
+            notifyWorker("onEvent", { event: pluginEventForRecipient(event, canReadIssues) });
           }
         };
         if (params.filter) {
@@ -1944,6 +1996,7 @@ export function buildHostServices(
       async create(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        refusePluginExecutionStateWrite(params as Record<string, unknown>);
         const { actorAgentId, actorUserId, actorRunId, originKind, surfaceVisibility, ...issueInput } = params;
         const normalizedOriginKind = normalizePluginOriginKind(
           surfaceVisibility === "plugin_operation" && !originKind
@@ -1960,7 +2013,7 @@ export function buildHostServices(
         // record an origin run.
         const verifiedOriginRunId: string | null = null;
         const issue = (await issues.create(companyId, {
-          ...(issueInput as any),
+          ...(restampPluginMonitorScheduledBy(issueInput as Record<string, unknown>) as any),
           originKind: normalizedOriginKind,
           originId: params.originId ?? null,
           originRunId: verifiedOriginRunId,
@@ -1982,6 +2035,9 @@ export function buildHostServices(
             originId: issue.originId,
             billingCode: issue.billingCode,
             blockedByIssueIds: params.blockedByIssueIds ?? [],
+            projectId: issue.projectId ?? null,
+            projectWorkspaceId: issue.projectWorkspaceId ?? null,
+            description: issue.description ?? null,
           },
         });
         return issue;
@@ -2004,6 +2060,9 @@ export function buildHostServices(
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
         }
+        // Board ruling 2026-11-27: a plugin reassign obeys the same seat rule
+        // as a PATCH reassign.
+        assertIssueUpdateSeatsLawful(existing, { assigneeAgentId: patch.assigneeAgentId as string | null | undefined });
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
           actorAgentId,
@@ -2031,7 +2090,10 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         requireInCompany("Issue", await issues.getById(params.issueId), companyId);
-        return await issues.getRelationSummaries(params.issueId);
+        const relations = await issues.getRelationSummaries(params.issueId);
+        // A plugin without issues.read gets related issue titles and
+        // allow-listed metadata only; a scheduled retry loses its error text.
+        return pluginCanReadIssues(options.manifest) ? relations : pluginIssueRelationsForRecipient(relations);
       },
       async setBlockedBy(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2185,7 +2247,7 @@ export function buildHostServices(
           ]))
           : undefined;
 
-        return {
+        const subtree = {
           rootIssueId: rootIssue.id,
           companyId,
           issueIds,
@@ -2198,6 +2260,39 @@ export function buildHostServices(
                 assignees: Object.fromEntries(assigneeRows.map((agent) => [
                   agent.id,
                   { ...agent, status: agent.status as Agent["status"] } as PluginIssueAssigneeSummary,
+                ])),
+              }
+            : {}),
+        };
+        if (pluginCanReadIssues(options.manifest)) return subtree;
+        // A plugin without issues.read gets issue, relation and document
+        // titles and allow-listed metadata only; run summaries and relation
+        // scheduled retries lose their error text. Assignee summaries
+        // describe agents and stay unchanged.
+        return {
+          ...subtree,
+          issues: subtree.issues.map(pluginIssueRecordForRecipient),
+          ...(subtree.relations
+            ? {
+                relations: Object.fromEntries(Object.entries(subtree.relations).map(([issueId, relation]) => [
+                  issueId,
+                  pluginIssueRelationsForRecipient(relation),
+                ])),
+              }
+            : {}),
+          ...(subtree.documents
+            ? {
+                documents: Object.fromEntries(Object.entries(subtree.documents).map(([issueId, summaries]) => [
+                  issueId,
+                  summaries.map(pluginIssueRecordForRecipient),
+                ])),
+              }
+            : {}),
+          ...(subtree.activeRuns
+            ? {
+                activeRuns: Object.fromEntries(Object.entries(subtree.activeRuns).map(([issueId, runs]) => [
+                  issueId,
+                  runs.map(pluginIssueRecordForRecipient),
                 ])),
               }
             : {}),
@@ -2406,9 +2501,13 @@ export function buildHostServices(
           issueId: rootIssue.id,
           companyId,
           subtreeIssueIds,
-          relations: Object.fromEntries(relationPairs),
+          relations: Object.fromEntries(
+            pluginCanReadIssues(options.manifest)
+              ? relationPairs
+              : relationPairs.map(([issueId, relations]) => [issueId, pluginIssueRelationsForRecipient(relations)] as const),
+          ),
           approvals: approvalRows,
-          runs,
+          runs: pluginCanReadIssues(options.manifest) ? runs : runs.map(pluginIssueRecordForRecipient),
           costs: costsSummary,
           openBudgetIncidents,
           invocationBlocks,
@@ -2418,7 +2517,9 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         if (!inCompany(await issues.getById(params.issueId), companyId)) return [];
-        return (await issues.listComments(params.issueId)) as IssueComment[];
+        const comments = (await issues.listComments(params.issueId)) as IssueComment[];
+        // A plugin without issues.read gets comment metadata without bodies.
+        return pluginCanReadIssues(options.manifest) ? comments : comments.map(pluginIssueRecordForRecipient);
       },
       async createComment(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2485,6 +2586,9 @@ export function buildHostServices(
                 issueId: issue.id,
                 commentId: comment.id,
                 mutation: "comment",
+                // SUP-24563: relayed, so not a human/board wake for the live-run cap.
+                pluginId,
+                pluginKey,
               },
               requestedByActorType: "user",
               requestedByActorId: params.actorUserId,
@@ -2747,6 +2851,9 @@ export function buildHostServices(
             payload: {
               approvalId: approval.id,
               approvalStatus: approval.status,
+              // SUP-24563: relayed, so not a human/board wake for the live-run cap.
+              pluginId,
+              pluginKey,
             },
             requestedByActorType: "user",
             requestedByActorId: params.actorUserId,
@@ -3263,11 +3370,17 @@ export function buildHostServices(
           .orderBy(desc(activityLog.createdAt))
           .limit(limit)
           .offset(offset);
-        return rows.map((row) => ({
-          ...row,
-          details: row.details && typeof row.details === "object"
-            ? sanitizeRecord(row.details)
-            : row.details ?? null,
+        const canReadIssues = pluginCanReadIssues(options.manifest);
+        return Promise.all(rows.map(async (row) => {
+          if (!row.details || typeof row.details !== "object") return { ...row, details: row.details ?? null };
+          const details = sanitizeRecord(row.details);
+          const resolvedRunIssueId = !canReadIssues && row.entityType === "heartbeat_run"
+            ? await runIssueId(companyId, { ...details, runId: row.entityId })
+            : undefined;
+          return {
+            ...row,
+            details: pluginEntityPayloadForRecipient(row.entityType, details, canReadIssues, resolvedRunIssueId),
+          };
         }));
       },
     },
@@ -3384,11 +3497,15 @@ export function buildHostServices(
             activeSubscriptions.delete(entry);
           };
 
-          const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
-            const payload = event.payload as Record<string, unknown> | undefined;
-            if (!payload || payload.runId !== run.id) return;
-
-            if (event.type === "heartbeat.run.log" || event.type === "heartbeat.run.event") {
+          // Run output reaches the worker only as this plugin may read it: a
+          // plugin with issues.read gets every event unchanged and at once; a
+          // plugin without it gets metadata for a run on an issue, and output
+          // without free-form error and message text for a run with no issue,
+          // through a chain that keeps publish order while the run's issue is
+          // resolved.
+          const canReadIssues = pluginCanReadIssues(options.manifest);
+          const deliver = (type: string, payload: Record<string, unknown>) => {
+            if (type === "heartbeat.run.log" || type === "heartbeat.run.event") {
               notifyWorker("agents.sessions.event", {
                 sessionId: params.sessionId,
                 runId: run.id,
@@ -3398,7 +3515,7 @@ export function buildHostServices(
                 message: (payload.chunk as string) ?? (payload.message as string) ?? null,
                 payload: payload,
               });
-            } else if (event.type === "heartbeat.run.status") {
+            } else if (type === "heartbeat.run.status") {
               const status = payload.status as string;
               if (TERMINAL_STATUSES.has(status)) {
                 notifyWorker("agents.sessions.event", {
@@ -3425,6 +3542,20 @@ export function buildHostServices(
                 });
               }
             }
+          };
+          let delivery = Promise.resolve();
+          const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
+            const payload = event.payload as Record<string, unknown> | undefined;
+            if (!payload || payload.runId !== run.id) return;
+            if (canReadIssues) {
+              deliver(event.type, payload);
+              return;
+            }
+            delivery = delivery.then(async () => {
+              deliver(event.type, pluginRunPayloadForRecipient(payload, false, await runIssueId(companyId, payload)));
+            }).catch((err) => {
+              logger.warn({ err, pluginId, pluginKey, runId: run.id }, "session event delivery failed; event dropped");
+            });
           });
 
           // Safety-net timeout: if the run never reaches a terminal status,

@@ -94,6 +94,68 @@ be completed and the last recorded decision to be approved; a pending post-merge
 stage does not delay that stamp. The review workflow follows stage order and
 waits for post-merge stages before closing `done`.
 
+An issue's creator and its assignee never hold a reviewer or approver seat.
+Every caller-driven create and update path refuses a write that breaks this
+rule; the platform producers listed below warn or are exempt by design. A write
+is judged against the issue as it will be after the write.
+
+Caller-driven create paths are judged inside the issue service on the policy
+the issue will carry, including a policy inherited from the project or company
+default: issue create, child create, accepted-plan decomposition, a
+`suggest_tasks` accept, the runner `create_task` tool, a manual or API routine
+run (`POST /api/routines/{id}/run`, judged before anything is created, with the
+effective assignee including a per-run override and a manual runner as
+creator), decision and delegation effects (including the delegated issue a
+status decision creates), and the plugin host `issues.create`.
+Caller-driven update paths use one shared check: `PATCH /api/issues/{id}`
+(assignee, policy, both, the `monitor` alias, and a whole-policy replace),
+checkout, the runner `reassign_task` tool, the decision `assign_issue` effect
+and the plugin host `issues.update`. Routine create, update and revision
+restore apply the same rule to the routine's policy, its assignee and the agent
+that created it.
+
+Routine dispatch with no caller refuses too (board ruling 2026-11-28): a
+scheduled or webhook dispatch and a pipeline stage-entry automation routine run
+judge the issue they would create on the policy it would carry (the routine's,
+else the inherited project or company default). On a conflict no issue is
+created; the routine run is recorded with status `failed` and the conflict
+message as its `failureReason`, and the trigger's `lastResult` reads
+`Execution failed`. A scheduled or webhook run also logs the
+`routine.run_triggered` activity with `status: "failed"` and the
+`failureReason`, so the routine's owner and the board see it in the routine's
+runs and activity. A pipeline stage-entry run also fails its automation
+execution, which writes an `automation_failed` case event with the reason. A
+webhook sender still receives `202` with the failed run. The recorded reason
+also says how to recover: after the policy is fixed, a blocked pipeline
+stage-entry automation must be re-triggered (a fresh stage entry or a new run),
+because a plain automation retry re-executes under the same idempotency key and
+replays the recorded refusal without creating an issue.
+
+Platform producers that warn instead (they create the issue and the server
+logs the conflict): inbound email, inbound chat, external-service monitor
+recovery, exhausted-recovery escalation, task-watchdog review, the agent chat
+conversation, and the hidden bookkeeping issues (status card compile and
+refresh, summary-slot generation, the company-skills test harness issue, and
+the onboarding seed task).
+
+Platform updates exempt by design (not judged): stage-machine seating of the
+active participant, recovery reassignment (behind the self-satisfying
+review-stage gate), task-watchdog reopen, interaction hand-backs, and
+auto-checkout with an unchanged assignee.
+
+The server compares agent ids, never names: an agent participant against
+`createdByAgentId` and `assigneeAgentId`. User participants are not judged,
+matching the agent tools' rule. An assignee equal to the stored one counts as
+left alone. A violation is refused with `422` and the code
+`execution_policy_seat_conflict`; `details` names the seat (`reviewer` or
+`approver`), the stage, the participant id and the conflicting role (`creator`
+or `assignee`). The rule applies to agent and board callers alike, and the
+server never removes a seat to make a write pass. Two limits keep stored cards
+repairable without a migration: the creator is judged only when the write
+changes the seats, and the assignee is not judged while an active stage holds
+the card (it is `in_review`, or blocked with a pending stage whose current
+participant is the assignee) unless the write moves the assignee.
+
 For a native completion review addressed to an agent, the server saves the review
 card and a durable reviewer wake in the same transaction. The reviewer can act
 on the child task even when its own parent task waits for that child. The child
@@ -708,6 +770,134 @@ Use an issue-backed recovery action only when the recovery is genuinely independ
 
 A comment or system notice can be evidence for a recovery action, but it is not a recovery action by itself. Comment-only recovery is not a healthy liveness path because it does not define a typed owner, wake or monitor policy, retry bound, timeout, escalation path, or resolution outcome.
 
+#### Board-accepted unresolved recovery carrier park
+
+The board can explicitly accept an intentionally unresolved carrier disposition
+with `POST /api/issues/:id/recovery-carrier-park`. The read-only
+`GET /api/issues/:id/recovery-carrier-park/candidate` supplies current identity,
+ownership, status-version and terminal-blocker expectations; the board chooses
+the historical rejected confirmation and supplies its acceptance reason.
+The rejected confirmation is provenance, not consent by itself.
+
+Admission requires the exact same-company source/action/carrier linkage, an
+escalated/exhausted board-owned action without wake/monitor policy, current
+decision and blocker snapshots, and no carrier-subtree execution, queued work,
+execution locks or scheduled monitor. A source with a scheduled monitor must
+settle that schedule before parking; this operation never clears it.
+Deferred issue-execution receipts count as queued work, including verified
+interaction input and persisted issue/task identities in wake context or deferred
+skip metadata; park admission must not silently abandon that input.
+Unfinished `skipped` receipts with a deferrable reason also count as pending
+execution on the carrier tree or exact action. Acceptance rejects them atomically
+rather than retiring or discarding them. Finished skips, terminal skip reasons
+and unrelated bare-source receipts do not create a carrier execution conflict.
+
+The acceptance binding, ordinary manual pause hold and audit event commit
+together. Source and recovery-action rows are read-only: no resolution,
+cancellation, attempt/evidence refresh, supersession, replacement action, monitor
+or wake is authorized. Repeated identical acceptance returns the same hold.
+While the acceptance is active, the exact-action binding gates automatic action
+upserts and source recovery re-arm, including exhaustion drain; board release
+lifts that gate but is not new source repair authority. Independent authorized
+board resolution remains separate. This is not a general source-task pause.
+The active company/action binding is unique; unbound or released holds do not
+occupy that slot.
+New bindings store the database's canonical source, action, decision, assignee
+and blocker UUIDs. Equivalent blocker ordering and UUID letter case do not make
+an otherwise identical acceptance stale; persisted consent is not rewritten.
+Source and admission gates compare uppercase, compact and braced UUID spellings
+consistently, including older bindings, without casting untrusted saved JSON,
+rewriting stored consent or touching the action row. Malformed aliases sharing
+the protected UUID's hex digits fail closed. Admission also checks the
+server-derived action identity in queued wake context.
+Exhaustion drain excludes the exact parked action before its bounded candidate
+page, so parked rows cannot hide later eligible work. Carrier eligibility and
+wake preflight use the lock-holding transaction; wake publication follows commit.
+Locked preflight distinguishes a board park, an existing live monitor and ordinary
+unavailability. Park refusal posts no missing-owner notice or fallback audit.
+An existing monitor keeps its schedule and metadata without creating a carrier.
+Monitor admission rereads the exact action under the source lock and skips a
+stale or independently resolved action without falling back to a new carrier.
+Due and future checks use one clock sample taken after acquiring that lock.
+Recovery notices recheck the exact source/action under the source lock, including
+the comment's source-recency update.
+Attention projection treats uppercase legacy UUIDs as the same identity without
+rewriting consent. A candidate with live blockers remains discoverable, but its
+board form explains the blocker that prevents terminal-only admission.
+Stale execution-pointer cleanup retains the source lock and pointer compare-and-set
+checks without suppressing unrelated source maintenance. Healthy-child blocker
+repair rechecks the source-action gate under the source lock and preserves an
+operator's terminal source close that won that lock. Active typed parks prevent
+automatic stale-review carrier archival; ordinary unparked cleanup and review-stage
+archival rules are unchanged.
+
+The carrier stays visible and nonterminal. Its accepted park is separate from
+the source's unresolved escalation and from actual dependency counts/tree
+liveness. Terminal blocker history is retained; the ordinary all-done re-block
+PATCH guard is unchanged. Exhaustion, a generic pause, comments and historical
+rejection never create acceptance. A stale binding surfaces attention and keeps
+the manual execution hold; it cannot grant a fresh run.
+Attention reads direct blocker facts and park consent in one company-scoped
+statement, including when the caller already owns a transaction. The graph uses
+that same root-blocker snapshot, so neither a concurrent reopen nor a late park
+acceptance can combine live blocker facts with unrelated accepted consent.
+Deferred promotion rechecks the typed park under the issue lock. The ordinary
+pause's verified-interaction exception cannot bypass a carrier park: a legacy
+deferred receipt is cancelled without a run and cannot replay on release.
+Action-associated wake admission locks the source and carrier before an
+issue-scoped target or queue insertion. Action-only coalescing preserves its
+existing run-first order before that gate. A typed park takes priority over
+ordinary holds anywhere in its subtree;
+nested ordinary holds remain active and require their own explicit release.
+Typed inheritance follows the full same-company parent chain in one recursive
+read for non-root lookups, using UNION cycle deduplication and a visited set.
+The root fast path, ordinary 100-node budget and nearest fallback stay unchanged.
+Native dependency/child-completion producers persist a terminal skipped intent
+when the carrier is parked. A native dispatch attempt suppressed by a park also
+marks its original intent skipped; release cannot replay it. Other native
+deferral policies remain unchanged.
+
+Early scheduling, cutoff and budget deferrals take the same exact-action and
+issue locks before coalescing or persisting replay work. A typed park refuses
+that work and terminally skips the original native intent; ordinary quiescence
+still defers normally. The dormant wake-queue module preserves the same typed
+fence instead of granting its ordinary verified-interaction exception.
+
+Action-only coalescing isolates a nonfatal context-snapshot update in a
+savepoint when it already owns a transaction. Its diagnostic run-log event is
+recorded after that transaction settles, including with a one-connection pool.
+A coalesced receipt associated with a queued, running or scheduled-retry run
+still counts as active admission work even if its diagnostic snapshot failed.
+
+Blocked-recovery candidate selection excludes the current typed paused subtree
+and sources with an exact protected active/escalated action before applying
+its bounded ordinary-work limit. The fence applies only while the park is
+active; board release lifts it.
+This is not a bare-source or global exhausted-action exemption; locked per-issue
+checks still handle parks accepted after candidate selection.
+
+A typed park intentionally excludes comment delivery. Existing manual-pause
+admission rejects ordinary issue-comment writes, and the composer stays disabled.
+Internal wake attempts do not create a deferred delivery queue. Board release
+does not replay those attempts or start work.
+
+Only an explicit board `POST /api/issues/:id/recovery-carrier-park/:holdId/release`
+retires the acceptance and releases this hold. It checks the bound action's UUID
+identity regardless of letter case, audits atomically and repeats idempotently.
+It changes no source/action row, starts no work, and does not approve a review
+stage or authorize repair. The park gate refuses only automated supersession,
+re-mint, upsert and monitor/carrier re-arm of the exact bound action while the
+acceptance is active; unrelated source sweeps (stranded, stale-lock, orphan)
+keep running, and release lifts the gate.
+Ordinary subtree resume/release cannot bypass that operation. No timer, TTL,
+sentinel blocker or consent backfill exists. Rollback retains the pause and audit
+evidence; it must not release holds or revive source recovery as cleanup.
+Deleting a carrier is refused while its typed park is active, or while a
+released binding still protects unresolved source effects. The shared removal
+service takes source locks before the carrier lock and rechecks the fence.
+Deletion cannot cascade away that fence or clear the bound unresolved action's
+carrier pointer; an unrelated ordinary card remains deletable.
+
 #### Recovery action freshness
 
 Source-scoped recovery actions are snapshots of the source issue's liveness state at the time the action was opened. They must be revalidated after newer durable source activity, including source issue status changes, assignee changes, blocker changes, execution policy or monitor changes, document or work-product updates that define a valid waiting path, and structured resume or disposition updates.
@@ -794,7 +984,7 @@ When an execution-policy review stage has a pending agent participant, the parti
 
 ### Issue monitors
 
-An issue monitor is a one-shot deferred action path for agent-owned issues in `in_progress` or `in_review`.
+An issue monitor is a one-shot deferred action path for agent-owned issues in `in_progress`, `in_review`, or `blocked`.
 
 Use a monitor when the current assignee owns a future check against an async system or external service. Examples include Greptile review loops, GitHub checks, Vercel deployments, or provider jobs where the agent should come back later and decide what happens next.
 
@@ -806,6 +996,17 @@ Monitor policy lives under `executionPolicy.monitor` and includes:
 - `externalRef`: optional external-service reference input; Paperclip treats it as secret-adjacent, redacts it before persistence/visibility, and omits it from activity and wake payloads
 - `timeoutAt`, `maxAttempts`, and `recoveryPolicy`: optional recovery hints for bounded waits
 
+On creation, send these fields inside `executionPolicy.monitor`. The create
+response and a fresh issue read expose the saved policy there, with its scheduled
+time also in `monitorNextCheckAt`. Top-level create inputs such as
+`monitorNextCheckAt`, `monitorRecoveryPolicy`, `monitorServiceName`, and
+`monitorMaxAttempts` are rejected with a validation error naming the fields;
+they are not monitor-setting aliases. This applies to REST requests and MCP tool
+calls. MCP create and update calls return `isError: true` for unsupported fields,
+before any issue write. The served OpenAPI and MCP create schema advertise the
+nested policy. `scheduledBy` is derived from the authenticated actor, and
+`externalRef` retains the redaction behavior above.
+
 `PATCH /api/issues/{id}` also accepts a top-level `monitor` alias for `executionPolicy.monitor`. The route normalizes it into a partial `executionPolicy` write that preserves the other stored policy fields, and it passes the same authorization gates as the nested spelling. A body that sends both `monitor` and `executionPolicy` (even `null`) is rejected with a validation error. The alias is update-only; issue creation uses `executionPolicy.monitor`.
 
 The alias does not grant access to release-assurance policies: those cards reject
@@ -816,6 +1017,16 @@ letting the former assignee change the monitor.
 
 Monitors are not recurring intervals. When a monitor fires, Paperclip clears the scheduled monitor and queues an `issue_monitor_due` wake for the assignee. If the external service is still pending, the assignee must explicitly re-arm the monitor with a new `nextCheckAt`. If the issue moves to `done`, `cancelled`, an invalid status, or a human/unassigned owner, the monitor is cleared.
 
+Closing an issue still clears a future-dated monitor, but the issue update that
+closes it (PATCH, a review-approval comment, a stage decision, or any other
+service caller), or the routine retirement that cancels a superseded routine
+execution sibling, writes one `issue.monitor_cleared` activity that records `previousNextCheckAt`, the prior
+`recoveryPolicy` (nullable), the existing actor/run attribution, and
+`reason: cleared_by_close_future_check`. This is a searchable cancellation record,
+not a transfer or a later wake. Past-due watchdogs retain their ordinary clear
+reason and require no disposition. The activity response contract is published
+in OpenAPI and the MCP `paperclipListIssueActivity` output schema.
+
 The task's waiting banner and composer countdown also display automatic retries
 while their run is `scheduled_retry`. Once a retry is `queued` or `running`, its
 retained `scheduledRetryAt` is historical and must not produce a waiting or overdue
@@ -824,9 +1035,11 @@ tasks hide both waiting surfaces even if a stale schedule remains in the respons
 
 Because `serviceName` and `notes` remain visible in issue activity and wake context, operators should keep them short and non-secret. Put enough context for the assignee to know what to inspect, but do not include signed URLs, bearer tokens, customer secrets, tenant-private identifiers, or provider links with embedded credentials.
 
-Monitor bounds are enforced. Paperclip rejects attempts to re-arm a monitor whose `timeoutAt` or `maxAttempts` is already exhausted. When a scheduled monitor reaches an exhausted bound at trigger time, Paperclip clears it and follows `recoveryPolicy`: `wake_owner` queues a bounded recovery wake for the assignee, `create_recovery_issue` opens visible issue-backed recovery work, and `escalate_to_board` records a board-visible escalation comment/activity.
+Monitor bounds are enforced. Paperclip rejects attempts to re-arm a monitor whose `timeoutAt` or `maxAttempts` is already exhausted, with one exception: an owner-agent re-arm of a monitor that has already fired and names an explicit `recoveryPolicy` is accepted once, because recovery runs only at a due dispatch and that re-arm is the only way one can still exist. The recovery then runs at the re-armed `nextCheckAt`. Board-armed monitors, monitors without an explicit `recoveryPolicy`, and the initial arm keep the rejection (no recovery runs for them). Recovery runs at most once per epoch: when it runs for an agent-armed monitor, the monitor state records `exhaustionRecoveredAt`. No clear reason, re-arm or `maxAttempts`/`timeoutAt` change resets that fact, and every owner-agent re-arm of the monitor is rejected while it is set. Only a board-armed monitor write ends the epoch. When a scheduled monitor reaches an exhausted bound at trigger time, Paperclip runs `recoveryPolicy` first, then clears the monitor and writes one `issue.monitor_exhausted` activity row in one transaction (the row carries `attemptCount`, `maxAttempts`, `clearReason` and `recoveryOutcome`). `wake_owner` queues a bounded recovery wake for the assignee (`recoveryOutcome: owner_wake_queued`, or `owner_wake_not_queued` when the owner does not accept on-demand wakes or permanently refuses them, for example a terminated, pending-approval or missing owner), `create_recovery_issue` opens visible issue-backed recovery work, left unassigned when the owner can no longer be assigned work (`recovery_issue_created`, or `recovery_issue_reused` when one opened by an earlier exhaustion is already open), and `escalate_to_board` records a board-visible escalation comment/activity (`escalated_to_board`). A paused or budget-blocked owner defers `wake_owner`, and any other transient client refusal of a recovery (for example chat input not yet admitted) defers the same way: nothing is cleared or recorded, the monitor stays armed for the next tick, and the server logs the deferral. A failing recovery effect rolls back the same way and is retried. A retry never repeats an effect when the clear or the `issue.monitor_exhausted` row fails after the effect ran, even when that failure persists over many ticks. Before the effect, Paperclip inserts one claim for the exhaustion episode in its own transaction (`issue_monitor_recovery_claims`, unique per issue and arm generation). Every arm or re-arm of the monitor, by the board or the owner agent, increments the issue's `monitorArmGeneration` in the same write, and one arm exhausts at most once, so a later, separate exhaustion of the same monitor gets its own claim and its own recovery, even with the same `nextCheckAt` and clear reason and even when an earlier exhaustion's completion is still failing. The clear commits only while the claimed arm is still in place: a re-arm that lands while the recovery effect runs rolls the completion back, keeps the new schedule, and is reported as `monitor_rearmed`. An effect that commits outside the completion transaction (the recovery issue and the wakes) is recorded on the claim right after it commits; a retry of the same episode reports the recorded effect and does not run it again. The claim does not reference the recovery issue, so resolving, cancelling, hiding or deleting that issue never lets a retry open a second one; the retry still reports `recovery_issue_created`. The `escalate_to_board` comment and every recovery activity row commit in the same transaction as the clear. A resolved, hidden or deleted recovery issue gets no new assignee wake, and a recovery wake whose per-episode idempotency key is already queued is not sent again. A duplicate or racing dispatch of the same due monitor writes nothing and recovers nothing.
 
 A due monitor on an issue with no assignee has no agent to wake. When its `recoveryPolicy` is `wake_owner` (the default), Paperclip clears the monitor with `clearReason: invalid_assignee` and raises one board-owned `no_live_path_unowned` recovery action for the issue, unless the issue already has an active recovery action. The monitor does not count as an attempt and does not set `lastTriggeredAt`. The clear is guarded by the claimed `monitorNextCheckAt`; if the monitor was re-armed concurrently, the new schedule is left untouched and the clear is skipped. Monitors with `create_recovery_issue` or `escalate_to_board` on an unassigned issue are not selected and stay armed.
+
+The scheduler selects a due monitor only on an `in_progress`, `in_review`, or `blocked` issue with no human assignee, and, when the issue has no agent assignee, only with the `wake_owner` policy. A due monitor outside that set cannot fire. Examples: an issue in `todo` or `backlog`, an agent release that moved the issue to `todo` and cleared the assignee but left the monitor scheduled, a human assignee, or an unassigned `create_recovery_issue` or `escalate_to_board` monitor. For each such schedule, Paperclip records one `issue.monitor_unfireable` activity row on the issue. The row has `details.reason` and `details.reasons` (`status_not_dispatchable`, `human_assignee`, `no_assignee_agent`), `nextCheckAt`, `status`, the assignee ids, and `recoveryPolicy`. This is detection only: the monitor stays armed, no wake is queued, and no recovery action is created. A due monitor that is eligible but has a wake claim from the last five minutes is an in-flight wake and gets no row. The scan runs under a transaction-scoped advisory lock, so an overlapping scheduler tick skips it and cannot write a second row for the same schedule. If the monitor is re-armed to a different `nextCheckAt` and that schedule also comes due without a dispatch, Paperclip records a new row. To find a lost scheduled wake, read `GET /api/issues/{id}/activity`: a past-due `monitorNextCheckAt` has an `issue.monitor_unfireable` row or an `issue.monitor_triggered`/`issue.monitor_skipped` row for that schedule.
 
 Use `blocked` instead of a monitor when no Paperclip assignee owns a responsible polling path. In that case, name the external owner/action or create first-class recovery/blocker work.
 
@@ -891,7 +1104,7 @@ is skipped, while policy normalization writes `null`.
 
 The Wiki handoff guard is also skipped for a field-less write. In a field-less
 write, every present key is `undefined` or request attribution: `actorAgentId`,
-`actorRunId`, `actorRunStopId`, `actorUserId`, `boardApiKeyId`,
+`actorAgentApiKeyId`, `actorRunId`, `actorRunStopId`, `actorUserId`, `boardApiKeyId`,
 `expectedUpdatedAt`. A comment-only `PATCH /api/issues/:id` is a field-less
 write when the route adds no field to it and the request carries no
 `reviewRequest` or `deliveryIdentity`; the PATCH route then skips its own guard
@@ -912,6 +1125,37 @@ when its value is `undefined`, because the update normalizes that value to
 `executionPolicy: undefined` write, with no other present key, skips the guard
 and clears the stored policy, as the paragraph above states. That behavior
 predates the field-less skip, and the field-less skip does not change it.
+
+The canonical Wiki Maintainer must be a live company agent whose metadata
+marks both `pluginKey` `paperclipai.plugin-llm-wiki` and agent key
+`wiki-maintainer`. Among marked agents, the `plugin_managed_resources` row's
+`resourceId` takes precedence, then the
+`managed:agent:<companyId>:wiki-maintainer` plugin entity binding. A live but
+unmarked resource target is not canonical. When a reference resolves to a
+live agent but none of the live referenced agents is marked, the guard fails
+closed and refuses; it never falls back to another agent that only carries the
+metadata marker. Only when no reference exists or every reference is missing
+or terminated does the guard use a unique marked live agent in the company.
+A paused canonical target is not replaced by another agent. More than one
+fallback match is ambiguous and refuses writes, including when no resource
+reference exists. A terminated agent is not live.
+
+A field write that names no assignee does not choose one. A `PATCH
+/api/issues/:id` that repairs `description`, `projectId`, `executionPolicy`, or
+`deliveryRequirement` on an unassigned Wiki handoff, with no assignee and no
+status, is refused with 422 `wiki_handoff_unassigned` and the card stays
+unassigned, whether the caller is the board or the creating Reporter agent.
+The emitter must assign the canonical Maintainer first. Historical exception:
+if there is no resource or entity reference and no marked agent, the Wiki
+guard is inactive; such a field write can return 200 and leave the card
+unassigned.
+
+When a Wiki handoff enters human review in the same write that names the
+canonical Wiki Maintainer, and the workflow seats the user reviewer, that
+Maintainer becomes the execution state's `returnAssignee`, replacing a user
+return assignee and a calling or stored non-Maintainer agent alike. The
+resulting agent assignee may be null. A write that names a different agent
+does not receive that return assignee.
 
 The board stage decision (`POST /issues/:id/execution-stage/board-decision`)
 can close the final stage of an unassigned Wiki handoff card. That hand-back

@@ -239,6 +239,27 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     return { companyId, agentId, projectId, userId };
   }
 
+  async function insertAgent(companyId: string, name: string) {
+    const id = randomUUID();
+    await db.insert(agents).values({
+      id,
+      companyId,
+      name,
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    return id;
+  }
+
+  const selfReviewPolicy = (agentId: string) => ({
+    mode: "normal",
+    stages: [{ type: "review", participants: [{ type: "agent", agentId }] }],
+  });
+
   function routineResourceRequests(app: express.Express, routineId: string, triggerId = routineId) {
     const path = `/api/routines/${encodeURIComponent(routineId)}`;
     const triggerPath = `/api/routine-triggers/${encodeURIComponent(triggerId)}`;
@@ -631,9 +652,21 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
 
   it("carries a routine executionPolicy onto the materialised issue", async () => {
     const { companyId, agentId, projectId, userId } = await seedFixture();
+    const firstReviewerId = randomUUID();
     const secondReviewerId = randomUUID();
     const approverId = randomUUID();
     await db.insert(agents).values([
+      {
+        id: firstReviewerId,
+        companyId,
+        name: "FirstReviewer",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
       {
         id: secondReviewerId,
         companyId,
@@ -668,7 +701,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     const executionPolicy = {
       mode: "auto",
       returnAssigneeAgentId: agentId,
-      stages: [{ type: "review", participants: [{ type: "agent", agentId }] }],
+      stages: [{ type: "review", participants: [{ type: "agent", agentId: firstReviewerId }] }],
     };
 
     const createRes = await request(app)
@@ -705,7 +738,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     const ladder = {
       mode: "normal",
       stages: [
-        { type: "review", participants: [{ type: "agent", agentId }] },
+        { type: "review", participants: [{ type: "agent", agentId: firstReviewerId }] },
         { type: "review", participants: [{ type: "agent", agentId: secondReviewerId }] },
         { type: "approval", participants: [{ type: "agent", agentId: approverId }] },
       ],
@@ -773,7 +806,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
         {
           type: "review",
           approvalsNeeded: 1,
-          participants: [{ type: "agent", agentId, userId: null }],
+          participants: [{ type: "agent", agentId: firstReviewerId, userId: null }],
         },
         {
           type: "review",
@@ -788,6 +821,294 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       ],
     });
     expect(policy?.returnAssigneeAgentId ?? null).toBeNull();
+  }, 15_000);
+
+  it("refuses an agent creating a routine that seats itself as reviewer", async () => {
+    const { companyId, agentId, projectId } = await seedFixture();
+    const app = await createApp({ type: "agent", agentId, companyId });
+
+    const res = await request(app)
+      .post(`/api/companies/${companyId}/routines`)
+      .send({
+        projectId,
+        title: "Self-reviewed routine",
+        assigneeAgentId: agentId,
+        executionPolicy: selfReviewPolicy(agentId),
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({
+      code: "execution_policy_seat_conflict",
+      seat: "reviewer",
+      participantId: agentId,
+    });
+    expect(await db.select().from(routines).where(eq(routines.companyId, companyId))).toHaveLength(0);
+  });
+
+  it("refuses an agent updating its routine to seat itself as reviewer", async () => {
+    const { companyId, agentId, projectId } = await seedFixture();
+    const reviewerId = await insertAgent(companyId, "Reviewer");
+    const app = await createApp({ type: "agent", agentId, companyId });
+
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/routines`)
+      .send({
+        projectId,
+        title: "Reviewed routine",
+        assigneeAgentId: agentId,
+        executionPolicy: selfReviewPolicy(reviewerId),
+      });
+    expect([200, 201], JSON.stringify(createRes.body)).toContain(createRes.status);
+    const routineId = createRes.body.id as string;
+
+    const res = await request(app)
+      .patch(`/api/routines/${routineId}`)
+      .send({ executionPolicy: selfReviewPolicy(agentId) });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({
+      code: "execution_policy_seat_conflict",
+      seat: "reviewer",
+      participantId: agentId,
+    });
+    const [stored] = await db.select().from(routines).where(eq(routines.id, routineId));
+    expect((stored.executionPolicy as { stages: Array<{ participants: Array<{ agentId: string }> }> })
+      .stages[0].participants[0].agentId).toBe(reviewerId);
+  });
+
+  async function insertSelfSeatedRoutine(
+    fixture: { companyId: string; agentId: string; projectId: string; userId: string },
+    title: string,
+  ) {
+    const routineId = randomUUID();
+    // Stored before the routine-level seat rule existed: the routine seats its
+    // own assignee as reviewer.
+    await db.insert(routines).values({
+      id: routineId,
+      companyId: fixture.companyId,
+      projectId: fixture.projectId,
+      title,
+      assigneeAgentId: fixture.agentId,
+      createdByAgentId: fixture.agentId,
+      responsibleUserId: fixture.userId,
+      concurrencyPolicy: "always_enqueue",
+      executionPolicy: selfReviewPolicy(fixture.agentId),
+    });
+    return routineId;
+  }
+
+  function expectSeatConflictRunFailure(
+    run: { status: string; linkedIssueId: string | null; failureReason: string | null; completedAt: Date | null } | undefined,
+    agentId: string,
+  ) {
+    expect(run).toMatchObject({ status: "failed", linkedIssueId: null });
+    expect(run?.completedAt).toBeTruthy();
+    expect(run?.failureReason).toContain("Execution policy seat conflict");
+    expect(run?.failureReason).toContain(`assignee agent ${agentId} as reviewer`);
+  }
+
+  it("fails a scheduled run whose routine seats its assignee, creates no issue, and dispatches once the seat is lawful", async () => {
+    const fixture = await seedFixture();
+    const { companyId, agentId } = fixture;
+    const routineId = await insertSelfSeatedRoutine(fixture, "Legacy self-reviewed routine");
+    const { routineService } = await import("../services/routines.js");
+    const svc = routineService(db);
+    const { trigger } = await svc.createTrigger(routineId, { kind: "schedule", cronExpression: "0 0 * * *", timezone: "UTC", enabled: true }, {});
+    const dueAt = new Date("2020-01-01T00:00:00.000Z");
+    await db.update(routineTriggers).set({ nextRunAt: dueAt }).where(eq(routineTriggers.id, trigger.id));
+
+    expect(await svc.tickScheduledTriggers(new Date())).toEqual({ triggered: 1 });
+    const [run] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routineId));
+    expect(run.source).toBe("schedule");
+    expectSeatConflictRunFailure(run, agentId);
+    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    const [firedTrigger] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id));
+    expect(firedTrigger.lastResult).toBe("Execution failed");
+    const runActivity = await db.select().from(activityLog).where(eq(activityLog.action, "routine.run_triggered"));
+    expect(runActivity).toMatchObject([{
+      companyId,
+      entityType: "routine_run",
+      entityId: run.id,
+      details: { routineId, source: "schedule", status: "failed", failureReason: run.failureReason },
+    }]);
+
+    // A routine whose seats are lawful dispatches as before.
+    const reviewerId = await insertAgent(companyId, "Reviewer");
+    await db.update(routines).set({ executionPolicy: selfReviewPolicy(reviewerId) }).where(eq(routines.id, routineId));
+    await db.update(routineTriggers).set({ nextRunAt: dueAt }).where(eq(routineTriggers.id, trigger.id));
+    expect(await svc.tickScheduledTriggers(new Date())).toEqual({ triggered: 1 });
+    const [lawful] = await db.select().from(routineRuns)
+      .where(eq(routineRuns.status, "issue_created"));
+    expect(lawful).toMatchObject({ routineId, source: "schedule", failureReason: null });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, lawful.linkedIssueId!));
+    expect(issue.assigneeAgentId).toBe(agentId);
+  }, 15_000);
+
+  it("fails a webhook run whose routine seats its assignee and creates no issue", async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    const fixture = await seedFixture();
+    const { companyId, agentId } = fixture;
+    const routineId = await insertSelfSeatedRoutine(fixture, "Legacy self-reviewed webhook routine");
+    const { routineService } = await import("../services/routines.js");
+    const svc = routineService(db);
+    const { trigger } = await svc.createTrigger(routineId, { kind: "webhook", signingMode: "none", enabled: true, replayWindowSec: 300 }, {});
+
+    const run = await svc.firePublicTrigger(trigger.publicId!, {
+      idempotencyKey: "seat-conflict-delivery",
+      payload: { event: "deploy" },
+    });
+    expect(run).toMatchObject({ source: "webhook" });
+    const [stored] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routineId));
+    expectSeatConflictRunFailure(stored, agentId);
+    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    const runActivity = await db.select().from(activityLog).where(eq(activityLog.action, "routine.run_triggered"));
+    expect(runActivity).toMatchObject([{
+      entityId: stored.id,
+      details: { routineId, source: "webhook", status: "failed", failureReason: stored.failureReason },
+    }]);
+  }, 15_000);
+
+  it("fails a pipeline stage-entry run whose inherited project default seats its assignee and creates no issue", async () => {
+    const { companyId, agentId, projectId, userId } = await seedFixture();
+    const routineId = randomUUID();
+    await db.insert(routines).values({
+      id: routineId,
+      companyId,
+      projectId,
+      title: "Stage-entry automation routine",
+      assigneeAgentId: agentId,
+      responsibleUserId: userId,
+    });
+    await db
+      .update(projects)
+      .set({ defaultExecutionPolicy: selfReviewPolicy(agentId) })
+      .where(eq(projects.id, projectId));
+    const { routineService } = await import("../services/routines.js");
+    const svc = routineService(db);
+
+    const run = await svc.runPipelineStageEntryRoutine(routineId, { source: "api" });
+    expectSeatConflictRunFailure(run, agentId);
+    const [stored] = await db.select().from(routineRuns).where(eq(routineRuns.id, run.id));
+    expectSeatConflictRunFailure(stored, agentId);
+    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+  }, 15_000);
+
+  it("replays the recorded seat refusal on a same-key stage-entry retry even after the policy is fixed", async () => {
+    const { companyId, agentId, projectId, userId } = await seedFixture();
+    const routineId = randomUUID();
+    await db.insert(routines).values({
+      id: routineId,
+      companyId,
+      projectId,
+      title: "Stage-entry retry routine",
+      assigneeAgentId: agentId,
+      responsibleUserId: userId,
+    });
+    await db
+      .update(projects)
+      .set({ defaultExecutionPolicy: selfReviewPolicy(agentId) })
+      .where(eq(projects.id, projectId));
+    const { routineService } = await import("../services/routines.js");
+    const svc = routineService(db);
+    const idempotencyKey = `pipeline:case:automation:${randomUUID()}`;
+
+    const refused = await svc.runPipelineStageEntryRoutine(routineId, { source: "api", idempotencyKey });
+    expectSeatConflictRunFailure(refused, agentId);
+    expect(refused.failureReason).toContain("re-trigger the dispatch");
+    expect(refused.failureReason).toContain("fresh stage entry or a new run");
+
+    const reviewerId = await insertAgent(companyId, "Reviewer");
+    await db
+      .update(projects)
+      .set({ defaultExecutionPolicy: selfReviewPolicy(reviewerId) })
+      .where(eq(projects.id, projectId));
+
+    const replayed = await svc.runPipelineStageEntryRoutine(routineId, { source: "api", idempotencyKey });
+    expect(replayed.id).toBe(refused.id);
+    expectSeatConflictRunFailure(replayed, agentId);
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routineId))).toHaveLength(1);
+    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+
+    const retriggered = await svc.runPipelineStageEntryRoutine(routineId, {
+      source: "api",
+      idempotencyKey: `pipeline:case:automation:${randomUUID()}`,
+    });
+    expect(retriggered).toMatchObject({ status: "issue_created", failureReason: null });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, retriggered.linkedIssueId!));
+    expect(issue.assigneeAgentId).toBe(agentId);
+  }, 15_000);
+
+  it("refuses a manual run whose assignee override lands on a seated agent, and accepts a lawful one", async () => {
+    const { companyId, agentId, projectId } = await seedFixture();
+    const reviewerId = await insertAgent(companyId, "Reviewer");
+    const app = await createApp({ type: "agent", agentId, companyId });
+
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/routines`)
+      .send({
+        projectId,
+        title: "Reviewed routine",
+        assigneeAgentId: agentId,
+        executionPolicy: selfReviewPolicy(reviewerId),
+      });
+    expect([200, 201], JSON.stringify(createRes.body)).toContain(createRes.status);
+    const routineId = createRes.body.id as string;
+
+    for (const source of ["manual", "api"]) {
+      const refused = await postRoutineRun(app, routineId, { source, assigneeAgentId: reviewerId });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.details).toMatchObject({
+        code: "execution_policy_seat_conflict",
+        seat: "reviewer",
+        participantId: reviewerId,
+        conflictingRole: "assignee",
+      });
+    }
+    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routineId))).toHaveLength(0);
+
+    const accepted = await postRoutineRun(app, routineId, { source: "manual" });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(202);
+    expect(accepted.body.status).toBe("issue_created");
+  }, 15_000);
+
+  it("refuses a manual run whose routine has no policy when the inherited project default seats the assignee", async () => {
+    const { companyId, agentId, projectId } = await seedFixture();
+    const reviewerId = await insertAgent(companyId, "Reviewer");
+    const app = await createApp({ type: "agent", agentId, companyId });
+
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/routines`)
+      .send({ projectId, title: "Policy-less routine", assigneeAgentId: agentId });
+    expect([200, 201], JSON.stringify(createRes.body)).toContain(createRes.status);
+    const routineId = createRes.body.id as string;
+    // The project ladder lands after the routine exists, so only the run can
+    // see that the issue it would create inherits a seat for its assignee.
+    await db
+      .update(projects)
+      .set({ defaultExecutionPolicy: selfReviewPolicy(agentId) })
+      .where(eq(projects.id, projectId));
+
+    for (const source of ["manual", "api"]) {
+      const refused = await postRoutineRun(app, routineId, { source });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.details).toMatchObject({
+        code: "execution_policy_seat_conflict",
+        seat: "reviewer",
+        participantId: agentId,
+      });
+    }
+    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routineId))).toHaveLength(0);
+
+    await db
+      .update(projects)
+      .set({ defaultExecutionPolicy: selfReviewPolicy(reviewerId) })
+      .where(eq(projects.id, projectId));
+    const accepted = await postRoutineRun(app, routineId, { source: "manual" });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(202);
+    expect(accepted.body.status).toBe("issue_created");
   }, 15_000);
 
   it("dispatches a routine without executionPolicy with the default issue policy", async () => {
@@ -882,13 +1203,17 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
 
   it("inherits the project default when a routine executionPolicy is PATCHed back to null (SUP-17459)", async () => {
     const { companyId, agentId, projectId, userId } = await seedFixture();
+    const reviewerId = await insertAgent(companyId, "Reviewer");
+    // The project ladder seats an agent that neither files nor holds the
+    // card: a run is refused when the inherited ladder seats its assignee.
+    const projectReviewerId = await insertAgent(companyId, "ProjectReviewer");
 
     await db
       .update(projects)
       .set({
         defaultExecutionPolicy: {
           mode: "normal",
-          stages: [{ type: "review", participants: [{ type: "agent", agentId }] }],
+          stages: [{ type: "review", participants: [{ type: "agent", agentId: projectReviewerId }] }],
         },
       })
       .where(eq(projects.id, projectId));
@@ -909,7 +1234,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
         assigneeAgentId: agentId,
         executionPolicy: {
           mode: "normal",
-          stages: [{ type: "review", participants: [{ type: "agent", agentId }] }],
+          stages: [{ type: "review", participants: [{ type: "agent", agentId: reviewerId }] }],
         },
       });
     expect([200, 201]).toContain(createRes.status);
@@ -944,7 +1269,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     const stages = cardPolicy!.stages ?? [];
     expect(stages).toHaveLength(1);
     expect(stages[0]?.type).toBe("review");
-    expect(stages[0]?.participants?.[0]?.agentId ?? null).toBe(agentId);
+    expect(stages[0]?.participants?.[0]?.agentId ?? null).toBe(projectReviewerId);
   }, 15_000);
 
   it("runs routines with variable inputs and interpolates the execution issue description", async () => {
