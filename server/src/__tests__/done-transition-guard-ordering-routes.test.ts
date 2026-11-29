@@ -3172,16 +3172,23 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(stored?.status).toBe("in_progress");
     });
 
-    it("refuses a stale done close after a board return-assignee re-arm", async () => {
+    it("refuses a stale done close after a board policy write seats a distinct reviewer", async () => {
       const seeded = await seedReopenedSelfReviewCard("RACE");
-      const otherId = await insertAgent(seeded.companyId, "ReturnAssignee");
+      // The re-arm must be valid under the seat rules: the reviewer differs
+      // from the issue's creator and its assignee.
+      const reviewerId = await insertAgent(seeded.companyId, "IndependentReviewer");
       const [row] = await db
         .select({ executionPolicy: issues.executionPolicy })
         .from(issues)
         .where(eq(issues.id, seeded.issueId));
+      const storedPolicy = row?.executionPolicy as { stages: Array<Record<string, unknown>> };
       const policy = {
-        ...(row?.executionPolicy as Record<string, unknown>),
-        returnAssigneeAgentId: otherId,
+        ...storedPolicy,
+        stages: storedPolicy.stages.map((stage) => ({
+          id: stage.id,
+          type: stage.type,
+          participants: [{ type: "agent", agentId: reviewerId }],
+        })),
       };
       let releaseLock: () => void = () => {};
       const enteredLock = new Promise<void>((resolve) => {
@@ -3205,20 +3212,31 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       if (typeof first !== "string") {
         throw new Error(`close returned before lock: ${first.status} ${JSON.stringify(first.body)}`);
       }
+      // The board seats an independent reviewer on the stage while the close
+      // is in flight. The assignee and its run stay, so only the lock-time
+      // revalidation can refuse the stale same-request skip.
       currentActor = localBoard();
       const armed = await request(app)
         .patch(`/api/issues/${seeded.identifier}`)
-        .send({ status: "in_review", executionPolicy: policy });
+        .send({ executionPolicy: policy });
       expect(armed.status, JSON.stringify(armed.body)).toBe(200);
       releaseLock();
       const res = await pendingClose;
       expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("execution_skip_close_conflict");
       const [stored] = await db
-        .select({ status: issues.status, executionState: issues.executionState })
+        .select({
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+          executionPolicy: issues.executionPolicy,
+          executionState: issues.executionState,
+        })
         .from(issues)
         .where(eq(issues.id, seeded.issueId));
-      expect(stored?.status).not.toBe("done");
-      expect(stored?.executionState).toMatchObject({ status: "pending" });
+      expect(stored?.status).toBe("in_progress");
+      expect(stored?.assigneeAgentId).toBe(seeded.agentId);
+      expect(JSON.stringify(stored?.executionPolicy)).toContain(reviewerId);
+      expect(JSON.stringify(stored?.executionState ?? null)).not.toContain(seeded.stageId);
       const decisions = await db
         .select({ id: issueExecutionDecisions.id })
         .from(issueExecutionDecisions)
