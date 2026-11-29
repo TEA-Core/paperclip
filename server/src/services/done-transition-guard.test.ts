@@ -5639,7 +5639,13 @@ describe("evaluateDoneTransitionGuard", () => {
           return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
         }
         if (url.includes("/search/issues")) {
-          return new Response(JSON.stringify({ total_count: 1, items: [] }), { status: 200 });
+          return new Response(JSON.stringify({
+            total_count: 1,
+            items: [{ number: 7, title: "Land SUP-12345", body: null }],
+          }), { status: 200 });
+        }
+        if (/\/pulls\/7$/.test(url)) {
+          return new Response(JSON.stringify({ merged: true, base: { ref: "fold/tea-patches-v2026.722.0" } }), { status: 200 });
         }
         return new Response(JSON.stringify({}), { status: 200 });
       });
