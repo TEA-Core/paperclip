@@ -321,9 +321,9 @@ export interface OpenCodeServeEventState {
   sessionCounters: OpenCodeSessionCounters;
   /** Assistant messages this run started whose usage record has not arrived. */
   unrecordedSteps: Set<string>;
-  /** Every usage record seen for a step or compaction, merged per message. */
+  /** Every usage record seen for a step, merged per message. */
   usageRecords: Map<string, OpenCodeUsageRecord>;
-  /** Compactions recorded so far, keying one that names no input message. */
+  /** Compactions recorded so far, keying each compaction's record. */
   compactions: number;
 }
 
@@ -459,19 +459,18 @@ export function mapOpenCodeServeEvent(
     case "session.compaction.failed": {
       // A compaction's model calls are recorded on the compaction, not on a
       // step. Without counters or a cost it made no model call that was
-      // recorded. A cost without counters (or a refused counter) is a call
-      // whose record is incomplete: it is charged what it carries and stays
-      // unrecorded, so the transport tries to read it back and the run's
-      // usage is never a complete zero.
+      // recorded. Each compaction is its own model call, so it is keyed by
+      // its own ordinal: two compactions of the same input message are both
+      // charged. A cost without counters (or a refused counter) is a call
+      // whose record is incomplete: it is charged what it carries and the
+      // run's usage is never a complete zero. Its input message is the user's
+      // prompt and carries no usage, so there is nothing to read back.
       if (data.tokens === undefined && data.cost === undefined) return none;
       state.compactions += 1;
-      const key = asString(data.inputID, "") || `compaction #${state.compactions}`;
-      if (recordUsage(state, key, data)) state.unrecordedSteps.delete(key);
-      else state.unrecordedSteps.add(key);
       return {
         lines: [line({
           type: "usage_record",
-          part: { type: "usage-record", source: "compaction", messageID: key, tokens: data.tokens, cost: data.cost },
+          part: { type: "usage-record", source: "compaction", messageID: `#${state.compactions}`, tokens: data.tokens, cost: data.cost },
         })],
         outcome: null,
       };

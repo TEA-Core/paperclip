@@ -322,12 +322,30 @@ describe("mapOpenCodeServeEvent (recorded 2.2.4 streams)", () => {
       { type: "session.compaction.failed", data: { sessionID, reason: "auto", error: { type: "compaction.failed" } } },
     ];
     const lines = events.flatMap((event) => mapOpenCodeServeEvent(event, state).lines);
-    expect([...state.unrecordedSteps]).toEqual(["msg_c"]);
+    expect([...state.unrecordedSteps]).toEqual([]);
     const runUsage = parseOpenCodeJsonl([...lines, JSON.stringify({ type: "usage_records_closed" })].join("\n")).runUsage;
     expect(runUsage.usage).toEqual({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
     expect(runUsage.costUsd).toBeCloseTo(0.004, 10);
     expect(runUsage.complete).toBe(false);
-    expect(runUsage.issues).toEqual(["compaction msg_c: no token counters"]);
+    expect(runUsage.issues).toEqual(["compaction #1: no token counters"]);
+  });
+
+  it("charges two compactions of the same input message each their own call", () => {
+    const state = createOpenCodeServeEventState();
+    const sessionID = "ses_1";
+    const tokens = (input: number, output: number) => ({ input, output, reasoning: 0, cache: { read: 0, write: 0 } });
+    const events = [
+      { type: "session.compaction.started", data: { sessionID, reason: "auto", inputID: "msg_1" } },
+      { type: "session.compaction.failed", data: { sessionID, reason: "auto", inputID: "msg_1", error: { type: "compaction.failed" }, cost: 0.004, tokens: tokens(200, 20) } },
+      { type: "session.compaction.started", data: { sessionID, reason: "auto", inputID: "msg_1" } },
+      { type: "session.compaction.ended", data: { sessionID, reason: "auto", inputID: "msg_1", text: "summary", cost: 0.002, tokens: tokens(3, 1) } },
+    ];
+    const lines = events.flatMap((event) => mapOpenCodeServeEvent(event, state).lines);
+    expect([...state.unrecordedSteps]).toEqual([]);
+    const runUsage = parseOpenCodeJsonl([...lines, JSON.stringify({ type: "usage_records_closed" })].join("\n")).runUsage;
+    expect(runUsage.usage).toEqual({ inputTokens: 203, cachedInputTokens: 0, outputTokens: 21 });
+    expect(runUsage.costUsd).toBeCloseTo(0.006, 10);
+    expect(runUsage.complete).toBe(true);
   });
 
   it("keeps the last session_usage line and ignores malformed ones", () => {

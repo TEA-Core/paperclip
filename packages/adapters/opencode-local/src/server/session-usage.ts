@@ -566,23 +566,29 @@ export function reconcileOpenCodeRunUsage(input: {
  * Add a retried attempt's usage to the attempt that replaced it. Each attempt
  * drives its own server and is charged only its own model calls, so the sums
  * are disjoint and the run is billed each call once. The sum is complete only
- * when both are, and its cost is unknown (unpriced) only when neither attempt
- * priced its calls. The source is the reporting attempt's.
+ * when both are. When either attempt's cost is unknown (unpriced) the summed
+ * cost is unknown too; if the other attempt was priced, the sum is incomplete
+ * and names the unpriced attempt. The source is the reporting attempt's.
  */
 export function addOpenCodeRunUsage(
   earlier: OpenCodeRunUsageReconciliation,
   later: OpenCodeRunUsageReconciliation,
 ): OpenCodeRunUsageReconciliation {
+  const unpriced = (earlier.costUsd === null) !== (later.costUsd === null);
   return {
     usage: {
       inputTokens: earlier.usage.inputTokens + later.usage.inputTokens,
       cachedInputTokens: earlier.usage.cachedInputTokens + later.usage.cachedInputTokens,
       outputTokens: earlier.usage.outputTokens + later.usage.outputTokens,
     },
-    costUsd: earlier.costUsd === null && later.costUsd === null ? null : (earlier.costUsd ?? 0) + (later.costUsd ?? 0),
+    costUsd: earlier.costUsd === null || later.costUsd === null ? null : earlier.costUsd + later.costUsd,
     usageBasis: "per_run",
     source: later.source,
-    complete: earlier.complete && later.complete,
-    issues: [...earlier.issues, ...later.issues],
+    complete: earlier.complete && later.complete && !unpriced,
+    issues: [
+      ...earlier.issues,
+      ...later.issues,
+      ...(unpriced ? [`${earlier.costUsd === null ? "earlier" : "later"} attempt: cost unknown (unpriced)`] : []),
+    ],
   };
 }

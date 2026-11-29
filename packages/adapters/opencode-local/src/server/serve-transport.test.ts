@@ -292,7 +292,7 @@ describe("OpenCode serve transport (fake server)", { timeout: 20_000 }, () => {
     expect(parseOpenCodeJsonl(invalid.stdout).runUsage).toMatchObject({ complete: false, issues: ["msg_a: no usage record"] });
   });
 
-  it("keeps a failed compaction's cost and flags it when its input message carries no usage", async () => {
+  it("keeps a failed compaction's cost and flags it without reading back its input message", async () => {
     const result = await runOpenCodeServeProcess(input({
       resumeSessionId: "ses_known",
       env: serverEnv({ FAKE_USAGE_COST: "0.001", FAKE_COMPACTION_FAILED_COST: "0.004" }),
@@ -302,9 +302,8 @@ describe("OpenCode serve transport (fake server)", { timeout: 20_000 }, () => {
     expect(runUsage.usage).toEqual({ inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 });
     expect(runUsage.costUsd).toBeCloseTo(0.005, 10);
     expect(runUsage.complete).toBe(false);
-    expect(runUsage.issues).toEqual(["compaction msg_1: no token counters"]);
-    const seen = await requests();
-    expect(seen.some((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known/message/msg_1")).toBe(true);
+    expect(runUsage.issues).toEqual(["compaction #1: no token counters"]);
+    expect((await requests()).some((entry) => entry.path.includes("/message/"))).toBe(false);
   });
 
   it("reads back no message when every started step was recorded", async () => {

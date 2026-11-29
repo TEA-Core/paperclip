@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  addOpenCodeRunUsage,
   foldOpenCodeSessionCounters,
   mergeOpenCodeSessionCounters,
   parseOpenCodeSessionTotals,
@@ -11,6 +12,7 @@ import {
   summarizeOpenCodeRunRecords,
   summarizeOpenCodeUsageRecord,
   type OpenCodeRunRecordsUsage,
+  type OpenCodeRunUsageReconciliation,
   type OpenCodeSessionTotals,
   type OpenCodeSessionUsage,
 } from "./session-usage.js";
@@ -414,5 +416,44 @@ describe("malformed nested cache counters on the session path", () => {
       expect(readOpenCodeSessionCounters({ tokens }).complete).toBe(true);
       expect(parseOpenCodeSessionUsageEvent({ tokens })).toEqual(totals(5, 0, 2, null));
     }
+  });
+});
+
+describe("addOpenCodeRunUsage", () => {
+  const attempt = (costUsd: number | null, issues: string[] = []): OpenCodeRunUsageReconciliation => ({
+    usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+    costUsd,
+    usageBasis: "per_run",
+    source: "run_records",
+    complete: issues.length === 0,
+    issues,
+  });
+
+  it("sums two priced attempts", () => {
+    const sum = addOpenCodeRunUsage(attempt(0.01), attempt(0.02));
+    expect(sum.usage).toEqual({ inputTokens: 10, cachedInputTokens: 2, outputTokens: 4 });
+    expect(sum.costUsd).toBeCloseTo(0.03, 10);
+    expect(sum.complete).toBe(true);
+    expect(sum.issues).toEqual([]);
+  });
+
+  it("never reports a priced attempt's cost as the total when the other attempt is unpriced", () => {
+    const earlierUnpriced = addOpenCodeRunUsage(attempt(null), attempt(0.02));
+    expect(earlierUnpriced.usage).toEqual({ inputTokens: 10, cachedInputTokens: 2, outputTokens: 4 });
+    expect(earlierUnpriced.costUsd).toBeNull();
+    expect(earlierUnpriced.complete).toBe(false);
+    expect(earlierUnpriced.issues).toEqual(["earlier attempt: cost unknown (unpriced)"]);
+
+    const laterUnpriced = addOpenCodeRunUsage(attempt(0.01), attempt(null));
+    expect(laterUnpriced.costUsd).toBeNull();
+    expect(laterUnpriced.complete).toBe(false);
+    expect(laterUnpriced.issues).toEqual(["later attempt: cost unknown (unpriced)"]);
+  });
+
+  it("keeps the cost unknown when neither attempt is priced", () => {
+    const sum = addOpenCodeRunUsage(attempt(null), attempt(null));
+    expect(sum.costUsd).toBeNull();
+    expect(sum.complete).toBe(true);
+    expect(sum.issues).toEqual([]);
   });
 });
