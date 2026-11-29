@@ -543,11 +543,12 @@ CARD_BOUND=0
 # path without touching the other ~26 PRs/day, and needs no ruleset change and
 # no control-plane plumbing.
 #
-# Scoped to `fold-sync/` heads deliberately. Cardless doctrine-sync, rescue and
+# Scoped to `fold-sync/` and `land/fold-` heads (the stamp-able spelling of the
+# same fold) deliberately. Cardless doctrine-sync, rescue and
 # router-only PRs keep the unmodified waiver.
 FOLD_HEAD=0
 case "$PR_HEAD_REF" in
-  fold-sync/*) FOLD_HEAD=1 ;;
+  fold-sync/*|land/fold-*) FOLD_HEAD=1 ;;
 esac
 
 # The countersigning review must be:

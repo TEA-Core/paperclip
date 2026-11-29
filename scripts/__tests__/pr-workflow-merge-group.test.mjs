@@ -93,5 +93,8 @@ test("the manual-lockfile-edit guard does not run for merge_group", () => {
   // pull_request event.
   assert.match(step[1], /!startsWith\(github\.head_ref, 'chore\/refresh-lockfile'\)/);
   assert.match(step[1], /!startsWith\(github\.head_ref, 'fold-sync\/'\)/);
+  // The stamp-able fold landing branch: the delivery guard refuses `fold-sync/`,
+  // so a fold that can earn `paperclip/approved` arrives as `land/fold-*`.
+  assert.match(step[1], /!startsWith\(github\.head_ref, 'land\/fold-'\)/);
   assert.match(step[1], /github\.event\.pull_request\.user\.login != 'dependabot\[bot\]'/);
 });

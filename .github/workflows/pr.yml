@@ -128,6 +128,12 @@ jobs:
         # be built at all, and the manual build path in the deploy runbook has
         # no regeneration step to paper over it.
         #
+        # `land/fold-` is the same fold under the branch name the delivery
+        # guard accepts: it refuses the protected `fold-sync/` prefix as a card's
+        # delivery branch, so only a `land/fold-*` head can be stamped
+        # `paperclip/approved`. Exempting `fold-sync/` alone left the stamp-able
+        # fold head failing this step and the stamp-able one unmergeable.
+        #
         # Only meaningful for a pull_request. `github.head_ref` is empty on
         # `merge_group`, which voids every `startsWith` exemption above and
         # fails the queue entry for a PR whose own pull_request run passed this
@@ -137,6 +143,7 @@ jobs:
           github.event_name == 'pull_request' &&
           !startsWith(github.head_ref, 'chore/refresh-lockfile') &&
           !startsWith(github.head_ref, 'fold-sync/') &&
+          !startsWith(github.head_ref, 'land/fold-') &&
           github.event.pull_request.user.login != 'dependabot[bot]'
         run: |
           # Diff the PR branch against its merge base so recent base-branch commits
@@ -305,7 +312,7 @@ jobs:
         run: node --test ./scripts/__tests__/fold-duplication-guard.test.mjs
 
       - name: Test paperclip-approved enforcer fold-waiver contract
-        # On a fold-sync head the waiver path is the ONLY route, so this file is
+        # On a fold-sync head the waiver path is the ONLY route (a land/fold- head is treated alike), so this file is
         # what pins its contract. As of 2026-09-07 the countersignature that used
         # to gate that route is ADVISORY -- an operator ruling, recorded in the
         # fork design doc under D3, taken because this repository has two
