@@ -488,6 +488,13 @@ import {
 } from "./live-run-cap.js";
 import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort, publishActivity, publishPluginDomainEvent, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import {
+  ISSUE_RUN_BURST_ALARM_ACTION,
+  ISSUE_RUN_BURST_ALARM_THRESHOLD,
+  ISSUE_RUN_BURST_ALARM_WINDOW_MS,
+  countRecentIssueRuns,
+  hasRecentIssueRunBurstAlarm,
+} from "./issue-run-burst-alarm.js";
+import {
   buildWorkspaceReadyComment,
   buildWorkspaceReadyMetadata,
   buildWorkspaceReadyPresentation,
@@ -610,7 +617,9 @@ import {
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
   SUCCESSFUL_RUN_MISSING_STATE_REASON,
   RUN_LIVENESS_CONTINUATION_REASON,
+  LIVENESS_CONTINUATION_ISSUE_WINDOW_MS,
   buildRunLivenessContinuationIdempotencyKey,
+  countRecentRunLivenessContinuationWakes,
   buildFinishSuccessfulRunHandoffIdempotencyKey,
   buildSuccessfulRunHandoffRequiredNotice,
   decideRunLivenessContinuation,
@@ -15205,6 +15214,41 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
   }
 
+  // Alarm for a run storm on one card. The lookup is advisory: a failing
+  // query is logged and never fails run finalization.
+  async function raiseIssueRunBurstAlarmOnce(run: typeof heartbeatRuns.$inferSelect) {
+    const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+    if (!issueId) return;
+    try {
+      const since = new Date(Date.now() - ISSUE_RUN_BURST_ALARM_WINDOW_MS);
+      const scope = { companyId: run.companyId, issueId, since };
+      const runCount = await countRecentIssueRuns(db, scope);
+      if (runCount <= ISSUE_RUN_BURST_ALARM_THRESHOLD) return;
+      if (await hasRecentIssueRunBurstAlarm(db, scope)) return;
+      logger.warn(
+        { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id, runCount },
+        "issue run burst: runs on one issue exceeded the alarm threshold",
+      );
+      await logActivity(db, {
+        companyId: run.companyId,
+        actorType: "system",
+        actorId: "heartbeat",
+        agentId: run.agentId,
+        runId: run.id,
+        action: ISSUE_RUN_BURST_ALARM_ACTION,
+        entityType: "issue",
+        entityId: issueId,
+        details: {
+          runCount,
+          threshold: ISSUE_RUN_BURST_ALARM_THRESHOLD,
+          windowMs: ISSUE_RUN_BURST_ALARM_WINDOW_MS,
+        },
+      });
+    } catch (err) {
+      logger.warn({ err, runId: run.id, issueId }, "failed to evaluate the issue run burst alarm");
+    }
+  }
+
   async function addContinuationExhaustedCommentOnce(input: {
     run: typeof heartbeatRuns.$inferSelect;
     issueId: string;
@@ -15291,12 +15335,22 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           nextAttempt,
         })
       : null;
-    const existingWake = idempotencyKey
-      ? await findExistingRunLivenessContinuationWake(db, {
-          companyId: run.companyId,
-          idempotencyKey,
-        })
-      : null;
+    const [existingWake, recentIssueContinuationCount] = await Promise.all([
+      idempotencyKey
+        ? findExistingRunLivenessContinuationWake(db, {
+            companyId: run.companyId,
+            idempotencyKey,
+          })
+        : Promise.resolve(null),
+      issue
+        ? countRecentRunLivenessContinuationWakes(db, {
+            companyId: run.companyId,
+            agentId: run.agentId,
+            issueId: issue.id,
+            since: new Date(Date.now() - LIVENESS_CONTINUATION_ISSUE_WINDOW_MS),
+          })
+        : Promise.resolve(0),
+    ]);
 
     const decision = decideRunLivenessContinuation({
       run,
@@ -15307,6 +15361,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       nextAction: run.nextAction,
       budgetBlocked: Boolean(budgetBlock),
       idempotentWakeExists: Boolean(existingWake),
+      recentIssueContinuationCount,
     });
 
     if (decision.kind === "exhausted") {
@@ -15317,6 +15372,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         run,
         issueId,
         comment: decision.comment,
+      });
+      await recovery.escalateExhaustedRunLivenessContinuation({
+        runId: run.id,
+        attemptCount: Math.max(decision.attempt, recentIssueContinuationCount),
+        maxAttempts: decision.maxAttempts,
+        terminalReason: decision.terminalReason,
       });
       return;
     }
@@ -30815,6 +30876,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               );
             }
           }
+          await raiseIssueRunBurstAlarmOnce(livenessRun);
           if (
             outcome === "succeeded" &&
             issueId &&
