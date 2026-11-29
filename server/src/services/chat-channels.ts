@@ -16423,11 +16423,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         // event is redacted, or this task/comment commits first and the
         // revocation waits. There is no stale-snapshot middle.
         await options.reachAuthorizationBarrier?.();
+        // The task mutation below writes the issue after this endpoint lock.
+        // Take the endpoint at the shared strength (FOR NO KEY UPDATE): it
+        // still serializes with endpoint status writes, but not with the
+        // foreign-key KEY SHARE of a writer that holds the task and queues a
+        // reply for this endpoint. FOR UPDATE deadlocks with that writer. The
+        // conversation stays unlocked here: it is written after the issue.
+        await lockPublicationScope(
+          tx,
+          { endpointId: endpoint.id, conversationId: null },
+          "no key update",
+        );
         const currentEndpoint = await tx
           .select()
           .from(chatEndpoints)
           .where(eq(chatEndpoints.id, endpoint.id))
-          .for("update")
           .then((rows) => rows[0] ?? null);
         if (!currentEndpoint) throw notFound("Chat endpoint not found");
         const currentResource = thread.isDM
@@ -26460,6 +26470,18 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       ) {
         return settle("slack_session_stop_no_current_work", null, "none");
       }
+      // This transaction locks the issue after the endpoint and conversation.
+      // Take both at the shared strength (FOR NO KEY UPDATE): FOR UPDATE
+      // blocks the foreign-key KEY SHARE of a writer that holds the task and
+      // queues a reply for this conversation, and the two deadlock.
+      await lockPublicationScope(
+        tx,
+        {
+          endpointId: current.endpointId,
+          conversationId: current.conversationId,
+        },
+        "no key update",
+      );
       const endpoint = await tx
         .select()
         .from(chatEndpoints)
@@ -26472,7 +26494,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             eq(chatEndpoints.assignedAgentId, payload.assignedAgentId),
           ),
         )
-        .for("update")
         .then((rows) => rows[0] ?? null);
       const conversation = endpoint
         ? await tx
@@ -26492,7 +26513,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 inArray(chatConversations.state, ["active", "waiting"]),
               ),
             )
-            .for("update")
             .then((rows) => rows[0] ?? null)
         : null;
       const resource =
