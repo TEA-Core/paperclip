@@ -502,7 +502,7 @@ import {
 import { resolveSummaryGenerationReturnAssignee } from "../services/summary-slots.js";
 import { applyReviewEscalationDecision } from "../services/issue-stage-decision.js";
 import { assertIssueUpdateSeatsLawful } from "../services/execution-policy-seat-rules.js";
-import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isWikiHandoffTitle } from "../services/issue-assignee-review-gate.js";
+import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isWikiHandoffTitle, resolveCanonicalWikiMaintainerAgentId } from "../services/issue-assignee-review-gate.js";
 import {
   type CallerSeat,
   type RefusalCaller,
@@ -21034,13 +21034,42 @@ export function issueRoutes(
       updateFields.executionState !== undefined
         ? updateFields.executionState
         : existing.executionState;
+    const requestedMaintainerId =
+      typeof normalizedAssigneeAgentId === "string" && normalizedAssigneeAgentId.length > 0
+        ? normalizedAssigneeAgentId
+        : null;
+    const handoffTitle = updateFields.title !== undefined ? updateFields.title : existing.title;
+    let guardedExecutionState = resultingExecutionState;
+    let wikiReviewKeepsRequestedAssignee = false;
+    if (
+      transition.workflowControlledAssignment === true &&
+      isWikiHandoffTitle(handoffTitle) &&
+      requestedMaintainerId &&
+      resultingAssigneeAgentId === null &&
+      guardedExecutionState &&
+      typeof guardedExecutionState === "object" &&
+      requestedMaintainerId === await resolveCanonicalWikiMaintainerAgentId(db, existing.companyId, {
+        title: handoffTitle,
+        description:
+          updateFields.description !== undefined
+            ? updateFields.description
+            : existing.description,
+      })
+    ) {
+      guardedExecutionState = {
+        ...guardedExecutionState,
+        returnAssignee: { type: "agent", agentId: requestedMaintainerId, userId: null },
+      };
+      updateFields.executionState = guardedExecutionState;
+      wikiReviewKeepsRequestedAssignee = true;
+    }
     if (
       typeof normalizedAssigneeAgentId === "string" &&
       normalizedAssigneeAgentId.length > 0
     ) {
       assertAssigneeWriteDoesNotSelfSatisfyReviewStage({
         executionPolicy: nextExecutionPolicy,
-        executionState: resultingExecutionState,
+        executionState: guardedExecutionState,
         incomingAssigneeAgentId: resultingAssigneeAgentId,
         refusalContext:
           req.actor.type === "board"
@@ -21063,27 +21092,28 @@ export function issueRoutes(
         db,
         companyId: existing.companyId,
         issue: {
-          title:
-            updateFields.title !== undefined ? updateFields.title : existing.title,
+          title: handoffTitle,
           description:
             updateFields.description !== undefined
               ? updateFields.description
               : existing.description,
           executionPolicy: nextExecutionPolicy,
-          executionState: resultingExecutionState,
+          executionState: guardedExecutionState,
         },
         incomingAssigneeAgentId: resultingAssigneeAgentId,
         actorAgentId: actor.agentId ?? null,
         currentAssigneeAgentId: existing.assigneeAgentId,
         checkReviewStage: false,
         workflowControlledAssignment:
-          transition.workflowControlledAssignment === true &&
-          (normalizedAssigneeAgentId === undefined || (
-            resultingAssigneeAgentId === null &&
-            typeof normalizedAssigneeAgentId === "string" &&
-            normalizedAssigneeAgentId === actor.agentId &&
-            normalizedAssigneeAgentId === existing.assigneeAgentId
-          )),
+          wikiReviewKeepsRequestedAssignee || (
+            transition.workflowControlledAssignment === true &&
+            (normalizedAssigneeAgentId === undefined || (
+              resultingAssigneeAgentId === null &&
+              typeof normalizedAssigneeAgentId === "string" &&
+              normalizedAssigneeAgentId === actor.agentId &&
+              normalizedAssigneeAgentId === existing.assigneeAgentId
+            ))
+          ),
         cancellation: {
           requestedStatus: updateFields.status,
           // updateFields carries the request's assignee keys plus any assignee

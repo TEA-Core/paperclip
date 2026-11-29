@@ -1126,6 +1126,37 @@ when its value is `undefined`, because the update normalizes that value to
 and clears the stored policy, as the paragraph above states. That behavior
 predates the field-less skip, and the field-less skip does not change it.
 
+The canonical Wiki Maintainer must be a live company agent whose metadata
+marks both `pluginKey` `paperclipai.plugin-llm-wiki` and agent key
+`wiki-maintainer`. Among marked agents, the `plugin_managed_resources` row's
+`resourceId` takes precedence, then the
+`managed:agent:<companyId>:wiki-maintainer` plugin entity binding. A live but
+unmarked resource target is not canonical. When a reference resolves to a
+live agent but none of the live referenced agents is marked, the guard fails
+closed and refuses; it never falls back to another agent that only carries the
+metadata marker. Only when no reference exists or every reference is missing
+or terminated does the guard use a unique marked live agent in the company.
+A paused canonical target is not replaced by another agent. More than one
+fallback match is ambiguous and refuses writes, including when no resource
+reference exists. A terminated agent is not live.
+
+A field write that names no assignee does not choose one. A `PATCH
+/api/issues/:id` that repairs `description`, `projectId`, `executionPolicy`, or
+`deliveryRequirement` on an unassigned Wiki handoff, with no assignee and no
+status, is refused with 422 `wiki_handoff_unassigned` and the card stays
+unassigned, whether the caller is the board or the creating Reporter agent.
+The emitter must assign the canonical Maintainer first. Historical exception:
+if there is no resource or entity reference and no marked agent, the Wiki
+guard is inactive; such a field write can return 200 and leave the card
+unassigned.
+
+When a Wiki handoff enters human review in the same write that names the
+canonical Wiki Maintainer, and the workflow seats the user reviewer, that
+Maintainer becomes the execution state's `returnAssignee`, replacing a user
+return assignee and a calling or stored non-Maintainer agent alike. The
+resulting agent assignee may be null. A write that names a different agent
+does not receive that return assignee.
+
 The board stage decision (`POST /issues/:id/execution-stage/board-decision`)
 can close the final stage of an unassigned Wiki handoff card. That hand-back
 has no return-to, so the route drops the no-op `assigneeAgentId: null` and
