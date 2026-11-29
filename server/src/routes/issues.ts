@@ -21818,6 +21818,25 @@ export function issueRoutes(
     // (SUP-13185).
     const effectiveStatus =
       typeof transition.patch.status === "string" ? transition.patch.status : requestedStatus;
+    if (effectiveStatus === "done" && existing.status === "done") {
+      const completedAt = existing.completedAt?.toISOString() ?? null;
+      await writeAuditLog(db, existing, "issue.done_transition_refused", {
+        code: "done_transition_already_done",
+        httpStatus: 409,
+        reason: "already_done",
+        actorId: actor.actorId,
+        completedAt,
+        decisionCarried: Boolean(transition.decision),
+        runId: actor.runId ?? null,
+        source: "done_transition_guard",
+      });
+      res.status(409).json({
+        error: "Issue is already done; reopen it before closing again.",
+        code: "done_transition_already_done",
+        details: { actorId: actor.actorId, completedAt },
+      });
+      return;
+    }
     if (doneTier !== undefined && effectiveStatus === "done") {
       commentBody = resolvedDoneTierCommentBody ?? await resolveDoneTierSourcesOrRefuse({
         issue: existing,

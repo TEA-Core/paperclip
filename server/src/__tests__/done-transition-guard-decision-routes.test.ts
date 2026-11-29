@@ -781,6 +781,74 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     ).toBe(true);
   });
 
+  it("PATCH: an already-done close cannot reuse its decision-carried skip to re-stamp completion", async () => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D25669A");
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    mockUnmergedBranch();
+
+    const firstClose = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment:
+          "Looks good.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: reviewer probe re-hit the changed endpoint and it no longer regresses.",
+      });
+    expect(firstClose.status, JSON.stringify(firstClose.body)).toBe(200);
+    const firstSkips = await vi.waitFor(async () => {
+      const found = await auditRows(companyId, issueId, "issue.done_transition_guard_skipped");
+      if (found.length === 0) throw new Error("waiting for audit row");
+      return found;
+    });
+    const [before] = await db
+      .select({ completedAt: issues.completedAt })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+      runId: randomUUID(),
+    };
+    const repeatedClose = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "done", comment: "Close the already-done card again." });
+
+    expect(repeatedClose.status, JSON.stringify(repeatedClose.body)).toBe(409);
+    expect(repeatedClose.body.code).toBe("done_transition_already_done");
+    const [after] = await db
+      .select({ completedAt: issues.completedAt })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    expect(after?.completedAt).toEqual(before?.completedAt);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toEqual(firstSkips);
+    const refusals = await auditRows(companyId, issueId, "issue.done_transition_refused");
+    expect(refusals).toHaveLength(1);
+    expect(refusals[0]?.details).toMatchObject({
+      code: "done_transition_already_done",
+      actorId: "cloud-user-1",
+      completedAt: before?.completedAt?.toISOString(),
+    });
+
+    const reopen = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "todo", comment: "Reopen for another delivery attempt." });
+    expect(reopen.status, JSON.stringify(reopen.body)).toBe(200);
+    await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
+    const reclose = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "done", comment: "Close again without a fresh approval or landed delivery." });
+
+    expect(reclose.status, JSON.stringify(reclose.body)).toBe(409);
+    expect(reclose.body.code).toBe("done_transition_missing_delivery");
+    expect(reclose.body.details.decisionCarried).toBe(false);
+    expect(await statusOf(issueId)).toBe("todo");
+    expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toEqual(firstSkips);
+  });
+
   it("PATCH: a final-stage PLAIN close (no decision) on an UNMERGED branch is still blocked (SUP-13290)", async () => {
     const { companyId, issueId, identifier } = await seedIssueAwaitingReview("D13185G");
     // SUP-14446 mechanism C: the seeded ladder (parked pending, no decisions) would
