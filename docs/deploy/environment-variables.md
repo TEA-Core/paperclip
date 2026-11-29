@@ -187,7 +187,7 @@ configuration fails closed.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PAPERCLIP_ROUTER_RUNCAP_MODE` | `off` | `off`, `shadow` or `enforce`. Any other value keeps the gate off and logs a warning. |
-| `PAPERCLIP_ROUTER_RUNCAP_URL` | none | Base URL of the router control plane, for example `http://router.internal:9091`. Required when the mode is `shadow` or `enforce`: without a valid http(s) URL the gate stays off and the server logs an error. The server polls `GET <url>/api/runcap`. Credentials, a query and a fragment in the URL are ignored and never logged. |
+| `PAPERCLIP_ROUTER_RUNCAP_URL` | none | Base URL of the router control plane, for example `http://router.internal:9091`. Required when the mode is `shadow` or `enforce`: without a valid http(s) URL the gate stays off and the server logs an error. The server polls `GET <url>/api/runcap`. Credentials, a query and a fragment in the URL are ignored and never logged. A path is kept for the request but logged as `[REDACTED]`, since it can carry a token. |
 
 The gate applies only to agents whose `adapterConfig.routerRunCap` is the
 boolean `true`. When the mode is not `off`, the server polls the router every
@@ -202,6 +202,10 @@ as `?running=<n>&mode=<mode>&state=<state>`.
   that, or before the first good poll, the gate uses a fallback cap of 16. It
   never opens fully on missing data.
 - An exception inside the gate admits the start (fail-open) and logs a warning.
+- The running count of opted-in agents has a 2 s timeout. A count that overruns
+  it skips the gate for that start (fail-open, logged as a warning), and the
+  poll goes out without a running report. Until that count finishes, later
+  starts also skip the gate without another query; then gating resumes.
 
 ## Secrets
 
