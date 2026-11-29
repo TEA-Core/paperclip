@@ -8933,6 +8933,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     } catch (error) {
       if (error instanceof PhotonError) throw error;
       if (isExternalActionAuthorizationChange(error)) return true;
+      if (
+        error instanceof HttpError &&
+        error.status === 409 &&
+        (error.details as { code?: unknown } | undefined)?.code ===
+          "done_transition_missing_delivery"
+      ) {
+        // The chat accept cannot attach landing proof; tell the user the card
+        // awaits a board review instead of dropping the refusal silently.
+        await notice(error.message);
+        return true;
+      }
       if (error instanceof HttpError && [403, 404, 409].includes(error.status))
         return true;
       // Only validator errors become correction copy. Infrastructure errors
