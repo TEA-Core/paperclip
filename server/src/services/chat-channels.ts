@@ -8842,6 +8842,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           .then((rows) => rows[0]);
         if (!issue) return true;
         const mutation = {
+          landingProofUnavailable: true as const,
           beforeResolveInTransaction: async (tx: DbTransaction) => {
             await requireCurrentExternalActionAuthorization(tx, {
               conversationId: conversation.id,
@@ -20771,6 +20772,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             {},
             { userId: principal.userId },
             {
+              landingProofUnavailable: true,
               beforeResolveInTransaction: async (tx) => {
                 await requireCurrentExternalActionAuthorization(tx, {
                   conversationId: conversation.id,
