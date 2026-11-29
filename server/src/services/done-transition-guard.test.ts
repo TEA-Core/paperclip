@@ -268,6 +268,11 @@ function setupDbMock(rows: { executionWorkspaces?: Record<string, unknown>[]; pr
     where: vi.fn().mockReturnThis(),
     then: vi.fn().mockResolvedValue(rows.projectWorkspaces ?? []),
   };
+  const activityLogChain = {
+    from: vi.fn().mockReturnThis(),
+    where: vi.fn().mockResolvedValue([]),
+    then: vi.fn().mockResolvedValue([]),
+  };
   let issuesCallCount = 0;
   (mockDb.select as any).mockImplementation((_cols?: any) => {
     let callCount = 0;
@@ -284,6 +289,8 @@ function setupDbMock(rows: { executionWorkspaces?: Record<string, unknown>[]; pr
         if (table === labelsTable) return labelsChain;
         if (table === issueLabelsTable) return issueLabelsChain;
         if (table === issueWorkProductsTable) return workProductsChain;
+        // Landing-debt probe (prepareLandingDebtClose): an unseeded card owes none.
+        if (table === activityLogTable) return activityLogChain;
         if (table === heartbeatRunsTable) return heartbeatRunsChain;
         const chain = chains[callCount] ?? selectChain;
         callCount++;
@@ -357,6 +364,13 @@ vi.mock("./merge-arming.js", async (importOriginal) => {
     fetchOpenPullRequests: mockFetchOpenPullRequests,
     resolveCardDeliveryBranchOwnership: vi.fn(actual.resolveCardDeliveryBranchOwnership),
   };
+});
+
+const mockVerifyBoardLandingProof = vi.hoisted(() => vi.fn());
+vi.mock("./board-landing-proof.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./board-landing-proof.js")>();
+  mockVerifyBoardLandingProof.mockImplementation(actual.verifyBoardLandingProof);
+  return { ...actual, verifyBoardLandingProof: mockVerifyBoardLandingProof };
 });
 
 // SUP-24429 test seam: route tests inject a failure into one issue-service
@@ -662,6 +676,29 @@ describe("evaluateDoneTransitionGuard", () => {
             unsatisfiedStageIds: [stageA, stageB, stageC],
             completedStageIds: [],
             skippedStageIds: [],
+          }),
+        }),
+      );
+    });
+
+    it("keeps refusal identity stable and records the calling reaper as provenance", async () => {
+      const result = await evaluateDoneTransitionGuardForBackstopClose({
+        db: mockDb,
+        issue: { ...issue, executionPolicy: ladderPolicy, executionState: {} },
+        actorId: "system:execution-control-reconciliation",
+        closeComment: null,
+      });
+
+      expect(result.allowed).toBe(false);
+      expect(logActivity).toHaveBeenCalledWith(
+        mockDb,
+        expect.objectContaining({
+          action: "issue.done_transition_ladder_refused",
+          actorType: "system",
+          actorId: "done-transition-guard",
+          runId: null,
+          details: expect.objectContaining({
+            callingActor: "system:execution-control-reconciliation",
           }),
         }),
       );
@@ -4541,25 +4578,113 @@ describe("evaluateDoneTransitionGuard", () => {
       expect(result.skipReason).toContain(`foreign_workspace_branch:${foreignBranch}:SUP-12345`);
     });
 
-    it("fails open when the foreign-branch attribution probes are unmeasurable", async () => {
-      setupDbMock({
-        executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+    describe("unmeasurable foreign-branch delivery probes", () => {
+      const githubUnreachable = () =>
+        ghFetchMock.mockImplementation(async (url: string) => {
+          if (url.includes("/compare/")) {
+            return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+          }
+          if (url.includes("/search/issues")) {
+            return new Response("upstream error", { status: 502 });
+          }
+          return new Response(JSON.stringify({}), { status: 404 });
+        });
+      const githubNoMergedPr = () =>
+        ghFetchMock.mockImplementation(async (url: string) => {
+          if (url.includes("/compare/")) {
+            return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+          }
+          if (url.includes("/search/issues")) {
+            return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({}), { status: 404 });
+        });
+
+      it("refuses a DIRTY worktree when GitHub returns 502 for the merged-PR probe", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+        });
+        mockGitProbe("5", "0", " M server/src/x.ts\n?? scratch.txt");
+        githubUnreachable();
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.skipped).toBe(false);
+        expect(result.mechanism).toBe("delivery");
+        expect(result.reason).toContain(foreignBranch);
+        expect(result.reason).toContain("uncommitted work that was never delivered");
+        expect(result.reason).toContain("retry the close once GitHub is reachable");
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
       });
-      mockGitProbe("5", "0");
-      ghFetchMock.mockImplementation(async (url: string) => {
-        if (url.includes("/compare/")) {
-          return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
-        }
-        if (url.includes("/search/issues")) {
-          return new Response("upstream error", { status: 502 });
-        }
-        return new Response(JSON.stringify({}), { status: 404 });
+
+      it("allows a CLEAN worktree when GitHub returns 502 for the merged-PR probe", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+        });
+        mockGitProbe("5", "0", "");
+        githubUnreachable();
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.skipped).toBe(true);
+        expect(result.landingVerified).toBeUndefined();
+        expect(result.skipReason).toContain(`foreign_workspace_branch:${foreignBranch}:SUP-12345`);
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
       });
-      const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-      expect(result.allowed).toBe(true);
-      expect(result.skipped).toBe(true);
-      expect(result.skipReason).toContain(`foreign_workspace_branch:${foreignBranch}:SUP-12345`);
-      expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed");
+
+      it("refuses when GitHub returns 502 for the merged-PR probe and the worktree status is unreadable", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+        });
+        mockExecFile.mockImplementation(
+          (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+            if (args.includes("status")) {
+              cb(new Error("git status failed"), "");
+              return;
+            }
+            cb(null, args.includes("--grep") ? "0" : "5");
+          },
+        );
+        githubUnreachable();
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.skipped).toBe(false);
+        expect(result.mechanism).toBe("delivery");
+        expect(result.reason).toContain("retry the close once GitHub is reachable");
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
+      });
+
+      it("refuses a DIRTY worktree when the attribution probe cannot be measured, without blaming GitHub", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+        });
+        mockExecFile.mockImplementation(
+          (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+            if (args.includes("status")) {
+              cb(null, " M server/src/x.ts");
+              return;
+            }
+            cb(new Error("git log failed"), "");
+          },
+        );
+        githubNoMergedPr();
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.mechanism).toBe("delivery");
+        expect(result.reason).toContain("uncommitted work that was never delivered");
+        expect(result.reason).not.toContain("GitHub");
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:attribution");
+      });
+
+      it("refuses when the attribution probe and the worktree status are both unmeasurable", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+        });
+        mockGitProbeUnavailable();
+        githubNoMergedPr();
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.mechanism).toBe("delivery");
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:attribution");
+      });
     });
 
     it("keeps the decisionCarried carve-out for a foreign workspace branch", async () => {
@@ -4592,6 +4717,130 @@ describe("evaluateDoneTransitionGuard", () => {
           }),
         }),
       );
+    });
+
+    describe("squash-merged linked PR delivery", () => {
+      // The fold merge queue squash-merges, so the branch of a merged PR stays
+      // ahead of the base by its original commits, and the PR body carries no
+      // card identifier (no attributable commit, no identifier-matching PR).
+      const branchHead = "a".repeat(40);
+      const linkedPr = (overrides: Record<string, unknown> = {}) => ({
+        id: "pr-1255", owner: "TEA-Core", repo: "paperclip", number: 1255, nodeId: null,
+        headRefName: foreignBranch, displayName: "TEA-Core/paperclip#1255", cachedState: "closed",
+        lastErrorCode: null, draft: false, merged: true, ...overrides,
+      });
+      const verified = {
+        ok: true as const,
+        proof: { pullRequestNumber: 1255, mergeCommitSha: "b".repeat(40), headSha: branchHead },
+      };
+
+      beforeEach(() => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+        });
+        worktreeStatus(" M server/src/x.ts");
+        ghFetchMock.mockImplementation(async (url: string) => {
+          if (url.includes("/compare/")) {
+            return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+          }
+          if (url.includes("/search/issues")) {
+            return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({}), { status: 404 });
+        });
+        mockVerifyBoardLandingProof.mockReset();
+      });
+
+      function worktreeStatus(porcelain: string) {
+        mockExecFile.mockImplementation(
+          (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+            if (args.includes("show-ref")) cb(null, `${branchHead}\n`);
+            else if (args.includes("status")) cb(null, porcelain);
+            else cb(null, args.includes("--grep") ? "0" : "5");
+          },
+        );
+      }
+      const closeOwingLanding = () => evaluateDoneTransitionGuard(mockDb, issue, null, false, undefined, true);
+
+      it.each([false, true])(
+        "allows a clean-worktree close when the linked PR is verified merged with the branch head (landing debt owed: %s)",
+        async (landingDebtOwed) => {
+          worktreeStatus("");
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockResolvedValue(verified);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null, false, undefined, landingDebtOwed);
+          expect(result.allowed).toBe(true);
+          expect(result.landingVerified).toBe(true);
+          expect(result.landingProof).toEqual({ head: branchHead, source: "worktree" });
+          expect(result.reason).toContain("TEA-Core/paperclip#1255");
+          expect(result.skipReason).toContain("squash_merged_linked_pr:1255");
+          expect(mockVerifyBoardLandingProof).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.anything(),
+            { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 1255, headSha: branchHead },
+          );
+        },
+      );
+
+      it("still refuses a verified merged linked PR when the worktree holds uncommitted edits", async () => {
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+        mockVerifyBoardLandingProof.mockResolvedValue(verified);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.landingVerified).toBeUndefined();
+        expect(result.reason).toContain("uncommitted work that was never delivered");
+        expect(mockVerifyBoardLandingProof).toHaveBeenCalled();
+      });
+
+      describe("with a clean worktree, an unverified PR leaves the landing unproven", () => {
+        beforeEach(() => worktreeStatus(""));
+
+        const expectUnproven = (result: Awaited<ReturnType<typeof evaluateDoneTransitionGuard>>) => {
+          expect(result.allowed).toBe(false);
+          expect(result.landingVerified).toBeUndefined();
+          expect(result.reason).toContain("Repository landing debt remains");
+        };
+
+        it("still refuses unmerged ahead work: no linked PR means no verification", async () => {
+          expectUnproven(await closeOwingLanding());
+          expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
+        });
+
+        it("never verifies a PR that is still open", async () => {
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+            linkedPr({ cachedState: "open", merged: false }),
+          ]);
+          const result = await closeOwingLanding();
+          expect(result.allowed).toBe(false);
+          expect(result.landingVerified).toBeUndefined();
+          expect(result.reason).toContain("open linked PR");
+          expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
+        });
+
+        it.each<[string, { cachedState?: string; merged?: boolean; owner?: string; repo?: string }, string]>([
+          ["closed without merging", { cachedState: "closed", merged: false }, "landing_proof_pr_closed_unmerged"],
+          ["from a different repository", { owner: "someone-else", repo: "other" }, "landing_proof_wrong_repo"],
+          ["whose head is not the branch head", {}, "landing_proof_sha_mismatch"],
+          ["whose merge commit is not on the base", {}, "landing_proof_not_on_base"],
+          ["that GitHub cannot verify", {}, "landing_proof_unverifiable"],
+        ])("still refuses a linked PR %s", async (_label, prOverrides, code) => {
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(prOverrides)]);
+          mockVerifyBoardLandingProof.mockResolvedValue({ ok: false, code, reason: code });
+          expectUnproven(await closeOwingLanding());
+          expect(mockVerifyBoardLandingProof).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.anything(),
+            expect.objectContaining({ owner: prOverrides.owner ?? "TEA-Core", repo: prOverrides.repo ?? "paperclip" }),
+          );
+        });
+
+        it("keeps the refusal when the verifier throws", async () => {
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockRejectedValue(new Error("network down"));
+          expectUnproven(await closeOwingLanding());
+          expect(mockVerifyBoardLandingProof).toHaveBeenCalled();
+        });
+      });
     });
 
     it("runs no identifier-attribution probes when the branch references the issue identifier (common path byte-identical)", async () => {
@@ -7592,6 +7841,8 @@ describe("evaluateDoneTierDeclaration", () => {
       expect(verdict.closeRowAudits).toHaveLength(1);
       expect(verdict.closeRowAudits[0]).toMatchObject({
         action: "issue.done_transition_tier2_close",
+        actorId: "execution-control-reconciliation",
+        runId: null,
         entityType: "issue",
         entityId: "issue-1",
         details: {
@@ -7615,6 +7866,47 @@ describe("evaluateDoneTierDeclaration", () => {
       expect(logActivity).not.toHaveBeenCalledWith(
         mockDb,
         expect.objectContaining({ action: "issue.done_transition_tier2_close" }),
+      );
+    });
+
+    it.each([
+      { tier: "tier1" as const, actorId: "test-backstop" },
+      { tier: "tier2" as const, actorId: "test-backstop" },
+    ])("returns $tier close audit provenance ($actorId) without writing before the close", async ({ tier, actorId }) => {
+      if (tier === "tier1") {
+        setupTier2OriginMocks();
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([]);
+        mockResolveGitHubTokenCandidatesForRepo.mockResolvedValue([
+          { token: "test-token", scope: "company", secretName: "GITHUB_TOKEN" },
+        ]);
+        ghFetchMock.mockImplementation(async (url: string) =>
+          String(url).includes("/compare/")
+            ? new Response(JSON.stringify({ ahead_by: 0 }), { status: 200 })
+            : new Response(JSON.stringify({}), { status: 404 }),
+        );
+      }
+      const verdict = await evaluateDoneTransitionGuardForBackstopClose({
+        db: mockDb,
+        issue: { ...recordOnlyTierIssue(), projectId: null, projectWorkspaceId: null, executionWorkspaceId: tier === "tier1" ? "ew-1" : null },
+        actorId,
+        closeComment: null,
+        structuredDoneTier: tier === "tier1"
+          ? { tier: "tier1", reason: "Recorded delivery landed", landing: { mode: "landedAtTip", mergeCommit: T2_MERGE_SHA } }
+          : { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+      });
+      expect(verdict.allowed, JSON.stringify(verdict)).toBe(true);
+      if (!verdict.allowed) return;
+      expect(verdict.closeRowAudits).toEqual([
+        expect.objectContaining({
+          action: `issue.done_transition_${tier}_close`,
+          actorId,
+          runId: null,
+          details: expect.objectContaining({ systemBackstopActor: actorId }),
+        }),
+      ]);
+      expect(logActivity).not.toHaveBeenCalledWith(
+        mockDb,
+        expect.objectContaining({ action: `issue.done_transition_${tier}_close` }),
       );
     });
 
