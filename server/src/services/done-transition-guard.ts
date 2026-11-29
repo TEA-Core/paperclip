@@ -947,21 +947,28 @@ const BARE_ISSUE_NUMBER_MIN_DIGITS = 4;
 /**
  * SUP-25717: card-id attribution normalizes the identifier form. For `SUP-25491`
  * the forms `SUP-25491`, `sup-25491`, `sup25491` and `sup_25491` name the card
- * when no letter, digit or `_` comes before them, so `fm/paperclip-sup25491-x`,
- * `(SUP-25491)`, `#SUP-25491`, `.SUP-25491` and the card URL
- * `/SUP/issues/SUP-25491` match while `XSUP-25491` and `1SUP-25491` do not. The bare `25491` names it only when the number has at
+ * when no letter, digit, `_` or `-` comes before them, so `(SUP-25491)`,
+ * `#SUP-25491`, `.SUP-25491` and the card URL `/SUP/issues/SUP-25491` match
+ * while `XSUP-25491`, `1SUP-25491` and `TSP-SUP-25491` do not. In a branch name
+ * `-` separates slug words, so `fm/paperclip-sup25491-x` names the card there.
+ * The bare `25491` names it only when the number has at
  * least four digits and no letter, digit, `#`, `.`, `/`, `-` or `_` comes before
  * it, so `TSP-25491`, `fix/issue-25491`, `2026-25491-11`, `v2.25491` and
  * `/pull/25491/` do not match. No form may be followed by a letter or digit
  * (`SUP-254910`, `SUP-25491x`). An identifier outside the PREFIX-NUMBER shape
  * keeps the case-insensitive substring match.
  */
-export function textReferencesIssueIdentifier(text: string, identifier: string): boolean {
+export function textReferencesIssueIdentifier(
+  text: string,
+  identifier: string,
+  source: "text" | "branch" = "text",
+): boolean {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   if (!form) return text.toLowerCase().includes(identifier.toLowerCase());
   const [, prefix, number] = form as unknown as [string, string, string];
   const bare = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `|(?<![a-z0-9#./_-])${number}` : "";
-  return new RegExp(`(?:(?<![a-z0-9_])${prefix}[-_]?${number}${bare})(?![a-z0-9])`, "i").test(text);
+  const prefixedBefore = source === "branch" ? "a-z0-9_" : "a-z0-9_-";
+  return new RegExp(`(?:(?<![${prefixedBefore}])${prefix}[-_]?${number}${bare})(?![a-z0-9])`, "i").test(text);
 }
 
 /** The `textReferencesIssueIdentifier` text forms as `git rev-list` commit-message grep arguments. */
@@ -969,7 +976,7 @@ function issueIdentifierCommitGrepArgs(identifier: string): string[] {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   if (!form) return ["--fixed-strings", "--grep", identifier];
   const [, prefix, number] = form as unknown as [string, string, string];
-  const prefixed = `(^|[^A-Za-z0-9_])${prefix}[-_]?${number}([^A-Za-z0-9]|$)`;
+  const prefixed = `(^|[^A-Za-z0-9_-])${prefix}[-_]?${number}([^A-Za-z0-9]|$)`;
   const bare = `(^|[^A-Za-z0-9#./_-])${number}([^A-Za-z0-9]|$)`;
   return [
     "--extended-regexp",
@@ -7815,7 +7822,7 @@ async function evaluateDoneTransitionGuardCore(
   // SUP-25717: the branch name matches the identifier in any normalized form
   // (`fm/paperclip-sup25491-...` names SUP-25491); `/` separates path segments.
   const branchReferencesIdentifier =
-    identifier !== null && textReferencesIssueIdentifier(branch, identifier);
+    identifier !== null && textReferencesIssueIdentifier(branch, identifier, "branch");
 
   // SUP-13337: when the workspace branch does not reference the issue identifier, it
   // may belong to a different issue (shared/inherited worktrees, merge-X cards,

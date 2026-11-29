@@ -4854,7 +4854,7 @@ describe("evaluateDoneTransitionGuard", () => {
       it.each([
         ["SUP-12345", true],
         ["sup-12345", true],
-        ["fm/paperclip-sup12345-per-run-usage", true],
+        ["fm/paperclip-sup12345-per-run-usage", false],
         ["sup_12345", true],
         ["fix 12345 usage", true],
         ["feat(SUP-12345): usage", true],
@@ -4870,7 +4870,9 @@ describe("evaluateDoneTransitionGuard", () => {
       it.each([
         ["SUP-25491", "SUP-25491", true],
         ["sup25491", "SUP-25491", true],
-        ["fm/paperclip-sup25491-x", "SUP-25491", true],
+        ["fm/paperclip-sup25491-x", "SUP-25491", false],
+        ["TSP-SUP-25491", "SUP-25491", false],
+        ["Refs TSP-SUP-25491 upstream", "SUP-25491", false],
         ["fm/25491-per-run-usage", "SUP-25491", false],
         ["SUP-25491.", "SUP-25491", true],
         ["(25491)", "SUP-25491", true],
@@ -4909,7 +4911,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ["see /25491/", "SUP-25491", false],
         ["(SUP-25491)", "SUP-25491", true],
         ["Refs: SUP-25491", "SUP-25491", true],
-        ["paperclip-sup_25491", "SUP-25491", true],
+        ["paperclip-sup_25491", "SUP-25491", false],
       ])("textReferencesIssueIdentifier(%j, %s) is %s", (text, identifier, expected) => {
         expect(textReferencesIssueIdentifier(text, identifier)).toBe(expected);
       });
@@ -4918,13 +4920,15 @@ describe("evaluateDoneTransitionGuard", () => {
         ["tsp/SUP-25491-root-cause", true],
         ["tsp/sup25491-x", true],
         ["fm/paperclip-sup25491-x", true],
+        ["fm/paperclip-sup_25491-x", true],
+        ["fm/tsp-sup25491-x", true],
         ["fm/2026-25491-x", false],
         ["fm/v1.sup25491-x", true],
         ["fm/#SUP-25491", true],
         ["fm/xsup25491-x", false],
         ["fm/tsp-25491-x", false],
       ])("branch name %j names SUP-25491: %s", (branch, expected) => {
-        expect(textReferencesIssueIdentifier(branch, "SUP-25491")).toBe(expected);
+        expect(textReferencesIssueIdentifier(branch, "SUP-25491", "branch")).toBe(expected);
       });
 
       it.each([
@@ -4994,6 +4998,18 @@ describe("evaluateDoneTransitionGuard", () => {
             { number: 11, title: "rename 1SUP-12345", body: "" },
             { number: 12, title: "Follow-up", body: "see #12345" },
           ],
+        }));
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
+      });
+
+      it("still refuses a dirty worktree whose only merged-PR hit names the card under another prefix", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", " M server/src/x.ts");
+        routes([], () => ({
+          total_count: 1,
+          items: [{ number: 7, title: "Upstream port", body: "Ports TSP-SUP-12345 from the other tracker" }],
         }));
         const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
         expect(result.allowed).toBe(false);
