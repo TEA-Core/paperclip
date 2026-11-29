@@ -243,6 +243,55 @@ describe("OpenCode serve transport (fake server)", { timeout: 20_000 }, () => {
     expect(seen.filter((entry) => entry.method === "GET" && entry.path === "/api/session/ses_known/message/msg_a")).toHaveLength(1);
   });
 
+  it("backfills only a message's valid fields, merged into the step's record", async () => {
+    // The step's event refuses its input; the message refuses its output.
+    const result = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({
+        FAKE_STEP_ENDED_TOKENS: JSON.stringify({ input: -5, output: 2, reasoning: 0, cache: { read: 1, write: 0 } }),
+        FAKE_MESSAGE_RECORD: JSON.stringify({ tokens: { input: 5, output: "2", reasoning: 0, cache: { read: 1, write: 0 } }, cost: 0 }),
+      }),
+    }));
+    expect(result.exitCode).toBe(0);
+    const backfill = result.stdout.split("\n").filter((line) => line.includes('"message_record"')).map((line) => JSON.parse(line).part);
+    expect(backfill).toEqual([{
+      type: "usage-record",
+      source: "message_record",
+      messageID: "msg_a",
+      tokens: { input: 5, reasoning: 0, cache: { read: 1, write: 0 } },
+      cost: 0,
+      refused: ["tokens.output"],
+    }]);
+    expect(parseOpenCodeJsonl(result.stdout).runUsage).toEqual({
+      usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+      costUsd: 0,
+      complete: true,
+      issues: [],
+    });
+  });
+
+  it("keeps a dropped step unrecorded when its message refuses a field, and backfills nothing without a valid field", async () => {
+    const partial = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({
+        FAKE_DROP_STEP_ENDED: "1",
+        FAKE_MESSAGE_RECORD: JSON.stringify({ tokens: { input: 5, output: 2, cache: 7 }, cost: 0.01 }),
+      }),
+    }));
+    const runUsage = parseOpenCodeJsonl(partial.stdout).runUsage;
+    expect(runUsage.usage).toEqual({ inputTokens: 5, cachedInputTokens: 0, outputTokens: 2 });
+    expect(runUsage.costUsd).toBeCloseTo(0.01, 10);
+    expect(runUsage.complete).toBe(false);
+    expect(runUsage.issues).toEqual(["message_record msg_a: tokens.cache refused"]);
+
+    const invalid = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({ FAKE_DROP_STEP_ENDED: "1", FAKE_MESSAGE_RECORD: JSON.stringify({ tokens: { input: "5", output: -2 }, cost: "free" }) }),
+    }));
+    expect(invalid.stdout).not.toContain('"message_record"');
+    expect(parseOpenCodeJsonl(invalid.stdout).runUsage).toMatchObject({ complete: false, issues: ["msg_a: no usage record"] });
+  });
+
   it("keeps a failed compaction's cost and flags it when its input message carries no usage", async () => {
     const result = await runOpenCodeServeProcess(input({
       resumeSessionId: "ses_known",

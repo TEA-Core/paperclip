@@ -135,12 +135,14 @@ const server = http.createServer(async (req, res) => {
         : json(404, { _tag: "SessionNotFoundError", message: `Session not found: ${id}` });
     }
     // The durable per-message record: an assistant message carries the
-    // tokens and cost of the step it was created for.
+    // tokens and cost of the step it was created for. FAKE_MESSAGE_RECORD
+    // replaces them with a raw `{ tokens, cost }` payload.
     const messageRead = /^\/message\/([^/]+)$/.exec(rest ?? "");
     if (messageRead && req.method === "GET") {
       if (!prompted.has(id)) return json(404, { _tag: "MessageNotFoundError", message: `Message not found: ${messageRead[1]}` });
       if (messageRead[1] === assistantMessageId) {
-        return json(200, { data: { id: assistantMessageId, type: "assistant", tokens: stepTokens(), cost: turnCost() } });
+        const record = process.env.FAKE_MESSAGE_RECORD ? JSON.parse(process.env.FAKE_MESSAGE_RECORD) : { tokens: stepTokens(), cost: turnCost() };
+        return json(200, { data: { id: assistantMessageId, type: "assistant", ...record } });
       }
       // The prompt's own user message carries no usage.
       if (messageRead[1] === "msg_1") return json(200, { data: { id: "msg_1", type: "user", text: "prompt" } });

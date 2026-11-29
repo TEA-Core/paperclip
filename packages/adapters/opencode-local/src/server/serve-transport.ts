@@ -15,7 +15,7 @@ import {
   parseOpenCodeJsonl,
   type OpenCodeServeTurnOutcome,
 } from "./parse.js";
-import { parseOpenCodeSessionTotals } from "./session-usage.js";
+import { backfillOpenCodeUsageRecordPart, parseOpenCodeSessionTotals } from "./session-usage.js";
 import {
   OPENCODE_MCP_QUIESCENCE_MS,
   OPENCODE_MCP_READY_DEADLINE_MS,
@@ -344,7 +344,9 @@ export async function runOpenCodeServeProcess(input: OpenCodeServeInput): Promis
   // step's assistant message carries its tokens and cost. Then mark the run's
   // records closed, so its usage counts as complete when no step is left
   // without a record. Each read is best effort and bounded; a step that cannot
-  // be read, or whose message carries no token counters, keeps what it has.
+  // be read, or whose message carries no valid token counter, keeps what it
+  // has. A read-back record carries only the message's valid fields and names
+  // the refused ones, so merging it never replaces a valid value.
   const emitUnrecordedStepUsage = async (sessionId: string) => {
     for (const messageId of [...eventState.unrecordedSteps]) {
       const limit = timeout(FINAL_USAGE_READ_TIMEOUT_MS);
@@ -354,14 +356,14 @@ export async function runOpenCodeServeProcess(input: OpenCodeServeInput): Promis
           limit.promise,
         ]);
         if (reading === "timeout" || reading.status !== 200) continue;
-        const message = parseObject(parseObject(safeJson(reading.text)).data);
-        if (message.tokens === undefined) continue;
+        const backfill = backfillOpenCodeUsageRecordPart(parseObject(safeJson(reading.text)).data);
+        if (!backfill) continue;
         await emit(
           "stdout",
           `${redact(JSON.stringify({
             type: "usage_record",
             sessionID: sessionId,
-            part: { type: "usage-record", source: "message_record", messageID: messageId, tokens: message.tokens, cost: message.cost },
+            part: { type: "usage-record", source: "message_record", messageID: messageId, ...backfill },
           }))}\n`,
         );
       } catch {

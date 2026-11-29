@@ -6,9 +6,10 @@ import {
   parseOpenCodeSessionUsageEvent,
   parseOpenCodeSessionUsagePart,
   readOpenCodeSessionCounters,
-  readOpenCodeStepUsage,
+  readOpenCodeUsageRecord,
   reconcileOpenCodeRunUsage,
   summarizeOpenCodeRunRecords,
+  summarizeOpenCodeUsageRecord,
   type OpenCodeRunRecordsUsage,
   type OpenCodeSessionTotals,
   type OpenCodeSessionUsage,
@@ -353,15 +354,17 @@ describe("readOpenCodeSessionCounters / mergeOpenCodeSessionCounters", () => {
   });
 });
 
-describe("readOpenCodeStepUsage", () => {
+describe("readOpenCodeUsageRecord / summarizeOpenCodeUsageRecord", () => {
+  const readStep = (part: unknown, label: string) => summarizeOpenCodeUsageRecord(readOpenCodeUsageRecord(part, label));
+
   it("counts cache writes as input and reasoning as output", () => {
     expect(
-      readOpenCodeStepUsage({ tokens: { input: 10, output: 3, reasoning: 1, cache: { read: 4, write: 6 } }, cost: 0.02 }, "step_finish #1"),
+      readStep({ tokens: { input: 10, output: 3, reasoning: 1, cache: { read: 4, write: 6 } }, cost: 0.02 }, "step_finish #1"),
     ).toEqual({ usage: { inputTokens: 16, cachedInputTokens: 4, outputTokens: 4 }, costUsd: 0.02, issues: [] });
   });
 
   it("refuses negative, fractional, unsafe and non-numeric counters and names them", () => {
-    const reading = readOpenCodeStepUsage(
+    const reading = readStep(
       { tokens: { input: -5, output: 2.5, reasoning: 2 ** 53, cache: { read: "4", write: 1 } }, cost: -1 },
       "step_finish #2",
     );
@@ -377,7 +380,7 @@ describe("readOpenCodeStepUsage", () => {
   });
 
   it("flags a step without token counters", () => {
-    expect(readOpenCodeStepUsage({ reason: "stop" }, "step_finish #3")).toEqual({
+    expect(readStep({ reason: "stop" }, "step_finish #3")).toEqual({
       usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
       costUsd: 0,
       issues: ["step_finish #3: no token counters"],
@@ -385,7 +388,7 @@ describe("readOpenCodeStepUsage", () => {
   });
 
   it("refuses a malformed tokens.cache instead of reading it as zero cache", () => {
-    expect(readOpenCodeStepUsage({ tokens: { input: 5, output: 2, cache: 7 } }, "step_finish #4").issues).toEqual([
+    expect(readStep({ tokens: { input: 5, output: 2, cache: 7 } }, "step_finish #4").issues).toEqual([
       "step_finish #4: tokens.cache refused (7)",
     ]);
   });

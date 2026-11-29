@@ -244,67 +244,171 @@ export function mergeOpenCodeSessionTotals(
   };
 }
 
-/** One validated usage record, with the counters it refused. */
+/** One message's usage, summed from its merged records, with what they refused. */
 export type OpenCodeStepUsageReading = {
   usage: OpenCodeSessionUsage;
   costUsd: number;
   issues: string[];
 };
 
+/** The billable fields of a usage record, in the order their issues are named. */
+const USAGE_RECORD_FIELDS = [
+  "tokens.input",
+  "tokens.output",
+  "tokens.reasoning",
+  "tokens.cache.read",
+  "tokens.cache.write",
+  "cost",
+] as const;
+type OpenCodeUsageRecordField = (typeof USAGE_RECORD_FIELDS)[number];
+type OpenCodeUsageRecordRefusal = OpenCodeUsageRecordField | "tokens.cache";
+const REFUSABLE_USAGE_RECORD_FIELDS: ReadonlySet<string> = new Set([...USAGE_RECORD_FIELDS, "tokens.cache"]);
+
+/**
+ * What a run's records said about one message's usage (its step event, a
+ * failed step, a compaction, its message read back), merged field by field.
+ */
+export type OpenCodeUsageRecord = {
+  /** The first record's label, naming the message in issues. */
+  label: string;
+  /** Some record carried a token counter object. */
+  tokens: boolean;
+  /** Some record carried a valid `tokens.cache` object. */
+  cache: boolean;
+  /** The valid value of each field some record carried. */
+  values: Partial<Record<OpenCodeUsageRecordField, number>>;
+  /** Fields some record refused and no record carried valid. */
+  refused: Partial<Record<OpenCodeUsageRecordRefusal, string>>;
+};
+
 /**
  * Read one usage record: a `step_finish` part, or a step, compaction or
  * message record carrying `tokens` and `cost`. A counter that is present
  * but not a non-negative safe integer (a cost that is not a non-negative
- * number) is refused and named in `issues`, never clamped or floored into the
- * total. Cache writes count as input, matching the session totals. A record
- * without token counters is flagged but keeps the cost it carries.
+ * number) is refused, never clamped or floored into the total. A message
+ * read back carries only its valid fields and names the refused ones in
+ * `refused` (see backfillOpenCodeUsageRecordPart).
  */
-export function readOpenCodeStepUsage(part: unknown, label: string): OpenCodeStepUsageReading {
-  const record = asRecord(part) ?? {};
-  const tokens = asRecord(record.tokens);
-  const issues: string[] = [];
-  const usage: OpenCodeSessionUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-  if (!tokens) issues.push(`${label}: no token counters`);
-  else {
-    const cache = readCacheRecord(tokens.cache);
-    if (!cache) issues.push(`${label}: tokens.cache refused (${JSON.stringify(tokens.cache) ?? String(tokens.cache)})`);
-    const read = (name: string, value: unknown, required: boolean): number => {
-      if (value === undefined || value === null) {
-        if (required) issues.push(`${label}: ${name} missing`);
-        return 0;
-      }
-      const parsed = asNonNegativeInteger(value);
-      if (parsed === null) {
-        issues.push(`${label}: ${name} refused (${JSON.stringify(value) ?? String(value)})`);
-        return 0;
-      }
-      return parsed;
-    };
-    const input = read("tokens.input", tokens.input, true);
-    const output = read("tokens.output", tokens.output, true);
-    const reasoning = read("tokens.reasoning", tokens.reasoning, false);
-    const cacheRead = read("tokens.cache.read", cache?.read, false);
-    const cacheWrite = read("tokens.cache.write", cache?.write, false);
-    usage.inputTokens = input + cacheWrite;
-    usage.cachedInputTokens = cacheRead;
-    usage.outputTokens = output + reasoning;
+export function readOpenCodeUsageRecord(part: unknown, label: string): OpenCodeUsageRecord {
+  const raw = asRecord(part) ?? {};
+  const tokens = asRecord(raw.tokens);
+  const cache = tokens ? readCacheRecord(tokens.cache) : null;
+  const record: OpenCodeUsageRecord = {
+    label,
+    tokens: tokens !== null,
+    cache: cache !== null && tokens?.cache !== undefined && tokens.cache !== null,
+    values: {},
+    refused: {},
+  };
+  const refuse = (name: OpenCodeUsageRecordRefusal, value: unknown) => {
+    record.refused[name] = `${label}: ${name} refused (${JSON.stringify(value) ?? String(value)})`;
+  };
+  const take = (name: OpenCodeUsageRecordField, value: unknown, read: (value: unknown) => number | null) => {
+    if (value === undefined || value === null) return;
+    const parsed = read(value);
+    if (parsed === null) refuse(name, value);
+    else record.values[name] = parsed;
+  };
+  if (tokens) {
+    if (!cache) refuse("tokens.cache", tokens.cache);
+    take("tokens.input", tokens.input, asNonNegativeInteger);
+    take("tokens.output", tokens.output, asNonNegativeInteger);
+    take("tokens.reasoning", tokens.reasoning, asNonNegativeInteger);
+    take("tokens.cache.read", cache?.read, asNonNegativeInteger);
+    take("tokens.cache.write", cache?.write, asNonNegativeInteger);
   }
-  let costUsd = 0;
-  if (record.cost !== undefined && record.cost !== null) {
-    const cost = asNonNegativeNumber(record.cost);
-    if (cost === null) issues.push(`${label}: cost refused (${JSON.stringify(record.cost) ?? String(record.cost)})`);
-    else costUsd = cost;
+  take("cost", raw.cost, asNonNegativeNumber);
+  if (Array.isArray(raw.refused)) {
+    for (const name of raw.refused) {
+      if (typeof name !== "string" || !REFUSABLE_USAGE_RECORD_FIELDS.has(name)) continue;
+      record.refused[name as OpenCodeUsageRecordRefusal] ??= `${label}: ${name} refused`;
+    }
   }
-  return { usage, costUsd, issues };
+  return record;
 }
 
 /**
- * Sum one run's own usage records. `records` holds one validated record per
- * message (a later record for the same message replaces the earlier one);
- * `opened` names every step the run started; `turnFinished` says the turn
- * reached its outcome and the transport read back every step it could. The
- * sum is complete only when the turn finished, every opened step has a
- * record, and no record refused a counter.
+ * Merge a later record for the same message into the earlier ones, field by
+ * field. A valid value is never replaced by a missing or refused one; a
+ * refusal stands only until some record carries that field valid.
+ */
+export function mergeOpenCodeUsageRecords(
+  previous: OpenCodeUsageRecord | undefined,
+  next: OpenCodeUsageRecord,
+): OpenCodeUsageRecord {
+  if (!previous) return next;
+  const merged: OpenCodeUsageRecord = {
+    label: previous.label,
+    tokens: previous.tokens || next.tokens,
+    cache: previous.cache || next.cache,
+    values: { ...previous.values, ...next.values },
+    refused: { ...next.refused, ...previous.refused },
+  };
+  for (const name of Object.keys(merged.values) as OpenCodeUsageRecordField[]) delete merged.refused[name];
+  if (merged.cache) delete merged.refused["tokens.cache"];
+  return merged;
+}
+
+/**
+ * Sum one message's merged records. Cache writes count as input and
+ * reasoning as output, matching the session totals. The issues name a
+ * missing token counter object, a missing required counter, and every field
+ * still refused; a message is recorded only when there are none. A record
+ * without token counters keeps the cost it carries.
+ */
+export function summarizeOpenCodeUsageRecord(record: OpenCodeUsageRecord): OpenCodeStepUsageReading {
+  const issues: string[] = [];
+  if (!record.tokens) issues.push(`${record.label}: no token counters`);
+  if (record.refused["tokens.cache"]) issues.push(record.refused["tokens.cache"]);
+  for (const name of USAGE_RECORD_FIELDS) {
+    const refused = record.refused[name];
+    if (refused) issues.push(refused);
+    else if (record.tokens && (name === "tokens.input" || name === "tokens.output") && record.values[name] === undefined) {
+      issues.push(`${record.label}: ${name} missing`);
+    }
+  }
+  const values = record.values;
+  return {
+    usage: {
+      inputTokens: (values["tokens.input"] ?? 0) + (values["tokens.cache.write"] ?? 0),
+      cachedInputTokens: values["tokens.cache.read"] ?? 0,
+      outputTokens: (values["tokens.output"] ?? 0) + (values["tokens.reasoning"] ?? 0),
+    },
+    costUsd: values.cost ?? 0,
+    issues,
+  };
+}
+
+/**
+ * The usage-record part for a message read back: only its valid fields, plus
+ * the names of the fields it refused, so merging it never replaces a valid
+ * value and a refused field keeps the message unrecorded. Null when the
+ * message carries no token counters or no valid field.
+ */
+export function backfillOpenCodeUsageRecordPart(message: unknown): Record<string, unknown> | null {
+  const record = readOpenCodeUsageRecord(message, "message");
+  const values = record.values;
+  if (!record.tokens || Object.keys(values).length === 0) return null;
+  const refused = Object.keys(record.refused);
+  return {
+    tokens: {
+      input: values["tokens.input"],
+      output: values["tokens.output"],
+      reasoning: values["tokens.reasoning"],
+      cache: record.cache ? { read: values["tokens.cache.read"], write: values["tokens.cache.write"] } : undefined,
+    },
+    cost: values.cost,
+    refused: refused.length > 0 ? refused : undefined,
+  };
+}
+
+/**
+ * Sum one run's own usage records. `records` holds one reading per message,
+ * its records merged field by field; `opened` names every step the run
+ * started; `turnFinished` says the turn reached its outcome and the
+ * transport read back every step it could. The sum is complete only when the
+ * turn finished, every opened step has a record, and no record refused a
+ * counter.
  */
 export function summarizeOpenCodeRunRecords(input: {
   records: ReadonlyMap<string, OpenCodeStepUsageReading>;

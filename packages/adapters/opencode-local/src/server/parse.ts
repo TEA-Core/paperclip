@@ -3,13 +3,15 @@ import {
   foldOpenCodeSessionCounters,
   mergeOpenCodeSessionCounters,
   mergeOpenCodeSessionTotals,
+  mergeOpenCodeUsageRecords,
   parseOpenCodeSessionUsagePart,
   readOpenCodeSessionCounters,
-  readOpenCodeStepUsage,
+  readOpenCodeUsageRecord,
   summarizeOpenCodeRunRecords,
-  type OpenCodeStepUsageReading,
+  summarizeOpenCodeUsageRecord,
   type OpenCodeSessionCounters,
   type OpenCodeSessionTotals,
+  type OpenCodeUsageRecord,
 } from "./session-usage.js";
 
 function errorText(value: unknown): string {
@@ -91,10 +93,10 @@ export function parseOpenCodeJsonl(stdout: string) {
   // complete update (or the transport's final session reading) restores it.
   let sessionUsageComplete = true;
   let sessionUsageFinal: OpenCodeSessionTotals | null = null;
-  // This run's own usage records, one per message (see session-usage.ts):
-  // validated counters, cache writes as input. The legacy `usage`/`costUsd`
-  // above stay exactly as the V1 CLI reports them.
-  const usageRecords = new Map<string, OpenCodeStepUsageReading>();
+  // This run's own usage records, one per message, merged field by field
+  // (see session-usage.ts): validated counters, cache writes as input. The
+  // legacy `usage`/`costUsd` above stay exactly as the V1 CLI reports them.
+  const usageRecords = new Map<string, OpenCodeUsageRecord>();
   const openedSteps = new Set<string>();
   let usageRecordsClosed = false;
   let stepIndex = 0;
@@ -153,7 +155,8 @@ export function parseOpenCodeJsonl(stdout: string) {
       costUsd += asNumber(part.cost, 0);
       stepIndex += 1;
       const messageId = asString(part.messageID, "").trim();
-      usageRecords.set(messageId || `step_finish #${stepIndex}`, readOpenCodeStepUsage(part, `step_finish #${stepIndex}`));
+      const key = messageId || `step_finish #${stepIndex}`;
+      usageRecords.set(key, mergeOpenCodeUsageRecords(usageRecords.get(key), readOpenCodeUsageRecord(part, `step_finish #${stepIndex}`)));
       continue;
     }
 
@@ -162,7 +165,10 @@ export function parseOpenCodeJsonl(stdout: string) {
       // for a model call this run made (see mapOpenCodeServeEvent).
       const part = parseObject(event.part);
       const messageId = asString(part.messageID, "").trim();
-      if (messageId) usageRecords.set(messageId, readOpenCodeStepUsage(part, `${asString(part.source, "usage record")} ${messageId}`));
+      if (messageId) {
+        const label = `${asString(part.source, "usage record")} ${messageId}`;
+        usageRecords.set(messageId, mergeOpenCodeUsageRecords(usageRecords.get(messageId), readOpenCodeUsageRecord(part, label)));
+      }
       continue;
     }
 
@@ -222,7 +228,7 @@ export function parseOpenCodeJsonl(stdout: string) {
     sessionUsageComplete: sessionUsage !== null && sessionUsageComplete,
     sessionUsageFinal,
     runUsage: summarizeOpenCodeRunRecords({
-      records: usageRecords,
+      records: new Map([...usageRecords].map(([key, record]) => [key, summarizeOpenCodeUsageRecord(record)])),
       opened: openedSteps,
       turnFinished: usageRecordsClosed,
     }),
@@ -315,12 +321,21 @@ export interface OpenCodeServeEventState {
   sessionCounters: OpenCodeSessionCounters;
   /** Assistant messages this run started whose usage record has not arrived. */
   unrecordedSteps: Set<string>;
+  /** Every usage record seen for a step or compaction, merged per message. */
+  usageRecords: Map<string, OpenCodeUsageRecord>;
   /** Compactions recorded so far, keying one that names no input message. */
   compactions: number;
 }
 
 export function createOpenCodeServeEventState(): OpenCodeServeEventState {
-  return { toolNames: new Map(), toolInputs: new Map(), sessionCounters: {}, unrecordedSteps: new Set(), compactions: 0 };
+  return {
+    toolNames: new Map(),
+    toolInputs: new Map(),
+    sessionCounters: {},
+    unrecordedSteps: new Set(),
+    usageRecords: new Map(),
+    compactions: 0,
+  };
 }
 
 function serveToolErrorText(data: Record<string, unknown>): string {
@@ -329,12 +344,14 @@ function serveToolErrorText(data: Record<string, unknown>): string {
 }
 
 /**
- * A step's record closes it only when every counter it carries is valid. A
- * step whose record refused a counter stays unrecorded, so the transport reads
- * its message back and that record replaces this one.
+ * Merge a record into its message's earlier ones and say whether, merged,
+ * they carry every billable field valid. Until they do, the message stays
+ * unrecorded, so the transport reads it back.
  */
-function closeStepIfRecorded(state: OpenCodeServeEventState, messageID: string, data: Record<string, unknown>) {
-  if (readOpenCodeStepUsage(data, messageID).issues.length === 0) state.unrecordedSteps.delete(messageID);
+function recordUsage(state: OpenCodeServeEventState, key: string, data: Record<string, unknown>): boolean {
+  const merged = mergeOpenCodeUsageRecords(state.usageRecords.get(key), readOpenCodeUsageRecord(data, key));
+  state.usageRecords.set(key, merged);
+  return summarizeOpenCodeUsageRecord(merged).issues.length === 0;
 }
 
 /**
@@ -410,7 +427,7 @@ export function mapOpenCodeServeEvent(
       };
     }
     case "session.step.ended":
-      closeStepIfRecorded(state, messageID, data);
+      if (recordUsage(state, messageID, data)) state.unrecordedSteps.delete(messageID);
       return {
         lines: [line({
           type: "step_finish",
@@ -430,7 +447,7 @@ export function mapOpenCodeServeEvent(
       // A failed step can still carry what it spent. Without counters the
       // step stays unrecorded, so the transport reads its message back.
       if (data.tokens === undefined) return none;
-      closeStepIfRecorded(state, messageID, data);
+      if (recordUsage(state, messageID, data)) state.unrecordedSteps.delete(messageID);
       return {
         lines: [line({
           type: "usage_record",
@@ -449,7 +466,8 @@ export function mapOpenCodeServeEvent(
       if (data.tokens === undefined && data.cost === undefined) return none;
       state.compactions += 1;
       const key = asString(data.inputID, "") || `compaction #${state.compactions}`;
-      if (readOpenCodeStepUsage(data, key).issues.length > 0) state.unrecordedSteps.add(key);
+      if (recordUsage(state, key, data)) state.unrecordedSteps.delete(key);
+      else state.unrecordedSteps.add(key);
       return {
         lines: [line({
           type: "usage_record",

@@ -236,7 +236,7 @@ describe("mapOpenCodeServeEvent (recorded 2.2.4 streams)", () => {
     expect(complete.complete).toBe(true);
   });
 
-  it("keeps a step whose record refused a counter unrecorded, so its message record replaces it", () => {
+  it("keeps a step whose record refused a counter unrecorded, so its message record completes it", () => {
     const state = createOpenCodeServeEventState();
     const sessionID = "ses_1";
     const events = [
@@ -254,6 +254,61 @@ describe("mapOpenCodeServeEvent (recorded 2.2.4 streams)", () => {
     expect(runUsage.usage).toEqual({ inputTokens: 9, cachedInputTokens: 0, outputTokens: 4 });
     expect(runUsage.costUsd).toBeCloseTo(0.02, 10);
     expect(runUsage.complete).toBe(true);
+  });
+
+  it("merges a message's records field by field, never replacing a valid counter or cost with a missing or refused one", () => {
+    const sessionID = "ses_1";
+    const valid = { input: 5, output: 2, reasoning: 1, cache: { read: 3, write: 4 } };
+    const stepFinish = (tokens: unknown, cost: unknown) =>
+      JSON.stringify({ type: "step_finish", sessionID, part: { type: "step-finish", messageID: "msg_1", reason: "stop", tokens, cost } });
+    const record = (tokens: unknown, cost: unknown) =>
+      JSON.stringify({ type: "usage_record", sessionID, part: { type: "usage-record", source: "message_record", messageID: "msg_1", tokens, cost } });
+    const closed = JSON.stringify({ type: "usage_records_closed", sessionID });
+    const started = JSON.stringify({ type: "step_start", sessionID, part: { type: "step-start", messageID: "msg_1" } });
+    const expected = {
+      usage: { inputTokens: 9, cachedInputTokens: 3, outputTokens: 3 },
+      costUsd: 0.02,
+      complete: true,
+      issues: [],
+    };
+    const partial = record({ input: "x", reasoning: -1, cache: 7 }, "free");
+    // A valid step_finish, then a partial record for the same message.
+    expect(parseOpenCodeJsonl([started, stepFinish(valid, 0.02), partial, closed].join("\n")).runUsage).toEqual(expected);
+    // The reverse: a partial record, then the valid step_finish.
+    expect(parseOpenCodeJsonl([started, partial, stepFinish(valid, 0.02), closed].join("\n")).runUsage).toEqual(expected);
+    // Two records that are each partial complete each other.
+    const complementary = [
+      started,
+      stepFinish({ input: 5, output: -2, reasoning: 1, cache: { read: 3, write: 4 } }, "free"),
+      record({ output: 2 }, 0.02),
+      closed,
+    ];
+    expect(parseOpenCodeJsonl(complementary.join("\n")).runUsage).toEqual(expected);
+  });
+
+  it("keeps a message unrecorded until every billable field of its records is valid", () => {
+    const sessionID = "ses_1";
+    const closed = JSON.stringify({ type: "usage_records_closed", sessionID });
+    const stream = [
+      JSON.stringify({ type: "step_start", sessionID, part: { type: "step-start", messageID: "msg_1" } }),
+      JSON.stringify({ type: "step_finish", sessionID, part: { type: "step-finish", messageID: "msg_1", reason: "stop", tokens: { input: 5, output: 2 }, cost: "free" } }),
+      // A later record without a cost never clears the refused one.
+      JSON.stringify({ type: "usage_record", sessionID, part: { type: "usage-record", source: "message_record", messageID: "msg_1", tokens: { input: 5, output: 2 } } }),
+      closed,
+    ];
+    const runUsage = parseOpenCodeJsonl(stream.join("\n")).runUsage;
+    expect(runUsage.usage).toEqual({ inputTokens: 5, cachedInputTokens: 0, outputTokens: 2 });
+    expect(runUsage.complete).toBe(false);
+    expect(runUsage.issues).toEqual(['step_finish #1: cost refused ("free")']);
+
+    // On the transport side, a step's records close it only once merged they
+    // carry every billable field valid.
+    const state = createOpenCodeServeEventState();
+    mapOpenCodeServeEvent({ type: "session.step.started", data: { sessionID, assistantMessageID: "msg_2" } }, state);
+    mapOpenCodeServeEvent({ type: "session.step.failed", data: { sessionID, assistantMessageID: "msg_2", error: { type: "aborted" }, tokens: { input: 4, output: "x" }, cost: 0.01 } }, state);
+    expect([...state.unrecordedSteps]).toEqual(["msg_2"]);
+    mapOpenCodeServeEvent({ type: "session.step.ended", data: { sessionID, assistantMessageID: "msg_2", finish: "stop", tokens: { input: -1, output: 1 }, cost: "free" } }, state);
+    expect([...state.unrecordedSteps]).toEqual([]);
   });
 
   it("keeps a compaction that reports a cost without token counters unrecorded, never a complete zero", () => {
