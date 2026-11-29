@@ -4888,7 +4888,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ["125491", "SUP-25491", false],
         ["SUP-42", "SUP-42", true],
         ["fix sup42", "SUP-42", true],
-        ["fm/sup42-fix", "SUP-42", false],
+        ["fm/sup42-fix", "SUP-42", true],
         ["v1.42", "SUP-42", false],
         ["node 22.42", "SUP-42", false],
         ["fix/issue-42", "SUP-42", false],
@@ -4897,10 +4897,16 @@ describe("evaluateDoneTransitionGuard", () => {
         ["fm/2026-25491-x", "SUP-25491", false],
         ["build_25491", "SUP-25491", false],
         ["--25491", "SUP-25491", false],
-        ["#SUP-25491", "SUP-25491", false],
-        ["x.SUP-25491", "SUP-25491", false],
-        ["see /issues/SUP-25491", "SUP-25491", false],
-        ["tsp/SUP-25491-root-cause", "SUP-25491", false],
+        ["#SUP-25491", "SUP-25491", true],
+        [".SUP-25491", "SUP-25491", true],
+        ["x.SUP-25491", "SUP-25491", true],
+        ["see /issues/SUP-25491", "SUP-25491", true],
+        ["http://paperclip.internal:3101/SUP/issues/SUP-25491", "SUP-25491", true],
+        ["tsp/SUP-25491-root-cause", "SUP-25491", true],
+        ["XSUP-25491", "SUP-25491", false],
+        ["1SUP-25491", "SUP-25491", false],
+        ["build_SUP-25491", "SUP-25491", false],
+        ["see /25491/", "SUP-25491", false],
         ["(SUP-25491)", "SUP-25491", true],
         ["Refs: SUP-25491", "SUP-25491", true],
         ["paperclip-sup_25491", "SUP-25491", true],
@@ -4913,15 +4919,18 @@ describe("evaluateDoneTransitionGuard", () => {
         ["tsp/sup25491-x", true],
         ["fm/paperclip-sup25491-x", true],
         ["fm/2026-25491-x", false],
-        ["fm/v1.sup25491-x", false],
-        ["fm/#SUP-25491", false],
+        ["fm/v1.sup25491-x", true],
+        ["fm/#SUP-25491", true],
+        ["fm/xsup25491-x", false],
+        ["fm/tsp-25491-x", false],
       ])("branch name %j names SUP-25491: %s", (branch, expected) => {
-        expect(textReferencesIssueIdentifier(branch, "SUP-25491", "branch")).toBe(expected);
+        expect(textReferencesIssueIdentifier(branch, "SUP-25491")).toBe(expected);
       });
 
       it.each([
         ["fm/2026-12345-usage", true],
-        ["fm/v1.sup12345-usage", true],
+        ["fm/v1_sup12345-usage", true],
+        ["fm/v1.sup12345-usage", false],
         ["tsp/SUP-12345-root-cause", false],
       ])("treats branch %j as foreign: %s", async (branch, foreign) => {
         setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: branch })] });
@@ -4972,22 +4981,35 @@ describe("evaluateDoneTransitionGuard", () => {
         expect(result.reason).toContain("uncommitted work");
       });
 
-      it("still refuses a dirty worktree whose merged-PR hits name the card after a hyphen, underscore, #, . or /", async () => {
+      it("still refuses a dirty worktree whose only merged-PR hits are foreign-number matches", async () => {
         setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
         mockGitProbe("5", "0", " M server/src/x.ts");
         routes([], () => ({
-          total_count: 5,
+          total_count: 6,
           items: [
             { number: 7, title: "release 2026-12345-11", body: null },
             { number: 8, title: "build_12345 artifacts", body: "" },
-            { number: 9, title: "see #SUP-12345", body: "" },
-            { number: 10, title: "bump x.SUP-12345", body: "" },
-            { number: 11, title: "Follow-up", body: "see /issues/SUP-12345" },
+            { number: 9, title: "see /12345/", body: "" },
+            { number: 10, title: "bump XSUP-12345", body: "" },
+            { number: 11, title: "rename 1SUP-12345", body: "" },
+            { number: 12, title: "Follow-up", body: "see #12345" },
           ],
         }));
         const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
         expect(result.allowed).toBe(false);
         expect(result.reason).toContain("uncommitted work");
+      });
+
+      it("counts a merged PR whose body names the card only through its canonical card URL", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", " M server/src/x.ts");
+        routes([], () => ({
+          total_count: 1,
+          items: [{ number: 7, title: "Fix usage rollup", body: "Card: http://paperclip.internal:3101/SUP/issues/SUP-12345" }],
+        }));
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.reason).toContain("1 merged PR references SUP-12345");
       });
 
       it("still refuses a dirty worktree whose only merged PR naming the card merged into a non-default branch", async () => {
@@ -5492,7 +5514,7 @@ describe("evaluateDoneTransitionGuard", () => {
       const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
       expect(result.allowed).toBe(true);
       expect(result.skipped).toBe(true);
-      expect(result.skipReason).toContain("branch_absent_landed_via_merged_pr:SUP-12345:2");
+      expect(result.skipReason).toContain("branch_absent_landed_via_merged_pr:SUP-12345:1");
       expect(result.skipReason).not.toContain("compare_api_failed");
     });
 
