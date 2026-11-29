@@ -488,6 +488,13 @@ import {
 } from "./live-run-cap.js";
 import { logActivity, logActivityInTransaction, logActivityInTransactionBestEffort, publishActivity, publishPluginDomainEvent, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import {
+  ISSUE_RUN_BURST_ALARM_ACTION,
+  ISSUE_RUN_BURST_ALARM_THRESHOLD,
+  ISSUE_RUN_BURST_ALARM_WINDOW_MS,
+  countRecentIssueRuns,
+  hasRecentIssueRunBurstAlarm,
+} from "./issue-run-burst-alarm.js";
+import {
   buildWorkspaceReadyComment,
   buildWorkspaceReadyMetadata,
   buildWorkspaceReadyPresentation,
@@ -1002,9 +1009,6 @@ export {
 } from "./recovery/service.js";
 export const ACTIVE_RUN_OUTPUT_PROGRESS_FLUSH_INTERVAL_MS = 60 * 1000;
 export const ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5 * 1000;
-export const ISSUE_RUN_BURST_ALARM_THRESHOLD = 20;
-export const ISSUE_RUN_BURST_ALARM_WINDOW_MS = 60 * 60 * 1000;
-export const ISSUE_RUN_BURST_ALARM_ACTION = "issue.run_burst_alarm";
 export const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS = [
   30_000, 30_000,
 ] as const;
@@ -15210,46 +15214,20 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
   }
 
-  // A storm on one card used to surface only when a coach sweep counted runs
-  // hours later. More than ISSUE_RUN_BURST_ALARM_THRESHOLD runs by one agent on
-  // one issue inside the window raises one alarm row per issue per window,
-  // whatever re-armed the agent.
+  // Alarm for a run storm on one card. The lookup is advisory: a failing
+  // query is logged and never fails run finalization.
   async function raiseIssueRunBurstAlarmOnce(run: typeof heartbeatRuns.$inferSelect) {
     const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
     if (!issueId) return;
     try {
       const since = new Date(Date.now() - ISSUE_RUN_BURST_ALARM_WINDOW_MS);
-      const runCount = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, run.companyId),
-            eq(heartbeatRuns.agentId, run.agentId),
-            gte(heartbeatRuns.startedAt, since),
-            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-          ),
-        )
-        .then((rows) => Number(rows[0]?.count ?? 0));
+      const scope = { companyId: run.companyId, issueId, since };
+      const runCount = await countRecentIssueRuns(db, scope);
       if (runCount <= ISSUE_RUN_BURST_ALARM_THRESHOLD) return;
-      const alreadyRaised = await db
-        .select({ id: activityLog.id })
-        .from(activityLog)
-        .where(
-          and(
-            eq(activityLog.companyId, run.companyId),
-            eq(activityLog.entityType, "issue"),
-            eq(activityLog.entityId, issueId),
-            eq(activityLog.action, ISSUE_RUN_BURST_ALARM_ACTION),
-            gte(activityLog.createdAt, since),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows.length > 0);
-      if (alreadyRaised) return;
+      if (await hasRecentIssueRunBurstAlarm(db, scope)) return;
       logger.warn(
         { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id, runCount },
-        "issue run burst: one agent ran on one issue more often than the alarm threshold",
+        "issue run burst: runs on one issue exceeded the alarm threshold",
       );
       await logActivity(db, {
         companyId: run.companyId,

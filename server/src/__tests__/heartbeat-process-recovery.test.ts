@@ -5,6 +5,7 @@ import { legacyDispositionFingerprint, LEGACY_DISPOSITION_REPAIR_INSTRUCTION } f
 import * as controllerLeases from "../services/legacy-controller-lease.js";
 import * as instructionWorkingCopies from "../services/agent-instruction-working-copies.js";
 import * as runEvents from "../services/heartbeat-run-events.js";
+import * as issueRunBurstAlarm from "../services/issue-run-burst-alarm.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { invalidateLiveRunCapSettingCache, liveRunCapAdmission } from "../services/live-run-cap.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -6805,6 +6806,86 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       expect(alarms).toHaveLength(1);
       expect(alarms[0].details).toMatchObject({ threshold: 20, runCount: expect.any(Number) });
       expect(alarms[0].details?.runCount).toBeGreaterThan(20);
+    }, 30_000);
+
+    it("raises one run burst alarm when runs on one card from several agents pass 20 in an hour", async () => {
+      const { companyId, agentId, issueId } = await seedPlanOnlyExternalPullFixture();
+      const otherAgentIds = [randomUUID(), randomUUID()];
+      await db.insert(agents).values(otherAgentIds.map((id, index) => ({
+        id,
+        companyId,
+        name: `Helper${index}`,
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      })));
+      // No single agent passes the threshold; the card does.
+      const recent = new Date(Date.now() - 5 * 60_000);
+      await db.insert(heartbeatRuns).values(
+        otherAgentIds.flatMap((otherAgentId) => Array.from({ length: 10 }, () => ({
+          id: randomUUID(),
+          companyId,
+          agentId: otherAgentId,
+          invocationSource: "automation",
+          triggerDetail: "system",
+          status: "succeeded",
+          contextSnapshot: { issueId, taskId: issueId },
+          startedAt: recent,
+          finishedAt: recent,
+          createdAt: recent,
+          updatedAt: recent,
+        }))),
+      );
+      await runUntilIdle();
+
+      const ownRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+      expect(ownRuns.length).toBeLessThanOrEqual(20);
+      const alarms = await db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.entityId, issueId),
+            eq(activityLog.action, "issue.run_burst_alarm"),
+          ),
+        );
+      expect(alarms).toHaveLength(1);
+      expect(alarms[0].details?.runCount).toBeGreaterThan(20);
+    }, 30_000);
+
+    it("finishes run finalization when the run burst alarm lookup throws", async () => {
+      const { agentId, issueId } = await seedPlanOnlyExternalPullFixture();
+      const count = vi
+        .spyOn(issueRunBurstAlarm, "countRecentIssueRuns")
+        .mockRejectedValue(new Error("alarm lookup failed"));
+      let lookupCalls = 0;
+      try {
+        await runUntilIdle();
+        lookupCalls = count.mock.calls.length;
+      } finally {
+        count.mockRestore();
+      }
+
+      expect(lookupCalls).toBeGreaterThan(0);
+      // The steps after the alarm still ran for every run: runtime state
+      // records the last run, and the agent is released to idle.
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+      expect(runs).toHaveLength(3);
+      expect(runs.every((row) => row.status === "succeeded" && row.finishedAt !== null)).toBe(true);
+      const lastRun = [...runs].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+      const [runtimeState] = await db
+        .select()
+        .from(agentRuntimeState)
+        .where(eq(agentRuntimeState.agentId, agentId));
+      expect(runtimeState?.lastRunId).toBe(lastRun.id);
+      expect(runtimeState?.lastRunStatus).toBe("succeeded");
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      expect(agent.status).toBe("idle");
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue.status).toBe("blocked");
     }, 30_000);
   });
 
