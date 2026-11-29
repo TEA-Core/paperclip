@@ -1103,6 +1103,22 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       });
     });
 
+    // The board landing proof refuses the same heads (landing_proof_repo_identity_mismatch).
+    it.each([
+      ["from a fork", { full_name: "Someone/paperclip" }],
+      ["with no readable head repository (a deleted fork)", null],
+    ])("refuses when the primary pull request was merged %s", async (_label, headRepo) => {
+      const fixture = await pendingDelivery({ missing: true });
+      const live = livePull(4412, MERGE_SHA);
+      const review = await mergedFirstReview(fixture, [
+        merged(4412, true, { mergeCommitSha: MERGE_SHA }),
+      ], { pulls: { 4412: { ...live, head: { ...live.head, repo: headRepo } } } });
+
+      await expectRefused(fixture, await review.approve(MERGE_SHA), {
+        landingProofRefusal: { code: "merged_first_fork_head" },
+      });
+    });
+
     it("refuses a stale secondary record whose mergeCommitSha is not the live merge commit", async () => {
       const fixture = await pendingDelivery({ missing: true });
       const review = await mergedFirstReview(fixture, [
