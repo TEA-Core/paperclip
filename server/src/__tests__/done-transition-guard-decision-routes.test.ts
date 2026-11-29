@@ -804,6 +804,8 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       .from(issues)
       .where(eq(issues.id, issueId));
 
+    const activeRunId = await seedRun(companyId, reviewerAgentId, issueId);
+    await db.update(issues).set({ executionRunId: activeRunId }).where(eq(issues.id, issueId));
     currentActor = {
       type: "board",
       userId: "cloud-user-1",
@@ -815,7 +817,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     };
     const repeatedClose = await request(app)
       .patch(`/api/issues/${identifier}`)
-      .send({ status: "done", comment: "Close the already-done card again." });
+      .send({ status: "done", comment: "Close the already-done card again.", interrupt: true });
 
     expect(repeatedClose.status, JSON.stringify(repeatedClose.body)).toBe(409);
     expect(repeatedClose.body.code).toBe("done_transition_already_done");
@@ -824,6 +826,18 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       .from(issues)
       .where(eq(issues.id, issueId));
     expect(after?.completedAt).toEqual(before?.completedAt);
+    const [activeRun] = await db
+      .select({ status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, activeRunId));
+    expect(activeRun?.status).toBe("running");
+    const comments = await db
+      .select({ body: issueComments.body })
+      .from(issueComments)
+      .where(eq(issueComments.issueId, issueId));
+    expect(comments.some((row) => row.body === "Close the already-done card again.")).toBe(false);
+    const refusalComment = comments.find((row) => row.body.includes("done_transition_already_done"));
+    expect(refusalComment?.body).toContain("Reopen the issue before closing it again");
     expect(await auditRows(companyId, issueId, "issue.done_transition_guard_skipped")).toEqual(firstSkips);
     const refusals = await auditRows(companyId, issueId, "issue.done_transition_refused");
     expect(refusals).toHaveLength(1);

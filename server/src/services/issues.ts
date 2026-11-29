@@ -12709,8 +12709,8 @@ export function issueService(
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
-        if (issueData.status === "done" && receiptExisting.status === "done") {
-          patch.completedAt = receiptExisting.completedAt;
+        if (issueData.status === "done") {
+          patch.completedAt = receiptExisting.status === "done" ? receiptExisting.completedAt : new Date();
         }
         // Invalidate creation proof against the assignee this write locks.
         // A pre-lock echo can still change an interleaved writer's assignee.

@@ -20526,7 +20526,7 @@ export function issueRoutes(
         })
         : undefined;
 
-    if (interruptRequested) {
+    if (interruptRequested && !(updateFields.status === "done" && existing.status === "done")) {
       if (!commentBody) {
         res.status(400).json({ error: "Interrupt is only supported when posting a comment" });
         return;
@@ -21829,6 +21829,13 @@ export function issueRoutes(
         decisionCarried: Boolean(transition.decision),
         runId: actor.runId ?? null,
         source: "done_transition_guard",
+      });
+      await postTerminalStatusRefusalComment(svc, existing.id, {
+        httpStatus: 409,
+        code: "done_transition_already_done",
+        error: "Issue is already done; reopen it before closing again.",
+        remedy: "Reopen the issue before closing it again, then provide fresh completion evidence.",
+        runId: actor.runId ?? null,
       });
       res.status(409).json({
         error: "Issue is already done; reopen it before closing again.",

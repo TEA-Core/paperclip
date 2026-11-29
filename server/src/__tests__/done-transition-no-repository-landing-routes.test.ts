@@ -2701,7 +2701,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     expect(await activityCount(fixture.issueId, "issue.updated")).toBe(1);
   }, 120_000);
 
-  it("answers a sequential re-close of an issue already closed with the form as before: 200, no second verification", async () => {
+  it("refuses a sequential re-close without running a second verification", async () => {
     const fixture = await seed();
     await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
     const first = await close(fixture.identifier);
@@ -2711,7 +2711,8 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
 
     const again = await close(fixture.identifier);
 
-    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect(again.status, JSON.stringify(again.body)).toBe(409);
+    expect(again.body.code).toBe("done_transition_already_done");
     expect(await statusOf(fixture.issueId)).toBe("done");
     expect(await activityCount(fixture.issueId, "issue.done_transition_no_repository_landing_verified")).toBe(verified);
   });
