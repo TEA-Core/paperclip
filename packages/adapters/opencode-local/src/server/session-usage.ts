@@ -52,7 +52,8 @@ export type OpenCodeRunUsageReconciliation = {
 /** The sum of one run's own usage records (see summarizeOpenCodeRunRecords). */
 export type OpenCodeRunRecordsUsage = {
   usage: OpenCodeSessionUsage;
-  costUsd: number;
+  /** Null when any token-bearing record has no valid cost (unpriced). */
+  costUsd: number | null;
   /**
    * True when the turn finished, every step the run started has a usage
    * record, and no record had a refused counter.
@@ -247,7 +248,8 @@ export function mergeOpenCodeSessionTotals(
 /** One message's usage, summed from its merged records, with what they refused. */
 export type OpenCodeStepUsageReading = {
   usage: OpenCodeSessionUsage;
-  costUsd: number;
+  /** Null when the message carries token counters but no valid cost. */
+  costUsd: number | null;
   issues: string[];
 };
 
@@ -357,7 +359,8 @@ export function mergeOpenCodeUsageRecords(
  * reasoning as output, matching the session totals. The issues name a
  * missing token counter object, a missing required field (input, output or
  * cost: an absent cost is unpriced, never a free $0), and every field still
- * refused; a message is recorded only when there are none. A record without
+ * refused; a message is recorded only when there are none. A record with
+ * token counters but no valid cost is unpriced (null cost); a record without
  * token counters keeps the cost it carries.
  */
 export function summarizeOpenCodeUsageRecord(record: OpenCodeUsageRecord): OpenCodeStepUsageReading {
@@ -378,7 +381,7 @@ export function summarizeOpenCodeUsageRecord(record: OpenCodeUsageRecord): OpenC
       cachedInputTokens: values["tokens.cache.read"] ?? 0,
       outputTokens: (values["tokens.output"] ?? 0) + (values["tokens.reasoning"] ?? 0),
     },
-    costUsd: values.cost ?? 0,
+    costUsd: values.cost ?? (record.tokens ? null : 0),
     issues,
   };
 }
@@ -412,7 +415,8 @@ export function backfillOpenCodeUsageRecordPart(message: unknown): Record<string
  * started; `turnFinished` says the turn reached its outcome and the
  * transport read back every step it could. The sum is complete only when the
  * turn finished, every opened step has a record, and no record refused a
- * counter.
+ * counter. The cost is null (unpriced) when any record's cost is, so a
+ * partly priced run never reports its priced part as the known total.
  */
 export function summarizeOpenCodeRunRecords(input: {
   records: ReadonlyMap<string, OpenCodeStepUsageReading>;
@@ -420,13 +424,13 @@ export function summarizeOpenCodeRunRecords(input: {
   turnFinished: boolean;
 }): OpenCodeRunRecordsUsage {
   const usage: OpenCodeSessionUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-  let costUsd = 0;
+  let costUsd: number | null = 0;
   const issues: string[] = [];
   for (const record of input.records.values()) {
     usage.inputTokens += record.usage.inputTokens;
     usage.cachedInputTokens += record.usage.cachedInputTokens;
     usage.outputTokens += record.usage.outputTokens;
-    costUsd += record.costUsd;
+    costUsd = costUsd === null || record.costUsd === null ? null : costUsd + record.costUsd;
     issues.push(...record.issues);
   }
   for (const key of input.opened) {
@@ -511,6 +515,7 @@ export function parseOpenCodeSessionUsagePart(part: unknown): OpenCodeSessionTot
  *
  * A zero cost with nonzero tokens means the model is unpriced, not free: the
  * cost is reported as null so the ledger marks it unpriced instead of $0.00.
+ * Run records with any unpriced message report a null cost the same way.
  */
 export function reconcileOpenCodeRunUsage(input: {
   sessionUsage: OpenCodeSessionTotals | null;
@@ -539,9 +544,11 @@ export function reconcileOpenCodeRunUsage(input: {
         outputTokens: Math.max(usage.outputTokens, run.usage.outputTokens),
       };
       costUsd =
-        costUsd === null
-          ? run.costUsd > 0 ? run.costUsd : null
-          : Math.max(costUsd, run.costUsd);
+        run.costUsd === null
+          ? null
+          : costUsd === null
+            ? run.costUsd > 0 ? run.costUsd : null
+            : Math.max(costUsd, run.costUsd);
     }
     const tokens = usage.inputTokens + usage.cachedInputTokens + usage.outputTokens;
     return {

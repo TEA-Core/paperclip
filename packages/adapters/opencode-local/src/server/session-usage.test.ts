@@ -23,7 +23,7 @@ const totals = (inputTokens: number, cachedInputTokens: number, outputTokens: nu
 });
 
 // A run's own usage records, summed; complete unless an issue is named.
-const records = (usage: OpenCodeSessionUsage, costUsd: number, issues: string[] = []): OpenCodeRunRecordsUsage => ({
+const records = (usage: OpenCodeSessionUsage, costUsd: number | null, issues: string[] = []): OpenCodeRunRecordsUsage => ({
   usage,
   costUsd,
   complete: issues.length === 0,
@@ -292,6 +292,36 @@ describe("reconcileOpenCodeRunUsage", () => {
     expect(reconciled.issues).toEqual(["last session usage update was partial and no final session record was read"]);
   });
 
+  it("never reports a partly priced run's priced records as its known cost", () => {
+    const readStep = (part: unknown, label: string) => summarizeOpenCodeUsageRecord(readOpenCodeUsageRecord(part, label));
+    const runUsage = summarizeOpenCodeRunRecords({
+      records: new Map([
+        ["msg_a", readStep({ tokens: { input: 100, output: 10 }, cost: 0.01 }, "msg_a")],
+        ["msg_b", readStep({ tokens: { input: 500, output: 0 } }, "msg_b")],
+      ]),
+      opened: ["msg_a", "msg_b"],
+      turnFinished: true,
+    });
+    expect(runUsage.costUsd).toBeNull();
+    expect(runUsage.complete).toBe(false);
+    expect(runUsage.issues).toEqual(["msg_b: cost missing"]);
+
+    const resumed = reconcileOpenCodeRunUsage({ sessionUsage: totals(900, 0, 30, 0.05), resumedSession: true, runUsage });
+    expect(resumed.usage).toEqual({ inputTokens: 600, cachedInputTokens: 0, outputTokens: 10 });
+    expect(resumed.costUsd).toBeNull();
+    expect(resumed.complete).toBe(false);
+
+    const freshPartial = reconcileOpenCodeRunUsage({
+      sessionUsage: totals(5, 0, 2, 0.001),
+      sessionUsageComplete: false,
+      resumedSession: false,
+      runUsage,
+    });
+    expect(freshPartial.costUsd).toBeNull();
+    expect(freshPartial.complete).toBe(false);
+    expect(freshPartial.issues).toContain("msg_b: cost missing");
+  });
+
   it("marks the usage complete from the final session record after a partial update", () => {
     const reconciled = reconcileOpenCodeRunUsage({
       sessionUsage: totals(5, 1, 7, 0.005),
@@ -371,7 +401,7 @@ describe("readOpenCodeUsageRecord / summarizeOpenCodeUsageRecord", () => {
       "step_finish #2",
     );
     expect(reading.usage).toEqual({ inputTokens: 1, cachedInputTokens: 0, outputTokens: 0 });
-    expect(reading.costUsd).toBe(0);
+    expect(reading.costUsd).toBeNull();
     expect(reading.issues).toEqual([
       "step_finish #2: tokens.input refused (-5)",
       "step_finish #2: tokens.output refused (2.5)",
