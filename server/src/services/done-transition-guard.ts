@@ -586,7 +586,7 @@ export function unpaidLandingDebt() {
   );
 }
 
-type LandingDebtCloseRow = Pick<typeof issues.$inferSelect,
+export type LandingDebtCloseRow = Pick<typeof issues.$inferSelect,
   "executionWorkspaceId" | "projectWorkspaceId" | "projectId" | "statusVersion"> & { deliveryRequirement: string };
 
 /** Bound close-boundary I/O. A timeout rejects, and the caller treats that as unverified. */
