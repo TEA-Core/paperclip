@@ -132,7 +132,8 @@ jobs:
         # guard accepts: it refuses the protected `fold-sync/` prefix as a card's
         # delivery branch, so only a `land/fold-*` head can be stamped
         # `paperclip/approved`. Exempting `fold-sync/` alone left the stamp-able
-        # fold head failing this step and the stamp-able one unmergeable.
+        # `land/fold-*` head failing this step, and the CI-passing `fold-sync/*`
+        # head unstampable.
         #
         # Only meaningful for a pull_request. `github.head_ref` is empty on
         # `merge_group`, which voids every `startsWith` exemption above and
@@ -312,8 +313,9 @@ jobs:
         run: node --test ./scripts/__tests__/fold-duplication-guard.test.mjs
 
       - name: Test paperclip-approved enforcer fold-waiver contract
-        # On a fold-sync head the waiver path is the ONLY route (a land/fold- head is treated alike), so this file is
-        # what pins its contract. As of 2026-09-07 the countersignature that used
+        # On a fold-sync head the waiver path is the ONLY route, so this file is
+        # what pins its contract. A land/fold- head can earn the stamp, but a
+        # waiver on it gets the same advisory countersignature note. As of 2026-09-07 the countersignature that used
         # to gate that route is ADVISORY -- an operator ruling, recorded in the
         # fork design doc under D3, taken because this repository has two
         # collaborators and the operator opens the fold PR, so the rule demanded a
