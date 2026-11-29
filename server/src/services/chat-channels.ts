@@ -163,7 +163,7 @@ import {
   type TeamsFileTransferOptions,
 } from "./chat-teams-file-transfers.js";
 import { projectTeamsFilePublication } from "./chat-teams-file-publication.js";
-import { lockPublicationEndpointThenConversation } from "./chat-publication-lock-order.js";
+import { lockPublicationScope } from "./chat-publication-lock-order.js";
 import type { TeamsFileConsentEvent } from "./chat-teams-file-consent.js";
 import {
   chatFileTransferResolutionActions,
@@ -20446,6 +20446,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       return deny(safelyKnown);
     if (!originalPublication.providerMessageId) {
       const reconciledPublication = await db.transaction(async (tx) => {
+        // The link insert below takes foreign-key share locks on the
+        // endpoint and conversation; take them in the publication lock order.
+        await lockPublicationScope(
+          tx,
+          { endpointId: record.endpoint.id, conversationId: conversation.id },
+          "key share",
+          eq(chatPublications.id, originalPublicationId),
+        );
         const current = await tx
           .select()
           .from(chatPublications)
@@ -29318,6 +29326,27 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       (credentialLease) =>
         db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
+          const target = await tx
+            .select()
+            .from(chatPublications)
+            .where(
+              and(
+                eq(chatPublications.endpointId, endpointId),
+                eq(chatPublications.id, publicationId),
+              ),
+            )
+            .then((rows) => rows[0] ?? null);
+          if (!target) throw notFound("Publication not found");
+          // Every branch below may write the endpoint or the conversation
+          // (task-control completion, file-transfer projection).
+          await lockPublicationScope(
+            tx,
+            target,
+            "update",
+            action === "mark_delivered"
+              ? publicationCommitLockTargets(target)
+              : eq(chatPublications.id, target.id),
+          );
           const publication = await tx
             .select()
             .from(chatPublications)
@@ -29609,13 +29638,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               );
           }
           if (action === "mark_delivered") {
-            await lockPublicationEndpointThenConversation(
-              tx,
-              publication,
-              taskControlCompletesConversation(publication)
-                ? "update"
-                : "key share",
-            );
             await tx
               .update(chatEndpoints)
               .set({ lastPublicationAt: now, updatedAt: now })
@@ -32387,6 +32409,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     const recordedAt = new Date();
     return db.transaction(async (tx) => {
       await input.credentialLease.assertOwned(tx);
+      await lockPublicationScope(
+        tx,
+        input.publication,
+        "no key update",
+        eq(chatPublications.id, input.publication.id),
+      );
       const publication = await tx
         .select({ id: chatPublications.id })
         .from(chatPublications)
@@ -32907,7 +32935,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     await db.transaction(async (tx) => {
       // The sender holds a renewable credential lease during draft HTTP. Do
       // not acquire that lease here: a Stop can arrive inside the first RPC.
-      // Both Stop and final-send use the publication→endpoint→draft lock order.
+      // Stop, final-send, and the publication commit all take the endpoint,
+      // conversation, publication, then draft rows in that order.
+      await lockPublicationScope(
+        tx,
+        {
+          endpointId: callback.endpointId,
+          conversationId: binding.conversationId,
+        },
+        "update",
+        eq(chatPublications.id, binding.publicationId),
+      );
       const publication = await tx
         .select()
         .from(chatPublications)
@@ -32921,14 +32959,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         )
         .for("update")
         .then((rows) => rows[0] ?? null);
-      await lockPublicationEndpointThenConversation(
-        tx,
-        {
-          endpointId: callback.endpointId,
-          conversationId: binding.conversationId,
-        },
-        "update",
-      );
       const endpoint = await runtimeCallbackEndpoint(
         tx,
         callback.endpointId,
@@ -33153,6 +33183,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     const before = (final: boolean): Promise<boolean> =>
       db.transaction(async (tx) => {
         await input.credentialLease.assertOwned(tx);
+        await lockPublicationScope(
+          tx,
+          {
+            endpointId: input.endpoint.id,
+            conversationId: input.conversation.id,
+          },
+          "update",
+          eq(chatPublications.id, input.publication.id),
+        );
         const publication = await tx
           .select()
           .from(chatPublications)
@@ -33164,11 +33203,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           )
           .for("update")
           .then((rows) => rows[0] ?? null);
-        await lockPublicationEndpointThenConversation(
-          tx,
-          { endpointId: input.endpoint.id, conversationId: input.conversation.id },
-          "update",
-        );
         const endpoint = await runtimeCallbackEndpoint(
           tx,
           input.endpoint.id,
@@ -33912,6 +33946,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   } | null> {
     return db.transaction(async (tx) => {
       await input.credentialLease.assertOwned(tx);
+      await lockPublicationScope(
+        tx,
+        input.publication,
+        "update",
+        eq(chatPublications.id, input.publication.id),
+      );
       const currentPublication = await tx
         .select({ id: chatPublications.id })
         .from(chatPublications)
@@ -33947,11 +33987,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       ) {
         return null;
       }
-      await lockPublicationEndpointThenConversation(
-        tx,
-        input.publication,
-        "update",
-      );
       const endpoint = await runtimeCallbackEndpoint(
         tx,
         input.publication.endpointId,
@@ -35353,18 +35388,53 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       .then((rows) => rows.length > 0);
   }
 
+  type TaskControlPublication = Pick<
+    typeof chatPublications.$inferSelect,
+    | "companyId"
+    | "conversationId"
+    | "createdAt"
+    | "endpointId"
+    | "id"
+    | "idempotencyKey"
+    | "payload"
+  >;
+
+  /** Later queued publications that a committed /new or /close cancels. */
+  function taskControlSupersededPublications(
+    publication: TaskControlPublication,
+  ) {
+    return and(
+      eq(chatPublications.companyId, publication.companyId),
+      eq(chatPublications.endpointId, publication.endpointId),
+      eq(chatPublications.conversationId, publication.conversationId),
+      or(
+        gt(chatPublications.createdAt, publication.createdAt),
+        and(
+          eq(chatPublications.createdAt, publication.createdAt),
+          gt(
+            publicationTransportOrderKey(chatPublications),
+            publication.payload.transportPart?.orderKey ?? publication.id,
+          ),
+        ),
+      ),
+      inArray(chatPublications.state, ["pending", "retry", "streaming"]),
+      sql`not (${chatPublications.idempotencyKey} like 'explicit:%' or ${chatPublications.idempotencyKey} like 'explicit-board:%')`,
+    );
+  }
+
+  /** The publications that committing `publication` delivered writes. */
+  function publicationCommitLockTargets(publication: TaskControlPublication) {
+    return taskControlCompletesConversation(publication)
+      ? or(
+          eq(chatPublications.id, publication.id),
+          taskControlSupersededPublications(publication),
+        )
+      : eq(chatPublications.id, publication.id);
+  }
+
   async function commitTaskControlCompletion(
     tx: Db,
-    publication: Pick<
-      typeof chatPublications.$inferSelect,
-      | "companyId"
-      | "conversationId"
-      | "createdAt"
-      | "endpointId"
-      | "id"
-      | "idempotencyKey"
-      | "payload"
-    >,
+    publication: TaskControlPublication,
     committedAt: Date,
   ): Promise<void> {
     if (!taskControlCompletesConversation(publication)) return;
@@ -35392,25 +35462,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           "Conversation was completed by a task control before delivery",
         updatedAt: committedAt,
       })
-      .where(
-        and(
-          eq(chatPublications.companyId, publication.companyId),
-          eq(chatPublications.endpointId, publication.endpointId),
-          eq(chatPublications.conversationId, publication.conversationId),
-          or(
-            gt(chatPublications.createdAt, publication.createdAt),
-            and(
-              eq(chatPublications.createdAt, publication.createdAt),
-              gt(
-                publicationTransportOrderKey(chatPublications),
-                publication.payload.transportPart?.orderKey ?? publication.id,
-              ),
-            ),
-          ),
-          inArray(chatPublications.state, ["pending", "retry", "streaming"]),
-          sql`not (${chatPublications.idempotencyKey} like 'explicit:%' or ${chatPublications.idempotencyKey} like 'explicit-board:%')`,
-        ),
-      );
+      .where(taskControlSupersededPublications(publication));
   }
 
   async function finalizePublicationFailure(
@@ -35472,8 +35524,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         ? runtimeContext
         : null;
     let invalidateCurrentRuntime = false;
+    const writesEndpointOrConversation =
+      Boolean(
+        runtimeContext &&
+          (disposition.kind === "endpoint_attention" ||
+            disposition.kind === "resource_unavailable"),
+      ) || Boolean(attachmentFailureRuntimeContext);
     const finalized = await db.transaction(async (tx) => {
       await credentialLease?.assertOwned(tx);
+      if (writesEndpointOrConversation)
+        await lockPublicationScope(
+          tx,
+          publication,
+          "no key update",
+          eq(chatPublications.id, publication.id),
+        );
       const state =
         disposition.kind === "retry" && !terminalRetry
           ? "retry"
@@ -35538,17 +35603,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           );
       }
 
-      if (
-        (runtimeContext &&
-          (disposition.kind === "endpoint_attention" ||
-            disposition.kind === "resource_unavailable")) ||
-        attachmentFailureRuntimeContext
-      )
-        await lockPublicationEndpointThenConversation(
-          tx,
-          publication,
-          "no key update",
-        );
       const currentEndpoint =
         runtimeContext &&
         (disposition.kind === "endpoint_attention" ||
@@ -36151,6 +36205,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     | { action: typeof chatActions.$inferSelect; mode: "defer" | "settled" }
     | null
   > {
+    // The caller may stage the publication's success, which updates the
+    // endpoint and inserts a message link; take the shared lock order first.
+    const scope = await tx
+      .select({
+        endpointId: chatPublications.endpointId,
+        conversationId: chatPublications.conversationId,
+      })
+      .from(chatPublications)
+      .where(eq(chatPublications.id, input.payload.publicationId))
+      .then((rows) => rows[0] ?? null);
+    if (!scope) return null;
+    await lockPublicationScope(
+      tx,
+      scope,
+      "no key update",
+      eq(chatPublications.id, input.payload.publicationId),
+    );
     const publication = await tx
       .select()
       .from(chatPublications)
@@ -37740,6 +37811,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               const receiptRemovalActionIds: string[] = [];
               await db.transaction(async (tx) => {
                 await credentialLease.assertOwned(tx);
+                // Take the endpoint, the conversation, and every publication
+                // this commit writes (including siblings that /new or /close
+                // cancels) in the shared lock order before any of them.
+                await lockPublicationScope(
+                  tx,
+                  publication,
+                  taskControlCompletesConversation(publication)
+                    ? "update"
+                    : "key share",
+                  publicationCommitLockTargets(publication),
+                );
                 const committedAt = new Date();
                 const [completedPublication] = await tx
                   .update(chatPublications)
@@ -37764,17 +37846,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                     "Chat publication ownership changed before commit",
                   );
                 }
-                // The link insert below takes a foreign-key share lock on
-                // the conversation; take the endpoint first, as Stop,
-                // inbound-wakeup authorization, and the other publication
-                // writers do.
-                await lockPublicationEndpointThenConversation(
-                  tx,
-                  publication,
-                  taskControlCompletesConversation(publication)
-                    ? "update"
-                    : "key share",
-                );
                 if (telegramDraft) {
                   const completedDraft = await tx
                     .update(chatActions)

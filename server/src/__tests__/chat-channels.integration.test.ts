@@ -69850,6 +69850,183 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await lane.close();
       }
     });
+
+    it("commits an accepted close while a concurrent Stop settles its streaming sibling", async () => {
+      const lane = await draftFixture();
+      const deferred = <T,>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+      const siblingDrafting = deferred<void>();
+      const releaseSibling = deferred<void>();
+      const blockerHoldsSibling = deferred<number>();
+      const releaseBlocker = deferred<void>();
+      const raced: {
+        blocker?: Promise<void>;
+        stop?: Promise<Response>;
+      } = {};
+      const lockWaiters = async () => {
+        const [row] = (await db.execute(sql`select count(*)::int as waiting
+          from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'`)) as unknown as Array<{
+          waiting: number;
+        }>;
+        return row!.waiting;
+      };
+      let sibling: Promise<unknown> | undefined;
+      try {
+        let draftId = 0;
+        let siblingId = "";
+        let armed = false;
+        lane.setHook(async (method, body) => {
+          if (method.endsWith("Draft")) {
+            if (draftId) return;
+            draftId = Number(body.draft_id);
+            siblingDrafting.resolve();
+            await releaseSibling.promise;
+            throw new Error("Telegram draft transport was lost");
+          }
+          if (!armed || raced.stop) return;
+          // The provider is accepting the close reply. Hold the streaming
+          // sibling on a separate connection so the Stop below queues on it
+          // first, then let the accepted close commit, which cancels that
+          // sibling, start behind it.
+          raced.blocker = db.transaction(async (tx) => {
+            const [backend] = (await tx.execute(
+              sql`select pg_backend_pid() as pid`,
+            )) as unknown as Array<{ pid: number }>;
+            await tx
+              .select({ id: chatPublications.id })
+              .from(chatPublications)
+              .where(eq(chatPublications.id, siblingId))
+              .for("share");
+            blockerHoldsSibling.resolve(backend!.pid);
+            await releaseBlocker.promise;
+          });
+          const pid = await blockerHoldsSibling.promise;
+          raced.stop = lane.deliver(draftId);
+          await waitFor(async () => {
+            const [state] = (await db.execute(sql`select exists (
+              select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
+            ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
+            expect(state!.waiting).toBe(true);
+          });
+        });
+        // A sibling whose sender stalls inside its first draft RPC.
+        sibling = lane.send("close-sibling");
+        await siblingDrafting.promise;
+        const [{ id: streamingId } = { id: "" }] = await db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(
+            and(
+              eq(chatPublications.conversationId, lane.conversation.id),
+              eq(chatPublications.state, "streaming"),
+            ),
+          );
+        siblingId = streamingId;
+        // The stalled sender loses its endpoint lease and then its draft
+        // transport, so it cannot settle the publication: the sibling stays
+        // streaming with a live draft that the user can still Stop, and the
+        // close below can publish.
+        await db
+          .update(chatEndpointLeases)
+          .set({ token: randomUUID(), expiresAt: new Date(Date.now() - 1_000) })
+          .where(eq(chatEndpointLeases.endpointId, lane.endpoint.id));
+        releaseSibling.resolve();
+        await sibling.catch(() => undefined);
+        const [stalled] = await db
+          .select({ state: chatPublications.state })
+          .from(chatPublications)
+          .where(eq(chatPublications.id, siblingId));
+        expect(stalled?.state).toBe("streaming");
+        await deliverMessage({
+          callbacks: lane.context.callbacks,
+          endpointId: lane.endpoint.id,
+          provider: "telegram",
+          thread: makeThread({
+            channelId: lane.conversation.externalConversationId,
+            id: lane.conversation.externalThreadId,
+            isDM: true,
+            name: "Telegram private draft",
+          }).thread,
+          message: makeMessage({
+            id: `${lane.conversation.externalConversationId}:300`,
+            text: "/close",
+            userId: lane.conversation.externalConversationId,
+          }),
+          trigger: "direct_message",
+        });
+        const [close] = await db
+          .select()
+          .from(chatPublications)
+          .where(
+            and(
+              eq(chatPublications.conversationId, lane.conversation.id),
+              like(chatPublications.idempotencyKey, "control:close:%"),
+            ),
+          );
+        if (!close) throw new Error("Expected the close publication");
+        // Make the streaming publication a later, non-explicit sibling that
+        // the close commit cancels.
+        await db
+          .update(chatPublications)
+          .set({
+            createdAt: new Date(close.createdAt.getTime() + 1),
+            idempotencyKey: `close-sibling:${siblingId}`,
+          })
+          .where(eq(chatPublications.id, siblingId));
+
+        const requestsBeforeClose = lane.requests.length;
+        armed = true;
+        const closing = lane.context.service.processPendingPublications();
+        await waitFor(() => expect(raced.stop).toBeDefined());
+        // Stop and the accepted close's commit both wait.
+        await waitFor(async () => expect(await lockWaiters()).toBe(2));
+        releaseBlocker.resolve();
+        await raced.blocker;
+        const [, stopped] = await Promise.all([closing, raced.stop!]);
+
+        expect(stopped.status).toBe(200);
+        const [closed] = await db
+          .select()
+          .from(chatPublications)
+          .where(eq(chatPublications.id, close.id));
+        expect(closed?.state).toBe("published");
+        const [siblingRow] = await db
+          .select({ state: chatPublications.state })
+          .from(chatPublications)
+          .where(eq(chatPublications.id, siblingId));
+        expect(siblingRow?.state).toBe("cancelled");
+        // One provider close reply and one durable receipt: neither lost nor
+        // duplicated.
+        expect(
+          lane.requests
+            .slice(requestsBeforeClose)
+            .filter((request) => !request.method.endsWith("Draft")),
+        ).toHaveLength(1);
+        expect(
+          await db
+            .select({ id: chatMessageLinks.id })
+            .from(chatMessageLinks)
+            .where(eq(chatMessageLinks.publicationId, close.id)),
+        ).toHaveLength(1);
+        const [conversation] = await db
+          .select({ state: chatConversations.state })
+          .from(chatConversations)
+          .where(eq(chatConversations.id, lane.conversation.id));
+        expect(conversation?.state).toBe("completed");
+      } finally {
+        releaseBlocker.resolve();
+        releaseSibling.resolve();
+        await raced.blocker?.catch(() => undefined);
+        await sibling?.catch(() => undefined);
+        await lane.close();
+      }
+    });
   });
 
   describe("Teams exact self-unknown source continuation", () => {
