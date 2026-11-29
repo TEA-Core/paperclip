@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   activityLog,
@@ -26,6 +26,7 @@ import {
   STATUS_CARD_AGENT_MAX_INTEREST_PROMPT_LENGTH,
 } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
+import { logger } from "../middleware/logger.js";
 import { statusCardRoutes } from "../routes/status-cards.js";
 import { withBuiltInAgentMarker } from "../services/built-in-agent-metadata.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -295,6 +296,58 @@ describeEmbeddedPostgres("status card routes", () => {
     const detail = await request(app).get(`/api/status-cards/${card.id}`);
     expect(detail.status).toBe(200);
     expect(detail.body).toMatchObject({ id: card.id, summaryBody: null, watchedIssueCount: 0 });
+  });
+
+  it("reports today's token total above 2^31 without overflowing", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    const card = await statusCardService(db).create(
+      company.id,
+      { interestPrompt: "Spend overview", titlePinned: false, refreshPolicy: { mode: "manual", triggers: { statusTransitions: true, membershipChanges: true, humanComments: true, assigneeChanges: true, anyUpdate: false } } },
+      { agentId: null, userId: "board-user" },
+    );
+    // Each row fits the int columns; their sum (4,200,000,000) does not fit int32.
+    await db.insert(statusCardUpdates).values([
+      { cardId: card.id, kind: "full", trigger: "manual", status: "ok", inputTokens: 1_500_000_000, outputTokens: 600_000_000, costCents: 10 },
+      { cardId: card.id, kind: "incremental", trigger: "manual", status: "ok", inputTokens: 1_500_000_000, outputTokens: 600_000_000, costCents: 20 },
+    ]);
+
+    const list = await request(createApp(db, localBoardActor())).get(`/api/companies/${company.id}/status-cards`);
+    expect(list.status).toBe(200);
+    expect(list.body).toEqual([expect.objectContaining({ id: card.id, todayTokens: 4_200_000_000, todayCostCents: 30 })]);
+  });
+
+  it("sums a single update row whose input plus output exceeds 2^31", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    await seedSummarizer(company.id);
+    const service = statusCardService(db);
+    const card = await service.create(
+      company.id,
+      { interestPrompt: "Spend overview", titlePinned: false, refreshPolicy: { mode: "manual", triggers: { statusTransitions: true, membershipChanges: true, humanComments: true, assigneeChanges: true, anyUpdate: false } } },
+      { agentId: null, userId: "board-user" },
+    );
+    await db.update(statusCards).set({
+      state: "active",
+      queries: [{ scope: "issues", status: ["blocked"], updatedWithin: "7d", sort: "updated", limit: 20, offset: 0 }] as typeof card.queries,
+    }).where(eq(statusCards.id, card.id));
+    await db.insert(statusCardUpdates).values({
+      cardId: card.id,
+      kind: "full",
+      trigger: "manual",
+      status: "ok",
+      finishedAt: new Date(),
+      inputTokens: 1_500_000_000,
+      outputTokens: 1_000_000_000,
+      costCents: 10,
+    });
+
+    const list = await request(createApp(db, localBoardActor())).get(`/api/companies/${company.id}/status-cards`);
+    expect(list.status).toBe(200);
+    expect(list.body).toEqual([expect.objectContaining({ id: card.id, todayTokens: 2_500_000_000 })]);
+
+    const refresh = await service.requestRefresh(card.id, { actor: { agentId: null, userId: "board-user" } });
+    expect(refresh.generatingIssue).toBeTruthy();
   });
 
   it("keeps cards readable when a saved query cannot be normalized", async () => {
@@ -678,6 +731,54 @@ describeEmbeddedPostgres("status card routes", () => {
     expect(remove.status).toBe(403);
   });
 
+  it("compiles a card requested by an agent the company default seats as reviewer, and logs the seat warning", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    await seedSummarizer(company.id);
+    const author = await db
+      .insert(agents)
+      .values({
+        companyId: company.id,
+        name: "Code Reviewer",
+        role: "engineer",
+        status: "active",
+        adapterType: "process",
+        adapterConfig: {},
+      })
+      .returning()
+      .then((rows) => rows[0]!);
+    await db
+      .update(companies)
+      .set({
+        defaultExecutionPolicy: {
+          mode: "normal",
+          stages: [{ type: "review", participants: [{ type: "agent", agentId: author.id }] }],
+        },
+      })
+      .where(eq(companies.id, company.id));
+    const app = createApp(db, agentActor(company.id, author.id, null));
+    const warn = vi.spyOn(logger, "warn");
+
+    try {
+      const response = await request(app)
+        .post(`/api/companies/${company.id}/status-cards`)
+        .send({ interestPrompt: "Tasks I review" });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+      const [generation] = await db.select().from(issues).where(eq(issues.companyId, company.id));
+      expect(generation.createdByAgentId).toBe(author.id);
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          companyId: company.id,
+          conflicts: [expect.objectContaining({ participantId: author.id, conflictingRole: "creator" })],
+        }),
+        expect.stringContaining("platform producer warns"),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("deduplicates active compile tasks for the same prompt", async () => {
     const company = await seedCompany();
     await enableStatusCards();
@@ -1034,6 +1135,58 @@ describeEmbeddedPostgres("status card routes", () => {
 
     await db.update(statusCards).set({ nextEvalAt: new Date(Date.now() - 1000) }).where(eq(statusCards.id, created.body.id));
     expect(await service.tickDueStatusCards(new Date())).toMatchObject({ evaluated: 1, enqueued: [] });
+  });
+
+  it("writes a summary with clamped token counts when the run's cost events exceed 2^31", async () => {
+    const company = await seedCompany();
+    await enableStatusCards();
+    const summarizer = await seedSummarizer(company.id);
+    const boardApp = createApp(db, localBoardActor());
+    const created = await request(boardApp)
+      .post(`/api/companies/${company.id}/status-cards`)
+      .send({ interestPrompt: "Blocked launch tasks updated this week" });
+    const generationIssueId = created.body.generatingIssueId as string;
+    const run = await seedRun(company.id, summarizer.id);
+    await db.update(issues).set({ checkoutRunId: run.id }).where(eq(issues.id, generationIssueId));
+    const writerApp = createApp(db, agentActor(company.id, summarizer.id, run.id));
+    const queryWrite = await request(writerApp).put(`/api/status-cards/${created.body.id}/query`).send({
+      queries: [{ scope: "issues", status: ["blocked"], updatedWithin: "7d", sort: "updated", limit: 20, offset: 0 }],
+      title: "Recent launch blockers",
+      changeSummary: "Compiled one blocker query.",
+      generationIssueId,
+    });
+    expect(queryWrite.status).toBe(200);
+    const costEvent = {
+      companyId: company.id,
+      agentId: summarizer.id,
+      issueId: generationIssueId,
+      heartbeatRunId: run.id,
+      provider: "openai",
+      model: "gpt-5.4",
+      costCents: 2,
+      occurredAt: new Date(),
+    };
+    await db.insert(costEvents).values([
+      { ...costEvent, inputTokens: 2_000_000_000, outputTokens: 1_500_000_000 },
+      { ...costEvent, inputTokens: 1_000_000_000, outputTokens: 1_000_000_000 },
+    ]);
+
+    const summaryWrite = await request(writerApp).put(`/api/status-cards/${created.body.id}/summary`).send({
+      markdown: "**Decide:** unblock launch approval.",
+      title: "Recent launch blockers",
+      changeSummary: "Created the first full status summary.",
+      generationIssueId,
+      model: "gpt-5.4",
+    });
+    expect(summaryWrite.status).toBe(200);
+    expect(summaryWrite.body.card).toMatchObject({ state: "active", generatingIssueId: null });
+    expect(summaryWrite.body.document.latestBody).toContain("**Decide:**");
+    expect(await db.select().from(statusCardUpdates).then((rows) => rows.find((row) => row.kind === "full"))).toMatchObject({
+      status: "ok",
+      inputTokens: 2_147_483_647,
+      outputTokens: 2_147_483_647,
+      costCents: 4,
+    });
   });
 
   it("writes a compiled query and first summary, dry-runs live rows, and bumps the version after recompile", async () => {

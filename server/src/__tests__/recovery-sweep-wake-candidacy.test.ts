@@ -77,6 +77,9 @@ describeEmbeddedPostgres("recovery sweep wake candidacy", () => {
   }, 60_000);
 
   afterEach(async () => {
+    // A dispatched run executes fire-and-forget and keeps writing rows (such as
+    // `agent_runtime_state`) after the sweep resolves. Await it before deleting.
+    await heartbeatService(db).drainActiveRunExecutions();
     mockAdapterExecute.mockClear();
     await db.delete(issueComments);
     await db.delete(issueThreadInteractions);

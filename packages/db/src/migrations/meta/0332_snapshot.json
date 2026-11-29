@@ -1,6 +1,6 @@
 {
-  "id": "f2e0e062-bf44-4dcf-8ad6-b0075e2f4321",
-  "prevId": "372b8f0f-6e06-4653-ab93-80c2da19b220",
+  "id": "81e01c41-503b-4ee9-9cc1-b6eebe2e996d",
+  "prevId": "af3e94a1-552e-4385-a0e3-b3253dc5d2ee",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -29028,6 +29028,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "delivered_head_sha": {
+          "name": "delivered_head_sha",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "review_round_started_at": {
+          "name": "review_round_started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -29486,6 +29498,157 @@
           ]
         }
       },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.issue_monitor_recovery_claims": {
+      "name": "issue_monitor_recovery_claims",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "issue_id": {
+          "name": "issue_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arm_generation": {
+          "name": "arm_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "clear_reason": {
+          "name": "clear_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "scheduled_at": {
+          "name": "scheduled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "recovery_policy": {
+          "name": "recovery_policy",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "recovery_outcome": {
+          "name": "recovery_outcome",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recovery_issue_id": {
+          "name": "recovery_issue_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recovery_wake_queued": {
+          "name": "recovery_wake_queued",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "issue_monitor_recovery_claims_issue_arm_generation_uq": {
+          "name": "issue_monitor_recovery_claims_issue_arm_generation_uq",
+          "columns": [
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "arm_generation",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_monitor_recovery_claims_company_issue_idx": {
+          "name": "issue_monitor_recovery_claims_company_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "issue_monitor_recovery_claims_company_id_companies_id_fk": {
+          "name": "issue_monitor_recovery_claims_company_id_companies_id_fk",
+          "tableFrom": "issue_monitor_recovery_claims",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "issue_monitor_recovery_claims_issue_id_issues_id_fk": {
+          "name": "issue_monitor_recovery_claims_issue_id_issues_id_fk",
+          "tableFrom": "issue_monitor_recovery_claims",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "issue_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
@@ -31067,6 +31230,158 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.issue_review_entry_receipts": {
+      "name": "issue_review_entry_receipts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "issue_id": {
+          "name": "issue_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "before_status_version": {
+          "name": "before_status_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "after_status_version": {
+          "name": "after_status_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ruling_revision_id": {
+          "name": "ruling_revision_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "artifact_revision_id": {
+          "name": "artifact_revision_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "evidence": {
+          "name": "evidence",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "captured_at": {
+          "name": "captured_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "recorded_at": {
+          "name": "recorded_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "issue_review_entry_receipts_first_entry_uq": {
+          "name": "issue_review_entry_receipts_first_entry_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "issue_review_entry_receipts_company_id_companies_id_fk": {
+          "name": "issue_review_entry_receipts_company_id_companies_id_fk",
+          "tableFrom": "issue_review_entry_receipts",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "issue_review_entry_receipts_ruling_revision_id_document_revisions_id_fk": {
+          "name": "issue_review_entry_receipts_ruling_revision_id_document_revisions_id_fk",
+          "tableFrom": "issue_review_entry_receipts",
+          "tableTo": "document_revisions",
+          "columnsFrom": [
+            "ruling_revision_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "issue_review_entry_receipts_artifact_revision_id_document_revisions_id_fk": {
+          "name": "issue_review_entry_receipts_artifact_revision_id_document_revisions_id_fk",
+          "tableFrom": "issue_review_entry_receipts",
+          "tableTo": "document_revisions",
+          "columnsFrom": [
+            "artifact_revision_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "issue_review_entry_receipts_company_issue_fk": {
+          "name": "issue_review_entry_receipts_company_issue_fk",
+          "tableFrom": "issue_review_entry_receipts",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "company_id",
+            "issue_id"
+          ],
+          "columnsTo": [
+            "company_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.issue_thread_interactions": {
       "name": "issue_thread_interactions",
       "schema": "",
@@ -31816,6 +32131,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "recovery_carrier_park": {
+          "name": "recovery_carrier_park",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_by_actor_type": {
           "name": "created_by_actor_type",
           "type": "text",
@@ -31949,6 +32270,28 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_tree_holds_active_park_action_idx": {
+          "name": "issue_tree_holds_active_park_action_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"recovery_carrier_park\" ->> 'recoveryActionId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"issue_tree_holds\".\"status\" = 'active' and \"issue_tree_holds\".\"mode\" = 'pause' and \"issue_tree_holds\".\"recovery_carrier_park\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -33014,6 +33357,13 @@
         },
         "monitor_attempt_count": {
           "name": "monitor_attempt_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "monitor_arm_generation": {
+          "name": "monitor_arm_generation",
           "type": "integer",
           "primaryKey": false,
           "notNull": true,
