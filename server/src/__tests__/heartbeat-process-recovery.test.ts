@@ -6859,7 +6859,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     it("finishes run finalization when the run burst alarm lookup throws", async () => {
       const { agentId, issueId } = await seedPlanOnlyExternalPullFixture();
       const count = vi
-        .spyOn(issueRunBurstAlarm, "countRecentIssueRuns")
+        .spyOn(issueRunBurstAlarm, "raiseIssueRunBurstAlarmOnce")
         .mockRejectedValue(new Error("alarm lookup failed"));
       let lookupCalls = 0;
       try {
