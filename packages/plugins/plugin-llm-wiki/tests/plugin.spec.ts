@@ -4064,6 +4064,7 @@ Duplicate headings receive stable suffixes.
           windowBaselineBytes: Buffer.byteLength(original),
         },
         writer: "agent_tool",
+        previousContentBytes: Buffer.byteLength(original),
         contentBytes: Buffer.byteLength(replacement.trimEnd()),
       });
     });
@@ -4102,8 +4103,9 @@ Duplicate headings receive stable suffixes.
     async function setupWindowedFiles(path: string, original: string) {
       const setup = await setupFiles({ [path]: original });
       const { harness } = setup;
-      // Emulate the persisted revision rows (newest first) and the guard's window aggregate over them.
-      const revisions: Array<Record<string, unknown>> = [{ contentBytes: Buffer.byteLength(original) }];
+      // Emulate the persisted revision rows (newest first) and the guard's window aggregate over them. The original
+      // page was last written before the window opened, so no in-window revision records its size as contentBytes.
+      const revisions: Array<Record<string, unknown>> = [];
       const originalExecute = harness.ctx.db.execute.bind(harness.ctx.db);
       harness.ctx.db.execute = async (sql: string, params?: unknown[]) => {
         if (sql.includes("INSERT INTO") && sql.includes("wiki_page_revisions")) {
@@ -4117,6 +4119,7 @@ Duplicate headings receive stable suffixes.
         for (const metadata of revisions) {
           baseline = Math.max(baseline, metadata.contentBytes as number);
           if (metadata.shrinkOverride || metadata.writer === "board_ui") break;
+          baseline = Math.max(baseline, (metadata.previousContentBytes as number | undefined) ?? 0);
         }
         return [{ baseline_bytes: String(baseline) }] as T[];
       };

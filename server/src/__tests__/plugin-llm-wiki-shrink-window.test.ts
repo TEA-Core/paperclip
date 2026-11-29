@@ -86,6 +86,24 @@ describeEmbeddedPostgres("LLM Wiki shrink-window baseline SQL", () => {
     expect(await readShrinkWindowBaselineBytes(ctx, scope)).toBe(6_000);
   });
 
+  it("counts the replaced page size, so the size at the start of the window is kept", async () => {
+    const scope = await newScope();
+    await addRevision(scope, 10_000, 48);
+    await addRevision(scope, 6_000, 2, { writer: "agent_tool", previousContentBytes: 10_000 });
+    expect(await readShrinkWindowBaselineBytes(ctx, scope)).toBe(10_000);
+  });
+
+  it("ignores the replaced page size on the override or board UI revision that resets the window", async () => {
+    const scope = await newScope();
+    await addRevision(scope, 6_000, 3, { writer: "agent_tool", previousContentBytes: 10_000 });
+    await addRevision(scope, 3_000, 2, { writer: "agent_tool", previousContentBytes: 6_000, shrinkOverride: { allowShrink: true } });
+    await addRevision(scope, 2_500, 1, { writer: "agent_tool", previousContentBytes: 3_000 });
+    expect(await readShrinkWindowBaselineBytes(ctx, scope)).toBe(3_000);
+
+    await addRevision(scope, 1_000, 0, { writer: "board_ui", previousContentBytes: 2_500 });
+    expect(await readShrinkWindowBaselineBytes(ctx, scope)).toBe(1_000);
+  });
+
   it("is scoped to the company, wiki, space, and path", async () => {
     const scope = await newScope();
     const other = await newScope();

@@ -1911,14 +1911,20 @@ type WikiShrinkOverride = {
 
 /**
  * Largest recorded page size inside the guard window, not looking past the most recent deliberate shrink: an agent
- * allowShrink override or a board UI (human) edit. Automated plugin-internal writes never reset the window.
+ * allowShrink override or a board UI (human) edit. Each revision contributes its own size and the page size it
+ * replaced, so the size at the start of the window counts even when its revision is older than the window; a
+ * deliberate shrink contributes only its own size. Automated plugin-internal writes never reset the window.
  */
 export async function readShrinkWindowBaselineBytes(
   ctx: PluginContext,
   input: { companyId: string; wikiId: string; spaceId: string; path: string },
 ): Promise<number> {
   const rows = await ctx.db.query<{ baseline_bytes: number | string | null }>(
-    `SELECT MAX((r.metadata->>'contentBytes')::bigint) AS baseline_bytes
+    `SELECT MAX(GREATEST(
+              (r.metadata->>'contentBytes')::bigint,
+              CASE WHEN r.metadata->'shrinkOverride' IS NULL AND r.metadata->>'writer' IS DISTINCT FROM 'board_ui'
+                   THEN (r.metadata->>'previousContentBytes')::bigint END
+            )) AS baseline_bytes
        FROM ${tableName(ctx.db.namespace, "wiki_page_revisions")} r
       WHERE r.company_id = $1 AND r.wiki_id = $2 AND r.space_id = $3 AND r.path = $4
         AND r.created_at > now() - ($5::int * interval '1 hour')
@@ -2116,7 +2122,11 @@ export async function writeWikiPage(ctx: PluginContext, input: WritePageInput) {
       summary: input.summary,
       sourceRefs: input.sourceRefs,
       operationId: input.operationId,
-      revisionMetadata: { ...(shrinkOverride ? { shrinkOverride } : {}), ...(input.writer ? { writer: input.writer } : {}) },
+      revisionMetadata: {
+        ...(shrinkOverride ? { shrinkOverride } : {}),
+        ...(input.writer ? { writer: input.writer } : {}),
+        ...(current.contents != null ? { previousContentBytes: Buffer.byteLength(current.contents, "utf8") } : {}),
+      },
     });
     await upsertWikiInstance(ctx, { companyId: input.companyId, wikiId });
     return { status: "ok", wikiId, spaceSlug: space.slug, path, previousHash: current.hash, ...metadata };
