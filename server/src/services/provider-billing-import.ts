@@ -216,11 +216,13 @@ export async function fetchProviderDailyCosts(
   throw unprocessable("Provider billing report exceeded the page limit.");
 }
 
+type ProviderBillingActor = { actorId: string; boardApiKeyId?: string | null };
+
 export async function importProviderDailyCosts(
   db: Db,
   companyId: string,
   raw: ImportProviderCosts,
-  actorId: string,
+  actor: ProviderBillingActor,
   fetcher = fetch,
 ) {
   const input = importProviderCostsSchema.parse(raw);
@@ -253,7 +255,7 @@ export async function importProviderDailyCosts(
         consumerType: "system",
         consumerId: "provider-billing-import",
         actorType: "user",
-        actorId,
+        actorId: actor.actorId,
       },
     },
   );
@@ -281,7 +283,7 @@ export async function importProviderDailyCosts(
     companyId,
     input,
     daily,
-    actorId,
+    actor,
     expectedRevisions,
   );
 }
@@ -291,7 +293,7 @@ export async function applyProviderDailyCosts(
   companyId: string,
   input: ImportProviderCosts,
   daily: DailyProviderCost[],
-  actorId: string,
+  actor: ProviderBillingActor,
   expectedRevisions?: ReadonlyMap<string, number>,
 ) {
   return withAccountingTransaction(db, companyId, async (tx, publications) => {
@@ -367,7 +369,7 @@ export async function applyProviderDailyCosts(
             totalCents: day.amountCents,
           },
         },
-        { actorType: "user", actorId },
+        { actorType: "user", actorId: actor.actorId, boardApiKeyId: actor.boardApiKeyId ?? null },
       );
       eventsCreated++;
     }

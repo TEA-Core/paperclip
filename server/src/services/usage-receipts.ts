@@ -14,7 +14,7 @@ import { receiptFingerprint } from "./receipt-fingerprint.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
 import { ensureDurableDirectory, syncDirectory } from "../lib/durable-directory.js";
 
-const token = z.number().int().nonnegative().max(2_147_483_647);
+const token = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const price = z.number().finite().nonnegative().nullable().optional();
 const usage = z.object({ inputTokens: token, outputTokens: token, cachedInputTokens: token.optional(), cacheWriteTokens: token.optional() });
 const checkpointSchema = z.object({

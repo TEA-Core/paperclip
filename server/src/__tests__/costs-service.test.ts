@@ -9,14 +9,18 @@ import {
   companies,
   agents,
   activityLog,
+  authUsers,
+  boardApiKeys,
   costEvents,
   financeEvents,
   heartbeatRunEvents,
   heartbeatRuns,
   issues,
   projects,
+  providerBillingSnapshots,
 } from "@paperclipai/db";
 import { costService } from "../services/costs.ts";
+import { applyProviderDailyCosts } from "../services/provider-billing-import.ts";
 import { financeService } from "../services/finance.ts";
 import {
   getEmbeddedPostgresTestSupport,
@@ -433,8 +437,11 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
 
   afterEach(async () => {
     await db.delete(financeEvents);
+    await db.delete(providerBillingSnapshots);
     await db.delete(costEvents);
     await db.delete(activityLog);
+    await db.delete(boardApiKeys);
+    await db.delete(authUsers);
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
@@ -487,6 +494,97 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     expect(event.inputTokens).toBe(2_732_577);
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     expect(agent?.spentMonthlyCents).toBe(0);
+  });
+
+  it("attributes provider cost report imports to the calling board API key", async () => {
+    const companyId = randomUUID();
+    const userId = randomUUID();
+    const boardApiKeyId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Billing Admin",
+      email: `billing-${userId.slice(0, 8)}@example.com`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(boardApiKeys).values({
+      id: boardApiKeyId,
+      userId,
+      name: "billing-import-key",
+      keyHash: randomUUID(),
+      scope: "all_access",
+    });
+
+    const result = await applyProviderDailyCosts(
+      db,
+      companyId,
+      {
+        provider: "openai",
+        secretId: randomUUID(),
+        accountId: "org-billing",
+        scopeIds: ["proj-a"],
+        from: "2026-07-01",
+        to: "2026-07-02",
+      },
+      [{ day: "2026-07-01", scopeId: "proj-a", amountCents: "1250" }],
+      { actorId: userId, boardApiKeyId },
+    );
+
+    expect(result.eventsCreated).toBe(1);
+    const rows = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId));
+    const reported = rows.filter((row) => row.action === "finance_event.reported");
+    expect(reported).toHaveLength(1);
+    expect(reported[0]?.actorId).toBe(userId);
+    expect(reported[0]?.boardApiKeyId).toBe(boardApiKeyId);
+  });
+
+  it("records a cost receipt whose token counters exceed int32", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Long Session Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "claude_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const event = await costs.createEvent(companyId, {
+      agentId,
+      provider: "anthropic",
+      biller: "anthropic",
+      billingType: "metered_api",
+      model: "claude-sonnet",
+      inputTokens: 2_500_000_000,
+      cachedInputTokens: 3_000_000_000,
+      outputTokens: 2_200_000_000,
+      costCents: 125,
+      occurredAt: new Date("2026-07-13T14:22:54.000Z"),
+    });
+
+    expect(event.cachedInputTokens).toBe(3_000_000_000);
+    const [stored] = await db.select().from(costEvents).where(eq(costEvents.id, event.id));
+    expect(stored?.inputTokens).toBe(2_500_000_000);
+    expect(stored?.cachedInputTokens).toBe(3_000_000_000);
+    expect(stored?.outputTokens).toBe(2_200_000_000);
   });
 
   it("aggregates cost event sums above int32 without raising Postgres integer overflow", async () => {

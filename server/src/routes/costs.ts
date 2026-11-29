@@ -389,7 +389,7 @@ export function costRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     assertBoard(req);
-    const result = await importProviderDailyCosts(db, companyId, req.body, getActorInfo(req).actorId);
+    const result = await importProviderDailyCosts(db, companyId, req.body, getActorInfo(req));
     res.json(result);
   });
 
