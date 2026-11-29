@@ -13,7 +13,7 @@
 #   GET repos/{owner}/{repo}/pulls/{n}
 #   GET repos/{owner}/{repo}/commits/{head-sha}/statuses
 #   GET repos/{owner}/{repo}/pulls/{n}/reviews   (only when a waiver is
-#                                                 present on a fold-sync head)
+#                                                 present on a fold head)
 #   and, only when the override label is on the PR and the head has no stamp:
 #   GET repos/{owner}/{repo}/issues/{n}/events
 #   GET repos/{owner}/{repo}/collaborators/{labeler}/permission
@@ -107,12 +107,13 @@
 # fed to this check by a path the author cannot write, plus a fleet token that is
 # not a User. Every waiver honoured with the switch on is logged `UNVERIFIED`.
 #
-# COUNTERSIGNATURE on fold-sync heads -- ADVISORY SINCE 2026-09-07, NOT ENFORCED.
+# COUNTERSIGNATURE on fold heads -- ADVISORY SINCE 2026-09-07, NOT ENFORCED.
 # A PR whose head ref starts with `fold-sync/` cannot earn `paperclip/approved`
-# at all -- the head must stay `fold-sync/*` for pr.yml's lockfile exemption,
-# which is mutually exclusive with the execution-workspace branch match
-# `isDeliveredByCard()` requires -- so on that branch class the waiver is not an
-# escape hatch, it is the only route.
+# at all -- the delivery guard refuses the protected `fold-sync/` prefix as a
+# card's delivery branch -- so on that branch class the waiver is not an
+# escape hatch, it is the only route. A `land/fold-` head is the same fold under
+# a branch name the delivery guard accepts: it can earn the stamp, and a waiver
+# on it is treated like a `fold-sync/` waiver.
 #
 # From 2026-09-07 the waiver STANDS ALONE on a fold-sync head. The operator
 # ruling and its reasoning are in the fork design doc, D3; the short version is
@@ -133,7 +134,8 @@
 # PR author, and `author_association` in OWNER / MEMBER / COLLABORATOR. It costs
 # one read-only call:
 #   GET repos/{owner}/{repo}/pulls/{n}/reviews
-# Every other head ref keeps the unmodified waiver behaviour.
+# Every head ref other than `fold-sync/*` and `land/fold-*` keeps the
+# unmodified waiver behaviour.
 #
 # Usage:
 #   check-paperclip-approved.sh <event> [pr-number]
@@ -152,7 +154,7 @@
 #
 # Exit codes:
 #   0  approved, OR advisory (pull_request), OR push no-op, OR valid waiver
-#      (on a fold-sync head, "valid" additionally means countersigned), OR an
+#      (on a fold head, "valid" additionally means countersigned), OR an
 #      honored override label
 #   1  enforcement failure on merge_group: status missing/pending/failed,
 #      unresolvable PR identity, unresolvable repository, or API failure —
@@ -527,14 +529,13 @@ PR_AUTHOR_ID="$(jq -r '.user.id // ""' <<<"$PR_JSON")"
 CARD_BOUND=0
 [[ "$PR_HEAD_REF" =~ ^[Ss][Uu][Pp]-[0-9]+(-|$) ]] && CARD_BOUND=1
 
-# --- fold-sync heads: a waiver must be countersigned by a human ---------------
-# A fold PR cannot earn `paperclip/approved` at all. `isDeliveredByCard()`
-# matches the PR head ref against the card's execution-workspace branch, but the
-# head must stay `fold-sync/*` for pr.yml's lockfile exemption (an exact
-# `startsWith`), and no execution workspace has ever carried a `fold-sync/`
-# name. The two requirements are mutually exclusive, so the waiver is not an
-# escape hatch on this branch class -- it is the only route, taken by default,
-# on the single riskiest change class in the repository.
+# --- fold heads: a waiver must be countersigned by a human --------------------
+# A `fold-sync/` PR cannot earn `paperclip/approved` at all: the delivery guard
+# refuses the protected `fold-sync/` prefix as a card's delivery branch, so the
+# waiver is not an escape hatch on that branch class -- it is the only route,
+# taken by default, on the single riskiest change class in the repository. A
+# `land/fold-` head carries the same fold and can earn the stamp; when it takes
+# the waiver instead, it gets the same treatment.
 #
 # Left as-is that means the automation writes its own exemption for a fold: the
 # `fleet-only` installation grants `pull_requests:write` to any Paperclip
@@ -543,11 +544,12 @@ CARD_BOUND=0
 # path without touching the other ~26 PRs/day, and needs no ruleset change and
 # no control-plane plumbing.
 #
-# Scoped to `fold-sync/` heads deliberately. Cardless doctrine-sync, rescue and
+# Scoped to `fold-sync/` and `land/fold-` heads (the stamp-able spelling of the
+# same fold) deliberately. Cardless doctrine-sync, rescue and
 # router-only PRs keep the unmodified waiver.
 FOLD_HEAD=0
 case "$PR_HEAD_REF" in
-  fold-sync/*) FOLD_HEAD=1 ;;
+  fold-sync/*|land/fold-*) FOLD_HEAD=1 ;;
 esac
 
 # The countersigning review must be:
