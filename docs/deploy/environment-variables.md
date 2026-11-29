@@ -30,6 +30,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` | `/opt/paperclip-runner/provider-pack` in Docker; otherwise unset | Host-local path to the immutable provider pack built by `pnpm --filter @paperclipai/paperclip-runner build:provider-pack`. Stamped standard Docker images include the pack; downstream compositions and the `cloud` target inherit it. Unstamped local Docker builds skip pack generation. The pack includes its target-built Node 24.11+ runtime, locked production dependencies, OpenCode proxy/executable, and ACPX sidecar. Remote OpenCode and ACPX fail closed without it. A preinstalled pack is accepted only when its complete digested manifest matches this build-owned pack; otherwise Paperclip stages this pack into the sandbox. |
 | `PAPERCLIP_HIDDEN_SETTINGS` | (unset) | Comma-separated settings surfaces to hide from the UI and floor at the API, for operators hosting Paperclip for others (managed cloud, internal shared server). See [Hiding settings surfaces](#hiding-settings-surfaces). |
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
+| `PAPERCLIP_LIVE_RUN_CAP_ROUTER_URL` | (unset) | Full URL of the router's `/api/runcap`, polled every 15 s as a lower-only input to the instance live-run cap (`liveRunCap`). Unset means no router input. See [Instance-wide live-run cap](../agents-runtime.md#36-instance-wide-live-run-cap). |
 
 Daytona connectivity for `paperclip_runner` uses authenticated provider
 WebSocket ingress and follows the instance experimental setting
@@ -180,6 +181,44 @@ also hides the control and floors value-changing writes.
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy
 configuration fails closed.
+
+### Router run-cap start gate
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PAPERCLIP_ROUTER_RUNCAP_MODE` | `off` | `off`, `shadow` or `enforce`. Any other value keeps the gate off and logs a warning. |
+| `PAPERCLIP_ROUTER_RUNCAP_URL` | none | Base URL of the router control plane, for example `http://router.internal:9091`. Required when the mode is `shadow` or `enforce`: without a valid http(s) URL the gate stays off and the server logs an error. The server polls `GET <url>/api/runcap`. Credentials, a query and a fragment in the URL are ignored and never logged. A path is kept for the request but logged as `[REDACTED]`, since it can carry a token. |
+
+The gate applies only to agents whose `adapterConfig.routerRunCap` is the
+boolean `true`. When the mode is not `off`, the server polls the router every
+15 s with a 3 s timeout. Each poll reports the running count of opted-in agents
+as `?running=<n>&mode=<mode>&state=<state>`.
+
+- `shadow` logs a would-hold line and never holds a start.
+- `enforce` keeps a queued run queued while the running count of opted-in
+  agents is at the published cap. The scheduler retries it on its next pass.
+  Cap `0` means no new starts.
+- Staleness: a cap observed more than 3 min ago is held for 10 min more. After
+  that, or before the first good poll, the gate uses a fallback cap of 16. It
+  never opens fully on missing data.
+- An exception inside the gate admits the start (fail-open) and logs a warning,
+  except an unavailable running count in `enforce` (see below).
+- The running count of opted-in agents has a 2 s timeout. A count that
+  overruns it or fails is unavailable for that start, and the poll goes out
+  without a running report.
+  - `shadow` admits the start (fail-open) and logs a warning.
+  - `enforce` decides on the latest-started count that finished, if that count
+    started at most 30 s ago, plus every granted start whose reservation ended
+    after it started. With no such count, it holds the start; the scheduler
+    retries it on its next pass.
+  - A count that finishes after its timeout still becomes the latest count,
+    unless a count that started later has already finished.
+  - A fresh count also adds the granted starts whose reservations ended while
+    it ran, because it may have read before those runs were running.
+  - Until a timed-out count finishes, later starts do not send another query.
+    A count still unfinished 6 s (3 timeouts) after it timed out, so 8 s after
+    it started, is abandoned, and the next start or poll counts afresh.
+  - The count-unavailable warning is logged at most once a minute per agent.
 
 ## Secrets
 

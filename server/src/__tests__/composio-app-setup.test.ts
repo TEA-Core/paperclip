@@ -251,8 +251,12 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await fixture(names); f.activate();
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
-    f.onList(() => held);
+    let providerEntered!: () => void;
+    const entered = new Promise<void>(resolve => { providerEntered = resolve; });
+    f.onList(() => { providerEntered(); return held; });
     await Promise.all([f.access.syncComposioApps(f.connection.id, true, f.actor), f.access.syncComposioApps(f.connection.id, true, f.actor)]);
+    // The sync job runs in the background; wait until its first provider request is in flight.
+    await entered;
     expect(f.batches).toHaveLength(1);
     release();
     const result = await finishSync(f);

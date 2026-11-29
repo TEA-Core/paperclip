@@ -51,8 +51,8 @@ import {
   agentSkillSyncSchema,
   testAdapterEnvironmentSchema,
   // Issue
+  createIssueInputSchema,
   issueActivityResponseSchema,
-  createIssueSchema,
   setIssueTitleSchema,
   updateIssueObjectSchema,
   approveIssueHeadSchema,
@@ -402,10 +402,17 @@ function applyStringChecks(
   jsonSchema: JsonSchema,
   checks: ReadonlyArray<unknown>,
 ) {
+  let trimmed = false;
+  let trimmedBeforeMin = false;
   for (const check of checks) {
     const def = checkDef(check);
     if (!def) continue;
-    if (def.check === "min_length") jsonSchema.minLength = def.minimum;
+    if (def.check === "overwrite" && typeof def.tx === "function") {
+      trimmed ||= def.tx(" ") === "";
+    } else if (def.check === "min_length") {
+      jsonSchema.minLength = def.minimum;
+      trimmedBeforeMin = trimmed;
+    }
     else if (def.check === "max_length") jsonSchema.maxLength = def.maximum;
     else if (def.check === "string_format") {
       if (def.format === "email") jsonSchema.format = "email";
@@ -415,7 +422,10 @@ function applyStringChecks(
       // change.
       else if (def.format === "uuid" || def.format === "guid")
         jsonSchema.format = "uuid";
-      else if (def.format === "datetime") jsonSchema.format = "date-time";
+      else if (def.format === "datetime") {
+        jsonSchema.format = "date-time";
+        if (def.pattern instanceof RegExp) jsonSchema.pattern = def.pattern.source;
+      }
       // Zod 4 stores a `.regex()` pattern as a `RegExp`; publish its source.
       else if (def.format === "regex") {
         if (def.pattern instanceof RegExp)
@@ -424,6 +434,14 @@ function applyStringChecks(
           jsonSchema.pattern = def.pattern;
       }
     }
+  }
+  if (
+    trimmedBeforeMin &&
+    typeof jsonSchema.minLength === "number" &&
+    jsonSchema.minLength > 0 &&
+    jsonSchema.pattern === undefined
+  ) {
+    jsonSchema.pattern = "\\S";
   }
 }
 
@@ -1472,6 +1490,7 @@ const browserUseOperations = [
 
 const BOARD_ONLY_OPERATIONS = new Set([
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
+  "GET /api/issues/{id}/review-entry-blockers",
   // Added upstream in the 2026-09-19 slice-2d fold range (#13284, Agent Chat).
   // Every ai-connections handler calls assertBoard() unconditionally, so the
   // fork's SUP-16341 regression guard requires them listed here.
@@ -4346,7 +4365,22 @@ registry.registerPath({
   description: "Title is optional when description contains the task prompt. The server seeds a provisional title from the first 120 characters of the whitespace-normalized prompt and asks the assigned agent to refine it early. Explicit titles are preserved.",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(createIssueSchema),
+    // The route's status-default preprocessor has an unconstrained input
+    // schema. Publish the same wire object as MCP, not that transform.
+    body: {
+      content: {
+        "application/json": {
+          schema: {
+            ...zodToOpenApiSchema(createIssueInputSchema),
+            anyOf: (["title", "description"] as const).map((field) => ({
+              required: [field],
+              properties: { [field]: { type: "string", pattern: "\\S" } },
+            })),
+          },
+        },
+      },
+      required: true as const,
+    },
   },
   responses: {
     200: r.ok(),
@@ -4371,6 +4405,37 @@ registry.registerPath({
     }),
   },
   responses: { 200: r.ok(conformanceProjectionResponseSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/publication-close-eligibility",
+  tags: ["issues"],
+  summary: "Read publication close eligibility for an issue",
+  description:
+    "Read-only. Requires issue:read on the issue, the same actor that can read the issue and its runs. " +
+    "Does not require company_scope:read and is not board-only. Every key is always present. Each boolean is never null. " +
+    "deliveryIdentity is true when the parsed execution-state delivery block is present. " +
+    "deliveryReceipt is true when any delivery receipt exists for this company and issue, in any state. " +
+    "cachedLinkedPullRequest is cached and advisory: it is true when the card has a cached GitHub pull-request mention " +
+    "whose cached state is open or unknown, including drafts. It is the cached read the accept path uses. " +
+    "This route does not call GitHub, so it does not refresh pull-request state and does not discover unmentioned pull requests. " +
+    "The done-close guard does both, so the close can decide differently. " +
+    "cachedLinkedPullRequestFetchedAt is the oldest GitHub fetch time among the cached pull-request rows that field reads. " +
+    "It is null when there is no such row or when one of them was never fetched. " +
+    "A true boolean means the accept path would refuse the card for that binding. This route never writes.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: r.ok(z.object({
+      deliveryIdentity: z.boolean(),
+      deliveryReceipt: z.boolean(),
+      cachedLinkedPullRequest: z.boolean(),
+      cachedLinkedPullRequestFetchedAt: z.string().datetime().nullable(),
+    }).strict()),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
 });
 
 registry.registerPath({
@@ -4401,7 +4466,8 @@ registry.registerPath({
     "Closing to done or cancelled still clears the monitor. If its prior nextCheckAt is later than the close write, issue.monitor_cleared records details.previousNextCheckAt, details.recoveryPolicy (nullable), details.reason=cleared_by_close_future_check and the existing actorType/actorId/agentId/runId attribution. This records cancellation of the future check; it does not re-register it. Past-due monitors retain their ordinary clear behavior. " +
     "When posting a comment, attachmentIds selects up to 20 unique uploaded attachments from this exact task and company. The comment, attachment binding, and issue update commit atomically. attachmentIds without a comment is rejected; Markdown links alone do not bind uploads. Optional expectedUpdatedAt is a compare-and-set token. Equality is the millisecond bucket the API returns: instants in the same millisecond compare equal, and a token one millisecond newer or older does not. The issue UPDATE commits only when that bucket still matches. A mismatch is 409 issue_version_conflict with code and the current updatedAt in details, and the issue write persists nothing. A successful response updatedAt is the committed post-write value, including a comment that bumps the row after the field update, so a client can chain that token. For an agent whose run does not yet hold the checkout lock (the recorded run is terminal or missing, or no run holds it), the update is refused with 409 checkout_adoption_required (details.retryable true, current updatedAt) instead of adopting the lock. That refusal writes no issue, audit, or wake row; check out, re-read updatedAt, and retry. expectedUpdatedAt combined with a request that cancels a run or stops an agent goal before the write (comment with interrupt, reassignment away from an agent, terminal status change on an agent-assigned issue, or a comment that supersedes a scheduled retry) is rejected up front with 400 expected_updated_at_unsupported_with_side_effects and persists nothing, including no done-tier audit. A comment or agent work update on an issue linked to a closed isolated workspace is rejected up front with 409 workspace_reopen_required (current updatedAt in details) and persists nothing; retry without expectedUpdatedAt to get the normal reopen. Omit expectedUpdatedAt for an unconditional update. The field grants no new permission." +
     "An authorized board actor may set deliveryRequirement=record_only even if assigned to the board user; a viewer remains read-only. An agent may not select it when it is the current or incoming assignee, including while reassigning. A 403 selecting record_only reports details.reason=record_only_self_assignee for an assigned agent, or record_only_not_authorized for an earlier authorization refusal including viewer access. " +
-    "PATCH applies pending execution-stage transitions too: if the stage has drifted from its participant, even a deliveryRequirement-only PATCH can set status=in_review and reassign to the active stage participant. Inspect the returned status and assignee.",
+    "PATCH applies pending execution-stage transitions too: if the stage has drifted from its participant, even a deliveryRequirement-only PATCH can set status=in_review and reassign to the active stage participant. Inspect the returned status and assignee. " +
+    "reviewEntryPrecondition is an entry-only conditional request for the current assignee's recorded deliverable. Send only status=done, comment and the precondition, with the exact stored policy/state, status version, workspace and independent ruling/artifact revision IDs. A clean card-owned isolated Git worktree must be positively covered by a trusted published base. Its Git admin-directory pathname and device/inode must match the server-recorded provisioning identity; missing legacy identities require fresh provisioning. Another registered worktree HEAD symref to the same branch refuses. Admission is entry-checked and optimistic; the receipt records observed state and does not exclude later writers or unregistered copied-tree/gitfile aliases (including a hand-written commondir that shares the branch). Shared primary directories, repository debt, re-entry and mixed mutations refuse with review_entry_* conflicts. The transaction commits in_review, the reviewer, inline comment and an immutable receipt together; reviewEntryReceiptId is returned. This is not close-tier or approval evidence. Reconcile unknown transport outcomes through the issue and review-entry-receipts reads.",
   request: {
     params: z.object({ id: z.string() }),
     // Documented shape omits the create-only attribution keys: they are accepted-and-ignored, not
@@ -4507,6 +4573,26 @@ registry.registerPath({
     },
     422: r.unprocessable,
   },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/review-entry-receipts",
+  tags: ["issues"],
+  summary: "Read immutable first-review entry receipts",
+  description: "Company-scoped historical admission evidence. Retains the pinned ruling and reviewed artifact revisions and server-owned isolated-worktree, repository/base, actor/run and stage identities. A receipt is not an approval or reusable terminal-close proof.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/review-entry-blockers",
+  tags: ["issues"],
+  summary: "Inspect company-scoped first-review entry blockers",
+  description: "Board-operator diagnostic for an active isolated-worktree binding; viewer sessions and read-only board keys are refused. Returns this company's blockers only: source table, row id, recorded path (or null), review_entry_* code and reason. Admission checks concrete managed-tree writers across companies without exposing foreign identities; valid broad ancestors at or above the managed projects root are company-scoped. Missing paths resolve symlink targets before dot-dot segments; uncertainty reaching the managed root refuses even when the link is outside it. This read performs no Git command/provider proof, locks or mutation and grants no admission token.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({
@@ -7104,6 +7190,17 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
+// ─── Global live-run cap (SUP-24563) ─────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/instance/live-run-cap",
+  tags: ["instance"],
+  summary:
+    "Get the global live-run cap status: setting, router input, effective cap, live run count and queued-waiting counts (counts only)",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
 // ─── Task drain (upstream run-admission hold) ────────────────────────────────
 
 registry.registerPath({
@@ -8575,14 +8672,25 @@ registry.registerPath({
     "configured agent participant is unresponsive or absent. Flag-gated: unless " +
     "PAPERCLIP_BOARD_STAGE_OVERRIDE is true/1 the route responds 404 before any read. `approved` " +
     "completes the stage (and re-pends the next stage when one exists) without closing the card; " +
-    "`changes_requested` returns it to the return assignee and resets the round counter. A policy " +
-    "with no undecided stage returns 409 reason no_undecided_stage.",
+    "`changes_requested` returns it to the return assignee and resets the round counter. An `approved` " +
+    "decision on a card whose current stage is still pending although its latest durable decision row is " +
+    "already `approved` acts on that stage before any later stage. When that row is bound to the current " +
+    "delivered head and review round (and to the head the final delivery preflight certifies), the route " +
+    "reconciles the execution state from it: it records the row's id as lastDecisionId, writes no second " +
+    "decision row, logs issue.board_stage_reconciled and responds with `reconciled: true`. An unbound or " +
+    "stale row is never reused: the approval is recorded as a fresh decision by the board user, bound to the " +
+    "current head and round. Any other policy with no undecided stage returns 409 reason no_undecided_stage. " +
+    "When the decided stage is still pending on its participant (agent or user), a non-empty " +
+    "`displacementReason` is required (409 reason displacement_reason_required otherwise, nothing " +
+    "written); the participant's pending state and the reason are recorded on the " +
+    "issue.board_stage_override activity row.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(
       z.object({
         decision: z.enum(["approved", "changes_requested"]),
         comment: z.string().trim().min(1),
+        displacementReason: z.string().trim().max(2_000).optional(),
       }),
     ),
   },
@@ -11250,7 +11358,15 @@ registerCurrentRoute({
   summary: "Attach a GitHub-verified merged-PR landing proof to a delivered card (board only)",
   description:
     "Board-only (an agent key, the assignee or lease holder included, gets 403). For a card that is not done or cancelled, whose " +
-    "execution workflow is completed with at least one completed review stage naming only users, and which records no " +
+    "execution workflow is completed and either has at least one completed review stage naming only users, or is `record_only` " +
+    "with every stage approved or skipped and at least one completed review stage whose latest durable decision is an approval " +
+    "recorded by an agent participant of that stage who is not the card's executor, assignee or author and was not replaced by a " +
+    "board user (an old board-user approval, a self-review and an empty participant list do not qualify), whose recorded " +
+    "`delivered_head_sha` equals the live-verified pull request head and whose recorded `review_round_started_at` equals the " +
+    "start of the review round in which that stage completed, recorded per stage in the execution state's `completedStageRounds` (when " +
+    "the state records no round for that stage, as on a card completed before rounds were recorded, the call is 409 `landing_proof_not_applicable`: " +
+    "fail closed, close the card through the board route instead; an unbound, legacy, old-head or old-round decision does not qualify), " +
+    "and which records no " +
     "`deliveryIdentity` (anything else is 409 `landing_proof_not_applicable`). The proof is debt-only: it answers outstanding " +
     "repository landing debt and never overrides another done-guard refusal, such as an execution-workspace branch ahead of base " +
     "with no merged PR or a foreign branch. When the card owes no landing debt, or the done guard refuses the close for such another " +
@@ -11262,7 +11378,8 @@ registerCurrentRoute({
     "for a PR closed without merging), the supplied sha matches its merge or head commit (422 `landing_proof_sha_mismatch`), " +
     "the live repository identity is the card's repository: GitHub resolves the name to the same full name (a renamed or " +
     "transferred repository is refused) and the PR's base repository has the same immutable repository id, which is recorded " +
-    "with the proof and re-checked at close (422 `landing_proof_repo_identity_mismatch`), the PR is this card's own delivery " +
+    "with the proof and re-checked at close (422 `landing_proof_repo_identity_mismatch`; a PR opened from a fork of the repository " +
+    "is refused the same way, and a PR whose live base branch is not the card's base branch is 422 `landing_proof_not_on_base`), the PR is this card's own delivery " +
     "shown by evidence the board wrote (a `pull_request` work product whose create and update activity rows all name a board " +
     "user, other than the one the attach creates; the merge sweep's `pr-delivery` merge record does not count against it; " +
     "or a board user's comment on the card naming the PR, or a head or merge " +

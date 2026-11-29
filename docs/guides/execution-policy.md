@@ -80,6 +80,8 @@ interface IssueExecutionDecision {
   outcome: "approved" | "changes_requested";
   body: string;              // required comment explaining the decision
   createdByRunId: string | null;
+  deliveredHeadSha: string | null;    // delivered head the decision was made on; for the decision that stamps finalDelivery, the head its preflight certified
+  reviewRoundStartedAt: Date | null;  // review round (stage pendingSince) it was made in
   createdAt: Date;
 }
 ```
@@ -214,6 +216,8 @@ Executor finishes → approver signs off → done.
 **Multiple reviewers/approvers:**
 Each stage supports multiple participants. The runtime selects one to act, excluding the original executor to prevent self-review.
 
+The server also refuses a write that seats the issue's creator agent or assignee agent as a reviewer or approver (`422 execution_policy_seat_conflict`). See `doc/execution-semantics.md` for the write paths judged and the repair limits.
+
 ## Comment Required Backstop
 
 Independent of review stages, every issue-bound agent run must leave a comment. This is enforced at the runtime level:
@@ -239,6 +243,7 @@ This prevents silent completions where an agent finishes work but leaves no trac
 - Non-participants who attempt to transition the issue receive a `422 Unprocessable Entity` error.
 - Both approvals and change requests **require a comment** — empty or whitespace-only comments are rejected.
 - The decision comment must be included in the same `PATCH /api/issues/{issueId}` request that changes the status. A prior `POST /api/issues/{issueId}/comments` entry remains normal discussion and does not satisfy the review/approval decision guard.
+- Board stage override (`POST /api/issues/{issueId}/execution-stage/board-decision`, flag-gated by `PAPERCLIP_BOARD_STAGE_OVERRIDE`, board owner/admin only): when the decided stage is still `pending` on its `currentParticipant` (agent or user), the request must carry a non-empty `displacementReason` (at most 2000 characters; whitespace-only counts as missing). Without one the route returns `409` with `reason: "displacement_reason_required"` and writes nothing. With one, the `issue.board_stage_override` activity row also records `pendingState` (stage id, index, type, participant, `pendingSince`) and `reason`. An override that displaces nobody, or a participant that already decided, is unchanged. The displaced participant's later comment stays a plain comment.
 
 ## API Usage
 
