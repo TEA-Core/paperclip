@@ -18,14 +18,19 @@
  *   10 min, then the gate uses the bounded consumer fallback (16). With no
  *   observation at all the gate also uses the fallback. Missing data never
  *   opens the gate fully.
- * - Fail-open: an exception inside the gate admits the start and logs.
+ * - Fail-open: an exception inside the gate admits the start and logs, except
+ *   that an unavailable count in enforce follows the count rule below.
  * - Count timeout: one gated running count may take 2 s. A count that overruns
- *   it skips the gate for that start (fail-open, logged) and the poll reports
- *   no running count. Until the overrunning count settles, later admissions
- *   skip the gate at once instead of stacking queries on a stuck database. A
- *   count still unsettled 3 count timeouts after it timed out (6 s, so 8 s
- *   after it started) is abandoned, and the next admission or poll counts
- *   afresh, so a query that never settles cannot keep the gate off. The skip
+ *   it, or fails, makes the count unavailable for that start, and the poll
+ *   reports no running count. Shadow then admits the start (fail-open, logged).
+ *   Enforce decides on the latest settled count if it started at most 30 s
+ *   ago, plus every start granted since it started; with no such count it holds
+ *   the start (fail-closed for that start; the scheduler retries on its next
+ *   pass). A count that settles after its timeout still becomes the latest
+ *   settled count. Until an overrunning count settles, later admissions do not
+ *   send another query to a stuck database. A count still unsettled 3 count
+ *   timeouts after it timed out (6 s, so 8 s after it started) is abandoned,
+ *   and the next admission or poll counts afresh. The count-unavailable
  *   warning is spaced per agent like the hold log.
  *
  * State is a process singleton: `heartbeatService(db)` is constructed many
@@ -46,10 +51,12 @@ export const ROUTER_RUN_CAP_MODE_ENV = "PAPERCLIP_ROUTER_RUNCAP_MODE";
 export const ROUTER_RUN_CAP_URL_ENV = "PAPERCLIP_ROUTER_RUNCAP_URL";
 export const ROUTER_RUN_CAP_POLL_INTERVAL_MS = 15_000;
 export const ROUTER_RUN_CAP_FETCH_TIMEOUT_MS = 3_000;
-/** Bound on one gated running count; a count that overruns it skips the gate (fail-open). */
+/** Bound on one gated running count; an overrunning count is unavailable to that admission. */
 export const ROUTER_RUN_CAP_COUNT_TIMEOUT_MS = 2_000;
 /** Count timeouts, measured from when a count timed out, after which it is abandoned and the gate counts afresh. */
 export const ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS = 3;
+/** Enforce decides on a settled count that started at most this long ago when a fresh count is unavailable. */
+export const ROUTER_RUN_CAP_RECENT_COUNT_MAX_AGE_MS = 30_000;
 /** An observation older than this is stale. */
 export const ROUTER_RUN_CAP_STALE_AFTER_MS = 3 * 60_000;
 /** How long a stale cap is held before the fallback applies. */
@@ -238,6 +245,13 @@ export function createRouterRunCapGate(input: {
   let admissionTail: Promise<unknown> = Promise.resolve();
   // A count that overran its timeout and has not settled yet.
   let stalledCount: { settled: Promise<void>; sinceMs: number } | null = null;
+  // The latest settled count (also one that settled after its timeout), with
+  // the grant total when it started. Enforce falls back on it when a fresh
+  // count is unavailable.
+  let latestCount: { running: number; seq: number; startedAtMs: number; grantedBefore: number } | null = null;
+  let countSeq = 0;
+  // Every start granted so far.
+  let grantedTotal = 0;
 
   function ceiling(): RouterRunCapCeiling {
     const current = resolveRouterRunCapCeiling(last, now());
@@ -265,7 +279,17 @@ export function createRouterRunCapGate(input: {
       }
       stalledCount = null;
     }
+    const seq = ++countSeq;
+    const startedAtMs = now();
+    const grantedBefore = grantedTotal;
     const count = input.countGatedRunning();
+    // Record every settled result, also one that lands after the timeout, so it feeds later decisions.
+    count.then(
+      (running) => {
+        if (!latestCount || seq > latestCount.seq) latestCount = { running, seq, startedAtMs, grantedBefore };
+      },
+      () => {},
+    );
     let timeout: NodeJS.Timeout | undefined;
     // Executor form: the server tsconfig lib predates Promise.withResolvers.
     const timedOut = new Promise<never>((_resolve, reject) => {
@@ -286,6 +310,19 @@ export function createRouterRunCapGate(input: {
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  /**
+   * Running estimate from the latest settled count when it started at most
+   * `ROUTER_RUN_CAP_RECENT_COUNT_MAX_AGE_MS` ago: its result plus every start
+   * granted since it started. A grant still reserved is counted twice (here and
+   * in `reserved`), which errs toward holding. Null with no recent count.
+   */
+  function recentRunningEstimate(): { running: number; countAgeMs: number } | null {
+    if (!latestCount) return null;
+    const countAgeMs = now() - latestCount.startedAtMs;
+    if (countAgeMs > ROUTER_RUN_CAP_RECENT_COUNT_MAX_AGE_MS) return null;
+    return { running: latestCount.running + (grantedTotal - latestCount.grantedBefore), countAgeMs };
   }
 
   async function poll() {
@@ -341,13 +378,39 @@ export function createRouterRunCapGate(input: {
   }
 
   async function reserve(agentId: string, companyId: string, requested: number): Promise<RouterRunCapAdmission> {
-    const running = await countGatedRunningBounded();
+    let running: number;
+    let countBasis: "fresh" | "recent" = "fresh";
+    try {
+      running = await countGatedRunningBounded();
+    } catch (err) {
+      // Shadow never holds: `admit` fails it open.
+      if (mode !== "enforce") throw err;
+      const detail = err instanceof RouterRunCapCountUnavailableError ? { reason: err.message } : { err };
+      const recent = recentRunningEstimate();
+      if (!recent) {
+        if (shouldLog(lastSkipLogAt, agentId)) {
+          log.warn(
+            { mode, agentId, companyId, requested, ...detail },
+            "router run cap gate: running count unavailable and no recent count; holding queued runs",
+          );
+        }
+        return { granted: 0, release: () => {} };
+      }
+      if (shouldLog(lastSkipLogAt, agentId)) {
+        log.warn(
+          { mode, agentId, companyId, requested, estimatedRunning: recent.running, countAgeMs: recent.countAgeMs, ...detail },
+          "router run cap gate: running count unavailable; deciding on a recent count",
+        );
+      }
+      running = recent.running;
+      countBasis = "recent";
+    }
     const current = ceiling();
     const room = Math.max(0, current.cap - running - reserved);
     const allowed = Math.min(requested, room);
     if (allowed < requested) {
       const fields = {
-        mode, agentId, companyId, requested, allowed, running, reserved,
+        mode, agentId, companyId, requested, allowed, running, countBasis, reserved,
         cap: current.cap, capState: current.state, capReason: current.reason,
       };
       if (mode === "enforce") logHold(fields, agentId, "router run cap gate: holding queued runs at the cap");
@@ -355,6 +418,7 @@ export function createRouterRunCapGate(input: {
     }
     const granted = mode === "enforce" ? allowed : requested;
     reserved += granted;
+    grantedTotal += granted;
     let released = false;
     return {
       granted,

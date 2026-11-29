@@ -201,14 +201,20 @@ as `?running=<n>&mode=<mode>&state=<state>`.
 - Staleness: a cap observed more than 3 min ago is held for 10 min more. After
   that, or before the first good poll, the gate uses a fallback cap of 16. It
   never opens fully on missing data.
-- An exception inside the gate admits the start (fail-open) and logs a warning.
-- The running count of opted-in agents has a 2 s timeout. A count that overruns
-  it skips the gate for that start (fail-open, logged as a warning), and the
-  poll goes out without a running report. Until that count finishes, later
-  starts also skip the gate without another query; then gating resumes. A
-  count still unfinished 6 s (3 timeouts) after it timed out, so 8 s after it
-  started, is abandoned, and the next start or poll counts afresh. The skip
-  warning is logged at most once a minute per agent.
+- An exception inside the gate admits the start (fail-open) and logs a warning,
+  except an unavailable running count in `enforce` (see below).
+- The running count of opted-in agents has a 2 s timeout. A count that
+  overruns it or fails is unavailable for that start, and the poll goes out
+  without a running report.
+  - `shadow` admits the start (fail-open) and logs a warning.
+  - `enforce` decides on the latest count that finished, if that count started
+    at most 30 s ago, plus every start granted since it started. With no such
+    count, it holds the start; the scheduler retries it on its next pass.
+  - A count that finishes after its timeout still becomes the latest count.
+  - Until a timed-out count finishes, later starts do not send another query.
+    A count still unfinished 6 s (3 timeouts) after it timed out, so 8 s after
+    it started, is abandoned, and the next start or poll counts afresh.
+  - The count-unavailable warning is logged at most once a minute per agent.
 
 ## Secrets
 

@@ -5,6 +5,7 @@ import {
   ROUTER_RUN_CAP_CONSUMER_FALLBACK,
   ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS,
   ROUTER_RUN_CAP_MODE_ENV,
+  ROUTER_RUN_CAP_RECENT_COUNT_MAX_AGE_MS,
   ROUTER_RUN_CAP_STALE_AFTER_MS,
   ROUTER_RUN_CAP_STALE_HOLD_MS,
   ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS,
@@ -20,6 +21,11 @@ import {
 } from "./router-run-cap.js";
 
 const T0 = Date.parse("2026-11-28T12:00:00.000Z");
+const SKIPPED = "router run cap gate: running count unavailable; skipping the gate and admitting the start (fail-open)";
+const RECENT = "router run cap gate: running count unavailable; deciding on a recent count";
+const HOLD_NO_RECENT = "router run cap gate: running count unavailable and no recent count; holding queued runs";
+// Executor form: the server tsconfig lib predates Promise.withResolvers.
+const never = () => new Promise<number>(() => {});
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -305,24 +311,28 @@ describe("router run cap gate admission", () => {
     expect((await h.gate.admit({ agentId: "c", companyId: "c", requested: 2 })).granted).toBe(1);
   });
 
-  it("fails open when the gate throws", async () => {
-    const h = harness({ mode: "enforce", cap: 0, countGatedRunning: async () => { throw new Error("db down"); } });
-    await expect(h.gate.admit({ agentId: "a", companyId: "c", requested: 2 })).resolves.toMatchObject({ granted: 2 });
-    expect(h.log.warn.mock.calls.map((call) => call[1])).toContain(
+  it("a failing count fails open in shadow, holds in enforce without a recent count, and the next good count gates again", async () => {
+    const fail = async (): Promise<number> => {
+      throw new Error("db down");
+    };
+    const shadow = harness({ mode: "shadow", cap: 0, countGatedRunning: fail });
+    await expect(shadow.gate.admit({ agentId: "a", companyId: "c", requested: 2 })).resolves.toMatchObject({ granted: 2 });
+    expect(shadow.log.warn.mock.calls.map((call) => call[1])).toContain(
       "router run cap gate failed; admitting the start (fail-open)",
     );
+
+    const h = harness({ mode: "enforce", cap: 0, countGatedRunning: fail });
+    expect((await h.gate.admit({ agentId: "a", companyId: "c", requested: 2 })).granted).toBe(0);
+    expect(h.log.warn.mock.calls.map((call) => call[1])).toContain(HOLD_NO_RECENT);
     // A failed count does not wedge the queue behind it, and the next good count gates again.
     h.countGatedRunning.mockImplementation(async () => 0);
+    h.setCap(3);
     await h.gate.pollOnce();
-    expect((await h.gate.admit({ agentId: "a", companyId: "c", requested: 2 })).granted).toBe(0);
+    expect((await h.gate.admit({ agentId: "a", companyId: "c", requested: 2 })).granted).toBe(2);
   });
 });
 
 describe("router run cap gate running-count timeout", () => {
-  const SKIPPED = "router run cap gate: running count unavailable; skipping the gate and admitting the start (fail-open)";
-  // Executor form: the server tsconfig lib predates Promise.withResolvers.
-  const never = () => new Promise<number>(() => {});
-
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -332,30 +342,132 @@ describe("router run cap gate running-count timeout", () => {
     await new Promise((resolve) => setImmediate(resolve));
   }
 
-  it.each(["shadow", "enforce"] as const)(
-    "%s admits within the count timeout when the running count never resolves",
-    async (mode) => {
-      // Cap 0: a gated decision would grant nothing in enforce.
-      const h = harness({ mode, cap: 0, countTimeoutMs: 50 });
-      await h.gate.pollOnce();
-      h.countGatedRunning.mockImplementation(never);
-      vi.useFakeTimers();
-      const result: { admission: { granted: number } | null } = { admission: null };
-      void h.gate.admit({ agentId: "a", companyId: "c", requested: 2 }).then((admission) => {
-        result.admission = admission;
-      });
-      await vi.advanceTimersByTimeAsync(49);
-      expect(result.admission).toBeNull();
-      await vi.advanceTimersByTimeAsync(1);
-      expect(result.admission).toMatchObject({ granted: 2 });
-      expect(h.log.warn).toHaveBeenCalledWith(
-        expect.objectContaining({ mode, agentId: "a", companyId: "c", requested: 2 }),
-        SKIPPED,
-      );
-    },
-  );
+  it("shadow admits within the count timeout when the running count never resolves", async () => {
+    // Cap 0: a gated decision would grant nothing.
+    const h = harness({ mode: "shadow", cap: 0, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    h.countGatedRunning.mockImplementation(never);
+    vi.useFakeTimers();
+    const result: { admission: { granted: number } | null } = { admission: null };
+    void h.gate.admit({ agentId: "a", companyId: "c", requested: 2 }).then((admission) => {
+      result.admission = admission;
+    });
+    await vi.advanceTimersByTimeAsync(49);
+    expect(result.admission).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(result.admission).toMatchObject({ granted: 2 });
+    expect(h.log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "shadow", agentId: "a", companyId: "c", requested: 2 }),
+      SKIPPED,
+    );
+  });
 
-  it("skips admissions queued behind a stalled count without another query, then gates again once it settles", async () => {
+  it("enforce decides at the count timeout on the recent count when the running count never resolves", async () => {
+    const h = harness({ mode: "enforce", cap: 2, running: 1, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    h.countGatedRunning.mockImplementation(never);
+    vi.useFakeTimers();
+    const result: { admission: { granted: number } | null } = { admission: null };
+    void h.gate.admit({ agentId: "a", companyId: "c", requested: 2 }).then((admission) => {
+      result.admission = admission;
+    });
+    await vi.advanceTimersByTimeAsync(49);
+    expect(result.admission).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    // The poll's count (1 running) leaves room for one start: neither fail-open (2) nor a blind hold (0).
+    expect(result.admission).toMatchObject({ granted: 1 });
+    expect(h.log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "enforce", agentId: "a", estimatedRunning: 1 }),
+      RECENT,
+    );
+  });
+
+  it("enforce never admits past the cap when every count settles just after the timeout", async () => {
+    let running = 0;
+    // Each count reads the running runs when it starts and answers 10 ms after the timeout.
+    const slowCount = () => {
+      const snapshot = running;
+      return new Promise<number>((resolve) => {
+        setTimeout(() => resolve(snapshot), 60);
+      });
+    };
+    vi.useFakeTimers();
+    const h = harness({ mode: "enforce", cap: 1, countTimeoutMs: 50, countGatedRunning: slowCount });
+    const poll = h.gate.pollOnce();
+    await vi.advanceTimersByTimeAsync(60);
+    await poll;
+
+    let admitted = 0;
+    for (const agentId of ["a", "b", "c", "d"]) {
+      const pending = h.gate.admit({ agentId, companyId: "c", requested: 1 });
+      await vi.advanceTimersByTimeAsync(60);
+      const admission = await pending;
+      admitted += admission.granted;
+      // The claimed run is running now; the reservation ends.
+      running += admission.granted;
+      admission.release();
+    }
+    expect(admitted).toBe(1);
+    expect(running).toBe(1);
+  });
+
+  it("enforce holds once the last settled count is older than the age bound", async () => {
+    const h = harness({ mode: "enforce", cap: 5, running: 0, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    h.countGatedRunning.mockImplementation(never);
+    vi.useFakeTimers();
+    h.advance(ROUTER_RUN_CAP_RECENT_COUNT_MAX_AGE_MS);
+    const withinBound = h.gate.admit({ agentId: "a", companyId: "c", requested: 2 });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(withinBound).resolves.toMatchObject({ granted: 2 });
+
+    h.advance(1);
+    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 2 })).granted).toBe(0);
+    expect(h.log.warn).toHaveBeenCalledWith(expect.objectContaining({ mode: "enforce", agentId: "b" }), HOLD_NO_RECENT);
+  });
+
+  it("enforce on a recent count still counts an open reservation and a released grant", async () => {
+    const h = harness({ mode: "enforce", cap: 2, running: 0, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    const first = await h.gate.admit({ agentId: "a", companyId: "c", requested: 2 });
+    expect(first.granted).toBe(2);
+    h.countGatedRunning.mockImplementation(never);
+    vi.useFakeTimers();
+    // A second pass while the first reservation is still open.
+    const second = h.gate.admit({ agentId: "b", companyId: "c", requested: 1 });
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(second).resolves.toMatchObject({ granted: 0 });
+    // The first runs are running now, and the recent count predates them.
+    first.release();
+    expect((await h.gate.admit({ agentId: "c", companyId: "c", requested: 1 })).granted).toBe(0);
+
+    // The runs end and the stalled count is abandoned: a fresh count gates again.
+    vi.useRealTimers();
+    h.countGatedRunning.mockImplementation(async () => 0);
+    h.advance(50 * ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS);
+    expect((await h.gate.admit({ agentId: "d", companyId: "c", requested: 1 })).granted).toBe(1);
+  });
+
+  it("enforce treats a count that fails at the timeout like an unavailable count, then counts afresh", async () => {
+    const h = harness({ mode: "enforce", cap: 2, running: 1, countTimeoutMs: 50 });
+    await h.gate.pollOnce();
+    vi.useFakeTimers();
+    h.countGatedRunning.mockImplementationOnce(() => new Promise<number>((_resolve, reject) => {
+      setTimeout(() => reject(new Error("connection terminated")), 50);
+    }));
+    const raced = h.gate.admit({ agentId: "a", companyId: "c", requested: 2 });
+    await vi.advanceTimersByTimeAsync(50);
+    // Decided on the recent count (1 running), not failed open (2).
+    await expect(raced).resolves.toMatchObject({ granted: 1 });
+
+    vi.useRealTimers();
+    await flushMicrotasks();
+    h.setRunning(0);
+    // A fresh count: 0 running plus the open reservation of 1 leaves one slot.
+    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 2 })).granted).toBe(1);
+  });
+
+  it("decides behind a stalled count without another query, then counts afresh once it settles", async () => {
     const h = harness({ mode: "enforce", cap: 1, running: 1, countTimeoutMs: 50 });
     await h.gate.pollOnce();
     let finishStalledCount!: (running: number) => void;
@@ -367,17 +479,18 @@ describe("router run cap gate running-count timeout", () => {
     const first = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
     const second = h.gate.admit({ agentId: "b", companyId: "c", requested: 1 });
     await vi.advanceTimersByTimeAsync(50);
-    // Both start at the cap (fail-open); the second neither waits a second timeout nor stacks a query.
-    await expect(first).resolves.toMatchObject({ granted: 1 });
-    await expect(second).resolves.toMatchObject({ granted: 1 });
+    // Both decide on the recent count (at the cap); the second neither waits a second timeout nor stacks a query.
+    await expect(first).resolves.toMatchObject({ granted: 0 });
+    await expect(second).resolves.toMatchObject({ granted: 0 });
     expect(h.countGatedRunning).toHaveBeenCalledTimes(1);
-    expect(h.log.warn.mock.calls.filter((call) => call[1] === SKIPPED)).toHaveLength(2);
+    expect(h.log.warn.mock.calls.filter((call) => call[1] === RECENT)).toHaveLength(2);
 
     vi.useRealTimers();
     finishStalledCount(1);
     await flushMicrotasks();
-    // A fresh count runs again and the cap holds the next start.
-    expect((await h.gate.admit({ agentId: "c", companyId: "c", requested: 1 })).granted).toBe(0);
+    // A fresh count runs again and sees the freed slot.
+    h.setRunning(0);
+    expect((await h.gate.admit({ agentId: "c", companyId: "c", requested: 1 })).granted).toBe(1);
     expect(h.countGatedRunning).toHaveBeenCalledTimes(2);
   });
 
@@ -391,12 +504,13 @@ describe("router run cap gate running-count timeout", () => {
     vi.useFakeTimers();
     const stalled = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
     await vi.advanceTimersByTimeAsync(50);
-    await expect(stalled).resolves.toMatchObject({ granted: 1 });
+    await expect(stalled).resolves.toMatchObject({ granted: 0 });
 
     vi.useRealTimers();
     failStalledCount(new Error("connection terminated"));
     await flushMicrotasks();
-    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(0);
+    h.setRunning(0);
+    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(1);
   });
 
   it("abandons a count that never settles after the expiry bound and gates again with a fresh count", async () => {
@@ -407,18 +521,20 @@ describe("router run cap gate running-count timeout", () => {
     vi.useFakeTimers();
     const stalled = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
     await vi.advanceTimersByTimeAsync(50);
-    await expect(stalled).resolves.toMatchObject({ granted: 1 });
+    await expect(stalled).resolves.toMatchObject({ granted: 0 });
 
+    h.setRunning(0);
     h.advance(50 * ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS - 1);
-    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(1);
+    // Still stalled: decided on the recent count (1 running) without a query.
+    expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(0);
     expect(h.countGatedRunning).toHaveBeenCalledTimes(1);
 
     h.advance(1);
-    expect((await h.gate.admit({ agentId: "c", companyId: "c", requested: 1 })).granted).toBe(0);
+    expect((await h.gate.admit({ agentId: "c", companyId: "c", requested: 1 })).granted).toBe(1);
     expect(h.countGatedRunning).toHaveBeenCalledTimes(2);
   });
 
-  it("spaces the skip warning per agent", async () => {
+  it("spaces the count-unavailable warning per agent", async () => {
     const h = harness({ mode: "enforce", cap: 0, countTimeoutMs: 50 });
     await h.gate.pollOnce();
     h.countGatedRunning.mockImplementation(never);
@@ -428,17 +544,20 @@ describe("router run cap gate running-count timeout", () => {
     await first;
     await h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
     await h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
-    const skipped = () => h.log.warn.mock.calls.filter((call) => call[1] === SKIPPED).map((call) => call[0].agentId);
-    expect(skipped()).toEqual(["a"]);
+    const warned = () =>
+      h.log.warn.mock.calls
+        .filter((call) => call[1] === RECENT || call[1] === HOLD_NO_RECENT)
+        .map((call) => call[0].agentId);
+    expect(warned()).toEqual(["a"]);
 
     await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 });
-    expect(skipped()).toEqual(["a", "b"]);
+    expect(warned()).toEqual(["a", "b"]);
 
     h.advance(ROUTER_RUN_CAP_HOLD_LOG_INTERVAL_MS);
     const later = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
     await vi.advanceTimersByTimeAsync(50);
-    await expect(later).resolves.toMatchObject({ granted: 1 });
-    expect(skipped()).toEqual(["a", "b", "a"]);
+    await expect(later).resolves.toMatchObject({ granted: 0 });
+    expect(warned()).toEqual(["a", "b", "a"]);
   });
 
   it("polls without a running report while the count is stalled, and reports again once it settles", async () => {
