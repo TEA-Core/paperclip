@@ -3121,7 +3121,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               </div>
             </div>
             {props.recoveryAction ? (
-              <div className="mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2">
+              <div
+                className={cn(
+                  "mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
+                  !isMobile && "max-h-(--tc-interaction-card-max-h) shrink-0 overflow-y-auto scrollbar-auto-hide",
+                )}
+              >
                 <IssueRecoveryActionCard
                   action={props.recoveryAction}
                   agentMap={agentMap}
@@ -3140,7 +3145,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               </div>
             ) : null}
             {assignedAgentForNotice?.status === "paused" ? (
-              <div className="mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2">
+              <div
+                className={cn(
+                  "mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
+                  !isMobile && "max-h-(--tc-interaction-card-max-h) shrink-0 overflow-y-auto scrollbar-auto-hide",
+                )}
+              >
                 <IssueAssigneePausedNotice
                   agent={assignedAgentForNotice}
                   onResume={onResumeAssignee}
