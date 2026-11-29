@@ -1389,12 +1389,13 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         status: "done", doneTier: { tier: "tier2", probeEvidence: "The entry receipt is present." },
       });
       expect(absent.status).toBe(422);
-      for (const probeEvidence of [
-        "record-only probe `node document-check` target document:" + revised!.id + " observed 2000-01-01T00:00:00Z result: pass reviewed document is correct",
-        "record-only probe `node document-check` target document:" + revised!.id + ` observed ${new Date(Math.floor(Date.now() / 1000) * 1000).toISOString()} result: fail reviewed document is incorrect`,
+      for (const [probeEvidence, reason] of [
+        ["record-only probe `node document-check` target document:" + revised!.id + " observed 2000-01-01T00:00:00Z result: pass exit 0 reviewed document is correct", "predates the closing run"],
+        ["record-only probe `node document-check` target document:" + revised!.id + ` observed ${new Date(Math.floor(Date.now() / 1000) * 1000).toISOString()} result: fail reviewed document is incorrect`, ""],
       ]) {
         const refused = await request(app).patch(`/api/issues/${fixture.identifier}`).send({ status: "done", doneTier: { tier: "tier2", probeEvidence } });
         expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+        expect(String(refused.body.error)).toContain(reason);
       }
       const script = "if (!JSON.parse(process.argv[1]).includes('Revised')) process.exit(1)";
       execFileSync(process.execPath, ["-e", script, JSON.stringify(revisedBody)], { stdio: "pipe" });
