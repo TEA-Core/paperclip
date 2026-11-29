@@ -2355,6 +2355,80 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         expect(closed.debt?.landingProof).toBeDefined();
       });
 
+      it("leaves debt untouched on a non-closing accept and makes the closing follow-up pay", async () => {
+        const { companyId, issueId, accept, state } = await seedNativeReview("NATTWO", "legacy");
+        const second = await issueThreadInteractionService(db).create(
+          { id: issueId, companyId },
+          {
+            kind: "request_confirmation", title: "Second completion review", resolverPolicy: "human_only",
+            continuationPolicy: "wake_assignee", idempotencyKey: `native-review-2:${issueId}`,
+            payload: {
+              version: 1, prompt: "Approve completion?", acceptLabel: "Approve", rejectLabel: "Reject",
+              target: { type: "custom", key: "native_completion_review", revisionId: "decision-2" },
+            },
+          },
+          { userId: "local-board" },
+        );
+        const acceptSecond = (body: object = {}) =>
+          request(app).post(`/api/issues/${issueId}/interactions/${second.id}/accept`).send(body);
+        // Another reviewer is still pending: this accept does not close, so it owes nothing.
+        const first = await accept();
+        expect(first.status, JSON.stringify(first.body)).toBe(200);
+        const mid = await state();
+        expect(mid.issue?.status).toBe("in_review");
+        expect(mid.interaction).toBe("accepted");
+        expect(mid.debt?.landingDebtDisposition).toBeUndefined();
+        expect(mid.debt?.documentedClose).toBeUndefined();
+        // The closing accept is the one that pays.
+        const refused = await acceptSecond();
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(refused.body.code).toBe("done_transition_missing_delivery");
+        expect((await state()).issue?.status).toBe("in_review");
+        const closed = await acceptSecond({ landingDebtCloseNote: "Landed out of band." });
+        expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+        const after = await state();
+        expect(after.issue?.status).toBe("done");
+        expect(after.debt).toMatchObject({ landingDebtDisposition: "discharged", documentedClose: { actorUserId: "local-board" } });
+      });
+
+      it("discharges only the unpaid debt rows, not other activity on the card", async () => {
+        const { companyId, issueId, accept } = await seedNativeReview("NATSCOPE", "legacy");
+        await db.insert(activityLog).values({
+          companyId, actorType: "system", actorId: "test", action: "issue.unrelated_marker",
+          entityType: "issue", entityId: issueId, details: { keep: true },
+        });
+        const accepted = await accept({ landingDebtCloseNote: "Landed out of band." });
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        const touched = (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId)))
+          .filter((row) => row.details?.landingDebtDisposition !== undefined || row.details?.documentedClose !== undefined);
+        expect(touched.map((row) => row.action)).toEqual(["issue.delivery_requirement_reclassified"]);
+        const [marker] = await db.select().from(activityLog).where(and(
+          eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.unrelated_marker"),
+        ));
+        expect(marker?.details).toEqual({ keep: true });
+      });
+
+      it("refuses to discharge when the done write does not leave the card done", async () => {
+        const { issueId, accept, state } = await seedNativeReview("NATNOTDONE", "legacy");
+        await db.execute(sql`create function test_unfinish_done() returns trigger language plpgsql as $$
+          begin NEW.status := 'in_review'; return NEW; end $$`);
+        await db.execute(sql`${sql.raw(`create trigger test_unfinish_done before update on issues
+          for each row when (NEW.id = '${issueId}'::uuid and NEW.status = 'done')
+          execute function test_unfinish_done()`)}`);
+        try {
+          const refused = await accept({ landingDebtCloseNote: "Landed out of band." });
+          expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+          expect(refused.body.error).toBe("Issue did not close; landing debt left unpaid.");
+          const after = await state();
+          expect(after.issue?.status).toBe("in_review");
+          expect(after.interaction).toBe("pending");
+          expect(after.debt?.landingDebtDisposition).toBeUndefined();
+        } finally {
+          await db.execute(sql`drop trigger test_unfinish_done on issues`);
+          await db.execute(sql`drop function test_unfinish_done()`);
+        }
+      });
+
       it.each(["proof", "note"] as const)(
         "rolls the %s acceptance and discharge back together when the commit fails",
         async (basis) => {
