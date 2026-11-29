@@ -4733,6 +4733,9 @@ describe("evaluateDoneTransitionGuard", () => {
             items: [{ number: 7, title: "Land SUP-12345", body: null }, { number: 8, title: "Follow-up", body: "Refs SUP-12345" }],
           }), { status: 200 });
         }
+        if (/\/pulls\/[78]$/.test(url)) {
+          return new Response(JSON.stringify({ merged: true, base: { ref: "fold/tea-patches-v2026.722.0" } }), { status: 200 });
+        }
         return new Response(JSON.stringify({}), { status: 404 });
       });
       const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
@@ -4747,12 +4750,23 @@ describe("evaluateDoneTransitionGuard", () => {
       // The measured shape: the PR merged minutes before the close, carries no
       // textual card reference, and its work-product row is registered only
       // after the close.
-      const mergedPull = { number: 1316, merged: true, merged_at: "2026-11-29T11:56:17Z" };
-      const routes = (pulls: unknown[], search: (url: string) => unknown = () => ({ total_count: 0, items: [] })) =>
+      const defaultBranch = "fold/tea-patches-v2026.722.0";
+      const mergedPull = { number: 1316, merged: true, merged_at: "2026-11-29T11:56:17Z", base: { ref: defaultBranch } };
+      // Every merged-PR search hit resolves to a PR merged into `prBase` (the
+      // default branch unless a test says otherwise).
+      const routes = (
+        pulls: unknown[],
+        search: (url: string) => unknown = () => ({ total_count: 0, items: [] }),
+        prBase = defaultBranch,
+      ) =>
         ghFetchMock.mockImplementation(async (url: string) => {
           if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
           if (url.includes("/pulls?")) return new Response(JSON.stringify(pulls), { status: 200 });
           if (url.includes("/search/issues")) return new Response(JSON.stringify(search(url)), { status: 200 });
+          const detail = /\/pulls\/(\d+)$/.exec(url);
+          if (detail) {
+            return new Response(JSON.stringify({ number: Number(detail[1]), merged: true, base: { ref: prBase } }), { status: 200 });
+          }
           return new Response(JSON.stringify({}), { status: 404 });
         });
 
@@ -4873,13 +4887,48 @@ describe("evaluateDoneTransitionGuard", () => {
         ["25491x", "SUP-25491", false],
         ["125491", "SUP-25491", false],
         ["SUP-42", "SUP-42", true],
-        ["fm/sup42-fix", "SUP-42", true],
+        ["fix sup42", "SUP-42", true],
+        ["fm/sup42-fix", "SUP-42", false],
         ["v1.42", "SUP-42", false],
         ["node 22.42", "SUP-42", false],
         ["fix/issue-42", "SUP-42", false],
         ["42", "SUP-42", false],
+        ["release 2026-25491-11", "SUP-25491", false],
+        ["fm/2026-25491-x", "SUP-25491", false],
+        ["build_25491", "SUP-25491", false],
+        ["--25491", "SUP-25491", false],
+        ["#SUP-25491", "SUP-25491", false],
+        ["x.SUP-25491", "SUP-25491", false],
+        ["see /issues/SUP-25491", "SUP-25491", false],
+        ["tsp/SUP-25491-root-cause", "SUP-25491", false],
+        ["(SUP-25491)", "SUP-25491", true],
+        ["Refs: SUP-25491", "SUP-25491", true],
+        ["paperclip-sup_25491", "SUP-25491", true],
       ])("textReferencesIssueIdentifier(%j, %s) is %s", (text, identifier, expected) => {
         expect(textReferencesIssueIdentifier(text, identifier)).toBe(expected);
+      });
+
+      it.each([
+        ["tsp/SUP-25491-root-cause", true],
+        ["tsp/sup25491-x", true],
+        ["fm/paperclip-sup25491-x", true],
+        ["fm/2026-25491-x", false],
+        ["fm/v1.sup25491-x", false],
+        ["fm/#SUP-25491", false],
+      ])("branch name %j names SUP-25491: %s", (branch, expected) => {
+        expect(textReferencesIssueIdentifier(branch, "SUP-25491", "branch")).toBe(expected);
+      });
+
+      it.each([
+        ["fm/2026-12345-usage", true],
+        ["fm/v1.sup12345-usage", true],
+        ["tsp/SUP-12345-root-cause", false],
+      ])("treats branch %j as foreign: %s", async (branch, foreign) => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: branch })] });
+        mockGitProbe("5", "0", "");
+        routes([]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect((result.skipReason ?? "").includes(`foreign_workspace_branch:${branch}:SUP-12345`)).toBe(foreign);
       });
 
       it("treats a branch carrying another prefix's card number as foreign", async () => {
@@ -4921,6 +4970,61 @@ describe("evaluateDoneTransitionGuard", () => {
         const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
         expect(result.allowed).toBe(false);
         expect(result.reason).toContain("uncommitted work");
+      });
+
+      it("still refuses a dirty worktree whose merged-PR hits name the card after a hyphen, underscore, #, . or /", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", " M server/src/x.ts");
+        routes([], () => ({
+          total_count: 5,
+          items: [
+            { number: 7, title: "release 2026-12345-11", body: null },
+            { number: 8, title: "build_12345 artifacts", body: "" },
+            { number: 9, title: "see #SUP-12345", body: "" },
+            { number: 10, title: "bump x.SUP-12345", body: "" },
+            { number: 11, title: "Follow-up", body: "see /issues/SUP-12345" },
+          ],
+        }));
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
+      });
+
+      it("still refuses a dirty worktree whose only merged PR naming the card merged into a non-default branch", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", " M server/src/x.ts");
+        routes([], () => ({ total_count: 1, items: [{ number: 7, title: "Land SUP-12345", body: null }] }), "release/2026.12");
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
+      });
+
+      it("does not count a merged PR from the branch that merged into a non-default branch", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: "fm/paperclip-per-run-usage" })] });
+        mockGitProbe("5", "0", "");
+        routes([{ ...mergedPull, base: { ref: "release/2026.12" } }]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.skipReason).not.toContain("attribution_pending");
+        expect(result.skipReason).toContain("no_repo_deliverable_clean_worktree:SUP-12345");
+        expect(result.skipReason).toContain("branch_merged_pr=0");
+      });
+
+      it.each([
+        ["fold/tea-patches-v2026.722.0", 1],
+        ["release/2026.12", 0],
+      ])("counts a linked merged PR into %s as %i", async (baseRefName, count) => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", "");
+        routes([]);
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([{
+          id: "pr-1316", owner: "TEA-Core", repo: "paperclip", number: 1316, nodeId: null,
+          headRefName: foreignBranch, displayName: "TEA-Core/paperclip#1316", cachedState: "closed",
+          lastErrorCode: null, draft: false, merged: true, baseRefName,
+        }]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.skipReason).toContain(`linked_merged_prs=${count}`);
+        expect((result.skipReason ?? "").includes("attribution_pending:linked_merged_prs:1")).toBe(count === 1);
       });
     });
 
@@ -5379,6 +5483,9 @@ describe("evaluateDoneTransitionGuard", () => {
             total_count: 2,
             items: [{ number: 7, title: "Land SUP-12345", body: null }, { number: 8, title: "Follow-up", body: "Refs SUP-12345" }],
           }), { status: 200 });
+        }
+        if (/\/pulls\/[78]$/.test(url)) {
+          return new Response(JSON.stringify({ merged: true, base: { ref: "fold/tea-patches-v2026.722.0" } }), { status: 200 });
         }
         return new Response(JSON.stringify({}), { status: 200 });
       });

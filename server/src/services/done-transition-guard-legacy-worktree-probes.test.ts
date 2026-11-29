@@ -210,6 +210,28 @@ describe("countIssueAttributableCommits (repository_delivery ahead-of-base signa
     });
   });
 
+  it("rejects a bare number after a hyphen or underscore and a prefixed id after #, . or / (SUP-25717)", async () => {
+    const repo = plainRepo("repo");
+    git(repo, "branch", "base");
+    for (const [file, message] of [
+      ["b.txt", "release 2026-25491-11"],
+      ["c.txt", "build_25491 artifacts"],
+      ["d.txt", "see #SUP-25491"],
+      ["e.txt", "bump x.SUP-25491"],
+      ["f.txt", "see /issues/SUP-25491"],
+      ["g.txt", "per-run usage (SUP-25491)"],
+      ["h.txt", "fm/paperclip-sup25491-x"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-25491")).toEqual({
+      aheadCount: 7,
+      attributableCount: 2,
+    });
+  });
+
   it("ignores inherited GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE that point at another repository", async () => {
     const repo = repoWithCommitsAhead();
     const other = plainRepo("other");
