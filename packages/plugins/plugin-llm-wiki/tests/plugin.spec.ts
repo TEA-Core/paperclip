@@ -3577,14 +3577,14 @@ Duplicate headings receive stable suffixes.
       wikiId: "default",
       path: "wiki/concepts/shared.md",
       contents: "# Default Shared\n",
-    });
+    }, { actor: { type: "user", userId: "board-user-1" } });
     await harness.performAction("write-page", {
       companyId: COMPANY_ID,
       wikiId: "default",
       spaceSlug: created.space.slug,
       path: "wiki/concepts/shared.md",
       contents: "# Space Shared\n",
-    });
+    }, { actor: { type: "user", userId: "board-user-1" } });
     await harness.performAction("capture-source", {
       companyId: COMPANY_ID,
       wikiId: "default",
@@ -4166,10 +4166,78 @@ Duplicate headings receive stable suffixes.
       expect(files.get(path)).toHaveLength(12_100);
 
       // A board user deliberately trims the page; the agent then grows and lightly edits it.
-      await harness.performAction("write-page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(6000) });
+      await harness.performAction("write-page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(6000) }, { actor: { type: "user", userId: "board-user-1" } });
       await expect(agentWrite("a".repeat(6100))).resolves.toBeTruthy();
       await expect(agentWrite("a".repeat(5900))).resolves.toBeTruthy();
       expect(files.get(path)).toBe("a".repeat(5900));
+    });
+
+    it("derives the board-edit reset from the authenticated actor, not from a caller-supplied writer field", async () => {
+      const path = "wiki/concepts/spoofed-writer.md";
+      const { harness, files } = await setupWindowedFiles(path, "a".repeat(20_000));
+      const agentWrite = (contents: string, actorType: "agent" | "system") =>
+        harness.performAction(
+          "write-page",
+          { companyId: COMPANY_ID, wikiId: "default", path, contents, writer: "board_ui" },
+          { actor: { type: actorType, agentId: actorType === "agent" ? "agent-1" : null } },
+        );
+
+      // An agent claiming board_ui is an agent write: the per-write limit applies.
+      await expect(agentWrite("a".repeat(6000), "agent")).rejects.toThrow("Refusing to shrink");
+      expect(files.get(path)).toBe("a".repeat(20_000));
+
+      // And it does not reset the window: the second 40% shrink is measured against the original page.
+      await agentWrite("a".repeat(12_000), "agent");
+      await expect(agentWrite("a".repeat(7200), "agent")).rejects.toThrow(/24h/);
+      await expect(agentWrite("a".repeat(7200), "system")).rejects.toThrow(/24h/);
+      expect(files.get(path)).toBe("a".repeat(12_000));
+
+      // A real board user session does reset it.
+      await harness.performAction(
+        "write-page",
+        { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(7200) },
+        { actor: { type: "user", userId: "board-user-1" } },
+      );
+      await expect(agentWrite("a".repeat(4000), "agent")).resolves.toBeTruthy();
+    });
+
+    it("resets the window on any explicit allowShrink write, including one the guard would have passed", async () => {
+      const path = "wiki/concepts/override-reset.md";
+      const { harness, files } = await setupWindowedFiles(path, "a".repeat(20_000));
+      const write = (contents: string, allowShrink?: boolean) =>
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents, allowShrink });
+
+      await write("a".repeat(12_000));
+      await write("a".repeat(12_100), true); // not a destructive shrink, but an explicit override
+      // 7000 is 58% of 12100; without the reset it would be 35% of the 20000-byte baseline and refused.
+      await expect(write("a".repeat(7000))).resolves.toBeTruthy();
+      expect(files.get(path)).toBe("a".repeat(7000));
+    });
+
+    it("lets only one of two concurrent writers holding the same expectedHash write", async () => {
+      const path = "wiki/concepts/contended.md";
+      const original = "# Contended\n\nOriginal body.\n";
+      const { harness, files } = await setupFiles({ [path]: original });
+      const readText = harness.ctx.localFolders.readText.bind(harness.ctx.localFolders);
+      harness.ctx.localFolders.readText = async (...args) => {
+        const value = await readText(...args);
+        await new Promise((resolve) => setTimeout(resolve, 5)); // both writers read the old page before either writes
+        return value;
+      };
+      const write = (contents: string) =>
+        harness.executeTool("wiki_write_page", {
+          companyId: COMPANY_ID,
+          wikiId: "default",
+          path,
+          contents,
+          expectedHash: sha256(original),
+        });
+
+      const results = await Promise.allSettled([write("# Contended\n\nWriter A.\n"), write("# Contended\n\nWriter B.\n")]);
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      const loser = results.find((result) => result.status === "rejected") as PromiseRejectedResult;
+      expect(String(loser.reason)).toContain("expected hash");
+      expect(files.get(path)).toMatch(/Writer [AB]\./);
     });
 
     it("does not treat a non-boolean allowShrink as an opt-in", async () => {
@@ -4410,7 +4478,7 @@ Duplicate headings receive stable suffixes.
       wikiId: "default",
       path: "wiki/concepts/shared.md",
       contents: next,
-    });
+    }, { actor: { type: "user", userId: "board-user-1" } });
     expect(result.hash).toBe(createHash("sha256").update(next, "utf8").digest("hex"));
     expect(files.get("wiki/concepts/shared.md")).toBe(next);
   });
@@ -4444,7 +4512,7 @@ Duplicate headings receive stable suffixes.
       wikiId: "default",
       path: "AGENTS.md",
       contents: "# LLM Wiki Maintainer\n\nBoard-updated instructions.\n",
-    });
+    }, { actor: { type: "user", userId: "board-user-1" } });
 
     expect(result.hash).toHaveLength(64);
     expect(files.get("AGENTS.md")).toContain("Board-updated instructions.");
