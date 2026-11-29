@@ -12,6 +12,7 @@ import {
   runOpenCodeServeProcess,
   type OpenCodeServeInput,
 } from "./serve-transport.js";
+import { reconcileOpenCodeRunUsage } from "./session-usage.js";
 
 const fakeServer = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-opencode-serve.mjs");
 const TOKEN = "paperclip-mcp-bearer-token-value";
@@ -290,6 +291,32 @@ describe("OpenCode serve transport (fake server)", { timeout: 20_000 }, () => {
     }));
     expect(invalid.stdout).not.toContain('"message_record"');
     expect(parseOpenCodeJsonl(invalid.stdout).runUsage).toMatchObject({ complete: false, issues: ["msg_a: no usage record"] });
+  });
+
+  it("keeps a token-bearing message without a cost incomplete and unpriced, never a complete zero", async () => {
+    const result = await runOpenCodeServeProcess(input({
+      resumeSessionId: "ses_known",
+      env: serverEnv({
+        FAKE_DROP_STEP_ENDED: "1",
+        FAKE_MESSAGE_RECORD: JSON.stringify({ tokens: { input: 5, output: 2, reasoning: 0, cache: { read: 1, write: 0 } } }),
+      }),
+    }));
+    expect(result.exitCode).toBe(0);
+    const parsed = parseOpenCodeJsonl(result.stdout);
+    expect(parsed.runUsage).toMatchObject({
+      usage: { inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+      complete: false,
+      issues: ["message_record msg_a: cost missing"],
+    });
+    const reconciled = reconcileOpenCodeRunUsage({
+      sessionUsage: parsed.sessionUsage,
+      sessionUsageComplete: parsed.sessionUsageComplete,
+      sessionUsageFinal: parsed.sessionUsageFinal,
+      resumedSession: true,
+      runUsage: parsed.runUsage,
+    });
+    expect(reconciled.costUsd).toBeNull();
+    expect(reconciled.complete).toBe(false);
   });
 
   it("keeps a failed compaction's cost and flags it without reading back its input message", async () => {

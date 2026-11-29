@@ -264,6 +264,9 @@ type OpenCodeUsageRecordField = (typeof USAGE_RECORD_FIELDS)[number];
 type OpenCodeUsageRecordRefusal = OpenCodeUsageRecordField | "tokens.cache";
 const REFUSABLE_USAGE_RECORD_FIELDS: ReadonlySet<string> = new Set([...USAGE_RECORD_FIELDS, "tokens.cache"]);
 
+/** Fields a token-bearing record must carry before its message is recorded. */
+const REQUIRED_USAGE_RECORD_FIELDS: ReadonlySet<OpenCodeUsageRecordField> = new Set(["tokens.input", "tokens.output", "cost"]);
+
 /**
  * What a run's records said about one message's usage (its step event, a
  * failed step, a compaction, its message read back), merged field by field.
@@ -352,9 +355,10 @@ export function mergeOpenCodeUsageRecords(
 /**
  * Sum one message's merged records. Cache writes count as input and
  * reasoning as output, matching the session totals. The issues name a
- * missing token counter object, a missing required counter, and every field
- * still refused; a message is recorded only when there are none. A record
- * without token counters keeps the cost it carries.
+ * missing token counter object, a missing required field (input, output or
+ * cost: an absent cost is unpriced, never a free $0), and every field still
+ * refused; a message is recorded only when there are none. A record without
+ * token counters keeps the cost it carries.
  */
 export function summarizeOpenCodeUsageRecord(record: OpenCodeUsageRecord): OpenCodeStepUsageReading {
   const issues: string[] = [];
@@ -363,7 +367,7 @@ export function summarizeOpenCodeUsageRecord(record: OpenCodeUsageRecord): OpenC
   for (const name of USAGE_RECORD_FIELDS) {
     const refused = record.refused[name];
     if (refused) issues.push(refused);
-    else if (record.tokens && (name === "tokens.input" || name === "tokens.output") && record.values[name] === undefined) {
+    else if (record.tokens && REQUIRED_USAGE_RECORD_FIELDS.has(name) && record.values[name] === undefined) {
       issues.push(`${record.label}: ${name} missing`);
     }
   }

@@ -390,7 +390,7 @@ describe("readOpenCodeUsageRecord / summarizeOpenCodeUsageRecord", () => {
   });
 
   it("refuses a malformed tokens.cache instead of reading it as zero cache", () => {
-    expect(readStep({ tokens: { input: 5, output: 2, cache: 7 } }, "step_finish #4").issues).toEqual([
+    expect(readStep({ tokens: { input: 5, output: 2, cache: 7 }, cost: 0.01 }, "step_finish #4").issues).toEqual([
       "step_finish #4: tokens.cache refused (7)",
     ]);
   });
