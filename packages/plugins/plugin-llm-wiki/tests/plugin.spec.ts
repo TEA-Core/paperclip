@@ -4116,11 +4116,11 @@ Duplicate headings receive stable suffixes.
         let baseline = 0;
         for (const metadata of revisions) {
           baseline = Math.max(baseline, metadata.contentBytes as number);
-          if (metadata.shrinkOverride || metadata.writer === "board_ui" || metadata.writer === "plugin_internal") break;
+          if (metadata.shrinkOverride || metadata.writer === "board_ui") break;
         }
         return [{ baseline_bytes: String(baseline) }] as T[];
       };
-      return setup;
+      return { ...setup, revisions };
     }
 
     it("refuses sequential shrinks that are each under the per-write limit, until allowShrink resets the window", async () => {
@@ -4135,6 +4135,23 @@ Duplicate headings receive stable suffixes.
       await expect(write("a".repeat(7200), true)).resolves.toBeTruthy();
       // The deliberate override resets the baseline: 4000 is 55% of 7200 (but 20% of 20000).
       await expect(write("a".repeat(4000))).resolves.toBeTruthy();
+    });
+
+    it("refuses stepwise agent shrinks down to 35% without the override, even across an automated plugin write", async () => {
+      const path = "wiki/concepts/stepwise.md";
+      const { harness, files, revisions } = await setupWindowedFiles(path, "a".repeat(20_000));
+      const write = (contents: string, allowShrink?: boolean) =>
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents, allowShrink });
+
+      await write("a".repeat(13_000)); // 65% of the original: allowed
+      // An automated plugin_internal write (e.g. a distillation append) does not reset the window.
+      files.set(path, "a".repeat(13_100));
+      revisions.unshift({ contentBytes: 13_100, writer: "plugin_internal" });
+      // 7000 is 53% of the current page but 35% of the 20000-byte page from earlier in the window.
+      await expect(write("a".repeat(7000))).rejects.toThrow(/20000 bytes within the last 24h/);
+      expect(files.get(path)).toBe("a".repeat(13_100));
+      await expect(write("a".repeat(7000), true)).resolves.toBeTruthy();
+      expect(files.get(path)).toBe("a".repeat(7000));
     });
 
     it("never refuses a growing write, and a deliberate non-agent shrink resets the window", async () => {
