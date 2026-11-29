@@ -1402,7 +1402,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       // down keeps this real probe within its owning run, never ahead of close.
       const observedAt = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString();
       const probeEvidence = "record-only probe `node -e \"" + script + "\" '" + JSON.stringify(revisedBody) +
-        "'` target document:" + revised!.id + ` observed ${observedAt} result: pass reviewed document contains the requested revision`;
+        "'` target document:" + revised!.id + ` observed ${observedAt} result: pass exit 0 reviewed document contains the requested revision`;
       const approved = await request(app).patch(`/api/issues/${fixture.identifier}`).send({
         status: "done", doneTier: { tier: "tier2", probeEvidence },
       });
