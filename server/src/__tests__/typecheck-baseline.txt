@@ -28,7 +28,6 @@ server/src/__tests__/access-service.test.ts(492,7): TS2769
 server/src/__tests__/access-service.test.ts(582,7): TS2769
 server/src/__tests__/access-service.test.ts(679,7): TS2769
 server/src/__tests__/access-service.test.ts(741,7): TS2769
-server/src/__tests__/activity-log-best-effort-transaction.test.ts(35,79): TS2339
 server/src/__tests__/activity-log-responsible-user.test.ts(107,8): TS2769
 server/src/__tests__/activity-log-responsible-user.test.ts(121,8): TS2769
 server/src/__tests__/activity-log-responsible-user.test.ts(134,8): TS2769
@@ -701,7 +700,6 @@ server/src/__tests__/issue-comment-reopen-routes.test.ts(966,45): TS2493
 server/src/__tests__/issue-comment-reopen-routes.test.ts(966,49): TS2339
 server/src/__tests__/issue-comment-reopen-routes.test.ts(991,45): TS2493
 server/src/__tests__/issue-comment-reopen-routes.test.ts(991,49): TS2339
-server/src/__tests__/issue-document-read-consistency-routes.test.ts(19,79): TS2339
 server/src/__tests__/issue-execution-policy-routes.test.ts(1301,44): TS2493
 server/src/__tests__/issue-execution-policy-routes.test.ts(1321,7): TS2322
 server/src/__tests__/issue-execution-policy-routes.test.ts(1451,7): TS2322
