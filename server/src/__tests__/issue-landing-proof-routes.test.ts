@@ -87,7 +87,7 @@ interface FakePr {
   state: "open" | "closed";
   merged: boolean;
   merge_commit_sha: string | null;
-  head: { sha: string; ref: string; repo: { full_name: string } };
+  head: { sha: string; ref: string; repo: { full_name: string } | null };
   base: { ref: string; repo: { id: number; node_id: string; full_name: string } };
   draft: boolean;
 }
@@ -208,6 +208,10 @@ function resetGitHub() {
   // A merged PR whose head branch lives in a fork, on the card's base branch.
   github.prs.set(510, pr({
     head: { sha: HEAD_OF_MERGED, ref: "fork-branch", repo: { full_name: "someone-else/paperclip" } },
+  }));
+  // A merged PR whose head repository is gone (a deleted fork): GitHub reports head.repo as null.
+  github.prs.set(512, pr({
+    head: { sha: HEAD_OF_MERGED, ref: "deleted-fork-branch", repo: null },
   }));
   // A merged PR whose live base branch is not the card's configured base branch.
   github.prs.set(511, pr({ base: { ref: "release/1.0", repo: { id: REPO_ID, node_id: `R_${REPO_ID}`, full_name: `${OWNER}/${REPO}` } } }));
@@ -728,6 +732,7 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
 
   it.each([
     ["a pull request whose head branch is in a fork", 510, "landing_proof_repo_identity_mismatch"],
+    ["a pull request whose head repository is gone (a deleted fork)", 512, "landing_proof_repo_identity_mismatch"],
     ["a pull request whose live base branch is not the card's base branch", 511, "landing_proof_not_on_base"],
   ] as const)("refuses %s and records nothing", async (_label, pullRequestNumber, code) => {
     const { issueId } = await seedStuckCard({ boardLinkedPr: pullRequestNumber });

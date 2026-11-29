@@ -69,7 +69,7 @@ Every other case refuses as before. An open PR that resolves takes the ordinary 
 
 - `merged_first_pr_not_merged`: the PR is still open or was closed without merging.
 - `merged_first_wrong_repository`: the work product or the live PR names another repository.
-- `merged_first_fork_head`: the head is in a fork.
+- `merged_first_fork_head`: the head is in a fork, or has no readable head repository (a deleted fork). The board landing proof refuses the same heads with `landing_proof_repo_identity_mismatch`.
 - `merged_first_wrong_base`: the PR merged into another base branch.
 - `merged_first_reviewed_head_unrecorded`: the card has no recorded `approvalStatus.approvedHeadSha`, or that head has no readable `approvedAt`. The remedy names the missing record and points to an accepted `doneTransitionOverride` with disposition `merged-elsewhere`.
 - `merged_first_reviewed_head_after_merge`: the reviewed head was recorded in a later second than the primary pull request merged.

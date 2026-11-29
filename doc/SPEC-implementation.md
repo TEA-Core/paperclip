@@ -335,7 +335,7 @@ stage (a card completed before rounds were recorded), the proof is refused 409
 `landing_proof_not_applicable` (fail closed, no guess); the board then closes the
 card through its own board route. An unbound, legacy, old-head or old-round decision does not qualify.
 The pull request must have been opened from the card's own repository, not a
-fork, and its live base branch must be the card's control-plane base branch
+fork or a head with no readable repository (a deleted fork), and its live base branch must be the card's control-plane base branch
 (`landing_proof_repo_identity_mismatch`, `landing_proof_not_on_base`). It records no
 `deliveryIdentity`. For such a card a board actor may call
 `POST /api/issues/:id/landing-proof` with one merged pull request in the card's
