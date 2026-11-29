@@ -29612,7 +29612,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             await lockPublicationEndpointThenConversation(
               tx,
               publication,
-              "key share",
+              taskControlCompletesConversation(publication)
+                ? "update"
+                : "key share",
             );
             await tx
               .update(chatEndpoints)
@@ -29916,6 +29918,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               );
           }
           if (resolution === "mark_delivered") {
+            await tx
+              .update(chatEndpoints)
+              .set({ lastEventAt: now, updatedAt: now })
+              .where(eq(chatEndpoints.id, endpointId));
             if (payload.completeConversationId) {
               await tx
                 .update(chatConversations)
@@ -29927,10 +29933,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   ),
                 );
             }
-            await tx
-              .update(chatEndpoints)
-              .set({ lastEventAt: now, updatedAt: now })
-              .where(eq(chatEndpoints.id, endpointId));
           }
           // Fold 2c / SUP-9856: in-transaction audit shares the mutation's fate.
           await logActivityInTransaction(tx as unknown as Db, {
@@ -37769,7 +37771,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 await lockPublicationEndpointThenConversation(
                   tx,
                   publication,
-                  "key share",
+                  taskControlCompletesConversation(publication)
+                    ? "update"
+                    : "key share",
                 );
                 if (telegramDraft) {
                   const completedDraft = await tx
