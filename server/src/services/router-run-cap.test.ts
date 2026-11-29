@@ -491,20 +491,24 @@ describe("router run cap gate running-count timeout", () => {
 
   it("a count that started earlier and settles later never replaces a newer settled count", async () => {
     const h = harness({ mode: "enforce", cap: 1, running: 1, countTimeoutMs: 50 });
-    await h.gate.pollOnce();
+    // The poll's count starts first and stalls, so it can only settle after a
+    // newer count has. A comparator that lets it replace the newer result, or
+    // blocks the newer result, flips the final decision.
     let finishOlderCount!: (running: number) => void;
     h.countGatedRunning.mockImplementationOnce(() => new Promise<number>((resolve) => {
       finishOlderCount = resolve;
     }));
     vi.useFakeTimers();
-    const first = h.gate.admit({ agentId: "a", companyId: "c", requested: 1 });
+    const polled = h.gate.pollOnce();
     await vi.advanceTimersByTimeAsync(50);
-    await expect(first).resolves.toMatchObject({ granted: 0 });
-    // The older count is abandoned; a newer count sees the running run.
+    await polled;
+    await expect(h.gate.admit({ agentId: "a", companyId: "c", requested: 1 })).resolves.toMatchObject({ granted: 0 });
+    // The older count is abandoned; a newer count settles first and sees the running run.
     h.advance(50 * ROUTER_RUN_CAP_STALLED_COUNT_EXPIRY_TIMEOUTS);
     expect((await h.gate.admit({ agentId: "b", companyId: "c", requested: 1 })).granted).toBe(0);
 
     vi.useRealTimers();
+    // The older-started count settles last, with a value that would open the slot.
     finishOlderCount(0);
     await flushMicrotasks();
     h.countGatedRunning.mockImplementation(never);
