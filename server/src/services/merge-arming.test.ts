@@ -3184,6 +3184,45 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
         expect(foreignProbes).toEqual([]);
       });
 
+      it("keeps the no-pr verdict when the merged mentioned carrier has the same repository name under another organization", async () => {
+        const issueId = await insertIssue();
+        const FOREIGN_ORG = "Other-Org";
+        await insertMention(issueId, { owner: FOREIGN_ORG, repo: REPO, number: 525, state: "closed", headRefName: "foreign-note" });
+        installRoutes([
+          { url: OPEN_PRS_LIST_URL, body: [] },
+          { url: `https://api.github.com/repos/${FOREIGN_ORG}/${REPO}/pulls?state=open&per_page=100`, body: [] },
+          {
+            url: `https://api.github.com/repos/${FOREIGN_ORG}/${REPO}/pulls/525`,
+            body: mergedMentionBody({
+              head: { ref: "foreign-note", sha: APPROVED_HEAD, repo: { full_name: `${FOREIGN_ORG}/${REPO}` } },
+            }),
+          },
+          { url: BRANCH_REF_URL, body: { object: { sha: BRANCH_HEAD } } },
+        ]);
+
+        const result = await preflightFinalDelivery(db, companyId, issueId, "SUP-42");
+
+        expect(result.kind).toBe("unresolvable");
+        if (result.kind === "unresolvable") {
+          expect(result.reason).toBe("no-pr: no open linked PR resolvable at decision time");
+        }
+      });
+
+      it("treats a mixed-case repository name in the mention as the card's own repository", async () => {
+        const issueId = await insertIssue();
+        await insertMention(issueId, { repo: REPO.toUpperCase(), state: "closed" });
+        installRoutes(
+          mergedCarrierRoutes().map((route) => ({
+            ...route,
+            url: new RegExp(`^${route.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"),
+          })),
+        );
+
+        const result = await preflightFinalDelivery(db, companyId, issueId, "SUP-42");
+
+        expect(result.kind).toBe("resolved");
+      });
+
       it("still refuses ambiguously when a foreign merged mention sits beside a same-repository merged mention", async () => {
         const issueId = await insertIssue();
         await insertMention(issueId, { number: 42, state: "closed" });
