@@ -210,7 +210,7 @@ describe("countIssueAttributableCommits (repository_delivery ahead-of-base signa
     });
   });
 
-  it("rejects a bare number or prefixed id after a hyphen or underscore and accepts a prefixed id after #, . or / (SUP-25717)", async () => {
+  it("counts a prefixed id only as free text or as the card URL's final segment, never inside a URL query or fragment (SUP-25717)", async () => {
     const repo = plainRepo("repo");
     git(repo, "branch", "base");
     for (const [file, message] of [
@@ -224,13 +224,19 @@ describe("countIssueAttributableCommits (repository_delivery ahead-of-base signa
       ["i.txt", "bump XSUP-25491"],
       ["j.txt", "rename 1SUP-25491"],
       ["k.txt", "ports TSP-SUP-25491"],
+      ["l.txt", "login https://x.test/login?return=SUP-25491"],
+      ["m.txt", "see https://x.test/page#anchor-SUP-25491"],
+      ["n.txt", "see https://x.test/?a=1&x=SUP-25491"],
+      ["o.txt", "card http://paperclip.internal:3101/SUP/issues/SUP-25491#comment-1"],
+      ["p.txt", "fix(SUP-25491): usage"],
+      ["q.txt", "[SUP-25491] usage"],
     ]) {
       writeFileSync(path.join(repo, file), `${message}\n`);
       git(repo, "add", file);
       git(repo, "commit", "-qm", message);
     }
     expect(await countIssueAttributableCommits(repo, "base", "SUP-25491")).toEqual({
-      aheadCount: 10,
+      aheadCount: 16,
       attributableCount: 4,
     });
   });

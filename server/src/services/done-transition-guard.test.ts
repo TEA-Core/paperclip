@@ -4496,6 +4496,9 @@ describe("evaluateDoneTransitionGuard", () => {
         if (url.includes("/search/issues")) {
           return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: 200 });
         }
+        if (/\/repos\/[^/]+\/[^/]+$/.test(url)) {
+          return new Response(JSON.stringify({ default_branch: "fold/tea-patches-v2026.722.0" }), { status: 200 });
+        }
         if (url.includes("/pulls?")) {
           return new Response(JSON.stringify([]), { status: 200 });
         }
@@ -4733,6 +4736,9 @@ describe("evaluateDoneTransitionGuard", () => {
             items: [{ number: 7, title: "Land SUP-12345", body: null }, { number: 8, title: "Follow-up", body: "Refs SUP-12345" }],
           }), { status: 200 });
         }
+        if (/\/repos\/[^/]+\/[^/]+$/.test(url)) {
+          return new Response(JSON.stringify({ default_branch: "fold/tea-patches-v2026.722.0" }), { status: 200 });
+        }
         if (/\/pulls\/[78]$/.test(url)) {
           return new Response(JSON.stringify({ merged: true, base: { ref: "fold/tea-patches-v2026.722.0" } }), { status: 200 });
         }
@@ -4753,16 +4759,23 @@ describe("evaluateDoneTransitionGuard", () => {
       const defaultBranch = "fold/tea-patches-v2026.722.0";
       const mergedPull = { number: 1316, merged: true, merged_at: "2026-11-29T11:56:17Z", base: { ref: defaultBranch } };
       // Every merged-PR search hit resolves to a PR merged into `prBase` (the
-      // default branch unless a test says otherwise).
+      // default branch unless a test says otherwise). The repository endpoint
+      // reports `liveDefault` as the live default branch; null makes it fail.
       const routes = (
         pulls: unknown[],
         search: (url: string) => unknown = () => ({ total_count: 0, items: [] }),
         prBase = defaultBranch,
+        liveDefault: string | null = defaultBranch,
       ) =>
         ghFetchMock.mockImplementation(async (url: string) => {
           if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
           if (url.includes("/pulls?")) return new Response(JSON.stringify(pulls), { status: 200 });
           if (url.includes("/search/issues")) return new Response(JSON.stringify(search(url)), { status: 200 });
+          if (/\/repos\/[^/]+\/[^/]+$/.test(url)) {
+            return liveDefault === null
+              ? new Response("upstream error", { status: 502 })
+              : new Response(JSON.stringify({ default_branch: liveDefault }), { status: 200 });
+          }
           const detail = /\/pulls\/(\d+)$/.exec(url);
           if (detail) {
             return new Response(JSON.stringify({ number: Number(detail[1]), merged: true, base: { ref: prBase } }), { status: 200 });
@@ -4829,6 +4842,9 @@ describe("evaluateDoneTransitionGuard", () => {
         ghFetchMock.mockImplementation(async (url: string) => {
           if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
           if (url.includes("/search/issues")) return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: 200 });
+          if (/\/repos\/[^/]+\/[^/]+$/.test(url)) {
+            return new Response(JSON.stringify({ default_branch: "fold/tea-patches-v2026.722.0" }), { status: 200 });
+          }
           return new Response("upstream error", { status: 502 });
         });
         const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
@@ -4890,7 +4906,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ["125491", "SUP-25491", false],
         ["SUP-42", "SUP-42", true],
         ["fix sup42", "SUP-42", true],
-        ["fm/sup42-fix", "SUP-42", true],
+        ["fm/sup42-fix", "SUP-42", false],
         ["v1.42", "SUP-42", false],
         ["node 22.42", "SUP-42", false],
         ["fix/issue-42", "SUP-42", false],
@@ -4899,12 +4915,12 @@ describe("evaluateDoneTransitionGuard", () => {
         ["fm/2026-25491-x", "SUP-25491", false],
         ["build_25491", "SUP-25491", false],
         ["--25491", "SUP-25491", false],
-        ["#SUP-25491", "SUP-25491", true],
-        [".SUP-25491", "SUP-25491", true],
-        ["x.SUP-25491", "SUP-25491", true],
-        ["see /issues/SUP-25491", "SUP-25491", true],
+        ["#SUP-25491", "SUP-25491", false],
+        [".SUP-25491", "SUP-25491", false],
+        ["x.SUP-25491", "SUP-25491", false],
+        ["see /issues/SUP-25491", "SUP-25491", false],
         ["http://paperclip.internal:3101/SUP/issues/SUP-25491", "SUP-25491", true],
-        ["tsp/SUP-25491-root-cause", "SUP-25491", true],
+        ["tsp/SUP-25491-root-cause", "SUP-25491", false],
         ["XSUP-25491", "SUP-25491", false],
         ["1SUP-25491", "SUP-25491", false],
         ["build_SUP-25491", "SUP-25491", false],
@@ -4912,6 +4928,23 @@ describe("evaluateDoneTransitionGuard", () => {
         ["(SUP-25491)", "SUP-25491", true],
         ["Refs: SUP-25491", "SUP-25491", true],
         ["paperclip-sup_25491", "SUP-25491", false],
+        ["[SUP-25491] usage", "SUP-25491", true],
+        ["fix(SUP-25491): usage", "SUP-25491", true],
+        ["first line\nSUP-25491", "SUP-25491", true],
+        ["Card: <http://paperclip.internal:3101/SUP/issues/SUP-25491>", "SUP-25491", true],
+        ["[card](http://paperclip.internal:3101/SUP/issues/SUP-25491)", "SUP-25491", true],
+        ["see http://paperclip.internal:3101/SUP/issues/SUP-25491.", "SUP-25491", true],
+        ["http://paperclip.internal:3101/SUP/issues/SUP-25491, done", "SUP-25491", true],
+        ["https://x.test/login?return=SUP-25491", "SUP-25491", false],
+        ["https://x.test/page#anchor-SUP-25491", "SUP-25491", false],
+        ["https://x.test/?a=1&x=SUP-25491", "SUP-25491", false],
+        ["https://x.test/?return=(SUP-25491)", "SUP-25491", false],
+        ["https://x.test/?return=/SUP/issues/SUP-25491", "SUP-25491", false],
+        ["https://x.test/?x=sup25491", "SUP-25491", false],
+        ["https://x.test/?id=25491", "SUP-25491", false],
+        ["http://paperclip.internal:3101/SUP/issues/SUP-25491#comment-1", "SUP-25491", false],
+        ["http://paperclip.internal:3101/SUP/issues/SUP-25491?tab=x", "SUP-25491", false],
+        ["http://paperclip.internal:3101/SUP/issues/SUP-25491/documents", "SUP-25491", false],
       ])("textReferencesIssueIdentifier(%j, %s) is %s", (text, identifier, expected) => {
         expect(textReferencesIssueIdentifier(text, identifier)).toBe(expected);
       });
@@ -5063,6 +5096,70 @@ describe("evaluateDoneTransitionGuard", () => {
         expect(result.allowed).toBe(true);
         expect(result.skipReason).toContain(`linked_merged_prs=${count}`);
         expect((result.skipReason ?? "").includes("attribution_pending:linked_merged_prs:1")).toBe(count === 1);
+      });
+
+      it("still refuses a dirty worktree whose only merged-PR hits name the card inside a URL query or fragment", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", " M server/src/x.ts");
+        routes([], () => ({
+          total_count: 3,
+          items: [
+            { number: 7, title: "Login fix", body: "see https://x.test/login?return=SUP-12345" },
+            { number: 8, title: "Docs", body: "https://x.test/page#anchor-SUP-12345" },
+            { number: 9, title: "Tracking", body: "https://x.test/?a=1&x=SUP-12345" },
+          ],
+        }));
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
+        expect(ghFetchMock.mock.calls.some(([url]) => /\/pulls\/\d+$/.test(String(url)))).toBe(false);
+      });
+
+      it("does not count a merged PR into the stored base when the live default branch differs", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", " M server/src/x.ts");
+        routes([], () => ({ total_count: 1, items: [{ number: 7, title: "Land SUP-12345", body: null }] }), defaultBranch, "main");
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
+      });
+
+      it("does not count a merged PR naming the card when the live default branch cannot be read", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+        mockGitProbe("5", "0", " M server/src/x.ts");
+        routes([], () => ({ total_count: 1, items: [{ number: 7, title: "Land SUP-12345", body: null }] }), defaultBranch, null);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("uncommitted work");
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
+      });
+
+      it("does not count a linked or branch PR into the stored base when the live default branch differs", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: "fm/paperclip-per-run-usage" })] });
+        mockGitProbe("5", "0", "");
+        routes([mergedPull], undefined, defaultBranch, "main");
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([{
+          id: "pr-1316", owner: "TEA-Core", repo: "paperclip", number: 1316, nodeId: null,
+          headRefName: "fm/paperclip-per-run-usage", displayName: "TEA-Core/paperclip#1316", cachedState: "closed",
+          lastErrorCode: null, draft: false, merged: true, baseRefName: defaultBranch,
+        }]);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.skipReason).not.toContain("attribution_pending");
+        expect(result.skipReason).toContain("linked_merged_prs=0");
+        expect(result.skipReason).toContain("branch_merged_pr=0");
+      });
+
+      it("does not conclude no repo deliverable is owed when the live default branch cannot be read", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: "fm/paperclip-per-run-usage" })] });
+        mockGitProbe("5", "0", "");
+        routes([mergedPull], undefined, defaultBranch, null);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.skipped).toBe(true);
+        expect(result.skipReason).not.toContain("no_repo_deliverable_clean_worktree");
+        expect(result.skipReason).not.toContain("attribution_pending");
+        expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:default_branch");
+        expect(result.skipReason).toContain("linked_merged_prs=unmeasured");
       });
     });
 
@@ -5522,6 +5619,9 @@ describe("evaluateDoneTransitionGuard", () => {
             items: [{ number: 7, title: "Land SUP-12345", body: null }, { number: 8, title: "Follow-up", body: "Refs SUP-12345" }],
           }), { status: 200 });
         }
+        if (/\/repos\/[^/]+\/[^/]+$/.test(url)) {
+          return new Response(JSON.stringify({ default_branch: "fold/tea-patches-v2026.722.0" }), { status: 200 });
+        }
         if (/\/pulls\/[78]$/.test(url)) {
           return new Response(JSON.stringify({ merged: true, base: { ref: "fold/tea-patches-v2026.722.0" } }), { status: 200 });
         }
@@ -5643,6 +5743,9 @@ describe("evaluateDoneTransitionGuard", () => {
             total_count: 1,
             items: [{ number: 7, title: "Land SUP-12345", body: null }],
           }), { status: 200 });
+        }
+        if (/\/repos\/[^/]+\/[^/]+$/.test(url)) {
+          return new Response(JSON.stringify({ default_branch: "fold/tea-patches-v2026.722.0" }), { status: 200 });
         }
         if (/\/pulls\/7$/.test(url)) {
           return new Response(JSON.stringify({ merged: true, base: { ref: "fold/tea-patches-v2026.722.0" } }), { status: 200 });

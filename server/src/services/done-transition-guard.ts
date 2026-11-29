@@ -946,17 +946,28 @@ const BARE_ISSUE_NUMBER_MIN_DIGITS = 4;
 
 /**
  * SUP-25717: card-id attribution normalizes the identifier form. For `SUP-25491`
- * the forms `SUP-25491`, `sup-25491`, `sup25491` and `sup_25491` name the card
- * when no letter, digit, `_` or `-` comes before them, so `(SUP-25491)`,
- * `#SUP-25491`, `.SUP-25491` and the card URL `/SUP/issues/SUP-25491` match
- * while `XSUP-25491`, `1SUP-25491` and `TSP-SUP-25491` do not. In a branch name
- * `-` separates slug words, so `fm/paperclip-sup25491-x` names the card there.
- * The bare `25491` names it only when the number has at
- * least four digits and no letter, digit, `#`, `.`, `/`, `-` or `_` comes before
- * it, so `TSP-25491`, `fix/issue-25491`, `2026-25491-11`, `v2.25491` and
- * `/pull/25491/` do not match. No form may be followed by a letter or digit
- * (`SUP-254910`, `SUP-25491x`). An identifier outside the PREFIX-NUMBER shape
- * keeps the case-insensitive substring match.
+ * the forms `SUP-25491`, `sup-25491`, `sup25491`, `sup_25491` and, when the
+ * number has at least four digits, the bare `25491` name the card. No form may
+ * be followed by a letter or digit (`SUP-254910`, `SUP-25491x`).
+ *
+ * Text (PR titles and bodies, commit messages) names the card only as free
+ * text or through the card URL, never inside another token, URL query or
+ * fragment:
+ * - free text: the id starts a whitespace-separated token, optionally behind up
+ *   to two opening marks (`(`, `[`, `"`, `'`, a backtick, `*`), or follows an
+ *   opening bracket in a token holding no `?`, `#`, `&`, `=` or `/`, so
+ *   `SUP-25491`, `(SUP-25491)`, `[SUP-25491]` and `fix(SUP-25491):` match while
+ *   `TSP-SUP-25491`, `#SUP-25491`, `x.SUP-25491`, `?return=SUP-25491` and
+ *   `?return=(SUP-25491)` do not;
+ * - the card URL: `SUP-25491` as the whole final path segment of
+ *   `.../SUP/issues/SUP-25491` in a token with no `?` or `#` before it, followed
+ *   by the end, whitespace, `)`, `]`, `>`, `,` or a closing `.`.
+ *
+ * A branch name keeps its own boundaries: `-` separates slug words and `/` path
+ * segments, so `fm/paperclip-sup25491-x` and `tsp/SUP-25491-x` name the card,
+ * while the bare number still needs no letter, digit, `#`, `.`, `/`, `-` or `_`
+ * before it (`fm/tsp-25491-x`, `fm/2026-25491-x`). An identifier outside the
+ * PREFIX-NUMBER shape keeps the case-insensitive substring match.
  */
 export function textReferencesIssueIdentifier(
   text: string,
@@ -966,24 +977,28 @@ export function textReferencesIssueIdentifier(
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   if (!form) return text.toLowerCase().includes(identifier.toLowerCase());
   const [, prefix, number] = form as unknown as [string, string, string];
-  const bare = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `|(?<![a-z0-9#./_-])${number}` : "";
-  const prefixedBefore = source === "branch" ? "a-z0-9_" : "a-z0-9_-";
-  return new RegExp(`(?:(?<![${prefixedBefore}])${prefix}[-_]?${number}${bare})(?![a-z0-9])`, "i").test(text);
+  const prefixed = `${prefix}[-_]?${number}`;
+  const barePermitted = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS;
+  if (source === "branch") {
+    const bare = barePermitted ? `|(?<![a-z0-9#./_-])${number}` : "";
+    return new RegExp(`(?:(?<![a-z0-9_])${prefixed}${bare})(?![a-z0-9])`, "i").test(text);
+  }
+  const freeText =
+    String.raw`(?<=(?:^|\s)(?:[^\s?#&=/]*[(\[])?[(\["'` + "`" + String.raw`*]{0,2})` +
+    `(?:${prefixed}${barePermitted ? `|${number}` : ""})(?![a-z0-9])`;
+  const cardUrl = String.raw`(?<=(?:^|\s)[^\s?#]*)/${prefix}/issues/${prefix}-${number}(?=$|[\s)\]>,]|\.(?:$|\s))`;
+  return new RegExp(`${freeText}|${cardUrl}`, "i").test(text);
 }
 
-/** The `textReferencesIssueIdentifier` text forms as `git rev-list` commit-message grep arguments. */
+/** The text-mode `textReferencesIssueIdentifier` forms as `git rev-list` commit-message grep arguments. */
 function issueIdentifierCommitGrepArgs(identifier: string): string[] {
   const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
   if (!form) return ["--fixed-strings", "--grep", identifier];
   const [, prefix, number] = form as unknown as [string, string, string];
-  const prefixed = `(^|[^A-Za-z0-9_-])${prefix}[-_]?${number}([^A-Za-z0-9]|$)`;
-  const bare = `(^|[^A-Za-z0-9#./_-])${number}([^A-Za-z0-9]|$)`;
-  return [
-    "--extended-regexp",
-    "--regexp-ignore-case",
-    "--grep",
-    number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `${prefixed}|${bare}` : prefixed,
-  ];
+  const forms = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `${prefix}[-_]?${number}|${number}` : `${prefix}[-_]?${number}`;
+  const freeText = `(^|[[:space:]])([^[:space:]?#&=/]*[([])?[(["'\`*]{0,2}(${forms})([^A-Za-z0-9]|$)`;
+  const cardUrl = `(^|[[:space:]])[^[:space:]?#]*/${prefix}/issues/${prefix}-${number}([]),>[:space:]]|\\.([[:space:]]|$)|$)`;
+  return ["--extended-regexp", "--regexp-ignore-case", "--grep", `${freeText}|${cardUrl}`];
 }
 
 /**
@@ -1089,20 +1104,21 @@ function legacyProbeUnverifiedRefusal(
 
 /**
  * Whether a merged PR in the repo references the issue identifier in any
- * normalized id form (SUP-25717) and merged into the default branch: returns 1
- * at the first such PR and 0 when none exists, so a card named in many PRs
- * costs one detail fetch, not one per PR.
+ * normalized id form (SUP-25717) and merged into the repository's live default
+ * branch: returns 1 at the first such PR and 0 when none exists, so a card named
+ * in many PRs costs one detail fetch, not one per PR.
  *
  * This is the carrier-delivery discriminator: work is routinely landed on a shared
  * carrier branch (or a differently-named head) while the issue's own execution
  * branch is never pushed, so the compare call 404s even though the deliverable is
  * merged and live. A merged PR naming the identifier is positive evidence the work
  * landed, and must not be blocked. A PR merged only into another branch (a
- * release or stacked branch) did not land and never counts.
+ * release or stacked branch, or a stored base that is no longer the default
+ * branch) did not land and never counts.
  *
- * Returns null when the probe could not be measured (no default ref, non-OK
- * response, malformed body, transport failure) so callers fail open rather than
- * blocking on an unmeasured signal.
+ * Returns null when the probe could not be measured (non-OK response, malformed
+ * body, transport failure, or a hit whose live default branch cannot be read) so
+ * no PR is counted on an unmeasured signal; callers decide how to fail.
  */
 async function githubMergedPrCountForIdentifier(
   hostname: string,
@@ -1110,11 +1126,10 @@ async function githubMergedPrCountForIdentifier(
   repo: string,
   identifier: string,
   token: string,
-  expectedHead?: string | null,
-  defaultRef?: string | null,
+  expectedHead: string | null | undefined,
+  liveDefaultBranch: () => Promise<string | null>,
 ): Promise<number | null> {
-  if (!defaultRef || (expectedHead !== undefined && !expectedHead)) return null;
-  const defaultBranch = defaultRef.replace(/^origin\//, "");
+  if (expectedHead !== undefined && !expectedHead) return null;
   const apiBase = gitHubApiBase(hostname);
   const headers: Record<string, string> = {
     accept: "application/vnd.github+json",
@@ -1144,6 +1159,8 @@ async function githubMergedPrCountForIdentifier(
         if (!response.ok) return null;
         const pr = await response.json();
         signal.throwIfAborted();
+        const defaultBranch = await liveDefaultBranch();
+        if (!defaultBranch) return null;
         if (!pr?.merged || pr.base?.ref !== defaultBranch) continue;
         if (expectedHead === undefined) return 1;
         if (!pr.head?.sha) continue;
@@ -4697,6 +4714,21 @@ async function readGitHubDefaultBranch(
   }
 }
 
+/**
+ * SUP-25717: one live default-branch read per guard evaluation, shared by every
+ * merged-PR count. A merged PR counts only against the branch GitHub reports
+ * now, never against the workspace's stored base ref, which can be stale.
+ */
+function liveDefaultBranchReader(
+  hostname: string,
+  owner: string,
+  repo: string,
+  token: string,
+): () => Promise<string | null> {
+  let read: Promise<string | null> | undefined;
+  return () => (read ??= readGitHubDefaultBranch(hostname, owner, repo, token));
+}
+
 /** The full proof: the database record, then the hardened probe against the remote base. */
 async function verifyNoRepositoryLanding(
   db: Db,
@@ -7555,6 +7587,7 @@ async function evaluateDoneTransitionGuardCore(
       "token_missing",
     );
   }
+  const liveDefaultBranch = liveDefaultBranchReader(parsed.hostname, parsed.owner, parsed.repo, token);
 
   let aheadBy: number | null;
   try {
@@ -7662,7 +7695,7 @@ async function evaluateDoneTransitionGuardCore(
               issue.identifier,
               token,
               landingDebtOwed ? deliveryHead?.head ?? null : undefined,
-              ctx.defaultRef,
+              liveDefaultBranch,
             )
           : null;
         if (mergedPrCount !== null && mergedPrCount > 0) {
@@ -7895,7 +7928,7 @@ async function evaluateDoneTransitionGuardCore(
       identifier,
       token,
       landingDebtOwed ? deliveryHead?.head ?? null : undefined,
-      ctx.defaultRef,
+      liveDefaultBranch,
     );
 
     if (mergedPrCount !== null && mergedPrCount > 0) {
@@ -8053,17 +8086,22 @@ async function evaluateDoneTransitionGuardCore(
       // concluding that nothing is owed, consult the registered work products,
       // the linked merged PRs and the merged PRs from this branch, and name
       // every source in the note. A PR counts only when it merged into the
-      // default branch.
-      const defaultBranch = ctx.defaultRef.replace(/^origin\//, "");
-      const linkedMergedPrs = resolvedPrs.filter((pr) => pr.merged === true && pr.baseRefName === defaultBranch).length;
+      // live default branch; when that cannot be read, neither PR source is
+      // measured and the close never reaches the no-repo-deliverable case.
+      const defaultBranch = await liveDefaultBranch();
+      const linkedMergedPrs = defaultBranch === null
+        ? null
+        : resolvedPrs.filter((pr) => pr.merged === true && pr.baseRefName === defaultBranch).length;
       const workProducts = await countDeliveringPullRequestWorkProducts(db, issue);
       let branchProbe: BranchMergedPrProbe | null = null;
-      try {
-        branchProbe = await githubBranchHasMergedPr(parsed.hostname, parsed.owner, parsed.repo, branch, token, undefined, ctx.defaultRef);
-      } catch { /* An unmeasured probe is not evidence that nothing merged. */ }
+      if (defaultBranch !== null) {
+        try {
+          branchProbe = await githubBranchHasMergedPr(parsed.hostname, parsed.owner, parsed.repo, branch, token, undefined, defaultBranch);
+        } catch { /* An unmeasured probe is not evidence that nothing merged. */ }
+      }
       const sourcesToken =
         `attribution_sources:branch_name=0,commit_messages=${attributableCount},merged_pr_text=${mergedPrCount},` +
-        `linked_merged_prs=${linkedMergedPrs},pr_work_products=${workProducts ?? "unmeasured"},` +
+        `linked_merged_prs=${linkedMergedPrs ?? "unmeasured"},pr_work_products=${workProducts ?? "unmeasured"},` +
         `branch_merged_pr=${branchProbe === null ? "unmeasured" : branchProbe.hasMergedPr ? 1 : 0}`;
       const sourcesText =
         "Attribution sources consulted: branch name, commit messages and merged-PR titles/bodies " +
@@ -8077,7 +8115,7 @@ async function evaluateDoneTransitionGuardCore(
         pendingTokens.push(`branch_merged_pr:${branchPr}`);
         pendingText.push(`merged PR ${branchPr} from branch ${branch}`);
       }
-      if (linkedMergedPrs > 0) {
+      if (linkedMergedPrs !== null && linkedMergedPrs > 0) {
         pendingTokens.push(`linked_merged_prs:${linkedMergedPrs}`);
         pendingText.push(`${linkedMergedPrs} linked merged PR${linkedMergedPrs === 1 ? "" : "s"}`);
       }
@@ -8105,8 +8143,10 @@ async function evaluateDoneTransitionGuardCore(
           ),
         };
       }
-      if (branchProbe === null || workProducts === null) {
-        const unmeasured = branchProbe === null ? "branch_merged_pr" : "pr_work_products";
+      if (defaultBranch === null || branchProbe === null || workProducts === null) {
+        const unmeasured = defaultBranch === null
+          ? "default_branch"
+          : branchProbe === null ? "branch_merged_pr" : "pr_work_products";
         return fallback(
           `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
             `and the ${unmeasured} attribution probe could not be measured; transition allowed. ${sourcesText}`,
