@@ -700,6 +700,90 @@ describeEmbeddedPostgres("Wiki handoff canonical maintainer lookup (SUP-24936)",
     },
   );
 
+  // The emitter's interrupted-create recovery is a field PATCH by the creating
+  // Reporter run on a still-unassigned stub. It adopts the canonical Maintainer
+  // even when the body also carries priority or blockedByIssueIds. A body with
+  // no repair field gets no adoption: the guard judges the resulting state and
+  // is not widened.
+  it.each([
+    { label: "priority", extra: { priority: "high" } },
+    { label: "blockedByIssueIds", extra: { blockedByIssueIds: "blocker" } },
+  ] as const)("adopts the Maintainer on a Reporter recovery repair that also carries $label", async ({ extra }) => {
+    const { company, maintainer, emitter } = await seedWikiCompany("maintainer");
+    const [project] = await db.insert(projects).values({ companyId: company.id, name: "Weekly reports" }).returning();
+    const stub = await seedUnassignedHandoff(company.id);
+    issueCounter += 1;
+    const [blocker] = await db.insert(issues).values({
+      companyId: company.id,
+      title: "Upstream blocker",
+      status: "todo",
+      priority: "medium",
+      issueNumber: issueCounter,
+      identifier: `WM-${issueCounter}`,
+    }).returning();
+    const runId = randomUUID();
+    await db.update(issues).set({ originRunId: runId }).where(eq(issues.id, stub.id));
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: emitter.id,
+      status: "running",
+      startedAt: new Date(),
+      contextSnapshot: { issueId: stub.id },
+    });
+    const body = {
+      description: "Weekly report handoff pointer",
+      projectId: project!.id,
+      executionPolicy: userReviewPolicy(),
+      deliveryRequirement: "record_only",
+      ...("blockedByIssueIds" in extra ? { blockedByIssueIds: [blocker!.id] } : extra),
+    };
+
+    try {
+      const res = await request(createApp(db, { type: "agent", agentId: emitter.id, companyId: company.id, source: "agent_key", runId }))
+        .patch(`/api/issues/${stub.id}`)
+        .set("X-Paperclip-Run-Id", runId)
+        .send(body);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(await readAssignee(stub.id)).toMatchObject({
+        assigneeAgentId: maintainer.id,
+        assigneeUserId: null,
+        status: "backlog",
+      });
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    }
+  });
+
+  it("keeps a Reporter recovery PATCH that carries no repair field refused and unassigned", async () => {
+    const { company, emitter } = await seedWikiCompany("maintainer");
+    const stub = await seedUnassignedHandoff(company.id);
+    const runId = randomUUID();
+    await db.update(issues).set({ originRunId: runId }).where(eq(issues.id, stub.id));
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: emitter.id,
+      status: "running",
+      startedAt: new Date(),
+      contextSnapshot: { issueId: stub.id },
+    });
+
+    try {
+      const res = await request(createApp(db, { type: "agent", agentId: emitter.id, companyId: company.id, source: "agent_key", runId }))
+        .patch(`/api/issues/${stub.id}`)
+        .set("X-Paperclip-Run-Id", runId)
+        .send({ priority: "high" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.details).toMatchObject({ reason: "wiki_handoff_unassigned" });
+      expect(await readAssignee(stub.id)).toMatchObject({ assigneeAgentId: null, assigneeUserId: null, status: "backlog" });
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    }
+  });
+
   it("does not adopt the maintainer on a status-carrying field write", async () => {
     const { company } = await seedWikiCompany("maintainer");
     const [project] = await db.insert(projects).values({ companyId: company.id, name: "Weekly reports" }).returning();
