@@ -315,11 +315,12 @@ jobs:
       - name: Test paperclip-approved enforcer fold-waiver contract
         # On a fold-sync head the waiver path is the ONLY route, so this file is
         # what pins its contract. A land/fold- head can earn the stamp, but a
-        # waiver on it gets the same advisory countersignature note. As of 2026-09-07 the countersignature that used
-        # to gate that route is ADVISORY -- an operator ruling, recorded in the
-        # fork design doc under D3, taken because this repository has two
-        # collaborators and the operator opens the fold PR, so the rule demanded a
-        # second account that in practice was the same person.
+        # waiver on it gets the same advisory countersignature note. As of
+        # 2026-09-07 the countersignature that used to gate that route is
+        # ADVISORY -- an operator ruling, recorded in the fork design doc under
+        # D3, taken because this repository has two collaborators and the
+        # operator opens the fold PR, so the rule demanded a second account that
+        # in practice was the same person.
         #
         # The tests therefore pin two things at once: that a fold waiver now
         # stands alone, AND that a fold PR with no waiver at all still fails. The

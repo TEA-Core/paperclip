@@ -13,7 +13,7 @@
 #   GET repos/{owner}/{repo}/pulls/{n}
 #   GET repos/{owner}/{repo}/commits/{head-sha}/statuses
 #   GET repos/{owner}/{repo}/pulls/{n}/reviews   (only when a waiver is
-#                                                 present on a fold-sync head)
+#                                                 present on a fold head)
 #   and, only when the override label is on the PR and the head has no stamp:
 #   GET repos/{owner}/{repo}/issues/{n}/events
 #   GET repos/{owner}/{repo}/collaborators/{labeler}/permission
@@ -154,7 +154,7 @@
 #
 # Exit codes:
 #   0  approved, OR advisory (pull_request), OR push no-op, OR valid waiver
-#      (on a fold-sync head, "valid" additionally means countersigned), OR an
+#      (on a fold head, "valid" additionally means countersigned), OR an
 #      honored override label
 #   1  enforcement failure on merge_group: status missing/pending/failed,
 #      unresolvable PR identity, unresolvable repository, or API failure —
