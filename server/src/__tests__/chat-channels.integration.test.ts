@@ -211,6 +211,21 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+// Wall-clock milliseconds for test-minted Discord snowflakes. This host's
+// clock steps forward by about 30 s for a few milliseconds at a time, and an
+// id minted during a step lands after server receipt, so intake refuses it as
+// before_or_unproven chronology. Elapsed time comes from the monotonic clock;
+// the wall offset keeps the lowest value seen, so a stepped read never pushes
+// a minted id ahead. The 1 ms margin absorbs truncation between the clocks.
+let snowflakeWallOffsetMs: bigint | null = null;
+function snowflakeClockMs(): bigint {
+  const monotonicMs = process.hrtime.bigint() / 1_000_000n;
+  const offsetMs = BigInt(Date.now()) - monotonicMs;
+  if (snowflakeWallOffsetMs === null || offsetMs < snowflakeWallOffsetMs)
+    snowflakeWallOffsetMs = offsetMs;
+  return monotonicMs + snowflakeWallOffsetMs - 1n;
+}
+
 // vitest resolves `vi.waitFor` against a hard-coded 1000 ms default budget
 // (vitest 4.1.11: `const { interval = 50, timeout = 1e3 }` inside its own
 // `waitFor`), and it exposes no config field for that default, so
@@ -46960,7 +46975,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         overrides: Record<string, unknown> = {},
       ) => ({
         id: (
-          ((BigInt(Date.now()) - 1420070400000n) << 22n) +
+          ((snowflakeClockMs() - 1420070400000n) << 22n) +
           interactionSequence++
         ).toString(),
         applicationId,
@@ -48010,7 +48025,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       });
       const freshDiscordMessageId = () =>
         (
-          ((BigInt(Date.now()) - 1420070400000n) << 22n) +
+          ((snowflakeClockMs() - 1420070400000n) << 22n) +
           1000n +
           freshDiscordMessageSequence++
         ).toString();
