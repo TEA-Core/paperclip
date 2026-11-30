@@ -3,7 +3,12 @@
   "compilerOptions": {
     "outDir": "../../dist-tests",
     "rootDir": "../../..",
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    "paths": {
+      "@daytonaio/sdk": [
+        "../../scripts/typecheck-stubs/daytona-sdk.d.ts"
+      ]
+    }
   },
   "include": ["."]
 }

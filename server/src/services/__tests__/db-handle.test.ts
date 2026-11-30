@@ -104,7 +104,7 @@ const external = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const support = external
   ? { supported: true }
   : await getEmbeddedPostgresTestSupport();
-const realSuite = support.supported ? describe.sequential : describe.skip;
+const realSuite = support.supported ? describe : describe.skip;
 
 realSuite("isTransactionHandle against a real drizzle transaction", () => {
   let db: ReturnType<typeof createDb>;

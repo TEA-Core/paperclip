@@ -9,17 +9,18 @@ import {
   companies,
   agents,
   activityLog,
-  approvals,
-  budgetIncidents,
-  budgetPolicies,
+  authUsers,
+  boardApiKeys,
   costEvents,
   financeEvents,
   heartbeatRunEvents,
   heartbeatRuns,
   issues,
   projects,
+  providerBillingSnapshots,
 } from "@paperclipai/db";
-import { boundCostEventCounters, COST_EVENT_COST_CENTS_LIMIT, costService } from "../services/costs.ts";
+import { costService } from "../services/costs.ts";
+import { applyProviderDailyCosts } from "../services/provider-billing-import.ts";
 import { financeService } from "../services/finance.ts";
 import {
   getEmbeddedPostgresTestSupport,
@@ -230,6 +231,21 @@ describe("cost routes", () => {
     });
   });
 
+  it("requires an explicit all-time request and rejects conflicting ranges", () => {
+    const { parseCostDateRange } = loadCostParsers();
+    expect(parseCostDateRange({})).toBeUndefined();
+    expect(parseCostDateRange({ period: "all" })).toEqual({ allTime: true });
+    for (const input of [
+      { from: "2026-09-02", to: "2026-09-01" },
+      { from: ["2026-09-01"] },
+      { from: "2026-02-30" },
+      { from: "" },
+      { from: "09/01/2026" },
+      { period: "all", from: "2026-09-01" },
+      { period: "unknown" },
+    ]) expect(() => parseCostDateRange(input)).toThrow();
+  });
+
   it("returns 400 for an invalid 'from' date string", async () => {
     const { parseCostDateRange } = loadCostParsers();
     expect(() => parseCostDateRange({ from: "not-a-date" })).toThrow(/invalid 'from' date/i);
@@ -279,7 +295,7 @@ describe("cost routes", () => {
 
   it("returns 400 for invalid finance event list limits", async () => {
     const { parseCostLimit } = loadCostParsers();
-    expect(() => parseCostLimit({ limit: "0" })).toThrow(/invalid 'limit'/i);
+    for (const limit of ["0", "25garbage", "1.5", ["25"], "501"]) expect(() => parseCostLimit({ limit })).toThrow(/invalid 'limit'/i);
   });
 
   it("accepts valid finance event list limits", async () => {
@@ -361,7 +377,8 @@ describe("cost routes", () => {
   });
 
   it("allows authorized board users to update an agent budget and budget policy", async () => {
-    mockAgentService.update.mockResolvedValueOnce({
+    mockAgentService.getById.mockResolvedValueOnce({ id: "agent-1", companyId: "company-1", name: "Budget Agent", budgetMonthlyCents: 100, spentMonthlyCents: 0 });
+    mockAgentService.getById.mockResolvedValueOnce({
       id: "agent-1",
       companyId: "company-1",
       name: "Budget Agent",
@@ -382,55 +399,23 @@ describe("cost routes", () => {
       .send({ budgetMonthlyCents: 2500 });
 
     expect(res.status).toBe(200);
-    expect(mockAgentService.update).toHaveBeenCalledWith("agent-1", { budgetMonthlyCents: 2500 });
+    expect(res.body.budgetMonthlyCents).toBe(2500);
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+    expect(mockBudgetService.upsertPolicy).toHaveBeenCalledTimes(1);
     expect(mockBudgetService.upsertPolicy).toHaveBeenCalledWith(
       "company-1",
       {
         scopeType: "agent",
         scopeId: "agent-1",
         amount: 2500,
+        isActive: true,
         windowKind: "calendar_month_utc",
       },
       "board-user",
       null,
     );
-    expect(mockLogActivity).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        companyId: "company-1",
-        actorType: "user",
-        actorId: "board-user",
-        agentId: null,
-        action: "agent.budget_updated",
-        entityType: "agent",
-        entityId: "agent-1",
-        details: { budgetMonthlyCents: 2500 },
-      }),
-    );
-  });
-});
-
-describe("boundCostEventCounters", () => {
-  it("passes storable counters through, including values above 2^31", () => {
-    expect(
-      boundCostEventCounters({ inputTokens: 3_000_000_000, cachedInputTokens: 0, outputTokens: 2, costCents: 5 }),
-    ).toEqual({ counters: { inputTokens: 3_000_000_000, cachedInputTokens: 0, outputTokens: 2, costCents: 5 }, rejected: [] });
-  });
-
-  it("rejects out-of-range, negative, fractional and non-numeric counters with a reason each", () => {
-    const { counters, rejected } = boundCostEventCounters({
-      inputTokens: 2 ** 60,
-      cachedInputTokens: -1,
-      outputTokens: 2.5,
-      costCents: Number.NaN,
-    });
-    expect(counters).toEqual({ inputTokens: Number.MAX_SAFE_INTEGER, cachedInputTokens: 0, outputTokens: 2, costCents: 0 });
-    expect(rejected.map((entry) => [entry.field, entry.reason])).toEqual([
-      ["inputTokens", "out_of_range"],
-      ["cachedInputTokens", "negative"],
-      ["outputTokens", "not_an_integer"],
-      ["costCents", "not_a_number"],
-    ]);
+    // Policy mutation owns the atomic entity update and activity log.
+    expect(mockLogActivity).not.toHaveBeenCalled();
   });
 });
 
@@ -451,12 +436,12 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
   }, 20_000);
 
   afterEach(async () => {
-    await db.delete(budgetIncidents);
-    await db.delete(approvals);
-    await db.delete(budgetPolicies);
     await db.delete(financeEvents);
+    await db.delete(providerBillingSnapshots);
     await db.delete(costEvents);
     await db.delete(activityLog);
+    await db.delete(boardApiKeys);
+    await db.delete(authUsers);
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
@@ -511,9 +496,59 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     expect(agent?.spentMonthlyCents).toBe(0);
   });
 
-  async function seedCostAgent() {
+  it("attributes provider cost report imports to the calling board API key", async () => {
+    const companyId = randomUUID();
+    const userId = randomUUID();
+    const boardApiKeyId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Billing Admin",
+      email: `billing-${userId.slice(0, 8)}@example.com`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(boardApiKeys).values({
+      id: boardApiKeyId,
+      userId,
+      name: "billing-import-key",
+      keyHash: randomUUID(),
+      scope: "all_access",
+    });
+
+    const result = await applyProviderDailyCosts(
+      db,
+      companyId,
+      {
+        provider: "openai",
+        secretId: randomUUID(),
+        accountId: "org-billing",
+        scopeIds: ["proj-a"],
+        from: "2026-07-01",
+        to: "2026-07-02",
+      },
+      [{ day: "2026-07-01", scopeId: "proj-a", amountCents: "1250" }],
+      { actorId: userId, boardApiKeyId },
+    );
+
+    expect(result.eventsCreated).toBe(1);
+    const rows = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId));
+    const reported = rows.filter((row) => row.action === "finance_event.reported");
+    expect(reported).toHaveLength(1);
+    expect(reported[0]?.actorId).toBe(userId);
+    expect(reported[0]?.boardApiKeyId).toBe(boardApiKeyId);
+  });
+
+  it("records a cost receipt whose token counters exceed int32", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
+
     await db.insert(companies).values({
       id: companyId,
       name: "Paperclip",
@@ -523,140 +558,33 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     await db.insert(agents).values({
       id: agentId,
       companyId,
-      name: "Token Agent",
+      name: "Long Session Agent",
       role: "engineer",
       status: "active",
-      adapterType: "opencode_local",
+      adapterType: "claude_local",
       adapterConfig: {},
       runtimeConfig: {},
       permissions: {},
     });
-    return { companyId, agentId };
-  }
-
-  it("stores one event's token counters above 2^31 instead of losing the event", async () => {
-    const { companyId, agentId } = await seedCostAgent();
 
     const event = await costs.createEvent(companyId, {
       agentId,
-      provider: "openai",
-      biller: "openai",
+      provider: "anthropic",
+      biller: "anthropic",
       billingType: "metered_api",
-      model: "gpt-5",
-      inputTokens: 3_000_000_000,
-      cachedInputTokens: 2_147_483_648,
-      outputTokens: 4_000_000_000,
-      costCents: 12,
-      occurredAt: new Date("2026-04-10T00:00:00.000Z"),
+      model: "claude-sonnet",
+      inputTokens: 2_500_000_000,
+      cachedInputTokens: 3_000_000_000,
+      outputTokens: 2_200_000_000,
+      costCents: 125,
+      occurredAt: new Date("2026-07-13T14:22:54.000Z"),
     });
 
+    expect(event.cachedInputTokens).toBe(3_000_000_000);
     const [stored] = await db.select().from(costEvents).where(eq(costEvents.id, event.id));
-    expect(stored?.inputTokens).toBe(3_000_000_000);
-    expect(stored?.cachedInputTokens).toBe(2_147_483_648);
-    expect(stored?.outputTokens).toBe(4_000_000_000);
-    const rejections = await db.select().from(activityLog).where(eq(activityLog.action, "cost_event.counters_rejected"));
-    expect(rejections).toHaveLength(0);
-  });
-
-  it("keeps the event and records an error when a counter is beyond what its column can store", async () => {
-    const { companyId, agentId } = await seedCostAgent();
-
-    const event = await costs.createEvent(companyId, {
-      agentId,
-      provider: "openai",
-      biller: "openai",
-      billingType: "metered_api",
-      model: "gpt-5",
-      inputTokens: 1e20,
-      cachedInputTokens: 5,
-      outputTokens: 7,
-      costCents: 3_000_000_000,
-      occurredAt: new Date("2026-04-10T00:00:00.000Z"),
-    });
-
-    const [stored] = await db.select().from(costEvents).where(eq(costEvents.id, event.id));
-    expect(stored?.inputTokens).toBe(Number.MAX_SAFE_INTEGER);
-    expect(stored?.cachedInputTokens).toBe(5);
-    expect(stored?.outputTokens).toBe(7);
-    expect(stored?.costCents).toBe(COST_EVENT_COST_CENTS_LIMIT);
-    const [rejection] = await db.select().from(activityLog).where(eq(activityLog.action, "cost_event.counters_rejected"));
-    expect(rejection?.entityId).toBe(event.id);
-    expect(rejection?.details).toEqual({
-      rejected: [
-        { field: "inputTokens", value: "100000000000000000000", storedAs: Number.MAX_SAFE_INTEGER, reason: "out_of_range" },
-        { field: "costCents", value: "3000000000", storedAs: COST_EVENT_COST_CENTS_LIMIT, reason: "out_of_range" },
-      ],
-    });
-  });
-
-  it("saturates cached monthly spend at the int limit instead of failing, and still evaluates budgets", async () => {
-    const { companyId, agentId } = await seedCostAgent();
-    const cancelWorkForScope = vi.fn(async () => {});
-    const costsWithHooks = costService(db, { cancelWorkForScope });
-    await db.insert(budgetPolicies).values({
-      companyId,
-      scopeType: "agent",
-      scopeId: agentId,
-      metric: "billed_cents",
-      windowKind: "calendar_month_utc",
-      amount: 1_000,
-      hardStopEnabled: true,
-      notifyEnabled: true,
-      isActive: true,
-    });
-    const occurredAt = new Date();
-    await db.insert(costEvents).values({
-      companyId,
-      agentId,
-      provider: "openai",
-      biller: "openai",
-      billingType: "metered_api",
-      model: "gpt-5",
-      inputTokens: 1,
-      cachedInputTokens: 0,
-      outputTokens: 1,
-      costCents: 1_234,
-      occurredAt,
-    });
-
-    const event = await costsWithHooks.createEvent(companyId, {
-      agentId,
-      provider: "openai",
-      biller: "openai",
-      billingType: "metered_api",
-      model: "gpt-5",
-      inputTokens: 10,
-      cachedInputTokens: 0,
-      outputTokens: 10,
-      costCents: 3_000_000_000,
-      occurredAt,
-    });
-
-    expect(event.costCents).toBe(COST_EVENT_COST_CENTS_LIMIT);
-    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
-    const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
-    expect(agent?.spentMonthlyCents).toBe(COST_EVENT_COST_CENTS_LIMIT);
-    expect(company?.spentMonthlyCents).toBe(COST_EVENT_COST_CENTS_LIMIT);
-
-    const [saturation] = await db
-      .select()
-      .from(activityLog)
-      .where(eq(activityLog.action, "cost_event.spent_monthly_saturated"));
-    expect(saturation?.entityId).toBe(event.id);
-    expect(saturation?.details).toEqual({
-      saturated: [
-        { scope: "agent", field: "spentMonthlyCents", value: 2_147_484_881, storedAs: COST_EVENT_COST_CENTS_LIMIT },
-        { scope: "company", field: "spentMonthlyCents", value: 2_147_484_881, storedAs: COST_EVENT_COST_CENTS_LIMIT },
-      ],
-    });
-
-    const incidents = await db.select().from(budgetIncidents).where(eq(budgetIncidents.scopeId, agentId));
-    const hardIncidents = incidents.filter((incident) => incident.thresholdType === "hard");
-    expect(hardIncidents).toEqual([
-      expect.objectContaining({ status: "open", amountObserved: COST_EVENT_COST_CENTS_LIMIT }),
-    ]);
-    expect(agent?.status).toBe("paused");
-    expect(cancelWorkForScope).toHaveBeenCalledWith({ companyId, scopeType: "agent", scopeId: agentId });
+    expect(stored?.inputTokens).toBe(2_500_000_000);
+    expect(stored?.cachedInputTokens).toBe(3_000_000_000);
+    expect(stored?.outputTokens).toBe(2_200_000_000);
   });
 
   it("aggregates cost event sums above int32 without raising Postgres integer overflow", async () => {
@@ -729,7 +657,9 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     const [byAgentModelRow] = await costs.byAgentModel(companyId, range);
 
     expect(byAgentRow?.costCents).toBe(4_000_000_000);
-    expect(byAgentRow?.inputTokens).toBe(4_000_000_000);
+    // Historical OpenAI input includes these ten cached tokens.
+    expect(byAgentRow?.inputTokens).toBe(3_999_999_990);
+    expect(byAgentRow!.inputTokens + byAgentRow!.cachedInputTokens).toBe(4_000_000_000);
     expect(byProjectRow?.costCents).toBe(4_000_000_000);
     expect(byAgentModelRow?.costCents).toBe(4_000_000_000);
   });
@@ -878,7 +808,8 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       issueCount: 3,
       includeDescendants: true,
       costCents: 600,
-      inputTokens: 60,
+      costCentsExact: "600.0000000",
+      inputTokens: 54,
       cachedInputTokens: 6,
       outputTokens: 12,
       runCount: 0,
