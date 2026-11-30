@@ -3429,8 +3429,11 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       ]);
     }
 
-    async function seedBoardApprovedCard(issuePrefix: string) {
-      const seeded = await seedIssueAwaitingReview(issuePrefix);
+    async function seedBoardApprovedCard(
+      issuePrefix: string,
+      opts: { deliveryRequirement?: "repository_delivery" | "record_only" } = {},
+    ) {
+      const seeded = await seedIssueAwaitingReview(issuePrefix, opts);
       await recordBoardDecision(seeded, "approved", new Date("2026-11-12T19:09:34Z"));
       await db
         .update(issues)
@@ -3676,6 +3679,68 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         closingHeadSha: null,
         unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
       });
+    });
+
+    it("PATCH: a record_only card closes on its durable approvals after a reopen without a head binding (SUP-24233)", async () => {
+      const card = await seedBoardApprovedCard("S24233R", { deliveryRequirement: "record_only" });
+      await bindDecisionRowsToHead(card.issueId, APPROVED_HEAD);
+
+      const res = await closeReopenAndCloseAgain(card);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const row = await issueRow(card.issueId);
+      expect(row?.status).toBe("done");
+      expect(row?.executionState).toBeNull();
+      expect(mockGhFetch.mock.calls.some(([url]) => String(url).includes("/git/ref/heads/"))).toBe(false);
+      const recovered = await vi.waitFor(
+        async () => {
+          const found = await auditRows(card.companyId, card.issueId, "issue.done_transition_ladder_recovered_from_decisions");
+          if (found.length === 0) throw new Error("waiting for audit row");
+          return found;
+        },
+        { timeout: 5000 },
+      );
+      expect(recovered).toHaveLength(1);
+    });
+
+    it("receipt recovery: a ladder with an auto-skipped stage is refused by stage integrity before the head check (SUP-24233)", async () => {
+      const seeded = await seedIssueAwaitingReview("S24233K", { stageCount: 2 });
+      await recordBoardDecisions(seeded, "approved", new Date("2026-11-12T19:09:34Z"), [
+        { stageId: seeded.secondStageId, decidedForAgentId: seeded.secondReviewerAgentId },
+      ]);
+      await db
+        .update(issues)
+        .set({
+          status: "in_progress",
+          assigneeAgentId: seeded.implementerAgentId,
+          executionState: {
+            status: "completed",
+            currentStageId: null,
+            currentStageIndex: null,
+            currentStageType: null,
+            currentParticipant: null,
+            returnAssignee: { type: "agent", agentId: seeded.implementerAgentId, userId: null },
+            reviewRequest: null,
+            completedStageIds: [seeded.firstStageId, seeded.secondStageId],
+            skippedStageIds: [seeded.firstStageId],
+            lastDecisionId: null,
+            lastDecisionOutcome: "approved",
+            monitor: null,
+            changesRequestedCount: 0,
+          },
+        })
+        .where(eq(issues.id, seeded.issueId));
+      currentActor = boardOwner(seeded.companyId);
+      mockGhFetch.mockClear();
+
+      const receipt = await request(app)
+        .post(`/api/issues/${seeded.issueId}/delivery-receipt-recovery`)
+        .send(receiptRecoveryBody(DELIVERY_HEAD, "recover-skipped-ladder"));
+
+      expect(receipt.status, JSON.stringify(receipt.body)).toBe(409);
+      expect(receipt.body.reason).toBe("guard-b:skipped-stage");
+      expect(mockGhFetch).not.toHaveBeenCalled();
+      expect(await db.select().from(issueDeliveryReceipts).where(eq(issueDeliveryReceipts.sourceIssueId, seeded.issueId))).toHaveLength(0);
     });
 
     it("PATCH: a done is refused when one stage's approval names another head (SUP-24233)", async () => {
