@@ -255,9 +255,9 @@ server/src/__tests__/device-login-reaper.test.ts(31,13): TS2739
 server/src/__tests__/device-login-service.test.ts(1416,22): TS2339
 server/src/__tests__/device-login-service.test.ts(2038,34): TS2769
 server/src/__tests__/device-login-service.test.ts(208,26): TS2741
-server/src/__tests__/document-annotation-routes.test.ts(324,7): TS2322
-server/src/__tests__/document-annotation-routes.test.ts(325,7): TS2322
-server/src/__tests__/document-annotation-routes.test.ts(332,55): TS2345
+server/src/__tests__/document-annotation-routes.test.ts(335,7): TS2322
+server/src/__tests__/document-annotation-routes.test.ts(336,7): TS2322
+server/src/__tests__/document-annotation-routes.test.ts(343,55): TS2345
 server/src/__tests__/duplex-observability-recorder.test.ts(188,50): TS2345
 server/src/__tests__/email-channels.integration.test.ts(268,27): TS2345
 server/src/__tests__/email-channels.integration.test.ts(438,27): TS2345
