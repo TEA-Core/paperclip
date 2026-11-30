@@ -3046,7 +3046,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
 
   describe("same-request review auto-skip is a satisfied ladder (SUP-22800/SUP-23202)", () => {
     const RECORD_ONLY_EVIDENCE =
-      "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass the sweep consumption point served 42 fresh records";
+      "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records";
 
     async function seedReopenedSelfReviewCard(prefix: string) {
       const seeded = await seedIssue(prefix);
