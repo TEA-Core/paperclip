@@ -47997,10 +47997,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
 
     describe("fresh-after-close publication bindings", () => {
       // Each fixture owns a fresh endpoint, so ids only need to be unique and
-      // ordered within one case. Do not carry a running maximum across cases:
-      // a single wall-clock read that lands ahead of real time would then pin
-      // every later id in the group to that future instant, and intake
-      // refuses a source dated after its own receipt as unproven chronology.
+      // ordered within one case. A running maximum across cases misbehaves
+      // only when the host wall clock steps backward: a read taken during a
+      // forward jump pins later ids (+1 each) until real time catches up, and
+      // intake refuses them as before_or_unproven chronology. Measured here:
+      // Date.now() vs process.hrtime drift of 30043 ms (the clock reads +30 s
+      // for about 30 ms every 5 s), and filtered delivery rows whose ids rose
+      // by exactly +1 across cases.
       let freshDiscordMessageSequence = 0n;
       beforeEach(() => {
         freshDiscordMessageSequence = 0n;
