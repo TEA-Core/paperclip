@@ -83,7 +83,9 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(workspaceOperations);
+    await db.delete(issueLabels);
     await db.delete(issues);
+    await db.delete(labels);
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
@@ -6697,7 +6699,11 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       expect(await db.select().from(issueExecutionDecisions)).toEqual([]);
     });
 
-    it.each<{ label: string; mutate: (seeded: { companyId: string; issueId: string }) => Promise<void> }>([
+    it.each<{
+      label: string;
+      prepare?: (seeded: { companyId: string; issueId: string }) => Promise<string | undefined>;
+      mutate: (seeded: { companyId: string; issueId: string }, prepared?: string) => Promise<void>;
+    }>([
       {
         label: "a blocker is added",
         mutate: async (seeded) => {
@@ -6728,6 +6734,32 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
             status: "todo",
             priority: "medium",
           });
+        },
+      },
+      {
+        label: "an existing child gains a ladder",
+        prepare: async (seeded) => {
+          const childId = randomUUID();
+          await db.insert(issues).values({
+            id: childId,
+            companyId: seeded.companyId,
+            parentId: seeded.issueId,
+            title: "Existing child",
+            description: "Engineering child",
+            status: "done",
+            priority: "medium",
+            originKind: "manual",
+            parentLinkKind: "decomposition",
+            executionPolicy: null,
+          });
+          return childId;
+        },
+        mutate: async (_seeded, childId) => {
+          const stageId = randomUUID();
+          await db.update(issues).set({
+            executionPolicy: { mode: "normal", commentRequired: true, stages: [reviewStage(stageId, [REVIEWER_ID])] },
+            executionState: { completedStageIds: [stageId], skippedStageIds: [] },
+          }).where(eq(issues.id, childId!));
         },
       },
       {
@@ -6766,11 +6798,12 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
           await db.update(issues).set({ projectId }).where(eq(issues.id, seeded.issueId));
         },
       },
-    ])("rolls back the issue and interaction when $label between preflight and the lock", async ({ mutate }) => {
+    ])("rolls back the issue and interaction when $label between preflight and the lock", async ({ prepare, mutate }) => {
       const seeded = await seedPublicationIssue();
       const created = await createPublicationConfirmation(seeded);
+      const prepared = await prepare?.(seeded);
       const options = await closeOptions(seeded);
-      await mutate(seeded);
+      await mutate(seeded, prepared);
       const issueBefore = await readIssueRow(seeded.issueId);
       const interactionBefore = await readInteractionRow(created.id);
 
@@ -6785,6 +6818,165 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       expect(await readIssueRow(seeded.issueId)).toEqual(issueBefore);
       expect(await readInteractionRow(created.id)).toEqual(interactionBefore);
       expect(interactionBefore.status).toBe("pending");
+    });
+
+    it("captures every laddered-child and carve-out input in a canonical guard snapshot", async () => {
+      const seeded = await seedPublicationIssue();
+      const issue = { id: seeded.issueId, companyId: seeded.companyId };
+      const childId = randomUUID();
+      const unrelatedIssueId = randomUUID();
+      const completedA = randomUUID();
+      const completedB = randomUUID();
+      const skippedA = randomUUID();
+      const skippedB = randomUUID();
+      const policy = {
+        mode: "normal",
+        commentRequired: true,
+        stages: [reviewStage(completedB, [REVIEWER_ID]), reviewStage(completedA, [REVIEWER_ID])],
+      };
+      await db.insert(issues).values({
+        id: childId,
+        companyId: seeded.companyId,
+        parentId: seeded.issueId,
+        identifier: "GUARD-CHILD",
+        title: "Guard child",
+        description: "Engineering child",
+        status: "done",
+        priority: "medium",
+        originKind: "manual",
+        parentLinkKind: "decomposition",
+        executionPolicy: policy,
+        executionState: {
+          completedStageIds: [completedB, completedA],
+          skippedStageIds: [skippedB, skippedA],
+        },
+      });
+      await db.insert(issues).values({
+        id: unrelatedIssueId,
+        companyId: seeded.companyId,
+        title: "Unrelated labelled issue",
+        status: "todo",
+        priority: "medium",
+      });
+      const [redoLabel] = await db.insert(labels).values({
+        companyId: seeded.companyId, name: "work-type:redo", color: "#111111",
+      }).returning();
+      const [deliveryLabel] = await db.insert(labels).values({
+        companyId: seeded.companyId, name: "work-type:delivery", color: "#222222",
+      }).returning();
+      await db.insert(issueLabels).values([
+        { companyId: seeded.companyId, issueId: unrelatedIssueId, labelId: deliveryLabel!.id },
+        { companyId: seeded.companyId, issueId: childId, labelId: redoLabel!.id },
+      ]);
+
+      const initial = await readCloseOnAcceptGuardSnapshot(db, issue);
+      const parsed = JSON.parse(initial) as {
+        children: Array<{
+          id: string;
+          identifier: string;
+          status: string;
+          originKind: string;
+          title: string;
+          description: string;
+          parentLinkKind: string;
+          executionPolicy: { stages: Array<{ id: string }> };
+          executionState: { completedStageIds: string[]; skippedStageIds: string[] };
+        }>;
+        carveOutLabels: Array<{ id: string }>;
+        carveOutIssueLabels: Array<{ issueId: string; labelId: string }>;
+      };
+      expect(parsed.children).toHaveLength(1);
+      expect(parsed.children[0]).toMatchObject({
+        id: childId,
+        identifier: "GUARD-CHILD",
+        status: "done",
+        originKind: "manual",
+        title: "Guard child",
+        description: "Engineering child",
+        parentLinkKind: "decomposition",
+      });
+      expect(parsed.children[0]!.executionPolicy.stages.map((stage) => stage.id)).toEqual([completedB, completedA]);
+      expect(parsed.children[0]!.executionState.completedStageIds).toEqual([completedA, completedB].sort());
+      expect(parsed.children[0]!.executionState.skippedStageIds).toEqual([skippedA, skippedB].sort());
+      expect(parsed.carveOutLabels.map((label) => label.id)).toEqual([redoLabel!.id, deliveryLabel!.id].sort());
+      expect(parsed.carveOutIssueLabels).toEqual([
+        { issueId: unrelatedIssueId, labelId: deliveryLabel!.id },
+        { issueId: childId, labelId: redoLabel!.id },
+      ].sort((a, b) => a.issueId.localeCompare(b.issueId) || a.labelId.localeCompare(b.labelId)));
+
+      let lateLabelId = "";
+      const mutations: Array<{ label: string; mutate: () => Promise<void> }> = [
+        {
+          label: "identifier",
+          mutate: () => db.update(issues).set({ identifier: "GUARD-CHILD-CHANGED" }).where(eq(issues.id, childId)).then(() => undefined),
+        },
+        {
+          label: "executionPolicy",
+          mutate: () => db.update(issues).set({
+            executionPolicy: { ...policy, stages: [...policy.stages, reviewStage(randomUUID(), [REVIEWER_ID])] },
+          }).where(eq(issues.id, childId)).then(() => undefined),
+        },
+        {
+          label: "completedStageIds",
+          mutate: async () => {
+            const child = await readIssueRow(childId);
+            await db.update(issues).set({
+              executionState: { ...(child.executionState as Record<string, unknown>), completedStageIds: [randomUUID()] },
+            }).where(eq(issues.id, childId));
+          },
+        },
+        {
+          label: "skippedStageIds",
+          mutate: async () => {
+            const child = await readIssueRow(childId);
+            await db.update(issues).set({
+              executionState: { ...(child.executionState as Record<string, unknown>), skippedStageIds: [randomUUID()] },
+            }).where(eq(issues.id, childId));
+          },
+        },
+        {
+          label: "originKind",
+          mutate: () => db.update(issues).set({ originKind: "task_watchdog" }).where(eq(issues.id, childId)).then(() => undefined),
+        },
+        {
+          label: "title",
+          mutate: () => db.update(issues).set({ title: "[redo] Guard child" }).where(eq(issues.id, childId)).then(() => undefined),
+        },
+        {
+          label: "description",
+          mutate: () => db.update(issues).set({ description: "work-type:redo" }).where(eq(issues.id, childId)).then(() => undefined),
+        },
+        {
+          label: "parentLinkKind",
+          mutate: () => db.update(issues).set({ parentLinkKind: "process" }).where(eq(issues.id, childId)).then(() => undefined),
+        },
+        {
+          label: "status",
+          mutate: () => db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, childId)).then(() => undefined),
+        },
+        {
+          label: "carve-out label IDs",
+          mutate: async () => {
+            const [label] = await db.insert(labels).values({
+              companyId: seeded.companyId, name: "work-type:architecture-review", color: "#333333",
+            }).returning();
+            lateLabelId = label!.id;
+          },
+        },
+        {
+          label: "carve-out issue membership",
+          mutate: async () => {
+            await db.insert(issueLabels).values({
+              companyId: seeded.companyId, issueId: unrelatedIssueId, labelId: lateLabelId,
+            });
+          },
+        },
+      ];
+      for (const { label, mutate } of mutations) {
+        const before = await readCloseOnAcceptGuardSnapshot(db, issue);
+        await mutate();
+        expect(await readCloseOnAcceptGuardSnapshot(db, issue), label).not.toBe(before);
+      }
     });
 
     it("refuses a close without a guard snapshot", async () => {
@@ -6913,7 +7105,6 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         continuationPolicy: "wake_assignee_on_accept",
         requestedResolverPolicy: "human_only",
         effectiveResolverPolicy: "human_only",
-        // The historical payload predates the flag; the allowlist stands in for it.
         payload: { version: 1, prompt: "Publish the weekly report?", target: PUBLICATION_TARGET },
         result: { version: 1, outcome: "accepted" },
         resolvedByUserId: REVIEWER_ID,
@@ -6921,7 +7112,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         updatedAt: resolvedAt,
         ...overrides.interaction,
       });
-      return { companyId: seeded.companyId, issue: { id: ALLOWLISTED_ISSUE_ID, companyId: seeded.companyId } };
+      return { ...seeded, issue: { id: ALLOWLISTED_ISSUE_ID, companyId: seeded.companyId } };
     }
 
     async function reconciliationRecords() {
@@ -6996,6 +7187,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       issue?: Partial<typeof issues.$inferInsert>;
       interaction?: Partial<typeof issueThreadInteractions.$inferInsert>;
       userId?: string;
+      prepare?: (seeded: Awaited<ReturnType<typeof seedAllowlistedAcceptance>>) => Promise<void>;
       refusal: Record<string, unknown>;
     }>([
       { label: "the caller is not the accepting human", userId: OTHER_USER_ID, refusal: { status: 403 } },
@@ -7006,9 +7198,53 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       { label: "the policy is not human_only", interaction: { requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone" }, refusal: reconciliationRefused("resolver_policy_not_human_only") },
       { label: "the target is not a publication", interaction: { payload: { version: 1, prompt: "Publish?", target: { type: "custom", key: "wiki-report-draft" } } }, refusal: reconciliationRefused("target_not_publication") },
       { label: "the issue is repository_delivery", issue: { deliveryRequirement: "repository_delivery" }, refusal: reconciliationRefused("issue_not_record_only") },
+      { label: "the card title is not canonical", issue: { title: "Weekly report publication" }, refusal: reconciliationRefused("card_title_not_canonical") },
+      {
+        label: "the card acquired a delivery identity",
+        prepare: async ({ issueId }) => {
+          const current = await readIssueRow(issueId);
+          await db.update(issues).set({
+            executionState: {
+              ...(current.executionState as Record<string, unknown>),
+              delivery: { branch: "feat/reconciled-report" },
+            },
+          }).where(eq(issues.id, issueId));
+        },
+        refusal: reconciliationRefused("card_has_delivery_identity"),
+      },
+      {
+        label: "the card acquired a delivery receipt",
+        prepare: async ({ companyId, issueId }) => {
+          await db.insert(issueDeliveryReceipts).values({
+            companyId, sourceIssueId: issueId, provider: "github",
+            owner: "tea-core", repo: "paperclip", pullRequestNumber: 43,
+            headSha: "b".repeat(40), branchName: "feat/reconciled-report", sourceDeliveryRecord: { fixture: true },
+            recoveryReason: "authorized test publication", authorizedByActorType: "user",
+            authorizedByActorId: OTHER_USER_ID, idempotencyKey: `fixture-${issueId}`, state: "ready",
+          });
+        },
+        refusal: reconciliationRefused("card_has_delivery_receipt"),
+      },
+      {
+        label: "the card acquired a linked pull request",
+        prepare: async ({ companyId, issueId }) => {
+          const [object] = await db.insert(externalObjects).values({
+            companyId, providerKey: "github", objectType: "pull_request",
+            externalId: "TEA-Core/paperclip#pull/43",
+            data: { state: "open", draft: false, headRef: "feat/reconciled-report", headSha: "b".repeat(40) },
+          }).returning();
+          await db.insert(externalObjectMentions).values({
+            companyId, sourceIssueId: issueId, sourceKind: "comment",
+            objectId: object!.id, objectType: "pull_request", providerKey: "github",
+          });
+        },
+        refusal: reconciliationRefused("card_has_linked_pull_request"),
+      },
       { label: "the issue is already terminal", issue: { status: "done" }, refusal: reconciliationRefused("issue_terminal") },
-    ])("refuses the reconciliation without any write when $label", async ({ issue: issueOverrides, interaction, userId, refusal }) => {
-      const { issue } = await seedAllowlistedAcceptance({ issue: issueOverrides, interaction });
+    ])("refuses the reconciliation without any write when $label", async ({ issue: issueOverrides, interaction, userId, prepare, refusal }) => {
+      const seeded = await seedAllowlistedAcceptance({ issue: issueOverrides, interaction });
+      const { issue } = seeded;
+      await prepare?.(seeded);
       const issueBefore = await readIssueRow(ALLOWLISTED_ISSUE_ID);
       const interactionBefore = await readInteractionRow(ALLOWLISTED_INTERACTION_ID);
 

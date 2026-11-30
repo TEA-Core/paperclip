@@ -3994,7 +3994,7 @@ describe("issue thread interaction routes", () => {
       mockInteractionService.acceptInteraction.mockResolvedValue({
         ...acceptedPublication(interaction, "done"),
         closeOnAccept: {
-          issue: { ...publicationIssue(), status: "done" },
+          issue: { ...publicationIssue(), status: "done", executionWorkspaceId: "workspace-terminal" },
           previous: publicationIssue(),
           decision: null,
         },
@@ -4023,7 +4023,7 @@ describe("issue thread interaction routes", () => {
       mockInteractionService.acceptInteraction.mockResolvedValue({
         ...acceptedPublication(interaction, "done"),
         closeOnAccept: {
-          issue: { ...publicationIssue(), status: "done" },
+          issue: { ...publicationIssue(), status: "done", executionWorkspaceId: "workspace-terminal" },
           previous: publicationIssue(),
           decision: null,
         },
@@ -4048,6 +4048,13 @@ describe("issue thread interaction routes", () => {
         closeOnAcceptGuardSnapshot: "guard-snapshot",
         closeOnAcceptFinalizeLandingDebt: expect.any(Function),
       });
+      expect(mockDestroyReusableSandboxLeases).toHaveBeenCalledWith({
+        companyId: "company-1",
+        issueId: ISSUE_ID,
+        executionWorkspaceId: "workspace-terminal",
+        failureReason: "issue_terminal_done",
+      });
+      expect(mockInteractionService.expirePendingInteractionsForTerminalIssue).not.toHaveBeenCalled();
       expect(mockLogActivity).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
@@ -4257,6 +4264,7 @@ describe("issue thread interaction routes", () => {
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockInteractionService.acceptInteraction).toHaveBeenCalledTimes(1);
       expect(mockInteractionService.acceptInteraction.mock.calls[0]).toHaveLength(4);
+      expect(mockDestroyReusableSandboxLeases).not.toHaveBeenCalled();
     });
 
     describe("reconcile-close-on-accept", () => {
@@ -4270,7 +4278,7 @@ describe("issue thread interaction routes", () => {
         mockInteractionService.reconcileAcceptedConfirmationClose.mockResolvedValue({
           outcome: "applied",
           closeOnAccept: {
-            issue: { ...publicationIssue({ id: ALLOWLISTED_ISSUE_ID }), status: "done" },
+            issue: { ...publicationIssue({ id: ALLOWLISTED_ISSUE_ID }), status: "done", executionWorkspaceId: "workspace-reconciled" },
             previous: publicationIssue({ id: ALLOWLISTED_ISSUE_ID }),
             decision: null,
           },
@@ -4302,9 +4310,10 @@ describe("issue thread interaction routes", () => {
         expect(mockDestroyReusableSandboxLeases).toHaveBeenCalledWith({
           companyId: "company-1",
           issueId: ALLOWLISTED_ISSUE_ID,
-          executionWorkspaceId: null,
+          executionWorkspaceId: "workspace-reconciled",
           failureReason: "issue_terminal_done",
         });
+        expect(mockInteractionService.expirePendingInteractionsForTerminalIssue).not.toHaveBeenCalled();
       });
 
       it("is a verified no-op once applied", async () => {
@@ -4322,6 +4331,7 @@ describe("issue thread interaction routes", () => {
         });
         expect(mockEvaluateDoneTransitionGuard).not.toHaveBeenCalled();
         expect(mockInteractionService.reconcileAcceptedConfirmationClose).not.toHaveBeenCalled();
+        expect(mockDestroyReusableSandboxLeases).not.toHaveBeenCalled();
       });
 
       it("refuses with the guard's refusal before any write", async () => {
