@@ -554,8 +554,10 @@ recorded on SUP-13629). **No admin bypass is retained.**
 PR #1335 exempted owner-card fold stamp branches from the lockfile-edit block,
 so a fold-shaped head ref carries a guard exemption. Anyone who opened a pull
 request from a branch with one of those names could inherit it. Restricting
-*creation* of the names closes that path: only the identities that land a fold
-can mint such a ref.
+*creation* of the names closes that path for actors without the configured
+bypass. The ruleset applies to matching refs, but its repository `admin`-role
+bypass allows any repository admin to create them; it is not limited to the
+identity that lands a fold.
 
 Applied 2026-11-30 on the captain's approval. Ruleset `28410275` "restrict
 fold-shaped branch creation" (re-measured live, `updated_at:
@@ -605,12 +607,14 @@ Verification: rules evaluation, recorded on SUP-25784 and re-verified in review
 card branch (`SUP-25842-refused-vet-classifier`) matches no rule; the fold
 branch itself matches only `20756420`.
 
-Residual: the refusal for a non-admin is shown by that evaluation, **not** by a
-live push. No test branch was created, because the only identity available to
-this fleet bypasses the rule, so a push from it would prove nothing about the
-rule. An independent non-admin creation refusal has never been observed.
-Re-read the two commands above after any edit to this ruleset, and record the
-result on the card that made the edit.
+Residual: the rule applies to matching refs, with a bypass for the repository
+`admin` role (`bypass_mode: always`); any repository admin can create those
+refs, not only the fold landing identity. The refusal for a non-admin is shown
+by rules evaluation, **not** by a live push. No test branch was created,
+because the only identity available to this fleet bypasses the rule, so a push
+from it would prove nothing about the rule. An independent non-admin creation
+refusal has never been observed. Re-read the two commands above after any edit
+to this ruleset, and record the result on the card that made the edit.
 
 ## Residual risk
 
