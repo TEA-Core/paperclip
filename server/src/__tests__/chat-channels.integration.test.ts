@@ -74314,8 +74314,15 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
    * stop. `stop` delivers the signed `agent_session_stopped` webhook. The
    * first cancellation attempt fails, so the stop stays retryable.
    */
-  async function slackSessionStopFixture() {
+  async function slackSessionStopFixture(
+    { deferStopProcessing = false }: { deferStopProcessing?: boolean } = {},
+  ) {
     const fixture = await seedCompany();
+    // With `deferStopProcessing`, the webhook only stages the stop: the
+    // processing it would schedule is parked and never runs. The processing
+    // step also takes the task row, so it would otherwise hide whether the
+    // stage itself waits for the task.
+    let parkDeferredWork = false;
     let cancellationAttempt = 0;
     const cancelRun = vi.fn(async (runId: string) => {
       cancellationAttempt += 1;
@@ -74332,7 +74339,17 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     const { callbacks, endpoint, service } = await configuredSlackEndpoint(
       fixture,
-      { cancelRun },
+      {
+        cancelRun,
+        ...(deferStopProcessing
+          ? {
+              deferWebhookProcessing: true,
+              scheduleDeferredWork: (task: () => void) => {
+                if (!parkDeferredWork) setImmediate(task);
+              },
+            }
+          : {}),
+      },
     );
     const externalUserId = "USTOPLOCK1";
     const channelId = "CSTOPLOCKORDER1";
@@ -74413,8 +74430,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         user: externalUserId,
       },
     });
-    const stop = () =>
-      service.handleWebhook(
+    const stop = () => {
+      parkDeferredWork = deferStopProcessing;
+      return service.handleWebhook(
         endpoint.publicId,
         "slack",
         signedSlackWebhookRequest({
@@ -74423,6 +74441,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           url: `https://paperclip.example/api/chat-webhooks/${endpoint.publicId}/slack`,
         }),
       );
+    };
     return { cancelRun, conversation, endpoint, fixture, runId, service, stop };
   }
 
@@ -74470,7 +74489,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
 
   it("stages a Slack session stop while a writer holds its task and queues a reply", async () => {
     const { conversation, endpoint, runId, service, stop } =
-      await slackSessionStopFixture();
+      await slackSessionStopFixture({ deferStopProcessing: true });
     const replyKey = `queued-reply:${randomUUID()}`;
     const writer = holdTaskThenQueueReply(conversation, replyKey);
     try {
@@ -74478,7 +74497,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const stopping = stop();
       // The stage takes the endpoint and the principal, then waits for the
       // task row. It must not hold the conversation while it waits: the
-      // writer's reply takes the conversation by foreign key.
+      // writer's reply takes the conversation by foreign key. Without the
+      // task lock the stage never waits, so this wait times out.
       await waitFor(async () =>
         expect(await blocksAnotherBackend(writerPid)).toBe(true),
       );
