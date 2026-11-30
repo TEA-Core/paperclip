@@ -471,7 +471,7 @@ import {
   DEFAULT_STILLBORN_RUN_TTL_MS,
   DEFAULT_SELF_DECLARED_RUN_TTL_MS,
 } from "./run-stillborn.js";
-import { isExternalPullAgent } from "./agent-work-delivery.js";
+import { isExternalPullAgent, runStampedLastHeartbeatAt } from "./agent-work-delivery.js";
 import {
   LIVE_RUN_CAP_CEILING,
   LIVE_RUN_CAP_RESERVED_SLOTS,
@@ -19644,14 +19644,17 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     source: WakeupOptions["source"],
   ) {
     if (source !== "timer") return;
+    const now = new Date();
     await db
       .update(agents)
       .set({
-        lastHeartbeatAt: new Date(),
-        updatedAt: new Date(),
+        lastHeartbeatAt: runStampedLastHeartbeatAt(now),
+        updatedAt: now,
       })
       .where(eq(agents.id, agentId));
   }
+
+  const externalPullTimerClaimedAt = new Map<string, Date>();
 
   async function claimDueTimerHeartbeat(
     agent: typeof agents.$inferSelect,
@@ -22670,7 +22673,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
 
     const isFirstHeartbeat =
-      options?.wasFirstHeartbeat ?? !existing.lastHeartbeatAt;
+      !isExternalPullAgent(existing) &&
+      (options?.wasFirstHeartbeat ?? !existing.lastHeartbeatAt);
 
     const runningCount = await countRunningRunsForAgent(agentId);
     const nextStatus =
@@ -22691,7 +22695,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         // error so operators see it on the agent page without digging into run
         // events; clear it whenever the agent leaves error.
         errorReason: nextStatus === "error" ? truncateAgentErrorReason(options?.errorCode ? `[${options.errorCode}] ${failureReason ?? ""}` : failureReason) : null,
-        lastHeartbeatAt: new Date(),
+        lastHeartbeatAt: runStampedLastHeartbeatAt(new Date()),
         updatedAt: new Date(),
       })
       .where(and(eq(agents.id, agentId), ne(agents.status, "deleted")))
@@ -35878,7 +35882,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               await tx
                 .update(agents)
                 .set({
-                  lastHeartbeatAt: now,
+                  lastHeartbeatAt: runStampedLastHeartbeatAt(now),
                   updatedAt: now,
                 })
                 .where(eq(agents.id, agentId));
@@ -36310,7 +36314,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           await tx
             .update(agents)
             .set({
-              lastHeartbeatAt: now,
+              lastHeartbeatAt: runStampedLastHeartbeatAt(now),
               updatedAt: now,
             })
             .where(eq(agents.id, agentId));
@@ -37817,10 +37821,6 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           agentsByCompany.get(agent.companyId) ?? [],
         );
         if (!invokability.invokable) continue;
-        // An external_pull agent is never invoked, and its `lastHeartbeatAt`
-        // is its own check-in (POST /agents/me/check-in): a scheduler tick
-        // must not stamp it, or a silent agent would look live.
-        if (isExternalPullAgent(agent)) continue;
         const policy = parseHeartbeatPolicy(agent);
         if (!policy.enabled || policy.intervalSec <= 0) continue;
 
@@ -37842,16 +37842,26 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         }
 
         checked += 1;
-        const baseline = new Date(
-          agent.lastHeartbeatAt ?? agent.createdAt,
-        ).getTime();
+        // An external_pull agent's `lastHeartbeatAt` is its own check-in, so a
+        // timer claim must not stamp it; its doorbell cadence is kept here.
+        const externalPull = isExternalPullAgent(agent);
+        const baseline = Math.max(
+          new Date(agent.lastHeartbeatAt ?? agent.createdAt).getTime(),
+          externalPull ? (externalPullTimerClaimedAt.get(agent.id)?.getTime() ?? 0) : 0,
+        );
         const elapsedMs = now.getTime() - baseline;
         if (elapsedMs < policy.intervalSec * 1000) continue;
-        const timerClaim = await claimDueTimerHeartbeat(
-          agent,
-          now,
-          policy.intervalSec,
-        );
+        let timerClaim: { wasFirstHeartbeat: boolean } | null;
+        if (externalPull) {
+          externalPullTimerClaimedAt.set(agent.id, now);
+          timerClaim = { wasFirstHeartbeat: false };
+        } else {
+          timerClaim = await claimDueTimerHeartbeat(
+            agent,
+            now,
+            policy.intervalSec,
+          );
+        }
         if (!timerClaim) continue;
 
         const run = await enqueueWakeup(agent.id, {

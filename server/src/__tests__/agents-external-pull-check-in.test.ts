@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -34,8 +34,7 @@ describeEmbeddedPostgres("POST /agents/me/check-in", () => {
   }, 20_000);
 
   afterEach(async () => {
-    await db.delete(agents);
-    await db.delete(companies);
+    await db.execute(sql`truncate table companies cascade`);
   });
 
   afterAll(async () => {
@@ -74,6 +73,7 @@ describeEmbeddedPostgres("POST /agents/me/check-in", () => {
       id: companyId,
       name: "CheckIn",
       issuePrefix: `CI${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`,
+      defaultResponsibleUserId: "responsible-user",
     });
     const agentId = randomUUID();
     await db.insert(agents).values({
@@ -188,15 +188,106 @@ describeEmbeddedPostgres("POST /agents/me/check-in", () => {
     expect(res.body.live).toBe(false);
   });
 
-  it("the scheduler never ticks or stamps an external_pull agent, so only its own check-in counts", async () => {
+  async function checkInRows(agentId: string) {
+    return db
+      .select({ details: activityLog.details })
+      .from(activityLog)
+      .where(and(eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.external_pull_checked_in")));
+  }
+
+  it("records an activity row only when the agent becomes live, not on a routine refresh", async () => {
+    const { companyId, agentId } = await seed();
+    const app = appFor(agentActor(companyId, agentId));
+
+    const first = await request(app).post("/api/agents/me/check-in").send({});
+    expect(first.status).toBe(200);
+    expect(await checkInRows(agentId)).toEqual([
+      { details: { becameLive: true, recoveryHoldsResolved: 0, liveWindowMs: EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS } },
+    ]);
+
+    const refresh = await request(app).post("/api/agents/me/check-in").send({});
+    expect(refresh.status).toBe(200);
+    expect(await checkInRows(agentId)).toHaveLength(1);
+
+    await db
+      .update(agents)
+      .set({ lastHeartbeatAt: new Date(Date.now() - EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS - 60_000) })
+      .where(eq(agents.id, agentId));
+    const afterLapse = await request(app).post("/api/agents/me/check-in").send({});
+    expect(afterLapse.status).toBe(200);
+    const rows = await checkInRows(agentId);
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => (row.details as Record<string, unknown>).becameLive === true)).toBe(true);
+  });
+
+  it("records no activity row for a paused agent that cannot become live", async () => {
+    const { companyId, agentId } = await seed({ workDelivery: "external_pull" }, "paused");
+
+    const res = await request(appFor(agentActor(companyId, agentId))).post("/api/agents/me/check-in").send({});
+
+    expect(res.status).toBe(200);
+    expect(await lastHeartbeatAt(agentId)).not.toBeNull();
+    expect(await checkInRows(agentId)).toHaveLength(0);
+  });
+
+  it("keeps timer doorbells for an external_pull agent without stamping its liveness", async () => {
     const { agentId } = await seed({
       workDelivery: "external_pull",
       heartbeat: { enabled: true, intervalSec: 60, wakeOnDemand: true },
     });
+    const heartbeat = heartbeatService(db);
+    const tickAt = new Date(Date.now() + 10 * 60_000);
 
-    const result = await heartbeatService(db).tickTimers(new Date(Date.now() + 10 * 60_000));
-
-    expect(result).toMatchObject({ checked: 0, enqueued: 0, skipped: 0 });
+    const first = await heartbeat.tickTimers(tickAt);
+    expect(first.checked).toBe(1);
+    const timerWakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.source, "timer")));
+    expect(timerWakes).toHaveLength(1);
     expect(await lastHeartbeatAt(agentId)).toBeNull();
+
+    const tooSoon = await heartbeat.tickTimers(new Date(tickAt.getTime() + 30_000));
+    expect(tooSoon.enqueued + tooSoon.skipped).toBe(0);
+
+    const due = await heartbeat.tickTimers(new Date(tickAt.getTime() + 61_000));
+    expect(due.checked).toBe(1);
+    const laterWakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.source, "timer")));
+    expect(laterWakes).toHaveLength(2);
+    expect(await lastHeartbeatAt(agentId)).toBeNull();
+  });
+
+  it("a finished doorbell run does not stamp an external_pull agent's liveness, but still stamps an invoked agent", async () => {
+    const { companyId, agentId } = await seed();
+    const invokedAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: invokedAgentId,
+      companyId,
+      name: "invoked",
+      role: "engineer",
+      status: "running",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
+    const runIds = [randomUUID(), randomUUID()];
+    await db.insert(heartbeatRuns).values([
+      { id: runIds[0], companyId, agentId, invocationSource: "assignment", status: "queued" },
+      { id: runIds[1], companyId, agentId: invokedAgentId, invocationSource: "assignment", status: "queued" },
+    ]);
+    const heartbeat = heartbeatService(db);
+
+    await heartbeat.cancelRun(runIds[0]);
+    await heartbeat.cancelRun(runIds[1]);
+
+    expect(await lastHeartbeatAt(agentId)).toBeNull();
+    expect(await lastHeartbeatAt(invokedAgentId)).not.toBeNull();
+    const [pullAgent] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, agentId));
+    expect(pullAgent?.status).toBe("idle");
   });
 });

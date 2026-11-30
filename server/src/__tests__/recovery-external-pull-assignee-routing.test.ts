@@ -631,6 +631,89 @@ describeEmbeddedPostgres("recovery sweeps leave external-pull assignees' cards w
     expect(reopened.filter((action) => action.status !== "resolved")).toHaveLength(1);
   });
 
+  async function checkInViaRoute(fleet: Fleet) {
+    const { errorHandler } = await import("../middleware/index.js");
+    const { agentRoutes } = await import("../routes/agents.js");
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as unknown as { actor: Record<string, unknown> }).actor = {
+        type: "agent",
+        agentId: fleet.externalAgentId,
+        companyId: fleet.companyId,
+        source: "agent_key",
+      };
+      next();
+    });
+    app.use("/api", agentRoutes(db));
+    app.use(errorHandler);
+    return request(app).post("/api/agents/me/check-in").send({});
+  }
+
+  async function checkInActivity(agentId: string) {
+    return db
+      .select({ details: activityLog.details })
+      .from(activityLog)
+      .where(and(eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.external_pull_checked_in")));
+  }
+
+  it("check-in: resolves the owner-unavailable hold on its card and records how many it resolved", async () => {
+    const fleet = await seedFleet();
+    const { issueId } = await seedStrandedCard(fleet.companyId, fleet.externalAgentId);
+    await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, issueId));
+    const { svc } = makeSweep();
+    await svc.reconcileStrandedAssignedIssues();
+    const [hold] = await recoveryActionRows(issueId);
+    expect(hold.kind).toBe("no_live_path_owner_unavailable");
+
+    const res = await checkInViaRoute(fleet);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.recoveryHoldsResolved).toBe(1);
+    const [resolved] = await recoveryActionRows(issueId);
+    expect(resolved.id).toBe(hold.id);
+    expect(resolved.status).toBe("resolved");
+    expect(resolved.outcome).toBe("restored");
+    const rows = await checkInActivity(fleet.externalAgentId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].details).toMatchObject({ becameLive: true, recoveryHoldsResolved: 1 });
+
+    const refresh = await checkInViaRoute(fleet);
+    expect(refresh.body.recoveryHoldsResolved).toBe(0);
+    expect(await checkInActivity(fleet.externalAgentId)).toHaveLength(1);
+  });
+
+  it("check-in: a refresh while already live that resolves a hold still records it", async () => {
+    const fleet = await seedFleet();
+    const { issueId } = await seedStrandedCard(fleet.companyId, fleet.externalAgentId);
+    await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, issueId));
+    const { svc } = makeSweep();
+    await svc.reconcileStrandedAssignedIssues();
+    await checkIn(fleet.externalAgentId);
+
+    const res = await checkInViaRoute(fleet);
+
+    expect(res.body.recoveryHoldsResolved).toBe(1);
+    const rows = await checkInActivity(fleet.externalAgentId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].details).toMatchObject({ becameLive: false, recoveryHoldsResolved: 1 });
+  });
+
+  it("check-in: leaves the hold on a card the board overrode", async () => {
+    const fleet = await seedFleet();
+    const { issueId } = await seedStrandedCard(fleet.companyId, fleet.externalAgentId);
+    await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, issueId));
+    await clearExemptionAsBoard(fleet.companyId, issueId);
+    const { svc } = makeSweep();
+    await svc.reconcileStrandedAssignedIssues();
+
+    const res = await checkInViaRoute(fleet);
+
+    expect(res.body.recoveryHoldsResolved).toBe(0);
+    const actions = await recoveryActionRows(issueId);
+    expect(actions.filter((action) => action.status !== "resolved")).toHaveLength(1);
+  });
+
   async function createIssueRoutesApp() {
     const { errorHandler } = await import("../middleware/index.js");
     const { issueRoutes } = await import("../routes/issues.js");

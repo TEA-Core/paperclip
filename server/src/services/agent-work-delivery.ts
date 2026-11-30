@@ -1,4 +1,5 @@
-import type { agents } from "@paperclipai/db";
+import { agents } from "@paperclipai/db";
+import { sql, type SQL } from "drizzle-orm";
 import { asString, parseObject } from "../adapters/utils.js";
 import { forbidden } from "../errors.js";
 
@@ -45,6 +46,19 @@ export function parseAgentWorkDelivery(agent: AgentWorkDeliveryInput): AgentWork
 
 export function isExternalPullAgent(agent: AgentWorkDeliveryInput) {
   return parseAgentWorkDelivery(agent) === "external_pull";
+}
+
+/**
+ * The `lastHeartbeatAt` value for a run-side stamp (run finalization, timer
+ * skips) in an `UPDATE agents` statement. An `external_pull` agent keeps its
+ * current value: its `lastHeartbeatAt` is its own check-in
+ * (`POST /api/agents/me/check-in`), and a doorbell run must not make an absent
+ * pull agent look live. Mirrors `parseAgentWorkDelivery`.
+ */
+export function runStampedLastHeartbeatAt(at: Date): SQL<Date | null> {
+  const declared = sql`lower(btrim(coalesce(${agents.runtimeConfig} ->> ${sql.raw(`'${AGENT_WORK_DELIVERY_RUNTIME_CONFIG_KEY}'`)}, '')))`;
+  const spellings = sql.join([...EXTERNAL_PULL_SPELLINGS].map((spelling) => sql`${spelling}`), sql`, `);
+  return sql<Date | null>`case when ${declared} in (${spellings}) then ${agents.lastHeartbeatAt} else ${at.toISOString()}::timestamptz end`;
 }
 
 /**
