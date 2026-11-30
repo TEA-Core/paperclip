@@ -7227,7 +7227,7 @@ describe("evaluateDoneTierDeclaration", () => {
           expect(result.tier2Audit).toBeUndefined();
         });
 
-        it.each(["exit 0", "exit\t0", "exit  0", "failed=0", "scanned=4", "unevaluated=0", "scanned=42.", "failed=0.", "unevaluated=0.", "exit 0."])(
+        it.each(["exit 0", "exit\t0", "exit  0", "exit\u00a00", "exit\f0", "failed=0", "scanned=4", "unevaluated=0", "scanned=42.", "failed=0.", "unevaluated=0.", "exit 0."])(
           "accepts a consistent probe-run counter alone: %s",
           async (predicate) => {
             const result = await evaluatePredicate(predicate);
