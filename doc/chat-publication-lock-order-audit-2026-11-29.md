@@ -225,7 +225,7 @@ can wait. It counts three kinds of conversation lock: a drizzle `.for(...)` on
 `chatConversations` (also through a local `const query = () => ...` builder),
 a `lockPublicationScope` or `lockPublicationScopes` call that passes a
 conversation id, and a raw `FOR ...` clause on `chat_conversations`. Issue
-locks are the same shapes on `issues`. An issue lock with `noWait: true` (or a
+locks are the same shapes on `issues`. An issue lock whose options are a literal `{ noWait: true }` object (or a
 raw `NOWAIT` right after its `FOR` clause) does not wait and is not reported as
 the later issue lock; any other `noWait` value can wait and is reported.
 

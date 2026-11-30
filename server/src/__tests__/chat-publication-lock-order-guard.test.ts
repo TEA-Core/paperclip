@@ -172,6 +172,15 @@ describe("chat publication lock order: endpoint, issue, conversation", () => {
             await tx.select().from(chatConversations).where(eq(chatConversations.id, conversationId)).for("update");
             await tx.select().from(issues).where(eq(issues.id, issueId)).for("update", { noWait: nonblocking });
             await tx.select().from(issues).where(eq(issues.id, issueId)).for("update", { noWait: false });
+            await tx.select().from(issues).where(eq(issues.id, issueId)).for("update", nonblocking ? { noWait: true } : undefined);
+          }
+        `),
+      ).toHaveLength(1);
+      expect(
+        scan(`
+          async function maybeWait(tx, conversationId, issueId, nonblocking) {
+            await tx.select().from(chatConversations).where(eq(chatConversations.id, conversationId)).for("update");
+            await tx.select().from(issues).where(eq(issues.id, issueId)).for("update", nonblocking ? { noWait: true } : undefined);
           }
         `),
       ).toHaveLength(1);
