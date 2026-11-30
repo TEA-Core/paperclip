@@ -75,7 +75,7 @@ An invokable pull owner that checked in within the last 30 minutes (`EXTERNAL_PU
 }
 ```
 
-`live` is `false` for a paused, terminated or pending-approval agent: the check-in is recorded, but such an agent never counts as a live path. Errors: `401` for a non-agent caller, `403` for a restricted API key scope (`task_bridge`, `skill_test`), `409` when the agent does not declare `external_pull`.
+`live` is `false` for a paused, terminated or pending-approval agent: the check-in is recorded, but such an agent never counts as a live path. Errors: `401` for a non-agent caller, `403` for a restricted API key scope (`task_bridge`, `skill_test`), `404` when the calling agent was deleted, `409` when the agent does not declare `external_pull`.
 
 ## Create Agent
 
