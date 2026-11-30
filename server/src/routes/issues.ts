@@ -273,6 +273,7 @@ import {
   shouldPublishApprovalStatus,
   ladderIncompleteStageIds,
   ladderIsTerminallyApproved,
+  cardHasDeliveryBranch,
   readCardDeliveryBranchHeadSha,
   MERGE_ARMING_REFUSED_ON_CLOSE_ACTION,
   MERGE_ARMING_ACTOR_ID,
@@ -488,7 +489,7 @@ import {
   executionDecisionBindingMatches,
   listCurrentPolicyApprovedStageIds,
   durableApprovalHeadMismatches,
-  headRecordingApprovalStageIds,
+  reliedApprovalStageIds,
   fullCommitSha,
   type HeadBoundDecisionRow,
   type DurableApprovalIssue,
@@ -6623,7 +6624,7 @@ export function issueRoutes(
    * lock resolves it before taking the lock.
    */
   const resolveDurableApprovalCloseHead = async (
-    issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+    issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
     policy: NormalizedExecutionPolicy | null,
     approvals: DurableApprovalsForDone | undefined,
     requiresDeliveredHead: boolean,
@@ -6677,16 +6678,19 @@ export function issueRoutes(
     skippedStageIds: readonly string[];
   };
   /**
-   * SUP-24233 (release assurance round 2): a `done` that records no decision
-   * of its own (for example a board close of a pending or completed ladder, or
-   * the assignee's close of a completed one) closes on approvals that are
-   * already recorded. Each of those approvals whose latest decision row names
-   * a head must name exactly the card's live delivery-branch head, or the
-   * close is refused with `409 durable_approval_head_mismatch`. Returns the
-   * bound head (`knownHeadSha` when the door already read it), or undefined
-   * when no such approval names a head, which reads nothing from GitHub. The
-   * door re-checks the rows under the issue row lock
-   * (`assertRecordedApprovalsStillBound`).
+   * SUP-24233 (release assurance rounds 2 to 4): a `done` that records no
+   * decision of its own (for example a board close of a pending or completed
+   * ladder, or the assignee's close of a completed one) closes on approvals
+   * that are already recorded. The latest decision row of each of those
+   * stages must name exactly the card's live delivery-branch head; another
+   * head or an abbreviated head refuses the close with `409
+   * durable_approval_head_mismatch`. A row with no head is refused too when
+   * the card has a delivery branch to read a head from; a card with no
+   * delivery branch has no head to bind, so such a row binds nothing there.
+   * Returns the bound head (`knownHeadSha` when the door already read it), or
+   * undefined when the close relies on no recorded approval that binds a head,
+   * which reads nothing from GitHub. The door re-checks the rows under the
+   * issue row lock (`assertRecordedApprovalsStillBound`).
    */
   const resolveRecordedApprovalCloseHead = async (
     issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
@@ -6695,18 +6699,26 @@ export function issueRoutes(
   ): Promise<string | undefined> => {
     if (!close.policy?.stages.length) return knownHeadSha;
     const decisions = await loadCloseDecisionRows(db, issue);
-    const stageIds = headRecordingApprovalStageIds({
+    const reliedStageIds = (countHeadlessRows: boolean) => reliedApprovalStageIds({
       policy: close.policy,
-      states: close.states as Parameters<typeof headRecordingApprovalStageIds>[0]["states"],
+      states: close.states as Parameters<typeof reliedApprovalStageIds>[0]["states"],
       decisions,
       skippedStageIds: close.skippedStageIds,
+      countHeadlessRows,
     });
+    if (reliedStageIds(true).length === 0) return knownHeadSha;
+    const stageIds = reliedStageIds(knownHeadSha !== undefined || await cardHasDeliveryBranch(db, issue));
     if (stageIds.length === 0) return knownHeadSha;
     const closingHeadSha = knownHeadSha ?? fullCommitSha(await readCardDeliveryBranchHeadSha(db, issue));
     assertApprovalsBoundToHead(decisions, stageIds, closingHeadSha);
     return closingHeadSha!;
   };
-  /** Under the issue row lock: no applicable approval that names a head may name another head than `boundHeadSha`. */
+  /**
+   * Under the issue row lock: every approval the close relies on must still
+   * name exactly `boundHeadSha`. A bound head means the card has a delivery
+   * branch, so a row with no head counts there; with no bound head only a row
+   * that names a head does (none did before the lock).
+   */
   const assertRecordedApprovalsStillBound = async (
     tx: Db,
     issue: { id: string; companyId: string },
@@ -6715,11 +6727,12 @@ export function issueRoutes(
   ): Promise<void> => {
     if (!close.policy?.stages.length) return;
     const decisions = await loadCloseDecisionRows(tx, issue);
-    const stageIds = headRecordingApprovalStageIds({
+    const stageIds = reliedApprovalStageIds({
       policy: close.policy,
-      states: close.states as Parameters<typeof headRecordingApprovalStageIds>[0]["states"],
+      states: close.states as Parameters<typeof reliedApprovalStageIds>[0]["states"],
       decisions,
       skippedStageIds: close.skippedStageIds,
+      countHeadlessRows: boundHeadSha !== undefined,
     });
     if (stageIds.length > 0 && durableApprovalHeadMismatches(decisions, stageIds, boundHeadSha ?? null).length > 0) {
       throw conflict(
@@ -22361,11 +22374,11 @@ export function issueRoutes(
       ) {
         throw unresolvableLadderConflict();
       }
-      // SUP-24233 (release assurance round 2): a close that records no decision
-      // of its own (a board close of a pending or completed ladder, or the
-      // assignee's close of a completed one) rests on approvals already
-      // recorded. Each one that names a head must name the delivery-branch
-      // head, checked here before the guard and again under the row lock.
+      // SUP-24233 (release assurance rounds 2 and 3): a close that records no
+      // decision of its own (a board close of a pending or completed ladder, or
+      // the assignee's close of a completed one) rests on approvals already
+      // recorded. Each one must name the delivery-branch head (no head is a
+      // mismatch), checked here before the guard and again under the row lock.
       if (!transition.decision && patchRequiresDeliveredHead && Boolean(nextExecutionPolicy?.stages.length)) {
         recordedApprovalClose = {
           policy: nextExecutionPolicy,

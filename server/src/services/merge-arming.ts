@@ -4678,25 +4678,65 @@ async function fetchBranchHeadShaAcrossCandidates(
  * branch, the execution workspace branch on the card's github.com project
  * repository, read across the resolvable token candidates. When GitHub
  * answers that the ref is absent (404: a merged PR's head branch is usually
- * deleted), it is the full head SHA of the most recently merged pull request
- * from that branch into the same repository. Null when the card records no such branch or
- * repository, the ref read fails in any other way, or no merged pull request
- * head can be read; the caller fails closed on null.
+ * deleted) and the branch is the card's own (`branchIsOwn`, never a branch
+ * another card owns), it is the full head SHA of the most recently merged
+ * pull request from that branch into the repository's live default branch.
+ * Null when the card records no such branch or repository, the ref read fails
+ * in any other way, the branch is not the card's own, or no such merged pull
+ * request head can be read; the caller fails closed on null.
  */
 export async function readCardDeliveryBranchHeadSha(
   db: Db,
-  issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+  issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
 ): Promise<string | null> {
   try {
     const ctx = await resolveIssueRepoContext(db, issue);
-    const repo = ctx?.repoUrl ? parseRepoUrl(ctx.repoUrl) : null;
-    if (!ctx?.branch || !repo || repo.hostname.toLowerCase() !== "github.com") return null;
+    const repo = deliveryBranchRepo(ctx);
+    if (!ctx?.branch || !repo) return null;
     const branchHead = await fetchBranchHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch);
     if (branchHead.headSha !== null || branchHead.status !== 404) return branchHead.headSha;
+    const ownership = await resolveCardDeliveryBranchOwnership(db, issue.companyId, issue.id);
+    if (!ownership.branchIsOwn || ownership.branch !== ctx.branch) return null;
     return await fetchMergedBranchPullRequestHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch);
   } catch {
     return null;
   }
+}
+
+function deliveryBranchRepo(ctx: IssueRepoContext | null) {
+  const repo = ctx?.branch && ctx.repoUrl ? parseRepoUrl(ctx.repoUrl) : null;
+  return repo && repo.hostname.toLowerCase() === "github.com" ? repo : null;
+}
+
+/**
+ * SUP-24233 (release assurance round 4): whether the card records a delivery
+ * branch on a github.com repository, so `readCardDeliveryBranchHeadSha` has a
+ * head to read. Reads only the database. True when the read fails, so the
+ * caller fails closed.
+ */
+export async function cardHasDeliveryBranch(
+  db: Db,
+  issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+): Promise<boolean> {
+  try {
+    return deliveryBranchRepo(await resolveIssueRepoContext(db, issue)) !== null;
+  } catch {
+    return true;
+  }
+}
+
+/** The repository's live default branch as GitHub reports it, or null when it cannot be read. */
+async function fetchRepositoryDefaultBranch(token: string, owner: string, repo: string): Promise<string | null> {
+  const response = await ghFetch(`${gitHubApiBase("github.com")}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+    },
+  });
+  if (!response.ok) return null;
+  const body = (await response.json().catch(() => null)) as { default_branch?: unknown } | null;
+  return typeof body?.default_branch === "string" && body.default_branch.length > 0 ? body.default_branch : null;
 }
 
 async function fetchMergedBranchPullRequestHeadShaAcrossCandidates(
@@ -4719,23 +4759,32 @@ async function fetchMergedBranchPullRequestHeadShaAcrossCandidates(
     });
     if ((response.status === 401 || response.status === 403) && i < candidates.length - 1) continue;
     if (!response.ok) return null;
+    const defaultBranch = await fetchRepositoryDefaultBranch(candidates[i]!.token, owner, repo);
+    if (defaultBranch === null) return null;
     const body = await response.json().catch(() => null);
-    let latest: { headSha: string; mergedAtMs: number } | null = null;
+    let latest: { number: number; headSha: string; mergedAtMs: number } | null = null;
     for (const pr of Array.isArray(body) ? body as Array<Record<string, unknown>> : []) {
       const head = pr.head as { sha?: unknown; ref?: unknown; repo?: { full_name?: unknown } | null } | null;
-      const base = pr.base as { repo?: { full_name?: unknown } | null } | null;
+      const base = pr.base as { ref?: unknown; repo?: { full_name?: unknown } | null } | null;
       const headSha = readFullSha(head?.sha);
       const mergedAtMs = typeof pr.merged_at === "string" ? Date.parse(pr.merged_at) : Number.NaN;
       if (
         !headSha ||
+        typeof pr.number !== "number" ||
         !Number.isFinite(mergedAtMs) ||
         head?.ref !== branch ||
+        base?.ref !== defaultBranch ||
         String(head?.repo?.full_name ?? "").toLowerCase() !== fullName ||
         String(base?.repo?.full_name ?? "").toLowerCase() !== fullName
       ) continue;
-      if (!latest || mergedAtMs > latest.mergedAtMs) latest = { headSha, mergedAtMs };
+      if (!latest || mergedAtMs > latest.mergedAtMs) latest = { number: pr.number, headSha, mergedAtMs };
     }
-    return latest?.headSha ?? null;
+    if (!latest) return null;
+    // The list carries no `merged` flag; the pull request itself must say merged, on the same head and base.
+    const live = await fetchPullRequestHeadSha(candidates[i]!.token, owner, repo, latest.number);
+    return live.ok && live.merged === true && readFullSha(live.headSha) === latest.headSha && live.baseRef === defaultBranch
+      ? latest.headSha
+      : null;
   }
   return null;
 }

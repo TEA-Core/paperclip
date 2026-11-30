@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, durableApprovalHeadMismatches, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, headRecordingApprovalStageIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
+import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, durableApprovalHeadMismatches, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, reliedApprovalStageIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
 import { HttpError } from "../errors.js";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 
@@ -2137,7 +2137,7 @@ describe("issue execution policy transitions", () => {
         .toEqual([{ stageId: "s1", deliveredHeadSha: headA }]);
     });
 
-    it("lists the stages a decision-less close rests on whose latest row names a head (SUP-24233 round 2)", () => {
+    it("lists every stage a decision-less close rests on; a stage without a recorded head only when the card has a delivery branch (SUP-24233 rounds 2 to 4)", () => {
       const head = "a".repeat(40);
       const [s1, s2, s3, s4] = [1, 2, 3, 4].map((n) => `0000000${n}-0000-4000-8000-000000000000`);
       const row = (id: string, stageId: string, createdAt: string, outcome: string, deliveredHeadSha: string | null) =>
@@ -2148,7 +2148,7 @@ describe("issue execution policy transitions", () => {
         row("d-1", s1, "2026-11-12T19:00:00Z", "approved", head),
         // s2: completed in the state, latest row names a head -> counted even when not approved.
         row("d-2", s2, "2026-11-12T19:00:00Z", "changes_requested", head),
-        // s3: approved but its latest row records no head -> not counted.
+        // s3: approved but its latest row records no head -> counted only with countHeadlessRows (the head check refuses it).
         row("d-3", s3, "2026-11-12T19:00:00Z", "approved", head),
         row("d-4", s3, "2026-11-12T19:30:00Z", "approved", null),
         // s4: approved with a head, but skipped -> not counted.
@@ -2169,9 +2169,11 @@ describe("issue execution policy transitions", () => {
         lastDecisionOutcome: null,
       };
 
-      expect(headRecordingApprovalStageIds({ policy, states: [pendingState, null], decisions, skippedStageIds: [s4] }))
+      expect(reliedApprovalStageIds({ policy, states: [pendingState, null], decisions, skippedStageIds: [s4], countHeadlessRows: true }))
+        .toEqual([s1, s2, s3]);
+      expect(reliedApprovalStageIds({ policy, states: [pendingState, null], decisions, skippedStageIds: [s4], countHeadlessRows: false }))
         .toEqual([s1, s2]);
-      expect(headRecordingApprovalStageIds({ policy: null, states: [], decisions })).toEqual([]);
+      expect(reliedApprovalStageIds({ policy: null, states: [], decisions, countHeadlessRows: true })).toEqual([]);
     });
 
     it("still arms the stage when no durable approval exists", () => {

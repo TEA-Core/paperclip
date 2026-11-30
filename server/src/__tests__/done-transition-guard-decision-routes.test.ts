@@ -3364,21 +3364,32 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     }
 
     /**
-     * Answer the delivery branch's closed-pull-request list with one pull
-     * request from that branch into TEA-Core/paperclip, merged on `head`.
+     * Answer the delivery branch's closed-pull-request list and that pull
+     * request itself: one pull request from that branch into
+     * TEA-Core/paperclip, merged on `head` into the repository's live default
+     * branch, and answer that default branch. `pr` overrides the merged flag or
+     * the base branch of that pull request.
      */
-    function serveMergedBranchPullRequest(head: string) {
+    function serveMergedBranchPullRequest(head: string, pr: { merged?: boolean; baseRef?: string } = {}) {
+      const defaultBranch = "fold/tea-patches-v2026.722.0";
       const answer = mockGhFetch.getMockImplementation();
       mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
         const parsed = new URL(url);
+        const pullRequest = (branch: string) => ({
+          number: 404,
+          merged_at: "2026-11-12T20:00:00Z",
+          head: { sha: head, ref: branch, repo: { full_name: "TEA-Core/paperclip" } },
+          base: { ref: pr.baseRef ?? defaultBranch, repo: { full_name: "TEA-Core/paperclip" } },
+        });
+        if (parsed.pathname === "/repos/TEA-Core/paperclip") {
+          return new Response(JSON.stringify({ default_branch: defaultBranch }), { status: 200 });
+        }
         if (parsed.pathname.endsWith("/pulls") && parsed.searchParams.get("state") === "closed") {
-          const branch = parsed.searchParams.get("head")!.split(":")[1];
-          return new Response(JSON.stringify([{
-            number: 404,
-            merged_at: "2026-11-12T20:00:00Z",
-            head: { sha: head, ref: branch, repo: { full_name: "TEA-Core/paperclip" } },
-            base: { ref: "main", repo: { full_name: "TEA-Core/paperclip" } },
-          }]), { status: 200 });
+          // The list carries no `merged` flag, as on GitHub.
+          return new Response(JSON.stringify([pullRequest(parsed.searchParams.get("head")!.split(":")[1]!)]), { status: 200 });
+        }
+        if (parsed.pathname === "/repos/TEA-Core/paperclip/pulls/404") {
+          return new Response(JSON.stringify({ ...pullRequest("delivery"), state: "closed", merged: pr.merged ?? true }), { status: 200 });
         }
         return answer!(url, init);
       });
@@ -3576,10 +3587,12 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
      */
     async function closeReopenAndCloseAgain(
       card: { companyId: string; implementerAgentId: string; issueId: string; identifier: string },
-      { branchHead = DELIVERY_HEAD, approvalHead, mergedPullRequestHead }: {
+      { branchHead = DELIVERY_HEAD, approvalHead, mergedPullRequestHead, mergedPullRequest, beforeSecondClose }: {
         branchHead?: string | number | null;
         approvalHead?: string | null;
         mergedPullRequestHead?: string;
+        mergedPullRequest?: { merged?: boolean; baseRef?: string };
+        beforeSecondClose?: () => Promise<void>;
       } = {},
     ) {
       mockMergedBranch();
@@ -3592,7 +3605,8 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       await db.update(issues).set({ status: "in_progress", executionState: null }).where(eq(issues.id, card.issueId));
       if (approvalHead !== undefined) await bindDecisionRowsToHead(card.issueId, approvalHead);
       if (branchHead !== DELIVERY_HEAD) serveDeliveryBranchHead(branchHead);
-      if (mergedPullRequestHead) serveMergedBranchPullRequest(mergedPullRequestHead);
+      if (mergedPullRequestHead) serveMergedBranchPullRequest(mergedPullRequestHead, mergedPullRequest);
+      await beforeSecondClose?.();
 
       currentActor = agentActor(card.companyId, card.implementerAgentId, await seedRun(card.companyId, card.implementerAgentId, card.issueId));
       return request(app)
@@ -3749,6 +3763,39 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       });
     });
 
+    it("PATCH: a done after a reopen is refused, never closed on a merged pull request head, when its delivery branch is owned by another card (SUP-24233)", async () => {
+      const card = await seedBoardApprovedCard("S24233J");
+      const otherCard = await seedBoardApprovedCard("S24233O");
+
+      const res = await closeReopenAndCloseAgain(card, {
+        branchHead: null,
+        mergedPullRequestHead: DELIVERY_HEAD,
+        beforeSecondClose: async () => {
+          await db.update(executionWorkspaces).set({ sourceIssueId: otherCard.issueId })
+            .where(eq(executionWorkspaces.sourceIssueId, card.issueId));
+        },
+      });
+
+      await expectHeadMismatchRefusal(card, res, {
+        closingHeadSha: null,
+        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
+      });
+    });
+
+    it.each([
+      ["is not marked merged", "S24233S", { merged: false }],
+      ["was merged into another branch than the default branch", "S24233U", { baseRef: "other" }],
+    ])("PATCH: a done after a reopen is refused when the delivery branch is gone and its pull request %s (SUP-24233)", async (_label, prefix, mergedPullRequest) => {
+      const card = await seedBoardApprovedCard(prefix);
+
+      const res = await closeReopenAndCloseAgain(card, { branchHead: null, mergedPullRequestHead: DELIVERY_HEAD, mergedPullRequest });
+
+      await expectHeadMismatchRefusal(card, res, {
+        closingHeadSha: null,
+        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
+      });
+    });
+
     it("PATCH: a board done on a completed ladder closes on the merged pull request head when the delivery branch is gone (SUP-24233)", async () => {
       const { companyId, issueId, identifier } = await seedBoardApprovedCard("S24233Y");
       currentActor = boardOwner(companyId);
@@ -3880,7 +3927,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       return row;
     }
 
-    function expectStaleApprovalRefused(res: request.Response, stageId: string, recordedHead: string) {
+    function expectStaleApprovalRefused(res: request.Response, stageId: string, recordedHead: string | null) {
       expect(res.status, JSON.stringify(res.body)).toBe(409);
       expect(res.body.details).toEqual({
         code: "durable_approval_head_mismatch",
@@ -3906,6 +3953,16 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect((await cardRow(seeded.issueId))?.status).toBe("done");
+    });
+
+    it("PATCH: a board done on a pending ladder is refused when its recorded approval names no head (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24234A");
+      await bindDecisionRowsToHead(seeded.issueId, null);
+
+      const res = await boardDone(seeded);
+
+      expectStaleApprovalRefused(res, seeded.firstStageId, null);
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_review");
     });
 
     it("PATCH: a board done on a completed ladder is refused when its recorded approval names another head (SUP-24233)", async () => {
