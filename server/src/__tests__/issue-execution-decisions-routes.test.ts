@@ -1279,9 +1279,32 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       });
 
       await expectRefused(fixture, await review.approve(MERGE_SHA), {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: /),
         landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded" },
         remedy: expect.stringContaining("approvalStatus.approvedHeadSha"),
       });
+    });
+
+    // A merge-first delivery whose PR merged before the review stage armed: the merged PR is linked,
+    // so the refusal names the merged-first gate and the board close, never a missing PR.
+    it("names the merged-first gate, not no-pr, when a linked PR is merged but no reviewed head was recorded", async () => {
+      const fixture = await pendingDelivery({ missing: true });
+      const review = await mergedFirstReview(fixture, [merged(4412, true, { mergeCommitSha: MERGE_SHA })], {
+        reviewedHeadSha: null,
+      });
+
+      const response = await review.approve(MERGE_SHA);
+
+      await expectRefused(fixture, response, {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: the linked pull request TEA-Core\/paperclip#4412 is MERGED/),
+        landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded", reason: expect.stringContaining("TEA-Core/paperclip#4412") },
+        deterministic: true,
+        remedy: expect.stringContaining(
+          "have a board user close the card with an accepted doneTransitionOverride (disposition merged-elsewhere)",
+        ),
+      });
+      expect(response.body.details.reason).not.toContain("no-pr");
+      expect(response.body.details.remedy).not.toContain("no-pr");
     });
 
     it("refuses when the reviewed head was recorded after the primary pull request merged", async () => {
@@ -1305,6 +1328,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       });
 
       await expectRefused(fixture, await review.approve(MERGE_SHA), {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: /),
         landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded", reason: expect.stringContaining("approvedAt") },
       });
     });

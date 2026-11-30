@@ -5164,10 +5164,16 @@ export function issueRoutes(
         };
         return;
       }
-      const disposition = finalDeliveryRefusalDisposition(verdict.reason, verdict.landingProofRefusal?.code);
-      const remedy = `Delivery owner ${deliveryOwnerIssueId}: ${verdict.remedy ?? "provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again."} ${verdict.reason}${disposition.text}`;
+      // A merged-first refusal for lack of a recorded reviewed head keeps the
+      // resolver's no-pr class (the admissions above), but a merged PR IS linked:
+      // the 409 names the gate that refused, not a missing PR.
+      const reason = verdict.reason.startsWith("no-pr:") && verdict.landingProofRefusal?.code === "merged_first_reviewed_head_unrecorded"
+        ? `merged_first_reviewed_head_unrecorded: ${verdict.landingProofRefusal.reason}`
+        : verdict.reason;
+      const disposition = finalDeliveryRefusalDisposition(reason, verdict.landingProofRefusal?.code);
+      const remedy = `Delivery owner ${deliveryOwnerIssueId}: ${verdict.remedy ?? "provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again."} ${reason}${disposition.text}`;
       throw conflict("Final repository delivery preflight refused; stage remains pending", {
-        code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId, remedy,
+        code: "approval_final_delivery_preflight", reason, deliveryOwnerIssueId, remedy,
         deterministic: disposition.deterministic,
         ...(verdict.landingProofRefusal ? { landingProofRefusal: verdict.landingProofRefusal } : {}),
       });
