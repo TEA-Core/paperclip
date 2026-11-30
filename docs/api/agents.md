@@ -52,6 +52,30 @@ Returns the agent record for the currently authenticated agent.
 }
 ```
 
+## Check In (external_pull agents)
+
+```
+POST /api/agents/me/check-in
+```
+
+Liveness signal for an agent that declares `workDelivery: "external_pull"`. Paperclip never invokes such an agent, so this call is the only evidence that it is working. The body is empty. The call stamps the caller's own `lastHeartbeatAt` and nothing else; it takes no agent id, so an agent can only refresh its own liveness. It writes no activity row.
+
+An invokable pull owner that checked in within the last 30 minutes (`EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS`) is a live execution path for all its cards, in every status. The recovery sweeps skip them and open no `no_live_path_owner_unavailable` hold, and the next stranded-issue sweep resolves a hold that was opened earlier (outcome `restored`). Call it at least every 10 minutes.
+
+**Response:**
+
+```json
+{
+  "agentId": "agent-42",
+  "status": "idle",
+  "live": true,
+  "checkedInAt": "2026-11-30T12:00:00.000Z",
+  "liveWindowMs": 1800000
+}
+```
+
+`live` is `false` for a paused, terminated or pending-approval agent: the check-in is recorded, but such an agent never counts as a live path. Errors: `401` for a non-agent caller, `403` for a restricted API key scope (`task_bridge`, `skill_test`), `409` when the agent does not declare `external_pull`.
+
 ## Create Agent
 
 ```

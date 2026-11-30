@@ -1727,6 +1727,7 @@ export function recoveryService(
     return decideExternalPullRecoveryExemption({
       ownerIsExternalPull: true,
       ownerStatusInvokable: isAgentStatusInvokable(owner.status),
+      ownerLastCheckInAt: owner.lastHeartbeatAt,
       issueStatus: issue.status,
       lastActivityAt: await externalPullExemptionClockAt(issue, owner.id, runner),
       boardCleared: await isExternalPullRecoveryExemptionBoardCleared(issue.companyId, issue.id, runner),
@@ -6667,6 +6668,7 @@ export function recoveryService(
       noLivePathOwnerUnavailable: 0,
       executionHoldSurfaced: 0,
       staleReplayHoldsCleared: 0,
+      externalPullOwnerLiveHoldsCleared: 0,
       issueIds: [] as string[],
     };
 
@@ -7064,6 +7066,23 @@ export function recoveryService(
       // first passes the normal live-path guards.
       const externalPullExemption = await evaluateExternalPullRecoveryExemption(issue, agentId, now);
       if (externalPullExemption.kind === "exempt") {
+        // A hold filed while the owner was silent clears once it checks in.
+        if (externalPullExemption.reason === "owner_live") {
+          const existingHold = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
+          if (existingHold?.kind === "no_live_path_owner_unavailable") {
+            const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+              companyId: issue.companyId,
+              sourceIssueId: issue.id,
+              actionId: existingHold.id,
+              status: "resolved",
+              outcome: "restored",
+              resolutionNote:
+                "The external_pull owner checked in within the liveness window, so it is a live path for this card; " +
+                "no_live_path_owner_unavailable hold cleared.",
+            });
+            if (resolved) result.externalPullOwnerLiveHoldsCleared += 1;
+          }
+        }
         result.skipped += 1;
         return;
       }

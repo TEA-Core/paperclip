@@ -23,6 +23,7 @@ import { recoveryService } from "../services/recovery/service.ts";
 import { issueService } from "../services/issues.ts";
 import { logActivity } from "../services/activity-log.ts";
 import {
+  EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS,
   EXTERNAL_PULL_RECOVERY_EXEMPTION_CLEARED_ACTION,
   EXTERNAL_PULL_RECOVERY_EXEMPTION_MAX_AGE_MS,
 } from "../services/recovery/external-pull-exemption.ts";
@@ -526,6 +527,108 @@ describeEmbeddedPostgres("recovery sweeps leave external-pull assignees' cards w
     expect(notices[0].body).toContain("firstmate-primary");
     expect(notices[0].body).toContain("external_pull_recovery_notice:active_card:");
     expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  async function checkIn(agentId: string, msAgo = 60_000) {
+    await db.update(agents).set({ lastHeartbeatAt: new Date(Date.now() - msAgo) }).where(eq(agents.id, agentId));
+  }
+
+  it.each(["todo", "in_progress"] as const)(
+    "stranded assigned issue: a recently checked-in external-pull owner is a live path for its idle %s card",
+    async (status) => {
+      const fleet = await seedFleet();
+      const { issueId } = await seedStrandedCard(fleet.companyId, fleet.externalAgentId);
+      await db.update(issues).set({ status, checkoutRunId: null }).where(eq(issues.id, issueId));
+      await checkIn(fleet.externalAgentId);
+      const { svc, enqueueWakeup } = makeSweep();
+
+      const result = await svc.reconcileStrandedAssignedIssues();
+
+      expect(result.noLivePathOwnerUnavailable).toBe(0);
+      expect(result.escalated).toBe(0);
+      expect(result.issueIds).toEqual([]);
+      expect(await recoveryActionRows(issueId)).toHaveLength(0);
+      expect(await externalPullNotices(issueId)).toHaveLength(0);
+      await expectLeftWithOwner(fleet, issueId, { status });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    },
+  );
+
+  it("stranded assigned issue: an owner whose check-in is older than the liveness window still gets the board hold", async () => {
+    const fleet = await seedFleet();
+    const { issueId } = await seedStrandedCard(fleet.companyId, fleet.externalAgentId);
+    await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, issueId));
+    await checkIn(fleet.externalAgentId, EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS + 60_000);
+    const { svc } = makeSweep();
+
+    const result = await svc.reconcileStrandedAssignedIssues();
+
+    expect(result.noLivePathOwnerUnavailable).toBe(1);
+    const actions = await recoveryActionRows(issueId);
+    expect(actions).toHaveLength(1);
+    expect(actions[0].kind).toBe("no_live_path_owner_unavailable");
+    expect(actions[0].ownerType).toBe("board");
+  });
+
+  it("stranded assigned issue: a paused owner's recent check-in does not make it live", async () => {
+    const fleet = await seedFleet();
+    const { issueId } = await seedStrandedCard(fleet.companyId, fleet.externalAgentId);
+    await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, issueId));
+    await checkIn(fleet.externalAgentId);
+    await setAgentStatus(fleet.externalAgentId, "paused");
+    const { svc } = makeSweep();
+
+    const result = await svc.reconcileStrandedAssignedIssues();
+
+    expect(result.noLivePathOwnerUnavailable).toBe(1);
+    expect(await recoveryActionRows(issueId)).toHaveLength(1);
+  });
+
+  it("stranded assigned issue: a board override still surfaces a live owner's card", async () => {
+    const fleet = await seedFleet();
+    const { issueId } = await seedStrandedCard(fleet.companyId, fleet.externalAgentId);
+    await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, issueId));
+    await checkIn(fleet.externalAgentId);
+    await clearExemptionAsBoard(fleet.companyId, issueId);
+    const { svc } = makeSweep();
+
+    const result = await svc.reconcileStrandedAssignedIssues();
+
+    expect(result.noLivePathOwnerUnavailable).toBe(1);
+    const actions = await recoveryActionRows(issueId);
+    expect(actions).toHaveLength(1);
+    expect(actions[0].kind).toBe("no_live_path_owner_unavailable");
+  });
+
+  it("stranded assigned issue: resolves an existing owner-unavailable hold once its owner checks in", async () => {
+    const fleet = await seedFleet();
+    const { issueId } = await seedStrandedCard(fleet.companyId, fleet.externalAgentId);
+    await db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, issueId));
+    const { svc } = makeSweep();
+
+    await svc.reconcileStrandedAssignedIssues();
+    const [hold] = await recoveryActionRows(issueId);
+    expect(hold.kind).toBe("no_live_path_owner_unavailable");
+    expect(hold.status).not.toBe("resolved");
+
+    await checkIn(fleet.externalAgentId);
+    const result = await svc.reconcileStrandedAssignedIssues();
+
+    expect(result.externalPullOwnerLiveHoldsCleared).toBe(1);
+    const actions = await recoveryActionRows(issueId);
+    expect(actions).toHaveLength(1);
+    expect(actions[0].id).toBe(hold.id);
+    expect(actions[0].status).toBe("resolved");
+    expect(actions[0].outcome).toBe("restored");
+    expect(actions[0].resolutionNote).toContain("external_pull owner checked in");
+
+    // The owner goes silent again: the card is held again after the window.
+    await checkIn(fleet.externalAgentId, EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS + 60_000);
+    await db.update(issues).set({ updatedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(issues.id, issueId));
+    const later = await svc.reconcileStrandedAssignedIssues();
+    expect(later.noLivePathOwnerUnavailable).toBe(1);
+    const reopened = await recoveryActionRows(issueId);
+    expect(reopened.filter((action) => action.status !== "resolved")).toHaveLength(1);
   });
 
   async function createIssueRoutesApp() {

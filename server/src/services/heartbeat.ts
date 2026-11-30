@@ -37817,6 +37817,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           agentsByCompany.get(agent.companyId) ?? [],
         );
         if (!invokability.invokable) continue;
+        // An external_pull agent is never invoked, and its `lastHeartbeatAt`
+        // is its own check-in (POST /agents/me/check-in): a scheduler tick
+        // must not stamp it, or a silent agent would look live.
+        if (isExternalPullAgent(agent)) continue;
         const policy = parseHeartbeatPolicy(agent);
         if (!policy.enabled || policy.intervalSec <= 0) continue;
 
