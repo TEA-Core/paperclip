@@ -17,10 +17,10 @@
  *   - a `lockPublicationScope` / `lockPublicationScopes` call that passes a
  *     conversation id;
  *   - a raw `sql` template with a `FOR ...` clause on `chat_conversations`.
- * An issue row lock is the same shapes on `issues` / `issues`.
+ * An issue row lock is the same shapes on `issues`.
  *
- * An issue lock taken with a literal `{ noWait: true }` options object never waits, so it cannot close a cycle and
- * is not reported.
+ * An issue lock taken with a literal `{ noWait: true }` options object never
+ * waits, so it cannot close a cycle and is not reported.
  *
  * Limits, so the guard is not read as proof: it is lexical and local to one
  * function body (a transaction callback or a named function). It does not follow
