@@ -23,7 +23,7 @@ const REFRESH_BRANCH_PREFIX = 'chore/refresh-lockfile';
 const FOLD_SYNC_BRANCH_PREFIX = 'fold-sync/';
 // `land/fold-` is the same fold on the branch name the delivery guard accepts
 // (it refuses the protected `fold-sync/` prefix, so only this one can be
-// stamped). pr.yml exempts both; so must this mirror.
+// stamped). pr.yml exempts each fold branch shape; so must this mirror.
 const FOLD_LAND_BRANCH_PREFIX = 'land/fold-';
 // An owner-card fold stamp branch (`SUP-<n>-stamp-merge-fold-...`) is the same
 // fold again: the final-delivery preflight requires the delivery PR to come
