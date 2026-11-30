@@ -3738,6 +3738,30 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(row?.executionState).toMatchObject({ status: "completed", completedStageIds: [card.firstStageId] });
     });
 
+    it("POST comment: an approval comment after a reopen cannot close the card on durable approvals made on another head (SUP-24233)", async () => {
+      const card = await seedBoardApprovedCard("S24233CA");
+      mockMergedBranch();
+      serveDeliveryBranchHead(DELIVERY_HEAD);
+      currentActor = boardOwner(card.companyId);
+      const boardClose = await request(app)
+        .patch(`/api/issues/${card.identifier}`)
+        .send({ status: "done", comment: "Approved and merged; closing." });
+      expect(boardClose.status, JSON.stringify(boardClose.body)).toBe(200);
+      await db.update(issues).set({ status: "in_review", executionState: null }).where(eq(issues.id, card.issueId));
+      await bindDecisionRowsToHead(card.issueId, APPROVED_HEAD);
+
+      currentActor = agentActor(card.companyId, card.implementerAgentId, await seedRun(card.companyId, card.implementerAgentId, card.issueId));
+      const res = await request(app)
+        .post(`/api/issues/${card.identifier}/comments`)
+        .send({ body: "## Review: APPROVED\n\nShip it." });
+
+      expect(res.status, JSON.stringify(res.body)).toBeLessThan(300);
+      const row = await issueRow(card.issueId);
+      expect(row?.status).toBe("in_review");
+      expect(row?.executionState).toBeNull();
+      expect(await auditRows(card.companyId, card.issueId, "issue.done_transition_ladder_recovered_from_decisions")).toHaveLength(0);
+    });
+
     it("PATCH: a done after a reopen is refused when the merged pull request head is not the approved head (SUP-24233)", async () => {
       const card = await seedBoardApprovedCard("S24233X");
 

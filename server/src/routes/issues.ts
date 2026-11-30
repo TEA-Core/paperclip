@@ -28516,12 +28516,6 @@ export function issueRoutes(
         },
         commentBody,
         decidedStageIds: durableApprovals?.stageIds,
-        decidedStagesHeadSha: await resolveDurableApprovalCloseHead(
-          currentIssue,
-          currentExecutionPolicy,
-          durableApprovals,
-          closeRequiresDeliveredHead(currentIssue.deliveryRequirement, currentIssue.deliveryRequirement),
-        ),
       });
 
       // This route is a second door onto `done` and used to run neither done-guard, so
