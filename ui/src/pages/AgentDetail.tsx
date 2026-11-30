@@ -996,13 +996,13 @@ export function AgentDetail() {
     // The agent query key includes the route reference. Redirecting from the UUID
     // to the URL key would otherwise start an empty query, so the page would fall
     // back to its loading skeleton and remount, discarding in-flight action state
-    // such as a retry's feedback. Seed the canonical key with the loaded agent.
+    // such as a retry's feedback. Seed the canonical key with the loaded agent,
+    // unless it already holds data: that entry can be newer than this lookup.
     const seedCanonicalAgent = () => {
       if (routeAgentRef === canonicalAgentRef) return;
-      queryClient.setQueryData(
-        [...queryKeys.agents.detail(canonicalAgentRef), lookupCompanyId ?? null],
-        agent,
-      );
+      const canonicalKey = [...queryKeys.agents.detail(canonicalAgentRef), lookupCompanyId ?? null];
+      if (queryClient.getQueryData(canonicalKey) !== undefined) return;
+      queryClient.setQueryData(canonicalKey, agent);
     };
     if (urlRunId) {
       if (routeAgentRef !== canonicalAgentRef) {

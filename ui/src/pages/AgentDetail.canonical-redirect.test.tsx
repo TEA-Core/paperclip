@@ -11,6 +11,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../context/ToastContext";
+import { queryKeys } from "../lib/queryKeys";
 import { AgentDetail } from "./AgentDetail";
 
 const AGENT_ID = "11111111-2222-4333-8444-555555555555";
@@ -231,5 +232,37 @@ describe("AgentDetail canonical agent redirect", () => {
 
     expect(api.retryFailedRun).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain(DENIAL);
+  });
+
+  it("keeps a newer canonical cache entry instead of overwriting it with the UUID lookup", async () => {
+    const newerName = "Newer name from canonical cache";
+    queryClient.setQueryData([...queryKeys.agents.detail(agent.urlKey), "company-1"], {
+      ...agent,
+      name: newerName,
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <MemoryRouter initialEntries={[`/ACME/agents/${AGENT_ID}/runs/${RUN_ID}`]} useTransitions={false}>
+              <LocationProbe />
+              <Routes>
+                <Route path="/:companyPrefix/agents/:agentId/runs/:runId" element={<AgentDetail />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe(
+      `/ACME/agents/codexcoder/runs/${RUN_ID}`,
+    );
+    expect(queryClient.getQueryData<typeof agent>([...queryKeys.agents.detail(agent.urlKey), "company-1"])?.name).toBe(
+      newerName,
+    );
+    expect(container.textContent).toContain(newerName);
+    expect(container.textContent).not.toContain(agent.name);
   });
 });
