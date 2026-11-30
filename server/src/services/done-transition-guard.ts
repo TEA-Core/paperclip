@@ -506,6 +506,11 @@ type LandingHeadProof =
     head: string;
     source: typeof BOARD_LANDING_PROOF_SOURCE;
     proofActivityId: string;
+    /**
+     * The verified merged PR head. A pending final review approval closing on
+     * this proof is stamped with it, and the close boundary re-checks it.
+     */
+    prHeadSha: string;
     pullRequestNumber: number;
     repoUrl: string;
     baseRef: string;
@@ -639,6 +644,7 @@ export async function prepareLandingDebtClose(
           });
         }
         let verifiedHead: string | null = null;
+        let verifiedPrHead: string | null = null;
         try {
           const attached = await withLandingDeadline(loadAttachedBoardLandingProof(tx, issue));
           if (attached?.activityId === proof.proofActivityId) {
@@ -648,10 +654,11 @@ export async function prepareLandingDebtClose(
             }, attached.evidence));
             if (verified.ok && verified.proof.repoUrl === proof.repoUrl && verified.proof.baseRef === proof.baseRef) {
               verifiedHead = verified.proof.mergeCommitSha;
+              verifiedPrHead = verified.proof.headSha;
             }
           }
         } catch { verifiedHead = null; /* Failed and timed-out rechecks cannot discharge debt. */ }
-        if (verifiedHead !== proof.head) throw conflict("Board landing proof changed or could not be re-verified; retry the close.", {
+        if (verifiedHead !== proof.head || verifiedPrHead !== proof.prHeadSha) throw conflict("Board landing proof changed or could not be re-verified; retry the close.", {
           code: "done_transition_missing_delivery", issueId: issue.id,
         });
         await tx.update(activityLog).set({
@@ -8539,16 +8546,22 @@ async function evaluateDoneTransitionGuardCore(
  * close outcome, or null when it could. The proof only answers outstanding
  * landing debt; it never overrides a core guard refusal such as a measured
  * ahead-of-base or foreign execution branch. Writes no audit rows.
+ * `decisionCarried` measures the close as the pending final review approval that
+ * will close the card (pendingFinalAgentReview), so the stage that approval
+ * decides does not count as missing.
  */
 export async function boardLandingProofCloseBlocker(
   db: Db,
   issue: Parameters<typeof evaluateDoneTransitionGuardCore>[1],
   landingDebtOwed: boolean,
+  options: { decisionCarried?: boolean } = {},
 ): Promise<string | null> {
   if (!landingDebtOwed) {
     return "the card owes no repository landing debt, so a landing proof cannot change its close";
   }
-  const core = await evaluateDoneTransitionGuardCore(db, issue, null, false, { quiet: true }, undefined, true);
+  const core = await evaluateDoneTransitionGuardCore(
+    db, issue, null, options.decisionCarried ?? false, { quiet: true }, undefined, true,
+  );
   if (!core.allowed) {
     return `the done guard refuses this close for a reason a landing proof does not answer: ${core.reason}`;
   }
@@ -8575,8 +8588,10 @@ export async function evaluateDoneTransitionGuard(
   storedDeliveryRequirement?: IssueDeliveryRequirement | null,
   landingDebtOwed = false,
   // SUP-25193: only a board close may present a board-attached merged-PR landing
-  // proof. Every other door (agent closes, the landing backstop) leaves it off, so
-  // no agent close path accepts more evidence than it did before.
+  // proof, plus the final approval by the independent agent reviewer of a card
+  // waiting only on that review (pendingFinalAgentReview). Every other door
+  // (other agent closes, the landing backstop) leaves it off, so no other agent
+  // close path accepts more evidence than it did before.
   options: { acceptBoardLandingProof?: boolean } = {},
 ): Promise<DoneTransitionGuardResult> {
   const observer: { census?: DoneTransitionCensus; landingContext?: IssueRepoContext } = {};
@@ -8605,6 +8620,7 @@ export async function evaluateDoneTransitionGuard(
             head: verified.proof.mergeCommitSha,
             source: BOARD_LANDING_PROOF_SOURCE,
             proofActivityId: attached.activityId,
+            prHeadSha: verified.proof.headSha,
             pullRequestNumber: verified.proof.pullRequestNumber,
             repoUrl: verified.proof.repoUrl,
             baseRef: verified.proof.baseRef,
@@ -8612,8 +8628,9 @@ export async function evaluateDoneTransitionGuard(
           reason: `${result.reason}; landing verified by the board-attached merged PR ` +
             `${verified.proof.owner}/${verified.proof.repo}#${verified.proof.pullRequestNumber}`,
         };
+      } else {
+        boardProofRefusal = `The board-attached landing proof failed re-verification (${verified.code}: ${verified.reason}).`;
       }
-      boardProofRefusal = `The board-attached landing proof failed re-verification (${verified.code}: ${verified.reason}).`;
     }
   }
   if (landingDebtOwed && result.allowed && !result.landingVerified) {

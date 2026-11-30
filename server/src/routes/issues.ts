@@ -57,9 +57,12 @@ import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import {
   BOARD_LANDING_PROOF_ACTION,
+  BOARD_LANDING_PROOF_SOURCE,
   BOARD_LANDING_PROOF_WORK_PRODUCT_SOURCE,
   boardLandingProofIneligibility,
+  isPendingFinalAgentReviewApproval,
   loadAttachedBoardLandingProof,
+  pendingFinalAgentReview,
   verifyBoardLandingProof,
 } from "../services/board-landing-proof.js";
 import {
@@ -5785,6 +5788,10 @@ export function issueRoutes(
         noRepositoryLanding?: boolean;
         zeroDeltaMeasurement?: ZeroDeltaCloseMeasurement;
         finalizeLandingDebt: (tx: Db, locked: IssueRowForLandingDebt) => Promise<void>;
+        // SUP-25193: the verified merged PR head of the board-attached proof a
+        // pending final review approval closes on. The door stamps it on that
+        // approval's decision row; the close re-checks it under the issue lock.
+        approvalStampHeadSha?: string;
         recordGuardSkipDisposition?: () => void;
         // SUP-23925: the tier1/tier2 close rows are returned, not written. The
         // door that lands the terminal write persists them on the SAME
@@ -5883,6 +5890,14 @@ export function issueRoutes(
     // whose request can change it. The guard's record-only skip then applies
     // only when this is record_only too.
     storedDeliveryRequirement?: IssueDeliveryRequirement | null;
+    // SUP-25193: set only by a door whose close is the independent agent
+    // reviewer's approval of the final pending review stage of a record_only card
+    // (isPendingFinalAgentReviewApproval). That close, like a board close, may
+    // present the board-attached merged-PR landing proof, re-verified here and
+    // again under the issue lock. The door then stamps the approval decision with
+    // the proof's verified merged PR head (approvalStampHeadSha). The reviewer
+    // cannot attach a proof itself.
+    pendingFinalAgentReviewApproval?: boolean;
   }): Promise<DoneTransitionGuardOutcome> {
     const {
       issue,
@@ -5905,13 +5920,21 @@ export function issueRoutes(
       decisionCarried,
       storedDeliveryRequirement,
       debt.owed,
-      // SUP-25193: a board-attached landing proof counts only on a board close.
-      { acceptBoardLandingProof: boardActor },
+      // SUP-25193: a board-attached landing proof counts only on a board close,
+      // or on the independent reviewer's final approval of a card waiting on it.
+      { acceptBoardLandingProof: boardActor || input.pendingFinalAgentReviewApproval === true },
     );
     // `locked` is the row the terminal write just returned: that UPDATE holds the
     // issue row lock until commit, so the debt rows read here are serialized.
     const finalizeLandingDebt = (tx: Db, locked: IssueRowForLandingDebt) =>
       debt.finalize(tx, locked, guardResult);
+    const landing = {
+      finalizeLandingDebt,
+      approvalStampHeadSha: input.pendingFinalAgentReviewApproval === true && !boardActor &&
+        guardResult.landingProof?.source === BOARD_LANDING_PROOF_SOURCE
+        ? guardResult.landingProof.prHeadSha
+        : undefined,
+    };
     const overrideAccepted =
       !!override && guardResult.allowed && guardResult.reason === `Override accepted: ${override.disposition}`;
     // SUP-24298: `issue.done_transition_guard_skipped` is the guard's "transition
@@ -6049,7 +6072,7 @@ export function issueRoutes(
         skipReason: "board_actor_bypass",
         decisionCarried,
       });
-      return { ok: true, overrideAccepted, closeRowAudits: [], finalizeLandingDebt };
+      return { ok: true, overrideAccepted, closeRowAudits: [], ...landing };
     }
 
     const tierResult = await evaluateDoneTierDeclaration(
@@ -6264,15 +6287,15 @@ export function issueRoutes(
     // A no-repository close is still re-probed inside the write transaction, so
     // its skip row is handed to the caller to write once that close commits.
     if (tierResult.landing === "noRepositoryLanding") {
-      return { ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition, closeRowAudits, finalizeLandingDebt };
+      return { ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition, closeRowAudits, ...landing };
     }
     // A zero-delta close is likewise re-checked inside the write transaction,
     // so its measurement, close rows and skip row are handed to the caller the same way.
     if (tierResult.zeroDeltaMeasurement) {
-      return { ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, finalizeLandingDebt };
+      return { ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, ...landing };
     }
     recordGuardSkipDisposition();
-    return { ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, finalizeLandingDebt };
+    return { ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, ...landing };
   }
 
   // Every route that can resolve a blocker routes its dependent wake through these
@@ -14870,7 +14893,11 @@ export function issueRoutes(
       return;
     }
     const landingDebtOwed = (await prepareLandingDebtClose(db, existing)).owed;
-    const cannotClose = await boardLandingProofCloseBlocker(db, existing, landingDebtOwed);
+    // A card waiting on its final independent agent review closes through that
+    // reviewer's decision-carrying approval, so measure the close that way.
+    const cannotClose = await boardLandingProofCloseBlocker(db, existing, landingDebtOwed, {
+      decisionCarried: pendingFinalAgentReview(existing) !== null,
+    });
     if (cannotClose) {
       res.status(409).json({
         error: `Landing proof refused: ${cannotClose}`,
@@ -15014,7 +15041,9 @@ export function issueRoutes(
       proof,
       landingDebtOwed,
       landingDebtDischarged: false,
-      next: "Close the card with a board PATCH {\"status\":\"done\"}; the close re-verifies this proof and discharges any landing debt atomically.",
+      next: pendingFinalAgentReview(existing)
+        ? "The card's final review stage is still pending: its agent reviewer approves the stage; that approval re-verifies this proof and discharges any landing debt atomically."
+        : "Close the card with a board PATCH {\"status\":\"done\"}; the close re-verifies this proof and discharges any landing debt atomically.",
     });
   });
 
@@ -22246,6 +22275,7 @@ export function issueRoutes(
     // same transaction as the terminal write below.
     let pendingCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
     let finalizePatchLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
+    let patchApprovalStampHeadSha: string | undefined;
     // SUP-22570: the closer of an accepted record_only no-repository close; the
     // same checks re-run inside the update transaction below.
     let noRepositoryLandingCloser: DoneTierClosingActor | null = null;
@@ -22444,6 +22474,15 @@ export function issueRoutes(
         noRepositoryLandingCloser: closingActor,
         zeroDeltaRecheckedAtWrite: true,
         storedDeliveryRequirement: existing.deliveryRequirement,
+        pendingFinalAgentReviewApproval:
+          req.actor.type === "agent" &&
+          !requestRewritesPolicy &&
+          effectiveDeliveryRequirement === existing.deliveryRequirement &&
+          isPendingFinalAgentReviewApproval(existing, {
+            actorAgentId: actor.agentId ?? null,
+            decision: transition.decision,
+            nextExecutionState: transition.patch.executionState,
+          }),
       });
       if (!outcome.ok) {
         res.status(outcome.status).json(outcome.body);
@@ -22452,6 +22491,7 @@ export function issueRoutes(
       doneOverrideAccepted = outcome.overrideAccepted === true;
       pendingCloseRowAudits = outcome.closeRowAudits;
       finalizePatchLandingDebt = outcome.finalizeLandingDebt;
+      patchApprovalStampHeadSha = outcome.approvalStampHeadSha;
       if (outcome.noRepositoryLanding === true) {
         noRepositoryLandingCloser = closingActor;
         recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
@@ -23610,6 +23650,7 @@ export function issueRoutes(
               body: decision.body,
               createdByRunId: actor.runId ?? null,
               ...certifiedExecutionDecisionBinding(existing.executionState, updated.executionState, decisionId),
+              ...(patchApprovalStampHeadSha && updated.status === "done" ? { deliveredHeadSha: patchApprovalStampHeadSha } : {}),
             });
             // R20: the hand-off to the stall arbiter commits with the
             // reviewer's decision that triggered it, never without it.
@@ -28513,6 +28554,7 @@ export function issueRoutes(
     const currentExecutionPolicy = normalizeIssueExecutionPolicy(currentIssue.executionPolicy ?? null);
     let pendingAutoApproveCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
     let finalizeAutoApproveLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
+    let autoApproveApprovalStampHeadSha: string | undefined;
     const shouldAutoApproveReviewComment =
       currentIssue.status === "in_review" &&
       currentExecutionState?.status === "pending" &&
@@ -28584,6 +28626,13 @@ export function issueRoutes(
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
+          pendingFinalAgentReviewApproval:
+            req.actor.type === "agent" &&
+            isPendingFinalAgentReviewApproval(currentIssue, {
+              actorAgentId: actor.agentId ?? null,
+              decision: transition.decision,
+              nextExecutionState: transition.patch.executionState,
+            }),
         });
         if (!outcome.ok) {
           res.status(outcome.status).json(outcome.body);
@@ -28593,6 +28642,7 @@ export function issueRoutes(
         // the auto-approval transaction below, only after the terminal write.
         pendingAutoApproveCloseRowAudits = outcome.closeRowAudits;
         finalizeAutoApproveLandingDebt = outcome.finalizeLandingDebt;
+        autoApproveApprovalStampHeadSha = outcome.approvalStampHeadSha;
       }
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
@@ -28722,6 +28772,9 @@ export function issueRoutes(
               body: transition.decision.body,
               createdByRunId: actor.runId ?? null,
               ...certifiedExecutionDecisionBinding(currentExecutionState, updated.executionState, decisionId),
+              ...(autoApproveApprovalStampHeadSha && updated.status === "done"
+                ? { deliveredHeadSha: autoApproveApprovalStampHeadSha }
+                : {}),
             });
           }
 

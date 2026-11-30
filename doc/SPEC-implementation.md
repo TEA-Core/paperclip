@@ -406,8 +406,30 @@ board acceptance of the final pending `native_completion_review`. That close
 re-verifies the latest attached proof on its door, and again under the issue-row
 lock with the same 15-second bound. The debt rows are discharged in the
 transaction that accepts the close, with source `board_merged_pr`, the merge
-commit, the PR number and the proof activity ID. Agent and backstop close doors
-do not accept the proof.
+commit, the PR number and the proof activity ID. Other agent and backstop close
+doors do not accept the proof.
+
+One more shape may take the proof: a `record_only` card with no
+`deliveryIdentity` whose execution workflow is pending only on its final agent
+review stage. Every other stage is approved or skipped, and the current
+participant is an agent participant of that stage that is not the card's
+executor (return assignee, delivery author or creating agent). The board may
+attach the proof while that stage is pending. The attach then measures the close
+as that reviewer's approval, so the stage it decides does not count as missing;
+every other done-guard refusal still applies. Only that reviewer's approval of
+that stage, which completes the workflow, may then close the card on the
+board-attached proof, through the status PATCH or the review-approval comment.
+It re-verifies the proof exactly as a board close does. The proof must be
+attached before the approval; an approval with no attached proof is refused and
+records nothing. Such cards record no delivered head, so the reviewer names
+none: the server stamps the approval's decision row (`deliveredHeadSha`) with
+the full 40-hex merged pull request head of the verified attached proof. Under
+the issue-row lock the close re-verifies the attached proof and refuses unless
+it is the same proof activity, with the same merge commit and the same head as
+the stamp. A proof replaced or changed after the approval, or one that fails
+re-verification, refuses the close. The reviewer cannot
+attach or supply a proof. The executor, a non-final stage approval and every
+other agent close still refuse with `done_transition_missing_delivery`.
 
 For a terminal approval, `execution_state.approvalStatus.finalDelivery` binds
 the approving decision to its certified pull request and head, including when
