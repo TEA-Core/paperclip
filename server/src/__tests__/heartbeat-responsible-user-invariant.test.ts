@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  costEvents,
   activityLog,
   agents,
   agentRuntimeState,
@@ -65,6 +66,7 @@ async function deleteAllFixtureRows(db: ReturnType<typeof createDb>) {
   await db.delete(activityLog);
   await db.delete(issueComments);
   await db.delete(heartbeatRunEvents);
+  await db.delete(costEvents);
   await db.delete(heartbeatRuns);
   await db.delete(agentWakeupRequests);
   await db.delete(agentRuntimeState);

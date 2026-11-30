@@ -6960,7 +6960,7 @@ describeEmbeddedPostgres("adr-091-d2a decision-time head pin", () => {
 // and survives a failing/throwing publish (SUP-16081 comment a78bf2d2).
 // ============================================================================
 const describeGuardRoute = embeddedPostgresSupport.supported
-  ? describe.sequential
+  ? describe
   : describe.skip;
 
 describeGuardRoute(
