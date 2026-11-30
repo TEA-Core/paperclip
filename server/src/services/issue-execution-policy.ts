@@ -3294,16 +3294,22 @@ export interface DisplacedParticipantPendingState {
  * it covers agent and user participants alike, and it costs no extra read.
  * Returns null when the board displaces nobody or a participant who already
  * decided (any non-pending state, or a pending state on another stage).
+ *
+ * SUP-25769: also null when the deciding `actor` IS the pending participant
+ * (same principal type and id): that decision is the participant's own verdict,
+ * not a displacement, so no reason is required and none is recorded.
  */
 export function resolveDisplacedParticipantPendingState(
   previous: IssueExecutionState | null,
   targetStage: IssueExecutionStage,
   displaced: IssueExecutionStagePrincipal | null,
+  actor: IssueExecutionStagePrincipal | null,
 ): DisplacedParticipantPendingState | null {
   if (!previous || previous.status !== PENDING_STATUS) return null;
   if (previous.currentStageId !== targetStage.id) return null;
   const participant = previous.currentParticipant;
   if (!participant || !principalsEqual(participant, displaced)) return null;
+  if (principalsEqual(participant, actor)) return null;
   return {
     status: "pending",
     stageId: targetStage.id,
