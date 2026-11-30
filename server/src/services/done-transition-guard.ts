@@ -1108,25 +1108,48 @@ function legacyProbeUnverifiedRefusal(
   };
 }
 
+/** How a merged PR naming the card is attributed to it (SUP-25777). */
+type MergedPrAttribution = {
+  pullRequestNumber: number;
+  via: "own_branch" | "linked";
+};
+
+function mergedPrAttributionNote(
+  repository: { owner: string; repo: string },
+  identifier: string,
+  pr: MergedPrAttribution,
+): { text: string; token: string } {
+  const name = `${repository.owner}/${repository.repo}#${pr.pullRequestNumber}`;
+  return {
+    text: pr.via === "own_branch" ? `PR ${name} is from a branch naming ${identifier}` : `PR ${name} is linked to ${identifier}`,
+    token: `merged_pr_attribution:${pr.via}:${name}`,
+  };
+}
+
 /**
- * Whether a merged PR in the repo references the issue identifier in any
- * normalized id form (SUP-25717) and merged into the repository's live default
- * branch: returns 1 at the first such PR and 0 when none exists, so a card named
- * in many PRs costs one detail fetch, not one per PR.
+ * The first merged PR in the repo that references the issue identifier in any
+ * normalized id form (SUP-25717), merged into the repository's live default
+ * branch, and is attributable to the card (SUP-25777): its head branch names the
+ * card (the branch-name matcher) or it is explicitly linked to the card (a PR
+ * work product or a PR mention link). It stops at the first such PR, so a card
+ * named in many PRs costs one detail fetch, not one per PR. Count 0 means none.
  *
  * This is the carrier-delivery discriminator: work is routinely landed on a shared
  * carrier branch (or a differently-named head) while the issue's own execution
  * branch is never pushed, so the compare call 404s even though the deliverable is
- * merged and live. A merged PR naming the identifier is positive evidence the work
- * landed, and must not be blocked. A PR merged only into another branch (a
- * release or stacked branch, or a stored base that is no longer the default
- * branch) did not land and never counts.
+ * merged and live. A merged, attributable PR naming the identifier is positive
+ * evidence the work landed, and must not be blocked. A PR that only names the
+ * card in its title or body, from a head branch that does not name it and with
+ * no link to the card, is somebody else's delivery and never counts. A PR merged
+ * only into another branch (a release or stacked branch, or a stored base that is
+ * no longer the default branch) did not land and never counts.
  *
  * Returns null when the probe could not be measured (non-OK response, malformed
- * body, transport failure, or a hit whose live default branch cannot be read) so
- * no PR is counted on an unmeasured signal; callers decide how to fail.
+ * body, transport failure, a hit whose live default branch cannot be read, or a
+ * hit whose card links cannot be read) so no PR is counted on an unmeasured
+ * signal; callers decide how to fail.
  */
-async function githubMergedPrCountForIdentifier(
+async function githubAttributedMergedPrForIdentifier(
   hostname: string,
   owner: string,
   repo: string,
@@ -1134,7 +1157,8 @@ async function githubMergedPrCountForIdentifier(
   token: string,
   expectedHead: string | null | undefined,
   liveDefaultBranch: () => Promise<string | null>,
-): Promise<number | null> {
+  cardLinkedPrs: () => Promise<Set<string> | null>,
+): Promise<{ count: 0 | 1; pr: MergedPrAttribution | null } | null> {
   if (expectedHead !== undefined && !expectedHead) return null;
   const apiBase = gitHubApiBase(hostname);
   const headers: Record<string, string> = {
@@ -1168,16 +1192,24 @@ async function githubMergedPrCountForIdentifier(
         const defaultBranch = await liveDefaultBranch();
         if (!defaultBranch) return null;
         if (!pr?.merged || pr.base?.ref !== defaultBranch) continue;
-        if (expectedHead === undefined) return 1;
+        const prNumber = item!.number as number;
+        let via: MergedPrAttribution["via"] = "own_branch";
+        if (typeof pr.head?.ref !== "string" || !textReferencesIssueIdentifier(pr.head.ref, identifier, "branch")) {
+          const links = await cardLinkedPrs();
+          if (links === null) return null;
+          if (!links.has(pullRequestKey(owner, repo, prNumber))) continue;
+          via = "linked";
+        }
+        if (expectedHead === undefined) return { count: 1, pr: { pullRequestNumber: prNumber, via } };
         if (!pr.head?.sha) continue;
         // The carrier may have a different branch and may have been squash-merged.
         // Its pre-merge head must contain the checked delivery, not just its identifier.
         const ahead = await githubCompareAheadBy(hostname, owner, repo, pr.head.sha, expectedHead!, token, signal);
         signal.throwIfAborted();
-        if (ahead === 0) return 1;
+        if (ahead === 0) return { count: 1, pr: { pullRequestNumber: prNumber, via } };
       }
     }
-    return 0;
+    return { count: 0, pr: null };
   } catch {
     return null;
   }
@@ -2252,6 +2284,64 @@ async function countDeliveringPullRequestWorkProducts(
   } catch {
     return null;
   }
+}
+
+function pullRequestKey(owner: string, repo: string, number: number): string {
+  return `${owner}/${repo}#${number}`.toLowerCase();
+}
+
+const WORK_PRODUCT_EXTERNAL_ID_PR = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9][0-9]*)$/;
+const WORK_PRODUCT_URL_PR = /^https?:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)\/*$/i;
+const WORK_PRODUCT_REPOSITORY = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
+
+/**
+ * SUP-25777: one read per guard evaluation of the pull requests explicitly linked
+ * to the card, as `pullRequestKey` values: its PR mention links and its
+ * delivering PR work products (any status but closed, failed or archived), by
+ * external id, URL, or repository and PR number. The reader yields null when the
+ * work-product read fails.
+ */
+function cardLinkedPullRequestReader(
+  db: Db,
+  issue: { id: string; companyId: string },
+  mentionLinkedPrs: readonly LinkedPullRequest[],
+): () => Promise<Set<string> | null> {
+  let read: Promise<Set<string> | null> | undefined;
+  return () => (read ??= (async () => {
+    const keys = new Set(mentionLinkedPrs.map((pr) => pullRequestKey(pr.owner, pr.repo, pr.number)));
+    try {
+      const rows = await db
+        .select({
+          status: issueWorkProducts.status,
+          externalId: issueWorkProducts.externalId,
+          url: issueWorkProducts.url,
+          metadata: issueWorkProducts.metadata,
+        })
+        .from(issueWorkProducts)
+        .where(
+          and(
+            eq(issueWorkProducts.companyId, issue.companyId),
+            eq(issueWorkProducts.issueId, issue.id),
+            eq(issueWorkProducts.type, "pull_request"),
+          ),
+        );
+      for (const row of rows) {
+        if (NON_DELIVERING_WORK_PRODUCT_STATUSES.has(row.status)) continue;
+        const metadata = row.metadata ?? {};
+        const repository = typeof metadata.repository === "string" ? WORK_PRODUCT_REPOSITORY.exec(metadata.repository) : null;
+        const prNumber = metadata.prNumber;
+        if (repository && typeof prNumber === "number" && Number.isSafeInteger(prNumber) && prNumber > 0) {
+          keys.add(pullRequestKey(repository[1]!, repository[2]!, prNumber));
+        }
+        for (const match of [WORK_PRODUCT_EXTERNAL_ID_PR.exec(row.externalId ?? ""), WORK_PRODUCT_URL_PR.exec(row.url ?? "")]) {
+          if (match) keys.add(pullRequestKey(match[1]!, match[2]!, Number(match[3])));
+        }
+      }
+      return keys;
+    } catch {
+      return null;
+    }
+  })());
 }
 
 async function proveLandingDelegated(
@@ -7489,6 +7579,10 @@ async function evaluateDoneTransitionGuardCore(
   let resolvedPrs = await resolveLinkedPullRequestsWithState(
     db, issue.companyId, issue.id, { includeDrafts: true },
   );
+  // SUP-25777: only these mention links (not the live-discovered PRs added
+  // below, which merely carry the identifier) and the card's PR work products
+  // link a merged PR to the card.
+  const cardLinkedPrs = cardLinkedPullRequestReader(db, issue, resolvedPrs);
 
   // SUP-13831: zero cached mention rows is a false negative when the PR was
   // never posted with its full URL. Live-discover open PRs carrying the issue
@@ -7820,14 +7914,15 @@ async function evaluateDoneTransitionGuardCore(
         // carrier branch or a differently-named head while this issue's own
         // execution branch is never pushed. The local worktree still carries the
         // pre-merge, issue-attributable commits, so attribution alone would block
-        // work that is already merged and live. A merged PR naming the identifier
-        // is positive evidence of landing — fail open on it. A null attribution or
+        // work that is already merged and live. A merged PR naming the identifier,
+        // from a branch naming the card or linked to it (SUP-25777), is positive
+        // evidence of landing — fail open on it. A null attribution or
         // merged-PR result (git or GitHub ran and could not answer) still fails open
         // (SUP-13199); an unverified attribution fails closed, but only after the
-        // merged-PR check finds no PR naming the issue (SUP-23163).
+        // merged-PR check finds no such PR (SUP-23163).
         const deliveryHead = landingDebtOwed && issue.identifier ? await carrierDeliveryHead(ctx, parsed, token) : undefined;
-        const mergedPrCount = issue.identifier
-          ? await githubMergedPrCountForIdentifier(
+        const mergedPr = issue.identifier
+          ? await githubAttributedMergedPrForIdentifier(
               parsed.hostname,
               parsed.owner,
               parsed.repo,
@@ -7835,14 +7930,17 @@ async function evaluateDoneTransitionGuardCore(
               token,
               landingDebtOwed ? deliveryHead?.head ?? null : undefined,
               liveDefaultBranch,
+              cardLinkedPrs,
             )
           : null;
-        if (mergedPrCount !== null && mergedPrCount > 0) {
+        const mergedPrCount = mergedPr?.count ?? null;
+        if (mergedPr?.pr) {
+          const attribution = mergedPrAttributionNote(parsed, issue.identifier!, mergedPr.pr);
           return {
             ...fallback(
-              `Branch ${branch} is absent from the remote, but ${mergedPrCount} merged PR${mergedPrCount === 1 ? "" : "s"} reference ${issue.identifier} (carrier delivery); transition allowed`,
+              `Branch ${branch} is absent from the remote, but 1 merged PR references ${issue.identifier} (carrier delivery; ${attribution.text}); transition allowed`,
               true,
-              `branch_absent_landed_via_merged_pr:${issue.identifier}:${mergedPrCount}`,
+              appendSkipReason(`branch_absent_landed_via_merged_pr:${issue.identifier}:1`, attribution.token),
             ),
             landingVerified: true,
             landingProof: deliveryHead ?? undefined,
@@ -8060,7 +8158,7 @@ async function evaluateDoneTransitionGuardCore(
     }
 
     const deliveryHead = landingDebtOwed ? await carrierDeliveryHead(ctx, parsed, token) : undefined;
-    const mergedPrCount = await githubMergedPrCountForIdentifier(
+    const mergedPr = await githubAttributedMergedPrForIdentifier(
       parsed.hostname,
       parsed.owner,
       parsed.repo,
@@ -8068,23 +8166,26 @@ async function evaluateDoneTransitionGuardCore(
       token,
       landingDebtOwed ? deliveryHead?.head ?? null : undefined,
       liveDefaultBranch,
+      cardLinkedPrs,
     );
+    const mergedPrCount = mergedPr?.count ?? null;
 
-    if (mergedPrCount !== null && mergedPrCount > 0) {
+    if (mergedPr?.pr) {
+      const attribution = mergedPrAttributionNote(parsed, identifier, mergedPr.pr);
       return {
         allowed: true,
         landingVerified: true,
         landingProof: deliveryHead ?? undefined,
         reason:
           `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch), ` +
-          `but ${mergedPrCount} merged PR${mergedPrCount === 1 ? "" : "s"} reference${mergedPrCount === 1 ? "s" : ""} ${identifier} (carrier delivery); transition allowed`,
+          `but 1 merged PR references ${identifier} (carrier delivery; ${attribution.text}); transition allowed`,
         aheadBy,
         branch,
         defaultRef: ctx.defaultRef,
         owner: parsed.owner,
         repo: parsed.repo,
         skipped: false,
-        skipReason: appendSkipReason(prSkipReason, foreignToken),
+        skipReason: appendSkipReason(appendSkipReason(prSkipReason, foreignToken), attribution.token),
       };
     }
 
