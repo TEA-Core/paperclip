@@ -3,6 +3,7 @@ import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import {
+  authUsers,
   activityLog,
   agentWakeupRequests,
   agents,
@@ -125,6 +126,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     await db.delete(agents);
     await db.delete(companyMemberships);
     await db.delete(companies);
+    await db.delete(authUsers);
   });
 
   function createApp(routeOpts: Record<string, unknown> = {}) {
@@ -2165,6 +2167,86 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         },
         reason: "Reviewer is away; owner requests the changes.",
       });
+    });
+
+    // A seat is matched by principal type and exact id, never by who the user looks like:
+    // a different user with the same display name (or an id that differs only in case) is
+    // still another participant, so the board decision displaces them and needs a reason.
+    it.each([
+      { label: "the same display name", lookalikeUserId: "cloud-user-2" },
+      { label: "an id that differs only in case", lookalikeUserId: USER_ID.toUpperCase() },
+    ])(
+      "still needs a reason when the seated user only looks like the board user ($label), and records the displacement",
+      async ({ lookalikeUserId }) => {
+        const { companyId, issueId } = await seedIssue({ reviewerUserId: lookalikeUserId });
+        const now = new Date();
+        await db.insert(authUsers).values([
+          { id: USER_ID, name: "Pat Reviewer", email: "pat@example.test", createdAt: now, updatedAt: now },
+          { id: lookalikeUserId, name: "Pat Reviewer", email: "pat.lookalike@example.test", createdAt: now, updatedAt: now },
+        ]);
+        const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+        currentActor = boardActor(companyId);
+
+        const refused = await request(app)
+          .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+          .send({ decision: "approved", comment: "board: approving the lookalike's stage" });
+        await expectRefusedUntouched(refused, issueId, before!);
+
+        const res = await request(app)
+          .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+          .send({
+            decision: "approved",
+            comment: "board: approving the lookalike's stage",
+            displacementReason: "Lookalike reviewer is unreachable.",
+          });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        const rows = await overrideRows(issueId);
+        expect(rows.decisions).toHaveLength(1);
+        expect(rows.decisions[0]!.actorUserId).toBe(USER_ID);
+        expect(rows.activity).toHaveLength(1);
+        const details = rows.activity[0]!.details as Record<string, unknown>;
+        expect(details.displacedParticipant).toEqual({ type: "user", agentId: null, userId: lookalikeUserId });
+        expect(details.reason).toBe("Lookalike reviewer is unreachable.");
+      },
+    );
+
+    // The seat the stage opened with is not the seat that decides: when the pending participant
+    // is reassigned after the stage opened, the board user who opened it is no longer seated, so
+    // deciding the stage displaces the new participant and needs a reason.
+    it("still needs a reason when the seat was reassigned away from the board user after the stage opened", async () => {
+      const { companyId, issueId } = await seedIssue({ reviewerUserId: USER_ID });
+      const [opened] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const reassigned = { type: "user", agentId: null, userId: REVIEWER_USER_ID };
+      await db
+        .update(issues)
+        .set({
+          assigneeUserId: REVIEWER_USER_ID,
+          executionState: { ...(opened!.executionState as Record<string, unknown>), currentParticipant: reassigned },
+        })
+        .where(eq(issues.id, issueId));
+      const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+      currentActor = boardActor(companyId);
+
+      const refused = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({ decision: "approved", comment: "board: approving after the reassignment" });
+      await expectRefusedUntouched(refused, issueId, before!);
+
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({
+          decision: "approved",
+          comment: "board: approving after the reassignment",
+          displacementReason: "Seat moved to the new reviewer, who is out.",
+        });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const rows = await overrideRows(issueId);
+      expect(rows.decisions).toHaveLength(1);
+      expect(rows.activity).toHaveLength(1);
+      const details = rows.activity[0]!.details as Record<string, unknown>;
+      expect(details.displacedParticipant).toEqual(reassigned);
+      expect((details.pendingState as Record<string, unknown>).participant).toEqual(reassigned);
+      expect(details.reason).toBe("Seat moved to the new reviewer, who is out.");
     });
 
     it("accepts an override with a reason and records the pending state and reason on the one audit row", async () => {
