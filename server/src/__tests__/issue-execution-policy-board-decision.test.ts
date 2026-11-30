@@ -991,4 +991,25 @@ describe("resolveDisplacedParticipantPendingState (SUP-24612)", () => {
     );
     expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, cto, null)?.participant).toEqual(cto);
   });
+
+  it("still returns the pending state when the actor is a lookalike of the pending participant (id differing in case or padding)", () => {
+    for (const userId of [ctoUserId.toUpperCase(), ` ${ctoUserId}`, `${ctoUserId} `, `${ctoUserId}-2`]) {
+      const lookalike = { type: "user" as const, agentId: null, userId };
+      expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, cto, lookalike)?.participant).toEqual(cto);
+    }
+    const lookalikeAgent = { type: "agent" as const, agentId: `${qaAgentId} `, userId: null };
+    expect(
+      resolveDisplacedParticipantPendingState(state({ currentParticipant: qa }), approvalStage, qa, lookalikeAgent)
+        ?.participant,
+    ).toEqual(qa);
+  });
+
+  it("still returns the pending state when the seat was reassigned away from the deciding actor after the stage opened", () => {
+    // The stage opened with `cto` seated; the seat now belongs to `qa`. The decider (`cto`) is no
+    // longer the pending participant, so deciding displaces `qa`.
+    const reassigned = state({ currentParticipant: qa });
+    expect(resolveDisplacedParticipantPendingState(reassigned, approvalStage, qa, cto)?.participant).toEqual(qa);
+    // The current seat holder still deciding its own stage is not a displacement.
+    expect(resolveDisplacedParticipantPendingState(reassigned, approvalStage, qa, { ...qa })).toBeNull();
+  });
 });

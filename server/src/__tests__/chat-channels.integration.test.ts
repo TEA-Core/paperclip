@@ -133,6 +133,7 @@ import {
 } from "../services/chat-teams-personal-recipient.js";
 import * as discordQuestionForms from "../services/chat-discord-question-forms.js";
 import { issueService } from "../services/issues.js";
+import { resumeSlackConversation } from "../services/slack-conversation-state.js";
 import { retryChatControlAdmission } from "../services/chat-control-admission-retry.js";
 import { isExternalChatWaitAuthorizationContention } from "../services/native-runtime/chat-attachment-reuse.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -74110,6 +74111,558 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       providerRuntime.postHook = undefined;
       writer?.release();
       await writer?.transaction.catch(() => undefined);
+    }
+  });
+
+  type HeldTaskReply = {
+    held: Promise<number>;
+    release: () => void;
+    transaction: Promise<void>;
+  };
+
+  /**
+   * A writer shaped like the obsolete-policy and automatic-completion
+   * reviews: it holds the task row FOR UPDATE, waits for `release`, then
+   * queues a reply on the conversation. That insert takes the endpoint and
+   * the conversation by foreign key (KEY SHARE). A chat writer that holds
+   * either of them FOR UPDATE and then waits for the task deadlocks with it.
+   */
+  function holdTaskThenQueueReply(
+    conversation: typeof chatConversations.$inferSelect,
+    idempotencyKey: string,
+  ): HeldTaskReply {
+    const held = settable<number>();
+    const release = settable<void>();
+    const transaction = db.transaction(async (tx) => {
+      const pid = await backendPidOf(tx);
+      await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(eq(issues.id, conversation.issueId))
+        .for("update");
+      held.resolve(pid);
+      await release.promise;
+      await tx.insert(chatPublications).values({
+        companyId: conversation.companyId,
+        endpointId: conversation.endpointId,
+        conversationId: conversation.id,
+        issueId: conversation.issueId,
+        idempotencyKey,
+        payload: { text: "Expired in Paperclip." },
+        state: "pending",
+      });
+    });
+    return { held: held.promise, release: release.resolve, transaction };
+  }
+
+  /** Keeps the queued reply out of later publication drains. */
+  async function cancelQueuedReply(idempotencyKey: string) {
+    await db
+      .update(chatPublications)
+      .set({ state: "cancelled", nextAttemptAt: null, updatedAt: new Date() })
+      .where(
+        and(
+          eq(chatPublications.idempotencyKey, idempotencyKey),
+          eq(chatPublications.state, "pending"),
+        ),
+      );
+  }
+
+  it("commits an inbound Slack message while a writer holds its task and queues a reply", async () => {
+    const fixture = await seedCompany();
+    let onTaskMutation: (() => void) | undefined;
+    const { callbacks, endpoint, service } = await configuredSlackEndpoint(
+      fixture,
+      {
+        reachAuthorizationBarrier: async () => {
+          onTaskMutation?.();
+        },
+      },
+    );
+    const thread = makeThread({
+      channelId: "C-TASK-REPLY-LOCK",
+      id: "slack:C-TASK-REPLY-LOCK:9400.1",
+      name: "task-reply-lock",
+    });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: thread.thread,
+      message: makeMessage({
+        id: "9400.1",
+        mentioned: true,
+        text: "@maya start a task for the lock-order race",
+      }),
+      trigger: "mention",
+    });
+    const [conversation] = await db
+      .select()
+      .from(chatConversations)
+      .where(eq(chatConversations.endpointId, endpoint.id));
+    if (!conversation) throw new Error("Expected Slack conversation");
+    const replyKey = `queued-reply:${randomUUID()}`;
+    const writer = holdTaskThenQueueReply(conversation, replyKey);
+    const mutationStarted = settable<void>();
+    onTaskMutation = () => mutationStarted.resolve();
+    try {
+      const writerPid = await writer.held;
+      const delivering = deliverMessage({
+        callbacks,
+        endpointId: endpoint.id,
+        thread: thread.thread,
+        message: makeMessage({
+          id: "9400.2",
+          text: "a follow-up while a review holds the task",
+        }),
+        trigger: "subscribed_message",
+      });
+      // The task mutation takes the endpoint, then waits for the task row.
+      await mutationStarted.promise;
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(writerPid)).toBe(true),
+      );
+      writer.release();
+      await writer.transaction;
+      await delivering;
+
+      await expect(
+        db
+          .select({ state: chatDeliveries.state })
+          .from(chatDeliveries)
+          .where(
+            and(
+              eq(chatDeliveries.endpointId, endpoint.id),
+              eq(chatDeliveries.providerEventId, `${thread.thread.id}:9400.2`),
+            ),
+          ),
+      ).resolves.toEqual([{ state: "processed" }]);
+      const comments = await db
+        .select({ body: issueComments.body })
+        .from(issueComments)
+        .where(eq(issueComments.issueId, conversation.issueId));
+      expect(comments.map((comment) => comment.body)).toContain(
+        "a follow-up while a review holds the task",
+      );
+      await expect(
+        db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, replyKey)),
+      ).resolves.toHaveLength(1);
+    } finally {
+      onTaskMutation = undefined;
+      writer.release();
+      await writer.transaction.catch(() => undefined);
+      await cancelQueuedReply(replyKey);
+      await service.shutdown();
+    }
+  });
+
+  /**
+   * A Slack session stop whose first cancellation failed, so a targeted
+   * drain retries it outside the webhook request against a running task.
+   */
+  async function retryableSlackSessionStop() {
+    const fixture = await seedCompany();
+    let cancellationAttempt = 0;
+    const cancelRun = vi.fn(async (runId: string) => {
+      cancellationAttempt += 1;
+      // The first attempt fails so the stop is retried by the targeted drain
+      // below, outside the webhook request.
+      if (cancellationAttempt === 1) {
+        throw new Error("synthetic cancellation transport failure");
+      }
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "cancelled", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, runId));
+      return { id: runId, status: "cancelled" };
+    });
+    const { callbacks, endpoint, service } = await configuredSlackEndpoint(
+      fixture,
+      { cancelRun },
+    );
+    const externalUserId = "USTOPLOCK1";
+    const channelId = "CSTOPLOCKORDER1";
+    const threadTs = `${Math.floor(Date.now() / 1_000) - 5}.300000`;
+    const thread = makeThread({
+      channelId,
+      id: `slack:${channelId}:${threadTs}`,
+      name: "slack-session-stop-lock-order",
+    });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: thread.thread,
+      message: makeMessage({
+        id: threadTs,
+        text: "@maya keep this run stoppable",
+        mentioned: true,
+        userId: externalUserId,
+      }),
+      trigger: "mention",
+    });
+    await qualifySetupRoundTrip(service, endpoint.id, externalUserId);
+    await service.test(endpoint.id, "owner-user");
+    const [conversation] = await db
+      .select()
+      .from(chatConversations)
+      .where(eq(chatConversations.endpointId, endpoint.id));
+    const workspaceId = (await service.get(endpoint.id)).providerAccountId;
+    const principal = await db
+      .select()
+      .from(chatExternalPrincipals)
+      .where(
+        and(
+          eq(chatExternalPrincipals.companyId, fixture.companyId),
+          eq(chatExternalPrincipals.provider, "slack"),
+          eq(chatExternalPrincipals.providerAccountId, workspaceId ?? "unknown"),
+          eq(chatExternalPrincipals.externalId, externalUserId),
+        ),
+      )
+      .then((rows) => rows[0]);
+    if (!conversation || !principal) {
+      throw new Error("Expected Slack stop conversation and principal");
+    }
+    const intent = await service.createLinkIntent(
+      endpoint.id,
+      principal.id,
+      1_800,
+    );
+    const token = new URL(intent.confirmationUrl).searchParams.get("token");
+    if (!token) throw new Error("Expected Slack identity-link token");
+    await service.confirmIdentityLink(token, "owner-user");
+
+    const eventSecond = Math.floor(Date.now() / 1_000);
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: fixture.companyId,
+      agentId: fixture.assignedAgentId,
+      status: "running",
+      createdAt: new Date((eventSecond - 2) * 1_000),
+      startedAt: new Date((eventSecond - 1) * 1_000),
+      contextSnapshot: { issueId: conversation.issueId, source: "chat:slack" },
+    });
+    await db
+      .update(issues)
+      .set({ executionRunId: runId, status: "in_progress", updatedAt: new Date() })
+      .where(eq(issues.id, conversation.issueId));
+    const body = JSON.stringify({
+      type: "event_callback",
+      team_id: workspaceId,
+      event_id: "EvSlackStopLockOrder1",
+      event: {
+        type: "agent_session_stopped",
+        channel: channelId,
+        thread_ts: threadTs,
+        event_ts: `${eventSecond}.345678`,
+        streaming_message_ts: [],
+        user: externalUserId,
+      },
+    });
+    await expect(
+      service.handleWebhook(
+        endpoint.publicId,
+        "slack",
+        signedSlackWebhookRequest({
+          body,
+          contentType: "application/json",
+          url: `https://paperclip.example/api/chat-webhooks/${endpoint.publicId}/slack`,
+        }),
+      ),
+    ).resolves.toMatchObject({ status: 202 });
+    const [stopAction] = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.endpointId, endpoint.id),
+          eq(chatActions.kind, "slack_session_stop"),
+        ),
+      );
+    expect(stopAction).toMatchObject({
+      status: "failed",
+      result: { code: "slack_session_stop_cancellation_failed", retryable: true },
+    });
+    await db
+      .update(chatActions)
+      .set({
+        result: {
+          ...(stopAction!.result ?? {}),
+          retryAt: new Date(Date.now() - 1_000).toISOString(),
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(chatActions.id, stopAction!.id));
+
+    return {
+      assignedAgentId: fixture.assignedAgentId,
+      cancelRun,
+      conversation,
+      runId,
+      service,
+      stopActionId: stopAction!.id,
+    };
+  }
+
+  it("stops a Slack session run while a writer holds its task and queues a reply", async () => {
+    const { cancelRun, conversation, runId, service, stopActionId } =
+      await retryableSlackSessionStop();
+    const replyKey = `queued-reply:${randomUUID()}`;
+    const writer = holdTaskThenQueueReply(conversation, replyKey);
+    try {
+      const writerPid = await writer.held;
+      const stopping = service.processPendingSlackSessionStops(
+        25,
+        stopActionId,
+      );
+      // The stop takes the endpoint, then waits for the task row.
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(writerPid)).toBe(true),
+      );
+      writer.release();
+      await writer.transaction;
+      await expect(stopping).resolves.toBe(1);
+
+      expect(cancelRun).toHaveBeenCalledTimes(2);
+      expect(cancelRun).toHaveBeenLastCalledWith(
+        runId,
+        "Stopped from the bound Slack agent session",
+        expect.objectContaining({ errorCode: "slack_session_stopped" }),
+      );
+      await expect(
+        db
+          .select({ status: chatActions.status, result: chatActions.result })
+          .from(chatActions)
+          .where(eq(chatActions.id, stopActionId)),
+      ).resolves.toEqual([
+        {
+          status: "processed",
+          result: { attempts: 2, code: "slack_session_stop_cancelled", runId },
+        },
+      ]);
+      await expect(
+        db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, replyKey)),
+      ).resolves.toHaveLength(1);
+    } finally {
+      writer.release();
+      await writer.transaction.catch(() => undefined);
+      await cancelQueuedReply(replyKey);
+      await service.shutdown();
+    }
+  });
+
+  it.each([
+    ["resumes", "active", "processed", "slack_session_stop_cancelled", 2],
+    ["closes", "completed", "cancelled", "slack_session_stop_no_longer_authorized", 1],
+  ] as const)(
+    "stops a Slack session while a writer holds its task and %s the waiting conversation",
+    async (_label, writtenState, status, code, cancelCalls) => {
+      const { cancelRun, conversation, runId, service, stopActionId } =
+        await retryableSlackSessionStop();
+      await db
+        .update(chatConversations)
+        .set({ state: "waiting", updatedAt: new Date() })
+        .where(eq(chatConversations.id, conversation.id));
+      const held = settable<number>();
+      const release = settable<void>();
+      const writer = db.transaction(async (tx) => {
+        const pid = await backendPidOf(tx);
+        await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(eq(issues.id, conversation.issueId))
+          .for("update");
+        held.resolve(pid);
+        await release.promise;
+        if (writtenState === "active") {
+          await resumeSlackConversation(
+            tx as unknown as typeof db,
+            conversation.companyId,
+            conversation.issueId,
+          );
+        } else {
+          await tx
+            .update(chatConversations)
+            .set({ state: writtenState, updatedAt: new Date() })
+            .where(
+              and(
+                eq(chatConversations.id, conversation.id),
+                eq(chatConversations.state, "waiting"),
+              ),
+            );
+        }
+      });
+      try {
+        const writerPid = await held.promise;
+        const stopping = service.processPendingSlackSessionStops(
+          25,
+          stopActionId,
+        );
+        // The stop takes the endpoint, then waits for the task row.
+        await waitFor(async () =>
+          expect(await blocksAnotherBackend(writerPid)).toBe(true),
+        );
+        release.resolve();
+        await writer;
+        await expect(stopping).resolves.toBe(1);
+
+        await expect(
+          db
+            .select({ state: chatConversations.state })
+            .from(chatConversations)
+            .where(eq(chatConversations.id, conversation.id)),
+        ).resolves.toEqual([{ state: writtenState }]);
+        expect(cancelRun).toHaveBeenCalledTimes(cancelCalls);
+        await expect(
+          db
+            .select({ status: chatActions.status, result: chatActions.result })
+            .from(chatActions)
+            .where(eq(chatActions.id, stopActionId)),
+        ).resolves.toEqual([
+          {
+            status,
+            result:
+              status === "processed"
+                ? { attempts: 2, code, runId }
+                : { attempts: 2, code, retryable: false },
+          },
+        ]);
+      } finally {
+        release.resolve();
+        await writer.catch(() => undefined);
+        await service.shutdown();
+      }
+    },
+  );
+
+  it("makes a direct conversation close wait for a Slack session stop that authorized against it", async () => {
+    const { assignedAgentId, cancelRun, conversation, service, stopActionId } =
+      await retryableSlackSessionStop();
+    // Retarget the stop to a queued wake, so it stages a terminal reply.
+    await db
+      .update(issues)
+      .set({ executionRunId: null, updatedAt: new Date() })
+      .where(eq(issues.id, conversation.issueId));
+    const [wake] = await db
+      .insert(agentWakeupRequests)
+      .values({
+        companyId: conversation.companyId,
+        agentId: assignedAgentId,
+        source: "assignment",
+        status: "queued",
+        payload: { issueId: conversation.issueId },
+        requestedAt: new Date(Date.now() - 60_000),
+      })
+      .returning();
+    const [stopAction] = await db
+      .select({ payload: chatActions.payload })
+      .from(chatActions)
+      .where(eq(chatActions.id, stopActionId));
+    await db
+      .update(chatActions)
+      .set({
+        payload: {
+          ...(stopAction!.payload as Record<string, unknown>),
+          target: { id: wake!.id, kind: "wakeup" },
+        },
+      })
+      .where(eq(chatActions.id, stopActionId));
+    const replyKey = `control:stop:${stopActionId}`;
+    const held = settable<number>();
+    const release = settable<void>();
+    // Holds the wake row, so the stop pauses after its authorization reads.
+    const wakeHolder = db.transaction(async (tx) => {
+      const pid = await backendPidOf(tx);
+      await tx
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, wake!.id))
+        .for("update");
+      held.resolve(pid);
+      await release.promise;
+    });
+    let closing: Promise<void> | undefined;
+    try {
+      const holderPid = await held.promise;
+      const stopping = service.processPendingSlackSessionStops(
+        25,
+        stopActionId,
+      );
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(holderPid)).toBe(true),
+      );
+      // The direct close in `processMessage` takes no task or endpoint lock.
+      const closerPid = settable<number>();
+      let closeCommitted = false;
+      closing = db
+        .transaction(async (tx) => {
+          closerPid.resolve(await backendPidOf(tx));
+          await tx
+            .update(chatConversations)
+            .set({ state: "completed", updatedAt: new Date() })
+            .where(eq(chatConversations.id, conversation.id));
+        })
+        .then(() => {
+          closeCommitted = true;
+        });
+      const pid = await closerPid.promise;
+      await waitFor(async () => {
+        expect(closeCommitted).toBe(false);
+        const [state] = (await db.execute(
+          sql`select cardinality(pg_blocking_pids(${pid})) > 0 as waiting`,
+        )) as unknown as Array<{ waiting: boolean }>;
+        expect(state!.waiting).toBe(true);
+      });
+      release.resolve();
+      await wakeHolder;
+      await expect(stopping).resolves.toBe(1);
+      await closing;
+
+      expect(cancelRun).toHaveBeenCalledTimes(1);
+      await expect(
+        db
+          .select({ status: agentWakeupRequests.status })
+          .from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.id, wake!.id)),
+      ).resolves.toEqual([{ status: "cancelled" }]);
+      await expect(
+        db
+          .select({ status: chatActions.status, result: chatActions.result })
+          .from(chatActions)
+          .where(eq(chatActions.id, stopActionId)),
+      ).resolves.toEqual([
+        {
+          status: "processed",
+          result: {
+            attempts: 2,
+            code: "slack_session_stop_cancelled",
+            retryable: false,
+          },
+        },
+      ]);
+      await expect(
+        db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, replyKey)),
+      ).resolves.toHaveLength(1);
+      await expect(
+        db
+          .select({ state: chatConversations.state })
+          .from(chatConversations)
+          .where(eq(chatConversations.id, conversation.id)),
+      ).resolves.toEqual([{ state: "completed" }]);
+    } finally {
+      release.resolve();
+      await wakeHolder.catch(() => undefined);
+      await closing?.catch(() => undefined);
+      await cancelQueuedReply(replyKey);
+      await service.shutdown();
     }
   });
 });

@@ -2395,6 +2395,13 @@
       "when": 1795853841082,
       "tag": "0343_easy_eternity",
       "breakpoints": true
+    },
+    {
+      "idx": 342,
+      "version": "7",
+      "when": 1795853842082,
+      "tag": "0344_breezy_harrier",
+      "breakpoints": true
     }
   ]
 }
