@@ -13,7 +13,7 @@ import {
 } from "./github-credential.js";
 import { canonicalizeExternalObjectUrl } from "@paperclipai/shared/external-objects-server";
 import { logActivityInTransaction } from "./activity-log.js";
-import { conflict, unprocessable } from "../errors.js";
+import { conflict, HttpError, unprocessable } from "../errors.js";
 
 type RecoveryBody = {
   owner: unknown;
@@ -141,7 +141,7 @@ async function readWithCandidates(db: Db, companyId: string, input: DeliveryRece
     if (result.ok || (result.status !== 401 && result.status !== 403)) return result;
     last = result;
   }
-  throw new Error(`GitHub PR read failed: HTTP ${last?.status ?? 0} ${last?.message ?? ""}`.trim());
+  return { ok: false as const, status: last?.status ?? 0, message: last?.message ?? null };
 }
 
 export async function recoverDeliveryReceipt(input: {
@@ -183,7 +183,13 @@ export async function recoverDeliveryReceipt(input: {
     return { receipt: existing, replayed: true };
   }
   const live = await readWithCandidates(db, companyId, recovery);
-  if (!live.ok) throw new Error(`GitHub PR read failed: HTTP ${live.status} ${live.message ?? ""}`.trim());
+  if (!live.ok) {
+    // An upstream read failure is a 502, not an unexplained 500.
+    throw new HttpError(502, `GitHub PR read failed: HTTP ${live.status} ${live.message ?? ""}`.trim(), {
+      code: "receipt_pr_read_failed",
+      upstreamStatus: live.status,
+    });
+  }
   if (!live.open || live.draft) throw conflict("PR must be open and non-draft", { code: "receipt_pr_not_open" });
   if (live.headRepoOwner?.toLowerCase() !== recovery.owner.toLowerCase() || live.headRepoName?.toLowerCase() !== recovery.repo.toLowerCase()) {
     throw conflict("PR head repository does not match the requested repository", { code: "receipt_head_repository_mismatch" });

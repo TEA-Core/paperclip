@@ -951,6 +951,26 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     expect(receiptRows[0]?.state).toBe("ready");
   });
 
+  it.each([404, 503])("answers a typed 502 receipt_pr_read_failed when the GitHub PR read returns %s", async (upstreamStatus) => {
+    const { companyId, issueId } = await seedIssue();
+    currentActor = boardActor(companyId);
+    mockGhFetch.mockResolvedValue(createMockResponse({ message: "Not Found" }, false, upstreamStatus));
+
+    const res = await request(app).post(`/api/issues/${issueId}/delivery-receipt-recovery`).send({
+      owner: OWNER,
+      repo: REPO,
+      pullRequestNumber: 579,
+      headSha: HEAD_SHA,
+      reason: "restore approved publication",
+      idempotencyKey: `recover-pr-read-${upstreamStatus}`,
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(502);
+    expect(res.body.details).toMatchObject({ code: "receipt_pr_read_failed", upstreamStatus });
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+    expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
+  });
+
   it("recovers a receipt for a done card with an approved ladder and an open exact-head PR", async () => {
     const { companyId, issueId } = await seedIssue();
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
