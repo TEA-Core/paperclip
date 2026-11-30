@@ -45,7 +45,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agents,
   agentWakeupRequests,
@@ -47996,15 +47996,21 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     );
 
     describe("fresh-after-close publication bindings", () => {
-      let lastFreshDiscordMessageId = 0n;
-      const freshDiscordMessageId = () => {
-        const current = ((BigInt(Date.now()) - 1420070400000n) << 22n) + 1000n;
-        lastFreshDiscordMessageId =
-          current > lastFreshDiscordMessageId
-            ? current
-            : lastFreshDiscordMessageId + 1n;
-        return lastFreshDiscordMessageId.toString();
-      };
+      // Each fixture owns a fresh endpoint, so ids only need to be unique and
+      // ordered within one case. Do not carry a running maximum across cases:
+      // a single wall-clock read that lands ahead of real time would then pin
+      // every later id in the group to that future instant, and intake
+      // refuses a source dated after its own receipt as unproven chronology.
+      let freshDiscordMessageSequence = 0n;
+      beforeEach(() => {
+        freshDiscordMessageSequence = 0n;
+      });
+      const freshDiscordMessageId = () =>
+        (
+          ((BigInt(Date.now()) - 1420070400000n) << 22n) +
+          1000n +
+          freshDiscordMessageSequence++
+        ).toString();
       async function reopenedFixture(includeDuringConfirmationSource = false) {
         const f = await commandFixture();
         const threadId = `discord:${guildId}:${channelId}:${rootMessageId}`;
