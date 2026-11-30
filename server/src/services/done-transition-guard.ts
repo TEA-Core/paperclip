@@ -2733,19 +2733,24 @@ const RECORD_ONLY_PROBE_RUN_COUNTER_RE = new RegExp(
 );
 const RECORD_ONLY_PROBE_COUNTERS_REQUIRED_ENV = "PAPERCLIP_RECORD_ONLY_PROBE_COUNTERS_REQUIRED";
 
+const NON_NEGATIVE_INTEGER_RE = /^\+?\d+$/;
+
 function checkRecordOnlyProbeCounters(predicateResult: string): DoneTierDeclarationResult | null {
   let hasProbeRunCounter = false;
   for (const match of predicateResult.matchAll(RECORD_ONLY_PROBE_RUN_COUNTER_RE)) {
     hasProbeRunCounter = true;
     const counter = match[1]!.trim().replace(/=$/, "").toLowerCase();
     const value = match[2]!;
-    const contradicts = counter === "exit"
+    // scanned/failed/unevaluated are counts: a negative or fractional value is not a count.
+    const invalidCount = counter !== "exit" && !NON_NEGATIVE_INTEGER_RE.test(value);
+    const contradicts = invalidCount || (counter === "exit"
       ? !isZeroDecimal(value)
       : counter === "scanned"
         ? isZeroDecimal(value)
-        : isPositiveDecimal(value);
+        : isPositiveDecimal(value));
     if (contradicts) {
-      const marker = counter === "exit" ? "exit_nonzero"
+      const marker = invalidCount ? `${counter}_invalid_count`
+        : counter === "exit" ? "exit_nonzero"
         : counter === "scanned" ? "scanned_zero" : `${counter}_positive`;
       const remedy =
         "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
@@ -2964,10 +2969,13 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
         `Accepted form: ${TIER2_RECORD_ONLY_FORM}`,
     );
   }
-  const counterRefusal = checkRecordOnlyProbeCounters(predicateResult!);
+  // Collapse tabs, double spaces, and line breaks so `exit\t0` or `exit  0` is judged
+  // like `exit 0` instead of drawing a false missing-counter refusal.
+  const normalizedPredicate = predicateResult!.replace(/\s+/g, " ");
+  const counterRefusal = checkRecordOnlyProbeCounters(normalizedPredicate);
   if (counterRefusal) return counterRefusal;
   for (const marker of RECORD_ONLY_PASS_CONTRADICTIONS) {
-    if (marker.matches(predicateResult!)) {
+    if (marker.matches(normalizedPredicate)) {
       const remedy =
         "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
         `predicate genuinely passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
