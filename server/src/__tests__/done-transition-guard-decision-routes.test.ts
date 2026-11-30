@@ -1502,7 +1502,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       ["exit_nonzero", "exit 2"],
       ["exited_nonzero", "exited 2"],
       ["failed_positive", "failed=1"],
-      ["failed_positive", "failed=1e-400"],
+      ["failed_invalid_count", "failed=1e-400"],
       ["scanned_zero", "scanned=0"],
       ["non_clean", "non-clean"],
       ["failed_closed", "failed closed. All four configured repos shape"],
@@ -1535,7 +1535,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(0);
     });
 
-    it.each(["clean probe", "exit criteria met; exit 0; exited 0; failed=0; scanned=42", "scanned=0.5 failed=0.0", "scanned=1e-400", "anon request refused 401; failed closed on anon request"])(
+    it.each(["clean probe", "exit criteria met; exit 0; exited 0; failed=0; scanned=42", "anon request refused 401; failed closed on anon request"])(
       "PATCH closes honest evidence at Tier 2 and records its class: %s",
       async (prose) => {
         const { companyId, reviewerAgentId, issueId, identifier } =
