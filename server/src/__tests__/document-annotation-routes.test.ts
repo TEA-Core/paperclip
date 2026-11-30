@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 
 const issueId = "11111111-1111-4111-8111-111111111111";
@@ -191,7 +191,18 @@ async function createApp(actor: "board" | "agent" = "board", actorCompanyId = co
 }
 
 describe("document annotation routes", () => {
-  beforeEach(() => {
+  // createApp imports the route module lazily, so without this warm-up the
+  // first test pays the one-time transform cost of `routes/issues.js` and its
+  // import graph inside its own 15s testTimeout, which the loaded serial lane
+  // can exceed. Hooks get 30s (see server/vitest.config.ts); vi.resetModules()
+  // in beforeEach re-evaluates but reuses the transforms.
+  beforeAll(async () => {
+    registerModuleMocks();
+    await vi.importActual("../routes/issues.js");
+    await vi.importActual("../middleware/index.js");
+  });
+
+  beforeEach(async () => {
     vi.resetModules();
     vi.doUnmock("../routes/issues.js");
     vi.doUnmock("../middleware/index.js");
@@ -230,6 +241,9 @@ describe("document annotation routes", () => {
     mockAnnotationService.addComment.mockResolvedValue(annotationComment);
     mockAnnotationService.updateThread.mockResolvedValue({ ...annotationThread, status: "resolved" });
     mockAnnotationService.remapOpenThreadsForDocument.mockResolvedValue([]);
+    // Cold route transforms belong to fixture setup, not the request timeout.
+    await vi.importActual("../routes/issues.js");
+    await vi.importActual("../middleware/index.js");
   });
 
   it("includes compact open annotations without comment bodies by default for agent document reads", async () => {

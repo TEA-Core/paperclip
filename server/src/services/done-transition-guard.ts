@@ -2809,9 +2809,11 @@ const TIER2_RECORD_ONLY_PROBE_SHAPE_RE = new RegExp(
 // predicate/result only. This is a bounded denylist, NOT natural-language verdict
 // inference: command/target text and unrelated comment prose are not evidence.
 // Numeric markers capture one COMPLETE signed decimal token (integer, fraction,
-// or exponent form) and judge its numeric value, so `scanned=0.5` is not zero and
-// `failed=0.0` / `exit -0` are zero. Keep these eight names and forms synchronized
-// with the done-close documentation.
+// or exponent form) and judge its numeric value, so `exit 0.0` / `exit -0` are zero.
+// scanned=/failed=/unevaluated= values must also be non-negative integers (an
+// optional sentence-ending period is allowed); checkRecordOnlyProbeCounters refuses
+// negative or fractional counts before these markers run. Keep these eight names
+// and forms synchronized with the done-close documentation.
 const DECIMAL = String.raw`([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(?![\w]|\.\d)`;
 // Exact decimal zero test on the token text (no Number() coercion, which underflows
 // `1e-400` to 0): zero iff the mantissa has no nonzero digit, whatever the exponent.
@@ -2855,19 +2857,24 @@ const RECORD_ONLY_PROBE_RUN_COUNTER_RE = new RegExp(
 );
 const RECORD_ONLY_PROBE_COUNTERS_REQUIRED_ENV = "PAPERCLIP_RECORD_ONLY_PROBE_COUNTERS_REQUIRED";
 
+const NON_NEGATIVE_INTEGER_RE = /^\+?\d+\.?$/;
+
 function checkRecordOnlyProbeCounters(predicateResult: string): DoneTierDeclarationResult | null {
   let hasProbeRunCounter = false;
   for (const match of predicateResult.matchAll(RECORD_ONLY_PROBE_RUN_COUNTER_RE)) {
     hasProbeRunCounter = true;
     const counter = match[1]!.trim().replace(/=$/, "").toLowerCase();
     const value = match[2]!;
-    const contradicts = counter === "exit"
+    // scanned/failed/unevaluated are counts: a negative or fractional value is not a count.
+    const invalidCount = counter !== "exit" && !NON_NEGATIVE_INTEGER_RE.test(value);
+    const contradicts = invalidCount || (counter === "exit"
       ? !isZeroDecimal(value)
       : counter === "scanned"
         ? isZeroDecimal(value)
-        : isPositiveDecimal(value);
+        : isPositiveDecimal(value));
     if (contradicts) {
-      const marker = counter === "exit" ? "exit_nonzero"
+      const marker = invalidCount ? `${counter}_invalid_count`
+        : counter === "exit" ? "exit_nonzero"
         : counter === "scanned" ? "scanned_zero" : `${counter}_positive`;
       const remedy =
         "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
@@ -3086,10 +3093,14 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
         `Accepted form: ${TIER2_RECORD_ONLY_FORM}`,
     );
   }
-  const counterRefusal = checkRecordOnlyProbeCounters(predicateResult!);
+  // Collapse whitespace runs (tabs, double spaces, and non-breaking spaces or form
+  // feeds, which the `[ \t]+` counter separators do not match) so `exit<NBSP>0` is
+  // judged like `exit 0` instead of drawing a false missing-counter refusal.
+  const normalizedPredicate = predicateResult!.replace(/\s+/g, " ");
+  const counterRefusal = checkRecordOnlyProbeCounters(normalizedPredicate);
   if (counterRefusal) return counterRefusal;
   for (const marker of RECORD_ONLY_PASS_CONTRADICTIONS) {
-    if (marker.matches(predicateResult!)) {
+    if (marker.matches(normalizedPredicate)) {
       const remedy =
         "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
         `predicate genuinely passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;

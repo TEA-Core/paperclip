@@ -44,6 +44,7 @@ import {
   materializePaperclipSkillCopy,
   PAPERCLIP_OPERATIONAL_SKILL_KEY,
   readPaperclipIssueIdentifierFromContext,
+  PAPERCLIP_FEEDBACK_SKILL_KEYS,
   refreshPaperclipWorkspaceEnvForExecution,
   renderPaperclipWakePrompt,
   resolveLegacyPaperclipDesiredSkillNames,
@@ -56,6 +57,7 @@ import {
   sanitizeInheritedPaperclipEnv,
   scheduleWallClockDeadline,
   sanitizeSshRemoteEnv,
+  isForbiddenConfigEnvKey,
   signalRunningProcess,
   shapePaperclipWorkspaceEnvForExecution,
   rewriteWorkspaceCwdEnvVarsForExecution,
@@ -485,6 +487,13 @@ describe("runChildProcess OOM deprioritization (SUP-17610)", () => {
   );
 });
 
+it("reserves identity credentials even for mixed-case inherited or configured keys", () => {
+  const keys = ["PAPERCLIP_AGENT_KEY_ID", "Paperclip_Agent_Public_Key", "paperclip_agent_private_key"];
+  const inherited = Object.fromEntries(keys.map(key => [key, "host-override"]));
+  expect(sanitizeInheritedPaperclipEnv({ ...inherited, PATH: "/usr/bin" })).toEqual({ PATH: "/usr/bin" });
+  for (const key of keys) expect(isForbiddenConfigEnvKey(key)).toBe(true);
+});
+
 describe("runtime connection tool delivery", () => {
   const access = {
     version: 1 as const,
@@ -587,6 +596,17 @@ describe("legacy adapter skill selection", () => {
     expect(resolvePaperclipDesiredSkillNames({}, [operationalEntry])).toEqual(
       [],
     );
+  });
+
+  it("makes feedback available to existing legacy agents without opting native agents into API skills", () => {
+    const inventory = [operationalEntry, ...PAPERCLIP_FEEDBACK_SKILL_KEYS.map((key) => ({ key }))];
+    for (const config of [{}, { paperclipSkillSync: { desiredSkills: [] } }]) {
+      expect(resolveLegacyPaperclipDesiredSkillNames(config, inventory)).toEqual([
+        PAPERCLIP_OPERATIONAL_SKILL_KEY, ...PAPERCLIP_FEEDBACK_SKILL_KEYS,
+      ]);
+      expect(resolvePaperclipDesiredSkillNames(config, inventory)).toEqual([]);
+    }
+    expect(resolveLegacyPaperclipDesiredSkillNames({}, inventory.slice(1))).toEqual([]);
   });
 });
 

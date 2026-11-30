@@ -283,7 +283,7 @@ function agentActor(agentId: string, responsibleUserId?: string) {
   };
 }
 
-describe.sequential("issue PATCH authz denial copy", () => {
+describe("issue PATCH authz denial copy", () => {
   // Warm the route module cache outside the measured tests (see
   // issue-comment-reopen-routes.test.ts for the rationale).
   beforeAll(async () => {

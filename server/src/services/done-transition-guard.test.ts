@@ -7692,7 +7692,7 @@ describe("evaluateDoneTierDeclaration", () => {
           expect(result.tier2Audit).toBeUndefined();
         });
 
-        it.each(["exit 0", "failed=0", "scanned=4", "unevaluated=0", "UNEVALUATED=-0.0"])(
+        it.each(["exit 0", "exit\t0", "exit  0", "exit\u00a00", "exit\f0", "failed=0", "scanned=4", "unevaluated=0", "scanned=42.", "failed=0.", "unevaluated=0.", "exit 0."])(
           "accepts a consistent probe-run counter alone: %s",
           async (predicate) => {
             const result = await evaluatePredicate(predicate);
@@ -7743,6 +7743,19 @@ describe("evaluateDoneTierDeclaration", () => {
             expect.stringContaining("undetermined: no probe-run counter"),
           );
         });
+
+        it.each(["10", "none", "known", "falsey", "offline", "nope"])(
+          "keeps missing-counter enforcement on for non-switch value %s",
+          async (value) => {
+            vi.stubEnv(SWITCH, value);
+            const result = await evaluatePredicate("overrides=0 armed=0");
+            expect(result.allowed).toBe(false);
+            expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
+            expect(result.remedy).toContain("Add at least one observed probe-run counter");
+            expect(result.remedy).toContain(TIER2_RECORD_ONLY_FORM);
+            expect(logger.warn).not.toHaveBeenCalled();
+          },
+        );
 
         it("keeps missing-counter enforcement on for an empty switch", async () => {
           vi.stubEnv(SWITCH, "");
@@ -7812,8 +7825,7 @@ describe("evaluateDoneTierDeclaration", () => {
       });
 
       it.each([
-        "scanned=0.5", "scanned=+.5", "scanned=1e2", "scanned=0.001", "failed=0.0", "failed=-1", "failed=0e3",
-        "failed=.0", "exit 0.0", "exit -0", "exited 00.00", "exit 0e5", "scanned=1e-400",
+        "exit 0.0", "exit -0", "exited 00.00", "exit 0e5",
       ])("does not refuse non-contradicting decimal form: %s", async (prose) => {
         const result = await evaluateDoneTierDeclaration(
           mockDb, recordOnlyTierIssue(), tier2Line(`${RECORD_ONLY_EVIDENCE}; ${prose}`),
@@ -7821,6 +7833,20 @@ describe("evaluateDoneTierDeclaration", () => {
         );
         expect(result.code).not.toBe("done_transition_record_only_probe_contradiction");
         expect(result.allowed).toBe(true);
+      });
+
+      it.each([
+        "scanned=0.5", "scanned=+.5", "scanned=1e2", "scanned=0.001", "failed=0.0", "failed=-1", "failed=0e3",
+        "failed=.0", "scanned=1e-400", "scanned=-4", "unevaluated=-0.0",
+      ])("refuses a negative or fractional count: %s", async (prose) => {
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(), tier2Line(`${RECORD_ONLY_EVIDENCE}; ${prose}`),
+          null, () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+        expect(result.remedy).toContain("Report the non-clean cycle and do not close");
+        expect(result.remedy).toContain(TIER2_RECORD_ONLY_FORM);
       });
 
       it("refuses a contradiction on the same-run comment path", async () => {
@@ -11259,7 +11285,7 @@ describe("resolveCitedCommits (SUP-20525)", () => {
 // tests drive PATCH /api/issues/{id} and the landing backstop against a real
 // Postgres; activity rows are read from the mocked logActivity above.
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 if (!embeddedPostgresSupport.supported) {
   console.warn(
     `Skipping SUP-24429 record_only close-flip route tests on this host: ${

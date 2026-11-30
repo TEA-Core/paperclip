@@ -20,7 +20,7 @@ test("generated Capability inventory has full source coverage", async () => {
 
   // Skill heading counts follow the generated source contract. MCP aliases use
   // the shared registry count so each tool is classified in one place.
-  assert.equal(capabilities.length, 162);
+  assert.equal(capabilities.length, 163);
   assert.equal(capabilities.filter(row => row.sourceAnchor.startsWith("skills/paperclip/references/issue-documents.md#")).length, 3);
   assert.equal(tools.length, LEGACY_MCP_ALIAS_COUNT);
   assert.equal(evals.length, 106);
