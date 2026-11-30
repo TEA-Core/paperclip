@@ -19,44 +19,17 @@ function listServerSources(dir: string): string[] {
   return out.sort();
 }
 
-/**
- * Writers that lock a conversation before an issue today, one entry per
- * violation. The guard found them when it was added; they are recorded as audit
- * finding F5 in doc/chat-publication-lock-order-audit-2026-11-29.md and are the
- * only ones allowed. A new writer is not added here: it takes the documented
- * order. Removing a writer's wrong order requires removing its entry (the
- * "stale" test).
- */
-const KNOWN_WRONG_ORDER_WRITERS = [
-  "services/chat-channels.ts handleDiscordNativeCommand",
-  "services/chat-channels.ts stageSlackSessionStop",
-];
-
 const scan = (source: string) => findConversationBeforeIssueLocks("synthetic.ts", source);
 
 describe("chat publication lock order: endpoint, issue, conversation", () => {
-  const serverViolations = () =>
-    listServerSources(srcRoot).flatMap((file) =>
-      findConversationBeforeIssueLocks(path.relative(srcRoot, file), readFileSync(file, "utf8")),
-    );
-
-  it("finds no writer outside the known list that locks the conversation before the issue", () => {
+  it("finds no writer that locks the conversation before the issue", () => {
     // A hit names the conversation lock and the issue lock that follows it.
     // Fix the writer: lock the endpoint, then the issue, then the conversation
     // (re-read it FOR SHARE after the issue, as processSlackSessionStop does).
-    const allowed = [...KNOWN_WRONG_ORDER_WRITERS];
-    const unexpected = serverViolations().filter((v) => {
-      const at = allowed.indexOf(`${v.file} ${v.writer}`);
-      if (at < 0) return true;
-      allowed.splice(at, 1);
-      return false;
-    });
-    expect(unexpected).toEqual([]);
-  });
-
-  it("keeps the known list stale-free: every entry still locks in the wrong order", () => {
-    const found = serverViolations().map((v) => `${v.file} ${v.writer}`);
-    expect(found.sort()).toEqual([...KNOWN_WRONG_ORDER_WRITERS].sort());
+    const violations = listServerSources(srcRoot).flatMap((file) =>
+      findConversationBeforeIssueLocks(path.relative(srcRoot, file), readFileSync(file, "utf8")),
+    );
+    expect(violations).toEqual([]);
   });
 
   describe("flags a writer that locks the conversation before the issue", () => {

@@ -186,7 +186,7 @@ and a retryable failure settles while another writer holds the endpoint.
 Each of these mutants fails at least one test: the guard forced false,
 negated, or true, and each of its three conditions removed.
 
-### F5: conversation before issue (found by the guard; open)
+### F5: conversation before issue (found by the guard; fixed)
 
 The order is endpoint, issue, conversation. A writer that locks the
 conversation first deadlocks with the class IC writers (`runUpdate`,
@@ -194,8 +194,8 @@ conversation first deadlocks with the class IC writers (`runUpdate`,
 conversation, and with the issue-then-`FOR SHARE` re-read of
 `processSlackSessionStop` (F3). The review of F2 and F3 classified DML sites
 only, so a writer that takes the conversation lock and no conversation `UPDATE`
-was not in its tables. The guard below reads every row lock, and it reports two
-writers that lock the conversation before the issue in the current sources:
+was not in its tables. The guard below reads every row lock, and it reported two
+writers that locked the conversation before the issue:
 
 - `stageSlackSessionStop` (`chat-channels.ts`): conversation `FOR UPDATE`,
   principal `FOR UPDATE`, then issue `FOR UPDATE`. This is the stage side of
@@ -208,13 +208,21 @@ Not reported: the Teams direct-message resolver (`chat-channels.ts`, after the
 then the issue `FOR SHARE` with `noWait`. Neither lock waits, so it cannot
 close a cycle.
 
-The guard change does not alter these two writers. Both are listed in
-`KNOWN_WRONG_ORDER_WRITERS` in
-`server/src/__tests__/chat-publication-lock-order-guard.test.ts`, one entry
-per violation, named after the nearest named function that encloses the
-conversation lock. A second wrong-order body in a listed writer fails the
-guard. That list may only shrink: the test fails when a listed writer no longer
-locks in the wrong order, so the fix removes its entry.
+Fix: both writers now read the conversation without a lock to find its issue,
+lock the issue (`FOR UPDATE` in the stage, `FOR SHARE` in the command), and
+then lock the conversation `FOR UPDATE` through `lockPublicationScopes` and
+re-read it. The stage keeps the principal lock before the issue, the order
+of `processSlackSessionStop`. The command authorizes against the locked
+re-read, so a conversation that changed between the two reads is checked in
+its current state. The lock strengths are unchanged.
+
+Tests in `server/src/__tests__/chat-channels.integration.test.ts` hold the
+issue `FOR UPDATE` and then queue a reply on the conversation, which takes
+the conversation by foreign key (KEY SHARE): "stages a Slack session stop
+while a writer holds its task and queues a reply" and "records a close while
+a writer holds its task and queues a reply". Each failed with
+`deadlock detected` (40P01) on the old order. The guard now allows no
+exception.
 
 ## Guard
 
