@@ -4527,6 +4527,13 @@ registry.registerPath({
         .describe(
           "Sanctioned no-deliverable-head waiver for a transition to `done`. `disposition` must be one of `upstream-equivalent-fix-no-deliverable-head`, `child-delivery-parent-close`, `merged-elsewhere`, `control-plane-operation-no-deliverable`, or `decision-only-no-repository-deliverable` (any other value is refused, 409 `done_transition_missing_delivery`). The decision-only disposition requires `Closed at Tier 0 (decision-only): <reason>` in the close comment. A no-deliverable-head override does not clear a review-ladder refusal.",
         ),
+      durableApprovalCloseOverride: z
+        .object({ reason: z.string().trim().min(10).max(2000) })
+        .strict()
+        .optional()
+        .describe(
+          "Board-only override for a `done` that records no decision of its own on a card with any execution decision row. Such a close is otherwise refused unless the live head of the card's recorded delivery branch is readable and the latest decision row of every stage it rests on records exactly that full 40-hex head (409 `durable_approval_head_unproven` with `reason` `no_recorded_delivery_branch` or `delivery_head_unreadable`, or 409 `durable_approval_head_mismatch`). With a written `reason` (10 to 2000 characters, else 400) the board closes without that proof; the close records `issue.durable_approval_close_override` with the reason and the waived refusal. Any other actor gets 403 `durable_approval_close_override_board_only`. It waives only the head proof, not other close checks.",
+        ),
       deliveryIdentity: z
         .object({
           repo: z

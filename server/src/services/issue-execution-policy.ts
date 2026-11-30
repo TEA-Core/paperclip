@@ -2957,23 +2957,19 @@ export function durableApprovalHeadMismatches(
 }
 
 /**
- * SUP-24233 (release assurance rounds 2 to 4): the policy stages whose
- * recorded approval a `done` that records no decision of its own closes on. A
- * stage counts when it has a decision row, one of the execution states lists
- * it as completed or its latest decision row is `approved`, and no state or
- * same-request skip lists it as skipped. Every returned stage must be bound to
- * the closing head (`durableApprovalHeadMismatches`). With `countHeadlessRows`
- * (the card has a delivery branch to read a head from), a stage whose latest
- * row records no head (a row from before heads were recorded) is returned, so
- * it is a mismatch. Without it (the card has no delivery branch, so there is
- * no head to bind), such a stage is not returned.
+ * SUP-24233: the policy stages whose recorded approval a `done` that records
+ * no decision of its own closes on. A stage counts when it has a decision row,
+ * one of the execution states lists it as completed or its latest decision row
+ * is `approved`, and no state or same-request skip lists it as skipped. Every
+ * returned stage must be bound to the closing head
+ * (`durableApprovalHeadMismatches`), so a stage whose latest row records no
+ * head (a legacy row) is a mismatch.
  */
 export function reliedApprovalStageIds(input: {
   policy: { stages: ReadonlyArray<{ id: string }> } | null;
   states: ReadonlyArray<IssueExecutionState | Record<string, unknown> | null | undefined>;
   decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>;
   skippedStageIds?: readonly string[];
-  countHeadlessRows: boolean;
 }): string[] {
   const stageIds = (input.policy?.stages ?? []).map(({ id }) => id);
   if (stageIds.length === 0) return [];
@@ -2984,10 +2980,7 @@ export function reliedApprovalStageIds(input: {
   const latest = latestDecisionPerStage(input.decisions.filter((decision) => listed.has(decision.stageId)));
   return stageIds.filter((id) => {
     const row = latest.get(id);
-    return row !== undefined
-      && (completed.has(id) || row.outcome === "approved")
-      && !skipped.has(id)
-      && (input.countHeadlessRows || Boolean(row.deliveredHeadSha));
+    return row !== undefined && (completed.has(id) || row.outcome === "approved") && !skipped.has(id);
   });
 }
 

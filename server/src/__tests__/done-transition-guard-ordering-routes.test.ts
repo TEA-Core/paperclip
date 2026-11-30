@@ -3461,6 +3461,9 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           lastDecisionOutcome: null,
         },
       }).where(eq(issues.id, seeded.issueId));
+      // SUP-24233: the card has review history, so its board close rests on
+      // approvals made on the live head of its recorded delivery branch.
+      const deliveredHeadSha = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
       for (const stage of policy.stages) {
         await db.insert(issueExecutionDecisions).values({
           companyId: seeded.companyId,
@@ -3471,8 +3474,15 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           actorUserId: null,
           outcome: "approved",
           body: `stage ${stage.id} approved`,
+          deliveredHeadSha,
         });
       }
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) =>
+        url.includes("/git/ref/heads/")
+          ? new Response(JSON.stringify({ object: { sha: deliveredHeadSha } }), { status: 200 })
+          : new Response(JSON.stringify({}), { status: 404 }));
       currentActor = localBoard();
 
       const res = await request(app)

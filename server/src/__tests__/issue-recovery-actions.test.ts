@@ -4127,6 +4127,18 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       outcome: "approved",
       body: "Approved earlier; the run failed after approval.",
       createdAt: new Date(),
+      deliveredHeadSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19",
+    });
+    // SUP-24233: the card has review history and no delivery branch, so the
+    // board-attached landing proof records the head the approval was made on.
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: "board-user",
+      action: "issue.landing_proof_attached",
+      entityType: "issue",
+      entityId: sourceIssueId,
+      details: { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 404, headSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
     });
     const executionStageWakeupEnqueue = vi.fn(async () => ({ id: randomUUID() } as never));
     const app = createApp(

@@ -409,8 +409,12 @@ describe("issue execution policy routes", () => {
     mockIssueApprovalService.listApprovalsForIssue.mockResolvedValue([]);
     mockDbSelect.mockImplementation(() => ({ from: mockDbSelectFrom }));
     mockDbSelectFrom.mockImplementation((table?: unknown) => ({
+      // These fixtures record no stage decisions (SUP-24233 reads them to
+      // decide whether a close rests on recorded approvals).
       where: (...args: unknown[]) =>
-        (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")] === "activity_log"
+        ["activity_log", "issue_execution_decisions"].includes(
+          (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")] as string,
+        )
           ? dbChainNode([])
           : (mockDbSelectWhere as (...a: unknown[]) => unknown)(...args),
       // See the hoisted default above: the fork's merge-arming done-transition

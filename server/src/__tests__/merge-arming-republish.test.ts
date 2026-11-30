@@ -1368,6 +1368,60 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
   });
 
+  // Captain decision, option B: the receipt names a head on the card's recorded
+  // delivery branch. A card whose workspace pointer was cleared records none.
+  it("refuses a recovery when the card records no delivery branch, before any GitHub read (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, issueId));
+    currentActor = boardActor(companyId);
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-no-branch",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code: "receipt_delivery_head_unproven", reason: "no_recorded_delivery_branch" });
+    expect(mockGhFetch).not.toHaveBeenCalled();
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+  });
+
+  it("refuses the receipt when the workspace pointer is cleared during the GitHub reads (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    currentActor = boardActor(companyId);
+    mockGhFetch.mockImplementationOnce(async () => {
+      await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, issueId));
+      return createMockResponse({
+        state: "open",
+        merged: false,
+        draft: false,
+        head: { sha: HEAD_SHA, ref: DELIVERY_BRANCH, repo: { name: REPO, owner: { login: OWNER } } },
+      });
+    });
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-branch-cleared",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code: "receipt_delivery_head_unproven", reason: "no_recorded_delivery_branch" });
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+    expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
+  });
+
   it("recovers a receipt for the head the stage approvals were made on (SUP-24233)", async () => {
     const { companyId, issueId } = await seedIssue();
     await db.update(issueExecutionDecisions).set({ deliveredHeadSha: HEAD_SHA }).where(eq(issueExecutionDecisions.issueId, issueId));

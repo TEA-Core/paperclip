@@ -151,7 +151,8 @@ export async function recoverDeliveryReceipt(input: {
   sourceRunId?: string | null;
   actor: DeliveryReceiptActor;
   recovery: DeliveryReceiptRecoveryInput;
-  deliveryBranch: string | null;
+  /** The card's recorded delivery branch; the route refuses a card that records none (SUP-24233). */
+  deliveryBranch: string;
   projectRepo: { owner: string; repo: string };
   /**
    * Runs inside the receipt transaction, after the GitHub reads and before
@@ -202,7 +203,7 @@ export async function recoverDeliveryReceipt(input: {
       liveHeadSha: live.headSha,
     });
   }
-  if (input.deliveryBranch && live.branchName !== input.deliveryBranch) {
+  if (live.branchName !== input.deliveryBranch) {
     throw conflict("PR branch does not match the delivery branch", { code: "receipt_delivery_branch_mismatch" });
   }
   const now = new Date();

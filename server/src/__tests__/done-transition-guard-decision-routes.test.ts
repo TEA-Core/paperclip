@@ -3365,35 +3365,23 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
     /**
      * Answer the delivery branch's closed-pull-request list and that pull
-     * request itself: one pull request from that branch into
-     * TEA-Core/paperclip, merged on `head` into the repository's live default
-     * branch, and answer that default branch. `pr` overrides the merged flag or
-     * the base branch of that pull request.
+     * request: one pull request from that branch into TEA-Core/paperclip,
+     * merged on `head`. A close never reads it (captain decision, option B).
      */
-    function serveMergedBranchPullRequest(head: string, pr: { merged?: boolean; baseRef?: string } = {}) {
-      const defaultBranch = "fold/tea-patches-v2026.722.0";
+    function serveMergedBranchPullRequest(head: string) {
       const answer = mockGhFetch.getMockImplementation();
       mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
-        const parsed = new URL(url);
-        const pullRequest = (branch: string) => ({
-          number: 404,
-          merged_at: "2026-11-12T20:00:00Z",
-          head: { sha: head, ref: branch, repo: { full_name: "TEA-Core/paperclip" } },
-          base: { ref: pr.baseRef ?? defaultBranch, repo: { full_name: "TEA-Core/paperclip" } },
-        });
-        if (parsed.pathname === "/repos/TEA-Core/paperclip") {
-          return new Response(JSON.stringify({ default_branch: defaultBranch }), { status: 200 });
-        }
-        if (parsed.pathname.endsWith("/pulls") && parsed.searchParams.get("state") === "closed") {
-          // The list carries no `merged` flag, as on GitHub.
-          return new Response(JSON.stringify([pullRequest(parsed.searchParams.get("head")!.split(":")[1]!)]), { status: 200 });
-        }
-        if (parsed.pathname === "/repos/TEA-Core/paperclip/pulls/404") {
-          return new Response(JSON.stringify({ ...pullRequest("delivery"), state: "closed", merged: pr.merged ?? true }), { status: 200 });
+        if (url.includes("/pulls")) {
+          const pullRequest = { number: 404, merged: true, merged_at: "2026-11-12T20:00:00Z", head: { sha: head, repo: { full_name: "TEA-Core/paperclip" } } };
+          return new Response(JSON.stringify(url.includes("/pulls?") ? [pullRequest] : pullRequest), { status: 200 });
         }
         return answer!(url, init);
       });
     }
+
+    /** How many closed-pull-request list reads the close made. */
+    const pullRequestListReads = () =>
+      mockGhFetch.mock.calls.filter(([url]) => String(url).includes("/pulls?") && String(url).includes("state=closed")).length;
 
     function boardOwner(companyId: string): Express.Request["actor"] {
       return {
@@ -3587,12 +3575,10 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
      */
     async function closeReopenAndCloseAgain(
       card: { companyId: string; implementerAgentId: string; issueId: string; identifier: string },
-      { branchHead = DELIVERY_HEAD, approvalHead, mergedPullRequestHead, mergedPullRequest, beforeSecondClose }: {
+      { branchHead = DELIVERY_HEAD, approvalHead, mergedPullRequestHead }: {
         branchHead?: string | number | null;
         approvalHead?: string | null;
         mergedPullRequestHead?: string;
-        mergedPullRequest?: { merged?: boolean; baseRef?: string };
-        beforeSecondClose?: () => Promise<void>;
       } = {},
     ) {
       mockMergedBranch();
@@ -3605,8 +3591,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       await db.update(issues).set({ status: "in_progress", executionState: null }).where(eq(issues.id, card.issueId));
       if (approvalHead !== undefined) await bindDecisionRowsToHead(card.issueId, approvalHead);
       if (branchHead !== DELIVERY_HEAD) serveDeliveryBranchHead(branchHead);
-      if (mergedPullRequestHead) serveMergedBranchPullRequest(mergedPullRequestHead, mergedPullRequest);
-      await beforeSecondClose?.();
+      if (mergedPullRequestHead) serveMergedBranchPullRequest(mergedPullRequestHead);
 
       currentActor = agentActor(card.companyId, card.implementerAgentId, await seedRun(card.companyId, card.implementerAgentId, card.issueId));
       return request(app)
@@ -3615,18 +3600,26 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     }
 
     /** RA round 2: the close is refused, the card stays open and no completed ladder is written. */
-    async function expectHeadMismatchRefusal(
-      card: { companyId: string; issueId: string },
-      res: request.Response,
-      expected: { closingHeadSha: string | null; unboundStages: Array<{ stageId: string; deliveredHeadSha: string | null }> },
-    ) {
+    async function expectCloseRefused(card: { companyId: string; issueId: string }, res: request.Response, details: Record<string, unknown>) {
       expect(res.status, JSON.stringify(res.body)).toBe(409);
-      expect(res.body.details).toEqual({ code: "durable_approval_head_mismatch", ...expected });
+      expect(res.body.details).toEqual(details);
       const row = await issueRow(card.issueId);
       expect(row?.status).toBe("in_progress");
       expect(row?.executionState).toBeNull();
       expect(await auditRows(card.companyId, card.issueId, "issue.done_transition_ladder_recovered_from_decisions")).toHaveLength(0);
     }
+
+    const expectHeadMismatchRefusal = (
+      card: { companyId: string; issueId: string },
+      res: request.Response,
+      expected: { closingHeadSha: string; unboundStages: Array<{ stageId: string; deliveredHeadSha: string | null }> },
+    ) => expectCloseRefused(card, res, { code: "durable_approval_head_mismatch", ...expected });
+
+    const expectHeadUnprovenRefusal = (
+      card: { companyId: string; issueId: string },
+      res: request.Response,
+      reason: "no_recorded_delivery_branch" | "delivery_head_unreadable",
+    ) => expectCloseRefused(card, res, { code: "durable_approval_head_unproven", reason });
 
     it("PATCH: the done after a reopen persists the completed ladder its consumers read (SUP-24233)", async () => {
       const card = await seedBoardApprovedCard("S24233A");
@@ -3716,26 +3709,18 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       });
     });
 
-    it("PATCH: a done after a reopen is refused when the delivery-branch head cannot be read (SUP-24233)", async () => {
-      const card = await seedBoardApprovedCard("S24233H");
+    it.each([
+      ["deleted, even with a pull request from it merged on the approved head", "S24233H", null],
+      ["unreadable with a refused credential", "S24233Z", 403],
+      ["unreadable with a transient server error", "S24233V", 503],
+    ])("PATCH: a done after a reopen is refused when the delivery branch is %s (SUP-24233)", async (_label, prefix, branchHead) => {
+      const card = await seedBoardApprovedCard(prefix);
 
-      const res = await closeReopenAndCloseAgain(card, { branchHead: null });
+      const res = await closeReopenAndCloseAgain(card, { branchHead, mergedPullRequestHead: DELIVERY_HEAD });
 
-      await expectHeadMismatchRefusal(card, res, {
-        closingHeadSha: null,
-        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
-      });
-    });
-
-    it("PATCH: a done after a reopen closes on the merged pull request head when the merge deleted the delivery branch (SUP-24233)", async () => {
-      const card = await seedBoardApprovedCard("S24233W");
-
-      const res = await closeReopenAndCloseAgain(card, { branchHead: null, mergedPullRequestHead: DELIVERY_HEAD });
-
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
-      const row = await issueRow(card.issueId);
-      expect(row?.status).toBe("done");
-      expect(row?.executionState).toMatchObject({ status: "completed", completedStageIds: [card.firstStageId] });
+      await expectHeadUnprovenRefusal(card, res, "delivery_head_unreadable");
+      // Captain decision, option B: no GitHub-derived inference of the head.
+      expect(pullRequestListReads()).toBe(0);
     });
 
     it("POST comment: a non-final stage's approval comment cannot close the card on later stages' durable approvals made on another head (SUP-24233)", async () => {
@@ -3777,65 +3762,18 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(await auditRows(companyId, issueId, "issue.done_transition_ladder_recovered_from_decisions")).toHaveLength(0);
     });
 
-    it("PATCH: a done after a reopen is refused when the merged pull request head is not the approved head (SUP-24233)", async () => {
-      const card = await seedBoardApprovedCard("S24233X");
+    it("PATCH: a record_only card with review history is held to the same head proof (SUP-24233)", async () => {
+      const card = await seedBoardApprovedCard("S24233R", { deliveryRequirement: "record_only" });
 
-      const res = await closeReopenAndCloseAgain(card, { branchHead: null, mergedPullRequestHead: LATER_HEAD });
+      const res = await closeReopenAndCloseAgain(card, { approvalHead: APPROVED_HEAD });
 
       await expectHeadMismatchRefusal(card, res, {
-        closingHeadSha: LATER_HEAD,
-        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
+        closingHeadSha: DELIVERY_HEAD,
+        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: APPROVED_HEAD }],
       });
     });
 
-    it.each([
-      ["a refused credential", 403],
-      ["a transient server error", 503],
-    ])("PATCH: a done after a reopen is refused, never closed on a merged pull request head, when the branch read fails with %s (SUP-24233)", async (_label, status) => {
-      const card = await seedBoardApprovedCard(status === 403 ? "S24233Z" : "S24233V");
-
-      const res = await closeReopenAndCloseAgain(card, { branchHead: status, mergedPullRequestHead: DELIVERY_HEAD });
-
-      await expectHeadMismatchRefusal(card, res, {
-        closingHeadSha: null,
-        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
-      });
-    });
-
-    it("PATCH: a done after a reopen is refused, never closed on a merged pull request head, when its delivery branch is owned by another card (SUP-24233)", async () => {
-      const card = await seedBoardApprovedCard("S24233J");
-      const otherCard = await seedBoardApprovedCard("S24233O");
-
-      const res = await closeReopenAndCloseAgain(card, {
-        branchHead: null,
-        mergedPullRequestHead: DELIVERY_HEAD,
-        beforeSecondClose: async () => {
-          await db.update(executionWorkspaces).set({ sourceIssueId: otherCard.issueId })
-            .where(eq(executionWorkspaces.sourceIssueId, card.issueId));
-        },
-      });
-
-      await expectHeadMismatchRefusal(card, res, {
-        closingHeadSha: null,
-        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
-      });
-    });
-
-    it.each([
-      ["is not marked merged", "S24233S", { merged: false }],
-      ["was merged into another branch than the default branch", "S24233U", { baseRef: "other" }],
-    ])("PATCH: a done after a reopen is refused when the delivery branch is gone and its pull request %s (SUP-24233)", async (_label, prefix, mergedPullRequest) => {
-      const card = await seedBoardApprovedCard(prefix);
-
-      const res = await closeReopenAndCloseAgain(card, { branchHead: null, mergedPullRequestHead: DELIVERY_HEAD, mergedPullRequest });
-
-      await expectHeadMismatchRefusal(card, res, {
-        closingHeadSha: null,
-        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
-      });
-    });
-
-    it("PATCH: a board done on a completed ladder closes on the merged pull request head when the delivery branch is gone (SUP-24233)", async () => {
+    it("PATCH: a board done on a completed ladder is refused when the delivery branch is gone (SUP-24233)", async () => {
       const { companyId, issueId, identifier } = await seedBoardApprovedCard("S24233Y");
       currentActor = boardOwner(companyId);
       mockMergedBranch();
@@ -3846,30 +3784,10 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         .patch(`/api/issues/${identifier}`)
         .send({ status: "done", comment: "Approved and merged; closing." });
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
-      expect(await statusOf(issueId)).toBe("done");
-    });
-
-    it("PATCH: a record_only card closes on its durable approvals after a reopen without a head binding (SUP-24233)", async () => {
-      const card = await seedBoardApprovedCard("S24233R", { deliveryRequirement: "record_only" });
-      await bindDecisionRowsToHead(card.issueId, APPROVED_HEAD);
-
-      const res = await closeReopenAndCloseAgain(card);
-
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
-      const row = await issueRow(card.issueId);
-      expect(row?.status).toBe("done");
-      expect(row?.executionState).toBeNull();
-      expect(mockGhFetch.mock.calls.some(([url]) => String(url).includes("/git/ref/heads/"))).toBe(false);
-      const recovered = await vi.waitFor(
-        async () => {
-          const found = await auditRows(card.companyId, card.issueId, "issue.done_transition_ladder_recovered_from_decisions");
-          if (found.length === 0) throw new Error("waiting for audit row");
-          return found;
-        },
-        { timeout: 5000 },
-      );
-      expect(recovered).toHaveLength(1);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toEqual({ code: "durable_approval_head_unproven", reason: "delivery_head_unreadable" });
+      expect(await statusOf(issueId)).toBe("in_progress");
+      expect(pullRequestListReads()).toBe(0);
     });
 
     it("receipt recovery: a ladder with an auto-skipped stage is refused by stage integrity before the head check (SUP-24233)", async () => {
@@ -4016,29 +3934,94 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(row?.executionState).toMatchObject({ status: "completed" });
     });
 
-    it("PATCH: a done that reclassifies a record_only card to repository_delivery is bound to the delivery head (SUP-24233)", async () => {
-      const card = await seedBoardApprovedCard("S24233L", { deliveryRequirement: "record_only" });
-      await bindDecisionRowsToHead(card.issueId, APPROVED_HEAD);
+    // Release assurance round 4 (captain decision, option B): a card with review
+    // history closes on recorded approvals only on a proven delivery head. The
+    // head comes from the card's recorded delivery branch; when workspace
+    // cleanup clears the issue's execution-workspace pointer, nothing proves it.
+    async function clearWorkspacePointer(issueId: string) {
+      await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, issueId));
+    }
 
-      const res = await boardDone(card, { deliveryRequirement: "repository_delivery" });
+    it.each([
+      ["no head (a legacy row)", "S24235A", null],
+      ["the delivery head", "S24235B", DELIVERY_HEAD],
+    ])("PATCH: a board done on a pending ladder whose approval names %s is refused once the workspace pointer is cleared (SUP-24233)", async (_label, prefix, head) => {
+      const seeded = await seedParticipantApprovedCard(prefix);
+      await bindDecisionRowsToHead(seeded.issueId, head);
+      await clearWorkspacePointer(seeded.issueId);
 
-      expectStaleApprovalRefused(res, card.firstStageId, APPROVED_HEAD);
-      const row = await cardRow(card.issueId);
-      expect(row?.status).toBe("in_progress");
-      expect(row?.deliveryRequirement).toBe("record_only");
-    });
-
-    it("PATCH: a done cannot reclassify a repository_delivery card to record_only in the same request (SUP-24233)", async () => {
-      const card = await seedBoardApprovedCard("S24233M");
-      await bindDecisionRowsToHead(card.issueId, APPROVED_HEAD);
-
-      const res = await boardDone(card, { deliveryRequirement: "record_only" });
+      const res = await boardDone(seeded);
 
       expect(res.status, JSON.stringify(res.body)).toBe(409);
-      expect(res.body.details?.code).toBe("done_transition_record_only_flip_refused");
-      const row = await cardRow(card.issueId);
-      expect(row?.status).toBe("in_progress");
-      expect(row?.deliveryRequirement).toBe("repository_delivery");
+      expect(res.body.details).toEqual({ code: "durable_approval_head_unproven", reason: "no_recorded_delivery_branch" });
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_review");
+      expect(await auditRows(seeded.companyId, seeded.issueId, "issue.durable_approval_close_override")).toHaveLength(0);
+    });
+
+    it("PATCH: the board override with a written reason closes an unproven card and records the reason on it (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24235C");
+      await bindDecisionRowsToHead(seeded.issueId, null);
+      await clearWorkspacePointer(seeded.issueId);
+      const reason = "The approval predates head recording; the merged delivery was checked by hand.";
+
+      const res = await boardDone(seeded, { durableApprovalCloseOverride: { reason } });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect((await cardRow(seeded.issueId))?.status).toBe("done");
+      const overrides = await auditRows(seeded.companyId, seeded.issueId, "issue.durable_approval_close_override");
+      expect(overrides).toHaveLength(1);
+      expect(overrides[0]?.details).toEqual({
+        reason,
+        refusal: { code: "durable_approval_head_unproven", reason: "no_recorded_delivery_branch" },
+      });
+    });
+
+    it.each([
+      ["no reason", "S24235D", {}],
+      ["a blank reason", "S24235G", { reason: "   " }],
+      ["a reason too short to explain the close", "S24235H", { reason: "ok" }],
+    ])("PATCH: a board override with %s is refused and the card stays open (SUP-24233)", async (_label, prefix, override) => {
+      const seeded = await seedParticipantApprovedCard(prefix);
+      await clearWorkspacePointer(seeded.issueId);
+
+      const res = await boardDone(seeded, { durableApprovalCloseOverride: override });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(400);
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_review");
+      expect(await auditRows(seeded.companyId, seeded.issueId, "issue.durable_approval_close_override")).toHaveLength(0);
+    });
+
+    it("PATCH: an agent cannot use the board override (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24235E");
+      await clearWorkspacePointer(seeded.issueId);
+      await reopenWithNullState(seeded, seeded.implementerAgentId);
+      mockMergedBranch();
+      currentActor = agentActor(seeded.companyId, seeded.implementerAgentId, await seedRun(seeded.companyId, seeded.implementerAgentId, seeded.issueId));
+
+      const res = await request(app).patch(`/api/issues/${seeded.identifier}`).send({
+        status: "done",
+        comment: "Closing after the approved delivery.",
+        doneTier: TIER2_DONE,
+        durableApprovalCloseOverride: { reason: "An agent tries to waive the head proof." },
+      });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.details).toEqual({ code: "durable_approval_close_override_board_only" });
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_progress");
+      expect(await auditRows(seeded.companyId, seeded.issueId, "issue.durable_approval_close_override")).toHaveLength(0);
+    });
+
+    it("PATCH: a board done is refused when the workspace pointer is cleared while it is in flight (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24235F");
+      currentActor = boardOwner(seeded.companyId);
+      mockMergedBranchWithConcurrentWrite(() => clearWorkspacePointer(seeded.issueId));
+      serveDeliveryBranchHead(DELIVERY_HEAD);
+
+      const res = await request(app).patch(`/api/issues/${seeded.identifier}`).send({ status: "done", comment: "Board close." });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toEqual({ code: "durable_approval_close_conflict", issueId: seeded.issueId });
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_review");
     });
 
     it("PATCH: a board done is refused when an approval on another head is recorded while it is in flight (SUP-24233)", async () => {
