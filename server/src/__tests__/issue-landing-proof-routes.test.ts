@@ -1124,6 +1124,51 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
       expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
     });
 
+    describe("with earlier review history (interaction with the durable-approval head rule)", () => {
+      /** An earlier round's headless `changes_requested` row: the card has review history. */
+      async function seedPendingDebtCardWithHistory() {
+        const card = await seedPendingDebtCard();
+        await db.insert(issueExecutionDecisions).values({
+          companyId: card.companyId, issueId: card.issueId, stageId, stageType: "review",
+          actorAgentId: card.reviewerId, actorUserId: null, outcome: "changes_requested", body: "Fix it.",
+          deliveredHeadSha: null, createdAt: new Date(Date.now() - 3_600_000),
+        });
+        return card;
+      }
+
+      it.each(["patch", "comment"] as const)(
+        "the reviewer's final approval (%s door) closes on a board-attached proof, stamped with the proof head",
+        async (door) => {
+          const card = await seedPendingDebtCardWithHistory();
+          board();
+          expect((await attach(card.issueId, goodProof())).status).toBe(201);
+          await actAsReviewer(card);
+          const response = door === "patch"
+            ? await approve(card.issueId)
+            : await request(app).post(`/api/issues/${card.issueId}/comments`)
+              .send({ body: `## Review: APPROVED\n\nShip it.\n\n${TIER1}` });
+          expect(response.status, JSON.stringify(response.body)).toBe(door === "patch" ? 200 : 201);
+          expect(await statusOf(card.issueId)).toBe("done");
+          expect((await decisionsOf(card.issueId)).map((d) => [d.outcome, d.deliveredHeadSha]).sort())
+            .toEqual([["approved", HEAD_OF_MERGED], ["changes_requested", null]]);
+          expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["discharged"]);
+        },
+      );
+
+      it("refuses a board PATCH done, which records no decision of its own, because no delivery branch is recorded", async () => {
+        const card = await seedPendingDebtCardWithHistory();
+        board();
+        expect((await attach(card.issueId, goodProof())).status).toBe(201);
+        const response = await patch(card.issueId, { status: "done", comment: `Board close.\n\n${TIER1}` });
+        expect(response.status, JSON.stringify(response.body)).toBe(409);
+        expect(response.body.details).toMatchObject({
+          code: "durable_approval_head_unproven", reason: "no_recorded_delivery_branch",
+        });
+        expect(await statusOf(card.issueId)).toBe("in_review");
+        expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
+      });
+    });
+
     it("refuses the proof at a non-final approval even when one was attached before a stage was added", async () => {
       const card = await seedPendingDebtCard();
       expect((await attach(card.issueId, goodProof())).status).toBe(201);
