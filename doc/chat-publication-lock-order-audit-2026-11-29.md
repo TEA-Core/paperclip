@@ -94,19 +94,67 @@ that holds the task and queues a reply" in
 `server/src/__tests__/slack-conversation-lifecycle.test.ts` forces this
 interleave. It failed before the change with `deadlock detected`.
 
-### F2 and F3: the same endpoint `FOR UPDATE` -> issue order (not changed)
+### F2 and F3: the same endpoint `FOR UPDATE` -> issue order (fixed)
 
-These transactions take the endpoint `FOR UPDATE` and later write or lock the
-issue row, so they can form the F1 cycle with the same review writers. They
-are static findings; no test reproduced them, and this change does not
-modify them.
+These transactions took the endpoint `FOR UPDATE` and later wrote or locked
+the issue row, so they formed the F1 cycle with the same review writers.
+Line numbers in this list are at the audit's base commit.
 
-- F2: `chat-channels.ts:16417` (`processMessage` task mutation) locks the
+- F2: `chat-channels.ts:16417` (`processMessage` task mutation) locked the
   endpoint `FOR UPDATE` (16425); `persistTaskMutation` then updates the issue
   and adds a comment (16219, 16261) and updates the conversation (16354).
-- F3: `chat-channels.ts:26388` (`processSlackSessionStop`) locks the endpoint
+- F3: `chat-channels.ts:26388` (`processSlackSessionStop`) locked the endpoint
   `FOR UPDATE` (26461) and the conversation `FOR UPDATE` (26476), then the
   issue `FOR UPDATE` (26544).
+
+Change: both now take their scope through `lockPublicationScope` before the
+issue, so the endpoint is held `FOR NO KEY UPDATE`. Neither locks the
+conversation before the issue: an earlier conversation lock would invert the
+order of the issue-then-conversation writers (class IC). F2 writes the
+conversation after the issue. F3 never writes the conversation; it only
+inserts rows that reference it by foreign key (KEY SHARE).
+
+F3 had a second cycle with the class IC writers. It locked the conversation
+(`FOR UPDATE`, and still at `FOR NO KEY UPDATE` in the first version of this
+change) before the issue. An operator status change (`runUpdate` in
+`issues.ts`) or a user comment (`addComment` -> `resumeSlackConversation` in
+`slack-conversation-state.ts`) holds the issue `FOR UPDATE` and then updates
+a waiting conversation. A row update conflicts with `FOR NO KEY UPDATE`, so
+the weaker mode did not help: the stop held the conversation and waited for
+the issue, the writer held the issue and waited for the conversation. F3 now
+calls `lockPublicationScope` with no conversation and reads the conversation
+without a lock. After it locks the issue it reads the conversation again
+with the same filters (state `active` or `waiting`, the session generation)
+and locks it `FOR SHARE`; if the row no longer matches it settles
+`slack_session_stop_no_longer_authorized`.
+
+The `FOR SHARE` lock closes a stale-read window. `processMessage` sets a
+conversation to `completed` with one autocommit `UPDATE` (class AC) when the
+task is done or cancelled; it takes no endpoint or issue lock. Without a
+conversation lock, that close could commit after the stop's re-read, and the
+stop then cancelled the target and staged its terminal reply from the stale
+read. `FOR SHARE` conflicts with every `UPDATE` of the row, so the close
+waits for the stop to commit. `FOR KEY SHARE` does not: it is compatible
+with an `UPDATE` that changes no key column. The lock comes after the issue,
+the same order as the class IC writers, and it does not block foreign-key
+KEY SHARE inserts.
+
+Tests in `server/src/__tests__/chat-channels.integration.test.ts` force each
+interleave on embedded Postgres. With a writer that holds the task row and
+then inserts a reply publication: "commits an inbound Slack message while a
+writer holds its task and queues a reply" (F2) and "stops a Slack session run
+while a writer holds its task and queues a reply" (F3). Each failed before
+its change with `deadlock detected`; the F3 test also fails when only the
+conversation keeps `FOR UPDATE`. With a writer that holds the task row and
+then updates the waiting conversation: "stops a Slack session while a writer
+holds its task and resumes the waiting conversation" (through
+`resumeSlackConversation`; the stop proceeds) and "... closes the waiting
+conversation" (the stop settles as no longer authorized). Both failed with
+`deadlock detected` while F3 locked the conversation before the issue.
+"makes a direct conversation close wait for a Slack session stop that
+authorized against it" pauses a stop to a queued wake after its re-read and
+runs the `completed` update. It failed while the re-read took no lock: the
+close committed before the stop staged its terminal reply.
 
 ### F4: email delivery (not established)
 
@@ -175,8 +223,8 @@ negated, or true, and each of its three conditions removed.
 | `services/chat-channels.ts:15636` | `processMessage` | - | AC | single UPDATE of one conversation |
 | `services/chat-channels.ts:15903` | `processMessage` | tx 15901 | EC | UPDATE endpoint -> `stageAuthorizedTaskControlPublication` (publication insert: conversation KEY SHARE) |
 | `services/chat-channels.ts:16010` | `processMessage` | tx 16008 | EC | UPDATE endpoint -> `stageAuthorizedTaskControlPublication` (publication insert: conversation KEY SHARE) |
-| `services/chat-channels.ts:16245` | `persistTaskMutation` | - | CB | `persistTaskMutation(taskTx)`; caller 16417 takes the endpoint FOR UPDATE first, then the issue (finding F2) |
-| `services/chat-channels.ts:16354` | `persistTaskMutation` | - | CB | `persistTaskMutation(taskTx)`; endpoint FOR UPDATE -> issue -> UPDATE conversation (finding F2) |
+| `services/chat-channels.ts:16245` | `persistTaskMutation` | - | CB | `persistTaskMutation(taskTx)`; caller 16417 took the endpoint FOR UPDATE first, then the issue (finding F2, fixed: the caller now takes the endpoint through the helper) |
+| `services/chat-channels.ts:16354` | `persistTaskMutation` | - | CB | `persistTaskMutation(taskTx)`; endpoint -> issue -> UPDATE conversation (finding F2, fixed: endpoint NKU through the helper) |
 | `services/chat-channels.ts:16838` | `reconcileDiscordRootThread` | tx 16800 | EC | endpoint (NKU) -> resource FOR UPDATE -> UPDATE conversation |
 | `services/chat-channels.ts:19374` | `recordModalOpenFailure` | tx 19301 | H | helper -> endpoint re-read -> UPDATE endpoint -> provider effect insert |
 | `services/chat-channels.ts:20515` | `handleAction` | tx 20473 | H | helper (with publication) -> UPDATE publication |

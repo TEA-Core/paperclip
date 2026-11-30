@@ -16439,11 +16439,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         // event is redacted, or this task/comment commits first and the
         // revocation waits. There is no stale-snapshot middle.
         await options.reachAuthorizationBarrier?.();
+        // The task mutation below writes the issue after this endpoint lock.
+        // Take the endpoint at the shared strength (FOR NO KEY UPDATE): it
+        // still serializes with endpoint status writes, but not with the
+        // foreign-key KEY SHARE of a writer that holds the task and queues a
+        // reply for this endpoint. FOR UPDATE deadlocks with that writer. The
+        // conversation stays unlocked here: it is written after the issue.
+        await lockPublicationScope(
+          tx,
+          { endpointId: endpoint.id, conversationId: null },
+          "no key update",
+        );
         const currentEndpoint = await tx
           .select()
           .from(chatEndpoints)
           .where(eq(chatEndpoints.id, endpoint.id))
-          .for("update")
           .then((rows) => rows[0] ?? null);
         if (!currentEndpoint) throw notFound("Chat endpoint not found");
         const currentResource = thread.isDM
@@ -26476,6 +26486,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       ) {
         return settle("slack_session_stop_no_current_work", null, "none");
       }
+      // This transaction locks the issue after the endpoint. Take the
+      // endpoint at the shared strength (FOR NO KEY UPDATE): FOR UPDATE blocks
+      // the foreign-key KEY SHARE of a writer that holds the task and queues a
+      // reply, and the two deadlock. The conversation is not locked before the
+      // task: writers that hold the task and then resume the conversation
+      // would invert the order. It is re-read and locked after the task.
+      await lockPublicationScope(
+        tx,
+        { endpointId: current.endpointId, conversationId: null },
+        "no key update",
+      );
       const endpoint = await tx
         .select()
         .from(chatEndpoints)
@@ -26488,28 +26509,27 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             eq(chatEndpoints.assignedAgentId, payload.assignedAgentId),
           ),
         )
-        .for("update")
         .then((rows) => rows[0] ?? null);
+      const conversationId = current.conversationId;
+      const issueId = payload.issueId;
+      const sessionGeneration = payload.sessionGeneration;
+      const conversationQuery = () =>
+        tx
+          .select()
+          .from(chatConversations)
+          .where(
+            and(
+              eq(chatConversations.id, conversationId),
+              eq(chatConversations.companyId, current.companyId),
+              eq(chatConversations.endpointId, current.endpointId),
+              eq(chatConversations.issueId, issueId),
+              eq(chatConversations.externalThreadId, payload.threadId),
+              eq(chatConversations.sessionGeneration, sessionGeneration),
+              inArray(chatConversations.state, ["active", "waiting"]),
+            ),
+          );
       const conversation = endpoint
-        ? await tx
-            .select()
-            .from(chatConversations)
-            .where(
-              and(
-                eq(chatConversations.id, current.conversationId),
-                eq(chatConversations.companyId, current.companyId),
-                eq(chatConversations.endpointId, current.endpointId),
-                eq(chatConversations.issueId, payload.issueId),
-                eq(chatConversations.externalThreadId, payload.threadId),
-                eq(
-                  chatConversations.sessionGeneration,
-                  payload.sessionGeneration,
-                ),
-                inArray(chatConversations.state, ["active", "waiting"]),
-              ),
-            )
-            .for("update")
-            .then((rows) => rows[0] ?? null)
+        ? await conversationQuery().then((rows) => rows[0] ?? null)
         : null;
       const resource =
         endpoint && conversation?.resourceId
@@ -26572,9 +26592,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               .for("update")
               .then((rows) => rows[0] ?? null)
           : null;
+      // FOR SHARE holds the authorizing state until commit: a conversation
+      // close that skips the task and endpoint locks (the direct `completed`
+      // update in `processMessage`) waits for this stop, or this re-read sees
+      // it closed. The lock comes after the task, the order of the
+      // task-then-conversation writers, and does not block foreign-key
+      // KEY SHARE inserts.
+      const lockedConversation = issue
+        ? await conversationQuery()
+            .for("share")
+            .then((rows) => rows[0] ?? null)
+        : null;
       if (
         !endpoint ||
         !conversation ||
+        !lockedConversation ||
         !principal ||
         !authorization?.allowed ||
         !authorization.userId ||
