@@ -62,7 +62,7 @@ describeEmbeddedPostgres("LLM Wiki shrink-window baseline SQL", () => {
     await ensureSpace(scope);
     await exec(
       `INSERT INTO ${NAMESPACE}.wiki_page_revisions (id, company_id, wiki_id, space_id, path, content_hash, metadata, created_at)
-       VALUES ($1, $2, $3, $4, $5, 'h', $6::jsonb, now() - ($7::int * interval '1 hour'))`,
+       VALUES ($1, $2, $3, $4, $5, 'h', $6::jsonb, now() - ($7::float8 * interval '1 hour'))`,
       [randomUUID(), scope.companyId, scope.wikiId, scope.spaceId, scope.path, JSON.stringify({ contentBytes: bytes, ...metadata }), hoursAgo],
     );
   }
@@ -113,6 +113,31 @@ describeEmbeddedPostgres("LLM Wiki shrink-window baseline SQL", () => {
     await addRevision({ ...scope, wikiId: "second" }, 50_000, 1);
     await addRevision(scope, 15_000, 1);
     expect(await readShrinkWindowBaselineBytes(ctx, scope)).toBe(15_000);
+  });
+
+  it("does not mix revisions of another company that shares the same space, wiki, and path", async () => {
+    const scope = await newScope();
+    const otherCompanyId = randomUUID();
+    await db.insert(companies).values({ id: otherCompanyId, name: "Wiki fixture 2", issuePrefix: `W${otherCompanyId.slice(0, 6)}` });
+    await ensureSpace(scope);
+    await addRevision({ ...scope, companyId: otherCompanyId }, 80_000, 1);
+    await addRevision({ ...scope, companyId: otherCompanyId }, 1_000, 0, { writer: "board_ui" });
+    await addRevision(scope, 15_000, 1);
+    expect(await readShrinkWindowBaselineBytes(ctx, scope)).toBe(15_000);
+  });
+
+  it("cuts the window at 24 hours, for revisions and for the reset override alike", async () => {
+    const scope = await newScope();
+    await addRevision(scope, 50_000, 24 + 1 / 60);
+    await addRevision(scope, 7_000, 24 - 1 / 60);
+    expect(await readShrinkWindowBaselineBytes(ctx, scope)).toBe(7_000);
+
+    const reset = await newScope();
+    await addRevision(reset, 9_000, 24 + 1 / 60, { shrinkOverride: { allowShrink: true } });
+    await addRevision(reset, 40_000, 24 - 2 / 60);
+    await addRevision(reset, 8_000, 1);
+    // The override is outside the window, so it cannot cut off the in-window revisions.
+    expect(await readShrinkWindowBaselineBytes(ctx, reset)).toBe(40_000);
   });
 
   it("returns 0 when no revision carries a recorded size", async () => {

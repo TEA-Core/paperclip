@@ -2085,12 +2085,16 @@ async function withPageWriteLock<T>(key: string, run: () => Promise<T>): Promise
   }
 }
 
+function pageWriteLockKey(companyId: string, wikiId: string, spaceId: string, path: string): string {
+  return `${companyId}\u0000${wikiId}\u0000${spaceId}\u0000${path}`;
+}
+
 export async function writeWikiPage(ctx: PluginContext, input: WritePageInput) {
   const wikiId = normalizeWikiId(input.wikiId);
   const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
   const path = assertPagePath(input.path);
   assertPageWriteAllowed(path, input.writer);
-  return withPageWriteLock(`${input.companyId}\u0000${wikiId}\u0000${space.id}\u0000${path}`, async () => {
+  return withPageWriteLock(pageWriteLockKey(input.companyId, wikiId, space.id, path), async () => {
     const current = await readCurrentWithHash(ctx, input.companyId, path, space);
     if (current.hash == null && input.create !== true) {
       throw new Error(
@@ -4492,21 +4496,25 @@ export async function registerWikiTools(ctx: PluginContext) {
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const entry = requireString(input.entry, "entry");
-    let current = "";
-    try {
-      current = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, "wiki/log.md"));
-    } catch {
-      current = "# Log\n\nAppend-only chronological record of wiki operations.\n";
-    }
-    const next = `${current.trimEnd()}\n\n${entry}\n- logged: ${new Date().toISOString()}\n`;
-    await ctx.localFolders.writeTextAtomic(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, "wiki/log.md"), next);
-    await upsertPageMetadata(ctx, {
-      companyId,
-      wikiId,
-      spaceId: space.id,
-      path: "wiki/log.md",
-      contents: next,
-      summary: "Append log entry",
+    // Same lock as writeWikiPage: the read-modify-write below must not interleave with a full-page write of the log.
+    const next = await withPageWriteLock(pageWriteLockKey(companyId, wikiId, space.id, "wiki/log.md"), async () => {
+      let current = "";
+      try {
+        current = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, "wiki/log.md"));
+      } catch {
+        current = "# Log\n\nAppend-only chronological record of wiki operations.\n";
+      }
+      const next = `${current.trimEnd()}\n\n${entry}\n- logged: ${new Date().toISOString()}\n`;
+      await ctx.localFolders.writeTextAtomic(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, "wiki/log.md"), next);
+      await upsertPageMetadata(ctx, {
+        companyId,
+        wikiId,
+        spaceId: space.id,
+        path: "wiki/log.md",
+        contents: next,
+        summary: "Append log entry",
+      });
+      return next;
     });
     return { content: "Appended log entry", data: { companyId, wikiId, spaceSlug: space.slug, hash: contentHash(next) } };
   });
