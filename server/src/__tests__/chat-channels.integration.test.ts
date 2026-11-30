@@ -73615,9 +73615,16 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(await service.listConversations(endpoint.id)).toEqual([
         expect.objectContaining({ state: "completed" }),
       ]);
-      // The split committed, and the close cancelled every part of it.
+      // The split committed first, and the close commit itself cancelled
+      // every part: no worker claimed one. When the split took the sibling
+      // before the endpoint and the conversation, its parts were still
+      // uncommitted when the close's cancel ran, so the close missed them and
+      // a worker claimed them (old base). With the close's conversation lock,
+      // the same order deadlocked instead and the close was delivery_unknown.
       const parts = await db
         .select({
+          attempts: chatPublications.attempts,
+          redactedError: chatPublications.redactedError,
           state: chatPublications.state,
           transportPart: sql<unknown>`${chatPublications.payload}->'transportPart'`,
         })
@@ -73637,6 +73644,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(parts.length).toBeGreaterThan(1);
       expect(parts).toEqual(
         parts.map(() => ({
+          attempts: 0,
+          redactedError:
+            "Conversation was completed by a task control before delivery",
           state: "cancelled",
           transportPart: expect.objectContaining({ batchId: sibling!.id }),
         })),
@@ -73833,6 +73843,273 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     } finally {
       hold.release();
       await hold.transaction.catch(() => undefined);
+    }
+  });
+
+  type EndpointFirstWriter = {
+    held: Promise<number>;
+    release: () => void;
+    transaction: Promise<void>;
+  };
+
+  /**
+   * A writer in the shared lock order: it takes the endpoint, waits for
+   * `release`, then takes the publication. Failure finalization that writes
+   * the endpoint or the conversation must queue on the endpoint before it
+   * takes its publication row; otherwise the two deadlock.
+   */
+  function holdEndpointThenPublication(
+    endpointId: string,
+    publicationId: () => Promise<string>,
+  ): EndpointFirstWriter {
+    const held = settable<number>();
+    const release = settable<void>();
+    const transaction = db.transaction(async (tx) => {
+      const pid = await backendPidOf(tx);
+      await tx
+        .select({ id: chatEndpoints.id })
+        .from(chatEndpoints)
+        .where(eq(chatEndpoints.id, endpointId))
+        .for("no key update");
+      const id = await publicationId();
+      held.resolve(pid);
+      await release.promise;
+      await tx
+        .select({ id: chatPublications.id })
+        .from(chatPublications)
+        .where(eq(chatPublications.id, id))
+        .for("update");
+    });
+    return { held: held.promise, release: release.resolve, transaction };
+  }
+
+  it.each([
+    ["endpoint_attention", "invalid_auth"],
+    ["resource_unavailable", "channel_not_found"],
+  ] as const)(
+    "settles a %s publication failure while an endpoint-first writer waits for the publication",
+    async (disposition, slackError) => {
+      const { closePublication, conversation, endpoint, providerRuntime, service } =
+        await slackCloseControl(disposition.replace("_", ""));
+      let writer: EndpointFirstWriter | undefined;
+      providerRuntime.postError = Object.assign(
+        new Error(`Synthetic Slack ${disposition}`),
+        { data: { error: slackError } },
+      );
+      providerRuntime.postHook = async () => {
+        providerRuntime.postHook = undefined;
+        writer = holdEndpointThenPublication(
+          endpoint.id,
+          async () => closePublication.id,
+        );
+        await writer.held;
+      };
+      const scopeStates = async () => {
+        const [endpointRow] = await db
+          .select({ status: chatEndpoints.status })
+          .from(chatEndpoints)
+          .where(eq(chatEndpoints.id, endpoint.id));
+        const [conversationRow] = await db
+          .select({ state: chatConversations.state })
+          .from(chatConversations)
+          .where(eq(chatConversations.id, conversation.id));
+        return {
+          conversation: conversationRow?.state,
+          endpoint: endpointRow?.status,
+        };
+      };
+      const before = await scopeStates();
+      expect(before).toEqual({
+        conversation: "active",
+        endpoint: expect.stringMatching(/^(active|verifying)$/),
+      });
+      try {
+        const publishing = service.processPendingPublications();
+        await waitFor(() => expect(writer).toBeDefined());
+        const writerPid = await writer!.held;
+        // The failure finalization waits on the held endpoint.
+        await waitFor(async () =>
+          expect(await blocksAnotherBackend(writerPid)).toBe(true),
+        );
+        writer!.release();
+        await writer!.transaction;
+        await publishing;
+
+        const [settled] = await db
+          .select({
+            redactedError: chatPublications.redactedError,
+            state: chatPublications.state,
+          })
+          .from(chatPublications)
+          .where(eq(chatPublications.id, closePublication.id));
+        expect(settled).toEqual({
+          redactedError: expect.stringContaining(`Synthetic Slack ${disposition}`),
+          state: disposition === "endpoint_attention" ? "failed" : "cancelled",
+        });
+        expect(await scopeStates()).toEqual(
+          disposition === "endpoint_attention"
+            ? { ...before, endpoint: "attention" }
+            : { ...before, conversation: "unavailable" },
+        );
+      } finally {
+        providerRuntime.postHook = undefined;
+        providerRuntime.postError = null;
+        writer?.release();
+        await writer?.transaction.catch(() => undefined);
+      }
+    },
+  );
+
+  it("settles a retryable publication failure while another writer holds the endpoint", async () => {
+    const { closePublication, endpoint, providerRuntime, service } =
+      await slackCloseControl("retryable");
+    let writer: EndpointFirstWriter | undefined;
+    providerRuntime.postError = Object.assign(
+      new Error("Synthetic Slack rate limit"),
+      { data: { error: "ratelimited" } },
+    );
+    providerRuntime.postHook = async () => {
+      providerRuntime.postHook = undefined;
+      writer = holdEndpointThenPublication(
+        endpoint.id,
+        async () => closePublication.id,
+      );
+      await writer.held;
+    };
+    let publishing: Promise<unknown> | undefined;
+    try {
+      publishing = service.processPendingPublications();
+      // A failure that writes only its publication row does not queue on the
+      // endpoint, so it settles while the other writer still holds it.
+      await waitFor(async () => {
+        const [settled] = await db
+          .select({ state: chatPublications.state })
+          .from(chatPublications)
+          .where(eq(chatPublications.id, closePublication.id));
+        expect(settled?.state).toBe("retry");
+      });
+      writer!.release();
+      await writer!.transaction;
+      await publishing;
+    } finally {
+      providerRuntime.postHook = undefined;
+      providerRuntime.postError = null;
+      writer?.release();
+      await writer?.transaction.catch(() => undefined);
+      await publishing?.catch(() => undefined);
+    }
+  });
+
+  it("settles a rejected attachment and queues its notice while an endpoint-first writer waits for the publication", async () => {
+    const fixture = await seedCompany();
+    const storage = createStorageService();
+    const { callbacks, endpoint, runtime, service } =
+      await configuredSlackEndpoint(fixture, {
+        linkedBoardUser: true,
+        storage: storage.storage,
+      });
+    const channel = makeThread({
+      channelId: "C-ATTACHMENT-LOCK-ORDER",
+      id: "slack:C-ATTACHMENT-LOCK-ORDER:4522.1",
+      name: "attachment-lock-order",
+    });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: channel.thread,
+      message: makeMessage({
+        id: "4522.1",
+        text: "@maya start an attachment lock order test",
+        mentioned: true,
+      }),
+      trigger: "mention",
+    });
+    await qualifySetupRoundTrip(service, endpoint.id);
+    await service.test(endpoint.id, "owner-user");
+    const [conversation] = await service.listConversations(endpoint.id);
+    if (!conversation) throw new Error("Expected Slack file conversation");
+    const stored = await storage.storage.putFile({
+      companyId: fixture.companyId,
+      namespace: `issues/${conversation.issueId}`,
+      originalFilename: "provider-rejected.png",
+      contentType: "image/png",
+      body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    });
+    const attachment = await issueService(db).createAttachment({
+      issueId: conversation.issueId,
+      provider: stored.provider,
+      objectKey: stored.objectKey,
+      contentType: stored.contentType,
+      byteSize: stored.byteSize,
+      sha256: stored.sha256,
+      originalFilename: stored.originalFilename,
+      createdByUserId: "owner-user",
+    });
+    const providerRuntime = runtime.endpoints.get(endpoint.id);
+    if (!providerRuntime) throw new Error("Expected Slack provider runtime");
+    let writer: EndpointFirstWriter | undefined;
+    let postAttempt = 0;
+    providerRuntime.postHook = async () => {
+      postAttempt += 1;
+      if (postAttempt !== 2) return;
+      writer = holdEndpointThenPublication(endpoint.id, async () => {
+        const [streaming] = await db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(
+            and(
+              eq(chatPublications.conversationId, conversation.id),
+              eq(chatPublications.state, "streaming"),
+            ),
+          );
+        if (!streaming) throw new Error("Expected the streaming attachment");
+        return streaming.id;
+      });
+      await writer.held;
+      throw Object.assign(new Error("Slack rejected the PNG upload"), {
+        adapter: "slack",
+        code: "slack_webapi_platform_error",
+        data: { error: "invalid_arguments" },
+      });
+    };
+    try {
+      const sending = service.publishBoardMessage(
+        endpoint.id,
+        conversation.id,
+        "The selected PNG should follow.",
+        "selected-png-lock-order",
+        "owner-user",
+        [attachment.id],
+      );
+      await waitFor(() => expect(writer).toBeDefined());
+      const writerPid = await writer!.held;
+      // The failure finalization waits on the held endpoint.
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(writerPid)).toBe(true),
+      );
+      writer!.release();
+      await writer!.transaction;
+      const failed = await sending;
+      providerRuntime.postHook = undefined;
+
+      expect(failed).toMatchObject({ state: "failed" });
+      const notices = await db
+        .select({ state: chatPublications.state })
+        .from(chatPublications)
+        .where(
+          and(
+            eq(chatPublications.conversationId, conversation.id),
+            like(
+              chatPublications.idempotencyKey,
+              `attachment-failure-notice:${failed.id}:%`,
+            ),
+          ),
+        );
+      expect(notices).toHaveLength(1);
+    } finally {
+      providerRuntime.postHook = undefined;
+      writer?.release();
+      await writer?.transaction.catch(() => undefined);
     }
   });
 });

@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StorageService } from "../storage/types.js";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 
@@ -215,6 +215,18 @@ function makeDocument(overrides: Record<string, unknown> = {}) {
 }
 
 describe("work product review-document route", () => {
+  // createApp imports the route module lazily, so without this warm-up the
+  // first test pays the one-time transform cost of `routes/issues.js` and its
+  // import graph inside its own 15s testTimeout, which the loaded serial shard
+  // can exceed. Hooks get 30s (see server/vitest.config.ts), so transform the
+  // graph here; vi.resetModules() in beforeEach re-evaluates but reuses the
+  // transforms.
+  beforeAll(async () => {
+    registerRouteMocks();
+    await vi.importActual("../routes/issues.js");
+    await vi.importActual("../middleware/index.js");
+  });
+
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();

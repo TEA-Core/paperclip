@@ -2697,6 +2697,7 @@ export function buildHostServices(
             params.interactionId,
             {},
             actor,
+            { landingProofUnavailable: true },
           );
           resolved = result.interaction as typeof current;
           if (result.continuationIssue) {

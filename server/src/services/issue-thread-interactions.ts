@@ -211,6 +211,8 @@ type InteractionResolutionMutationOptions = {
   ) => Promise<void>;
   /** Native completion review only: server-verified landing proof, finalized under the issue lock after the done write. */
   finalizeLandingProof?: (tx: Db, locked: LandingDebtCloseRow) => Promise<void>;
+  /** Set by accept doors (external chat) that can neither measure landing proof nor carry a close note. */
+  landingProofUnavailable?: boolean;
 };
 
 const GITHUB_PULL_REQUEST_URL_PATTERN =
@@ -2337,10 +2339,14 @@ export function issueThreadInteractionService(
         const legacyDebtOnly = owedDebt.every((row) => row.legacy);
         const noteCoversDebt = !!closeNote && legacyDebtOnly;
         if (owedDebt.length > 0 && !finalizeProof && !noteCoversDebt) {
+          const canAttach = !!args.actor.userId && !args.mutationOptions?.landingProofUnavailable;
           throw conflict(
-            args.actor.userId && legacyDebtOnly
-              ? "Issue has unpaid landing debt; accept with landing proof or a documented-close note."
-              : "Issue has unpaid landing debt; accept with landing proof.",
+            canAttach
+              ? legacyDebtOnly
+                ? "Issue has unpaid landing debt; accept with landing proof or a documented-close note."
+                : "Issue has unpaid landing debt; accept with landing proof."
+              : "Issue has unpaid landing debt; this accept path cannot attach landing proof. " +
+                "A board user must accept the completion review from the issue's review card in the board UI.",
             { code: "done_transition_missing_delivery", issueId: issueContext.id },
           );
         }

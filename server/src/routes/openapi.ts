@@ -6223,8 +6223,22 @@ registry.registerPath({
   path: "/api/companies/{companyId}/activity",
   tags: ["activity"],
   summary: "List company activity",
-  request: { params: z.object({ companyId: z.string() }) },
-  responses: { 200: r.ok(issueActivityResponseSchema), 401: r.unauthorized },
+  description:
+    "Returns a JSON array of activity rows, newest first. There is no offset or cursor paging: a request carrying `offset` or `cursor` is rejected with 400 rather than silently returning the newest page. Page by narrowing the `from`/`to` window. `limit` defaults to 100 and is silently clamped to 500; the array response carries no total or hasMore.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({
+      agentId: z.string().optional().describe("Filter to rows attributed to this agent."),
+      entityType: z.string().optional().describe("Filter by entity type (for example `issue`)."),
+      entityId: z.string().optional().describe("Filter to a single entity."),
+      action: z.string().optional().describe("Filter by action; comma-separated for several."),
+      actorType: z.enum(["agent", "user", "system", "plugin"]).optional(),
+      from: z.string().datetime().optional().describe("Inclusive lower bound on createdAt (ISO-8601)."),
+      to: z.string().datetime().optional().describe("Inclusive upper bound on createdAt (ISO-8601)."),
+      limit: z.coerce.number().int().optional().describe("Rows to return; default 100, clamped to 1-500."),
+    }),
+  },
+  responses: { 200: r.ok(issueActivityResponseSchema), 400: r.badRequest, 401: r.unauthorized },
 });
 
 registry.registerPath({
@@ -8789,10 +8803,12 @@ registry.registerPath({
     "decision row, logs issue.board_stage_reconciled and responds with `reconciled: true`. An unbound or " +
     "stale row is never reused: the approval is recorded as a fresh decision by the board user, bound to the " +
     "current head and round. Any other policy with no undecided stage returns 409 reason no_undecided_stage. " +
-    "When the decided stage is still pending on its participant (agent or user), a non-empty " +
-    "`displacementReason` is required (409 reason displacement_reason_required otherwise, nothing " +
-    "written); the participant's pending state and the reason are recorded on the " +
-    "issue.board_stage_override activity row.",
+    "When the decided stage is still pending on its participant (agent or user) and the deciding board " +
+    "user is not that participant, a non-empty `displacementReason` is required (409 reason " +
+    "displacement_reason_required otherwise, nothing written); the participant's pending state and the " +
+    "reason are recorded on the issue.board_stage_override activity row. The seated user participant " +
+    "deciding its own pending stage records its own verdict: no reason is required and no displacement " +
+    "is recorded.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(

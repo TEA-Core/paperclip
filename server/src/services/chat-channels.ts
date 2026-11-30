@@ -8842,6 +8842,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           .then((rows) => rows[0]);
         if (!issue) return true;
         const mutation = {
+          landingProofUnavailable: true as const,
           beforeResolveInTransaction: async (tx: DbTransaction) => {
             await requireCurrentExternalActionAuthorization(tx, {
               conversationId: conversation.id,
@@ -8932,6 +8933,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     } catch (error) {
       if (error instanceof PhotonError) throw error;
       if (isExternalActionAuthorizationChange(error)) return true;
+      if (
+        error instanceof HttpError &&
+        error.status === 409 &&
+        (error.details as { code?: unknown } | undefined)?.code ===
+          "done_transition_missing_delivery"
+      ) {
+        // The chat accept cannot attach landing proof; tell the user the card
+        // awaits a board review instead of dropping the refusal silently.
+        await notice(error.message);
+        return true;
+      }
       if (error instanceof HttpError && [403, 404, 409].includes(error.status))
         return true;
       // Only validator errors become correction copy. Infrastructure errors
@@ -20771,6 +20783,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             {},
             { userId: principal.userId },
             {
+              landingProofUnavailable: true,
               beforeResolveInTransaction: async (tx) => {
                 await requireCurrentExternalActionAuthorization(tx, {
                   conversationId: conversation.id,
