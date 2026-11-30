@@ -22347,7 +22347,7 @@ export function issueRoutes(
       // advances `statusVersion` (database trigger), so a close whose read is
       // older than any status write under the lock refuses instead of landing
       // after that reopen.
-      if (isDoneRequest && !doneSnapshotDeferred && (locked?.statusVersion ?? null) !== existing.statusVersion) {
+      if (isDoneRequest && !doneSnapshotDeferred && (locked?.statusVersion ?? null) !== (existing.statusVersion ?? null)) {
         throw conflict(
           "The issue status changed while this close was in flight (for example a reopen); the card was not closed. Re-read the issue before closing it.",
           { code: "done_close_status_conflict", issueId: existing.id },
