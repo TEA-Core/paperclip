@@ -6820,6 +6820,36 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       expect(interactionBefore.status).toBe("pending");
     });
 
+    // SUP-25781: `countLadderedChildren` resolves the carve-out labels by name
+    // across the whole company before it reads their issue memberships. A
+    // carve-out label created between the preflight and the lock changes that
+    // read, so the close must refuse even though no child holds the label yet.
+    it("refuses the close when a company carve-out label is created between preflight and the lock", async () => {
+      const seeded = await seedPublicationIssue();
+      const created = await createPublicationConfirmation(seeded);
+      const options = await closeOptions(seeded);
+      await db.insert(labels).values({
+        companyId: seeded.companyId,
+        name: "work-type:architecture-review",
+        color: "#333333",
+      });
+      const issueBefore = await readIssueRow(seeded.issueId);
+      const interactionBefore = await readInteractionRow(created.id);
+
+      await expect(interactionsSvc.acceptInteraction(
+        { id: seeded.issueId, companyId: seeded.companyId, projectId: null, goalId: null },
+        created.id,
+        {},
+        { userId: REVIEWER_ID },
+        options,
+      )).rejects.toMatchObject(refused("guard_inputs_changed"));
+
+      expect(interactionBefore.status).toBe("pending");
+      expect(await readIssueRow(seeded.issueId)).toEqual(issueBefore);
+      expect(await readInteractionRow(created.id)).toEqual(interactionBefore);
+      expect(await db.select().from(issueExecutionDecisions)).toEqual([]);
+    });
+
     it("captures every laddered-child and carve-out input in a canonical guard snapshot", async () => {
       const seeded = await seedPublicationIssue();
       const issue = { id: seeded.issueId, companyId: seeded.companyId };
