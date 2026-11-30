@@ -4049,6 +4049,90 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect((await cardRow(seeded.issueId))?.status).toBe("in_review");
     });
 
+    it("PATCH: an attached board landing proof does not stand in for a deleted delivery branch; only the board override closes the card (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24236A");
+      await db.insert(activityLog).values({
+        companyId: seeded.companyId,
+        actorType: "user",
+        actorId: "cloud-user-1",
+        action: "issue.landing_proof_attached",
+        entityType: "issue",
+        entityId: seeded.issueId,
+        details: { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 404, mergeCommitSha: LATER_HEAD, headSha: DELIVERY_HEAD },
+      });
+      await reopenWithNullState(seeded, seeded.implementerAgentId);
+      mockMergedBranch();
+      serveDeliveryBranchHead(null);
+
+      currentActor = boardOwner(seeded.companyId);
+      const refused = await request(app).patch(`/api/issues/${seeded.identifier}`).send({ status: "done", comment: "Board close." });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.details).toEqual({ code: "durable_approval_head_unproven", reason: "delivery_head_unreadable" });
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_progress");
+
+      currentActor = agentActor(seeded.companyId, seeded.implementerAgentId, await seedRun(seeded.companyId, seeded.implementerAgentId, seeded.issueId));
+      const agentAttempt = await request(app).patch(`/api/issues/${seeded.identifier}`).send({
+        status: "done",
+        comment: "Closing on the landing proof.",
+        doneTier: TIER2_DONE,
+        durableApprovalCloseOverride: { reason: "An agent tries to waive the head proof." },
+      });
+      expect(agentAttempt.status, JSON.stringify(agentAttempt.body)).toBe(403);
+      expect(agentAttempt.body.details).toEqual({ code: "durable_approval_close_override_board_only" });
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_progress");
+
+      const reason = "The branch was deleted at merge; the merged pull request was checked by hand.";
+      currentActor = boardOwner(seeded.companyId);
+      const overridden = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({ status: "done", comment: "Board close.", durableApprovalCloseOverride: { reason } });
+      expect(overridden.status, JSON.stringify(overridden.body)).toBe(200);
+      expect((await cardRow(seeded.issueId))?.status).toBe("done");
+      const overrides = await auditRows(seeded.companyId, seeded.issueId, "issue.durable_approval_close_override");
+      expect(overrides).toHaveLength(1);
+      expect(overrides[0]?.details).toEqual({
+        reason,
+        refusal: { code: "durable_approval_head_unproven", reason: "delivery_head_unreadable" },
+      });
+    });
+
+    it("PATCH: a done re-asserted on an already closed card with headless approvals and a deleted branch is not refused (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24236B");
+      await bindDecisionRowsToHead(seeded.issueId, null);
+      await db
+        .update(issues)
+        .set({ status: "done", assigneeAgentId: seeded.implementerAgentId, executionState: null })
+        .where(eq(issues.id, seeded.issueId));
+      mockMergedBranch();
+      serveDeliveryBranchHead(null);
+      currentActor = boardOwner(seeded.companyId);
+
+      const res = await request(app).patch(`/api/issues/${seeded.identifier}`).send({ status: "done", comment: "Still done." });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect((await cardRow(seeded.issueId))?.status).toBe("done");
+    });
+
+    it("recovery resolve: a done that would re-arm review is not refused for an unproven delivery head (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24236C");
+      await recordAgentDecision(seeded, {
+        stageId: seeded.firstStageId, stageType: "review", actorAgentId: seeded.reviewerAgentId, outcome: "changes_requested",
+        createdAt: new Date("2026-11-12T19:30:00Z"),
+      });
+      await reopenWithNullState(seeded, seeded.implementerAgentId);
+      await clearWorkspacePointer(seeded.issueId);
+      const runId = await seedRun(seeded.companyId, seeded.implementerAgentId, seeded.issueId);
+      await seedRecoveryAction(seeded, seeded.implementerAgentId, runId);
+      currentActor = agentActor(seeded.companyId, seeded.implementerAgentId, runId);
+      mockMergedBranch();
+
+      const res = await resolveRecoveryAsDone(seeded);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("done_transition_missing_delivery");
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_progress");
+    });
+
     it("PATCH: an approval superseded by a later changes_requested still re-arms the stage (fail closed)", async () => {
       const seeded = await seedBoardApprovedCard("S24054C");
       const { companyId, reviewerAgentId, implementerAgentId, issueId, identifier, firstStageId } = seeded;

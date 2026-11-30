@@ -491,7 +491,6 @@ import {
   listCurrentPolicyApprovedStageIds,
   durableApprovalHeadMismatches,
   reliedApprovalStageIds,
-  fullCommitSha,
   type HeadBoundDecisionRow,
   type DurableApprovalIssue,
   isReviewChangesRequestedTransition,
@@ -6649,7 +6648,7 @@ export function issueRoutes(
    * of that proof (with the refusal it waived).
    */
   type RecordedApprovalCloseBinding =
-    | { proof: CardDeliveryHead | { ok: true; headSha: string; landingProofId: string } }
+    | { proof: CardDeliveryHead }
     | { override: { reason: string; refusal: Record<string, unknown> } };
   const recordedCloseStageIds = (close: RecordedApprovalClose, decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>) =>
     close.coversPolicy
@@ -6667,12 +6666,11 @@ export function issueRoutes(
    * close of a pending or completed ladder, or the assignee's close of a
    * completed one. On a card with any execution decision row it is admitted
    * only when the delivered head is proven from what the card records (the
-   * live head of its recorded delivery branch, `readCardDeliveryHead`, or the
-   * pull request head of its attached board landing proof) and the latest
+   * live head of its recorded delivery branch, `readCardDeliveryHead`) and the latest
    * decision row of every stage the close rests on records exactly that full
    * 40-hex head. Anything unknown refuses with 409:
    * `durable_approval_head_unproven` (no recorded delivery branch, or its head
-   * cannot be read, for example a deleted branch, and no board landing proof)
+   * cannot be read, for example a deleted branch)
    * or `durable_approval_head_mismatch` (an approval on another, abbreviated or
    * no head). Only a board `overrideReason` admits such a close; the door
    * records it. A card with no decision row returns undefined and closes as
@@ -6688,14 +6686,7 @@ export function issueRoutes(
     if (known && "override" in known) return known;
     const decisions = await loadCloseDecisionRows(db, issue);
     if (decisions.length === 0) return undefined;
-    let head = known?.proof ?? await readCardDeliveryHead(db, issue);
-    if (!head.ok) {
-      // A board landing proof records the merged pull request head the board
-      // verified as this card's delivery, so it proves the head too.
-      const landing = await loadAttachedBoardLandingProof(db, issue);
-      const landedHeadSha = fullCommitSha(landing?.evidence.headSha);
-      if (landing && landedHeadSha) head = { ok: true, headSha: landedHeadSha, landingProofId: landing.activityId };
-    }
+    const head = known?.proof ?? await readCardDeliveryHead(db, issue);
     let refusal: { message: string; details: Record<string, unknown> };
     if (!head.ok) {
       refusal = {
@@ -6718,8 +6709,7 @@ export function issueRoutes(
   /**
    * Under the issue row lock: what admitted the close must still hold. A card
    * that had no decision row must still have none; a proof must still be what
-   * the card records (the same delivery branch, or the same latest board
-   * landing proof), and every approval the close rests on must still name its
+   * the card records (the same delivery branch), and every approval the close rests on must still name its
    * head. Otherwise the close is refused with 409
    * `durable_approval_close_conflict`. A board override already waived the
    * head proof.
@@ -6735,9 +6725,7 @@ export function issueRoutes(
     if (binding === undefined && decisions.length === 0) return;
     if (binding) {
       const { proof } = binding;
-      const stillRecorded = "landingProofId" in proof
-        ? (await loadAttachedBoardLandingProof(tx, lockedIssue))?.activityId === proof.landingProofId
-        : isDeepStrictEqual(await readCardDeliveryBranch(tx, lockedIssue), { owner: proof.owner, repo: proof.repo, branch: proof.branch });
+      const stillRecorded = isDeepStrictEqual(await readCardDeliveryBranch(tx, lockedIssue), { owner: proof.owner, repo: proof.repo, branch: proof.branch });
       if (stillRecorded && durableApprovalHeadMismatches(decisions, recordedCloseStageIds(close, decisions), proof.headSha).length === 0) return;
     }
     throw conflict(
@@ -15263,9 +15251,15 @@ export function issueRoutes(
           },
           allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
           commentBody: doneTierResolutionNote,
+          decidedStageIds: recoveryDurableApprovals?.stageIds,
         });
         // This door has no board override: an unproven close is refused.
-        if (!doneCarryTransition.decision && recoveryDonePolicy?.stages.length) {
+        if (
+          existing.status !== "done" &&
+          (doneCarryTransition.patch.status ?? "done") === "done" &&
+          !doneCarryTransition.decision &&
+          recoveryDonePolicy?.stages.length
+        ) {
           recoveryCloseBinding = await bindRecordedApprovalClose(
             existing,
             {
@@ -21265,7 +21259,7 @@ export function issueRoutes(
     });
     // SUP-24233: a close on durable approvals is bound to the proven delivered
     // head before the engine writes its completed projection for that head.
-    const durableApprovalBinding = durableApprovalsCoverPolicy(durableApprovals, nextExecutionPolicy)
+    const durableApprovalBinding = existing.status !== "done" && durableApprovalsCoverPolicy(durableApprovals, nextExecutionPolicy)
       ? await bindRecordedApprovalClose(
           existing,
           { policy: nextExecutionPolicy, states: [], skippedStageIds: [], coversPolicy: true },

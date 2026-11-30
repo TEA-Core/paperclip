@@ -609,21 +609,9 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     expect(decisions[0]!.stageId).toBe(SECOND_STAGE_ID);
   });
 
-  // SUP-24233: a board close of a card with review history rests on a proven
-  // delivered head. These cards have no delivery branch, so the board's landing
-  // proof records the head, and the recorded decisions are bound to it.
-  async function proveDeliveredHead(companyId: string, issueId: string) {
-    await db.update(issueExecutionDecisions).set({ deliveredHeadSha: HEAD_A }).where(eq(issueExecutionDecisions.issueId, issueId));
-    await db.insert(activityLog).values({
-      companyId,
-      actorType: "user",
-      actorId: USER_ID,
-      action: "issue.landing_proof_attached",
-      entityType: "issue",
-      entityId: issueId,
-      details: { owner: "TEA-Core", repo: "paperclip", pullRequestNumber: 42, headSha: HEAD_A },
-    });
-  }
+  // SUP-24233: these cards have review history and no delivery branch, so no
+  // delivered head is proven; the board closes them with its written override.
+  const DURABLE_CLOSE_OVERRIDE_REASON = "No delivery branch is recorded; the board verified the delivery by hand.";
 
   it("after a board approval, a board PATCH to done is no longer refused by the stage guard", async () => {
     const { companyId, issueId } = await seedIssue();
@@ -633,6 +621,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         disposition: "upstream-equivalent-fix-no-deliverable-head",
         reason: "Tier 1",
       },
+      durableApprovalCloseOverride: { reason: DURABLE_CLOSE_OVERRIDE_REASON },
     };
 
     // Control: with the stage still undecided, mechanism C refuses the close.
@@ -650,7 +639,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       .send({ decision: "approved", comment: "board: approving on the reviewer's behalf", displacementReason: PENDING_REVIEWER_REASON });
     expect(approved.status, JSON.stringify(approved.body)).toBe(200);
 
-    await proveDeliveredHead(companyId, issueId);
     const closed = await request(app)
       .patch(`/api/issues/${issueId}`)
       .send({
@@ -670,6 +658,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         disposition: "upstream-equivalent-fix-no-deliverable-head",
         reason: "Tier 1",
       },
+      durableApprovalCloseOverride: { reason: DURABLE_CLOSE_OVERRIDE_REASON },
     };
     const note = "Closed as done: the work this card asks for has landed (PR merged).";
 
@@ -689,7 +678,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         .send({ decision: "approved", comment: note, displacementReason: PENDING_REVIEWER_REASON });
       expect(approved.status, JSON.stringify(approved.body)).toBe(200);
 
-      await proveDeliveredHead(companyId, issueId);
       const closed = await request(app)
         .patch(`/api/issues/${issueId}`)
         .send({ status: "done", ...override, comment: note });
@@ -729,7 +717,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       expect(approved.status, JSON.stringify(approved.body)).toBe(200);
       expect(approved.body.reconciled).toBe(true);
 
-      await proveDeliveredHead(companyId, issueId);
       const closed = await request(app)
         .patch(`/api/issues/${issueId}`)
         .send({ status: "done", ...override, comment: note });
@@ -751,7 +738,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         .send({ decision: "approved", comment: note, displacementReason: PENDING_REVIEWER_REASON });
       expect(approved.status, JSON.stringify(approved.body)).toBe(200);
 
-      await proveDeliveredHead(companyId, issueId);
       const closed = await request(app)
         .patch(`/api/issues/${issueId}`)
         .send({ status: "done", ...override, comment: "Closed as done: a different, second close note." });
@@ -790,7 +776,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         createdAt: new Date(decisionComment!.createdAt.getTime() + 1_000),
       });
 
-      await proveDeliveredHead(companyId, issueId);
       const closed = await request(app)
         .patch(`/api/issues/${issueId}`)
         .send({ status: "done", ...override, comment: note });
@@ -819,7 +804,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         .set({ createdAt: sevenDaysAgo })
         .where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.board_stage_override")));
 
-      await proveDeliveredHead(companyId, issueId);
       const closed = await request(app)
         .patch(`/api/issues/${issueId}`)
         .send({ status: "done", ...override, comment: note });
@@ -2453,12 +2437,12 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       expect((afterVerdict!.executionState as Record<string, unknown>).status).toBe("completed");
 
       currentActor = boardActor(companyId);
-      await proveDeliveredHead(companyId, issueId);
       const closed = await request(app)
         .patch(`/api/issues/${issueId}`)
         .send({
           status: "done",
           doneTransitionOverride: { disposition: "upstream-equivalent-fix-no-deliverable-head", reason: "Tier 1" },
+          durableApprovalCloseOverride: { reason: DURABLE_CLOSE_OVERRIDE_REASON },
           comment: "Closed at Tier 2 (live): board accepted the delivery.",
         });
       expect(closed.status, JSON.stringify(closed.body)).toBe(200);

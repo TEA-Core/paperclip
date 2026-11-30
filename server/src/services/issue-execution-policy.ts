@@ -2930,7 +2930,7 @@ export type HeadBoundDecisionRow = Pick<DurableApprovalDecisionRow, "id" | "stag
  * Anything else (null, empty, abbreviated, padded) is null, so it can never be
  * equal to a head.
  */
-export function fullCommitSha(value: string | null | undefined): string | null {
+function fullCommitSha(value: string | null | undefined): string | null {
   return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : null;
 }
 
