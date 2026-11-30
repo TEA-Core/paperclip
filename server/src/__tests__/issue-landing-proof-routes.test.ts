@@ -36,6 +36,7 @@ import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { PaperclipApiClient } from "../../../packages/mcp-server/src/client.js";
 import { createToolDefinitions } from "../../../packages/mcp-server/src/tools.js";
 import { issueRoutes } from "../routes/issues.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { evaluateDoneTransitionGuard, prepareLandingDebtClose } from "../services/done-transition-guard.js";
 import {
   applyBoardStageDecision,
@@ -218,7 +219,7 @@ function resetGitHub() {
 }
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
   let db!: Db;
@@ -597,6 +598,34 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
     expect(debt).toMatchObject({
       landingDebtDisposition: "discharged",
       landingProof: { head: MERGE_ON_BASE, source: "board_merged_pr", pullRequestNumber: 501, proofActivityId: proof!.id, baseRef: BASE },
+    });
+  });
+
+  it("accepts a board-attached proof at the native review accept, as the PATCH door does", async () => {
+    const { issueId, companyId } = await seedStuckCard();
+    await reclassifyRecordOnly(issueId);
+    expect((await attach(issueId, goodProof())).status).toBe(201);
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null, assigneeUserId: "local-board" })
+      .where(eq(issues.id, issueId));
+    const review = await issueThreadInteractionService(db).create(
+      { id: issueId, companyId },
+      {
+        kind: "request_confirmation", title: "Completion review", resolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee", idempotencyKey: `native-review:${issueId}`,
+        payload: {
+          version: 1, prompt: "Approve completion?", acceptLabel: "Approve", rejectLabel: "Reject",
+          target: { type: "custom", key: "native_completion_review", revisionId: "decision-1" },
+        },
+      },
+      { userId: "local-board" },
+    );
+    const accepted = await request(app).post(`/api/issues/${issueId}/interactions/${review.id}/accept`).send({});
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    const [proof] = await proofRows(issueId);
+    expect((await debtDispositions(issueId))[0]).toMatchObject({
+      landingDebtDisposition: "discharged",
+      landingProof: { head: MERGE_ON_BASE, source: "board_merged_pr", proofActivityId: proof!.id },
     });
   });
 

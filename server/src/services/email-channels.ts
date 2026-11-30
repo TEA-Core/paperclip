@@ -1,7 +1,7 @@
 import { HttpError } from "../errors.js";
 import { createHash, randomUUID } from "node:crypto";
 import WebSocket from "ws";
-import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, inArray, isNull, ne, sql } from "drizzle-orm";
 import {
   type Db,
   agents,
@@ -27,6 +27,7 @@ import {
   companyMemberships,
   instanceUserRoles,
 } from "@paperclipai/db";
+import { compareCents } from "@paperclipai/shared";
 import type {
   AgentPermissions,
   EmailEndpointSetupInput,
@@ -36,6 +37,7 @@ import type {
   EmailPublicationSummary,
   EmailEnvelope,
 } from "@paperclipai/shared";
+import { lockPublicationScope } from "./chat-publication-lock-order.js";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { environmentService } from "./environments.js";
 import { resolveExecutionWorkspaceEnvironmentId } from "./execution-workspace-policy.js";
@@ -524,7 +526,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         );
       await authorizeRead(endpoint.companyId, issueId, actor);
       const [agent] = await db
-        .select()
+        .select({ ...getTableColumns(agents), spentMonthlyCentsExact: sql<string>`${agents.spentMonthlyCents}::text` })
         .from(agents)
         .where(
           and(
@@ -536,7 +538,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         !agent ||
         ["paused", "terminated", "deleted", "pending_approval"].includes(agent.status) ||
         (agent.budgetMonthlyCents > 0 &&
-          agent.spentMonthlyCents >= agent.budgetMonthlyCents)
+          compareCents(agent.spentMonthlyCentsExact, agent.budgetMonthlyCents) >= 0)
       )
         throw forbidden("Agent is not available to send email");
       if (!actor.runId)
@@ -1076,6 +1078,15 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         throw conflict("AgentMail returned a different message for this send");
       if (send.publication.state === "published") return;
     }
+    await lockPublicationScope(
+      tx,
+      {
+        endpointId: endpoint.id,
+        conversationId: send.publication.conversationId,
+      },
+      "no key update",
+      eq(chatPublications.id, publicationId),
+    );
     await tx
       .update(chatConversations)
       .set({ externalThreadId: message.thread_id })
@@ -1757,6 +1768,12 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       );
       await db.transaction(async (tx) => {
         await lock(tx, `${endpoint.id}:${result.thread_id}`);
+        await lockPublicationScope(
+          tx,
+          { endpointId: endpoint.id, conversationId: pub.conversationId },
+          "no key update",
+          eq(chatPublications.id, pub.id),
+        );
         await tx
           .update(chatConversations)
           .set({

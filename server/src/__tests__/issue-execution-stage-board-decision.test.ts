@@ -53,7 +53,7 @@ vi.mock("../services/merge-arming.js", async (importOriginal) => {
 });
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -2093,6 +2093,78 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         .post(`/api/issues/${issueId}/execution-stage/board-decision`)
         .send({ decision: "approved", comment: "board: approving on the reviewer's behalf" });
       await expectRefusedUntouched(res, issueId, before!);
+    });
+
+    // SUP-25769: the seated user participant deciding its own pending stage is
+    // its own verdict, not a displacement: no reason is asked and none recorded.
+    it.each(["approved", "changes_requested"] as const)(
+      "records the seated user participant's own %s verdict without a reason and records no displacement",
+      async (decision) => {
+        const { companyId, issueId, returnAssigneeAgentId } = await seedIssue({ reviewerUserId: USER_ID });
+        currentActor = boardActor(companyId);
+
+        const res = await request(app)
+          .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+          .send({ decision, comment: "reviewer: my own verdict on this stage" });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+        const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(row!.status).toBe(decision === "approved" ? "in_progress" : "todo");
+        expect(row!.assigneeAgentId).toBe(returnAssigneeAgentId);
+        const rows = await overrideRows(issueId);
+        expect(rows.decisions).toHaveLength(1);
+        expect(rows.decisions[0]!.actorUserId).toBe(USER_ID);
+        expect(rows.decisions[0]!.outcome).toBe(decision);
+        expect(rows.activity).toHaveLength(1);
+        expect(rows.activity[0]!.details).toEqual({
+          stageId: STAGE_ID,
+          stageType: "review",
+          decision,
+          displacedParticipant: { type: "user", agentId: null, userId: USER_ID },
+          commentId: res.body.commentId,
+        });
+      },
+    );
+
+    it("still needs a reason from a different board user deciding a seated user's pending stage, and records it", async () => {
+      const { companyId, issueId } = await seedIssue({ reviewerUserId: REVIEWER_USER_ID });
+      const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+      currentActor = boardActor(companyId);
+
+      const refused = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({ decision: "changes_requested", comment: "board: needs work" });
+      await expectRefusedUntouched(refused, issueId, before!);
+
+      const res = await request(app)
+        .post(`/api/issues/${issueId}/execution-stage/board-decision`)
+        .send({
+          decision: "changes_requested",
+          comment: "board: needs work",
+          displacementReason: "Reviewer is away; owner requests the changes.",
+        });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const rows = await overrideRows(issueId);
+      expect(rows.decisions).toHaveLength(1);
+      expect(rows.decisions[0]!.actorUserId).toBe(USER_ID);
+      expect(rows.activity).toHaveLength(1);
+      const reviewer = { type: "user", agentId: null, userId: REVIEWER_USER_ID };
+      expect(rows.activity[0]!.details).toEqual({
+        stageId: STAGE_ID,
+        stageType: "review",
+        decision: "changes_requested",
+        displacedParticipant: reviewer,
+        commentId: res.body.commentId,
+        pendingState: {
+          status: "pending",
+          stageId: STAGE_ID,
+          stageIndex: 0,
+          stageType: "review",
+          participant: reviewer,
+          pendingSince: ((before!.executionState as Record<string, unknown>).pendingSince as string | undefined) ?? null,
+        },
+        reason: "Reviewer is away; owner requests the changes.",
+      });
     });
 
     it("accepts an override with a reason and records the pending state and reason on the one audit row", async () => {

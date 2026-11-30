@@ -179,7 +179,7 @@ describe("mapOpenCodeServeEvent (recorded 2.2.4 streams)", () => {
     expect(parsed.sessionUsage).toBeNull();
   });
 
-  it("validates each step's usage record and counts cache writes, leaving the V1 step sums unchanged", () => {
+  it("validates each step's usage record per counter and counts cache writes, while the run sums drop a whole invalid step", () => {
     const stream = [
       JSON.stringify({ type: "step_finish", part: { messageID: "msg_1", reason: "tool-calls", tokens: { input: 10, output: 3, cache: { read: 2, write: 4 } }, cost: 0.01 } }),
       JSON.stringify({ type: "step_finish", part: { messageID: "msg_2", reason: "stop", tokens: { input: -5, output: 1.5, cache: { read: 1, write: 0 } }, cost: 0.02 } }),
@@ -195,8 +195,9 @@ describe("mapOpenCodeServeEvent (recorded 2.2.4 streams)", () => {
       "step_finish #2: tokens.input refused (-5)",
       "step_finish #2: tokens.output refused (1.5)",
     ]);
-    // The legacy sums the V1 CLI reports are exactly as before.
-    expect(parsed.usage).toEqual({ inputTokens: 5, cachedInputTokens: 3, outputTokens: 4.5 });
+    // The run sums keep only whole valid steps and report the run incomplete.
+    expect(parsed.usage).toEqual({ inputTokens: 14, cachedInputTokens: 2, outputTokens: 3 });
+    expect(parsed.usageComplete).toBe(false);
   });
 
   it("records a recorded tool turn's steps per message and completes once the transport closes the records", () => {

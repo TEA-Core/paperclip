@@ -1,3 +1,4 @@
+import { activeIssueInteractionCondition, historicalQuestionCondition } from "./issue-question-context.js";
 import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
@@ -22,6 +23,7 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
   agents,
   authUsers,
   companySecretProposals,
@@ -100,6 +102,7 @@ import {
 import { z } from "zod";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
+import { unpaidLandingDebt, type LandingDebtCloseRow } from "./done-transition-guard.js";
 import { authorizationService } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
@@ -206,6 +209,10 @@ type InteractionResolutionMutationOptions = {
     tx: DbTransaction,
     interaction: IssueThreadInteraction,
   ) => Promise<void>;
+  /** Native completion review only: server-verified landing proof, finalized under the issue lock after the done write. */
+  finalizeLandingProof?: (tx: Db, locked: LandingDebtCloseRow) => Promise<void>;
+  /** Set by accept doors (external chat) that can neither measure landing proof nor carry a close note. */
+  landingProofUnavailable?: boolean;
 };
 
 const GITHUB_PULL_REQUEST_URL_PATTERN =
@@ -365,7 +372,7 @@ type ResolvedInteractionResult = {
 type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
 type IssueTouchDb = Pick<Db, "update">;
 
-function isNativeCompletionReview(
+export function isNativeCompletionReview(
   row: Pick<IssueThreadInteractionRow, "kind" | "payload">,
 ) {
   if (row.kind !== "request_confirmation") return false;
@@ -2314,9 +2321,38 @@ export function issueThreadInteractionService(
               ),
             ),
           )).limit(1);
+        const closing = otherPending.length === 0 && issueContext.status === "in_review";
+        // Read debt before the done write: that write's audit would otherwise
+        // settle legacy rows through the read-side cutoff.
+        const owedDebt = closing ? await tx.select({
+          id: activityLog.id,
+          legacy: sql<boolean>`${activityLog.details}->>'landingDebtDisposition' IS NULL`,
+        }).from(activityLog).where(and(
+          eq(activityLog.companyId, issueContext.companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, issueContext.id),
+          unpaidLandingDebt(),
+        )) : [];
+        const finalizeProof = args.mutationOptions?.finalizeLandingProof;
+        const closeNote = args.actor.userId ? args.input.landingDebtCloseNote : undefined;
+        // A note waives only legacy debt; explicit debt is cleared by proof alone.
+        const legacyDebtOnly = owedDebt.every((row) => row.legacy);
+        const noteCoversDebt = !!closeNote && legacyDebtOnly;
+        if (owedDebt.length > 0 && !finalizeProof && !noteCoversDebt) {
+          const canAttach = !!args.actor.userId && !args.mutationOptions?.landingProofUnavailable;
+          throw conflict(
+            canAttach
+              ? legacyDebtOnly
+                ? "Issue has unpaid landing debt; accept with landing proof or a documented-close note."
+                : "Issue has unpaid landing debt; accept with landing proof."
+              : "Issue has unpaid landing debt; this accept path cannot attach landing proof. " +
+                "A board user must accept the completion review from the issue's review card in the board UI.",
+            { code: "done_transition_missing_delivery", issueId: issueContext.id },
+          );
+        }
         // Each explicit reviewer must be able to answer independently. Completing
         // on the first answer would cancel the other pending decisions.
-        const completedIssue = otherPending.length > 0 || issueContext.status !== "in_review" ? null : await issueService(db).update(
+        const completedIssue = !closing ? null : await issueService(db).update(
           args.issue.id,
           {
             status: "done",
@@ -2326,6 +2362,23 @@ export function issueThreadInteractionService(
           tx,
           postCommitActivityPublications,
         );
+        if (owedDebt.length > 0) {
+          if (completedIssue?.status !== "done") {
+            throw conflict("Issue did not close; landing debt left unpaid.", {
+              code: "done_transition_missing_delivery", issueId: issueContext.id,
+            });
+          }
+          if (finalizeProof) await finalizeProof(tx as unknown as Db, completedIssue);
+          else {
+            await tx.update(activityLog).set({
+              details: sql`${activityLog.details} || jsonb_build_object(
+                'landingDebtDisposition', 'discharged', 'dischargedAt', now(),
+                'closeStatusVersion', ${completedIssue.statusVersion}::int,
+                'documentedClose', jsonb_build_object('note', ${closeNote}::text,
+                  'actorUserId', ${args.actor.userId}::text, 'interactionId', ${lockedCurrent.id}::text))`,
+            }).where(inArray(activityLog.id, owedDebt.map((row) => row.id)));
+          }
+        }
         if (completedIssue) {
           continuationIssue = {
             id: completedIssue.id,
@@ -4801,6 +4854,9 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.status, "pending"),
+            // Completed work retains ordinary historical questions for later
+            // human answers. Cancellation and governed requests still expire.
+            issue.status === "done" ? activeIssueInteractionCondition() : undefined,
           ),
         );
       if (rows.length === 0) return [];
@@ -4982,7 +5038,6 @@ export function issueThreadInteractionService(
       actor: InteractionActor,
       mutationOptions: InteractionResolutionMutationOptions = {},
     ) => {
-      assertIssueOpenForInteractionResolution(issue);
       const current = await db
         .select()
         .from(issueThreadInteractions)
@@ -5025,6 +5080,21 @@ export function issueThreadInteractionService(
       }
 
       const updated = await db.transaction(async (tx) => {
+        // Serialize against task completion/cancellation and use the persisted
+        // status, including when the caller read the task before it closed.
+        const [issueRow] = await tx.select({ status: issues.status }).from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
+        if (!issueRow) throw interactionNotFoundError();
+        let historicalAnswer = false;
+        if (isTerminalIssueStatus(issueRow.status)) {
+          if (issueRow.status === "done" && actor.userId && !actor.agentId && !actor.runId && !actor.systemId) {
+            historicalAnswer = (await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+              .where(and(eq(issueThreadInteractions.id, interactionId),
+                eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+                historicalQuestionCondition())).limit(1)).length > 0;
+          }
+          if (!historicalAnswer) throw interactionIssueClosedError();
+        }
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor);
         await mutationOptions.beforeResolveInTransaction?.(tx);
         const resolvedAt = new Date();
@@ -5053,9 +5123,13 @@ export function issueThreadInteractionService(
 
         if (!row) throw interactionAlreadyResolvedError();
         const answered = hydrateInteraction(row) as AskUserQuestionsInteraction;
-        await tx
-          .insert(issueQuestionResponseDeliveries)
-          .values(questionResponseDeliveryValues(answered));
+        // This answer updates conversation history only. It must not resume
+        // the completed source run or enqueue new work for the closed task.
+        if (!historicalAnswer) {
+          await tx
+            .insert(issueQuestionResponseDeliveries)
+            .values(questionResponseDeliveryValues(answered));
+        }
         // Provider callbacks use this hook to atomically claim and complete
         // the action that resolved the interaction. Settle all remaining
         // provider controls only after that winner is durable; otherwise the

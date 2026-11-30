@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/adapter-utils/ssh";
 import { EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION } from "../services/effective-run-config-fingerprints.ts";
 import {
+  costEvents,
   agents,
   builtInManagedResources,
   companies,
@@ -222,6 +223,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     await db.delete(environmentLeases);
     await db.delete(heartbeatRunEvents);
     await db.delete(issues);
+    await db.delete(costEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(environments);

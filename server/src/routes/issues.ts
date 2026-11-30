@@ -1,4 +1,5 @@
 import { runIsIssueAuthor } from "../services/issue-execution-lease.js";
+import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import {
   assertReviewEntryRequest,
@@ -318,6 +319,7 @@ import {
   boardLandingProofCloseBlocker,
   evaluateDoneTransitionGuard,
   prepareLandingDebtClose,
+  type LandingDebtCloseRow,
   evaluateDoneTierDeclaration,
   resolveCitedCommits,
   DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS,
@@ -470,6 +472,9 @@ import {
 } from "../services/company-search-rate-limit.js";
 import {
   applyIssueExecutionPolicyTransition,
+  executionStateWithSameRequestSkips,
+  skippedStageIdsFromExecutionState,
+  isPendingExecutionLadderUnresolvable,
   applyBoardStageDecision,
   approvingCurrentStageCompletesLadder,
   assertNoStageInsertedBehindPointer,
@@ -543,7 +548,7 @@ import {
   type IssueThreadInteractionResolverAudienceDecision,
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
-import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { isNativeCompletionReview, resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
 import { readBuiltInAgentMarker } from "../services/built-in-agent-metadata.js";
 import { isAgentInstructionsChangeTargetKey } from "../services/change-consent-gate.js";
 import {
@@ -7358,6 +7363,13 @@ export function issueRoutes(
       if (assignee && DIRECT_NON_INVOKABLE_STATUSES.has(assignee.status)) {
         return null;
       }
+      if (
+        input.trigger === "read_projection" &&
+        input.activeRecoveryAction?.kind === "no_live_path_owner_unavailable" &&
+        input.activeRecoveryAction.evidence?.externalPullExemptionLapsed === "active_card"
+      ) {
+        return null;
+      }
       return `Recovery action became stale because the source issue is ${issue.status} with an agent owner.`;
     }
 
@@ -13404,12 +13416,14 @@ export function issueRoutes(
         // makes that participant's verdict inert (it arrives after the stage
         // closed). The board must say why. Refused before any write. A reconciled
         // stage displaces nobody: its participant already approved it on this round.
+        // SUP-25769: neither does the seated user participant deciding its own stage.
         const displacedPendingState = result.reconciledDecisionId
           ? null
           : resolveDisplacedParticipantPendingState(
               previousState,
               result.targetStage,
               result.displacedParticipant,
+              { type: "user", agentId: null, userId: boardUserId },
             );
         if (displacedPendingState && !displacementReason) {
           throw new BoardDecisionRejection(
@@ -13820,6 +13834,11 @@ export function issueRoutes(
         : null,
       planReviewContext,
       documentReviewContext,
+      taskQuestionContext: await readTaskQuestionContext(db, {
+        companyId: issue.companyId, issueId: issue.id,
+        runId: req.actor.type === "agent" ? req.actor.runId : undefined,
+        conversationMode: isConversation(issue),
+      }),
       currentExecutionWorkspace: compactIssueExecutionWorkspace(
         currentExecutionWorkspace,
       ),
@@ -14929,7 +14948,7 @@ export function issueRoutes(
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
-          allowBoardOverride: req.actor.type === "board",
+          allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
           commentBody: resolutionNote ?? null,
         });
         Object.assign(updateFields, transition.patch);
@@ -15017,7 +15036,7 @@ export function issueRoutes(
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
-          allowBoardOverride: req.actor.type === "board",
+          allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
           commentBody: doneTierResolutionNote,
         });
         const recoveryDoneOutcome = await evaluateDoneTransitionGuards({
@@ -15211,6 +15230,7 @@ export function issueRoutes(
               eq(issueThreadInteractions.companyId, lockedIssue.companyId),
               eq(issueThreadInteractions.issueId, lockedIssue.id),
               eq(issueThreadInteractions.status, "pending"),
+              activeIssueInteractionCondition(),
             ))
             .limit(1);
           if (pendingInteraction) {
@@ -15391,7 +15411,7 @@ export function issueRoutes(
                 agentId: actor.agentId ?? null,
                 userId: actor.actorType === "user" ? actor.actorId : null,
               },
-              allowBoardOverride: req.actor.type === "board",
+              allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: doneTierResolutionNote,
               stallArbiterAvailable: await resolveStallArbiterAvailable({
                 companyId: lockedIssue.companyId,
@@ -16017,7 +16037,14 @@ export function issueRoutes(
       keyParsed.data,
     );
     if (!doc) {
-      res.status(404).json({ error: "Document not found" });
+      // Name the issue the reference resolved to, so a caller that read the
+      // wrong card can see it instead of reporting a false absence.
+      res.status(404).json({
+        error: "Document not found",
+        issueId: issue.id,
+        issueIdentifier: issue.identifier ?? null,
+        key: keyParsed.data,
+      });
       return;
     }
     if (!shouldIncludeDocumentAnnotations(req)) {
@@ -19898,6 +19925,17 @@ export function issueRoutes(
     res.json(result);
   });
 
+  async function assertMcpTaskParticipation(query: IssueQueueDb, issue: { id: string; companyId: string; checkoutRunId?: string | null; executionRunId?: string | null; status: string; executionState?: { status?: string } | null }) {
+    if (issue.status === "in_review" || issue.executionState?.status === "pending") {
+      throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
+    }
+    const [active] = await query.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+      sql`(${heartbeatRuns.id} = ${issue.checkoutRunId ?? null}::uuid or ${heartbeatRuns.id} = ${issue.executionRunId ?? null}::uuid or ${heartbeatRuns.nativeIssueId} = ${issue.id}::uuid or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id})`,
+    )).limit(1);
+    if (active) throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
+  }
+
   router.patch(
     "/issues/:id",
     (req, _res, next) => {
@@ -20054,6 +20092,11 @@ export function issueRoutes(
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
     if (!existing) return;
+    // MCP task changes cannot stop a run or implicitly decide a pending review.
+    const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
+      ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
+    if (mcpParticipationChange) await assertMcpTaskParticipation(db, existing);
+
     if (req.body.reviewEntryPrecondition !== undefined) assertReviewEntryRequest(req.body);
     assertNoAgentHostWorkspaceCommandMutation(req, collectIssueWorkspaceCommandPaths(req.body));
     if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {
@@ -20295,8 +20338,9 @@ export function issueRoutes(
     const reviewVerdictRequested =
       existing.status === "in_review"
       && (updateFields.status === "done" || updateFields.status === "cancelled");
+    const mcpReviewSensitiveMutation = mcpParticipationChange;
     const reviewPolicySensitiveMutationRequested =
-      req.body.reviewPolicy !== undefined
+      mcpReviewSensitiveMutation || req.body.reviewPolicy !== undefined
       || updateFields.status === "done"
       || updateFields.status === "cancelled";
     if (
@@ -20311,7 +20355,7 @@ export function issueRoutes(
       });
     }
     const shouldCancelActiveRunForCancelledStatus =
-      existing.status !== "cancelled" && updateFields.status === "cancelled";
+      req.actor.source !== "mcp_oauth" && existing.status !== "cancelled" && updateFields.status === "cancelled";
     if (resumeRequested === true && !commentBody) {
       res.status(400).json({ error: "Follow-up intent requires a comment" });
       return;
@@ -20986,7 +21030,7 @@ export function issueRoutes(
         agentId: actor.agentId ?? null,
         userId: actor.actorType === "user" ? actor.actorId : null,
       },
-      allowBoardOverride: req.actor.type === "board",
+      allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
       actorViaAncestorHatch: writeViaAncestorHatch,
       commentBody: transitionCommentBody,
       reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
@@ -21706,6 +21750,7 @@ export function issueRoutes(
           eq(issueThreadInteractions.companyId, existing.companyId),
           eq(issueThreadInteractions.issueId, existing.id),
           eq(issueThreadInteractions.status, "pending"),
+          activeIssueInteractionCondition(),
         )).limit(1).then((rows) => rows[0] ?? null),
         db.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id)).where(and(
           eq(issueApprovals.companyId, existing.companyId),
@@ -22023,6 +22068,40 @@ export function issueRoutes(
       await recordRecordOnlyCloseFlipRefusal(existing.deliveryRequirement, "request");
       throw recordOnlyCloseFlipRefusal(existing.deliveryRequirement, "request");
     }
+    // Skips this close actually merged into the guard. The write-transaction
+    // lock revalidates them against the locked row.
+    let trustedSameRequestSkippedIds: string[] = [];
+    const recomputedSkippedStageIds = (
+      issue: typeof existing,
+      policy: NormalizedExecutionPolicy | null,
+    ) => {
+      try {
+        const recomputed = applyIssueExecutionPolicyTransition({
+          issue,
+          policy,
+          previousPolicy: policy,
+          requestedStatus: "done",
+          requestedAssigneePatch: {},
+          actor: {
+            agentId: actor.agentId ?? null,
+            userId: actor.actorType === "user" ? actor.actorId : null,
+          },
+          allowBoardOverride: false,
+          commentBody: transitionCommentBody,
+        });
+        return skippedStageIdsFromExecutionState(recomputed.patch.executionState);
+      } catch {
+        return [];
+      }
+    };
+    // A pending ladder with a null or unknown stage pointer cannot name the
+    // stage that still needs a decision, so a close that auto-skips a stage on
+    // it is refused on the read row and again on the locked row.
+    const unresolvableLadderConflict = () =>
+      conflict(
+        "The issue's execution state is pending on no stage of its execution policy, so this close cannot auto-skip a stage. Re-arm the execution policy, or have the board decide the stage through POST /api/issues/:id/execution-stage/board-decision, before closing the issue.",
+        { code: "execution_ladder_unresolvable", issueId: existing.id },
+      );
     if (isDoneRequest && !missingApprovalStageGap) {
       const override: DoneTransitionOverride | null =
         req.body.doneTransitionOverride && typeof req.body.doneTransitionOverride === "object"
@@ -22035,8 +22114,40 @@ export function issueRoutes(
         agentId: actor.agentId ?? null,
         userId: actor.actorType === "user" ? actor.actorId : null,
       };
+      // SUP-22800/SUP-23202: a same-request auto-skip records skippedStageIds on
+      // the transition patch and persists them only after this guard returns.
+      // Mechanism C must treat those stages as skipped. Only ids the stored
+      // policy and stored assignee would skip are trusted, so a same-request
+      // participant or stage-type rewrite cannot manufacture a skip. An omitted
+      // executionState keeps the pre-patch row.
+      const transitionSkips = skippedStageIdsFromExecutionState(transition.patch.executionState);
+      const requestRewritesPolicy = req.body.executionPolicy !== undefined;
+      const storedPolicySkips = requestRewritesPolicy
+        ? recomputedSkippedStageIds(existing, previousExecutionPolicy)
+        : transitionSkips;
+      trustedSameRequestSkippedIds = transitionSkips.filter((id) => storedPolicySkips.includes(id));
+      if (
+        trustedSameRequestSkippedIds.length > 0 &&
+        isPendingExecutionLadderUnresolvable(previousExecutionPolicy, existing.executionState)
+      ) {
+        throw unresolvableLadderConflict();
+      }
+      const patchState = transition.patch.executionState;
+      const guardedPatch = requestRewritesPolicy
+        && patchState != null
+        && typeof patchState === "object"
+        && !Array.isArray(patchState)
+        ? { ...patchState, skippedStageIds: trustedSameRequestSkippedIds }
+        : patchState;
+      const guardDeliveryIssue = {
+        ...finalDeliveryIssue,
+        executionState: executionStateWithSameRequestSkips(
+          finalDeliveryIssue.executionState,
+          guardedPatch,
+        ),
+      };
       const outcome = await evaluateDoneTransitionGuards({
-        issue: finalDeliveryIssue,
+        issue: guardDeliveryIssue,
         override,
         commentBody: commentBody ?? null,
         runId: actor.runId?.trim()
@@ -22108,6 +22219,7 @@ export function issueRoutes(
     // that already-authorized stop is not rolled back.
     const assertPatchExecutionDecisionLock = async (
       tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+      { afterNoRepositoryLanding = false }: { afterNoRepositoryLanding?: boolean } = {},
     ) => {
       const readState = parseIssueExecutionState(existing.executionState);
       const recordsDecision = Boolean(transition.decision);
@@ -22119,8 +22231,44 @@ export function issueRoutes(
             nextExecutionPolicy?.stallEscalation ||
             readState?.stallHandoff,
           ));
-      if (!stallLockRequired && !recordsDecision && !durableApprovalClose) return;
+      // SUP-24240: a close to `done` that records no decision (every stage holds
+      // a durable approval, or the card has no review ladder) still writes from
+      // the unlocked read, so it takes the same snapshot compare as a decided
+      // close.
+      const doneSnapshotDeferred = noRepositoryLandingCloser !== null && !afterNoRepositoryLanding;
+      const snapshotCompareRequired = recordsDecision || (isDoneRequest && !doneSnapshotDeferred);
+      const computedSkipClose = trustedSameRequestSkippedIds.length > 0;
+      if (!stallLockRequired && !snapshotCompareRequired && !durableApprovalClose && !computedSkipClose) return;
       const locked = await svc.getByIdForUpdate(id, tx);
+      if (
+        computedSkipClose &&
+        locked &&
+        isPendingExecutionLadderUnresolvable(
+          normalizeIssueExecutionPolicy(locked.executionPolicy ?? null),
+          locked.executionState,
+        )
+      ) {
+        throw unresolvableLadderConflict();
+      }
+      if (computedSkipClose && locked) {
+        const rowMoved =
+          !isDeepStrictEqual(locked.executionPolicy ?? null, existing.executionPolicy ?? null) ||
+          locked.assigneeAgentId !== existing.assigneeAgentId ||
+          locked.assigneeUserId !== existing.assigneeUserId ||
+          !isDeepStrictEqual(locked.executionState ?? null, existing.executionState ?? null);
+        if (rowMoved) {
+          const recomputedSkipped = recomputedSkippedStageIds(
+            locked,
+            normalizeIssueExecutionPolicy(locked.executionPolicy ?? null),
+          );
+          if (trustedSameRequestSkippedIds.some((id) => !recomputedSkipped.includes(id))) {
+            throw conflict(
+              "The execution policy or execution state changed while this close was in flight; a review stage this request auto-skipped is no longer skipped. Re-read the issue before closing it.",
+              { code: "execution_skip_close_conflict", issueId: existing.id },
+            );
+          }
+        }
+      }
       // SUP-24054 (release-assurance B3): the durable approvals were read
       // without the row lock. Re-read the policy, the execution state and the
       // decision rows under it, so a board re-arm, a reviewer's changes_requested
@@ -22146,7 +22294,7 @@ export function issueRoutes(
           );
         }
       }
-      if (!stallLockRequired && !recordsDecision) return;
+      if (!stallLockRequired && !snapshotCompareRequired) return;
       const lockedState = parseIssueExecutionState(locked?.executionState ?? null);
       if (
         stallLockRequired && (
@@ -22184,7 +22332,7 @@ export function issueRoutes(
     // Only this request may finish a mutation that intentionally stops its
     // own run (for example handing work to a signoff reviewer).
     const issueMutationStopId = randomUUID();
-    if (assigneeWillChange && existing.assigneeAgentId) {
+    if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
       rejectExpectedUpdatedAtBeforeSideEffect();
       if (!preparedReviewEntry) {
         await stopRunnerGoalForOwnershipChange({
@@ -22240,7 +22388,7 @@ export function issueRoutes(
     }
 
     if (
-      !assigneeWillChange &&
+      req.actor.source !== "mcp_oauth" && !assigneeWillChange &&
       terminalizingIssue &&
       existing.assigneeAgentId
     ) {
@@ -22422,6 +22570,7 @@ export function issueRoutes(
     ) => {
       const lockedExisting = await svc.getByIdForUpdate(id, tx);
       if (!lockedExisting) return false;
+      if (mcpReviewSensitiveMutation) await assertMcpTaskParticipation(tx ?? db, lockedExisting);
       const lockedPolicyChangeRequested =
         req.body.reviewPolicy !== undefined
         && req.body.reviewPolicy !== lockedExisting.reviewPolicy;
@@ -23022,6 +23171,11 @@ export function issueRoutes(
               issueId: existing.id,
               details: noRepositoryLandingAuditDetails(verdict.measurement),
             });
+            // The measured no-repository close refuses a racing close with its
+            // own typed outcome above, so its snapshot compare runs after it.
+            if (!transition.decision) {
+              await assertPatchExecutionDecisionLock(tx, { afterNoRepositoryLanding: true });
+            }
           }
 
           // SUP-24402: compare-and-set against the zero-delta measurement
@@ -26231,6 +26385,22 @@ export function issueRoutes(
         certifiedFinalDelivery: escalationCertifiedDelivery,
       });
       const acceptedEscalationDecision: { value: Awaited<ReturnType<typeof applyEscalationApproval>> } = { value: null };
+      // Native completion review: prepare landing proof outside any lock; the
+      // service finalizes it, or applies a board note, under the issue lock.
+      let finalizeLandingProof: ((tx: Db, locked: LandingDebtCloseRow) => Promise<void>) | undefined;
+      if (req.actor.type === "board" && isNativeCompletionReview(current) && issue.status === "in_review") {
+        const debt = await prepareLandingDebtClose(db, issue);
+        if (debt.owed) {
+          const measured = await evaluateDoneTransitionGuard(
+            db, issue, null, true, undefined, true,
+            // Same board proof the PATCH close accepts (SUP-25193).
+            { acceptBoardLandingProof: true },
+          );
+          if (measured.allowed && measured.landingVerified) {
+            finalizeLandingProof = (tx, locked) => debt.finalize(tx, locked, measured);
+          }
+        }
+      }
       const { interaction, createdIssues, continuationIssue } = reviewEscalationAccept
         ? await interactionSvc.acceptInteraction(...acceptArgs, {
             // The decision commits in the interaction's transaction, under the issue
@@ -26282,7 +26452,7 @@ export function issueRoutes(
               },
             } : {}),
           })
-        : await interactionSvc.acceptInteraction(...acceptArgs);
+        : await interactionSvc.acceptInteraction(...acceptArgs, ...(finalizeLandingProof ? [{ finalizeLandingProof }] as const : []));
       for (const publication of deferredPostCommit.activityPublications) publishActivity(publication);
       await flushIssuePostCommitActions(deferredPostCommit.postCommitActions);
       let resolvedContinuationIssue = continuationIssue;

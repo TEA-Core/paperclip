@@ -2,7 +2,7 @@ import express from "express";
 import request from "supertest";
 import { issueRoutes } from "../routes/issues.js";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, chatConversations, chatEndpoints,
@@ -300,5 +300,45 @@ const support = await getEmbeddedPostgresTestSupport();
     const [approval] = await db.insert(approvals).values({ companyId: review.companyId, type: "hire_agent", status: "pending", payload: {} }).returning();
     await db.insert(issueApprovals).values({ companyId: review.companyId, issueId: review.issueId, approvalId: approval.id });
     expect(await settle(review)).toBe(false);
+  });
+  // Obsolete-policy and automatic-completion reviews hold the task row, then
+  // queue terminal interaction replies whose inserts take the endpoint by
+  // foreign key (KEY SHARE). Settlement takes the endpoint before the task.
+  it("does not deadlock with a writer that holds the task and queues a reply", async () => {
+    const f = await fixture();
+    let releaseWriter!: () => void;
+    const writerMayInsert = new Promise<void>((resolve) => {
+      releaseWriter = resolve;
+    });
+    let writerHoldsTask!: (pid: number) => void;
+    const taskHeld = new Promise<number>((resolve) => {
+      writerHoldsTask = resolve;
+    });
+    const writer = db.transaction(async (tx) => {
+      const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+      writerHoldsTask(backend!.pid);
+      await writerMayInsert;
+      await tx.insert(chatPublications).values({ companyId: f.companyId, endpointId: f.endpointId, conversationId: f.conversationId,
+        issueId: f.issueId, idempotencyKey: `queued-reply:${randomUUID()}`, payload: { text: "Expired in Paperclip." }, state: "pending" });
+    });
+    try {
+      const writerPid = await taskHeld;
+      const settling = settle(f);
+      // Settlement holds the endpoint and waits for the task row.
+      await vi.waitFor(async () => {
+        const [row] = await db.execute<{ waiting: boolean }>(sql`select exists (
+          select 1 from pg_stat_activity where ${writerPid} = any(pg_blocking_pids(pid))) as waiting`);
+        expect(row?.waiting).toBe(true);
+      });
+      releaseWriter();
+      await writer;
+      // The queued reply is unsent, so the conversation stays active.
+      expect(await settling).toBe(false);
+      expect(await state(f)).toEqual({ status: "in_progress", externalConversationState: "active" });
+    } finally {
+      releaseWriter();
+      await writer.catch(() => undefined);
+    }
   });
 });

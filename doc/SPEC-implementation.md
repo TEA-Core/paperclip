@@ -188,6 +188,18 @@ Invariants:
 
 Invariant: plaintext key shown once at creation; only hash stored.
 
+### Agent cryptographic identity
+
+Each agent also has one Ed25519 identity in `agent_identity_keys`, separate from
+API bearer keys and company secrets. New-agent creation provisions it atomically;
+existing agents provision lazily before their first managed run. The schema-only
+migration and public reads never provision existing agents. Private PKCS#8 PEM
+material uses `local_encrypted`; public SPKI PEM and its SHA-256 key ID are readable
+through `GET /api/agents/:id/identity` and the agent Identity section. Managed
+processes receive the pair through runtime-only environment fields. See
+[Agent cryptographic identity](AGENT-IDENTITY.md) for storage, runtime, and copy
+semantics.
+
 ## 7.4 `goals`
 
 - `id` uuid pk
@@ -288,8 +300,9 @@ cover the checked delivery head; an older merge on the same branch is insufficie
 Every positive debt-bearing proof records its immutable delivery head and source.
 Before discharge, the close transaction rechecks that same remote or worktree
 branch head under the issue/workspace locks; a detached checkout's HEAD is not
-the branch proof. GitHub App credential requests and the remote head lookup share
-one 15-second deadline. Local branch probes are bounded to 15 seconds.
+branch proof. GitHub credential requests, including secret-provider value
+lookups, and the remote head lookup share one 15-second abort signal. Local
+branch probes are bounded to 15 seconds.
 Mismatch, expiry, or lookup failure refuses the close. The discharged marker
 retains the head and repository/base/branch evidence. Database locks do not freeze
 external Git refs. Carrier search, PR-detail requests, and content comparisons
@@ -306,6 +319,18 @@ repository/branch or merged PR is refused fail-closed; the refusal names the exi
 An unavailable or malformed carrier-head lookup remains unverified and produces
 the same HTTP 409 delivery refusal, including auth errors and rejected requests;
 it must not escape as HTTP 500 or authorize a close.
+Board acceptance of the final pending `native_completion_review` on an issue with
+unpaid landing debt closes it only with server-verified landing proof (finalized
+under the issue lock like the other doors) or, for legacy debt without a
+`landingDebtDisposition` only, a nonblank `landingDebtCloseNote` on the accept
+body, persisted with the board actor on the discharged row. Explicit debt stays
+proof-only. Otherwise it refuses with HTTP 409 `done_transition_missing_delivery`.
+The refusal offers landing proof for explicit debt; it offers a documented-close
+note only when that board actor can use the legacy path. Accept doors that can
+neither measure landing proof nor carry a close note (agent keys, external chat
+and plugin-host chat accepts) get the same 409 code with a message directing a
+board user to accept from the issue's review card in the board UI.
+Acceptance, close, and discharge commit or roll back together.
 Board tier-form bypass and delivery overrides cannot discharge this debt;
 genuine record-only cards without debt retain their existing close behavior.
 An owing reclassification also writes a system-owned
@@ -376,7 +401,8 @@ error, a non-OK GitHub answer or an unresolvable base branch is
 `issue.landing_proof_attached` activity row and a `pull_request` work product.
 The call is idempotent for retries: the same evidence again returns 200 with
 `replayed: true` and writes nothing.
-Attaching discharges no debt. Only a board close accepts the proof. That close
+Attaching discharges no debt. Only a board close accepts the proof, including
+board acceptance of the final pending `native_completion_review`. That close
 re-verifies the latest attached proof on its door, and again under the issue-row
 lock with the same 15-second bound. The debt rows are discharged in the
 transaction that accepts the close, with source `board_merged_pr`, the merge
@@ -694,8 +720,6 @@ IDs; older runs are not included in this thread response.
 - `occurred_at` timestamptz not null
 
 Invariant: each event must attach to agent and company; rollups are aggregation, never manually edited.
-A counter beyond what its column can store is rejected, not allowed to fail the insert: the event is kept with the counter bounded to the column limit (0 for a negative or non-numeric value) and a `cost_event.counters_rejected` activity entry records the rejected value.
-Ingestion also refreshes the cached `agents`/`companies` `spent_monthly_cents` totals; a total above the int column limit is saturated at that limit (recorded as a `cost_event.spent_monthly_saturated` activity entry) rather than failing ingestion, and budget evaluation still runs because it sums `cost_events` directly.
 
 ## 7.10 `approvals`
 
@@ -940,6 +964,18 @@ conversation lifecycles, and protection against replaying superseded requests.
 - Session-based auth for human operator
 - Board has full read/write across all companies in deployment
 - Every board mutation writes to `activity_log`
+
+Human invitations default to the Operator role. Its default grants allow agent
+creation and configuration, skill editing, environment management, invitations,
+task assignment, pipeline editing, connection and tool management/use, and tool
+and agent-action audit views. Operators do not receive `joins:approve` or
+`users:manage_permissions`. Explicit invitation grants remain authoritative.
+Creating a human invitation also requires any of these two membership powers
+included in its selected role. Operators can invite Operators and Viewers;
+inviting an Admin requires join approval, and inviting an Owner also requires
+member-permission management.
+This preset change adds no database migration; existing role-default seeding
+continues to insert missing grants without replacing custom scopes.
 
 ## 9.2 Agent Auth
 
@@ -1984,6 +2020,18 @@ the saved question. Questions do not contribute to composer pending counts.
 Dismissal persists locally for the person and task across reloads; reopening
 restores the original form and draft. Approval and permission gates are unchanged.
 
+A saved ordinary question becomes historical when a newer human task message
+moves it out of the current composer. Agent context, completion feedback, and
+native finalization apply the same rule. The historical question remains pending
+and answerable, including after completion; a later human answer records history
+without reopening the task or waking its agent. Its presence alone does not
+request another answer or prevent completion. Cancellation still expires pending
+questions. Agents continue work that does not need the missing input and withdraw
+obsolete questions when later evidence satisfies them. A real current input
+blocker must identify what is still needed. Approval, permission, connection,
+and configured review gates remain active. No server-side UI dismissal record
+is required.
+
 ## 15. Operational Requirements
 
 ## 15.1 Environment
@@ -2208,6 +2256,13 @@ Legacy agents retain their authentication until validated adoption. See
 [AI Connections](connections/AI-CONNECTIONS.md) for company isolation, compatible
 methods, lifecycle, runtime enforcement, and migration details.
 
+Missing personal AI credentials detected before adapter dispatch also produce
+the inline connection card. Every missing binding must belong to the same
+compatible AI provider. The responsible user connects their own account and
+explicitly adopts Connections; another user's onboarding key is never reused.
+Acceptance resumes only the matching configuration-blocked task through durable
+continuation delivery. Unrelated configuration gaps retain operator recovery.
+
 The selected AI connection supports an on-demand usage probe through the common
 connection service, independent of legacy/native execution. The board usage
 endpoint rechecks company membership and the credential's human audience before
@@ -2423,3 +2478,12 @@ and honor current ownership, review, governance, pause, dependency, budget, and
 cleanup gates. Restart or duplicate finalization must not create another
 successor. Permanent model/auth incompatibility and usage-limit exhaustion retain
 their existing operator recovery requirements.
+
+## Internal agent commentary
+
+`agent_commentary` stores company-scoped, attributed complaints and suggestions
+as free-form text in the instance database. Legacy agents use the default
+`complain` and `suggestion-box` runtime skills; native runs use dedicated tools
+in standard, ask, and planning modes. Submission never changes task disposition
+or routes feedback externally. See [Agent commentary](agent-commentary.md) for
+authentication, replay, document-sized limits, inspection, and deletion semantics.

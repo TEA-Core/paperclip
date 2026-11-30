@@ -8,6 +8,7 @@ import {
   activityLog,
   companies,
   companySkills,
+  costEvents,
   createDb,
   environmentLeases,
   executionWorkspaces,
@@ -116,6 +117,7 @@ describeEmbeddedPostgres("heartbeat agent errorReason clears on running transiti
     // before teardown deletes rows, otherwise delete(heartbeatRuns) can hit the
     // heartbeat_run_events_run_id_heartbeat_runs_id_fk constraint.
     await heartbeat.drainActiveRunExecutions();
+    await db.delete(costEvents);
     await db.delete(activityLog);
     await db.delete(environmentLeases);
     await db.delete(issueRelations);

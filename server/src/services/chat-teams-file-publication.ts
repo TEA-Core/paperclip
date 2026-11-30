@@ -15,6 +15,7 @@ import {
 } from "@paperclipai/db";
 import { projectChatFileTransfer } from "./chat-publication-batches.js";
 import type { TeamsFileTransferSummary } from "./chat-teams-file-transfers.js";
+import { lockPublicationScope } from "./chat-publication-lock-order.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const opaque = z
@@ -88,7 +89,8 @@ function fail(): never {
 
 /** Same transaction as the transfer mutation. This records already-admitted
  * receipts, not permission for another effect; no provider work or private URLs.
- * Lock order is publication -> transfer -> endpoint -> conversation -> source. */
+ * Lock order is endpoint -> conversation -> publication (lockPublicationScope)
+ * -> transfer -> source. */
 export async function projectTeamsFilePublication(
   tx: Tx,
   input: TeamsFileTransferSummary,
@@ -96,6 +98,12 @@ export async function projectTeamsFilePublication(
   const parsed = summarySchema.safeParse(input);
   if (!parsed.success) fail();
   const s = parsed.data;
+  await lockPublicationScope(
+    tx,
+    s,
+    "update",
+    eq(chatPublications.id, s.publicationId),
+  );
   const publication = await tx
     .select()
     .from(chatPublications)

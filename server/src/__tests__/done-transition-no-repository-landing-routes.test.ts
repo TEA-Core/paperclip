@@ -152,7 +152,7 @@ vi.mock("../services/done-transition-guard.js", async (importOriginal) => {
 });
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -1389,12 +1389,13 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         status: "done", doneTier: { tier: "tier2", probeEvidence: "The entry receipt is present." },
       });
       expect(absent.status).toBe(422);
-      for (const probeEvidence of [
-        "record-only probe `node document-check` target document:" + revised!.id + " observed 2000-01-01T00:00:00Z result: pass reviewed document is correct",
-        "record-only probe `node document-check` target document:" + revised!.id + ` observed ${new Date(Math.floor(Date.now() / 1000) * 1000).toISOString()} result: fail reviewed document is incorrect`,
+      for (const [probeEvidence, reason] of [
+        ["record-only probe `node document-check` target document:" + revised!.id + " observed 2000-01-01T00:00:00Z result: pass exit 0 reviewed document is correct", "predates the closing run"],
+        ["record-only probe `node document-check` target document:" + revised!.id + ` observed ${new Date(Math.floor(Date.now() / 1000) * 1000).toISOString()} result: fail reviewed document is incorrect`, ""],
       ]) {
         const refused = await request(app).patch(`/api/issues/${fixture.identifier}`).send({ status: "done", doneTier: { tier: "tier2", probeEvidence } });
         expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+        expect(String(refused.body.error)).toContain(reason);
       }
       const script = "if (!JSON.parse(process.argv[1]).includes('Revised')) process.exit(1)";
       execFileSync(process.execPath, ["-e", script, JSON.stringify(revisedBody)], { stdio: "pipe" });
@@ -1402,7 +1403,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       // down keeps this real probe within its owning run, never ahead of close.
       const observedAt = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString();
       const probeEvidence = "record-only probe `node -e \"" + script + "\" '" + JSON.stringify(revisedBody) +
-        "'` target document:" + revised!.id + ` observed ${observedAt} result: pass reviewed document contains the requested revision`;
+        "'` target document:" + revised!.id + ` observed ${observedAt} result: pass exit 0 reviewed document contains the requested revision`;
       const approved = await request(app).patch(`/api/issues/${fixture.identifier}`).send({
         status: "done", doneTier: { tier: "tier2", probeEvidence },
       });
@@ -1985,6 +1986,31 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     });
   }
 
+  /**
+   * SUP-23348 round 2: seed the real issue a foreign head-ref anchor must
+   * resolve to before a stamped pull-request work product may be discounted.
+   * Identifiers are globally unique, so every test derives its anchor from the
+   * fixture's unique prefix (e.g. "NRL7-9"). Defaults to this fixture's
+   * company; pass another companyId to prove the resolution stays
+   * company-scoped (foreign-company owners do not discount).
+   */
+  async function seedAnchorIssue(fixture: SeededIssue, identifier: string, companyId: string = fixture.companyId) {
+    await db.insert(issues).values({
+      id: randomUUID(),
+      companyId,
+      identifier,
+      title: "Anchor owner card",
+      status: "todo",
+      priority: "medium",
+      createdByUserId: "cloud-user-1",
+    });
+  }
+
+  /** A unique foreign anchor for this fixture (never collides across tests). */
+  function foreignAnchor(fixture: SeededIssue): string {
+    return `${fixture.identifier}9`;
+  }
+
   it("refuses an issue that records a pull request work product", async () => {
     const fixture = await seed();
     await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
@@ -1999,10 +2025,11 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
   it("discounts a foreign-headRef pull request work product", async () => {
     const fixture = await seed();
     await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+    await seedAnchorIssue(fixture, foreignAnchor(fixture));
     await insertPullRequestProduct(fixture, {
       repository: "TEA-Core/records",
       prNumber: 9,
-      headRef: "SUP-99999-foreign",
+      headRef: `${foreignAnchor(fixture)}-foreign`,
     });
 
     const res = await close(fixture.identifier);
@@ -2034,6 +2061,80 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       repository: "TEA-Core/records",
       prNumber: 9,
       headRef: fixture.branch,
+    });
+
+    const res = await close(fixture.identifier);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toContain("records a pull request work product");
+    expect(await statusOf(fixture.issueId)).toBe("in_progress");
+  });
+
+  // SUP-23348: a work product whose head ref names another card is foreign from
+  // the head ref alone — but only once that anchor is proven to resolve to a
+  // real, different issue of the SAME company. The card needs no legitimate
+  // delivery branch of its own to discount it (no branch, a reused unrelated
+  // workspace, no workspace at all classify the same way). The sibling tests
+  // keep a self-anchored head ref on the same no-branch shape refused, an
+  // unanchored head ref fail-closed, an unresolvable anchor fail-closed, and
+  // an anchor owned by another company fail-closed.
+  it("discounts a foreign-headRef pull request work product when the card has no delivery branch to prove ownership with", async () => {
+    const fixture = await seed({ workspace: { branchName: null } });
+    await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+    await seedAnchorIssue(fixture, foreignAnchor(fixture));
+    await insertPullRequestProduct(fixture, {
+      repository: "TEA-Core/records",
+      prNumber: 9,
+      headRef: `${foreignAnchor(fixture)}-foreign`,
+    });
+
+    const res = await close(fixture.identifier);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(await statusOf(fixture.issueId)).toBe("done");
+  });
+
+  it("still refuses a foreign-looking headRef when no issue owns the anchor (typo, stale, or fabricated prefix)", async () => {
+    const fixture = await seed({ workspace: { branchName: null } });
+    await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+    await insertPullRequestProduct(fixture, {
+      repository: "TEA-Core/records",
+      prNumber: 9,
+      headRef: `${foreignAnchor(fixture)}-typo-no-owner-seeded`,
+    });
+
+    const res = await close(fixture.identifier);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toContain("records a pull request work product");
+    expect(await statusOf(fixture.issueId)).toBe("in_progress");
+  });
+
+  it("still refuses a foreign-looking headRef whose anchor is owned by an issue of another company", async () => {
+    const fixture = await seed({ workspace: { branchName: null } });
+    await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+    const otherCompanyId = await insertCompany(`FX${seedSequence}`);
+    await seedAnchorIssue(fixture, foreignAnchor(fixture), otherCompanyId);
+    await insertPullRequestProduct(fixture, {
+      repository: "TEA-Core/records",
+      prNumber: 9,
+      headRef: `${foreignAnchor(fixture)}-their-work`,
+    });
+
+    const res = await close(fixture.identifier);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toContain("records a pull request work product");
+    expect(await statusOf(fixture.issueId)).toBe("in_progress");
+  });
+
+  it("still refuses an unanchored-headRef pull request work product when the card has no delivery branch", async () => {
+    const fixture = await seed({ workspace: { branchName: null } });
+    await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+    await insertPullRequestProduct(fixture, {
+      repository: "TEA-Core/records",
+      prNumber: 9,
+      headRef: "fm/unanchored-work",
     });
 
     const res = await close(fixture.identifier);
@@ -2493,6 +2594,43 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     expect(res.body.error).toContain("the issue's status changed after the close was measured");
     expect(await statusOf(fixture.issueId)).toBe(terminal);
     expect(await activityCount(fixture.issueId, "issue.done_transition_no_repository_landing_verified")).toBe(0);
+  });
+
+  // SUP-24240: the measured close records no decision, so after its own
+  // compare-and-set it still takes the execution-snapshot compare under the lock.
+  it("refuses a measured close whose execution snapshot moved after the unlocked read, with the decided close's conflict", async () => {
+    const fixture = await seed();
+    await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+    mockMeasureNoRepositoryLanding.mockImplementation(async (...args: Parameters<typeof measureNoRepositoryLandingForClose>) => {
+      const verdict = await realMeasureNoRepositoryLandingRef.current!(...args);
+      expect(verdict.ok, JSON.stringify(verdict)).toBe(true);
+      await db
+        .update(issues)
+        .set({
+          executionState: {
+            status: "pending",
+            currentStageId: randomUUID(),
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: fixture.rulerAgentId, userId: null },
+            returnAssignee: null,
+            reviewRequest: null,
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+            monitor: null,
+            changesRequestedCount: 0,
+          },
+        })
+        .where(eq(issues.id, fixture.issueId));
+      return verdict;
+    });
+
+    const res = await close(fixture.identifier);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toMatchObject({ code: "review_stall_policy_changed", issueId: fixture.issueId });
+    expect(await statusOf(fixture.issueId)).toBe("in_progress");
   });
 
   // The recorded worktree's status is the last step of the measurement, so
