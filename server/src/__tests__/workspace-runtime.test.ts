@@ -14203,28 +14203,116 @@ describe("realizeExecutionWorkspace with an exact existing branch", () => {
     expect(newMaster).not.toBe(oldMaster);
   });
 
-  it.each(["forward branch", "detached commit"] as const)(
-    "fails closed when an operator-owned persisted worktree moves to a %s",
-    async (mismatchKind) => {
+  it("fails closed when an operator-owned persisted worktree moves to a detached commit", async () => {
+    const repoRoot = await createTempRepo();
+    const branchName = "feature/operator-owned-detached";
+    const branchTip = await createBranchWithCommit(repoRoot, branchName, "operator-owned-tip.txt");
+    const workspace = await realizeExistingBranch(repoRoot, branchName);
+
+    await runGit(workspace.cwd, ["checkout", "--detach"]);
+    await fs.writeFile(path.join(workspace.cwd, "unexpected-forward-work.txt"), "do not adopt\n", "utf8");
+    await runGit(workspace.cwd, ["add", "unexpected-forward-work.txt"]);
+    await runGit(workspace.cwd, ["commit", "-m", "Unexpected forward work"]);
+    const mismatchedHead = await readGit(workspace.cwd, ["rev-parse", "HEAD"]);
+
+    await expect(restoreExistingBranch(repoRoot, workspace, {
+      createdByRuntime: false,
+      gitBranchOwnershipVersion: 1,
+    })).rejects.toMatchObject({
+      code: "workspace_validation_failed",
+      resultJson: {
+        workspaceValidation: expect.objectContaining({
+          reason: "git_worktree_not_reusable",
+          reasonCode: "branch_mismatch",
+        }),
+      },
+    });
+
+    expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${branchName}`])).toBe(branchTip);
+    expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(mismatchedHead);
+    expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe("");
+  });
+
+  // The recorded branch of a card's workspace can be re-pointed (for example at
+  // its pull request branch) after the worktree was created. A clean worktree
+  // left on its original branch is switched instead of refused on every wake.
+  it.each([
+    ["operator-owned", { createdByRuntime: false, gitBranchOwnershipVersion: 1 }],
+    ["legacy unversioned", { createdByRuntime: true }],
+  ] as const)(
+    "switches a clean %s persisted worktree to its re-recorded local branch",
+    async (_ownership, metadata) => {
       const repoRoot = await createTempRepo();
-      const branchName = `feature/operator-owned-${mismatchKind === "forward branch" ? "forward" : "detached"}`;
-      const branchTip = await createBranchWithCommit(repoRoot, branchName, "operator-owned-tip.txt");
-      const workspace = await realizeExistingBranch(repoRoot, branchName);
+      const recordedBranch = "fm/delivery-branch";
+      const recordedTip = await createBranchWithCommit(repoRoot, recordedBranch, "delivery.txt");
+      const cardBranch = "PAP-9001-long-card-slug-branch";
+      await runGit(repoRoot, ["branch", cardBranch]);
+      const workspace = await realizeExistingBranch(repoRoot, cardBranch);
+      await fs.writeFile(path.join(workspace.cwd, "card-work.txt"), "card work\n", "utf8");
+      await runGit(workspace.cwd, ["add", "card-work.txt"]);
+      await runGit(workspace.cwd, ["commit", "-m", "Card work"]);
+      const cardTip = await readGit(workspace.cwd, ["rev-parse", "HEAD"]);
 
-      if (mismatchKind === "forward branch") {
-        await runGit(workspace.cwd, ["checkout", "-b", `${branchName}-other`]);
-      } else {
-        await runGit(workspace.cwd, ["checkout", "--detach"]);
-      }
-      await fs.writeFile(path.join(workspace.cwd, "unexpected-forward-work.txt"), "do not adopt\n", "utf8");
-      await runGit(workspace.cwd, ["add", "unexpected-forward-work.txt"]);
-      await runGit(workspace.cwd, ["commit", "-m", "Unexpected forward work"]);
-      const mismatchedHead = await readGit(workspace.cwd, ["rev-parse", "HEAD"]);
+      const restored = await restoreExistingBranch(
+        repoRoot,
+        { ...workspace, branchName: recordedBranch },
+        { ...metadata },
+      );
 
-      await expect(restoreExistingBranch(repoRoot, workspace, {
-        createdByRuntime: false,
-        gitBranchOwnershipVersion: 1,
-      })).rejects.toMatchObject({
+      expect(restored?.cwd).toBe(workspace.cwd);
+      expect(restored?.branchName).toBe(recordedBranch);
+      expect(restored?.warnings).toEqual(expect.arrayContaining([
+        expect.stringContaining(`switched the clean worktree to "${recordedBranch}"`),
+      ]));
+      expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(recordedBranch);
+      expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(recordedTip);
+      expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${recordedBranch}`])).toBe(recordedTip);
+      // The commits on the branch the worktree was parked on stay reachable.
+      expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${cardBranch}`])).toBe(cardTip);
+    },
+  );
+
+  it("creates a re-recorded branch that exists only on origin at the fetched remote tip", async () => {
+    const { repoRoot } = await createTempRepoWithRemote();
+    const recordedBranch = "fm/remote-only-delivery";
+    const remoteTip = await createBranchWithCommit(repoRoot, recordedBranch, "remote-delivery.txt");
+    await runGit(repoRoot, ["push", "origin", recordedBranch]);
+    await runGit(repoRoot, ["branch", "-D", recordedBranch]);
+    await runGit(repoRoot, ["update-ref", "-d", `refs/remotes/origin/${recordedBranch}`]);
+    const cardBranch = "PAP-9001-remote-card-slug-branch";
+    await runGit(repoRoot, ["branch", cardBranch]);
+    const workspace = await realizeExistingBranch(repoRoot, cardBranch);
+
+    const restored = await restoreExistingBranch(
+      repoRoot,
+      { ...workspace, branchName: recordedBranch },
+      { createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+    );
+
+    expect(restored?.branchName).toBe(recordedBranch);
+    expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(recordedBranch);
+    expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(remoteTip);
+    expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${cardBranch}`]))
+      .toBe(await readGit(repoRoot, ["rev-parse", "main"]));
+  });
+
+  it.each(["modified tracked file", "untracked file"] as const)(
+    "keeps refusing a re-recorded worktree with a %s and keeps the work",
+    async (dirtyKind) => {
+      const repoRoot = await createTempRepo();
+      const recordedBranch = "fm/dirty-delivery-branch";
+      const recordedTip = await createBranchWithCommit(repoRoot, recordedBranch, "delivery.txt");
+      const cardBranch = "PAP-9001-dirty-card-slug-branch";
+      await runGit(repoRoot, ["branch", cardBranch]);
+      const workspace = await realizeExistingBranch(repoRoot, cardBranch);
+      const dirtyPath = path.join(workspace.cwd, dirtyKind === "untracked file" ? "scratch.txt" : "README.md");
+      await fs.writeFile(dirtyPath, "uncommitted work\n", "utf8");
+
+      await expect(restoreExistingBranch(
+        repoRoot,
+        { ...workspace, branchName: recordedBranch },
+        { createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+      )).rejects.toMatchObject({
         code: "workspace_validation_failed",
         resultJson: {
           workspaceValidation: expect.objectContaining({
@@ -14234,11 +14322,9 @@ describe("realizeExecutionWorkspace with an exact existing branch", () => {
         },
       });
 
-      expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${branchName}`])).toBe(branchTip);
-      expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(mismatchedHead);
-      if (mismatchKind === "detached commit") {
-        expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe("");
-      }
+      expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(cardBranch);
+      await expect(fs.readFile(dirtyPath, "utf8")).resolves.toBe("uncommitted work\n");
+      expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${recordedBranch}`])).toBe(recordedTip);
     },
   );
 

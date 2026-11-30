@@ -32098,6 +32098,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         : 0;
     const preAdapterSetupLoopBounded =
       preAdapterSetupFailureStreak >= PRE_ADAPTER_SETUP_FAILURE_MAX_ATTEMPTS;
+    // A run that failed workspace validation leaves the card's workspace
+    // unusable, so every deferred wake promoted on its release re-dispatches
+    // onto the same workspace and fails the same way. See the promotion step.
+    const workspaceValidationFailedRelease =
+      !promotionOnly && isWorkspaceValidationFailedRun(run);
     // Fold 2c / D12: upstream first-strike for non-retryable preflight refusals. Computed
     // before the tx so the post-commit event gate below can read it.
     const nonRetryablePreflightFailure = isNonRetryablePreflightFailedRun(run);
@@ -32801,6 +32806,28 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         //
         // The D9 port replaces this with the module's rule; delete it in that change.
         if (noReplayDisposition) break;
+
+        // Hold the remaining deferred wakes after a workspace validation failure
+        // on a closed card, which a promotion would reopen onto the same broken
+        // workspace, and on an open card once its consecutive pre-adapter setup
+        // failures reached the bound. `break`, as above: the wakes stay deferred
+        // for the next release, after the workspace is repaired.
+        if (
+          workspaceValidationFailedRelease &&
+          (issue.status === "done" || issue.status === "cancelled" || preAdapterSetupLoopBounded)
+        ) {
+          logger.info(
+            {
+              runId: run.id,
+              issueId: issue.id,
+              issueStatus: issue.status,
+              preAdapterSetupFailureStreak,
+              deferredWakeupId: deferred.id,
+            },
+            "deferred wake promotion held after workspace validation failure",
+          );
+          break;
+        }
 
         if (deferred.agentId === issue.assigneeAgentId) {
           const holder = await findLiveIssueExecutionHolder(txDb, issue.companyId, issue.id);
