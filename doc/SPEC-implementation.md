@@ -419,7 +419,11 @@ as that reviewer's approval, so the stage it decides does not count as missing;
 every other done-guard refusal still applies. Only that reviewer's approval of
 that stage, which completes the workflow, may then close the card on the
 board-attached proof, through the status PATCH or the review-approval comment.
-It re-verifies the proof exactly as a board close does. The reviewer cannot
+It re-verifies the proof exactly as a board close does. The approval must also
+be bound to the exact merged head: the head its review round records (the head
+the decision row stores as `deliveredHeadSha`) must be a full 40-hex SHA equal
+to the verified pull request head. A missing, abbreviated or different head is
+refused at the attach, under the attach lock and at the close. The reviewer cannot
 attach or supply a proof. The executor, a non-final stage approval and every
 other agent close still refuse with `done_transition_missing_delivery`.
 

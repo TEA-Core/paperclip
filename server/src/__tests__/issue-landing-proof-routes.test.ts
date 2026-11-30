@@ -961,19 +961,31 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
     /**
      * The pending shape: one agent review stage, pending on a reviewer agent that
      * is not the executor, card reclassified record_only after delivery (landing
-     * debt), in review with the reviewer, the executor as return assignee.
+     * debt), in review with the reviewer, the executor as return assignee. The
+     * review round is bound to `roundHead` (default: PR #501's full merged head).
      */
-    async function seedPendingDebtCard(options: { secondStage?: "agent_review" } = {}) {
-      const card = await seedStuckCard({ participant: "agent", workflow: "pending", ...options });
+    async function seedPendingDebtCard(options: { secondStage?: "agent_review"; roundHead?: string | null } = {}) {
+      const { roundHead = HEAD_OF_MERGED, ...seedOptions } = options;
+      const card = await seedStuckCard({ participant: "agent", workflow: "pending", ...seedOptions });
       await reclassifyRecordOnly(card.issueId);
       expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, card.issueId));
       await db.update(issues).set({
         status: "in_review",
         assigneeAgentId: card.reviewerId,
-        executionState: { ...(row!.executionState as object), returnAssignee: { type: "agent", agentId: card.agentId, userId: null } },
+        executionState: {
+          ...(row!.executionState as object),
+          returnAssignee: { type: "agent", agentId: card.agentId, userId: null },
+          deliveredHeadSha: roundHead,
+        },
       }).where(eq(issues.id, card.issueId));
       return card;
+    }
+
+    async function setRoundHead(issueId: string, head: string | null) {
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      await db.update(issues).set({ executionState: { ...(row!.executionState as object), deliveredHeadSha: head } })
+        .where(eq(issues.id, issueId));
     }
 
     const TIER1 = `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip merge commit ${MERGE_ON_BASE}. Liveness unverified.`;
@@ -1004,6 +1016,37 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
         landingDebtDisposition: "discharged",
         landingProof: { head: MERGE_ON_BASE, source: "board_merged_pr", pullRequestNumber: 501, proofActivityId: proof!.id },
       });
+      const decisions = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, card.issueId));
+      expect(decisions.map((d) => [d.actorAgentId, d.outcome, d.deliveredHeadSha]))
+        .toEqual([[card.reviewerId, "approved", HEAD_OF_MERGED]]);
+    });
+
+    it.each([
+      ["no head", null],
+      ["a different head", OTHER_SHA],
+      ["an abbreviated merged head", HEAD_OF_MERGED.slice(0, 12)],
+    ])("refuses the reviewer's approval bound to %s instead of the exact merged head", async (_label, head) => {
+      const card = await seedPendingDebtCard();
+      expect((await attach(card.issueId, goodProof())).status).toBe(201);
+      await setRoundHead(card.issueId, head);
+      await actAsReviewer(card);
+      const refused = await approve(card.issueId);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.code).toBe("done_transition_missing_delivery");
+      expect(await statusOf(card.issueId)).toBe("in_review");
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
+    });
+
+    it.each([
+      ["no head", null],
+      ["a different head", OTHER_SHA],
+      ["an abbreviated merged head", HEAD_OF_MERGED.slice(0, 12)],
+    ])("refuses the attach while the pending review round is bound to %s", async (_label, head) => {
+      const card = await seedPendingDebtCard({ roundHead: head });
+      const refused = await attach(card.issueId, goodProof());
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.code).toBe("landing_proof_not_applicable");
+      expect(await proofRows(card.issueId)).toHaveLength(0);
     });
 
     it("closes on the reviewer's approval comment too", async () => {

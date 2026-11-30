@@ -11505,8 +11505,9 @@ registerCurrentRoute({
     "and which records no " +
     "`deliveryIdentity` (anything else is 409 `landing_proof_not_applicable`). A `record_only` card with no `deliveryIdentity` " +
     "whose workflow is pending only on its final agent review stage, with every other stage approved or skipped and a current " +
-    "participant that is an agent participant of that stage and not the card's executor, is also eligible; only that reviewer's " +
-    "approval of that stage then closes it on the proof. The proof is debt-only: it answers outstanding " +
+    "participant that is an agent participant of that stage and not the card's executor, is also eligible when its review round " +
+    "is bound to a full 40-hex head equal to the verified pull request head (a missing, abbreviated or different head is 409 " +
+    "`landing_proof_not_applicable`); only that reviewer's approval of that stage, bound to that exact head, then closes it on the proof. The proof is debt-only: it answers outstanding " +
     "repository landing debt and never overrides another done-guard refusal, such as an execution-workspace branch ahead of base " +
     "with no merged PR or a foreign branch. When the card owes no landing debt, or the done guard refuses the close for such another " +
     "reason, the call is 409 `landing_proof_cannot_close` before the submitted proof is verified and nothing is recorded. The body names one pull request in the card's " +

@@ -19,7 +19,7 @@ import {
   resolveIssueRepoContext,
   verifyMergedPullRequestOnBaseBranch,
 } from "./merge-arming.js";
-import { parseIssueExecutionState } from "./issue-execution-policy.js";
+import { executionDecisionBinding, parseIssueExecutionState } from "./issue-execution-policy.js";
 
 /**
  * SUP-25193 (option a): a board-attached landing proof.
@@ -589,25 +589,60 @@ export function pendingFinalAgentReview(issue: EligibilityIssue): PendingFinalAg
 }
 
 /**
- * True when this close is the {@link pendingFinalAgentReview} reviewer approving
- * that stage, and the approval completes the workflow. Only such a close accepts a
- * board-attached landing proof on a non-board door. `issue` is the stored row
- * before the transition; `nextExecutionState` is the state the transition writes.
+ * The head a decision on the card's current review round is bound to
+ * ({@link executionDecisionBinding}), when it is a full 40-hex sha, else null.
  */
-export function isPendingFinalAgentReviewApproval(
+function fullRoundHeadSha(issue: EligibilityIssue): string | null {
+  const head = normalizeSha(executionDecisionBinding(issue.executionState as Record<string, unknown> | null).deliveredHeadSha);
+  return head && /^[0-9a-f]{40}$/.test(head) ? head : null;
+}
+
+/**
+ * Whether the {@link pendingFinalAgentReview} approval is bound to the merged PR
+ * head: the head its review round records must be a full 40-hex sha equal to
+ * `mergedHeadSha`. A missing, abbreviated or different head is refused. With no
+ * `mergedHeadSha` yet, only a full recorded head is required. Returns null when
+ * bound, else the refusal reason.
+ */
+export function pendingFinalAgentReviewHeadRefusal(
+  issue: EligibilityIssue,
+  mergedHeadSha?: string,
+): string | null {
+  const head = fullRoundHeadSha(issue);
+  if (!head) {
+    return "the card's pending review round records no full 40-hex delivered head, so its reviewer's approval " +
+      "cannot be bound to the merged pull request head";
+  }
+  if (mergedHeadSha !== undefined && head !== normalizeSha(mergedHeadSha)) {
+    return `the card's pending review round is bound to head ${head.slice(0, 12)}, not the merged pull request head ` +
+      `${(normalizeSha(mergedHeadSha) ?? "").slice(0, 12)}`;
+  }
+  return null;
+}
+
+/**
+ * When this close is the {@link pendingFinalAgentReview} reviewer approving that
+ * stage, and the approval completes the workflow, returns the full head the
+ * approval is bound to, else null. Only such a close accepts a board-attached
+ * landing proof on a non-board door, and only a proof whose merged PR head is
+ * exactly that head. `issue` is the stored row before the transition;
+ * `nextExecutionState` is the state the transition writes.
+ */
+export function pendingFinalAgentReviewApprovalHead(
   issue: EligibilityIssue,
   approval: {
     actorAgentId: string | null;
     decision: { stageId: string; outcome: string } | null | undefined;
     nextExecutionState: unknown;
   },
-): boolean {
+): string | null {
   const pending = pendingFinalAgentReview(issue);
-  return !!pending &&
+  const approves = !!pending &&
     approval.actorAgentId === pending.reviewerAgentId &&
     approval.decision?.outcome === "approved" &&
     approval.decision.stageId === pending.stageId &&
     parseIssueExecutionState(approval.nextExecutionState)?.status === "completed";
+  return approves ? fullRoundHeadSha(issue) : null;
 }
 
 /**
@@ -638,7 +673,7 @@ export async function boardLandingProofIneligibility(
   }
   const state = parseIssueExecutionState(issue.executionState);
   if (state?.status !== "completed") {
-    if (pendingFinalAgentReview(issue)) return null;
+    if (pendingFinalAgentReview(issue)) return pendingFinalAgentReviewHeadRefusal(issue, mergedHeadSha);
     return "the card's execution workflow is not completed, and it is not a record_only card that waits only on " +
       "its final review stage by an agent reviewer other than the card's executor";
   }

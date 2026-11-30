@@ -8582,10 +8582,12 @@ export async function evaluateDoneTransitionGuard(
   landingDebtOwed = false,
   // SUP-25193: only a board close may present a board-attached merged-PR landing
   // proof, plus the final approval by the independent agent reviewer of a card
-  // waiting only on that review (pendingFinalAgentReview). Every other door
-  // (other agent closes, the landing backstop) leaves it off, so no other agent
-  // close path accepts more evidence than it did before.
-  options: { acceptBoardLandingProof?: boolean } = {},
+  // waiting only on that review (pendingFinalAgentReview). That approval passes
+  // the full head it is bound to as `boardLandingProofHeadSha`, and only a proof
+  // whose merged PR head is exactly that head counts. Every other door (other
+  // agent closes, the landing backstop) leaves it off, so no other agent close
+  // path accepts more evidence than it did before.
+  options: { acceptBoardLandingProof?: boolean; boardLandingProofHeadSha?: string } = {},
 ): Promise<DoneTransitionGuardResult> {
   const observer: { census?: DoneTransitionCensus; landingContext?: IssueRepoContext } = {};
   const result = await evaluateDoneTransitionGuardCore(
@@ -8604,7 +8606,11 @@ export async function evaluateDoneTransitionGuard(
     if (attached) {
       const fields = await loadTier1RepoFields(db, issue);
       const verified = await verifyBoardLandingProof(db, { id: issue.id, companyId: issue.companyId, ...fields }, attached.evidence);
-      if (verified.ok) {
+      if (verified.ok && options.boardLandingProofHeadSha !== undefined &&
+        verified.proof.headSha.toLowerCase() !== options.boardLandingProofHeadSha) {
+        boardProofRefusal = `The board-attached landing proof's merged pull request head ${verified.proof.headSha.slice(0, 12)} ` +
+          `is not the head ${options.boardLandingProofHeadSha.slice(0, 12)} this review approval is bound to.`;
+      } else if (verified.ok) {
         return {
           ...result,
           landingVerified: true,
@@ -8620,8 +8626,9 @@ export async function evaluateDoneTransitionGuard(
           reason: `${result.reason}; landing verified by the board-attached merged PR ` +
             `${verified.proof.owner}/${verified.proof.repo}#${verified.proof.pullRequestNumber}`,
         };
+      } else {
+        boardProofRefusal = `The board-attached landing proof failed re-verification (${verified.code}: ${verified.reason}).`;
       }
-      boardProofRefusal = `The board-attached landing proof failed re-verification (${verified.code}: ${verified.reason}).`;
     }
   }
   if (landingDebtOwed && result.allowed && !result.landingVerified) {

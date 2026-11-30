@@ -59,9 +59,9 @@ import {
   BOARD_LANDING_PROOF_ACTION,
   BOARD_LANDING_PROOF_WORK_PRODUCT_SOURCE,
   boardLandingProofIneligibility,
-  isPendingFinalAgentReviewApproval,
   loadAttachedBoardLandingProof,
   pendingFinalAgentReview,
+  pendingFinalAgentReviewApprovalHead,
   verifyBoardLandingProof,
 } from "../services/board-landing-proof.js";
 import {
@@ -5877,10 +5877,12 @@ export function issueRoutes(
     storedDeliveryRequirement?: IssueDeliveryRequirement | null;
     // SUP-25193: set only by a door whose close is the independent agent
     // reviewer's approval of the final pending review stage of a record_only card
-    // (isPendingFinalAgentReviewApproval). That close, like a board close, may
-    // present the board-attached merged-PR landing proof, re-verified here and
-    // again under the issue lock. The reviewer cannot attach a proof itself.
-    pendingFinalAgentReviewApproval?: boolean;
+    // (pendingFinalAgentReviewApprovalHead): the full head that approval is bound
+    // to. That close, like a board close, may present the board-attached
+    // merged-PR landing proof, re-verified here and again under the issue lock,
+    // but only when the proof's merged PR head is exactly this head. The
+    // reviewer cannot attach a proof itself.
+    pendingFinalAgentReviewApprovalHead?: string | null;
   }): Promise<DoneTransitionGuardOutcome> {
     const {
       issue,
@@ -5905,7 +5907,11 @@ export function issueRoutes(
       debt.owed,
       // SUP-25193: a board-attached landing proof counts only on a board close,
       // or on the independent reviewer's final approval of a card waiting on it.
-      { acceptBoardLandingProof: boardActor || input.pendingFinalAgentReviewApproval === true },
+      boardActor
+        ? { acceptBoardLandingProof: true }
+        : input.pendingFinalAgentReviewApprovalHead
+          ? { acceptBoardLandingProof: true, boardLandingProofHeadSha: input.pendingFinalAgentReviewApprovalHead }
+          : {},
     );
     // `locked` is the row the terminal write just returned: that UPDATE holds the
     // issue row lock until commit, so the debt rows read here are serialized.
@@ -22160,15 +22166,16 @@ export function issueRoutes(
         noRepositoryLandingCloser: closingActor,
         zeroDeltaRecheckedAtWrite: true,
         storedDeliveryRequirement: existing.deliveryRequirement,
-        pendingFinalAgentReviewApproval:
+        pendingFinalAgentReviewApprovalHead:
           req.actor.type === "agent" &&
           !requestRewritesPolicy &&
-          effectiveDeliveryRequirement === existing.deliveryRequirement &&
-          isPendingFinalAgentReviewApproval(existing, {
-            actorAgentId: actor.agentId ?? null,
-            decision: transition.decision,
-            nextExecutionState: transition.patch.executionState,
-          }),
+          effectiveDeliveryRequirement === existing.deliveryRequirement
+            ? pendingFinalAgentReviewApprovalHead(existing, {
+              actorAgentId: actor.agentId ?? null,
+              decision: transition.decision,
+              nextExecutionState: transition.patch.executionState,
+            })
+            : null,
       });
       if (!outcome.ok) {
         res.status(outcome.status).json(outcome.body);
@@ -28278,13 +28285,14 @@ export function issueRoutes(
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
-          pendingFinalAgentReviewApproval:
-            req.actor.type === "agent" &&
-            isPendingFinalAgentReviewApproval(currentIssue, {
-              actorAgentId: actor.agentId ?? null,
-              decision: transition.decision,
-              nextExecutionState: transition.patch.executionState,
-            }),
+          pendingFinalAgentReviewApprovalHead:
+            req.actor.type === "agent"
+              ? pendingFinalAgentReviewApprovalHead(currentIssue, {
+                actorAgentId: actor.agentId ?? null,
+                decision: transition.decision,
+                nextExecutionState: transition.patch.executionState,
+              })
+              : null,
         });
         if (!outcome.ok) {
           res.status(outcome.status).json(outcome.body);
