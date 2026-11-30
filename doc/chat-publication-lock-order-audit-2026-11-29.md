@@ -124,9 +124,20 @@ the weaker mode did not help: the stop held the conversation and waited for
 the issue, the writer held the issue and waited for the conversation. F3 now
 calls `lockPublicationScope` with no conversation and reads the conversation
 without a lock. After it locks the issue it reads the conversation again
-with the same filters (state `active` or `waiting`, the session generation);
-if the row no longer matches it settles
+with the same filters (state `active` or `waiting`, the session generation)
+and locks it `FOR SHARE`; if the row no longer matches it settles
 `slack_session_stop_no_longer_authorized`.
+
+The `FOR SHARE` lock closes a stale-read window. `processMessage` sets a
+conversation to `completed` with one autocommit `UPDATE` (class AC) when the
+task is done or cancelled; it takes no endpoint or issue lock. Without a
+conversation lock, that close could commit after the stop's re-read, and the
+stop then cancelled the target and staged its terminal reply from the stale
+read. `FOR SHARE` conflicts with every `UPDATE` of the row, so the close
+waits for the stop to commit. `FOR KEY SHARE` does not: it is compatible
+with an `UPDATE` that changes no key column. The lock comes after the issue,
+the same order as the class IC writers, and it does not block foreign-key
+KEY SHARE inserts.
 
 Tests in `server/src/__tests__/chat-channels.integration.test.ts` force each
 interleave on embedded Postgres. With a writer that holds the task row and
@@ -140,6 +151,10 @@ holds its task and resumes the waiting conversation" (through
 `resumeSlackConversation`; the stop proceeds) and "... closes the waiting
 conversation" (the stop settles as no longer authorized). Both failed with
 `deadlock detected` while F3 locked the conversation before the issue.
+"makes a direct conversation close wait for a Slack session stop that
+authorized against it" pauses a stop to a queued wake after its re-read and
+runs the `completed` update. It failed while the re-read took no lock: the
+close committed before the stop staged its terminal reply.
 
 ### F4: email delivery (not established)
 

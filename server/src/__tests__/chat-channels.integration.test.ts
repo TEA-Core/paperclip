@@ -74394,7 +74394,14 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       })
       .where(eq(chatActions.id, stopAction!.id));
 
-    return { cancelRun, conversation, runId, service, stopActionId: stopAction!.id };
+    return {
+      assignedAgentId: fixture.assignedAgentId,
+      cancelRun,
+      conversation,
+      runId,
+      service,
+      stopActionId: stopAction!.id,
+    };
   }
 
   it("stops a Slack session run while a writer holds its task and queues a reply", async () => {
@@ -74530,4 +74537,130 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       }
     },
   );
+
+  it("makes a direct conversation close wait for a Slack session stop that authorized against it", async () => {
+    const { assignedAgentId, cancelRun, conversation, service, stopActionId } =
+      await retryableSlackSessionStop();
+    // Retarget the stop to a queued wake, so it stages a terminal reply.
+    await db
+      .update(issues)
+      .set({ executionRunId: null, updatedAt: new Date() })
+      .where(eq(issues.id, conversation.issueId));
+    const [wake] = await db
+      .insert(agentWakeupRequests)
+      .values({
+        companyId: conversation.companyId,
+        agentId: assignedAgentId,
+        source: "assignment",
+        status: "queued",
+        payload: { issueId: conversation.issueId },
+        requestedAt: new Date(Date.now() - 60_000),
+      })
+      .returning();
+    const [stopAction] = await db
+      .select({ payload: chatActions.payload })
+      .from(chatActions)
+      .where(eq(chatActions.id, stopActionId));
+    await db
+      .update(chatActions)
+      .set({
+        payload: {
+          ...(stopAction!.payload as Record<string, unknown>),
+          target: { id: wake!.id, kind: "wakeup" },
+        },
+      })
+      .where(eq(chatActions.id, stopActionId));
+    const replyKey = `control:stop:${stopActionId}`;
+    const held = settable<number>();
+    const release = settable<void>();
+    // Holds the wake row, so the stop pauses after its authorization reads.
+    const wakeHolder = db.transaction(async (tx) => {
+      const pid = await backendPidOf(tx);
+      await tx
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, wake!.id))
+        .for("update");
+      held.resolve(pid);
+      await release.promise;
+    });
+    let closing: Promise<void> | undefined;
+    try {
+      const holderPid = await held.promise;
+      const stopping = service.processPendingSlackSessionStops(
+        25,
+        stopActionId,
+      );
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(holderPid)).toBe(true),
+      );
+      // The direct close in `processMessage` takes no task or endpoint lock.
+      const closerPid = settable<number>();
+      let closeCommitted = false;
+      closing = db
+        .transaction(async (tx) => {
+          closerPid.resolve(await backendPidOf(tx));
+          await tx
+            .update(chatConversations)
+            .set({ state: "completed", updatedAt: new Date() })
+            .where(eq(chatConversations.id, conversation.id));
+        })
+        .then(() => {
+          closeCommitted = true;
+        });
+      const pid = await closerPid.promise;
+      await waitFor(async () => {
+        expect(closeCommitted).toBe(false);
+        const [state] = (await db.execute(
+          sql`select cardinality(pg_blocking_pids(${pid})) > 0 as waiting`,
+        )) as unknown as Array<{ waiting: boolean }>;
+        expect(state!.waiting).toBe(true);
+      });
+      release.resolve();
+      await wakeHolder;
+      await expect(stopping).resolves.toBe(1);
+      await closing;
+
+      expect(cancelRun).toHaveBeenCalledTimes(1);
+      await expect(
+        db
+          .select({ status: agentWakeupRequests.status })
+          .from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.id, wake!.id)),
+      ).resolves.toEqual([{ status: "cancelled" }]);
+      await expect(
+        db
+          .select({ status: chatActions.status, result: chatActions.result })
+          .from(chatActions)
+          .where(eq(chatActions.id, stopActionId)),
+      ).resolves.toEqual([
+        {
+          status: "processed",
+          result: {
+            attempts: 2,
+            code: "slack_session_stop_cancelled",
+            retryable: false,
+          },
+        },
+      ]);
+      await expect(
+        db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, replyKey)),
+      ).resolves.toHaveLength(1);
+      await expect(
+        db
+          .select({ state: chatConversations.state })
+          .from(chatConversations)
+          .where(eq(chatConversations.id, conversation.id)),
+      ).resolves.toEqual([{ state: "completed" }]);
+    } finally {
+      release.resolve();
+      await wakeHolder.catch(() => undefined);
+      await closing?.catch(() => undefined);
+      await cancelQueuedReply(replyKey);
+      await service.shutdown();
+    }
+  });
 });
