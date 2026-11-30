@@ -4632,7 +4632,7 @@ async function certifyNoPrDeliveryBranchHead(
   if (identity.binding) return null;
   if (identity.branch === null || identity.repo === null) return null;
   if (!identity.branchIsOwn) return null;
-  const headSha = await fetchBranchHeadShaAcrossCandidates(
+  const { headSha } = await fetchBranchHeadShaAcrossCandidates(
     db,
     companyId,
     identity.repo.owner,
@@ -4662,26 +4662,26 @@ async function fetchBranchHeadShaAcrossCandidates(
   owner: string,
   repo: string,
   branch: string,
-): Promise<string | null> {
+): Promise<{ headSha: string | null; status: number | null }> {
   const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
-  if (candidates.length === 0) return null;
   for (let i = 0; i < candidates.length; i++) {
     const result = await fetchBranchHeadSha(candidates[i]!.token, owner, repo, branch);
-    if (result.ok) return result.headSha;
+    if (result.ok) return { headSha: result.headSha, status: result.status };
     if ((result.status === 401 || result.status === 403) && i < candidates.length - 1) continue;
-    return null;
+    return { headSha: null, status: result.status };
   }
-  return null;
+  return { headSha: null, status: null };
 }
 
 /**
  * SUP-24233: the head a `done` closes: the live head of the card's delivery
  * branch, the execution workspace branch on the card's github.com project
- * repository, read across the resolvable token candidates. When that ref
- * cannot be read (a merged PR's head branch is usually deleted), it is the
- * full head SHA of the most recently merged pull request from that branch
- * into the same repository. Null when the card records no such branch or
- * repository, or neither head can be read; the caller fails closed on null.
+ * repository, read across the resolvable token candidates. When GitHub
+ * answers that the ref is absent (404: a merged PR's head branch is usually
+ * deleted), it is the full head SHA of the most recently merged pull request
+ * from that branch into the same repository. Null when the card records no such branch or
+ * repository, the ref read fails in any other way, or no merged pull request
+ * head can be read; the caller fails closed on null.
  */
 export async function readCardDeliveryBranchHeadSha(
   db: Db,
@@ -4691,8 +4691,9 @@ export async function readCardDeliveryBranchHeadSha(
     const ctx = await resolveIssueRepoContext(db, issue);
     const repo = ctx?.repoUrl ? parseRepoUrl(ctx.repoUrl) : null;
     if (!ctx?.branch || !repo || repo.hostname.toLowerCase() !== "github.com") return null;
-    return (await fetchBranchHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch))
-      ?? (await fetchMergedBranchPullRequestHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch));
+    const branchHead = await fetchBranchHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch);
+    if (branchHead.headSha !== null || branchHead.status !== 404) return branchHead.headSha;
+    return await fetchMergedBranchPullRequestHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch);
   } catch {
     return null;
   }

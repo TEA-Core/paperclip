@@ -3349,11 +3349,12 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     // a test says otherwise; it is also the head the Tier 2 declaration names.
     const DELIVERY_HEAD = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
 
-    /** Answer the delivery-branch ref read (`/git/ref/heads/<branch>`) with `head`; null answers 404. */
-    function serveDeliveryBranchHead(head: string | null) {
+    /** Answer the delivery-branch ref read (`/git/ref/heads/<branch>`) with `head`; null answers 404, a number answers that failure status. */
+    function serveDeliveryBranchHead(head: string | number | null) {
       const answer = mockGhFetch.getMockImplementation();
       mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
         if (url.includes("/git/ref/heads/")) {
+          if (typeof head === "number") return new Response(JSON.stringify({ message: "unavailable" }), { status: head });
           return head
             ? new Response(JSON.stringify({ object: { sha: head } }), { status: 200 })
             : new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
@@ -3576,7 +3577,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     async function closeReopenAndCloseAgain(
       card: { companyId: string; implementerAgentId: string; issueId: string; identifier: string },
       { branchHead = DELIVERY_HEAD, approvalHead, mergedPullRequestHead }: {
-        branchHead?: string | null;
+        branchHead?: string | number | null;
         approvalHead?: string | null;
         mergedPullRequestHead?: string;
       } = {},
@@ -3730,6 +3731,20 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
       await expectHeadMismatchRefusal(card, res, {
         closingHeadSha: LATER_HEAD,
+        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
+      });
+    });
+
+    it.each([
+      ["a refused credential", 403],
+      ["a transient server error", 503],
+    ])("PATCH: a done after a reopen is refused, never closed on a merged pull request head, when the branch read fails with %s (SUP-24233)", async (_label, status) => {
+      const card = await seedBoardApprovedCard(status === 403 ? "S24233Z" : "S24233V");
+
+      const res = await closeReopenAndCloseAgain(card, { branchHead: status, mergedPullRequestHead: DELIVERY_HEAD });
+
+      await expectHeadMismatchRefusal(card, res, {
+        closingHeadSha: null,
         unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
       });
     });
