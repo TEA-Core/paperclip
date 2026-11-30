@@ -3903,6 +3903,11 @@ const finalDeliveryLiveSchema = z.object({
  * the same verification. Every other resolution path (approval publication, merge arming, reconciliation) stays
  * open-PR-only.
  *
+ * SUP-24825: a merged carrier whose PR URL names a repository other than the
+ * card's project repository is a citation, not this card's delivery (ADR-091
+ * D5), so the original no-pr verdict stands and that PR gets no live check.
+ * The comparison uses the PR's URL repository, never its head repository.
+ *
  * SUP-25478: when the mention fallback finds no merged carrier, a card whose
  * pull_request work products are all MERGED and whose primary passes the live
  * board landing proof returns the no-pr refusal tagged
@@ -3927,6 +3932,11 @@ export async function preflightFinalDelivery(
   if (resolved.reason.startsWith("no-pr:")) {
     const carrier = await resolveSingleMergedMentionCarrier(db, companyId, issueId);
     if (carrier.kind === "resolved") {
+      const { repo } = await resolveDeliveryIdentity(db, companyId, issueId);
+      if (repo && (repo.owner.toLowerCase() !== carrier.pr.owner.toLowerCase() ||
+          repo.repo.toLowerCase() !== carrier.pr.repo.toLowerCase())) {
+        return resolved;
+      }
       const verified = await verifyLiveFinalDeliveryHead(db, companyId, issueId, carrier);
       if (verified.kind === "unresolvable" && verified.reason === NOT_DELIVERED_LIVE_REASON) {
         return mergedFirstOverNotDelivered(db, companyId, issueId, resolved, verified, carrier.pr);

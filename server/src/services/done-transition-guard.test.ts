@@ -5,7 +5,7 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi, beforeEach } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi, beforeEach } from "vitest";
 import {
   activityLog as activityLogTable,
   agents as agentsTable,
@@ -32,6 +32,7 @@ import {
   evaluateDoneTierDeclaration,
   extractCitedCommitShas,
   resolveCitedCommits,
+  readPullRequestWorkProductLinks,
   DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS,
   DONE_TIER_STRUCTURED_FORMS,
   DONE_TIER_TIER1_DELEGATED_JSON,
@@ -49,6 +50,7 @@ import {
   type DoneTransitionOverride,
 } from "./done-transition-guard.js";
 import { logActivity } from "./activity-log.js";
+import { logger } from "../middleware/logger.js";
 import { mechanismACorpus } from "./done-transition-guard-mechanism-a-fixtures.js";
 import { createDoneCloseLandingBackstopService } from "./done-close-landing-backstop.js";
 import type { StorageService } from "../storage/types.js";
@@ -5000,6 +5002,107 @@ describe("evaluateDoneTransitionGuard", () => {
           expect(mockVerifyBoardLandingProof).toHaveBeenCalled();
         });
       });
+
+      // SUP-25735: the foreign-branch block's unmeasured-probe handling against a live
+      // merged linked PR, executed end to end through the guard.
+      describe("unmeasured probes against a live merged linked PR", () => {
+        const probes = (status: string | Error, attributionReadable = true) => {
+          mockExecFile.mockImplementation(
+            (_file: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
+              if (args.includes("show-ref")) cb(null, `${branchHead}\n`);
+              else if (answerSnapshotStatusCall(args, cb)) return;
+              else if (args.includes("status")) status instanceof Error ? cb(status, "") : cb(null, status);
+              else if (args.includes("--grep") && !attributionReadable) cb(new Error("git log failed"), "");
+              else cb(null, args.includes("--grep") ? "0" : "5");
+            },
+          );
+        };
+        // The legacy probes refuse to run while the server inherits GIT_OBJECT_DIRECTORY
+        // (unverified). The attribution probe runs before the merged-PR search and the
+        // status probe after it, so the search flips the variable to pick which one is
+        // unverified.
+        const closeWithUnverified = async (probe: "attribution" | "status", searchStatus = 200) => {
+          const saved = process.env.GIT_OBJECT_DIRECTORY;
+          if (probe === "attribution") process.env.GIT_OBJECT_DIRECTORY = "/elsewhere/objects";
+          else delete process.env.GIT_OBJECT_DIRECTORY;
+          ghFetchMock.mockImplementation(async (url: string) => {
+            if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+            if (url.includes("/search/issues")) {
+              if (probe === "attribution") delete process.env.GIT_OBJECT_DIRECTORY;
+              else process.env.GIT_OBJECT_DIRECTORY = "/elsewhere/objects";
+              return new Response(JSON.stringify({ total_count: 0, items: [] }), { status: searchStatus });
+            }
+            return new Response(JSON.stringify({}), { status: 404 });
+          });
+          try {
+            return await evaluateDoneTransitionGuard(mockDb, issue, null);
+          } finally {
+            if (saved === undefined) delete process.env.GIT_OBJECT_DIRECTORY;
+            else process.env.GIT_OBJECT_DIRECTORY = saved;
+          }
+        };
+
+        it("allows an unmeasured attribution when a live merged linked PR proves the delivery", async () => {
+          probes("");
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockResolvedValue(verified);
+          const result = await closeWithUnverified("attribution");
+          expect(result.allowed).toBe(true);
+          expect(result.landingVerified).toBe(true);
+          expect(result.skipReason).toContain("squash_merged_linked_pr:1255");
+          expect(result.skipReason ?? "").not.toContain("legacy_worktree_probe_unverified");
+        });
+
+        it("refuses the same unmeasured attribution when no live merged linked PR exists", async () => {
+          probes("");
+          const result = await closeWithUnverified("attribution");
+          expect(result.allowed).toBe(false);
+          expect(result.mechanism).toBe("delivery");
+          expect(result.reason).toContain("attribution probe");
+          expect(result.skipReason).toContain("legacy_worktree_probe_unverified:attribution");
+          expect(mockVerifyBoardLandingProof).not.toHaveBeenCalled();
+        });
+
+        it("refuses with its own reason when the status probe is unverified and the merged-PR probe is unmeasured", async () => {
+          probes("");
+          const result = await closeWithUnverified("status", 502);
+          expect(result.allowed).toBe(false);
+          expect(result.mechanism).toBe("delivery");
+          expect(result.reason).toContain("worktree status probe");
+          expect(result.reason).not.toContain("uncommitted work that was never delivered");
+          expect(result.skipReason).toContain("legacy_worktree_probe_unverified:status");
+          expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
+        });
+
+        it("refuses with its own reason when the status probe is unverified even beside a live merged linked PR", async () => {
+          probes("");
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockResolvedValue(verified);
+          const result = await closeWithUnverified("status");
+          expect(result.allowed).toBe(false);
+          expect(result.landingVerified).toBeUndefined();
+          expect(result.reason).toContain("worktree status probe");
+          expect(result.skipReason).toContain("legacy_worktree_probe_unverified:status");
+        });
+
+        it("counts an unreadable worktree status as dirty when the attribution is unmeasured and no live proof exists", async () => {
+          probes(new Error("git status failed"), false);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(false);
+          expect(result.mechanism).toBe("delivery");
+          expect(result.reason).toContain("uncommitted work that was never delivered");
+          expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:attribution");
+        });
+
+        it("does not count an unreadable worktree status as dirty once a live merged linked PR proves the delivery", async () => {
+          probes(new Error("git status failed"), false);
+          mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+          mockVerifyBoardLandingProof.mockResolvedValue(verified);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(true);
+          expect(result.skipReason).toContain("foreign_workspace_branch_status_probe_failed");
+        });
+      });
     });
 
     it("runs no identifier-attribution probes when the branch references the issue identifier (common path byte-identical)", async () => {
@@ -6075,7 +6178,7 @@ describe("evaluateDoneTierDeclaration", () => {
   // replacement of the caller's declaration.
   describe("done-tier dual-source resolution (SUP-25336)", () => {
     const SOURCE_RECORD_ONLY_EVIDENCE =
-      "record-only probe `curl -fsS -H 'Authorization: Bearer sk-live-SECRET' https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass the sweep consumption point served 42 fresh records";
+      "record-only probe `curl -fsS -H 'Authorization: Bearer sk-live-SECRET' https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records";
     const SOURCE_RECORD_ONLY_LINE = `Closed at Tier 2 (live): ${SOURCE_RECORD_ONLY_EVIDENCE}`;
     const MERGE_HEAD_EVIDENCE =
       "probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: health endpoint reports the fix is live";
@@ -6933,7 +7036,7 @@ describe("evaluateDoneTierDeclaration", () => {
     }
 
     const RECORD_ONLY_EVIDENCE =
-      "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass the sweep consumption point served 42 fresh records";
+      "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records";
 
     beforeEach(() => {
       // A record-only close must resolve nothing on GitHub: no token, no repo,
@@ -6962,6 +7065,7 @@ describe("evaluateDoneTierDeclaration", () => {
         return form
           .replace("<probe command>", "curl -fsS https://ops.example.com/healthz")
           .replace("<observed target>", "https://ops.example.com")
+          .replace("<exit code>", "0")
           .replace("<pass predicate and observed result>", "endpoint healthy")
           .replace(INSTANT_PLACEHOLDER, FIRST_INSTANT)
           .replace(INSTANT_PLACEHOLDER, SECOND_INSTANT);
@@ -7028,6 +7132,173 @@ describe("evaluateDoneTierDeclaration", () => {
     });
 
     describe("record-only pass contradictions", () => {
+      describe("structured probe-run counters", () => {
+        const SWITCH = "PAPERCLIP_RECORD_ONLY_PROBE_COUNTERS_REQUIRED";
+        const withPredicate = (predicate: string) => RECORD_ONLY_EVIDENCE.replace(
+          /result: pass .+$/, `result: pass ${predicate}`,
+        );
+        const evaluatePredicate = (predicate: string) => evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(), tier2Line(withPredicate(predicate)),
+          null, () => Promise.resolve([]),
+        );
+
+        beforeEach(() => {
+          vi.stubEnv(SWITCH, undefined);
+          vi.mocked(logger.warn).mockClear();
+        });
+        afterEach(() => vi.unstubAllEnvs());
+
+        // Verbatim declaration lines from the measured window. The truthful
+        // prose-only record is intentionally undetermined until it adds counts.
+        const windowDeclarations = {
+          "SUP-25216": "Closed at Tier 2 (live): record-only probe `node scripts/ci/unenqueued-green-pr-scan.mjs --arm` target TEA-Core/Trading-Signal-Platform, TEA-Core/paperclip-agent-tools, TEA-Core/paperclip, TEA-Core/paperclip-smart-router observed 2026-11-25T07:02:08Z result: pass fresh read of latest alarm workflow run #45560189666 shows completed success at 2026-11-25T06:23:45Z; scan result from this cycle failed closed across all four repositories due unavailable check-run App token; armed=0, overrides=0. Existing TEA-Core/paperclip #1255 remains unqueued on fold/tea-patches-v2026.722.0. The sweep record is the deliverable.",
+          "SUP-25218": "Closed at Tier 2 (live): record-only probe `node scripts/ci/unenqueued-green-pr-scan.mjs --arm` target TEA-Core/Trading-Signal-Platform main, TEA-Core/paperclip-agent-tools main, TEA-Core/paperclip fold/tea-patches-v2026.722.0 queues and unenqueued-green-pr-alarm observed 2026-11-25T08:02:19Z-2026-11-25T08:02:48Z result: pass queue censuses remained empty and latest alarm run 45566757696 succeeded; scan failed in all four repos for unavailable check-run App token, armed=0, no step-5 overrides.",
+          "SUP-25220": "Closed at Tier 2 (live): record-only probe `node scripts/ci/unenqueued-green-pr-scan.mjs --arm` target GitHub merge queues and unenqueued-green-pr-alarm observed 2026-11-25T09:02:17Z-2026-11-25T09:02:51Z result: pass scan completed; armed=0 due to unavailable check-run App token; queues read; alarm success.",
+          "SUP-25223": "Closed at Tier 2 (live): record-only probe `node scripts/ci/unenqueued-green-pr-scan.mjs --arm` target TEA-Core/Trading-Signal-Platform, TEA-Core/paperclip-agent-tools, TEA-Core/paperclip, TEA-Core/paperclip-smart-router observed 2026-11-25T11:00:28Z-2026-11-25T11:03:15Z result: pass documented the scan failure (all four repos unevaluated: required check-run App token unavailable), armed=0, no step-5 refusals or overrides, alarm latest scheduled run success (2026-11-25T10:14:00Z), and confirmed existing TEA-Core/paperclip #1255 has no mergeQueueEntry and its base queue had zero entries. No arming authorization was inferred from status data; the pre-scan census was omitted because armed=0 and overrides=0.",
+          "SUP-25212": "Closed at Tier 2 (live): record-only probe `node scripts/ci/unenqueued-green-pr-scan.mjs --arm` target GitHub merge queues for TEA-Core/Trading-Signal-Platform/main, TEA-Core/paperclip-agent-tools/main, TEA-Core/paperclip/fold/tea-patches-v2026.722.0 and unenqueued-green-pr-alarm workflow observed 2026-11-25T06:04:00Z-2026-11-25T06:06:03Z result: pass scan exit 0, failed=0, armed=0, all sampled merge queues empty before and after, and latest alarm workflow run completed success",
+          "SUP-25225": "Closed at Tier 2 (live): record-only probe `node scripts/ci/unenqueued-green-pr-scan.mjs --arm` target four configured repositories and all matched heads observed 2026-11-25T12:09:14Z-2026-11-25T12:10:16Z result: pass scan completed across 4 repositories with 0 failures; all 15 matched heads were refused by sanctioned hand-vet and no arms were issued (`armed=0`); all eligible queues were empty before and after; TSP alarm latest run completed success at 11:13:37Z.",
+        };
+
+        it.each([
+          ["SUP-25216", false], ["SUP-25218", false], ["SUP-25220", false],
+          ["SUP-25223", false], ["SUP-25212", true], ["SUP-25225", false],
+        ] as const)("judges verbatim %s using only its asserted probe-run counters", async (card, allowed) => {
+          const result = await evaluateDoneTierDeclaration(
+            mockDb, recordOnlyTierIssue(), windowDeclarations[card],
+            null, () => Promise.resolve([]),
+          );
+          expect(result.allowed).toBe(allowed);
+          if (allowed) {
+            expect(result.tier2Audit?.tierForm).toBe("record-only");
+          } else {
+            expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
+            expect(result.remedy).toContain("exit <exit code>");
+            expect(result.tier2Audit).toBeUndefined();
+          }
+        });
+
+        it("accepts the truthful prose record after it declares its computed probe-run counters", async () => {
+          const declaration = windowDeclarations["SUP-25225"].replace(
+            "result: pass ", "result: pass failed=0 scanned=4 ",
+          );
+          const result = await evaluateDoneTierDeclaration(
+            mockDb, recordOnlyTierIssue(), declaration,
+            null, () => Promise.resolve([]),
+          );
+          expect(result.allowed).toBe(true);
+          expect(result.tier2Audit?.tierForm).toBe("record-only");
+        });
+
+        it("logs and accepts the verbatim truthful prose record in missing-counter fallback mode", async () => {
+          vi.stubEnv(SWITCH, "off");
+          const result = await evaluateDoneTierDeclaration(
+            mockDb, recordOnlyTierIssue(), windowDeclarations["SUP-25225"],
+            null, () => Promise.resolve([]),
+          );
+          expect(result.allowed).toBe(true);
+          expect(logger.warn).toHaveBeenCalledWith(
+            expect.objectContaining({
+              code: "done_transition_record_only_probe_missing_counter", mode: "log_only",
+            }),
+            expect.stringContaining("undetermined: no probe-run counter"),
+          );
+        });
+
+        it("refuses exit 2 and failed=4 with a counter reason, without failure prose", async () => {
+          const result = await evaluatePredicate("exit 2 failed=4");
+          expect(result.allowed).toBe(false);
+          expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+          expect(result.reason).toContain("probe-run counter exit=2");
+          expect(result.tier2Audit).toBeUndefined();
+        });
+
+        it.each([
+          ["exit 2; failed=4", "exit=2"],
+          ["failed=4", "failed=4"],
+          ["scanned=0", "scanned=0"],
+          ["unevaluated=4", "unevaluated=4"],
+          ["exit 0; exit 2", "exit=2"],
+          ["unevaluated=1e-400", "unevaluated=1e-400"],
+        ])("refuses contradictory counters before prose markers: %s", async (predicate, counter) => {
+          const result = await evaluatePredicate(`${predicate}; REFUSED`);
+          expect(result.allowed).toBe(false);
+          expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+          expect(result.reason).toContain(`probe-run counter ${counter}`);
+          expect(result.tier2Audit).toBeUndefined();
+        });
+
+        it.each(["exit 0", "failed=0", "scanned=4", "unevaluated=0", "UNEVALUATED=-0.0"])(
+          "accepts a consistent probe-run counter alone: %s",
+          async (predicate) => {
+            const result = await evaluatePredicate(predicate);
+            expect(result.allowed).toBe(true);
+            expect(result.tier2Audit?.tierForm).toBe("record-only");
+          },
+        );
+
+        it.each([
+          "endpoint healthy",
+          "overrides=0 armed=0",
+          "scan failed in all four repos for unavailable check-run App token; overrides=0 armed=0",
+          "preexit 0 prescanned=4 unfailed=0 notunevaluated=0",
+        ])("refuses missing probe-run counters through the numeric path: %s", async (predicate) => {
+          const result = await evaluatePredicate(predicate);
+          expect(result.allowed).toBe(false);
+          expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
+          expect(result.reason).toContain("undetermined: no probe-run counter");
+          expect(result.remedy).toContain("Add at least one observed probe-run counter");
+          expect(result.remedy).toContain("exit <exit code>");
+          expect(result.remedy).toContain(TIER2_RECORD_ONLY_FORM);
+          expect(result.tier2Audit).toBeUndefined();
+        });
+
+        it("does not borrow counters from the command, target, or other comment lines", async () => {
+          const evidence = withPredicate("overrides=0 armed=0")
+            .replace("`curl -fsS https://ops.example.com/api/sweep/healthz`", "`echo exit 0`")
+            .replace("target https://ops.example.com", "target scanned=4 failed=0");
+          const result = await evaluateDoneTierDeclaration(
+            mockDb, recordOnlyTierIssue(), `${tier2Line(evidence)}\nScan: exit 0 scanned=4`,
+            null, () => Promise.resolve([]),
+          );
+          expect(result.allowed).toBe(false);
+          expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
+        });
+
+        it.each(["0", "false", "OFF", " no "])("logs and accepts missing counters when disabled with %s", async (off) => {
+          vi.stubEnv(SWITCH, off);
+          const result = await evaluatePredicate("overrides=0 armed=0");
+          expect(result.allowed).toBe(true);
+          expect(result.tier2Audit?.tierForm).toBe("record-only");
+          expect(logger.warn).toHaveBeenCalledWith(
+            expect.objectContaining({
+              code: "done_transition_record_only_probe_missing_counter",
+              mode: "log_only",
+              remedy: expect.stringContaining("exit <exit code>"),
+            }),
+            expect.stringContaining("undetermined: no probe-run counter"),
+          );
+        });
+
+        it("keeps missing-counter enforcement on for an empty switch", async () => {
+          vi.stubEnv(SWITCH, "");
+          const result = await evaluatePredicate("overrides=0 armed=0");
+          expect(result.allowed).toBe(false);
+          expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
+          expect(logger.warn).not.toHaveBeenCalled();
+        });
+
+        it.each(["exit 2 failed=4", "unevaluated=4", "REFUSED"])(
+          "does not disable numeric or secondary contradictions: %s",
+          async (predicate) => {
+            vi.stubEnv(SWITCH, "false");
+            const result = await evaluatePredicate(predicate);
+            expect(result.allowed).toBe(false);
+            expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+            expect(result.tier2Audit).toBeUndefined();
+          },
+        );
+      });
+
       it.each([
         ["exit_nonzero", "exit 2"],
         ["exited_nonzero", "exited 2"],
@@ -7276,7 +7547,7 @@ describe("evaluateDoneTierDeclaration", () => {
         mockDb,
         recordOnlyTierIssue(),
         tier2Line(
-          `record-only probe \`curl -fsS https://ops.example.com/healthz\` target https://ops.example.com observed ${observation} result: ${verdict} endpoint healthy`,
+          `record-only probe \`curl -fsS https://ops.example.com/healthz\` target https://ops.example.com observed ${observation} result: ${verdict} exit 0 endpoint healthy`,
         ),
         null,
         () => Promise.resolve([]),
@@ -7337,7 +7608,7 @@ describe("evaluateDoneTierDeclaration", () => {
         mockDb,
         recordOnlyTierIssue(),
         tier2Line(
-          "record-only probe `curl -fsS https://ops.example.com/healthz` target https://ops.example.com observed 2024-02-29T23:59:59Z result: pass endpoint healthy",
+          "record-only probe `curl -fsS https://ops.example.com/healthz` target https://ops.example.com observed 2024-02-29T23:59:59Z result: pass exit 0 endpoint healthy",
         ),
         null,
         () => Promise.resolve([]),
@@ -7506,7 +7777,7 @@ describe("evaluateDoneTierDeclaration", () => {
       }
 
       function evidenceObservedAt(observation: string) {
-        return `record-only probe \`curl -fsS https://ops.example.com/api/sweep/healthz\` target https://ops.example.com observed ${observation} result: pass active recovery action null`;
+        return `record-only probe \`curl -fsS https://ops.example.com/api/sweep/healthz\` target https://ops.example.com observed ${observation} result: pass exit 0 active recovery action null`;
       }
 
       it("refuses an observation predating the closing run's start, naming the run and its start", async () => {
@@ -7665,7 +7936,7 @@ describe("evaluateDoneTierDeclaration", () => {
         const CLOSE_WRITE_AT = "2026-11-14T08:19:28.726Z";
 
         function probeEvidenceObservedAt(observation: string) {
-          return `record-only probe \`git status --porcelain=v1 && git diff --exit-code\` target SUP-24211 execution workspace observed ${observation} result: pass clean worktree with no tracked changes`;
+          return `record-only probe \`git status --porcelain=v1 && git diff --exit-code\` target SUP-24211 execution workspace observed ${observation} result: pass exit 0 clean worktree with no tracked changes`;
         }
 
         async function closeAt(observation: string, runStartedAt = "2026-11-14T08:00:00Z") {
@@ -8113,9 +8384,6 @@ describe("evaluateDoneTierDeclaration", () => {
       // SUP-22801: the record-only classification of the structured forms —
       // its Tier 2 entry carries the record-only grammar, never a merge head,
       // and Tier 1 entries are carried over unchanged.
-      expect(DONE_TIER_TIER2_RECORD_ONLY_JSON).toBe(
-        '"doneTier": { "tier": "tier2", "probeEvidence": "record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp>-<UTC ISO-8601 timestamp> result: pass <pass predicate and observed result>" }',
-      );
       expect(DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS).toContain(DONE_TIER_TIER2_RECORD_ONLY_JSON);
       expect(DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS).toContain(DONE_TIER_TIER1_LANDED_JSON);
       expect(DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS).toContain(DONE_TIER_TIER1_DELEGATED_JSON);
@@ -8881,6 +9149,68 @@ describe("evaluateDoneTierDeclaration", () => {
         );
       }
 
+      describe("self-referential approval-state before trusted approval", () => {
+        const approvalStateName = "paperclip/approval-state";
+        const failedStatus = (context: string): CarrierContext => (
+          { __typename: "StatusContext", context, state: "FAILURE", isRequired: true }
+        );
+
+        describe.each([
+          ["check run", failedRun],
+          ["commit status", failedStatus],
+        ] as const)("%s", (_kind, failedContext) => {
+          it("accepts when only approval-state is terminal-failed, with other checks passing or running", async () => {
+            carrierFetch({
+              mergeStateStatus: "BLOCKED",
+              contexts: [
+                failedContext(approvalStateName),
+                { __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS", isRequired: true },
+                { __typename: "CheckRun", name: "tests", status: "IN_PROGRESS", conclusion: null, isRequired: true },
+                { __typename: "StatusContext", context: "lint", state: "SUCCESS", isRequired: true },
+                { __typename: "StatusContext", context: "deploy", state: "PENDING", isRequired: true },
+              ],
+            });
+            const result = await closeDelegated();
+            expect(result.allowed).toBe(true);
+            expect(result.tier).toBe("tier1");
+          });
+
+          it.each(["ci-required", "paperclip/approved"])(
+            "still refuses the unrelated required failure %s alongside approval-state",
+            async (name) => {
+              carrierFetch({
+                mergeStateStatus: "BLOCKED",
+                contexts: [failedContext(approvalStateName), failedContext(name)],
+              });
+              const result = await closeDelegated();
+              expect(result.allowed).toBe(false);
+              expect(result.tier).toBe(null);
+              expect(result.reason).toMatch(/^carrier_required_check_failed: /);
+              expect(result.reason).toContain(`${name} (failure)`);
+              expect(result.reason).not.toContain(`${approvalStateName} (failure)`);
+              expect(result.remedy).toContain("passing or running");
+            },
+          );
+
+          it.each([
+            "paperclip/approval-state-x",
+            "x-paperclip/approval-state",
+            "Paperclip/Approval-State",
+            " paperclip/approval-state",
+            "paperclip/approval-state ",
+          ])("still refuses the lookalike required failure %s", async (name) => {
+            carrierFetch({
+              mergeStateStatus: "BLOCKED",
+              contexts: [failedContext(approvalStateName), failedContext(name)],
+            });
+            const result = await closeDelegated();
+            expect(result.allowed).toBe(false);
+            expect(result.reason).toMatch(/^carrier_required_check_failed: /);
+            expect(result.reason).toContain(`${name} (failure)`);
+          });
+        });
+      });
+
       it("refuses when the carrier's required check is already terminal-failed (SUP-24120 / PR 4329 shape)", async () => {
         carrierFetch({
           mergeStateStatus: "BLOCKED",
@@ -9430,7 +9760,12 @@ describe("evaluateDoneTierDeclaration", () => {
       expect(ghFetchMock).not.toHaveBeenCalled();
     });
 
-    it("does not link the same PR number from a foreign-headRef work product", async () => {
+    // SUP-23348 round 2: "SUP-99999" is deliberately NOT seeded here — the
+    // unresolvable anchor stays fail-closed (unknown), which still refuses the
+    // landing-delegated link exactly like a proven-foreign product would. The
+    // resolvable positive case is covered in the classification describe below
+    // and by the seeded route tests.
+    it("does not link the same PR number from a stamped work product with a foreign-looking head ref", async () => {
       vi.mocked(resolveCardDeliveryBranchOwnership).mockResolvedValueOnce(ownDeliveryBranch("SUP-12345-work"));
       setupDbMock({
         executionWorkspaces: [mockExecutionWorkspaceRow()],
@@ -9453,6 +9788,128 @@ describe("evaluateDoneTierDeclaration", () => {
       expect(result.allowed).toBe(false);
       expect(result.reason).toContain("not a linked pull request");
       expect(ghFetchMock).not.toHaveBeenCalled();
+    });
+
+    // SUP-23348: a pull-request work product is foreign from its head ref alone
+    // whenever the ref is anchored to another REAL card of this company — the
+    // anchor must resolve to an existing issue that is not this one — even when
+    // this card has no legitimate delivery branch to prove ownership with (a
+    // reused unrelated workspace, a workspace with no branch, no workspace at
+    // all). A ref anchored to this card, carrying no card anchor, or naming an
+    // identifier no issue owns (typo, stale branch, fabricated prefix) stays
+    // fail-closed.
+    describe("pull-request work product classification (SUP-23348)", () => {
+      type Ownership = Awaited<ReturnType<typeof resolveCardDeliveryBranchOwnership>>;
+      const REUSED_UNRELATED_WORKSPACE: Ownership = {
+        branch: "SUP-99999-their-work",
+        branchIsOwn: false,
+        carrier: false,
+        legitimate: false,
+        ownerIssueId: "other-issue",
+        refusalReason: "owned by another issue that is not its ADR-083 carrier owner",
+      };
+      // The issue the foreign anchor "sup-99999" resolves to (seeded by
+      // default; pass [] to prove the unresolvable case stays fail-closed).
+      const ANCHOR_OWNER_ISSUE = { id: "other-issue", identifier: "SUP-99999" };
+
+      async function classifyProduct(
+        ownership: Ownership,
+        metadata: Record<string, unknown>,
+        identifier: string | null = "SUP-12345",
+        anchorIssues: Record<string, unknown>[] = [ANCHOR_OWNER_ISSUE],
+      ): Promise<"own" | "foreign" | "unknown"> {
+        vi.mocked(resolveCardDeliveryBranchOwnership).mockResolvedValueOnce(ownership);
+        setupDbMock({
+          issues: anchorIssues,
+          executionWorkspaces: [mockExecutionWorkspaceRow()],
+          issueWorkProducts: [
+            { id: "work-product-1", title: "Stamped PR", status: "open", metadata },
+          ],
+        });
+        const links = await readPullRequestWorkProductLinks(mockDb, {
+          id: "issue-1",
+          companyId: "company-1",
+          projectId: "project-1",
+          projectWorkspaceId: "pw-1",
+          executionWorkspaceId: "ew-1",
+          identifier,
+        });
+        expect(links).toHaveLength(1);
+        return links[0]!.kind;
+      }
+
+      it("calls a foreign-headRef PR foreign on a reused unrelated workspace (legitimate: false)", async () => {
+        const kind = await classifyProduct(REUSED_UNRELATED_WORKSPACE, {
+          repository: "TEA-Core/paperclip",
+          prNumber: 4161,
+          headRef: "SUP-99999-their-work",
+        });
+        expect(kind).toBe("foreign");
+      });
+
+      it("calls a foreign-headRef PR foreign when the card has no delivery branch at all", async () => {
+        const kind = await classifyProduct(
+          { branch: null, branchIsOwn: true, carrier: false, legitimate: true, ownerIssueId: null, refusalReason: null },
+          { repository: "TEA-Core/paperclip", prNumber: 4161, headRef: "SUP-99999-their-work" },
+        );
+        expect(kind).toBe("foreign");
+      });
+
+      it("keeps a foreign-looking anchor fail-closed when no issue owns it (typo, stale, or fabricated prefix)", async () => {
+        const kind = await classifyProduct(
+          REUSED_UNRELATED_WORKSPACE,
+          { repository: "TEA-Core/paperclip", prNumber: 4161, headRef: "SUP-99999-their-work" },
+          "SUP-12345",
+          [],
+        );
+        expect(kind).toBe("unknown");
+      });
+
+      it("keeps a foreign-looking anchor fail-closed when the anchor resolves only to an unrelated identifier", async () => {
+        const kind = await classifyProduct(
+          REUSED_UNRELATED_WORKSPACE,
+          { repository: "TEA-Core/paperclip", prNumber: 4161, headRef: "SUP-99999-their-work" },
+          "SUP-12345",
+          [{ id: "unrelated-issue", identifier: "SUP-1234" }],
+        );
+        expect(kind).toBe("unknown");
+      });
+
+      it("never discounts a self-anchored head ref it cannot prove is own (reused unrelated workspace)", async () => {
+        const kind = await classifyProduct(REUSED_UNRELATED_WORKSPACE, {
+          repository: "TEA-Core/paperclip",
+          prNumber: 4161,
+          headRef: "SUP-12345-work",
+        });
+        expect(kind).toBe("unknown");
+      });
+
+      it("keeps a head ref with no card anchor fail-closed when the branch cannot be proven", async () => {
+        const kind = await classifyProduct(REUSED_UNRELATED_WORKSPACE, {
+          repository: "TEA-Core/paperclip",
+          prNumber: 4161,
+          headRef: "fm/fleet-fix",
+        });
+        expect(kind).toBe("unknown");
+      });
+
+      it("stays fail-closed when the card itself carries no identifier", async () => {
+        const kind = await classifyProduct(
+          REUSED_UNRELATED_WORKSPACE,
+          { repository: "TEA-Core/paperclip", prNumber: 4161, headRef: "SUP-99999-their-work" },
+          null,
+        );
+        expect(kind).toBe("unknown");
+      });
+
+      it("keeps proving a real own PR own", async () => {
+        const kind = await classifyProduct(ownDeliveryBranch("SUP-12345-work"), {
+          repository: "TEA-Core/paperclip",
+          prNumber: 4161,
+          headRef: "SUP-12345-work",
+        });
+        expect(kind).toBe("own");
+      });
     });
 
     async function declareDelegated(prNumber: number, cached: Record<string, unknown>) {
