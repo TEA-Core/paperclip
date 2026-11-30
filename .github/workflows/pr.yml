@@ -135,6 +135,15 @@ jobs:
         # `land/fold-*` head failing this step, and the CI-passing `fold-sync/*`
         # head unstampable.
         #
+        # An owner-card fold stamp branch (`SUP-<n>-stamp-merge-fold-...`) is
+        # the same fold again. The final-delivery preflight requires the
+        # delivery PR to come from the stamp card's own branch, named from the
+        # card identifier, so a fold landed through its owner card can use
+        # neither `fold-sync/` nor `land/fold-`. Without this exemption the
+        # fold imports upstream's lockfile, fails this step, and verify and e2e
+        # then skip. The match needs both the `SUP-` prefix and the
+        # `-stamp-merge-fold-` infix, so no other `SUP-*` branch is exempt.
+        #
         # Only meaningful for a pull_request. `github.head_ref` is empty on
         # `merge_group`, which voids every `startsWith` exemption above and
         # fails the queue entry for a PR whose own pull_request run passed this
@@ -145,6 +154,7 @@ jobs:
           !startsWith(github.head_ref, 'chore/refresh-lockfile') &&
           !startsWith(github.head_ref, 'fold-sync/') &&
           !startsWith(github.head_ref, 'land/fold-') &&
+          !(startsWith(github.head_ref, 'SUP-') && contains(github.head_ref, '-stamp-merge-fold-')) &&
           github.event.pull_request.user.login != 'dependabot[bot]'
         run: |
           # Diff the PR branch against its merge base so recent base-branch commits

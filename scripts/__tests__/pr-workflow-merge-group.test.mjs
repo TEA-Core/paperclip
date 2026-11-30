@@ -118,7 +118,20 @@ function evaluateConjunction(expression, context) {
     assert.ok(Object.hasOwn(context, ref), `unknown context reference: ${ref}`);
     return context[ref];
   };
-  return expression.split("&&").every((rawTerm) => {
+  // The one parenthesised group allowed: a negated startsWith && contains pair
+  // (owner-card fold stamp branch). Extracted whole so its inner && does not
+  // split; evaluated by hand.
+  const groupRe =
+    /!\(\s*startsWith\(\s*([\w.]+)\s*,\s*('[^']*')\s*\)\s*&&\s*contains\(\s*([\w.]+)\s*,\s*('[^']*')\s*\)\s*\)/;
+  const group = expression.match(groupRe);
+  if (group) {
+    const excluded =
+      String(read(group[1])).startsWith(literal(group[2])) &&
+      String(read(group[3])).includes(literal(group[4]));
+    if (excluded) return false;
+    expression = expression.replace(groupRe, "");
+  }
+  return expression.split("&&").filter((t) => t.trim() !== "").every((rawTerm) => {
     const term = rawTerm.trim();
     const call = term.match(/^(!?)startsWith\(\s*([\w.]+)\s*,\s*('[^']*')\s*\)$/);
     if (call) {
@@ -147,6 +160,7 @@ test("the manual-lockfile-edit guard runs only for non-exempt pull_request heads
   for (const headRef of [
     "land/fold-s3c-2026-11-28",
     "fold-sync/x",
+    "SUP-25754-stamp-merge-fold-upstream-through-03cf6a6e-nightly-v2026-1007-0-1315",
     "chore/refresh-lockfile-x",
   ]) {
     assert.equal(guardRuns({ headRef }), false, `guard should skip ${headRef}`);
@@ -160,7 +174,7 @@ test("the manual-lockfile-edit guard runs only for non-exempt pull_request heads
 
   // Ordinary pull_request heads keep the guard, including `land/` heads that
   // are not folds.
-  for (const headRef of ["land/feature-x", "fix/bug"]) {
+  for (const headRef of ["land/feature-x", "fix/bug", "SUP-1-fix-thing", "x-stamp-merge-fold-y"]) {
     assert.equal(guardRuns({ headRef }), true, `guard should run for ${headRef}`);
   }
 });
