@@ -4675,11 +4675,13 @@ async function fetchBranchHeadShaAcrossCandidates(
 }
 
 /**
- * SUP-24233: the live head of the card's delivery branch, the execution
- * workspace branch on the card's github.com project repository, read across
- * the resolvable token candidates. This is the head a `done` closes. Null when
- * the card records no such branch or repository, or the head cannot be read;
- * the caller fails closed on null.
+ * SUP-24233: the head a `done` closes: the live head of the card's delivery
+ * branch, the execution workspace branch on the card's github.com project
+ * repository, read across the resolvable token candidates. When that ref
+ * cannot be read (a merged PR's head branch is usually deleted), it is the
+ * full head SHA of the most recently merged pull request from that branch
+ * into the same repository. Null when the card records no such branch or
+ * repository, or neither head can be read; the caller fails closed on null.
  */
 export async function readCardDeliveryBranchHeadSha(
   db: Db,
@@ -4689,10 +4691,52 @@ export async function readCardDeliveryBranchHeadSha(
     const ctx = await resolveIssueRepoContext(db, issue);
     const repo = ctx?.repoUrl ? parseRepoUrl(ctx.repoUrl) : null;
     if (!ctx?.branch || !repo || repo.hostname.toLowerCase() !== "github.com") return null;
-    return await fetchBranchHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch);
+    return (await fetchBranchHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch))
+      ?? (await fetchMergedBranchPullRequestHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch));
   } catch {
     return null;
   }
+}
+
+async function fetchMergedBranchPullRequestHeadShaAcrossCandidates(
+  db: Db,
+  companyId: string,
+  owner: string,
+  repo: string,
+  branch: string,
+): Promise<string | null> {
+  const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
+  const fullName = `${owner}/${repo}`.toLowerCase();
+  const url = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=closed&sort=updated&direction=desc&per_page=100`;
+  for (let i = 0; i < candidates.length; i++) {
+    const response = await ghFetch(url, {
+      headers: {
+        authorization: `Bearer ${candidates[i]!.token}`,
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+      },
+    });
+    if ((response.status === 401 || response.status === 403) && i < candidates.length - 1) continue;
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => null);
+    let latest: { headSha: string; mergedAtMs: number } | null = null;
+    for (const pr of Array.isArray(body) ? body as Array<Record<string, unknown>> : []) {
+      const head = pr.head as { sha?: unknown; ref?: unknown; repo?: { full_name?: unknown } | null } | null;
+      const base = pr.base as { repo?: { full_name?: unknown } | null } | null;
+      const headSha = readFullSha(head?.sha);
+      const mergedAtMs = typeof pr.merged_at === "string" ? Date.parse(pr.merged_at) : Number.NaN;
+      if (
+        !headSha ||
+        !Number.isFinite(mergedAtMs) ||
+        head?.ref !== branch ||
+        String(head?.repo?.full_name ?? "").toLowerCase() !== fullName ||
+        String(base?.repo?.full_name ?? "").toLowerCase() !== fullName
+      ) continue;
+      if (!latest || mergedAtMs > latest.mergedAtMs) latest = { headSha, mergedAtMs };
+    }
+    return latest?.headSha ?? null;
+  }
+  return null;
 }
 
 /**
