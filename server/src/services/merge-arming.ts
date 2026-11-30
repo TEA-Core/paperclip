@@ -4675,6 +4675,27 @@ async function fetchBranchHeadShaAcrossCandidates(
 }
 
 /**
+ * SUP-24233: the live head of the card's delivery branch, the execution
+ * workspace branch on the card's github.com project repository, read across
+ * the resolvable token candidates. This is the head a `done` closes. Null when
+ * the card records no such branch or repository, or the head cannot be read;
+ * the caller fails closed on null.
+ */
+export async function readCardDeliveryBranchHeadSha(
+  db: Db,
+  issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+): Promise<string | null> {
+  try {
+    const ctx = await resolveIssueRepoContext(db, issue);
+    const repo = ctx?.repoUrl ? parseRepoUrl(ctx.repoUrl) : null;
+    if (!ctx?.branch || !repo || repo.hostname.toLowerCase() !== "github.com") return null;
+    return await fetchBranchHeadShaAcrossCandidates(db, issue.companyId, repo.owner, repo.repo, ctx.branch);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Reads one delivery-branch ref's live head SHA from the GitHub refs API.
  * SUP-17273: the no-PR approval path certifies the delivery-branch head through
  * this read, so it gets the same bounded transient retry as the PR-head reads.

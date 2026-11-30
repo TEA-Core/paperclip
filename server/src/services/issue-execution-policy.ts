@@ -111,11 +111,12 @@ type TransitionInput = {
    */
   decidedStageIds?: readonly string[];
   /**
-   * SUP-24233: the one delivered head that the latest decision row of every
-   * stage in `decidedStageIds` is bound to (`durableApprovalHeadSha`), or null
-   * when a row records no head or two rows name different heads. The
-   * all-approved close writes its completed projection only when this is set,
-   * so a completed ladder always rests on approvals of one known head.
+   * SUP-24233: the full 40-hex head this close delivers, set by the route only
+   * after it proved that the latest decision row of every stage in
+   * `decidedStageIds` names exactly this head (`durableApprovalHeadMismatches`);
+   * the route refuses the close otherwise. The all-approved close writes its
+   * completed projection only when this is set, so a completed ladder always
+   * rests on approvals of the head being closed.
    */
   decidedStagesHeadSha?: string | null;
 };
@@ -2503,15 +2504,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // approved decision row, nothing is re-armed and the requested `done` reaches
   // the done-transition guard, which recovers the ladder from the same rows
   // (SUP-14912). A partial ladder re-arms from the start as before.
-  // SUP-24233: when those approvals are all bound to one delivered head
+  // SUP-24233: when those approvals are bound to the head being closed
   // (`decidedStagesHeadSha`), the close also writes the completed projection,
   // so the readers of `completedStageIds`/`lastDecisionOutcome` (head review,
   // delivery-receipt recovery, merge arming) see a completed ladder. Its stages
   // are exactly the policy's, each of which `decidedStageIds` (built by the
   // route from the decision rows) has just shown to be durably approved; no
-  // earlier projection id is carried. Approvals bound to no head or to
-  // different heads write no projection (fail closed), so no consumer reads a
-  // completed ladder that no single approved head stands behind.
+  // earlier projection id is carried. Without a bound head no projection is
+  // written (fail closed); the route refuses such a close before it gets here.
   // `approvalStatus` is carried, not rebuilt.
   if (
     requestedStatus === "done" &&
@@ -2923,37 +2923,37 @@ export type DurableApprovalDecisionRow = {
   deliveredHeadSha?: string | null;
 };
 
-type HeadBoundDecisionRow = Pick<DurableApprovalDecisionRow, "id" | "stageId" | "createdAt" | "deliveredHeadSha">;
+export type HeadBoundDecisionRow = Pick<DurableApprovalDecisionRow, "id" | "stageId" | "createdAt" | "deliveredHeadSha">;
 
 /**
- * SUP-24233: the delivered heads that the latest decision row of each listed
- * stage is bound to. `headShas` holds the distinct recorded heads, lowercased;
- * `unbound` is true when a listed stage has no decision row or its latest row
- * records no head (a legacy row).
+ * SUP-24233: a full commit SHA, lowercased: exactly 40 hexadecimal characters.
+ * Anything else (null, empty, abbreviated, padded) is null, so it can never be
+ * equal to a head.
  */
-export function durableApprovalHeadBinding(
-  decisions: readonly HeadBoundDecisionRow[],
-  stageIds: readonly string[],
-): { headShas: string[]; unbound: boolean } {
-  const listed = new Set(stageIds);
-  const latest = latestDecisionPerStage(decisions.filter((decision) => listed.has(decision.stageId)));
-  const headShas = new Set<string>();
-  let unbound = false;
-  for (const stageId of stageIds) {
-    const head = latest.get(stageId)?.deliveredHeadSha?.toLowerCase();
-    if (head) headShas.add(head);
-    else unbound = true;
-  }
-  return { headShas: [...headShas], unbound };
+export function fullCommitSha(value: string | null | undefined): string | null {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : null;
 }
 
-/** SUP-24233: the one head that every listed stage's latest decision row is bound to, else null. */
-export function durableApprovalHeadSha(
+/**
+ * SUP-24233 (release assurance B1): the listed stages whose approval is not
+ * bound to `headSha`. A stage is bound only when its LATEST decision row
+ * records exactly that full 40-hex head. A stage with no row, a latest row with
+ * no head (a legacy row), an abbreviated head or another head is unbound, and
+ * so is every stage when `headSha` is not a full SHA. An empty result means
+ * every listed stage was approved on `headSha`.
+ */
+export function durableApprovalHeadMismatches(
   decisions: readonly HeadBoundDecisionRow[],
   stageIds: readonly string[],
-): string | null {
-  const binding = durableApprovalHeadBinding(decisions, stageIds);
-  return stageIds.length > 0 && !binding.unbound && binding.headShas.length === 1 ? binding.headShas[0]! : null;
+  headSha: string | null,
+): Array<{ stageId: string; deliveredHeadSha: string | null }> {
+  const head = fullCommitSha(headSha);
+  const listed = new Set(stageIds);
+  const latest = latestDecisionPerStage(decisions.filter((decision) => listed.has(decision.stageId)));
+  return stageIds.flatMap((stageId) => {
+    const recorded = latest.get(stageId)?.deliveredHeadSha ?? null;
+    return head !== null && fullCommitSha(recorded) === head ? [] : [{ stageId, deliveredHeadSha: recorded }];
+  });
 }
 
 /** SUP-24054: the issue fields the durable-approval check reads. */

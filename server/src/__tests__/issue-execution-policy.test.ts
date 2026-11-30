@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, durableApprovalHeadSha, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
+import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, durableApprovalHeadMismatches, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
 import { HttpError } from "../errors.js";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 
@@ -2110,19 +2110,31 @@ describe("issue execution policy transitions", () => {
       expect(result.decision).toBeUndefined();
     });
 
-    it("binds durable approvals to one head only when every stage's latest row names it (SUP-24233)", () => {
+    it("binds a stage's approval to a head only when its latest row names exactly that full 40-hex head (SUP-24233)", () => {
       const row = (id: string, stageId: string, createdAt: string, deliveredHeadSha: string | null) =>
         ({ id, stageId, createdAt: new Date(createdAt), deliveredHeadSha });
       const headA = "a".repeat(40);
       const headB = "b".repeat(40);
 
-      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", headA.toUpperCase())], ["s1", "s2"])).toBe(headA);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", headA.toUpperCase())], ["s1", "s2"], headA)).toEqual([]);
       // The latest row of a stage decides its head, not an older approval.
-      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s1", "2026-11-12T19:30:00Z", headB)], ["s1"])).toBe(headB);
-      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", headB)], ["s1", "s2"])).toBeNull();
-      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", null)], ["s1", "s2"])).toBeNull();
-      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA)], ["s1", "s2"])).toBeNull();
-      expect(durableApprovalHeadSha([], [])).toBeNull();
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s1", "2026-11-12T19:30:00Z", headB)], ["s1"], headB)).toEqual([]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headB), row("d-2", "s1", "2026-11-12T19:30:00Z", headA)], ["s1"], headB))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: headA }]);
+      // Another head, no head (a legacy row), no row, and an abbreviated head are all unbound.
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", headB)], ["s1", "s2"], headA))
+        .toEqual([{ stageId: "s2", deliveredHeadSha: headB }]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", null)], ["s1"], headA))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: null }]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA)], ["s1", "s2"], headA))
+        .toEqual([{ stageId: "s2", deliveredHeadSha: null }]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA.slice(0, 12))], ["s1"], headA))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: headA.slice(0, 12) }]);
+      // An abbreviated or missing head being closed matches no row, not even an equal abbreviation.
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA.slice(0, 12))], ["s1"], headA.slice(0, 12)))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: headA.slice(0, 12) }]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA)], ["s1"], null))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: headA }]);
     });
 
     it("still arms the stage when no durable approval exists", () => {

@@ -273,6 +273,7 @@ import {
   shouldPublishApprovalStatus,
   ladderIncompleteStageIds,
   ladderIsTerminallyApproved,
+  readCardDeliveryBranchHeadSha,
   MERGE_ARMING_REFUSED_ON_CLOSE_ACTION,
   MERGE_ARMING_ACTOR_ID,
   type ArmingOutcome,
@@ -486,8 +487,9 @@ import {
   executionDecisionBinding,
   executionDecisionBindingMatches,
   listCurrentPolicyApprovedStageIds,
-  durableApprovalHeadBinding,
-  durableApprovalHeadSha,
+  durableApprovalHeadMismatches,
+  fullCommitSha,
+  type HeadBoundDecisionRow,
   type DurableApprovalIssue,
   isReviewChangesRequestedTransition,
   MISSING_APPROVAL_STAGE_ERROR_CODE,
@@ -6506,11 +6508,12 @@ export function issueRoutes(
   // and the done-transition guard already counts them (SUP-14912). The engine's
   // workflow start runs before the guard, so a `done` door passes it the stage
   // ids whose durable approval still holds under the current policy
-  // (`listCurrentPolicyApprovedStageIds`, release-assurance B1/B2), and the one
-  // delivered head those approvals are bound to (`durableApprovalHeadSha`,
-  // SUP-24233; null when unbound or split). Only a `done` request with no
-  // active stage starts the workflow; a pending or completed state never reads
-  // the set, so it pays no query.
+  // (`listCurrentPolicyApprovedStageIds`, release-assurance B1/B2), with the
+  // decision rows they were read from, so the door can bind them to the head it
+  // closes (`resolveDurableApprovalCloseHead`, SUP-24233). Only a `done`
+  // request with no active stage starts the workflow; a pending or completed
+  // state never reads the set, so it pays no query.
+  type DurableApprovalsForDone = { stageIds: string[]; decisions: HeadBoundDecisionRow[] };
   const loadDurableApprovalsForDone = async (
     executor: Db,
     input: {
@@ -6520,7 +6523,7 @@ export function issueRoutes(
       /** The actor requesting the `done`; its own approvals never count. */
       closer: { agentId: string | null; userId: string | null };
     },
-  ): Promise<{ stageIds: string[]; headSha: string | null } | undefined> => {
+  ): Promise<DurableApprovalsForDone | undefined> => {
     if (input.requestedStatus !== "done" || !input.policy || input.policy.stages.length === 0) {
       return undefined;
     }
@@ -6595,8 +6598,55 @@ export function issueRoutes(
           ? { type: "user", userId: input.closer.userId, agentId: null }
           : null,
     });
-    return { stageIds, headSha: durableApprovalHeadSha(decisions, stageIds) };
+    return { stageIds, decisions };
   };
+  /** SUP-24054: whether durable approvals hold for every policy stage, so the `done` closes on them. */
+  const durableApprovalsCoverPolicy = (
+    approvals: DurableApprovalsForDone | undefined,
+    policy: NormalizedExecutionPolicy | null,
+  ): approvals is DurableApprovalsForDone =>
+    Boolean(approvals && policy && policy.stages.length > 0 && policy.stages.every((stage) => approvals.stageIds.includes(stage.id)));
+  /**
+   * SUP-24233 (release assurance B1): a `done` that closes on durable approvals
+   * closes the card's delivery-branch head as it is now. The approvals may be
+   * from before a reopen and new commits, so the close holds only when the
+   * latest decision row of EVERY policy stage names exactly that full 40-hex
+   * head. A row with no head (legacy), an abbreviated head, another head, or a
+   * head that cannot be read refuses the close with `409
+   * durable_approval_head_mismatch`; the card needs a review of its current
+   * head. Returns the bound head, or undefined when the `done` does not close
+   * on durable approvals. The head read is a GitHub call, so a door that
+   * decides under the issue row lock resolves it before taking the lock.
+   */
+  const resolveDurableApprovalCloseHead = async (
+    issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+    policy: NormalizedExecutionPolicy | null,
+    approvals: DurableApprovalsForDone | undefined,
+  ): Promise<string | undefined> => {
+    if (!durableApprovalsCoverPolicy(approvals, policy)) return undefined;
+    const closingHeadSha = fullCommitSha(await readCardDeliveryBranchHeadSha(db, issue));
+    assertDurableApprovalsBoundToHead(approvals, policy, closingHeadSha);
+    return closingHeadSha!;
+  };
+  function assertDurableApprovalsBoundToHead(
+    approvals: DurableApprovalsForDone,
+    policy: NormalizedExecutionPolicy | null,
+    closingHeadSha: string | null,
+  ): void {
+    const unboundStages = durableApprovalHeadMismatches(
+      approvals.decisions,
+      (policy?.stages ?? []).map((stage) => stage.id),
+      closingHeadSha,
+    );
+    if (closingHeadSha === null || unboundStages.length > 0) {
+      throw conflict(
+        closingHeadSha === null
+          ? "The card's delivery-branch head could not be read, so the stage approvals cannot be shown to cover what this done closes; the card was not closed. Retry, or request a review of the current head."
+          : "The stage approvals were not all made on the head this done closes; the card was not closed. Request a review of the current head (status in_review) before closing.",
+        { code: "durable_approval_head_mismatch", closingHeadSha, unboundStages },
+      );
+    }
+  }
   const projectsSvc = projectService(db);
   const goalsSvc = goalService(db);
   const issueApprovalsSvc = issueApprovalService(db);
@@ -12487,11 +12537,10 @@ export function issueRoutes(
     }
     // SUP-24233 (release assurance B1): a receipt authorizes publication on one
     // head, so it must name the head the approvals were made on. Each decision
-    // row records its delivered head (SUP-25518); a completed stage whose latest
-    // row names another head refuses the receipt before any GitHub read. A
-    // legacy row with no head binds nothing here (the board receipt stays its
-    // authorization); a completed ladder rebuilt from durable approvals on a
-    // reopened card always carries one bound head (applyIssueExecutionPolicyTransition).
+    // row records its delivered head (SUP-25518). The latest row of EVERY
+    // completed stage must name exactly the requested full 40-hex head; a row
+    // with no head (legacy), an abbreviated head or another head refuses the
+    // receipt before any GitHub read.
     const completedDecisionRows = await db
       .select({
         id: issueExecutionDecisions.id,
@@ -12504,14 +12553,15 @@ export function issueRoutes(
         eq(issueExecutionDecisions.companyId, issue.companyId),
         eq(issueExecutionDecisions.issueId, issue.id),
       ));
-    const approvedHeadShas = durableApprovalHeadBinding(
+    const unboundStages = durableApprovalHeadMismatches(
       completedDecisionRows,
       ladderState.completedStageIds ?? [],
-    ).headShas;
-    if (approvedHeadShas.some((headSha) => headSha !== recovery.headSha)) {
+      recovery.headSha,
+    );
+    if (unboundStages.length > 0) {
       throw conflict(
-        "The requested head is not the head the stage approvals were made on; a delivery receipt can only authorize an approved head. Review the new head before publishing it.",
-        { code: "approval_head_mismatch", requestedHeadSha: recovery.headSha, approvedHeadShas },
+        "The requested head is not the head every stage approval was made on; a delivery receipt can only authorize an approved head. Review the requested head before publishing it.",
+        { code: "approval_head_mismatch", requestedHeadSha: recovery.headSha, unboundStages },
       );
     }
     const context = await resolveIssueRepoContext(db, issue);
@@ -15029,6 +15079,10 @@ export function issueRoutes(
       let recoveryOverrideAccepted = false;
       let pendingRecoveryCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
       let finalizeRecoveryLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
+      // SUP-24233: the delivery-branch head a durable-approval close binds to.
+      // It is read and checked here, before the guard and its audit rows,
+      // because the decision below runs under the issue row lock.
+      let recoveryDurableCloseHeadSha: string | null = null;
       if (sourceIssueStatus === "done" && existing.status !== "done") {
         const preTxsRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
           existing.companyId,
@@ -15061,6 +15115,19 @@ export function issueRoutes(
         const recoveryDonePolicy = normalizeIssueExecutionPolicy(
           existing.executionPolicy ?? null,
         );
+        recoveryDurableCloseHeadSha = (await resolveDurableApprovalCloseHead(
+          existing,
+          recoveryDonePolicy,
+          await loadDurableApprovalsForDone(db, {
+            issue: existing,
+            policy: recoveryDonePolicy,
+            requestedStatus: "done",
+            closer: {
+              agentId: actor.agentId ?? null,
+              userId: actor.actorType === "user" ? actor.actorId : null,
+            },
+          }),
+        )) ?? null;
         const doneCarryTransition = applyIssueExecutionPolicyTransition({
           issue: existing,
           policy: recoveryDonePolicy,
@@ -15445,6 +15512,14 @@ export function issueRoutes(
                 userId: actor.actorType === "user" ? actor.actorId : null,
               },
             });
+            // SUP-24233: a close on durable approvals must be bound to the
+            // delivery-branch head read before the lock; refuse otherwise.
+            const durableCloseHeadSha = durableApprovalsCoverPolicy(durableApprovals, executionPolicy)
+              ? recoveryDurableCloseHeadSha
+              : undefined;
+            if (durableCloseHeadSha !== undefined) {
+              assertDurableApprovalsBoundToHead(durableApprovals!, executionPolicy, durableCloseHeadSha);
+            }
             const transition = applyIssueExecutionPolicyTransition({
               issue: lockedIssue,
               policy: executionPolicy,
@@ -15464,7 +15539,7 @@ export function issueRoutes(
                 requestedStatus: sourceIssueStatus,
               }),
               decidedStageIds: durableApprovals?.stageIds,
-              decidedStagesHeadSha: durableApprovals?.headSha,
+              decidedStagesHeadSha: durableCloseHeadSha,
             });
             const recoveryDecisionId = transition.decision ? randomUUID() : null;
             if (recoveryDecisionId) {
@@ -21027,6 +21102,7 @@ export function issueRoutes(
       requestedStatus: requestedTransitionStatus,
       closer: doneCloser,
     });
+    const durableCloseHeadSha = await resolveDurableApprovalCloseHead(existing, nextExecutionPolicy, durableApprovals);
     const reviewEntryActor = {
       agentId: actor.agentId ?? null,
       userId: actor.actorType === "user" ? actor.actorId : null,
@@ -21065,7 +21141,7 @@ export function issueRoutes(
         requestedStatus: requestedTransitionStatus,
       }),
       decidedStageIds: durableApprovals?.stageIds,
-      decidedStagesHeadSha: durableApprovals?.headSha,
+      decidedStagesHeadSha: durableCloseHeadSha,
     });
     const decisionId = transition.decision ? randomUUID() : null;
     if (decisionId) {
@@ -22295,8 +22371,8 @@ export function issueRoutes(
       // or a policy edit that committed first refuses this close instead of
       // being overwritten by it. A `done` PATCH always takes the transactional
       // write path (`reviewPolicySensitiveMutationRequested`), which runs this.
-      // SUP-24233: the head those approvals are bound to is compared too, since
-      // the completed projection this close writes rests on it.
+      // SUP-24233: the locked rows must still name the delivery-branch head
+      // this close was bound to before the lock (`durableCloseHeadSha`).
       if (durableApprovalClose) {
         const lockedApprovals = locked
           ? await loadDurableApprovalsForDone(tx as unknown as Db, {
@@ -22309,7 +22385,11 @@ export function issueRoutes(
         if (
           !isDeepStrictEqual(locked?.executionPolicy ?? null, existing.executionPolicy ?? null) ||
           !nextExecutionPolicy!.stages.every((stage) => lockedApprovals?.stageIds.includes(stage.id)) ||
-          (lockedApprovals?.headSha ?? null) !== (durableApprovals?.headSha ?? null)
+          durableApprovalHeadMismatches(
+            lockedApprovals?.decisions ?? [],
+            nextExecutionPolicy!.stages.map((stage) => stage.id),
+            durableCloseHeadSha ?? null,
+          ).length > 0
         ) {
           throw conflict(
             "The execution policy, the execution state or the stage decisions changed while this close was in flight; the card was not closed. Re-read the issue before closing it.",
@@ -28268,7 +28348,7 @@ export function issueRoutes(
         },
         commentBody,
         decidedStageIds: durableApprovals?.stageIds,
-        decidedStagesHeadSha: durableApprovals?.headSha,
+        decidedStagesHeadSha: await resolveDurableApprovalCloseHead(currentIssue, currentExecutionPolicy, durableApprovals),
       });
 
       // This route is a second door onto `done` and used to run neither done-guard, so

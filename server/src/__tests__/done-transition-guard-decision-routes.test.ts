@@ -3344,6 +3344,23 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     const APPROVAL_STATUS = {
       finalDelivery: { owner: "TEA-Core", repo: "paperclip", number: 404, headSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
     };
+    // SUP-24233: the head a durable-approval close delivers is the live head of
+    // the card's delivery branch. Approvals in this block are made on it unless
+    // a test says otherwise; it is also the head the Tier 2 declaration names.
+    const DELIVERY_HEAD = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+
+    /** Answer the delivery-branch ref read (`/git/ref/heads/<branch>`) with `head`; null answers 404. */
+    function serveDeliveryBranchHead(head: string | null) {
+      const answer = mockGhFetch.getMockImplementation();
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.includes("/git/ref/heads/")) {
+          return head
+            ? new Response(JSON.stringify({ object: { sha: head } }), { status: 200 })
+            : new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+        }
+        return answer!(url, init);
+      });
+    }
 
     function boardOwner(companyId: string): Express.Request["actor"] {
       return {
@@ -3378,6 +3395,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
             outcome,
             body: `board: ${outcome}`,
             createdAt,
+            deliveredHeadSha: DELIVERY_HEAD,
           });
         }
         for (const entry of entries) {
@@ -3471,6 +3489,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     it("PATCH: the return assignee's Tier 2 done after a reopen closes on the durable approval, never in_review", async () => {
       const { companyId, implementerAgentId, issueId, identifier } = await seedBoardApprovedCard("S24054B");
       mockMergedBranch();
+      serveDeliveryBranchHead(DELIVERY_HEAD);
 
       currentActor = boardOwner(companyId);
       const boardClose = await request(app)
@@ -3503,11 +3522,12 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(recovered).toHaveLength(1);
     });
 
+    // A head the approvers reviewed before a reopen, and a later one.
     const APPROVED_HEAD = "b".repeat(40);
     const LATER_HEAD = "c".repeat(40);
 
-    /** Bind every decision row of the card to the head its approvers reviewed. */
-    async function bindDecisionRowsToHead(issueId: string, headSha: string) {
+    /** Bind every decision row of the card to `headSha` (null: a legacy row with no head). */
+    async function bindDecisionRowsToHead(issueId: string, headSha: string | null) {
       await db.update(issueExecutionDecisions).set({ deliveredHeadSha: headSha }).where(eq(issueExecutionDecisions.issueId, issueId));
     }
 
@@ -3522,21 +3542,45 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       };
     }
 
-    it("PATCH: the done after a reopen persists the completed ladder its consumers read (SUP-24233)", async () => {
-      const { companyId, implementerAgentId, issueId, identifier, firstStageId } = await seedBoardApprovedCard("S24233A");
-      await bindDecisionRowsToHead(issueId, APPROVED_HEAD);
+    /** The board closes the approved card, a wake reopens it with a null projection, and the return assignee closes it again. */
+    async function closeReopenAndCloseAgain(
+      card: { companyId: string; implementerAgentId: string; issueId: string; identifier: string },
+      branchHead: string | null = DELIVERY_HEAD,
+    ) {
       mockMergedBranch();
-      currentActor = boardOwner(companyId);
+      serveDeliveryBranchHead(branchHead);
+      currentActor = boardOwner(card.companyId);
       const boardClose = await request(app)
-        .patch(`/api/issues/${identifier}`)
+        .patch(`/api/issues/${card.identifier}`)
         .send({ status: "done", comment: "Approved and merged; closing." });
       expect(boardClose.status, JSON.stringify(boardClose.body)).toBe(200);
-      await db.update(issues).set({ status: "in_progress", executionState: null }).where(eq(issues.id, issueId));
+      await db.update(issues).set({ status: "in_progress", executionState: null }).where(eq(issues.id, card.issueId));
 
-      currentActor = agentActor(companyId, implementerAgentId, await seedRun(companyId, implementerAgentId, issueId));
-      const res = await request(app)
-        .patch(`/api/issues/${identifier}`)
+      currentActor = agentActor(card.companyId, card.implementerAgentId, await seedRun(card.companyId, card.implementerAgentId, card.issueId));
+      return request(app)
+        .patch(`/api/issues/${card.identifier}`)
         .send({ status: "done", comment: "Closing after the approved delivery.", doneTier: TIER2_DONE });
+    }
+
+    /** RA round 2: the close is refused, the card stays open and no completed ladder is written. */
+    async function expectHeadMismatchRefusal(
+      card: { companyId: string; issueId: string },
+      res: request.Response,
+      expected: { closingHeadSha: string | null; unboundStages: Array<{ stageId: string; deliveredHeadSha: string | null }> },
+    ) {
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toEqual({ code: "durable_approval_head_mismatch", ...expected });
+      const row = await issueRow(card.issueId);
+      expect(row?.status).toBe("in_progress");
+      expect(row?.executionState).toBeNull();
+      expect(await auditRows(card.companyId, card.issueId, "issue.done_transition_ladder_recovered_from_decisions")).toHaveLength(0);
+    }
+
+    it("PATCH: the done after a reopen persists the completed ladder its consumers read (SUP-24233)", async () => {
+      const card = await seedBoardApprovedCard("S24233A");
+      const { companyId, issueId, firstStageId } = card;
+
+      const res = await closeReopenAndCloseAgain(card);
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       const [closed] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -3565,63 +3609,108 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(headReview.status).toBe(409);
       expect(headReview.body.error).toBe("No certified approval head is recorded");
 
-      // The approvals are bound to APPROVED_HEAD. A receipt for a head they never
+      // The approvals are bound to DELIVERY_HEAD. A receipt for a head they never
       // saw is refused before any GitHub read.
       mockGhFetch.mockClear();
       const wrongHead = await request(app)
         .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
         .send(receiptRecoveryBody(LATER_HEAD, "recover-later-head"));
       expect(wrongHead.status, JSON.stringify(wrongHead.body)).toBe(409);
-      expect(wrongHead.body.details).toMatchObject({ code: "approval_head_mismatch", requestedHeadSha: LATER_HEAD, approvedHeadShas: [APPROVED_HEAD] });
+      expect(wrongHead.body.details).toEqual({
+        code: "approval_head_mismatch",
+        requestedHeadSha: LATER_HEAD,
+        unboundStages: [{ stageId: firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
+      });
       expect(mockGhFetch).not.toHaveBeenCalled();
       expect(await db.select().from(issueDeliveryReceipts).where(eq(issueDeliveryReceipts.sourceIssueId, issueId))).toHaveLength(0);
     });
 
-    it("PATCH: a done after a reopen on approvals bound to no head writes no completed ladder (fail closed)", async () => {
-      const { companyId, implementerAgentId, issueId, identifier } = await seedBoardApprovedCard("S24233B");
-      mockMergedBranch();
-      currentActor = boardOwner(companyId);
-      const boardClose = await request(app)
-        .patch(`/api/issues/${identifier}`)
-        .send({ status: "done", comment: "Approved and merged; closing." });
-      expect(boardClose.status, JSON.stringify(boardClose.body)).toBe(200);
-      await db.update(issues).set({ status: "in_progress", executionState: null }).where(eq(issues.id, issueId));
+    it("PATCH: a done after a reopen is refused when the approvals were made on another head than the one it closes (SUP-24233)", async () => {
+      const card = await seedBoardApprovedCard("S24233F");
+      await bindDecisionRowsToHead(card.issueId, APPROVED_HEAD);
 
-      currentActor = agentActor(companyId, implementerAgentId, await seedRun(companyId, implementerAgentId, issueId));
-      const res = await request(app)
-        .patch(`/api/issues/${identifier}`)
-        .send({ status: "done", comment: "Closing after the approved delivery.", doneTier: TIER2_DONE });
+      const res = await closeReopenAndCloseAgain(card);
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
-      const row = await issueRow(issueId);
-      expect(row?.status).toBe("done");
-      expect(row?.executionState).toBeNull();
-
-      currentActor = boardOwner(companyId);
+      await expectHeadMismatchRefusal(card, res, {
+        closingHeadSha: DELIVERY_HEAD,
+        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: APPROVED_HEAD }],
+      });
+      currentActor = boardOwner(card.companyId);
       const receipt = await request(app)
-        .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
-        .send(receiptRecoveryBody(LATER_HEAD, "recover-unbound"));
+        .post(`/api/issues/${card.issueId}/delivery-receipt-recovery`)
+        .send(receiptRecoveryBody(APPROVED_HEAD, "recover-approved-head"));
       expect(receipt.status, JSON.stringify(receipt.body)).toBe(409);
       expect(receipt.body.error).toBe("Delivery receipt recovery requires an approved decision");
     });
 
-    it("PATCH: approvals bound to different heads write no completed ladder (fail closed)", async () => {
+    it("PATCH: a done after a reopen on approvals bound to no head is refused (SUP-24233)", async () => {
+      const card = await seedBoardApprovedCard("S24233B");
+      await bindDecisionRowsToHead(card.issueId, null);
+
+      const res = await closeReopenAndCloseAgain(card);
+
+      await expectHeadMismatchRefusal(card, res, {
+        closingHeadSha: DELIVERY_HEAD,
+        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: null }],
+      });
+    });
+
+    it("PATCH: a done after a reopen on an abbreviated approval head is refused (SUP-24233)", async () => {
+      const card = await seedBoardApprovedCard("S24233G");
+      await bindDecisionRowsToHead(card.issueId, DELIVERY_HEAD.slice(0, 12));
+
+      const res = await closeReopenAndCloseAgain(card);
+
+      await expectHeadMismatchRefusal(card, res, {
+        closingHeadSha: DELIVERY_HEAD,
+        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD.slice(0, 12) }],
+      });
+    });
+
+    it("PATCH: a done after a reopen is refused when the delivery-branch head cannot be read (SUP-24233)", async () => {
+      const card = await seedBoardApprovedCard("S24233H");
+
+      const res = await closeReopenAndCloseAgain(card, null);
+
+      await expectHeadMismatchRefusal(card, res, {
+        closingHeadSha: null,
+        unboundStages: [{ stageId: card.firstStageId, deliveredHeadSha: DELIVERY_HEAD }],
+      });
+    });
+
+    it("PATCH: a done is refused when one stage's approval names another head (SUP-24233)", async () => {
       const seeded = await seedIssueAwaitingReview("S24233C", { stageCount: 2 });
       await recordBoardDecisions(seeded, "approved", APPROVED_AT, [
         { stageId: seeded.firstStageId, decidedForAgentId: seeded.reviewerAgentId },
         { stageId: seeded.secondStageId, decidedForAgentId: seeded.secondReviewerAgentId },
       ]);
-      await db.update(issueExecutionDecisions).set({ deliveredHeadSha: APPROVED_HEAD })
-        .where(and(eq(issueExecutionDecisions.issueId, seeded.issueId), eq(issueExecutionDecisions.stageId, seeded.firstStageId)));
       await db.update(issueExecutionDecisions).set({ deliveredHeadSha: LATER_HEAD })
         .where(and(eq(issueExecutionDecisions.issueId, seeded.issueId), eq(issueExecutionDecisions.stageId, seeded.secondStageId)));
 
       const res = await reopenAndClose(seeded);
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
-      const row = await issueRow(seeded.issueId);
-      expect(row?.status).toBe("done");
-      expect(row?.executionState).toBeNull();
+      await expectHeadMismatchRefusal(seeded, res, {
+        closingHeadSha: DELIVERY_HEAD,
+        unboundStages: [{ stageId: seeded.secondStageId, deliveredHeadSha: LATER_HEAD }],
+      });
+    });
+
+    it("recovery resolve: a done on approvals made on another head than the delivery-branch head is refused (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24233I");
+      await bindDecisionRowsToHead(seeded.issueId, APPROVED_HEAD);
+      await reopenWithNullState(seeded, seeded.implementerAgentId);
+      const runId = await seedRun(seeded.companyId, seeded.implementerAgentId, seeded.issueId);
+      await seedRecoveryAction(seeded, seeded.implementerAgentId, runId);
+      currentActor = agentActor(seeded.companyId, seeded.implementerAgentId, runId);
+      mockMergedBranch();
+      serveDeliveryBranchHead(DELIVERY_HEAD);
+
+      const res = await resolveRecoveryAsDone(seeded);
+
+      await expectHeadMismatchRefusal(seeded, res, {
+        closingHeadSha: DELIVERY_HEAD,
+        unboundStages: [{ stageId: seeded.firstStageId, deliveredHeadSha: APPROVED_HEAD }],
+      });
     });
 
     it("PATCH: an approval superseded by a later changes_requested still re-arms the stage (fail closed)", async () => {
@@ -3695,6 +3784,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         outcome: decision.outcome,
         body: `${decision.outcome}`,
         createdAt: decision.createdAt,
+        deliveredHeadSha: DELIVERY_HEAD,
       });
     }
 
@@ -3706,7 +3796,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         .where(eq(issues.id, seeded.issueId));
     }
 
-    /** Reopen with a null projection, back to the return assignee in_progress, then its Tier 2 `done`. */
+    /** Reopen with a null projection, back to the return assignee in_progress, then its Tier 2 `done` on the delivery head. */
     async function reopenAndClose(seeded: SeededCard, mockGitHub: () => void = mockMergedBranch) {
       await reopenWithNullState(seeded, seeded.implementerAgentId);
       currentActor = agentActor(
@@ -3715,6 +3805,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         await seedRun(seeded.companyId, seeded.implementerAgentId, seeded.issueId),
       );
       mockGitHub();
+      serveDeliveryBranchHead(DELIVERY_HEAD);
       return request(app)
         .patch(`/api/issues/${seeded.identifier}`)
         .send({ status: "done", comment: "Closing after the approved delivery.", doneTier: TIER2_DONE });
@@ -3992,7 +4083,6 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
     it("PATCH: a reopen to todo that commits first makes the in-flight durable-approval close refuse", async () => {
       const seeded = await seedParticipantApprovedCard("S24233D");
-      await bindDecisionRowsToHead(seeded.issueId, APPROVED_HEAD);
       let reopen: request.Response | undefined;
 
       const res = await reopenAndClose(seeded, () =>
@@ -4012,7 +4102,6 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
     it("PATCH: a close and a reopen that both commit first make the in-flight durable-approval close refuse", async () => {
       const seeded = await seedParticipantApprovedCard("S24233E");
-      await bindDecisionRowsToHead(seeded.issueId, APPROVED_HEAD);
       let winner: request.Response | undefined;
 
       const res = await reopenAndClose(seeded, () =>
@@ -4041,14 +4130,11 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       seeded: SeededCard,
       stale: request.Response,
       winner: request.Response,
+      expectedDetails: Record<string, unknown> = { code: "review_stall_policy_changed", issueId: seeded.issueId, stageId: null },
     ) {
       expect(winner.status, JSON.stringify(winner.body)).toBe(200);
       expect(stale.status, JSON.stringify(stale.body)).toBe(409);
-      expect(stale.body.details).toEqual({
-        code: "review_stall_policy_changed",
-        issueId: seeded.issueId,
-        stageId: null,
-      });
+      expect(stale.body.details).toEqual(expectedDetails);
       expect(await statusOf(seeded.issueId)).toBe("done");
     }
 
@@ -4064,7 +4150,13 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         }),
       );
 
-      await expectStaleCloseRefusedLikeDecidedClose(seeded, stale, winner!);
+      // SUP-24233: the winner's close is bound to the delivery head, so it
+      // writes the completed ladder. The stale close re-reads that state under
+      // the lock first and is refused by the durable-approval compare.
+      await expectStaleCloseRefusedLikeDecidedClose(seeded, stale, winner!, {
+        code: "durable_approval_close_conflict",
+        issueId: seeded.issueId,
+      });
     });
 
     it("PATCH: of two concurrent closes on a card with no review ladder, the one with the stale snapshot is refused", async () => {

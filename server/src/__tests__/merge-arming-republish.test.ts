@@ -442,6 +442,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
           actorUserId: null,
           outcome: "approved",
           body: "Approved",
+          // SUP-24233: approved on the head a receipt recovery names.
+          deliveredHeadSha: HEAD_SHA,
           createdAt: now,
           updatedAt: now,
         })),
@@ -1314,9 +1316,15 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
   });
 
-  it("refuses a recovery head that the stage approvals were not made on before any GitHub read (SUP-24233)", async () => {
+  it.each([
+    ["another head", OTHER_HEAD_SHA],
+    // RA round 2: a legacy row that records no head is not a match.
+    ["no head", null],
+    // RA round 2: an abbreviated head is not the requested full head.
+    ["an abbreviated head", HEAD_SHA.slice(0, 12)],
+  ])("refuses a recovery head when the stage approval records %s, before any GitHub read (SUP-24233)", async (_label, recordedHead) => {
     const { companyId, issueId } = await seedIssue();
-    await db.update(issueExecutionDecisions).set({ deliveredHeadSha: OTHER_HEAD_SHA }).where(eq(issueExecutionDecisions.issueId, issueId));
+    await db.update(issueExecutionDecisions).set({ deliveredHeadSha: recordedHead }).where(eq(issueExecutionDecisions.issueId, issueId));
     currentActor = boardActor(companyId);
 
     const res = await request(app)
@@ -1334,7 +1342,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     expect(res.body.details).toEqual({
       code: "approval_head_mismatch",
       requestedHeadSha: HEAD_SHA,
-      approvedHeadShas: [OTHER_HEAD_SHA],
+      unboundStages: [{ stageId: STAGE_ID, deliveredHeadSha: recordedHead }],
     });
     expect(mockGhFetch).not.toHaveBeenCalled();
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
