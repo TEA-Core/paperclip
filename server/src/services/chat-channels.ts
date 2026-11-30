@@ -23136,9 +23136,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 runtimeContext.credentialFingerprint)
           )
             return denied;
+          // Lock order: endpoint, issue, conversation
+          // (chat-publication-lock-order.ts). A writer that holds the task and
+          // then queues a reply on the conversation deadlocks with a
+          // conversation lock taken before the task. Read the conversation
+          // without a lock to find its task; lock and re-read it after the
+          // task, and authorize against the locked row.
           // A replay selects only its original target, including a completed
           // generation. Never reinterpret an old close as a new task's command.
-          const conversation = receipt
+          const candidate = receipt
             ? receipt.target
               ? await tx
                   .select()
@@ -23150,7 +23156,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                       eq(chatConversations.id, receipt.target.conversationId),
                     ),
                   )
-                  .for("update")
                   .then((rows) => rows[0] ?? null)
               : null
             : invocation.sourceKind !== "guild_channel"
@@ -23173,25 +23178,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   )
                   .orderBy(desc(chatConversations.sessionGeneration))
                   .limit(1)
-                  .for("update")
                   .then((rows) => rows[0] ?? null)
               : null;
-          if (
-            (receipt?.target && !conversation) ||
-            (conversation &&
-              (conversation.externalConversationId !== invocation.channelId ||
-                conversation.externalThreadId !== invocation.threadId ||
-                conversation.isDirectMessage !==
-                  (invocation.sourceKind === "direct_message") ||
-                !["active", "waiting", "completed"].includes(
-                  conversation.state,
-                ) ||
-                (receipt?.target &&
-                  (conversation.issueId !== receipt.target.issueId ||
-                    conversation.sessionGeneration !==
-                      receipt.target.sessionGeneration))))
-          )
-            return denied;
           const resource =
             invocation.sourceKind === "direct_message"
               ? null
@@ -23213,8 +23201,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           if (
             invocation.sourceKind === "direct_message"
               ? !endpoint.allowDirectMessages
-              : !nonDirectDestinationAllowed(endpoint, resource) ||
-                (conversation && conversation.resourceId !== resource?.id)
+              : !nonDirectDestinationAllowed(endpoint, resource)
           )
             return denied;
           const authorization = await lockCurrentPrincipalAuthorization(
@@ -23227,20 +23214,52 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             authorization.userId !== principal.userId
           )
             return denied;
-          const issue = conversation
+          const issue = candidate
             ? await tx
                 .select()
                 .from(issues)
                 .where(
                   and(
                     eq(issues.companyId, scope.companyId),
-                    eq(issues.id, conversation.issueId),
+                    eq(issues.id, candidate.issueId),
                   ),
                 )
                 .for("share")
                 .then((rows) => rows[0] ?? null)
             : null;
-          if (conversation && !issue) return denied;
+          if (candidate)
+            await lockPublicationScopes(
+              tx,
+              { endpointIds: [], conversationIds: [candidate.id] },
+              "update",
+            );
+          const conversation = candidate
+            ? await tx
+                .select()
+                .from(chatConversations)
+                .where(eq(chatConversations.id, candidate.id))
+                .then((rows) => rows[0] ?? null)
+            : null;
+          if (
+            (receipt?.target && !conversation) ||
+            (candidate &&
+              (!conversation || !issue || conversation.issueId !== issue.id)) ||
+            (conversation &&
+              (conversation.externalConversationId !== invocation.channelId ||
+                conversation.externalThreadId !== invocation.threadId ||
+                conversation.isDirectMessage !==
+                  (invocation.sourceKind === "direct_message") ||
+                !["active", "waiting", "completed"].includes(
+                  conversation.state,
+                ) ||
+                (invocation.sourceKind !== "direct_message" &&
+                  conversation.resourceId !== resource?.id) ||
+                (receipt?.target &&
+                  (conversation.issueId !== receipt.target.issueId ||
+                    conversation.sessionGeneration !==
+                      receipt.target.sessionGeneration))))
+          )
+            return denied;
           const ownership = discordGatewayOwnerships.get(scope.endpointId);
           if (
             !ownership ||
@@ -26197,20 +26216,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       );
       if (!currentEndpoint || currentEndpoint.provider !== "slack") return null;
 
-      const conversation = await tx
+      // Lock order: endpoint, issue, conversation (chat-publication-lock-order.ts).
+      // A writer that holds the task and then resumes the conversation or
+      // queues a reply on it deadlocks with a conversation lock taken before
+      // the task. Read the conversation without a lock to find its task, lock
+      // the task, then lock and re-read the conversation.
+      const currentConversation = and(
+        eq(chatConversations.companyId, currentEndpoint.companyId),
+        eq(chatConversations.endpointId, currentEndpoint.id),
+        eq(chatConversations.externalThreadId, event.threadId),
+        inArray(chatConversations.state, ["active", "waiting"]),
+      );
+      const candidate = await tx
         .select()
         .from(chatConversations)
-        .where(
-          and(
-            eq(chatConversations.companyId, currentEndpoint.companyId),
-            eq(chatConversations.endpointId, currentEndpoint.id),
-            eq(chatConversations.externalThreadId, event.threadId),
-            inArray(chatConversations.state, ["active", "waiting"]),
-          ),
-        )
+        .where(currentConversation)
         .orderBy(desc(chatConversations.sessionGeneration))
         .limit(1)
-        .for("update")
         .then((rows) => rows[0] ?? null);
       const principal = await tx
         .select()
@@ -26230,20 +26252,40 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         )
         .for("update")
         .then((rows) => rows[0] ?? null);
-      const issue = conversation
+      const candidateIssue = candidate
         ? await tx
             .select()
             .from(issues)
             .where(
               and(
                 eq(issues.companyId, currentEndpoint.companyId),
-                eq(issues.id, conversation.issueId),
+                eq(issues.id, candidate.issueId),
                 eq(issues.assigneeAgentId, currentEndpoint.assignedAgentId),
               ),
             )
             .for("update")
             .then((rows) => rows[0] ?? null)
         : null;
+      if (candidate)
+        await lockPublicationScopes(
+          tx,
+          { endpointIds: [], conversationIds: [candidate.id] },
+          "update",
+        );
+      const conversation = candidate
+        ? await tx
+            .select()
+            .from(chatConversations)
+            .where(
+              and(
+                currentConversation,
+                eq(chatConversations.id, candidate.id),
+                eq(chatConversations.issueId, candidate.issueId),
+              ),
+            )
+            .then((rows) => rows[0] ?? null)
+        : null;
+      const issue = conversation ? candidateIssue : null;
 
       // Slack carries fractional event timestamps. Treat that exact instant as
       // the cancellation boundary so a run admitted even milliseconds after
