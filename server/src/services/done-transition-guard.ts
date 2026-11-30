@@ -2971,8 +2971,9 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
         `Accepted form: ${TIER2_RECORD_ONLY_FORM}`,
     );
   }
-  // Collapse tabs, double spaces, and line breaks so `exit\t0` or `exit  0` is judged
-  // like `exit 0` instead of drawing a false missing-counter refusal.
+  // Collapse whitespace runs (tabs, double spaces, and non-breaking spaces or form
+  // feeds, which the `[ \t]+` counter separators do not match) so `exit<NBSP>0` is
+  // judged like `exit 0` instead of drawing a false missing-counter refusal.
   const normalizedPredicate = predicateResult!.replace(/\s+/g, " ");
   const counterRefusal = checkRecordOnlyProbeCounters(normalizedPredicate);
   if (counterRefusal) return counterRefusal;
