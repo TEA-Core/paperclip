@@ -8539,16 +8539,22 @@ async function evaluateDoneTransitionGuardCore(
  * close outcome, or null when it could. The proof only answers outstanding
  * landing debt; it never overrides a core guard refusal such as a measured
  * ahead-of-base or foreign execution branch. Writes no audit rows.
+ * `decisionCarried` measures the close as the pending final review approval that
+ * will close the card (pendingFinalAgentReview), so the stage that approval
+ * decides does not count as missing.
  */
 export async function boardLandingProofCloseBlocker(
   db: Db,
   issue: Parameters<typeof evaluateDoneTransitionGuardCore>[1],
   landingDebtOwed: boolean,
+  options: { decisionCarried?: boolean } = {},
 ): Promise<string | null> {
   if (!landingDebtOwed) {
     return "the card owes no repository landing debt, so a landing proof cannot change its close";
   }
-  const core = await evaluateDoneTransitionGuardCore(db, issue, null, false, { quiet: true }, undefined, true);
+  const core = await evaluateDoneTransitionGuardCore(
+    db, issue, null, options.decisionCarried ?? false, { quiet: true }, undefined, true,
+  );
   if (!core.allowed) {
     return `the done guard refuses this close for a reason a landing proof does not answer: ${core.reason}`;
   }
@@ -8575,8 +8581,10 @@ export async function evaluateDoneTransitionGuard(
   storedDeliveryRequirement?: IssueDeliveryRequirement | null,
   landingDebtOwed = false,
   // SUP-25193: only a board close may present a board-attached merged-PR landing
-  // proof. Every other door (agent closes, the landing backstop) leaves it off, so
-  // no agent close path accepts more evidence than it did before.
+  // proof, plus the final approval by the independent agent reviewer of a card
+  // waiting only on that review (pendingFinalAgentReview). Every other door
+  // (other agent closes, the landing backstop) leaves it off, so no other agent
+  // close path accepts more evidence than it did before.
   options: { acceptBoardLandingProof?: boolean } = {},
 ): Promise<DoneTransitionGuardResult> {
   const observer: { census?: DoneTransitionCensus; landingContext?: IssueRepoContext } = {};

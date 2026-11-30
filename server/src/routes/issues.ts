@@ -59,7 +59,9 @@ import {
   BOARD_LANDING_PROOF_ACTION,
   BOARD_LANDING_PROOF_WORK_PRODUCT_SOURCE,
   boardLandingProofIneligibility,
+  isPendingFinalAgentReviewApproval,
   loadAttachedBoardLandingProof,
+  pendingFinalAgentReview,
   verifyBoardLandingProof,
 } from "../services/board-landing-proof.js";
 import {
@@ -5873,6 +5875,12 @@ export function issueRoutes(
     // whose request can change it. The guard's record-only skip then applies
     // only when this is record_only too.
     storedDeliveryRequirement?: IssueDeliveryRequirement | null;
+    // SUP-25193: set only by a door whose close is the independent agent
+    // reviewer's approval of the final pending review stage of a record_only card
+    // (isPendingFinalAgentReviewApproval). That close, like a board close, may
+    // present the board-attached merged-PR landing proof, re-verified here and
+    // again under the issue lock. The reviewer cannot attach a proof itself.
+    pendingFinalAgentReviewApproval?: boolean;
   }): Promise<DoneTransitionGuardOutcome> {
     const {
       issue,
@@ -5895,8 +5903,9 @@ export function issueRoutes(
       decisionCarried,
       storedDeliveryRequirement,
       debt.owed,
-      // SUP-25193: a board-attached landing proof counts only on a board close.
-      { acceptBoardLandingProof: boardActor },
+      // SUP-25193: a board-attached landing proof counts only on a board close,
+      // or on the independent reviewer's final approval of a card waiting on it.
+      { acceptBoardLandingProof: boardActor || input.pendingFinalAgentReviewApproval === true },
     );
     // `locked` is the row the terminal write just returned: that UPDATE holds the
     // issue row lock until commit, so the debt rows read here are serialized.
@@ -14670,7 +14679,11 @@ export function issueRoutes(
       return;
     }
     const landingDebtOwed = (await prepareLandingDebtClose(db, existing)).owed;
-    const cannotClose = await boardLandingProofCloseBlocker(db, existing, landingDebtOwed);
+    // A card waiting on its final independent agent review closes through that
+    // reviewer's decision-carrying approval, so measure the close that way.
+    const cannotClose = await boardLandingProofCloseBlocker(db, existing, landingDebtOwed, {
+      decisionCarried: pendingFinalAgentReview(existing) !== null,
+    });
     if (cannotClose) {
       res.status(409).json({
         error: `Landing proof refused: ${cannotClose}`,
@@ -14814,7 +14827,9 @@ export function issueRoutes(
       proof,
       landingDebtOwed,
       landingDebtDischarged: false,
-      next: "Close the card with a board PATCH {\"status\":\"done\"}; the close re-verifies this proof and discharges any landing debt atomically.",
+      next: pendingFinalAgentReview(existing)
+        ? "The card's final review stage is still pending: its agent reviewer approves the stage; that approval re-verifies this proof and discharges any landing debt atomically."
+        : "Close the card with a board PATCH {\"status\":\"done\"}; the close re-verifies this proof and discharges any landing debt atomically.",
     });
   });
 
@@ -22145,6 +22160,15 @@ export function issueRoutes(
         noRepositoryLandingCloser: closingActor,
         zeroDeltaRecheckedAtWrite: true,
         storedDeliveryRequirement: existing.deliveryRequirement,
+        pendingFinalAgentReviewApproval:
+          req.actor.type === "agent" &&
+          !requestRewritesPolicy &&
+          effectiveDeliveryRequirement === existing.deliveryRequirement &&
+          isPendingFinalAgentReviewApproval(existing, {
+            actorAgentId: actor.agentId ?? null,
+            decision: transition.decision,
+            nextExecutionState: transition.patch.executionState,
+          }),
       });
       if (!outcome.ok) {
         res.status(outcome.status).json(outcome.body);
@@ -28254,6 +28278,13 @@ export function issueRoutes(
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
+          pendingFinalAgentReviewApproval:
+            req.actor.type === "agent" &&
+            isPendingFinalAgentReviewApproval(currentIssue, {
+              actorAgentId: actor.agentId ?? null,
+              decision: transition.decision,
+              nextExecutionState: transition.patch.executionState,
+            }),
         });
         if (!outcome.ok) {
           res.status(outcome.status).json(outcome.body);
