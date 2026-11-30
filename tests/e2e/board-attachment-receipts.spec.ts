@@ -126,13 +126,6 @@ async function upload(
   return receipt;
 }
 
-// A test can end while a route callback is still awaiting route.fetch() (its
-// API poll observes the committed row before the handler sees the response).
-// Drop those handlers so the late "Test ended" error cannot fail the next test.
-test.afterEach(async ({ page }) => {
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-});
-
 for (const classic of [false, true]) {
   test(`uploaded file and image receipts survive reload and bind exactly once (classic=${classic})`, async ({
     page,
