@@ -135,12 +135,14 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
         await expect(notice.getByRole("link", { name: "Inspect run" }))
           .toHaveAttribute("href", new RegExp(`/agents/${agent.id}/runs/${sourceRunId}$`));
         await expect(notice.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
-        const presentation = await notice.evaluate(element => {
+        // A one-shot read can land on a notice node React is replacing; a detached node computes
+        // empty styles (NaN border), so poll until the attached notice reports its presentation.
+        const readPresentation = () => notice.evaluate(element => {
           const style = getComputedStyle(element);
           return { border: style.borderTopWidth, background: style.backgroundColor };
         });
-        expect(parseFloat(presentation.border)).toBeGreaterThan(0);
-        expect(presentation.background).not.toBe("rgba(0, 0, 0, 0)");
+        await expect.poll(async () => parseFloat((await readPresentation()).border)).toBeGreaterThan(0);
+        await expect.poll(async () => (await readPresentation()).background).not.toBe("rgba(0, 0, 0, 0)");
         await test.info().attach("recovery-notice", { body: await notice.screenshot(), contentType: "image/png" });
       }
       if (action === "queued_interrupt") {
