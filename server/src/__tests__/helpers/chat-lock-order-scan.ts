@@ -19,7 +19,7 @@
  *   - a raw `sql` template with a `FOR ...` clause on `chat_conversations`.
  * An issue row lock is the same shapes on `issues` / `issues`.
  *
- * An issue lock taken with `noWait` never waits, so it cannot close a cycle and
+ * An issue lock taken with `noWait: true` never waits, so it cannot close a cycle and
  * is not reported.
  *
  * Limits, so the guard is not read as proof: it is lexical and local to one
@@ -37,7 +37,7 @@ export type LockOrderViolation = {
   conversationLine: number;
   /** 1-based line of the issue lock that follows it. */
   issueLine: number;
-  /** Nearest preceding declared function, to name the writer. */
+  /** Nearest named function that encloses the conversation lock, to name the writer. */
   writer: string | null;
 };
 
@@ -95,34 +95,55 @@ function statementStart(code: string, pos: number): number {
   return 0;
 }
 
+type FunctionBody = { start: number; end: number; name: string | null };
+
+/** Start of the parameter list in `text` that ends at its last `)`, or -1. */
+function paramsStart(text: string): number {
+  let depth = 0;
+  for (let k = text.length - 1; k >= 0; k--) {
+    if (text[k] === ")") depth++;
+    else if (text[k] === "(" && --depth === 0) return k;
+  }
+  return -1;
+}
+
+/** Name bound to an arrow function whose `=>` ends `before`: `const name = async (...) =>` or `name: (...) =>`. */
+function arrowName(before: string): string | null {
+  let head = before.slice(0, -2).trimEnd();
+  const returnType = /\)\s*(?::\s*[^{};=()]*)?$/.exec(head);
+  if (returnType) {
+    const start = paramsStart(head.slice(0, head.length - returnType[0].length + 1));
+    if (start < 0) return null;
+    head = head.slice(0, start);
+  } else head = head.replace(/[A-Za-z_$][\w$]*$/, "");
+  head = head.trimEnd().replace(/\basync$/, "").trimEnd();
+  return /([A-Za-z_$][\w$]*)\s*(?::\s*[^=;{}()]*)?(?:=|:)$/.exec(head)?.[1] ?? null;
+}
+
 /** Function-body ranges: `{` that follows `=>`, or the `)` of a non-control parameter list. */
-function functionBodies(code: string): Array<{ start: number; end: number }> {
-  const bodies: Array<{ start: number; end: number }> = [];
-  const open: Array<{ at: number; isFunction: boolean }> = [];
+function functionBodies(code: string): FunctionBody[] {
+  const bodies: FunctionBody[] = [];
+  const open: Array<{ at: number; isFunction: boolean; name: string | null }> = [];
   for (let i = 0; i < code.length; i++) {
     const c = code[i];
     if (c === "{") {
       const before = code.slice(Math.max(0, i - 400), i).trimEnd();
       let isFunction = before.endsWith("=>");
+      let name = isFunction ? arrowName(before) : null;
       if (!isFunction) {
         // `name(args) {` or `name(args): ReturnType {`; not `if (...) {` and friends.
         const header = /\)\s*(?::\s*[^{};=()]*)?$/.exec(before);
         if (header) {
-          const closeAt = before.length - header[0].length;
-          let depth = 0;
-          let k = closeAt;
-          for (; k >= 0; k--) {
-            if (before[k] === ")") depth++;
-            else if (before[k] === "(" && --depth === 0) break;
-          }
+          const k = paramsStart(before.slice(0, before.length - header[0].length + 1));
           const word = /([A-Za-z_$][\w$]*)\s*$/.exec(before.slice(0, Math.max(0, k)))?.[1];
           isFunction = k >= 0 && !(word && CONTROL_KEYWORDS.has(word));
+          name = isFunction && word && word !== "function" ? word : null;
         }
       }
-      open.push({ at: i, isFunction });
+      open.push({ at: i, isFunction, name });
     } else if (c === "}") {
       const top = open.pop();
-      if (top?.isFunction) bodies.push({ start: top.at, end: i });
+      if (top?.isFunction) bodies.push({ start: top.at, end: i, name: top.name });
     }
   }
   if (open.length > 0) throw new Error("unbalanced braces: the lexer lost sync");
@@ -165,7 +186,7 @@ function collectEvents(source: string): LockEvent[] {
     }
     // `.for("update", { of: chatEndpoints })` narrows the lock target.
     const options = code.slice(m.index, close);
-    const noWait = /\bnoWait\b/.test(options);
+    const noWait = /\bnoWait\s*:\s*true\b/.test(options);
     const of = /\bof\s*:\s*\[?\s*([\w$,\s]+?)\s*\]?\s*(?:[,}]|$)/.exec(options)?.[1];
     const targets = of ? of.split(",").map((s) => s.trim()) : [...tables];
     for (const name of targets) {
@@ -189,13 +210,14 @@ function collectEvents(source: string): LockEvent[] {
   // Raw SQL: a FOR clause naming the table it locks.
   for (const m of source.matchAll(/\bsql\s*`([^`]*)`/g)) {
     const text = m[1]!;
-    const lock = RAW_LOCK.exec(text.replace(/\s+/g, " "));
+    const flat = text.replace(/\s+/g, " ");
+    const lock = RAW_LOCK.exec(flat);
     if (!lock) continue;
     const before = text.slice(0, lock.index).replace(/\s+/g, " ");
     const targets = lock[1]
       ? lock[1].split(",").map((s) => s.trim().split(/\s+/)[0]!)
       : [...before.matchAll(/\b(?:from|join)\s+(?:"?\w+"?\.)?"?(\w+)"?/gi)].map((t) => t[1]!);
-    const noWait = /\bnowait\b/i.test(text);
+    const noWait = /^\s*nowait\b/i.test(flat.slice(lock.index + lock[0].length));
     for (const name of targets) {
       const kind = tableKind(name);
       if (kind) events.push({ kind, pos: m.index, noWait });
@@ -207,11 +229,9 @@ function collectEvents(source: string): LockEvent[] {
 export function findConversationBeforeIssueLocks(file: string, source: string): LockOrderViolation[] {
   if (!/chatConversations|chat_conversations|lockPublicationScope/.test(source)) return [];
   const bodies = functionBodies(blankNonCode(source));
-  const innermost = (pos: number) => {
-    let best: { start: number; end: number } | null = null;
-    for (const b of bodies) if (b.start <= pos && pos < b.end && (!best || b.start > best.start)) best = b;
-    return best?.start ?? -1;
-  };
+  const enclosing = (pos: number) =>
+    bodies.filter((b) => b.start <= pos && pos < b.end).sort((a, b) => b.start - a.start);
+  const innermost = (pos: number) => enclosing(pos)[0]?.start ?? -1;
   const byBody = new Map<number, LockEvent[]>();
   for (const event of collectEvents(source)) {
     const key = innermost(event.pos);
@@ -224,12 +244,11 @@ export function findConversationBeforeIssueLocks(file: string, source: string): 
     const conversation = events.find((e) => e.kind === "conversation");
     const issue = conversation && events.find((e) => e.kind === "issue" && !e.noWait && e.pos > conversation.pos);
     if (conversation && issue) {
-      const declared = [...source.slice(0, conversation.pos).matchAll(/^[ \t]*(?:export\s+)?(?:async\s+)?function\s+([\w$]+)/gm)];
       violations.push({
         file,
         conversationLine: lineOf(conversation.pos),
         issueLine: lineOf(issue.pos),
-        writer: declared.at(-1)?.[1] ?? null,
+        writer: enclosing(conversation.pos).find((b) => b.name)?.name ?? null,
       });
     }
   }

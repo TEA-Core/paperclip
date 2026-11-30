@@ -210,9 +210,11 @@ close a cycle.
 
 The guard change does not alter these two writers. Both are listed in
 `KNOWN_WRONG_ORDER_WRITERS` in
-`server/src/__tests__/chat-publication-lock-order-guard.test.ts`. That list may
-only shrink: the test fails when a listed writer no longer locks in the wrong
-order, so the fix removes its entry.
+`server/src/__tests__/chat-publication-lock-order-guard.test.ts`, one entry
+per violation, named after the nearest named function that encloses the
+conversation lock. A second wrong-order body in a listed writer fails the
+guard. That list may only shrink: the test fails when a listed writer no longer
+locks in the wrong order, so the fix removes its entry.
 
 ## Guard
 
@@ -223,8 +225,9 @@ can wait. It counts three kinds of conversation lock: a drizzle `.for(...)` on
 `chatConversations` (also through a local `const query = () => ...` builder),
 a `lockPublicationScope` or `lockPublicationScopes` call that passes a
 conversation id, and a raw `FOR ...` clause on `chat_conversations`. Issue
-locks are the same shapes on `issues`. A lock with `noWait` does not wait and
-is not reported as the later issue lock.
+locks are the same shapes on `issues`. An issue lock with `noWait: true` (or a
+raw `NOWAIT` right after its `FOR` clause) does not wait and is not reported as
+the later issue lock; any other `noWait` value can wait and is reported.
 
 Tests in the same file run the scanner on synthetic writers: each wrong-order
 shape is reported, and the documented order is not (the endpoint through the
