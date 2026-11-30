@@ -19,7 +19,7 @@
  *   - a raw `sql` template with a `FOR ...` clause on `chat_conversations`.
  * An issue row lock is the same shapes on `issues` / `issues`.
  *
- * An issue lock taken with `noWait: true` never waits, so it cannot close a cycle and
+ * An issue lock taken with a literal `{ noWait: true }` options object never waits, so it cannot close a cycle and
  * is not reported.
  *
  * Limits, so the guard is not read as proof: it is lexical and local to one
@@ -186,7 +186,8 @@ function collectEvents(source: string): LockEvent[] {
     }
     // `.for("update", { of: chatEndpoints })` narrows the lock target.
     const options = code.slice(m.index, close);
-    const noWait = /\bnoWait\s*:\s*true\b/.test(options);
+    const lockOptions = (topLevelArgs(code.slice(m.index + m[0].length, close))[1] ?? "").trim();
+    const noWait = /^\{[^{}]*\}$/.test(lockOptions) && /\bnoWait\s*:\s*true\b/.test(lockOptions);
     const of = /\bof\s*:\s*\[?\s*([\w$,\s]+?)\s*\]?\s*(?:[,}]|$)/.exec(options)?.[1];
     const targets = of ? of.split(",").map((s) => s.trim()) : [...tables];
     for (const name of targets) {
