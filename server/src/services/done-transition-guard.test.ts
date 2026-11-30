@@ -314,6 +314,19 @@ function setupDbMock(rows: { executionWorkspaces?: Record<string, unknown>[]; pr
   });
 }
 
+// Makes the card's PR work-product read fail, keeping every other seeded read.
+function failWorkProductReads() {
+  const seeded = vi.mocked(mockDb.select).getMockImplementation()!;
+  vi.mocked(mockDb.select).mockImplementation(((cols?: unknown) => {
+    const query = (seeded as (cols?: unknown) => { from: (table: unknown) => unknown })(cols);
+    return {
+      ...query,
+      from: (table: unknown) =>
+        table === issueWorkProductsTable ? { where: () => Promise.reject(new Error("db down")) } : query.from(table),
+    };
+  }) as never);
+}
+
 vi.mock("./github-fetch.js", () => ({
   ghFetch: vi.fn(),
   gitHubApiBase: (hostname: string) =>
@@ -5199,17 +5212,6 @@ describe("evaluateDoneTransitionGuard", () => {
       describe("merged-PR attribution to the card (SUP-25777)", () => {
         const landHit = () => ({ total_count: 1, items: [{ number: 7, title: "Land SUP-12345", body: null }] });
         const sharedHead = { head: { ref: "fm/shared-carrier" } };
-        const failWorkProductReads = () => {
-          const seeded = vi.mocked(mockDb.select).getMockImplementation()!;
-          vi.mocked(mockDb.select).mockImplementation(((cols?: unknown) => {
-            const query = (seeded as (cols?: unknown) => { from: (table: unknown) => unknown })(cols);
-            return {
-              ...query,
-              from: (table: unknown) =>
-                table === issueWorkProductsTable ? { where: () => Promise.reject(new Error("db down")) } : query.from(table),
-            };
-          }) as never);
-        };
 
         it.each([
           ["a branch naming another card", { head: { ref: "SUP-99999-other-card" } }],
@@ -5299,7 +5301,7 @@ describe("evaluateDoneTransitionGuard", () => {
           expect(result.reason).toContain("uncommitted work");
         });
 
-        it("treats unreadable card links as an unmeasured merged-PR probe", async () => {
+        it("refuses a dirty worktree when the card links cannot be read (SUP-25791)", async () => {
           setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
           failWorkProductReads();
           mockGitProbe("5", "0", " M server/src/x.ts");
@@ -5307,7 +5309,74 @@ describe("evaluateDoneTransitionGuard", () => {
           const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
           expect(result.allowed).toBe(false);
           expect(result.reason).toContain("merged-PR probe for SUP-12345 could not be measured");
+          expect(result.skipReason).toContain("merged_pr_probe_failed:card_links");
+        });
+
+        it("refuses a clean worktree, instead of failing open, when the card links cannot be read (SUP-25791)", async () => {
+          setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+          failWorkProductReads();
+          mockGitProbe("5", "0", "");
+          routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(false);
+          expect(result.mechanism).toBe("delivery");
+          expect(result.reason).toContain("the card's PR links could not be read");
+          expect(result.skipReason).toContain("merged_pr_probe_failed:card_links");
+          expect(result.skipReason).toContain(`foreign_workspace_branch:${foreignBranch}:SUP-12345`);
+        });
+
+        it("still counts a merged PR from the card's own branch when the card links cannot be read (SUP-25791)", async () => {
+          setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+          failWorkProductReads();
+          mockGitProbe("5", "0", "");
+          routes([], landHit, defaultBranch, defaultBranch, ownBranchHead);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(true);
+          expect(result.skipReason).toContain("merged_pr_attribution:own_branch:TEA-Core/paperclip#7");
+        });
+
+        it("still fails open on a clean worktree when the GitHub merged-PR search cannot answer (SUP-25791 keeps SUP-13199)", async () => {
+          setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+          mockGitProbe("5", "0", "");
+          routes([], () => ({ items: "malformed" }), defaultBranch, defaultBranch, sharedHead);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(true);
           expect(result.skipReason).toContain("foreign_workspace_branch_probe_failed:merged_pr");
+          expect(result.skipReason).not.toContain("card_links");
+        });
+
+        it.each([
+          ["a URL on another host", { externalId: null, url: "https://gitlab.com/TEA-Core/paperclip/pull/7", metadata: null }],
+          ["an external id and a URL on another host", { externalId: "TEA-Core/paperclip#7", url: "https://evil.example/TEA-Core/paperclip/pull/7", metadata: null }],
+          ["a repository and PR number and a URL on another host", { externalId: null, url: "https://gitlab.com/TEA-Core/paperclip/pull/7", metadata: { repository: "TEA-Core/paperclip", prNumber: 7 } }],
+          ["an external id and an unparseable URL", { externalId: "TEA-Core/paperclip#7", url: "TEA-Core/paperclip/pull/7", metadata: null }],
+        ])("does not count a merged PR whose only link is a PR work product with %s (SUP-25791)", async (_label, link) => {
+          setupDbMock({
+            executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+            issueWorkProducts: [{ status: "merged", ...link }],
+          });
+          mockGitProbe("5", "0", " M server/src/x.ts");
+          routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(false);
+          expect(result.reason).toContain("uncommitted work");
+          expect(result.skipReason ?? "").not.toContain("merged_pr_attribution");
+        });
+
+        it.each([
+          ["an upper-case forge host", { externalId: null, url: "https://GitHub.com/TEA-Core/paperclip/pull/7", metadata: null }],
+          ["the www alias of the forge host", { externalId: null, url: "https://www.github.com/TEA-Core/paperclip/pull/7", metadata: null }],
+          ["an external id and a URL on the forge host", { externalId: "TEA-Core/paperclip#7", url: "https://github.com/TEA-Core/paperclip/pull/7", metadata: null }],
+        ])("counts a merged PR linked by a PR work product whose URL is on %s (SUP-25791)", async (_label, link) => {
+          setupDbMock({
+            executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+            issueWorkProducts: [{ status: "merged", ...link }],
+          });
+          mockGitProbe("5", "0", " M server/src/x.ts");
+          routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(true);
+          expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
         });
 
         it("does not count an unmerged PR naming the card from its own branch", async () => {
@@ -5609,6 +5678,32 @@ describe("evaluateDoneTransitionGuard", () => {
         expect(mockVerifyBoardLandingProof).toHaveBeenCalled();
       });
 
+      it("keeps a live merged linked PR as delivery proof when the card links cannot be read (SUP-25791)", async () => {
+        worktreeStatus("");
+        failWorkProductReads();
+        ghFetchMock.mockImplementation(async (url: string) => {
+          if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+          if (url.includes("/search/issues")) {
+            return new Response(JSON.stringify({ total_count: 1, items: [{ number: 7, title: "Land SUP-12345", body: null }] }), { status: 200 });
+          }
+          if (/\/repos\/[^/]+\/[^/]+$/.test(url)) {
+            return new Response(JSON.stringify({ default_branch: "fold/tea-patches-v2026.722.0" }), { status: 200 });
+          }
+          if (url.endsWith("/pulls/7")) {
+            return new Response(JSON.stringify({
+              merged: true, base: { ref: "fold/tea-patches-v2026.722.0" }, head: { ref: "fm/shared-carrier" },
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({}), { status: 404 });
+        });
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+        mockVerifyBoardLandingProof.mockResolvedValue(verified);
+        const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+        expect(result.allowed).toBe(true);
+        expect(result.skipReason).toContain("squash_merged_linked_pr:1255");
+        expect(result.skipReason ?? "").not.toContain("card_links");
+      });
+
       describe("with a clean worktree, an unverified PR leaves the landing unproven", () => {
         beforeEach(() => worktreeStatus(""));
 
@@ -5890,6 +5985,29 @@ describe("evaluateDoneTransitionGuard", () => {
           details: expect.objectContaining({ reason: "branch_absent_on_remote", mergedPrCount: 0 }),
         }),
       );
+    });
+
+    it("refuses the branch-absent close, instead of failing open, when the card links cannot be read (SUP-25791)", async () => {
+      setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow()] });
+      failWorkProductReads();
+      mockGitProbe("5", "1");
+      carrierDeliveryFetch("SUP-99999-other-card");
+      const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+      expect(result.allowed).toBe(false);
+      expect(result.mechanism).toBe("delivery");
+      expect(result.reason).toContain("the card's PR links could not be read");
+      expect(result.skipReason).toContain("merged_pr_probe_failed:card_links");
+      expect(result.skipReason ?? "").not.toContain("branch_absent_merged_pr_probe_failed");
+    });
+
+    it("keeps the decision-carrying exemption on the branch-absent close when the card links cannot be read (SUP-25791)", async () => {
+      setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow()] });
+      failWorkProductReads();
+      mockGitProbe("5", "1");
+      carrierDeliveryFetch("SUP-99999-other-card");
+      const result = await evaluateDoneTransitionGuard(mockDb, issue, null, true);
+      expect(result.allowed).toBe(true);
+      expect(result.skipReason ?? "").not.toContain("card_links");
     });
 
     it("allows transition when compare API returns 404 with issue-attributable commits and the merged-PR probe is unmeasurable", async () => {
