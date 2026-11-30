@@ -46,6 +46,12 @@ import {
 } from "../services/issue-thread-interactions.js";
 import { evaluateDoneTransitionGuard, prepareLandingDebtClose } from "../services/done-transition-guard.js";
 import { agentService } from "../services/agents.js";
+import { getNativeReviewAssignment } from "../services/native-runtime/native-review-participant.js";
+
+vi.mock("../services/native-runtime/native-review-participant.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/native-runtime/native-review-participant.js")>();
+  return { ...actual, getNativeReviewAssignment: vi.fn(actual.getNativeReviewAssignment) };
+});
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -271,6 +277,63 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     await expect(interactionsSvc.getById(created.id)).resolves.toMatchObject({ status: "pending" });
     const [row] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
     expect(row?.status).toBe("in_review");
+  });
+
+  describe("native completion review accept on a card with unpaid landing debt", () => {
+    async function seedDebtReview() {
+      const { companyId, issueId } = await seedConfirmationIssue("Native review debt actors");
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+      await db.insert(activityLog).values({
+        companyId, actorType: "system", actorId: "test", action: "issue.delivery_requirement_reclassified",
+        entityType: "issue", entityId: issueId, details: { landingCheckOwed: true },
+      });
+      const created = await interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation", continuationPolicy: "wake_assignee",
+        payload: {
+          version: 1, prompt: "Approve completion?",
+          target: { type: "custom", key: "native_completion_review", revisionId: "decision-1" },
+        },
+      }, { userId: "local-board" });
+      const issue = { id: issueId, companyId, goalId: null, projectId: null };
+      const untouched = async () => {
+        await expect(interactionsSvc.getById(created.id)).resolves.toMatchObject({ status: "pending" });
+        const [row] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+        expect(row?.status).toBe("in_review");
+        const [debt] = await db.select({ details: activityLog.details }).from(activityLog)
+          .where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.delivery_requirement_reclassified")));
+        expect(debt?.details).not.toHaveProperty("landingDebtDisposition");
+        expect(debt?.details).not.toHaveProperty("documentedClose");
+      };
+      return { companyId, created, issue, untouched };
+    }
+
+    it("never honours a close note from an agent and tells it a board user must accept", async () => {
+      const { companyId, created, issue, untouched } = await seedDebtReview();
+      const agentId = await seedAgent(companyId);
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running" });
+      vi.mocked(getNativeReviewAssignment).mockResolvedValueOnce(true as never);
+      await expect(interactionsSvc.acceptInteraction(
+        issue, created.id, { landingDebtCloseNote: "Landed out of band." },
+        { agentId, runId },
+      )).rejects.toMatchObject({
+        status: 409,
+        message: expect.stringContaining("cannot attach landing proof"),
+        details: { code: "done_transition_missing_delivery" },
+      });
+      await untouched();
+    });
+
+    it("tells a chat accept, which carries neither proof nor a note, to use the board review card", async () => {
+      const { created, issue, untouched } = await seedDebtReview();
+      await expect(interactionsSvc.acceptInteraction(
+        issue, created.id, {}, { userId: "local-board" }, { landingProofUnavailable: true },
+      )).rejects.toMatchObject({
+        status: 409,
+        message: expect.stringContaining("cannot attach landing proof"),
+      });
+      await untouched();
+    });
   });
 
   it("persists and answers a canonical-only mixed question form", async () => {

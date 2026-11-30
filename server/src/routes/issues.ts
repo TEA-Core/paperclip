@@ -26443,7 +26443,11 @@ export function issueRoutes(
       if (req.actor.type === "board" && isNativeCompletionReview(current) && issue.status === "in_review") {
         const debt = await prepareLandingDebtClose(db, issue);
         if (debt.owed) {
-          const measured = await evaluateDoneTransitionGuard(db, issue, null, true, undefined, true);
+          const measured = await evaluateDoneTransitionGuard(
+            db, issue, null, true, undefined, true,
+            // Same board proof the PATCH close accepts (SUP-25193).
+            { acceptBoardLandingProof: true },
+          );
           if (measured.allowed && measured.landingVerified) {
             finalizeLandingProof = (tx, locked) => debt.finalize(tx, locked, measured);
           }

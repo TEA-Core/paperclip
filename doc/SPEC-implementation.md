@@ -314,7 +314,10 @@ under the issue lock like the other doors) or, for legacy debt without a
 body, persisted with the board actor on the discharged row. Explicit debt stays
 proof-only. Otherwise it refuses with HTTP 409 `done_transition_missing_delivery`.
 The refusal offers landing proof for explicit debt; it offers a documented-close
-note only when that board actor can use the legacy path.
+note only when that board actor can use the legacy path. Accept doors that can
+neither measure landing proof nor carry a close note (agent keys, external chat
+and plugin-host chat accepts) get the same 409 code with a message directing a
+board user to accept from the issue's review card in the board UI.
 Acceptance, close, and discharge commit or roll back together.
 Board tier-form bypass and delivery overrides cannot discharge this debt;
 genuine record-only cards without debt retain their existing close behavior.
@@ -386,7 +389,8 @@ error, a non-OK GitHub answer or an unresolvable base branch is
 `issue.landing_proof_attached` activity row and a `pull_request` work product.
 The call is idempotent for retries: the same evidence again returns 200 with
 `replayed: true` and writes nothing.
-Attaching discharges no debt. Only a board close accepts the proof. That close
+Attaching discharges no debt. Only a board close accepts the proof, including
+board acceptance of the final pending `native_completion_review`. That close
 re-verifies the latest attached proof on its door, and again under the issue-row
 lock with the same 15-second bound. The debt rows are discharged in the
 transaction that accepts the close, with source `board_merged_pr`, the merge
