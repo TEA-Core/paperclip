@@ -9417,6 +9417,79 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
     expect(comments[0]?.body).toContain("Interrupted operation: `git rebase`");
   }, 20_000);
 
+  it.each([
+    ["no claimant", "none", true],
+    ["an active claimant", "active", false],
+  ] as const)(
+    "switches a clean operator-owned worktree to its re-recorded branch only without live contention (%s)",
+    async (_label, claimant, switches) => {
+      const expectedBranch = "fm/PAP-457-delivery";
+      const actualBranch = "PAP-457-long-card-slug-branch";
+      const repoRoot = await createTempRepo();
+      const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", "PAP-457");
+      await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+      await runGit(repoRoot, ["branch", expectedBranch]);
+      await runGit(repoRoot, ["worktree", "add", "-b", actualBranch, worktreePath, expectedBranch]);
+      const ids = await seedDirtyQuarantineRecords({
+        repoRoot,
+        worktreePath,
+        expectedBranch,
+        actualBranch,
+        sourceIdentifier: "PAP-457",
+        claimant,
+      });
+
+      const restore = ensurePersistedExecutionWorkspaceAvailable({
+        db,
+        base: {
+          baseCwd: repoRoot,
+          source: "project_primary",
+          projectId: ids.projectId,
+          workspaceId: ids.projectWorkspaceId,
+          repoUrl: null,
+          repoRef: "HEAD",
+        },
+        workspace: {
+          id: ids.sourceWorkspaceId,
+          mode: "isolated_workspace",
+          strategyType: "git_worktree",
+          cwd: worktreePath,
+          providerRef: worktreePath,
+          projectId: ids.projectId,
+          projectWorkspaceId: ids.projectWorkspaceId,
+          repoUrl: null,
+          baseRef: "HEAD",
+          branchName: expectedBranch,
+          metadata: { createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+        },
+        issue: {
+          id: ids.sourceIssueId,
+          identifier: ids.sourceIdentifier,
+          title: "Repair dirty branch mismatch",
+        },
+        agent: {
+          id: ids.agentId,
+          name: "Codex Coder",
+          companyId: ids.companyId,
+        },
+        heartbeatRunId: ids.runId,
+      });
+
+      if (switches) {
+        await expect(restore).resolves.toMatchObject({ branchName: expectedBranch });
+        await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(expectedBranch);
+      } else {
+        await expect(restore).rejects.toMatchObject({
+          code: "workspace_validation_failed",
+          resultJson: {
+            workspaceValidation: expect.objectContaining({ reasonCode: "branch_mismatch" }),
+          },
+        });
+        await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(actualBranch);
+      }
+    },
+  );
+
   it("refuses dirty quarantine repair when the live branch has an active claimant", async () => {
     const expectedBranch = "PAP-456-recorded";
     const actualBranch = "PAP-456-live";
@@ -14238,7 +14311,103 @@ describe("realizeExecutionWorkspace with an exact existing branch", () => {
       expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(mismatchedHead);
       if (mismatchKind === "detached commit") {
         expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe("");
+      } else {
+        expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(`${branchName}-other`);
       }
+    },
+  );
+
+  // The recorded branch of a card's workspace can be re-pointed (for example at
+  // its pull request branch) after the worktree was created. A clean worktree
+  // left on its original branch is switched instead of refused on every wake.
+  it.each([
+    ["operator-owned", "same commit", { createdByRuntime: false, gitBranchOwnershipVersion: 1 }],
+    ["operator-owned", "ancestor commit", { createdByRuntime: false, gitBranchOwnershipVersion: 1 }],
+    ["legacy unversioned", "same commit", { createdByRuntime: true }],
+    ["legacy unversioned", "ancestor commit", { createdByRuntime: true }],
+  ] as const)(
+    "switches a clean %s persisted worktree on the %s to its re-recorded local branch",
+    async (_ownership, headRelation, metadata) => {
+      const repoRoot = await createTempRepo();
+      const recordedBranch = "fm/delivery-branch";
+      const recordedTip = await createBranchWithCommit(repoRoot, recordedBranch, "delivery.txt");
+      const cardBranch = "PAP-9001-long-card-slug-branch";
+      await runGit(repoRoot, headRelation === "same commit" ? ["branch", cardBranch, recordedBranch] : ["branch", cardBranch]);
+      const cardTip = await readGit(repoRoot, ["rev-parse", `refs/heads/${cardBranch}`]);
+      const workspace = await realizeExistingBranch(repoRoot, cardBranch);
+
+      const restored = await restoreExistingBranch(
+        repoRoot,
+        { ...workspace, branchName: recordedBranch },
+        { ...metadata },
+      );
+
+      expect(restored?.cwd).toBe(workspace.cwd);
+      expect(restored?.branchName).toBe(recordedBranch);
+      expect(restored?.warnings).toEqual(expect.arrayContaining([
+        expect.stringContaining(`switched the clean worktree to "${recordedBranch}"`),
+      ]));
+      expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(recordedBranch);
+      expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(recordedTip);
+      expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${recordedBranch}`])).toBe(recordedTip);
+      // The commits on the branch the worktree was parked on stay reachable.
+      expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${cardBranch}`])).toBe(cardTip);
+    },
+  );
+
+  it("creates a re-recorded branch that exists only on origin at the fetched remote tip", async () => {
+    const { repoRoot } = await createTempRepoWithRemote();
+    const recordedBranch = "fm/remote-only-delivery";
+    const remoteTip = await createBranchWithCommit(repoRoot, recordedBranch, "remote-delivery.txt");
+    await runGit(repoRoot, ["push", "origin", recordedBranch]);
+    await runGit(repoRoot, ["branch", "-D", recordedBranch]);
+    await runGit(repoRoot, ["update-ref", "-d", `refs/remotes/origin/${recordedBranch}`]);
+    const cardBranch = "PAP-9001-remote-card-slug-branch";
+    await runGit(repoRoot, ["branch", cardBranch]);
+    const workspace = await realizeExistingBranch(repoRoot, cardBranch);
+
+    const restored = await restoreExistingBranch(
+      repoRoot,
+      { ...workspace, branchName: recordedBranch },
+      { createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+    );
+
+    expect(restored?.branchName).toBe(recordedBranch);
+    expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(recordedBranch);
+    expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(remoteTip);
+    expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${cardBranch}`]))
+      .toBe(await readGit(repoRoot, ["rev-parse", "main"]));
+  });
+
+  it.each(["modified tracked file", "untracked file"] as const)(
+    "keeps refusing a re-recorded worktree with a %s and keeps the work",
+    async (dirtyKind) => {
+      const repoRoot = await createTempRepo();
+      const recordedBranch = "fm/dirty-delivery-branch";
+      const recordedTip = await createBranchWithCommit(repoRoot, recordedBranch, "delivery.txt");
+      const cardBranch = "PAP-9001-dirty-card-slug-branch";
+      await runGit(repoRoot, ["branch", cardBranch]);
+      const workspace = await realizeExistingBranch(repoRoot, cardBranch);
+      const dirtyPath = path.join(workspace.cwd, dirtyKind === "untracked file" ? "scratch.txt" : "README.md");
+      await fs.writeFile(dirtyPath, "uncommitted work\n", "utf8");
+
+      await expect(restoreExistingBranch(
+        repoRoot,
+        { ...workspace, branchName: recordedBranch },
+        { createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+      )).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        resultJson: {
+          workspaceValidation: expect.objectContaining({
+            reason: "git_worktree_not_reusable",
+            reasonCode: "branch_mismatch",
+          }),
+        },
+      });
+
+      expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(cardBranch);
+      await expect(fs.readFile(dirtyPath, "utf8")).resolves.toBe("uncommitted work\n");
+      expect(await readGit(repoRoot, ["rev-parse", `refs/heads/${recordedBranch}`])).toBe(recordedTip);
     },
   );
 

@@ -32098,6 +32098,11 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         : 0;
     const preAdapterSetupLoopBounded =
       preAdapterSetupFailureStreak >= PRE_ADAPTER_SETUP_FAILURE_MAX_ATTEMPTS;
+    // A run that failed workspace validation leaves the card's workspace
+    // unusable, so every deferred wake promoted on its release re-dispatches
+    // onto the same workspace and fails the same way. See the promotion step.
+    const workspaceValidationFailedRelease =
+      !promotionOnly && isWorkspaceValidationFailedRun(run);
     // Fold 2c / D12: upstream first-strike for non-retryable preflight refusals. Computed
     // before the tx so the post-commit event gate below can read it.
     const nonRetryablePreflightFailure = isNonRetryablePreflightFailedRun(run);
@@ -32801,6 +32806,53 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         //
         // The D9 port replaces this with the module's rule; delete it in that change.
         if (noReplayDisposition) break;
+
+        // A workspace validation failure on a closed card: a promotion would
+        // reopen the card onto the same broken workspace, and no later run on
+        // the closed card would release the wake, so skip it with a reason.
+        if (
+          workspaceValidationFailedRelease &&
+          (issue.status === "done" || issue.status === "cancelled")
+        ) {
+          const skippedAt = new Date();
+          await tx
+            .update(agentWakeupRequests)
+            .set({
+              status: "skipped",
+              reason: "issue_closed_workspace_validation_failed",
+              finishedAt: skippedAt,
+              error: `Deferred wake skipped: workspace validation failed and the issue is ${issue.status}`,
+              updatedAt: skippedAt,
+            })
+            .where(eq(agentWakeupRequests.id, deferred.id));
+          logger.info(
+            {
+              runId: run.id,
+              issueId: issue.id,
+              issueStatus: issue.status,
+              deferredWakeupId: deferred.id,
+            },
+            "deferred wake skipped after workspace validation failure on a closed issue",
+          );
+          continue;
+        }
+
+        // Hold the remaining deferred wakes on an open card once its consecutive
+        // pre-adapter setup failures reached the bound. `break`, as above: the
+        // wakes stay deferred for the next release, after the workspace is repaired.
+        if (workspaceValidationFailedRelease && preAdapterSetupLoopBounded) {
+          logger.info(
+            {
+              runId: run.id,
+              issueId: issue.id,
+              issueStatus: issue.status,
+              preAdapterSetupFailureStreak,
+              deferredWakeupId: deferred.id,
+            },
+            "deferred wake promotion held after workspace validation failure",
+          );
+          break;
+        }
 
         if (deferred.agentId === issue.assigneeAgentId) {
           const holder = await findLiveIssueExecutionHolder(txDb, issue.companyId, issue.id);
