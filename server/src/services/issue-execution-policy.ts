@@ -2956,6 +2956,36 @@ export function durableApprovalHeadMismatches(
   });
 }
 
+/**
+ * SUP-24233 (release assurance round 2): the policy stages whose recorded
+ * approval a `done` that records no decision of its own closes on, limited to
+ * those whose latest decision row names a head. A stage counts when one of the
+ * execution states lists it as completed, or its latest decision row is
+ * `approved`, and no state or same-request skip lists it as skipped. A stage
+ * whose latest row records no head (a row from before heads were recorded) is
+ * not returned: it binds no head on this path. The durable-approval close after
+ * a reopen refuses such a row separately (`durableApprovalHeadMismatches`).
+ */
+export function headRecordingApprovalStageIds(input: {
+  policy: { stages: ReadonlyArray<{ id: string }> } | null;
+  states: ReadonlyArray<IssueExecutionState | Record<string, unknown> | null | undefined>;
+  decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>;
+  skippedStageIds?: readonly string[];
+}): string[] {
+  const stageIds = (input.policy?.stages ?? []).map(({ id }) => id);
+  if (stageIds.length === 0) return [];
+  const listed = new Set(stageIds);
+  const parsed = input.states.map((state) => parseIssueExecutionState(state));
+  const completed = new Set(parsed.flatMap((state) => state?.completedStageIds ?? []));
+  const skipped = new Set([...parsed.flatMap((state) => state?.skippedStageIds ?? []), ...(input.skippedStageIds ?? [])]);
+  const latest = latestDecisionPerStage(input.decisions.filter((decision) => listed.has(decision.stageId)));
+  return stageIds.flatMap((id) => {
+    const row = latest.get(id);
+    const relied = completed.has(id) || row?.outcome === "approved";
+    return relied && !skipped.has(id) && row?.deliveredHeadSha ? [id] : [];
+  });
+}
+
 /** SUP-24054: the issue fields the durable-approval check reads. */
 export type DurableApprovalIssue = AssigneeLike & {
   createdByAgentId?: string | null;

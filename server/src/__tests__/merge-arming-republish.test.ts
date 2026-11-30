@@ -1378,6 +1378,53 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     expect(res.body.receipt.headSha).toBe(HEAD_SHA);
   });
 
+  it("refuses the receipt when a stage decision on another head is recorded during the GitHub reads (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    currentActor = boardActor(companyId);
+    // Release assurance round 2: the head check ran before the PR read. A
+    // re-review on another head commits while that read is in flight.
+    mockGhFetch.mockImplementationOnce(async () => {
+      await db.insert(issueExecutionDecisions).values({
+        companyId,
+        issueId,
+        stageId: STAGE_ID,
+        stageType: "approval",
+        actorUserId: USER_ID,
+        outcome: "approved",
+        body: "Approved on a later head",
+        deliveredHeadSha: OTHER_HEAD_SHA,
+        createdAt: new Date(Date.now() + 1000),
+      });
+      return createMockResponse({
+        state: "open",
+        merged: false,
+        draft: false,
+        head: { sha: HEAD_SHA, ref: DELIVERY_BRANCH, repo: { name: REPO, owner: { login: OWNER } } },
+      });
+    });
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-raced-head",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({
+      code: "approval_head_mismatch",
+      requestedHeadSha: HEAD_SHA,
+      unboundStages: [{ stageId: STAGE_ID, deliveredHeadSha: OTHER_HEAD_SHA }],
+    });
+    expect(mockGhFetch).toHaveBeenCalledTimes(1);
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+    expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
+  });
+
   it("rejects an external-object persistence failure before creating a receipt or link", async () => {
     const { companyId, issueId } = await seedIssue();
     currentActor = boardActor(companyId);

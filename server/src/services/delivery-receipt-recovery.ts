@@ -153,6 +153,12 @@ export async function recoverDeliveryReceipt(input: {
   recovery: DeliveryReceiptRecoveryInput;
   deliveryBranch: string | null;
   projectRepo: { owner: string; repo: string };
+  /**
+   * Runs inside the receipt transaction, after the GitHub reads and before
+   * any write. It re-checks under the issue row lock what the caller checked
+   * before those reads, and throws to refuse the receipt (SUP-24233).
+   */
+  revalidate?: (tx: Db) => Promise<void>;
 }) {
   const { db, companyId, issueId, recovery, projectRepo } = input;
   // Every refusal below is a typed 4xx: the request disagrees with the project
@@ -210,6 +216,7 @@ export async function recoverDeliveryReceipt(input: {
       if (!same) throw conflict("idempotency key conflicts with an existing receipt", { code: "receipt_idempotency_conflict" });
       return { receipt: prior, replayed: true };
     }
+    await input.revalidate?.(tx as unknown as Db);
     const [external] = await tx.insert(externalObjects).values({
       companyId,
       providerKey: "github",

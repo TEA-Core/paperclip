@@ -35,6 +35,9 @@ import {
 // every other test keeps the real resolver (a card with no repo context never
 // calls it).
 const finalDeliveryPreflight = vi.hoisted(() => ({ headSha: null as string | null, calls: 0 }));
+// SUP-24233: the live delivery-branch head a decision-less close is bound to;
+// null keeps the real GitHub read.
+const deliveryBranchHead = vi.hoisted(() => ({ headSha: null as string | null }));
 
 vi.mock("../services/merge-arming.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/merge-arming.js")>();
@@ -50,6 +53,8 @@ vi.mock("../services/merge-arming.js", async (importOriginal) => {
         pr: { owner: "TEA-Core", repo: "paperclip", number: 42 },
       };
     },
+    readCardDeliveryBranchHeadSha: async (...args: Parameters<typeof actual.readCardDeliveryBranchHeadSha>) =>
+      deliveryBranchHead.headSha ?? actual.readCardDeliveryBranchHeadSha(...args),
   };
 });
 
@@ -711,9 +716,16 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
       expect(approved.status, JSON.stringify(approved.body)).toBe(200);
       expect(approved.body.reconciled).toBe(true);
 
-      const closed = await request(app)
-        .patch(`/api/issues/${issueId}`)
-        .send({ status: "done", ...override, comment: note });
+      // The close rests on the approval recorded on HEAD_A, the delivery-branch head.
+      deliveryBranchHead.headSha = HEAD_A;
+      let closed: request.Response;
+      try {
+        closed = await request(app)
+          .patch(`/api/issues/${issueId}`)
+          .send({ status: "done", ...override, comment: note });
+      } finally {
+        deliveryBranchHead.headSha = null;
+      }
       expect(closed.status, JSON.stringify(closed.body)).toBe(200);
       expect(closed.body.commentDeduplicated).toBe(true);
       expect(closed.body.deduplicatedFromCommentId).toBe(approved.body.commentId);

@@ -488,6 +488,7 @@ import {
   executionDecisionBindingMatches,
   listCurrentPolicyApprovedStageIds,
   durableApprovalHeadMismatches,
+  headRecordingApprovalStageIds,
   fullCommitSha,
   type HeadBoundDecisionRow,
   type DurableApprovalIssue,
@@ -6614,39 +6615,30 @@ export function issueRoutes(
    * head. A row with no head (legacy), an abbreviated head, another head, or a
    * head that cannot be read refuses the close with `409
    * durable_approval_head_mismatch`; the card needs a review of its current
-   * head. Only a `repository_delivery` card has a delivered head to bind: a
-   * `record_only` card closes on its durable approvals as before. Returns the
-   * bound head, or undefined when the `done` does not close on durable
-   * approvals or the card has no delivered head. The head read is a GitHub
-   * call, so a door that decides under the issue row lock resolves it before
-   * taking the lock.
+   * head. Only a card with repository delivery has a delivered head to bind
+   * (`requiresDeliveredHead`): a `record_only` card closes on its durable
+   * approvals as before. Returns the bound head, or undefined when the `done`
+   * does not close on durable approvals or the card has no delivered head. The
+   * head read is a GitHub call, so a door that decides under the issue row
+   * lock resolves it before taking the lock.
    */
   const resolveDurableApprovalCloseHead = async (
-    issue: {
-      companyId: string;
-      projectId: string | null;
-      projectWorkspaceId: string | null;
-      executionWorkspaceId: string | null;
-      deliveryRequirement: string;
-    },
+    issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
     policy: NormalizedExecutionPolicy | null,
     approvals: DurableApprovalsForDone | undefined,
+    requiresDeliveredHead: boolean,
   ): Promise<string | undefined> => {
-    if (issue.deliveryRequirement === "record_only" || !durableApprovalsCoverPolicy(approvals, policy)) return undefined;
+    if (!requiresDeliveredHead || !durableApprovalsCoverPolicy(approvals, policy)) return undefined;
     const closingHeadSha = fullCommitSha(await readCardDeliveryBranchHeadSha(db, issue));
-    assertDurableApprovalsBoundToHead(approvals, policy, closingHeadSha);
+    assertApprovalsBoundToHead(approvals.decisions, (policy?.stages ?? []).map((stage) => stage.id), closingHeadSha);
     return closingHeadSha!;
   };
-  function assertDurableApprovalsBoundToHead(
-    approvals: DurableApprovalsForDone,
-    policy: NormalizedExecutionPolicy | null,
+  function assertApprovalsBoundToHead(
+    decisions: readonly HeadBoundDecisionRow[],
+    stageIds: readonly string[],
     closingHeadSha: string | null,
   ): void {
-    const unboundStages = durableApprovalHeadMismatches(
-      approvals.decisions,
-      (policy?.stages ?? []).map((stage) => stage.id),
-      closingHeadSha,
-    );
+    const unboundStages = durableApprovalHeadMismatches(decisions, stageIds, closingHeadSha);
     if (closingHeadSha === null || unboundStages.length > 0) {
       throw conflict(
         closingHeadSha === null
@@ -6656,6 +6648,86 @@ export function issueRoutes(
       );
     }
   }
+  /**
+   * SUP-24233 (release assurance round 2): a card needs its approvals bound to
+   * a delivered head unless it is `record_only` both as stored and after the
+   * request's own changes, so a request cannot leave the rule by reclassifying
+   * the card in the same write.
+   */
+  const closeRequiresDeliveredHead = (stored: string | null | undefined, requested: string | null | undefined) =>
+    (stored ?? "repository_delivery") !== "record_only" || (requested ?? stored ?? "repository_delivery") !== "record_only";
+  const loadCloseDecisionRows = (executor: Db, issue: { id: string; companyId: string }) =>
+    executor
+      .select({
+        id: issueExecutionDecisions.id,
+        stageId: issueExecutionDecisions.stageId,
+        outcome: issueExecutionDecisions.outcome,
+        createdAt: issueExecutionDecisions.createdAt,
+        deliveredHeadSha: issueExecutionDecisions.deliveredHeadSha,
+      })
+      .from(issueExecutionDecisions)
+      .where(and(
+        eq(issueExecutionDecisions.companyId, issue.companyId),
+        eq(issueExecutionDecisions.issueId, issue.id),
+      ));
+  type RecordedApprovalClose = {
+    policy: NormalizedExecutionPolicy | null;
+    /** The execution states the close reads its completed and skipped stages from. */
+    states: ReadonlyArray<unknown>;
+    skippedStageIds: readonly string[];
+  };
+  /**
+   * SUP-24233 (release assurance round 2): a `done` that records no decision
+   * of its own (for example a board close of a pending or completed ladder, or
+   * the assignee's close of a completed one) closes on approvals that are
+   * already recorded. Each of those approvals whose latest decision row names
+   * a head must name exactly the card's live delivery-branch head, or the
+   * close is refused with `409 durable_approval_head_mismatch`. Returns the
+   * bound head (`knownHeadSha` when the door already read it), or undefined
+   * when no such approval names a head, which reads nothing from GitHub. The
+   * door re-checks the rows under the issue row lock
+   * (`assertRecordedApprovalsStillBound`).
+   */
+  const resolveRecordedApprovalCloseHead = async (
+    issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+    close: RecordedApprovalClose,
+    knownHeadSha?: string,
+  ): Promise<string | undefined> => {
+    if (!close.policy?.stages.length) return knownHeadSha;
+    const decisions = await loadCloseDecisionRows(db, issue);
+    const stageIds = headRecordingApprovalStageIds({
+      policy: close.policy,
+      states: close.states as Parameters<typeof headRecordingApprovalStageIds>[0]["states"],
+      decisions,
+      skippedStageIds: close.skippedStageIds,
+    });
+    if (stageIds.length === 0) return knownHeadSha;
+    const closingHeadSha = knownHeadSha ?? fullCommitSha(await readCardDeliveryBranchHeadSha(db, issue));
+    assertApprovalsBoundToHead(decisions, stageIds, closingHeadSha);
+    return closingHeadSha!;
+  };
+  /** Under the issue row lock: no applicable approval that names a head may name another head than `boundHeadSha`. */
+  const assertRecordedApprovalsStillBound = async (
+    tx: Db,
+    issue: { id: string; companyId: string },
+    close: RecordedApprovalClose,
+    boundHeadSha: string | undefined,
+  ): Promise<void> => {
+    if (!close.policy?.stages.length) return;
+    const decisions = await loadCloseDecisionRows(tx, issue);
+    const stageIds = headRecordingApprovalStageIds({
+      policy: close.policy,
+      states: close.states as Parameters<typeof headRecordingApprovalStageIds>[0]["states"],
+      decisions,
+      skippedStageIds: close.skippedStageIds,
+    });
+    if (stageIds.length > 0 && durableApprovalHeadMismatches(decisions, stageIds, boundHeadSha ?? null).length > 0) {
+      throw conflict(
+        "A stage decision on another head was recorded while this close was in flight; the card was not closed. Re-read the issue before closing it.",
+        { code: "durable_approval_close_conflict", issueId: issue.id },
+      );
+    }
+  };
   const projectsSvc = projectService(db);
   const goalsSvc = goalService(db);
   const issueApprovalsSvc = issueApprovalService(db);
@@ -12549,32 +12621,26 @@ export function issueRoutes(
     // row records its delivered head (SUP-25518). The latest row of EVERY
     // completed stage must name exactly the requested full 40-hex head (the
     // stage-integrity gate above already refused a skipped stage, a stage not
-    // in the policy and a stage with no row); a row
-    // with no head (legacy), an abbreviated head or another head refuses the
-    // receipt before any GitHub read.
-    const completedDecisionRows = await db
-      .select({
-        id: issueExecutionDecisions.id,
-        stageId: issueExecutionDecisions.stageId,
-        createdAt: issueExecutionDecisions.createdAt,
-        deliveredHeadSha: issueExecutionDecisions.deliveredHeadSha,
-      })
-      .from(issueExecutionDecisions)
-      .where(and(
-        eq(issueExecutionDecisions.companyId, issue.companyId),
-        eq(issueExecutionDecisions.issueId, issue.id),
-      ));
-    const unboundStages = durableApprovalHeadMismatches(
-      completedDecisionRows,
-      ladderState.completedStageIds ?? [],
-      recovery.headSha,
-    );
-    if (unboundStages.length > 0) {
-      throw conflict(
-        "The requested head is not the head every stage approval was made on; a delivery receipt can only authorize an approved head. Review the requested head before publishing it.",
-        { code: "approval_head_mismatch", requestedHeadSha: recovery.headSha, unboundStages },
+    // in the policy and a stage with no row); a row with no head (legacy), an
+    // abbreviated head or another head refuses the receipt. It is checked
+    // before any GitHub read, and again under the issue row lock after those
+    // reads (release assurance round 2), so a stage decision on another head
+    // that commits during the reads refuses the receipt instead of being
+    // outrun by it.
+    const assertReceiptHeadApproved = async (executor: Db, completedStageIds: readonly string[]) => {
+      const unboundStages = durableApprovalHeadMismatches(
+        await loadCloseDecisionRows(executor, issue),
+        completedStageIds,
+        recovery.headSha,
       );
-    }
+      if (unboundStages.length > 0) {
+        throw conflict(
+          "The requested head is not the head every stage approval was made on; a delivery receipt can only authorize an approved head. Review the requested head before publishing it.",
+          { code: "approval_head_mismatch", requestedHeadSha: recovery.headSha, unboundStages },
+        );
+      }
+    };
+    await assertReceiptHeadApproved(db, ladderState.completedStageIds ?? []);
     const context = await resolveIssueRepoContext(db, issue);
     const projectRepo = context?.repoUrl ? parseRepoUrl(context.repoUrl) : null;
     if (!projectRepo) {
@@ -12591,6 +12657,22 @@ export function issueRoutes(
       recovery,
       deliveryBranch: context?.branch ?? null,
       projectRepo,
+      revalidate: async (tx) => {
+        const locked = await svc.getByIdForUpdate(issue.id, tx);
+        const lockedState = (locked?.executionState ?? {}) as { completedStageIds?: string[]; lastDecisionOutcome?: string | null };
+        if (
+          !locked ||
+          locked.status === "cancelled" ||
+          lockedState.lastDecisionOutcome !== "approved" ||
+          !ladderIsTerminallyApproved(locked.executionPolicy as typeof ladderPolicy, lockedState)
+        ) {
+          throw conflict(
+            "The card's approved ladder changed while the receipt was being verified; no receipt was created. Re-read the issue before recovering a receipt.",
+            { code: "receipt_approval_changed", issueId: issue.id },
+          );
+        }
+        await assertReceiptHeadApproved(tx, lockedState.completedStageIds ?? []);
+      },
     });
     res.status(result.replayed ? 200 : 201).json({
       receipt: result.receipt,
@@ -15090,10 +15172,11 @@ export function issueRoutes(
       let recoveryOverrideAccepted = false;
       let pendingRecoveryCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
       let finalizeRecoveryLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
-      // SUP-24233: the delivery-branch head a durable-approval close binds to.
-      // It is read and checked here, before the guard and its audit rows,
+      // SUP-24233: the delivery-branch head a close on recorded approvals binds
+      // to. It is read and checked here, before the guard and its audit rows,
       // because the decision below runs under the issue row lock.
-      let recoveryDurableCloseHeadSha: string | undefined;
+      let recoveryCloseHeadSha: string | undefined;
+      const recoveryRequiresDeliveredHead = closeRequiresDeliveredHead(existing.deliveryRequirement, existing.deliveryRequirement);
       if (sourceIssueStatus === "done" && existing.status !== "done") {
         const preTxsRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
           existing.companyId,
@@ -15126,7 +15209,7 @@ export function issueRoutes(
         const recoveryDonePolicy = normalizeIssueExecutionPolicy(
           existing.executionPolicy ?? null,
         );
-        recoveryDurableCloseHeadSha = (await resolveDurableApprovalCloseHead(
+        recoveryCloseHeadSha = await resolveDurableApprovalCloseHead(
           existing,
           recoveryDonePolicy,
           await loadDurableApprovalsForDone(db, {
@@ -15138,7 +15221,8 @@ export function issueRoutes(
               userId: actor.actorType === "user" ? actor.actorId : null,
             },
           }),
-        ));
+          recoveryRequiresDeliveredHead,
+        );
         const doneCarryTransition = applyIssueExecutionPolicyTransition({
           issue: existing,
           policy: recoveryDonePolicy,
@@ -15152,6 +15236,13 @@ export function issueRoutes(
           allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
           commentBody: doneTierResolutionNote,
         });
+        if (!doneCarryTransition.decision && recoveryRequiresDeliveredHead) {
+          recoveryCloseHeadSha = await resolveRecordedApprovalCloseHead(
+            existing,
+            { policy: recoveryDonePolicy, states: [existing.executionState, doneCarryTransition.patch.executionState], skippedStageIds: [] },
+            recoveryCloseHeadSha,
+          );
+        }
         const recoveryDoneOutcome = await evaluateDoneTransitionGuards({
           issue: existing,
           override:
@@ -15526,12 +15617,16 @@ export function issueRoutes(
             // SUP-24233: a close on durable approvals must be bound to the
             // delivery-branch head read before the lock; refuse otherwise.
             const durableCloseHeadSha =
-              lockedIssue.deliveryRequirement !== "record_only" &&
+              closeRequiresDeliveredHead(lockedIssue.deliveryRequirement, lockedIssue.deliveryRequirement) &&
               durableApprovalsCoverPolicy(durableApprovals, executionPolicy)
-                ? recoveryDurableCloseHeadSha ?? null
+                ? recoveryCloseHeadSha ?? null
                 : undefined;
             if (durableCloseHeadSha !== undefined) {
-              assertDurableApprovalsBoundToHead(durableApprovals!, executionPolicy, durableCloseHeadSha);
+              assertApprovalsBoundToHead(
+                durableApprovals!.decisions,
+                (executionPolicy?.stages ?? []).map((stage) => stage.id),
+                durableCloseHeadSha,
+              );
             }
             const transition = applyIssueExecutionPolicyTransition({
               issue: lockedIssue,
@@ -15554,6 +15649,21 @@ export function issueRoutes(
               decidedStageIds: durableApprovals?.stageIds,
               decidedStagesHeadSha: durableCloseHeadSha,
             });
+            // SUP-24233 (release assurance round 2): a close on recorded
+            // approvals re-checks their heads under the issue row lock.
+            if (
+              sourceIssueStatus === "done" &&
+              (transition.patch.status ?? sourceIssueStatus) === "done" &&
+              !transition.decision &&
+              closeRequiresDeliveredHead(lockedIssue.deliveryRequirement, lockedIssue.deliveryRequirement)
+            ) {
+              await assertRecordedApprovalsStillBound(
+                tx as unknown as Db,
+                lockedIssue,
+                { policy: executionPolicy, states: [lockedIssue.executionState, transition.patch.executionState], skippedStageIds: [] },
+                recoveryCloseHeadSha,
+              );
+            }
             const recoveryDecisionId = transition.decision ? randomUUID() : null;
             if (recoveryDecisionId) {
               const transitionState = transition.patch.executionState;
@@ -21115,10 +21225,12 @@ export function issueRoutes(
       requestedStatus: requestedTransitionStatus,
       closer: doneCloser,
     });
+    const patchRequiresDeliveredHead = closeRequiresDeliveredHead(existing.deliveryRequirement, effectiveDeliveryRequirement);
     const durableCloseHeadSha = await resolveDurableApprovalCloseHead(
-      { ...existing, deliveryRequirement: effectiveDeliveryRequirement },
+      existing,
       nextExecutionPolicy,
       durableApprovals,
+      patchRequiresDeliveredHead,
     );
     const reviewEntryActor = {
       agentId: actor.agentId ?? null,
@@ -22184,6 +22296,10 @@ export function issueRoutes(
     // Skips this close actually merged into the guard. The write-transaction
     // lock revalidates them against the locked row.
     let trustedSameRequestSkippedIds: string[] = [];
+    // SUP-24233: set when this close rests on recorded approvals (no decision of
+    // its own); the write-transaction lock re-checks their heads.
+    let recordedApprovalClose: RecordedApprovalClose | null = null;
+    let closeApprovalHeadSha: string | undefined;
     const recomputedSkippedStageIds = (
       issue: typeof existing,
       policy: NormalizedExecutionPolicy | null,
@@ -22244,6 +22360,19 @@ export function issueRoutes(
         isPendingExecutionLadderUnresolvable(previousExecutionPolicy, existing.executionState)
       ) {
         throw unresolvableLadderConflict();
+      }
+      // SUP-24233 (release assurance round 2): a close that records no decision
+      // of its own (a board close of a pending or completed ladder, or the
+      // assignee's close of a completed one) rests on approvals already
+      // recorded. Each one that names a head must name the delivery-branch
+      // head, checked here before the guard and again under the row lock.
+      if (!transition.decision && patchRequiresDeliveredHead && Boolean(nextExecutionPolicy?.stages.length)) {
+        recordedApprovalClose = {
+          policy: nextExecutionPolicy,
+          states: [existing.executionState, transition.patch.executionState],
+          skippedStageIds: trustedSameRequestSkippedIds,
+        };
+        closeApprovalHeadSha = await resolveRecordedApprovalCloseHead(existing, recordedApprovalClose, durableCloseHeadSha);
       }
       const patchState = transition.patch.executionState;
       const guardedPatch = requestRewritesPolicy
@@ -22351,7 +22480,7 @@ export function issueRoutes(
       const doneSnapshotDeferred = noRepositoryLandingCloser !== null && !afterNoRepositoryLanding;
       const snapshotCompareRequired = recordsDecision || (isDoneRequest && !doneSnapshotDeferred);
       const computedSkipClose = trustedSameRequestSkippedIds.length > 0;
-      if (!stallLockRequired && !snapshotCompareRequired && !durableApprovalClose && !computedSkipClose) return;
+      if (!stallLockRequired && !snapshotCompareRequired && !durableApprovalClose && !computedSkipClose && !recordedApprovalClose) return;
       const locked = await svc.getByIdForUpdate(id, tx);
       if (
         computedSkipClose &&
@@ -22414,6 +22543,14 @@ export function issueRoutes(
             { code: "durable_approval_close_conflict", issueId: existing.id },
           );
         }
+      }
+      if (recordedApprovalClose && locked) {
+        await assertRecordedApprovalsStillBound(
+          tx as unknown as Db,
+          existing,
+          { ...recordedApprovalClose, states: [locked.executionState, transition.patch.executionState] },
+          closeApprovalHeadSha,
+        );
       }
       if (!stallLockRequired && !snapshotCompareRequired) return;
       const lockedState = parseIssueExecutionState(locked?.executionState ?? null);
@@ -28366,7 +28503,12 @@ export function issueRoutes(
         },
         commentBody,
         decidedStageIds: durableApprovals?.stageIds,
-        decidedStagesHeadSha: await resolveDurableApprovalCloseHead(currentIssue, currentExecutionPolicy, durableApprovals),
+        decidedStagesHeadSha: await resolveDurableApprovalCloseHead(
+          currentIssue,
+          currentExecutionPolicy,
+          durableApprovals,
+          closeRequiresDeliveredHead(currentIssue.deliveryRequirement, currentIssue.deliveryRequirement),
+        ),
       });
 
       // This route is a second door onto `done` and used to run neither done-guard, so
