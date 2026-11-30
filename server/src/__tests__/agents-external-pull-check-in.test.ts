@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -12,6 +12,11 @@ import { errorHandler } from "../middleware/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { agentRoutes } from "../routes/agents.js";
 import { EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS } from "../services/recovery/external-pull-exemption.js";
+
+const telemetryTrack = vi.hoisted(() => vi.fn());
+vi.mock("../telemetry.js", () => ({
+  getTelemetryClient: () => ({ track: telemetryTrack }),
+}));
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -35,6 +40,7 @@ describeEmbeddedPostgres("POST /agents/me/check-in", () => {
 
   afterEach(async () => {
     await db.execute(sql`truncate table companies cascade`);
+    telemetryTrack.mockReset();
   });
 
   afterAll(async () => {
@@ -258,6 +264,78 @@ describeEmbeddedPostgres("POST /agents/me/check-in", () => {
       .where(and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.source, "timer")));
     expect(laterWakes).toHaveLength(2);
     expect(await lastHeartbeatAt(agentId)).toBeNull();
+  });
+
+  async function timerWakeCount(agentId: string) {
+    const rows = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.source, "timer")));
+    return rows.length;
+  }
+
+  it("an hourly doorbell still fires for a pull agent that checks in every 10 minutes, and its cadence survives a restart", async () => {
+    const { agentId } = await seed({
+      workDelivery: "external_pull",
+      heartbeat: { enabled: true, intervalSec: 3600, wakeOnDemand: true },
+    });
+    const start = new Date(Date.now() + 2 * 60 * 60_000);
+    const minutes = (n: number) => new Date(start.getTime() + n * 60_000);
+
+    await heartbeatService(db).tickTimers(start);
+    expect(await timerWakeCount(agentId)).toBe(1);
+
+    for (let minute = 10; minute <= 60; minute += 10) {
+      await db.update(agents).set({ lastHeartbeatAt: minutes(minute - 1) }).where(eq(agents.id, agentId));
+      await heartbeatService(db).tickTimers(minutes(minute - 0.5));
+    }
+    expect(await timerWakeCount(agentId)).toBe(1);
+
+    await heartbeatService(db).tickTimers(minutes(61));
+    expect(await timerWakeCount(agentId)).toBe(2);
+    expect((await lastHeartbeatAt(agentId))?.getTime()).toBe(minutes(59).getTime());
+
+    const restarted = heartbeatService(db);
+    await restarted.tickTimers(minutes(62));
+    expect(await timerWakeCount(agentId)).toBe(2);
+    await restarted.tickTimers(minutes(122));
+    expect(await timerWakeCount(agentId)).toBe(3);
+  });
+
+  function firstHeartbeatEvents() {
+    return telemetryTrack.mock.calls.filter((call) => call[0] === "agent.first_heartbeat");
+  }
+
+  it("fires the first-heartbeat event once, on the first check-in", async () => {
+    const { companyId, agentId } = await seed();
+    const app = appFor(agentActor(companyId, agentId));
+
+    await request(app).post("/api/agents/me/check-in").send({});
+    await request(app).post("/api/agents/me/check-in").send({});
+    await db
+      .update(agents)
+      .set({ lastHeartbeatAt: new Date(Date.now() - EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS - 60_000) })
+      .where(eq(agents.id, agentId));
+    await request(app).post("/api/agents/me/check-in").send({});
+
+    expect(firstHeartbeatEvents()).toEqual([["agent.first_heartbeat", expect.objectContaining({ agent_id: agentId })]]);
+  });
+
+  it("fires the first-heartbeat event once, on the first doorbell run of a pull agent that never checked in", async () => {
+    const { companyId, agentId } = await seed();
+    await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
+    const runIds = [randomUUID(), randomUUID()];
+    await db.insert(heartbeatRuns).values(
+      runIds.map((id) => ({ id, companyId, agentId, invocationSource: "assignment", status: "queued" })),
+    );
+    const heartbeat = heartbeatService(db);
+
+    await heartbeat.cancelRun(runIds[0]);
+    await heartbeat.cancelRun(runIds[1]);
+    await request(appFor(agentActor(companyId, agentId))).post("/api/agents/me/check-in").send({});
+
+    expect(firstHeartbeatEvents()).toHaveLength(1);
+    expect(await lastHeartbeatAt(agentId)).not.toBeNull();
   });
 
   it("a finished doorbell run does not stamp an external_pull agent's liveness, but still stamps an invoked agent", async () => {

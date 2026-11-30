@@ -19654,7 +19654,18 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .where(eq(agents.id, agentId));
   }
 
-  const externalPullTimerClaimedAt = new Map<string, Date>();
+  // An external_pull agent's `lastHeartbeatAt` is its own check-in, so its
+  // timer claim lives in its metadata and never stamps `lastHeartbeatAt`.
+  const EXTERNAL_PULL_TIMER_CLAIMED_AT_MS_KEY = "externalPullTimerClaimedAtMs";
+  const EXTERNAL_PULL_FIRST_HEARTBEAT_TRACKED_KEY = "externalPullFirstHeartbeatTracked";
+
+  function timerBaselineMs(agent: typeof agents.$inferSelect) {
+    if (!isExternalPullAgent(agent)) return new Date(agent.lastHeartbeatAt ?? agent.createdAt).getTime();
+    const claimedAtMs = parseObject(agent.metadata)[EXTERNAL_PULL_TIMER_CLAIMED_AT_MS_KEY];
+    return typeof claimedAtMs === "number" && Number.isFinite(claimedAtMs)
+      ? claimedAtMs
+      : new Date(agent.createdAt).getTime();
+  }
 
   async function claimDueTimerHeartbeat(
     agent: typeof agents.$inferSelect,
@@ -19662,6 +19673,28 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     intervalSec: number,
   ) {
     const dueBefore = new Date(now.getTime() - intervalSec * 1000);
+    if (isExternalPullAgent(agent)) {
+      const claimedAtMs = sql`case when jsonb_typeof(${agents.metadata} -> ${sql.raw(`'${EXTERNAL_PULL_TIMER_CLAIMED_AT_MS_KEY}'`)}) = 'number'
+        then (${agents.metadata} ->> ${sql.raw(`'${EXTERNAL_PULL_TIMER_CLAIMED_AT_MS_KEY}'`)})::double precision end`;
+      const claimedPull = await db
+        .update(agents)
+        .set({
+          metadata: sql`coalesce(${agents.metadata}, '{}'::jsonb) || ${JSON.stringify({
+            [EXTERNAL_PULL_TIMER_CLAIMED_AT_MS_KEY]: now.getTime(),
+          })}::jsonb`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(agents.id, agent.id),
+            eq(agents.companyId, agent.companyId),
+            sql`coalesce(${claimedAtMs}, extract(epoch from ${agents.createdAt}) * 1000) <= ${dueBefore.getTime()}`,
+          ),
+        )
+        .returning({ id: agents.id })
+        .then((rows) => rows[0] ?? null);
+      return claimedPull ? { wasFirstHeartbeat: false } : null;
+    }
     const claimed = await db
       .update(agents)
       .set({
@@ -19685,6 +19718,30 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .then((rows) => rows[0] ?? null);
     if (!claimed) return null;
     return { wasFirstHeartbeat: !agent.lastHeartbeatAt };
+  }
+
+  // An external_pull agent's first heartbeat is its first check-in, or its
+  // first doorbell run if it never checked in. The metadata marker makes the
+  // telemetry event fire at most once.
+  async function trackExternalPullFirstHeartbeat(agentId: string) {
+    const [claimed] = await db
+      .update(agents)
+      .set({
+        metadata: sql`coalesce(${agents.metadata}, '{}'::jsonb) || ${JSON.stringify({
+          [EXTERNAL_PULL_FIRST_HEARTBEAT_TRACKED_KEY]: true,
+        })}::jsonb`,
+      })
+      .where(
+        and(
+          eq(agents.id, agentId),
+          isNull(agents.lastHeartbeatAt),
+          sql`(${agents.metadata} -> ${sql.raw(`'${EXTERNAL_PULL_FIRST_HEARTBEAT_TRACKED_KEY}'`)}) is null`,
+        ),
+      )
+      .returning({ id: agents.id, role: agents.role });
+    if (!claimed) return;
+    const tc = getTelemetryClient();
+    if (tc) trackAgentFirstHeartbeat(tc, { agentRole: claimed.role, agentId: claimed.id });
   }
 
   function timerClaimWasFirstHeartbeat(
@@ -22672,9 +22729,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       return;
     }
 
+    const externalPull = isExternalPullAgent(existing);
     const isFirstHeartbeat =
-      !isExternalPullAgent(existing) &&
-      (options?.wasFirstHeartbeat ?? !existing.lastHeartbeatAt);
+      !externalPull && (options?.wasFirstHeartbeat ?? !existing.lastHeartbeatAt);
 
     const runningCount = await countRunningRunsForAgent(agentId);
     const nextStatus =
@@ -22702,6 +22759,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .returning()
       .then((rows) => rows[0] ?? null);
 
+    if (externalPull && updated) await trackExternalPullFirstHeartbeat(agentId);
     if (isFirstHeartbeat && updated) {
       const tc = getTelemetryClient();
       if (tc)
@@ -37793,6 +37851,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
     buildRunOutputSilence,
 
+    trackExternalPullFirstHeartbeat,
+
     tickTimers: async (now = new Date()) => {
       if ((await getSchedulingSuppression()).suppressed) {
         return {
@@ -37842,26 +37902,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         }
 
         checked += 1;
-        // An external_pull agent's `lastHeartbeatAt` is its own check-in, so a
-        // timer claim must not stamp it; its doorbell cadence is kept here.
-        const externalPull = isExternalPullAgent(agent);
-        const baseline = Math.max(
-          new Date(agent.lastHeartbeatAt ?? agent.createdAt).getTime(),
-          externalPull ? (externalPullTimerClaimedAt.get(agent.id)?.getTime() ?? 0) : 0,
-        );
-        const elapsedMs = now.getTime() - baseline;
+        const elapsedMs = now.getTime() - timerBaselineMs(agent);
         if (elapsedMs < policy.intervalSec * 1000) continue;
-        let timerClaim: { wasFirstHeartbeat: boolean } | null;
-        if (externalPull) {
-          externalPullTimerClaimedAt.set(agent.id, now);
-          timerClaim = { wasFirstHeartbeat: false };
-        } else {
-          timerClaim = await claimDueTimerHeartbeat(
-            agent,
-            now,
-            policy.intervalSec,
-          );
-        }
+        const timerClaim = await claimDueTimerHeartbeat(
+          agent,
+          now,
+          policy.intervalSec,
+        );
         if (!timerClaim) continue;
 
         const run = await enqueueWakeup(agent.id, {

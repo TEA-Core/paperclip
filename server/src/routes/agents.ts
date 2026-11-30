@@ -4389,6 +4389,7 @@ export function agentRoutes(
       res.status(409).json({ error: "Only an external_pull agent can check in" });
       return;
     }
+    await heartbeat.trackExternalPullFirstHeartbeat(agent.id);
     const checkedInAt = new Date();
     const staleBefore = new Date(checkedInAt.getTime() - EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS);
     const [wasStale] = await db
