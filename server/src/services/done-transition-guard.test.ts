@@ -4739,7 +4739,7 @@ describe("evaluateDoneTransitionGuard", () => {
     it("allows when the foreign branch has no attributable commits but a merged PR linked to the issue references it", async () => {
       setupDbMock({
         executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-        issueWorkProducts: [{ status: "merged", externalId: "TEA-Core/paperclip#8", url: null, metadata: null }],
+        issueWorkProducts: [{ provider: "github", status: "merged", externalId: "TEA-Core/paperclip#8", url: null, metadata: null }],
       });
       mockGitProbe("5", "0");
       ghFetchMock.mockImplementation(async (url: string) => {
@@ -4783,7 +4783,7 @@ describe("evaluateDoneTransitionGuard", () => {
         search: (url: string) => unknown = () => ({ total_count: 0, items: [] }),
         prBase = defaultBranch,
         liveDefault: string | null = defaultBranch,
-        prDetail: Record<string, unknown> = {},
+        prDetail: Record<string, unknown> | ((prNumber: number) => Record<string, unknown>) = {},
       ) =>
         ghFetchMock.mockImplementation(async (url: string) => {
           if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
@@ -4796,7 +4796,8 @@ describe("evaluateDoneTransitionGuard", () => {
           }
           const detail = /\/pulls\/(\d+)$/.exec(url);
           if (detail) {
-            return new Response(JSON.stringify({ number: Number(detail[1]), merged: true, base: { ref: prBase }, ...prDetail }), { status: 200 });
+            const extra = typeof prDetail === "function" ? prDetail(Number(detail[1])) : prDetail;
+            return new Response(JSON.stringify({ number: Number(detail[1]), merged: true, base: { ref: prBase }, ...extra }), { status: 200 });
           }
           return new Response(JSON.stringify({}), { status: 404 });
         });
@@ -4834,7 +4835,7 @@ describe("evaluateDoneTransitionGuard", () => {
       it("does not assert no_repo_deliverable when the card has a registered PR work product the text probes cannot see", async () => {
         setupDbMock({
           executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-          issueWorkProducts: [{ status: "merged", metadata: { repository: "TEA-Core/paperclip", prNumber: 1316 } }],
+          issueWorkProducts: [{ provider: "github", status: "merged", metadata: { repository: "TEA-Core/paperclip", prNumber: 1316 } }],
         });
         mockGitProbe("5", "0", "");
         routes([]);
@@ -5249,7 +5250,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("counts a merged PR naming the card from a shared branch when a PR work product links it by %s", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5280,7 +5281,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("does not count a merged PR naming the card when the card's PR work product names %s", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5292,7 +5293,7 @@ describe("evaluateDoneTransitionGuard", () => {
         it.each(["closed", "failed", "archived"])("does not count a merged PR whose only link is a %s PR work product", async (status) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ status, externalId: "TEA-Core/paperclip#7", url: null, metadata: null }],
+            issueWorkProducts: [{ provider: "github", status, externalId: "TEA-Core/paperclip#7", url: null, metadata: null }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5335,6 +5336,45 @@ describe("evaluateDoneTransitionGuard", () => {
           expect(result.skipReason).toContain("merged_pr_attribution:own_branch:TEA-Core/paperclip#7");
         });
 
+        it("counts a later merged PR from the card's own branch when an earlier hit needs the unreadable card links (SUP-25791)", async () => {
+          setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+          failWorkProductReads();
+          mockGitProbe("5", "0", "");
+          routes(
+            [],
+            () => ({
+              total_count: 2,
+              items: [
+                { number: 10, title: "Land SUP-12345 via fold queue", body: null },
+                { number: 11, title: "Land SUP-12345", body: null },
+              ],
+            }),
+            defaultBranch,
+            defaultBranch,
+            (prNumber) => (prNumber === 10 ? { head: { ref: "fold-queue" } } : ownBranchHead),
+          );
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(true);
+          expect(result.skipReason).toContain("merged_pr_attribution:own_branch:TEA-Core/paperclip#11");
+          expect(result.skipReason).not.toContain("card_links");
+        });
+
+        it("writes a guard-skipped audit row when it refuses on unreadable card links (SUP-25791)", async () => {
+          setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
+          failWorkProductReads();
+          mockGitProbe("5", "0", "");
+          routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+          expect(result.allowed).toBe(false);
+          expect(logActivity).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.objectContaining({
+              action: "issue.done_transition_guard_skipped",
+              details: expect.objectContaining({ reason: "merged_pr_probe_failed:card_links" }),
+            }),
+          );
+        });
+
         it("still fails open on a clean worktree when the GitHub merged-PR search cannot answer (SUP-25791 keeps SUP-13199)", async () => {
           setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
           mockGitProbe("5", "0", "");
@@ -5350,10 +5390,12 @@ describe("evaluateDoneTransitionGuard", () => {
           ["an external id and a URL on another host", { externalId: "TEA-Core/paperclip#7", url: "https://evil.example/TEA-Core/paperclip/pull/7", metadata: null }],
           ["a repository and PR number and a URL on another host", { externalId: null, url: "https://gitlab.com/TEA-Core/paperclip/pull/7", metadata: { repository: "TEA-Core/paperclip", prNumber: 7 } }],
           ["an external id and an unparseable URL", { externalId: "TEA-Core/paperclip#7", url: "TEA-Core/paperclip/pull/7", metadata: null }],
+          ["an external id, no URL and another provider", { provider: "gitlab", externalId: "TEA-Core/paperclip#7", url: null, metadata: null }],
+          ["a repository and PR number, no URL and another provider", { provider: "gitlab", externalId: null, url: null, metadata: { repository: "TEA-Core/paperclip", prNumber: 7 } }],
         ])("does not count a merged PR whose only link is a PR work product with %s (SUP-25791)", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5370,7 +5412,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("counts a merged PR linked by a PR work product whose URL is on %s (SUP-25791)", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5426,7 +5468,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("counts a %s PR work product as pr_work_products=%i", async (status, count) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ status, externalId: "TEA-Core/paperclip#1316", url: null, metadata: null }],
+            issueWorkProducts: [{ provider: "github", status, externalId: "TEA-Core/paperclip#1316", url: null, metadata: null }],
           });
           mockGitProbe("5", "0", "");
           routes([]);
