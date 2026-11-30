@@ -782,7 +782,17 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
       expect(attached.body).toMatchObject({ landingDebtOwed: true, landingDebtDischarged: false, replayed: false });
       const [proof] = await proofRows(issueId);
       expect(proof).toMatchObject({ actorType: "user", actorId: "local-board" });
-      const closed = await patch(issueId, { status: "done", comment: "Landing proven by the board-attached PR." });
+      // The card has review history but no recorded delivery branch, so the
+      // landing proof does not stand in for a proven delivered head.
+      const refused = await patch(issueId, { status: "done", comment: "Landing proven by the board-attached PR." });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.code).toBe("durable_approval_head_unproven");
+      expect(await statusOf(issueId)).toBe("in_progress");
+      const closed = await patch(issueId, {
+        status: "done",
+        comment: "Landing proven by the board-attached PR.",
+        durableApprovalCloseOverride: { reason: "The delivery branch was never recorded; the board-attached PR proves the landing." },
+      });
       expect(closed.status, JSON.stringify(closed.body)).toBe(200);
       expect(await statusOf(issueId)).toBe("done");
       const [debt] = await debtDispositions(issueId);
