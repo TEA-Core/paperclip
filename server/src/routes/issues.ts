@@ -13412,12 +13412,14 @@ export function issueRoutes(
         // makes that participant's verdict inert (it arrives after the stage
         // closed). The board must say why. Refused before any write. A reconciled
         // stage displaces nobody: its participant already approved it on this round.
+        // SUP-25769: neither does the seated user participant deciding its own stage.
         const displacedPendingState = result.reconciledDecisionId
           ? null
           : resolveDisplacedParticipantPendingState(
               previousState,
               result.targetStage,
               result.displacedParticipant,
+              { type: "user", agentId: null, userId: boardUserId },
             );
         if (displacedPendingState && !displacementReason) {
           throw new BoardDecisionRejection(

@@ -8695,10 +8695,12 @@ registry.registerPath({
     "decision row, logs issue.board_stage_reconciled and responds with `reconciled: true`. An unbound or " +
     "stale row is never reused: the approval is recorded as a fresh decision by the board user, bound to the " +
     "current head and round. Any other policy with no undecided stage returns 409 reason no_undecided_stage. " +
-    "When the decided stage is still pending on its participant (agent or user), a non-empty " +
-    "`displacementReason` is required (409 reason displacement_reason_required otherwise, nothing " +
-    "written); the participant's pending state and the reason are recorded on the " +
-    "issue.board_stage_override activity row.",
+    "When the decided stage is still pending on its participant (agent or user) and the deciding board " +
+    "user is not that participant, a non-empty `displacementReason` is required (409 reason " +
+    "displacement_reason_required otherwise, nothing written); the participant's pending state and the " +
+    "reason are recorded on the issue.board_stage_override activity row. The seated user participant " +
+    "deciding its own pending stage records its own verdict: no reason is required and no displacement " +
+    "is recorded.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(
