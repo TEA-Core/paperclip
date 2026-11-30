@@ -2941,6 +2941,9 @@ const RECORD_ONLY_PASS_CONTRADICTIONS = [
   phraseMarker("non_clean", /\bnon-clean\b/i),
   // Literal scan-failure contexts only; bare expected-negative "failed closed" stays valid.
   phraseMarker("failed_closed", /\b(?:failed[ \t]+closed\.[ \t]+All|scan[ \t]+failed[ \t]+closed[ \t]+on[ \t]+all[ \t]+4[ \t]+repos)\b/i),
+  // Only a fallback when no probe-run counter is asserted: a `--vet` hand-vet line
+  // prints REFUSED for a missing approval status, which is expected evidence and not
+  // a failed scan. See proveTier2RecordOnlyLive.
   phraseMarker("refused", /\bREFUSED\b/),
   phraseMarker("partial_failure", /\bpartial[ \t]+failure\b/i),
 ] as const;
@@ -3196,7 +3199,12 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
   const normalizedPredicate = predicateResult!.replace(/\s+/g, " ");
   const counterRefusal = checkRecordOnlyProbeCounters(normalizedPredicate);
   if (counterRefusal) return counterRefusal;
+  // checkRecordOnlyProbeCounters has already refused any contradicting counter, so an
+  // asserted counter means the primary scan predicate passed. Its verdict then decides:
+  // REFUSED in the required hand-vet text is not a failed probe.
+  const probeRunCounterAsserted = new RegExp(RECORD_ONLY_PROBE_RUN_COUNTER_RE.source, "i").test(normalizedPredicate);
   for (const marker of RECORD_ONLY_PASS_CONTRADICTIONS) {
+    if (marker.name === "refused" && probeRunCounterAsserted) continue;
     if (marker.matches(normalizedPredicate)) {
       const remedy =
         "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +

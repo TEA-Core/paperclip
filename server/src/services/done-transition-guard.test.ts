@@ -8020,7 +8020,6 @@ describe("evaluateDoneTierDeclaration", () => {
         ["scanned_zero", "scanned=0"],
         ["non_clean", "non-clean"],
         ["failed_closed", "failed closed. All four configured repos shape"],
-        ["refused", "REFUSED"],
         ["partial_failure", "partial failure"],
       ])("refuses %s in a pass predicate", async (marker, prose) => {
         const result = await evaluateDoneTierDeclaration(
@@ -8161,6 +8160,47 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.allowed).toBe(true);
         expect(result.tier).toBe("tier2");
         expect(result.tier2Audit).toMatchObject({ tierForm: "record-only", probeEvidence: evidence });
+      });
+
+      // The sanctioned sweep declaration: a passing primary scan followed by the
+      // required `--vet=N --repo=OWNER/REPO` hand-vets, each of which prints REFUSED
+      // for a missing approval status. REFUSED in that text is expected evidence.
+      const SWEEP_VET_REFUSED =
+        "scan exit 0 repos=4 scanned=4 failed=0 matched=6 armed=0; six --vet=N --repo=OWNER/REPO hand-vets each printed REFUSED (missing approval status)";
+      const sweepDeclaration = (predicate: string) => evaluateDoneTierDeclaration(
+        mockDb, recordOnlyTierIssue(),
+        tier2Line(RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, `result: pass ${predicate}`)),
+        null, () => Promise.resolve([]),
+      );
+
+      it("accepts a passing scan whose predicate also carries REFUSED hand-vet results", async () => {
+        const result = await sweepDeclaration(SWEEP_VET_REFUSED);
+        expect(result.allowed).toBe(true);
+        expect(result.tier).toBe("tier2");
+        expect(result.tier2Audit).toMatchObject({ tierForm: "record-only" });
+      });
+
+      it.each([
+        ["failed_positive", "scan exit 0 scanned=4 failed=2; hand-vets printed REFUSED"],
+        ["exit_nonzero", "scan exit 2 scanned=4 failed=0; hand-vets printed REFUSED"],
+        ["scanned_zero", "scan exit 0 scanned=0 failed=0; hand-vets printed REFUSED"],
+        ["failed_closed", "scan failed closed on all 4 repos exit 0 scanned=4 failed=0; hand-vets printed REFUSED"],
+      ])("still refuses a failed primary scan (%s) alongside REFUSED hand-vets", async (marker, predicate) => {
+        const result = await sweepDeclaration(predicate);
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+        expect(result.reason).toContain(marker);
+        expect(result.tier2Audit).toBeUndefined();
+      });
+
+      it("still refuses result: fail even with a clean scan counter and REFUSED hand-vets", async () => {
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(),
+          tier2Line(RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, `result: fail ${SWEEP_VET_REFUSED}`)),
+          null, () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("result: fail");
       });
     });
 
