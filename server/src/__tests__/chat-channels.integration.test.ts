@@ -47693,6 +47693,57 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       }
     });
 
+    it("records a close while a writer holds its task and queues a reply", async () => {
+      const f = await commandFixture();
+      const [conversation] = await db
+        .select()
+        .from(chatConversations)
+        .where(eq(chatConversations.id, f.conversation.id));
+      if (!conversation) throw new Error("Discord command conversation absent");
+      const replyKey = `queued-reply:${randomUUID()}`;
+      const writer = holdTaskThenQueueReply(conversation, replyKey);
+      try {
+        const writerPid = await writer.held;
+        const close = f.interaction("close");
+        const handling = f.adapter.handleGatewayInteraction(close);
+        // The command takes the endpoint, its reach and the identity link,
+        // then waits for the task row. It must not hold the conversation
+        // while it waits: the writer's reply takes the conversation by
+        // foreign key.
+        await waitFor(async () =>
+          expect(await blocksAnotherBackend(writerPid)).toBe(true),
+        );
+        writer.release();
+        await writer.transaction;
+        await handling;
+
+        expect(close.editReply).toHaveBeenCalledWith(
+          expect.objectContaining({
+            content: expect.stringContaining("recorded"),
+          }),
+        );
+        expect(await f.actions()).toHaveLength(1);
+        expect(await f.publications()).toMatchObject([
+          {
+            conversationId: conversation.id,
+            issueId: conversation.issueId,
+            state: "pending",
+          },
+        ]);
+        await expect(
+          db
+            .select({ id: chatPublications.id })
+            .from(chatPublications)
+            .where(eq(chatPublications.idempotencyKey, replyKey)),
+        ).resolves.toHaveLength(1);
+      } finally {
+        writer.release();
+        await writer.transaction.catch(() => undefined);
+        await cancelQueuedReply(replyKey);
+        await f.close();
+      }
+    });
+
     it("records DM new once and never applies its old replay to a replacement conversation", async () => {
       const f = await commandFixture();
       try {
@@ -74259,11 +74310,19 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   });
 
   /**
-   * A Slack session stop whose first cancellation failed, so a targeted
-   * drain retries it outside the webhook request against a running task.
+   * A running task on a bound Slack conversation that its linked user can
+   * stop. `stop` delivers the signed `agent_session_stopped` webhook. The
+   * first cancellation attempt fails, so the stop stays retryable.
    */
-  async function retryableSlackSessionStop() {
+  async function slackSessionStopFixture(
+    { deferStopProcessing = false }: { deferStopProcessing?: boolean } = {},
+  ) {
     const fixture = await seedCompany();
+    // With `deferStopProcessing`, the webhook only stages the stop: the
+    // processing it would schedule is parked and never runs. The processing
+    // step also takes the task row, so it would otherwise hide whether the
+    // stage itself waits for the task.
+    let parkDeferredWork = false;
     let cancellationAttempt = 0;
     const cancelRun = vi.fn(async (runId: string) => {
       cancellationAttempt += 1;
@@ -74280,7 +74339,17 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     const { callbacks, endpoint, service } = await configuredSlackEndpoint(
       fixture,
-      { cancelRun },
+      {
+        cancelRun,
+        ...(deferStopProcessing
+          ? {
+              deferWebhookProcessing: true,
+              scheduleDeferredWork: (task: () => void) => {
+                if (!parkDeferredWork) setImmediate(task);
+              },
+            }
+          : {}),
+      },
     );
     const externalUserId = "USTOPLOCK1";
     const channelId = "CSTOPLOCKORDER1";
@@ -74361,8 +74430,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         user: externalUserId,
       },
     });
-    await expect(
-      service.handleWebhook(
+    const stop = () => {
+      parkDeferredWork = deferStopProcessing;
+      return service.handleWebhook(
         endpoint.publicId,
         "slack",
         signedSlackWebhookRequest({
@@ -74370,8 +74440,19 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           contentType: "application/json",
           url: `https://paperclip.example/api/chat-webhooks/${endpoint.publicId}/slack`,
         }),
-      ),
-    ).resolves.toMatchObject({ status: 202 });
+      );
+    };
+    return { cancelRun, conversation, endpoint, fixture, runId, service, stop };
+  }
+
+  /**
+   * A Slack session stop whose first cancellation failed, so a targeted
+   * drain retries it outside the webhook request against a running task.
+   */
+  async function retryableSlackSessionStop() {
+    const { cancelRun, conversation, endpoint, fixture, runId, service, stop } =
+      await slackSessionStopFixture();
+    await expect(stop()).resolves.toMatchObject({ status: 202 });
     const [stopAction] = await db
       .select()
       .from(chatActions)
@@ -74405,6 +74486,62 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       stopActionId: stopAction!.id,
     };
   }
+
+  it("stages a Slack session stop while a writer holds its task and queues a reply", async () => {
+    const { conversation, endpoint, runId, service, stop } =
+      await slackSessionStopFixture({ deferStopProcessing: true });
+    const replyKey = `queued-reply:${randomUUID()}`;
+    const writer = holdTaskThenQueueReply(conversation, replyKey);
+    try {
+      const writerPid = await writer.held;
+      const stopping = stop();
+      // The stage takes the endpoint and the principal, then waits for the
+      // task row. It must not hold the conversation while it waits: the
+      // writer's reply takes the conversation by foreign key. Without the
+      // task lock the stage never waits, so this wait times out.
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(writerPid)).toBe(true),
+      );
+      writer.release();
+      await writer.transaction;
+      await expect(stopping).resolves.toMatchObject({ status: 202 });
+
+      await expect(
+        db
+          .select({
+            conversationId: chatActions.conversationId,
+            payload: chatActions.payload,
+          })
+          .from(chatActions)
+          .where(
+            and(
+              eq(chatActions.endpointId, endpoint.id),
+              eq(chatActions.kind, "slack_session_stop"),
+            ),
+          ),
+      ).resolves.toMatchObject([
+        {
+          conversationId: conversation.id,
+          payload: {
+            issueId: conversation.issueId,
+            sessionGeneration: conversation.sessionGeneration,
+            target: { id: runId, kind: "run" },
+          },
+        },
+      ]);
+      await expect(
+        db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, replyKey)),
+      ).resolves.toHaveLength(1);
+    } finally {
+      writer.release();
+      await writer.transaction.catch(() => undefined);
+      await cancelQueuedReply(replyKey);
+      await service.shutdown();
+    }
+  });
 
   it("stops a Slack session run while a writer holds its task and queues a reply", async () => {
     const { cancelRun, conversation, runId, service, stopActionId } =

@@ -186,6 +186,69 @@ and a retryable failure settles while another writer holds the endpoint.
 Each of these mutants fails at least one test: the guard forced false,
 negated, or true, and each of its three conditions removed.
 
+### F5: conversation before issue (found by the guard; fixed)
+
+The order is endpoint, issue, conversation. A writer that locks the
+conversation first deadlocks with the class IC writers (`runUpdate`,
+`resumeSlackConversation`), which hold the issue and then update the
+conversation, and with the issue-then-`FOR SHARE` re-read of
+`processSlackSessionStop` (F3). The review of F2 and F3 classified DML sites
+only, so a writer that takes the conversation lock and no conversation `UPDATE`
+was not in its tables. The guard below reads every row lock, and it reported two
+writers that locked the conversation before the issue:
+
+- `stageSlackSessionStop` (`chat-channels.ts`): conversation `FOR UPDATE`,
+  principal `FOR UPDATE`, then issue `FOR UPDATE`. This is the stage side of
+  the Slack stop that F3 fixed in `processSlackSessionStop`.
+- `handleDiscordNativeCommand` (`chat-channels.ts`): conversation
+  `FOR UPDATE`, then issue `FOR SHARE`.
+
+Not reported: the Teams direct-message resolver (`chat-channels.ts`, after the
+`toolConnections` lock) takes the conversation `FOR UPDATE` with `noWait` and
+then the issue `FOR SHARE` with `noWait`. Neither lock waits, so it cannot
+close a cycle.
+
+Fix: both writers now read the conversation without a lock to find its issue,
+lock the issue (`FOR UPDATE` in the stage, `FOR SHARE` in the command), and
+then lock the conversation `FOR UPDATE` through `lockPublicationScopes` and
+re-read it. The stage keeps the principal lock before the issue, the order
+of `processSlackSessionStop`. The command authorizes against the locked
+re-read, so a conversation that changed between the two reads is checked in
+its current state. The lock strengths are unchanged.
+
+Tests in `server/src/__tests__/chat-channels.integration.test.ts` hold the
+issue `FOR UPDATE` and then queue a reply on the conversation, which takes
+the conversation by foreign key (KEY SHARE): "stages a Slack session stop
+while a writer holds its task and queues a reply" and "records a close while
+a writer holds its task and queues a reply". Each failed with
+`deadlock detected` (40P01) on the old order. The guard now allows no
+exception.
+
+## Guard
+
+`server/src/__tests__/chat-publication-lock-order-guard.test.ts` scans every
+non-test source under `server/src` with `helpers/chat-lock-order-scan.ts` and
+fails when a function body locks a conversation before it locks an issue that
+can wait. It counts three kinds of conversation lock: a drizzle `.for(...)` on
+`chatConversations` (also through a local `const query = () => ...` builder),
+a `lockPublicationScope` or `lockPublicationScopes` call that passes a
+conversation id, and a raw `FOR ...` clause on `chat_conversations`. Issue
+locks are the same shapes on `issues`. An issue lock whose options are a
+literal `{ noWait: true }` object (or a raw `NOWAIT` right after its `FOR`
+clause) does not wait and is not reported as the later issue lock; any other
+`noWait` value can wait and is reported.
+
+Tests in the same file run the scanner on synthetic writers: each wrong-order
+shape is reported, and the documented order is not (the endpoint through the
+helper, the issue, then the `FOR SHARE` conversation re-read; a join that
+locks only the endpoint through `of: chatEndpoints`). Run on the source from
+before the F3 change, the scanner also reports `processSlackSessionStop`.
+
+Limits: the scan is lexical and per function body. It does not follow a call
+into a helper that takes the conversation lock before the caller's issue lock,
+and two locks on different branches of one body read as one sequence. It
+backs the by-hand classification above; it does not replace it.
+
 ## DML sites (120)
 
 | Site | Function | Transaction | Class | Lock order |

@@ -498,7 +498,7 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
       if (completedBy === "legacy") delete completed.completedStageRounds;
       await db.update(issues).set({ executionState: completed, executionPolicy }).where(eq(issues.id, issueId));
     }
-    const card = { companyId, agentId, issueId, identifier };
+    const card = { companyId, agentId, issueId, identifier, reviewerId };
     const boardLinkedPr = options.boardLinkedPr === undefined ? 501 : options.boardLinkedPr;
     if (boardLinkedPr !== null) await linkPr(card, boardLinkedPr);
     return card;
@@ -726,8 +726,9 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
     expect(await statusOf(issueId)).toBe("in_progress");
   });
 
-  it("(e) a non-board close door does not accept the board proof", async () => {
-    const { issueId } = await seedStuckCard();
+  it("(e) a non-board close door does not accept the board proof unless it is the pending final independent review approval", async () => {
+    const card = await seedStuckCard();
+    const { issueId } = card;
     await reclassifyRecordOnly(issueId);
     expect((await attach(issueId, goodProof())).status).toBe(201);
     const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -739,6 +740,12 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
       acceptBoardLandingProof: true,
     });
     expect(boardDoor).toMatchObject({ allowed: true, landingVerified: true, landingProof: { source: "board_merged_pr" } });
+    // The card waits on no pending final agent review, so the assignee's agent close still refuses.
+    await actAsAssigneeRun(card);
+    const agentClose = await patch(issueId, { status: "done", comment: "Closing." });
+    expect(agentClose.status, JSON.stringify(agentClose.body)).toBe(409);
+    expect(agentClose.body.code).toBe("done_transition_missing_delivery");
+    expect(await statusOf(issueId)).toBe("in_progress");
   });
 
   it("(e) a stuck card without landing debt still closes done exactly as before, with no proof", async () => {
@@ -869,8 +876,8 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
       expect((await patch(issueId, { status: "done" })).status).toBe(409);
     });
 
-    it("refuses while the review workflow is not completed", async () => {
-      const { issueId } = await seedStuckCard({ participant: "agent", workflow: "pending" });
+    it("refuses while the review workflow is not completed and a later stage is unsettled", async () => {
+      const { issueId } = await seedStuckCard({ participant: "agent", workflow: "pending", secondStage: "agent_review" });
       await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, issueId));
       const refused = await attach(issueId, goodProof());
       expect(refused.status, JSON.stringify(refused.body)).toBe(409);
@@ -935,6 +942,198 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
       expect(refused.body.code).toBe(code);
       expect(await proofRows(issueId)).toHaveLength(0);
       expect(await workProducts(issueId)).toHaveLength(0);
+    });
+  });
+
+  describe("an agent-reviewed record_only card with landing debt whose review stage is still pending", () => {
+    /** The reviewer agent on a live run, as the request actor. */
+    async function actAsReviewer(card: { companyId: string; issueId: string; reviewerId: string }) {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId: card.companyId, agentId: card.reviewerId, status: "running", contextSnapshot: { issueId: card.issueId },
+      });
+      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, card.issueId));
+      currentActor = {
+        type: "agent", agentId: card.reviewerId, companyId: card.companyId, source: "agent_key", runId,
+      } as Express.Request["actor"];
+    }
+
+    /**
+     * The pending shape: one agent review stage, pending on a reviewer agent that
+     * is not the executor, card reclassified record_only after delivery (landing
+     * debt), in review with the reviewer, the executor as return assignee. Like
+     * the live cards, it records no delivered head or version.
+     */
+    async function seedPendingDebtCard(options: { secondStage?: "agent_review" } = {}) {
+      const card = await seedStuckCard({ participant: "agent", workflow: "pending", ...options });
+      await reclassifyRecordOnly(card.issueId);
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, card.issueId));
+      await db.update(issues).set({
+        status: "in_review",
+        assigneeAgentId: card.reviewerId,
+        executionState: { ...(row!.executionState as object), returnAssignee: { type: "agent", agentId: card.agentId, userId: null } },
+      }).where(eq(issues.id, card.issueId));
+      const [seeded] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, card.issueId));
+      expect((seeded!.executionState as Record<string, unknown>).deliveredHeadSha ?? null).toBeNull();
+      expect((seeded!.executionState as Record<string, unknown>).delivery ?? null).toBeNull();
+      return card;
+    }
+
+    const decisionsOf = (issueId: string) =>
+      db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+
+    const TIER1 = `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip merge commit ${MERGE_ON_BASE}. Liveness unverified.`;
+    const approve = (id: string) => patch(id, { status: "done", comment: `Approved.\n\n${TIER1}` });
+
+    it("closes through a board-attached proof and the reviewer's final approval, which discharges the debt", async () => {
+      const card = await seedPendingDebtCard();
+      // Without a proof the reviewer's approval cannot pay the debt.
+      await actAsReviewer(card);
+      const unproven = await approve(card.issueId);
+      expect(unproven.status, JSON.stringify(unproven.body)).toBe(409);
+      expect(unproven.body.code).toBe("done_transition_missing_delivery");
+      // The board attaches the proof while the review stage is still pending.
+      board();
+      const attached = await attach(card.issueId, goodProof());
+      expect(attached.status, JSON.stringify(attached.body)).toBe(201);
+      expect(attached.body).toMatchObject({ landingDebtOwed: true, landingDebtDischarged: false });
+      expect(attached.body.next).toContain("agent reviewer approves the stage");
+      expect(await statusOf(card.issueId)).toBe("in_review");
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
+      // The reviewer's approval closes the card on the re-verified board proof.
+      await actAsReviewer(card);
+      const approved = await approve(card.issueId);
+      expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+      expect(await statusOf(card.issueId)).toBe("done");
+      const [proof] = await proofRows(card.issueId);
+      expect((await debtDispositions(card.issueId))[0]).toMatchObject({
+        landingDebtDisposition: "discharged",
+        landingProof: { head: MERGE_ON_BASE, source: "board_merged_pr", pullRequestNumber: 501, proofActivityId: proof!.id },
+      });
+      expect((await decisionsOf(card.issueId)).map((d) => [d.actorAgentId, d.outcome, d.deliveredHeadSha]))
+        .toEqual([[card.reviewerId, "approved", HEAD_OF_MERGED]]);
+    });
+
+    it("refuses the reviewer's approval given before any proof is attached, and records no decision", async () => {
+      const card = await seedPendingDebtCard();
+      await actAsReviewer(card);
+      const refused = await approve(card.issueId);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.code).toBe("done_transition_missing_delivery");
+      expect(await statusOf(card.issueId)).toBe("in_review");
+      expect(await decisionsOf(card.issueId)).toHaveLength(0);
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
+    });
+
+    it("refuses the close when the attached proof is replaced after the approval was stamped with its head", async () => {
+      const card = await seedPendingDebtCard();
+      expect((await attach(card.issueId, goodProof())).status).toBe(201);
+      const [original] = await proofRows(card.issueId);
+      let replaced = false;
+      mockGhFetch.mockImplementation(async (url: string) => {
+        const response = await fakeGitHub(url);
+        if (!replaced && new URL(url).pathname.endsWith("/pulls/501")) {
+          replaced = true;
+          await db.insert(activityLog).values({
+            ...original!,
+            id: randomUUID(),
+            createdAt: new Date(original!.createdAt.getTime() + 60_000),
+            details: { ...(original!.details as object), pullRequestNumber: 506, mergeCommitSha: LINKED_MERGE, headSha: sha("e7") },
+          });
+        }
+        return response;
+      });
+      await actAsReviewer(card);
+      const refused = await approve(card.issueId);
+      expect(replaced).toBe(true);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.code).toBe("done_transition_missing_delivery");
+      expect(await statusOf(card.issueId)).toBe("in_review");
+      expect(await decisionsOf(card.issueId)).toHaveLength(0);
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
+    });
+
+    it("closes on the reviewer's approval comment too", async () => {
+      const card = await seedPendingDebtCard();
+      expect((await attach(card.issueId, goodProof())).status).toBe(201);
+      await actAsReviewer(card);
+      const approved = await request(app).post(`/api/issues/${card.issueId}/comments`)
+        .send({ body: `## Review: APPROVED\n\nShip it.\n\n${TIER1}` });
+      expect(approved.status, JSON.stringify(approved.body)).toBe(201);
+      expect(await statusOf(card.issueId)).toBe("done");
+      expect((await debtDispositions(card.issueId))[0]).toMatchObject({ landingDebtDisposition: "discharged" });
+      expect((await decisionsOf(card.issueId)).map((d) => [d.actorAgentId, d.outcome, d.deliveredHeadSha]))
+        .toEqual([[card.reviewerId, "approved", HEAD_OF_MERGED]]);
+    });
+
+    it("refuses the close when the proof no longer verifies at the reviewer's approval", async () => {
+      const card = await seedPendingDebtCard();
+      expect((await attach(card.issueId, goodProof())).status).toBe(201);
+      github.onBase.delete(MERGE_ON_BASE);
+      await actAsReviewer(card);
+      const refused = await approve(card.issueId);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.code).toBe("done_transition_missing_delivery");
+      expect(refused.body.error).toContain("landing_proof_not_on_base");
+      expect(await statusOf(card.issueId)).toBe("in_review");
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
+    });
+
+    it("refuses the executor's approval when the pending review stage is reseated to the executor", async () => {
+      const card = await seedPendingDebtCard();
+      expect((await attach(card.issueId, goodProof())).status).toBe(201);
+      const [row] = await db.select().from(issues).where(eq(issues.id, card.issueId));
+      const executor = { type: "agent", agentId: card.agentId, userId: null };
+      await db.update(issues).set({
+        assigneeAgentId: card.agentId,
+        executionPolicy: { mode: "normal", commentRequired: true, stages: [{ id: stageId, type: "review", participants: [executor] }] },
+        executionState: { ...(row!.executionState as object), currentParticipant: executor },
+      }).where(eq(issues.id, card.issueId));
+      board();
+      const reattach = await attach(card.issueId, goodProof());
+      expect(reattach.status, JSON.stringify(reattach.body)).toBe(409);
+      expect(reattach.body.code).toBe("landing_proof_not_applicable");
+      await actAsReviewer({ ...card, reviewerId: card.agentId });
+      const refused = await approve(card.issueId);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.code).toBe("done_transition_missing_delivery");
+      expect(await statusOf(card.issueId)).toBe("in_review");
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
+    });
+
+    it("refuses the attach while a later stage is unsettled, and a non-final approval does not close or pay", async () => {
+      const card = await seedPendingDebtCard({ secondStage: "agent_review" });
+      const refused = await attach(card.issueId, goodProof());
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body.code).toBe("landing_proof_not_applicable");
+      expect(await proofRows(card.issueId)).toHaveLength(0);
+      await actAsReviewer(card);
+      const advanced = await approve(card.issueId);
+      expect(await statusOf(card.issueId), JSON.stringify(advanced.body)).not.toBe("done");
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
+    });
+
+    it("refuses the proof at a non-final approval even when one was attached before a stage was added", async () => {
+      const card = await seedPendingDebtCard();
+      expect((await attach(card.issueId, goodProof())).status).toBe(201);
+      const [row] = await db.select().from(issues).where(eq(issues.id, card.issueId));
+      const policy = row!.executionPolicy as { stages: unknown[] };
+      const secondReviewerId = randomUUID();
+      await db.insert(agents).values({
+        id: secondReviewerId, companyId: card.companyId, name: "Later reviewer", role: "reviewer", status: "active",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      await db.update(issues).set({
+        executionPolicy: {
+          ...policy,
+          stages: [...policy.stages, { id: secondStageId, type: "review", participants: [{ type: "agent", agentId: secondReviewerId }] }],
+        },
+      }).where(eq(issues.id, card.issueId));
+      await actAsReviewer(card);
+      const advanced = await approve(card.issueId);
+      expect(await statusOf(card.issueId), JSON.stringify(advanced.body)).not.toBe("done");
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
     });
   });
 
