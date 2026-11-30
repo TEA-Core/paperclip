@@ -6751,18 +6751,21 @@ async function finishPreservedCheckout(
 // example when the record is aligned to the branch a pull request was opened
 // from. The persisted worktree then stays on the branch it was created on, and
 // reuse refuses it on every wake. When the worktree is clean, has no git
-// operation in progress, and HEAD is on a local branch that still exists,
-// switching to the recorded branch loses nothing: every commit on the old
-// branch stays reachable from that branch. The recorded branch's tip is never
+// operation in progress, HEAD is on a local branch that still exists, and the
+// HEAD commit equals or is an ancestor of the recorded branch's tip, switching
+// to the recorded branch loses nothing and starts from no older code. A HEAD
+// carrying commits the recorded branch lacks stays refused, as does a worktree
+// another workspace has a live run on. The recorded branch's tip is never
 // moved. A recorded branch that is missing locally is created at its freshly
 // fetched `origin` tip. Returns null whenever the switch cannot be proven safe,
 // so the caller keeps its refusal.
 async function switchCleanPersistedWorktreeToRecordedBranch(input: {
+  db: Db | null;
   repoRoot: string;
   worktreePath: string;
   recordedBranch: string | null;
   executionWorkspaceId: string | null;
-  sourceIssueId: string | null;
+  sourceIssue: ExecutionWorkspaceIssueRef | null;
   resolveGitAuth?: GitRemoteAuthProvider | null;
   recorder?: WorkspaceOperationRecorder | null;
 }): Promise<string | null> {
@@ -6779,17 +6782,22 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
     operation: "workspace_runtime.recorded_branch_switch_status",
     fairnessKeys: [
       ...(input.executionWorkspaceId ? [`workspace:${input.executionWorkspaceId}`] : []),
-      ...(input.sourceIssueId ? [`issue:${input.sourceIssueId}`] : []),
+      ...(input.sourceIssue?.id ? [`issue:${input.sourceIssue.id}`] : []),
     ],
   }).catch(() => null);
   if (status === null || status.trim().length > 0) return null;
 
   let checkoutArgs: string[];
+  let recordedHeadSha: string | null;
   let createdFromRemote: string | null = null;
   if (await localBranchExists(input.repoRoot, recordedBranch)) {
     // No --ignore-other-worktrees: a branch checked out in another worktree
     // stays refused rather than shared between two checkouts.
     checkoutArgs = ["checkout", recordedBranch];
+    recordedHeadSha = await runGit(
+      ["rev-parse", "--verify", `refs/heads/${recordedBranch}^{commit}`],
+      input.repoRoot,
+    ).catch(() => null);
   } else {
     const remoteRef = `origin/${recordedBranch}`;
     if (!await remoteExists(input.repoRoot, "origin")) return null;
@@ -6801,7 +6809,23 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
     ).catch(() => null);
     if (!createdFromRemote) return null;
     checkoutArgs = ["checkout", "--track", "-b", recordedBranch, `refs/remotes/${remoteRef}`];
+    recordedHeadSha = createdFromRemote;
   }
+  const actualHeadSha = await runGit(["rev-parse", "--verify", "HEAD^{commit}"], input.worktreePath)
+    .catch(() => null);
+  if (!await isActualHeadContainedInExpectedBranch({
+    repoRoot: input.repoRoot,
+    expectedHeadSha: recordedHeadSha,
+    actualHeadSha,
+  })) return null;
+  const contention = await findGitWorktreeBranchContention({
+    db: input.db,
+    sourceIssue: input.sourceIssue,
+    executionWorkspaceId: input.executionWorkspaceId,
+    worktreePath: input.worktreePath,
+    actualBranchName: currentBranch,
+  });
+  if (contention?.activeRun) return null;
 
   try {
     await recordGitOperation(input.recorder, {
@@ -6815,7 +6839,7 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
         actualBranchName: currentBranch,
         recordedBranchSwitch: true,
         createdFromRemoteSha: createdFromRemote,
-        sourceIssueId: input.sourceIssueId,
+        sourceIssueId: input.sourceIssue?.id ?? null,
         executionWorkspaceId: input.executionWorkspaceId,
       },
       successMessage: `Switched clean git worktree at ${input.worktreePath} from ${currentBranch} to recorded branch ${recordedBranch}\n`,
@@ -6922,8 +6946,10 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
       // Branch-coherence repair may check out another branch, adopt a forward
       // branch, or move the recorded ref from a detached HEAD. Those repairs
       // are valid only for a branch that this runtime created. An attached
-      // operator-owned branch must retain its exact identity and tip; the
-      // validation below rejects any mismatch without mutating Git state.
+      // operator-owned branch keeps its tip: a mismatch is refused below,
+      // except that a clean worktree whose HEAD commit equals or is an
+      // ancestor of the recorded branch's tip has its HEAD switched to that
+      // branch, which moves no branch tip.
       const coherence = await ensureGitWorktreeBranchCoherent({
         db: input.db ?? null,
         repoRoot,
@@ -6982,11 +7008,12 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
       && input.preserveRecordedCheckoutBranch !== true
     ) {
       const switchWarning = await switchCleanPersistedWorktreeToRecordedBranch({
+        db: input.db ?? null,
         repoRoot,
         worktreePath: reuseWorktreePath,
         recordedBranch: realized.branchName,
         executionWorkspaceId: input.workspace.id ?? null,
-        sourceIssueId: input.issue?.id ?? null,
+        sourceIssue: input.issue,
         resolveGitAuth: input.resolveGitAuth ?? null,
         recorder: input.recorder ?? null,
       });

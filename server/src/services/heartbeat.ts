@@ -32807,15 +32807,40 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         // The D9 port replaces this with the module's rule; delete it in that change.
         if (noReplayDisposition) break;
 
-        // Hold the remaining deferred wakes after a workspace validation failure
-        // on a closed card, which a promotion would reopen onto the same broken
-        // workspace, and on an open card once its consecutive pre-adapter setup
-        // failures reached the bound. `break`, as above: the wakes stay deferred
-        // for the next release, after the workspace is repaired.
+        // A workspace validation failure on a closed card: a promotion would
+        // reopen the card onto the same broken workspace, and no later run on
+        // the closed card would release the wake, so skip it with a reason.
         if (
           workspaceValidationFailedRelease &&
-          (issue.status === "done" || issue.status === "cancelled" || preAdapterSetupLoopBounded)
+          (issue.status === "done" || issue.status === "cancelled")
         ) {
+          const skippedAt = new Date();
+          await tx
+            .update(agentWakeupRequests)
+            .set({
+              status: "skipped",
+              reason: "issue_closed_workspace_validation_failed",
+              finishedAt: skippedAt,
+              error: `Deferred wake skipped: workspace validation failed and the issue is ${issue.status}`,
+              updatedAt: skippedAt,
+            })
+            .where(eq(agentWakeupRequests.id, deferred.id));
+          logger.info(
+            {
+              runId: run.id,
+              issueId: issue.id,
+              issueStatus: issue.status,
+              deferredWakeupId: deferred.id,
+            },
+            "deferred wake skipped after workspace validation failure on a closed issue",
+          );
+          continue;
+        }
+
+        // Hold the remaining deferred wakes on an open card once its consecutive
+        // pre-adapter setup failures reached the bound. `break`, as above: the
+        // wakes stay deferred for the next release, after the workspace is repaired.
+        if (workspaceValidationFailedRelease && preAdapterSetupLoopBounded) {
           logger.info(
             {
               runId: run.id,

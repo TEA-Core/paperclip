@@ -946,7 +946,7 @@ describeEmbeddedPostgres("heartbeat issue rewake throttle", () => {
       }
 
       it.each(["done", "cancelled"] as const)(
-        "does not re-wake a %s card: the deferred wake stays deferred and the card stays closed",
+        "does not re-wake a %s card: the deferred wake is skipped with a reason and the card stays closed",
         async (closedStatus) => {
           const { companyId, agentId, issueId } = await seedCompanyAgentIssue();
           await db.update(issues).set({ status: closedStatus }).where(eq(issues.id, issueId));
@@ -961,7 +961,10 @@ describeEmbeddedPostgres("heartbeat issue rewake throttle", () => {
 
           await heartbeat.releaseIssueExecutionAndPromote(endingRun);
 
-          expect((await fetchWakeRow(wakeId))?.status).toBe("deferred_issue_execution");
+          expect(await fetchWakeRow(wakeId)).toMatchObject({
+            status: "skipped",
+            reason: "issue_closed_workspace_validation_failed",
+          });
           expect(await runsForWakeup(companyId, wakeId)).toEqual([]);
           expect(await issueStatus(issueId)).toBe(closedStatus);
         },
