@@ -26470,16 +26470,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       ) {
         return settle("slack_session_stop_no_current_work", null, "none");
       }
-      // This transaction locks the issue after the endpoint and conversation.
-      // Take both at the shared strength (FOR NO KEY UPDATE): FOR UPDATE
-      // blocks the foreign-key KEY SHARE of a writer that holds the task and
-      // queues a reply for this conversation, and the two deadlock.
+      // This transaction locks the issue after the endpoint. Take the
+      // endpoint at the shared strength (FOR NO KEY UPDATE): FOR UPDATE blocks
+      // the foreign-key KEY SHARE of a writer that holds the task and queues a
+      // reply, and the two deadlock. The conversation stays unlocked: writers
+      // that hold the task and then resume the conversation would invert the
+      // order. It is re-read under the task lock instead.
       await lockPublicationScope(
         tx,
-        {
-          endpointId: current.endpointId,
-          conversationId: current.conversationId,
-        },
+        { endpointId: current.endpointId, conversationId: null },
         "no key update",
       );
       const endpoint = await tx
@@ -26495,26 +26494,26 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           ),
         )
         .then((rows) => rows[0] ?? null);
-      const conversation = endpoint
-        ? await tx
-            .select()
-            .from(chatConversations)
-            .where(
-              and(
-                eq(chatConversations.id, current.conversationId),
-                eq(chatConversations.companyId, current.companyId),
-                eq(chatConversations.endpointId, current.endpointId),
-                eq(chatConversations.issueId, payload.issueId),
-                eq(chatConversations.externalThreadId, payload.threadId),
-                eq(
-                  chatConversations.sessionGeneration,
-                  payload.sessionGeneration,
-                ),
-                inArray(chatConversations.state, ["active", "waiting"]),
-              ),
-            )
-            .then((rows) => rows[0] ?? null)
-        : null;
+      const conversationId = current.conversationId;
+      const issueId = payload.issueId;
+      const sessionGeneration = payload.sessionGeneration;
+      const readConversation = () =>
+        tx
+          .select()
+          .from(chatConversations)
+          .where(
+            and(
+              eq(chatConversations.id, conversationId),
+              eq(chatConversations.companyId, current.companyId),
+              eq(chatConversations.endpointId, current.endpointId),
+              eq(chatConversations.issueId, issueId),
+              eq(chatConversations.externalThreadId, payload.threadId),
+              eq(chatConversations.sessionGeneration, sessionGeneration),
+              inArray(chatConversations.state, ["active", "waiting"]),
+            ),
+          )
+          .then((rows) => rows[0] ?? null);
+      const conversation = endpoint ? await readConversation() : null;
       const resource =
         endpoint && conversation?.resourceId
           ? await tx
@@ -26576,9 +26575,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               .for("update")
               .then((rows) => rows[0] ?? null)
           : null;
+      const lockedConversation = issue ? await readConversation() : null;
       if (
         !endpoint ||
         !conversation ||
+        !lockedConversation ||
         !principal ||
         !authorization?.allowed ||
         !authorization.userId ||

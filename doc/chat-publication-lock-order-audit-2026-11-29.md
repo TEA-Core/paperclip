@@ -108,19 +108,38 @@ Line numbers in this list are at the audit's base commit.
   issue `FOR UPDATE` (26544).
 
 Change: both now take their scope through `lockPublicationScope` before the
-issue, so the endpoint and the conversation are held `FOR NO KEY UPDATE`.
-F2 locks only the endpoint: it writes the conversation after the issue, and
-an earlier conversation lock would invert the order of the issue-then-
-conversation writers (class IC). F3 locks the endpoint and the conversation,
-as before, at the weaker mode. The selects that follow re-read the rows
-without a lock. Two tests in
-`server/src/__tests__/chat-channels.integration.test.ts` force the
-interleave with a writer that holds the task row and then inserts a reply
-publication: "commits an inbound Slack message while a writer holds its task
-and queues a reply" (F2) and "stops a Slack session run while a writer holds
-its task and queues a reply" (F3). Each failed before its change with
-`deadlock detected`. The F3 test also fails when only the conversation keeps
-`FOR UPDATE`.
+issue, so the endpoint is held `FOR NO KEY UPDATE`. Neither locks the
+conversation before the issue: an earlier conversation lock would invert the
+order of the issue-then-conversation writers (class IC). F2 writes the
+conversation after the issue. F3 never writes the conversation; it only
+inserts rows that reference it by foreign key (KEY SHARE).
+
+F3 had a second cycle with the class IC writers. It locked the conversation
+(`FOR UPDATE`, and still at `FOR NO KEY UPDATE` in the first version of this
+change) before the issue. An operator status change (`runUpdate` in
+`issues.ts`) or a user comment (`addComment` -> `resumeSlackConversation` in
+`slack-conversation-state.ts`) holds the issue `FOR UPDATE` and then updates
+a waiting conversation. A row update conflicts with `FOR NO KEY UPDATE`, so
+the weaker mode did not help: the stop held the conversation and waited for
+the issue, the writer held the issue and waited for the conversation. F3 now
+calls `lockPublicationScope` with no conversation and reads the conversation
+without a lock. After it locks the issue it reads the conversation again
+with the same filters (state `active` or `waiting`, the session generation);
+if the row no longer matches it settles
+`slack_session_stop_no_longer_authorized`.
+
+Tests in `server/src/__tests__/chat-channels.integration.test.ts` force each
+interleave on embedded Postgres. With a writer that holds the task row and
+then inserts a reply publication: "commits an inbound Slack message while a
+writer holds its task and queues a reply" (F2) and "stops a Slack session run
+while a writer holds its task and queues a reply" (F3). Each failed before
+its change with `deadlock detected`; the F3 test also fails when only the
+conversation keeps `FOR UPDATE`. With a writer that holds the task row and
+then updates the waiting conversation: "stops a Slack session while a writer
+holds its task and resumes the waiting conversation" (through
+`resumeSlackConversation`; the stop proceeds) and "... closes the waiting
+conversation" (the stop settles as no longer authorized). Both failed with
+`deadlock detected` while F3 locked the conversation before the issue.
 
 ### F4: email delivery (not established)
 
