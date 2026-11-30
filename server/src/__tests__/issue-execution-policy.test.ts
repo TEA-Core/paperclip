@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
+import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, durableApprovalHeadSha, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
 import { HttpError } from "../errors.js";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 
@@ -2025,7 +2025,9 @@ describe("issue execution policy transitions", () => {
       })!;
     }
 
-    function coderDoneOnNullState(policy: IssueExecutionPolicy, decidedStageIds?: string[]) {
+    const approvedHead = "b".repeat(40);
+
+    function coderDoneOnNullState(policy: IssueExecutionPolicy, decidedStageIds?: string[], decidedStagesHeadSha: string | null = approvedHead) {
       return applyIssueExecutionPolicyTransition({
         issue: {
           status: "in_progress",
@@ -2039,7 +2041,7 @@ describe("issue execution policy transitions", () => {
         requestedAssigneePatch: {},
         actor: { agentId: coderAgentId },
         commentBody: "Closing after the approved delivery",
-        ...(decidedStageIds ? { decidedStageIds } : {}),
+        ...(decidedStageIds ? { decidedStageIds, decidedStagesHeadSha } : {}),
       });
     }
 
@@ -2087,6 +2089,7 @@ describe("issue execution policy transitions", () => {
         actor: { agentId: coderAgentId },
         commentBody: "Closing after the approved delivery",
         decidedStageIds: [policy.stages[1].id, policy.stages[0].id],
+        decidedStagesHeadSha: approvedHead,
       });
 
       expect(result.patch.executionState).toMatchObject({
@@ -2095,6 +2098,31 @@ describe("issue execution policy transitions", () => {
         lastDecisionOutcome: "approved",
         returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
       });
+    });
+
+    it("closes without a completed projection when the approvals are bound to no single head (SUP-24233)", () => {
+      const policy = reviewPolicyReturningToCoder();
+      const result = coderDoneOnNullState(policy, [policy.stages[0].id], null);
+
+      expect(result.patch.status).toBeUndefined();
+      expect(result.patch.assigneeAgentId).toBeUndefined();
+      expect(result.patch.executionState).toBeUndefined();
+      expect(result.decision).toBeUndefined();
+    });
+
+    it("binds durable approvals to one head only when every stage's latest row names it (SUP-24233)", () => {
+      const row = (id: string, stageId: string, createdAt: string, deliveredHeadSha: string | null) =>
+        ({ id, stageId, createdAt: new Date(createdAt), deliveredHeadSha });
+      const headA = "a".repeat(40);
+      const headB = "b".repeat(40);
+
+      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", headA.toUpperCase())], ["s1", "s2"])).toBe(headA);
+      // The latest row of a stage decides its head, not an older approval.
+      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s1", "2026-11-12T19:30:00Z", headB)], ["s1"])).toBe(headB);
+      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", headB)], ["s1", "s2"])).toBeNull();
+      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", null)], ["s1", "s2"])).toBeNull();
+      expect(durableApprovalHeadSha([row("d-1", "s1", "2026-11-12T19:00:00Z", headA)], ["s1", "s2"])).toBeNull();
+      expect(durableApprovalHeadSha([], [])).toBeNull();
     });
 
     it("still arms the stage when no durable approval exists", () => {

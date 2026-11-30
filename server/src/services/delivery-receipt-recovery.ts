@@ -13,6 +13,7 @@ import {
 } from "./github-credential.js";
 import { canonicalizeExternalObjectUrl } from "@paperclipai/shared/external-objects-server";
 import { logActivityInTransaction } from "./activity-log.js";
+import { conflict, unprocessable } from "../errors.js";
 
 type RecoveryBody = {
   owner: unknown;
@@ -154,11 +155,13 @@ export async function recoverDeliveryReceipt(input: {
   projectRepo: { owner: string; repo: string };
 }) {
   const { db, companyId, issueId, recovery, projectRepo } = input;
+  // Every refusal below is a typed 4xx: the request disagrees with the project
+  // or with the live PR. A plain Error here reached the error handler as a 500.
   if (
     recovery.owner.toLowerCase() !== projectRepo.owner.toLowerCase() ||
     recovery.repo.toLowerCase() !== projectRepo.repo.toLowerCase()
   ) {
-    throw new Error("PR repository does not match the project repository");
+    throw unprocessable("PR repository does not match the project repository", { code: "receipt_repository_mismatch" });
   }
   const existing = await db
     .select()
@@ -170,18 +173,26 @@ export async function recoverDeliveryReceipt(input: {
     .then((rows) => rows[0] ?? null);
   if (existing) {
     const same = existing.sourceIssueId === issueId && existing.provider === "github" && existing.owner.toLowerCase() === recovery.owner.toLowerCase() && existing.repo.toLowerCase() === recovery.repo.toLowerCase() && existing.pullRequestNumber === recovery.pullRequestNumber && existing.headSha === recovery.headSha && existing.recoveryReason === recovery.reason;
-    if (!same) throw new Error("idempotency key conflicts with an existing receipt");
+    if (!same) throw conflict("idempotency key conflicts with an existing receipt", { code: "receipt_idempotency_conflict" });
     return { receipt: existing, replayed: true };
   }
   const live = await readWithCandidates(db, companyId, recovery);
   if (!live.ok) throw new Error(`GitHub PR read failed: HTTP ${live.status} ${live.message ?? ""}`.trim());
-  if (!live.open || live.draft) throw new Error("PR must be open and non-draft");
+  if (!live.open || live.draft) throw conflict("PR must be open and non-draft", { code: "receipt_pr_not_open" });
   if (live.headRepoOwner?.toLowerCase() !== recovery.owner.toLowerCase() || live.headRepoName?.toLowerCase() !== recovery.repo.toLowerCase()) {
-    throw new Error("PR head repository does not match the requested repository");
+    throw conflict("PR head repository does not match the requested repository", { code: "receipt_head_repository_mismatch" });
   }
-  if (!live.branchName) throw new Error("PR head branch is unavailable");
-  if (live.headSha !== recovery.headSha) throw new Error("PR head does not match the requested receipt head");
-  if (input.deliveryBranch && live.branchName !== input.deliveryBranch) throw new Error("PR branch does not match the delivery branch");
+  if (!live.branchName) throw conflict("PR head branch is unavailable", { code: "receipt_head_branch_unavailable" });
+  if (live.headSha !== recovery.headSha) {
+    throw conflict("PR head does not match the requested receipt head", {
+      code: "receipt_head_mismatch",
+      requestedHeadSha: recovery.headSha,
+      liveHeadSha: live.headSha,
+    });
+  }
+  if (input.deliveryBranch && live.branchName !== input.deliveryBranch) {
+    throw conflict("PR branch does not match the delivery branch", { code: "receipt_delivery_branch_mismatch" });
+  }
   const now = new Date();
   const externalId = `${recovery.owner.toLowerCase()}/${recovery.repo.toLowerCase()}#pull/${recovery.pullRequestNumber}`;
   const externalObjectIdentity = buildRecoveredExternalObjectIdentity(recovery);
@@ -196,7 +207,7 @@ export async function recoverDeliveryReceipt(input: {
       .then((rows) => rows[0] ?? null);
     if (prior) {
       const same = prior.sourceIssueId === issueId && prior.owner.toLowerCase() === recovery.owner.toLowerCase() && prior.repo.toLowerCase() === recovery.repo.toLowerCase() && prior.pullRequestNumber === recovery.pullRequestNumber && prior.headSha === recovery.headSha && prior.recoveryReason === recovery.reason;
-      if (!same) throw new Error("idempotency key conflicts with an existing receipt");
+      if (!same) throw conflict("idempotency key conflicts with an existing receipt", { code: "receipt_idempotency_conflict" });
       return { receipt: prior, replayed: true };
     }
     const [external] = await tx.insert(externalObjects).values({

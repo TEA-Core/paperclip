@@ -105,12 +105,19 @@ type TransitionInput = {
    * (`listCurrentPolicyApprovedStageIds`). Read only when a `done` request
    * starts the workflow (no active stage). A reopen nulls the executionState
    * projection while the decision rows survive; when every stage is in this set
-   * nothing is re-armed, the close writes a completed projection of the policy's
-   * stages (SUP-24233), and the requested `done` reaches the done-transition
+   * nothing is re-armed and the requested `done` reaches the done-transition
    * guard, which recovers the ladder from the same rows (SUP-14912). Absent
    * counts as empty.
    */
   decidedStageIds?: readonly string[];
+  /**
+   * SUP-24233: the one delivered head that the latest decision row of every
+   * stage in `decidedStageIds` is bound to (`durableApprovalHeadSha`), or null
+   * when a row records no head or two rows name different heads. The
+   * all-approved close writes its completed projection only when this is set,
+   * so a completed ladder always rests on approvals of one known head.
+   */
+  decidedStagesHeadSha?: string | null;
 };
 
 export type ReviewEscalationSignal = {
@@ -2496,22 +2503,27 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // approved decision row, nothing is re-armed and the requested `done` reaches
   // the done-transition guard, which recovers the ladder from the same rows
   // (SUP-14912). A partial ladder re-arms from the start as before.
-  // SUP-24233: the close also writes the completed projection, so the readers of
-  // `completedStageIds`/`lastDecisionOutcome` (head review, delivery-receipt
-  // recovery, merge arming) see a completed ladder. Its stages are exactly the
-  // policy's, each of which `decidedStageIds` (built by the route from the
-  // decision rows) has just shown to be durably approved; no earlier projection
-  // id is carried. `approvalStatus` is carried, not rebuilt: no decision row
-  // records a head.
+  // SUP-24233: when those approvals are all bound to one delivered head
+  // (`decidedStagesHeadSha`), the close also writes the completed projection,
+  // so the readers of `completedStageIds`/`lastDecisionOutcome` (head review,
+  // delivery-receipt recovery, merge arming) see a completed ladder. Its stages
+  // are exactly the policy's, each of which `decidedStageIds` (built by the
+  // route from the decision rows) has just shown to be durably approved; no
+  // earlier projection id is carried. Approvals bound to no head or to
+  // different heads write no projection (fail closed), so no consumer reads a
+  // completed ladder that no single approved head stands behind.
+  // `approvalStatus` is carried, not rebuilt.
   if (
     requestedStatus === "done" &&
     input.policy.stages.length > 0 &&
     input.policy.stages.every((stage) => (input.decidedStageIds ?? []).includes(stage.id))
   ) {
-    patch.executionState = {
-      ...buildCompletedState(existingState, null),
-      completedStageIds: input.policy.stages.map((stage) => stage.id),
-    };
+    if (input.decidedStagesHeadSha) {
+      patch.executionState = {
+        ...buildCompletedState(existingState, null),
+        completedStageIds: input.policy.stages.map((stage) => stage.id),
+      };
+    }
     return { patch };
   }
   let pendingStage =
@@ -2907,7 +2919,41 @@ export type DurableApprovalDecisionRow = {
   actorAgentId: string | null;
   actorUserId: string | null;
   createdAt: Date;
+  /** The delivered head the decision was made on (SUP-25518); null on a legacy row. */
+  deliveredHeadSha?: string | null;
 };
+
+type HeadBoundDecisionRow = Pick<DurableApprovalDecisionRow, "id" | "stageId" | "createdAt" | "deliveredHeadSha">;
+
+/**
+ * SUP-24233: the delivered heads that the latest decision row of each listed
+ * stage is bound to. `headShas` holds the distinct recorded heads, lowercased;
+ * `unbound` is true when a listed stage has no decision row or its latest row
+ * records no head (a legacy row).
+ */
+export function durableApprovalHeadBinding(
+  decisions: readonly HeadBoundDecisionRow[],
+  stageIds: readonly string[],
+): { headShas: string[]; unbound: boolean } {
+  const latest = latestDecisionPerStage(decisions);
+  const headShas = new Set<string>();
+  let unbound = false;
+  for (const stageId of stageIds) {
+    const head = latest.get(stageId)?.deliveredHeadSha?.toLowerCase();
+    if (head) headShas.add(head);
+    else unbound = true;
+  }
+  return { headShas: [...headShas], unbound };
+}
+
+/** SUP-24233: the one head that every listed stage's latest decision row is bound to, else null. */
+export function durableApprovalHeadSha(
+  decisions: readonly HeadBoundDecisionRow[],
+  stageIds: readonly string[],
+): string | null {
+  const binding = durableApprovalHeadBinding(decisions, stageIds);
+  return stageIds.length > 0 && !binding.unbound && binding.headShas.length === 1 ? binding.headShas[0]! : null;
+}
 
 /** SUP-24054: the issue fields the durable-approval check reads. */
 export type DurableApprovalIssue = AssigneeLike & {

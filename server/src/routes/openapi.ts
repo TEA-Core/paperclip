@@ -8561,7 +8561,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Recover an existing GitHub pull request delivery receipt",
   description:
-    "Board-only recovery for an approved, terminal-ladder issue (including done, but not cancelled) with an existing open, non-draft GitHub pull request. The request is bound to the exact repository, delivery branch, pull request number, and head SHA, and is idempotent by idempotencyKey. A receipt is optional only when the current decision has a certified final-delivery PR binding; without that binding, publication requires a board receipt. An existing receipt for the PR must match the published head. This endpoint creates a receipt only; it never writes a GitHub status.",
+    "Board-only recovery for an approved, terminal-ladder issue (including done, but not cancelled) with an existing open, non-draft GitHub pull request. The request is bound to the exact repository, delivery branch, pull request number, and head SHA, and is idempotent by idempotencyKey. The head SHA must be the head the stage approvals were made on: when the latest decision row of a completed stage records another head, the request is refused with 409 approval_head_mismatch before any GitHub read. A receipt is optional only when the current decision has a certified final-delivery PR binding; without that binding, publication requires a board receipt. An existing receipt for the PR must match the published head. A repository that is not the project repository returns 422; a pull request that disagrees with the request (not open, other head repository, branch or head, or a reused idempotency key) returns a typed 409. This endpoint creates a receipt only; it never writes a GitHub status.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(z.object({
@@ -8581,6 +8581,7 @@ registry.registerPath({
     403: r.forbidden,
     404: r.notFound,
     409: r.conflict,
+    422: r.unprocessable,
   },
 });
 

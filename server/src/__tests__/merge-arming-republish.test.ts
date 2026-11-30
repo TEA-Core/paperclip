@@ -900,7 +900,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         idempotencyKey: "recover-wrong-repo",
       });
 
-    expect(res.status).toBe(500);
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toEqual({ code: "receipt_repository_mismatch" });
     expect(mockGhFetch).not.toHaveBeenCalled();
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
@@ -1235,7 +1236,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         idempotencyKey: `recover-${_label}`,
       });
 
-    expect(res.status).toBe(500);
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code: "receipt_pr_not_open" });
     expect(mockGhFetch).toHaveBeenCalledTimes(1);
     expect(mockGhFetch.mock.calls.some(([url]) => typeof url === "string" && url.includes("/statuses/"))).toBe(false);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
@@ -1243,9 +1245,9 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
   });
 
   it.each([
-    ["head repository", { owner: "other-owner", repo: REPO, ref: DELIVERY_BRANCH }],
-    ["delivery branch", { owner: OWNER, repo: REPO, ref: FOREIGN_BRANCH }],
-  ])("refuses a recovery with a mismatched %s without persistence", async (_label, mismatch) => {
+    ["head repository", { owner: "other-owner", repo: REPO, ref: DELIVERY_BRANCH }, "receipt_head_repository_mismatch"],
+    ["delivery branch", { owner: OWNER, repo: REPO, ref: FOREIGN_BRANCH }, "receipt_delivery_branch_mismatch"],
+  ])("refuses a recovery with a mismatched %s without persistence", async (_label, mismatch, code) => {
     const { companyId, issueId } = await seedIssue();
     currentActor = boardActor(companyId);
     mockGhFetch.mockResolvedValueOnce(createMockResponse({
@@ -1270,7 +1272,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         idempotencyKey: `recover-mismatch-${_label}`,
       });
 
-    expect(res.status).toBe(500);
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code });
     expect(mockGhFetch).toHaveBeenCalledTimes(1);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
@@ -1301,11 +1304,70 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         idempotencyKey: "recover-moved-head",
       });
 
-    expect(res.status).toBe(500);
+    // SUP-24233: a typed 409 naming both heads, not the generic 500 the plain
+    // service Error used to reach.
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code: "receipt_head_mismatch", requestedHeadSha: HEAD_SHA, liveHeadSha: OTHER_HEAD_SHA });
     expect(mockGhFetch).toHaveBeenCalledTimes(1);
     expect(mockGhFetch.mock.calls.some(([url]) => typeof url === "string" && url.includes("/statuses/"))).toBe(false);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
+  });
+
+  it("refuses a recovery head that the stage approvals were not made on before any GitHub read (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    await db.update(issueExecutionDecisions).set({ deliveredHeadSha: OTHER_HEAD_SHA }).where(eq(issueExecutionDecisions.issueId, issueId));
+    currentActor = boardActor(companyId);
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-unapproved-head",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({
+      code: "approval_head_mismatch",
+      requestedHeadSha: HEAD_SHA,
+      approvedHeadShas: [OTHER_HEAD_SHA],
+    });
+    expect(mockGhFetch).not.toHaveBeenCalled();
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+  });
+
+  it("recovers a receipt for the head the stage approvals were made on (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    await db.update(issueExecutionDecisions).set({ deliveredHeadSha: HEAD_SHA }).where(eq(issueExecutionDecisions.issueId, issueId));
+    currentActor = boardActor(companyId);
+    mockGhFetch.mockResolvedValueOnce(createMockResponse({
+      state: "open",
+      merged: false,
+      draft: false,
+      head: {
+        sha: HEAD_SHA,
+        ref: DELIVERY_BRANCH,
+        repo: { name: REPO, owner: { login: OWNER } },
+      },
+    }));
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-approved-head",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body.receipt.headSha).toBe(HEAD_SHA);
   });
 
   it("rejects an external-object persistence failure before creating a receipt or link", async () => {
@@ -1416,7 +1478,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       reason: "different recovery",
       idempotencyKey,
     });
-    expect(second.status).toBe(500);
+    expect(second.status, JSON.stringify(second.body)).toBe(409);
+    expect(second.body.details).toEqual({ code: "receipt_idempotency_conflict" });
     expect(mockGhFetch).toHaveBeenCalledTimes(1);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(1);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(1);

@@ -3503,8 +3503,28 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(recovered).toHaveLength(1);
     });
 
+    const APPROVED_HEAD = "b".repeat(40);
+    const LATER_HEAD = "c".repeat(40);
+
+    /** Bind every decision row of the card to the head its approvers reviewed. */
+    async function bindDecisionRowsToHead(issueId: string, headSha: string) {
+      await db.update(issueExecutionDecisions).set({ deliveredHeadSha: headSha }).where(eq(issueExecutionDecisions.issueId, issueId));
+    }
+
+    function receiptRecoveryBody(headSha: string, idempotencyKey: string) {
+      return {
+        owner: "tea-core",
+        repo: "paperclip",
+        pullRequestNumber: 404,
+        headSha,
+        reason: "restore approved publication",
+        idempotencyKey,
+      };
+    }
+
     it("PATCH: the done after a reopen persists the completed ladder its consumers read (SUP-24233)", async () => {
       const { companyId, implementerAgentId, issueId, identifier, firstStageId } = await seedBoardApprovedCard("S24233A");
+      await bindDecisionRowsToHead(issueId, APPROVED_HEAD);
       mockMergedBranch();
       currentActor = boardOwner(companyId);
       const boardClose = await request(app)
@@ -3544,6 +3564,64 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       const headReview = await request(app).get(`/api/issues/${issueId}/merge-arming/head-review`);
       expect(headReview.status).toBe(409);
       expect(headReview.body.error).toBe("No certified approval head is recorded");
+
+      // The approvals are bound to APPROVED_HEAD. A receipt for a head they never
+      // saw is refused before any GitHub read.
+      mockGhFetch.mockClear();
+      const wrongHead = await request(app)
+        .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+        .send(receiptRecoveryBody(LATER_HEAD, "recover-later-head"));
+      expect(wrongHead.status, JSON.stringify(wrongHead.body)).toBe(409);
+      expect(wrongHead.body.details).toMatchObject({ code: "approval_head_mismatch", requestedHeadSha: LATER_HEAD, approvedHeadShas: [APPROVED_HEAD] });
+      expect(mockGhFetch).not.toHaveBeenCalled();
+      expect(await db.select().from(issueDeliveryReceipts).where(eq(issueDeliveryReceipts.sourceIssueId, issueId))).toHaveLength(0);
+    });
+
+    it("PATCH: a done after a reopen on approvals bound to no head writes no completed ladder (fail closed)", async () => {
+      const { companyId, implementerAgentId, issueId, identifier } = await seedBoardApprovedCard("S24233B");
+      mockMergedBranch();
+      currentActor = boardOwner(companyId);
+      const boardClose = await request(app)
+        .patch(`/api/issues/${identifier}`)
+        .send({ status: "done", comment: "Approved and merged; closing." });
+      expect(boardClose.status, JSON.stringify(boardClose.body)).toBe(200);
+      await db.update(issues).set({ status: "in_progress", executionState: null }).where(eq(issues.id, issueId));
+
+      currentActor = agentActor(companyId, implementerAgentId, await seedRun(companyId, implementerAgentId, issueId));
+      const res = await request(app)
+        .patch(`/api/issues/${identifier}`)
+        .send({ status: "done", comment: "Closing after the approved delivery.", doneTier: TIER2_DONE });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const row = await issueRow(issueId);
+      expect(row?.status).toBe("done");
+      expect(row?.executionState).toBeNull();
+
+      currentActor = boardOwner(companyId);
+      const receipt = await request(app)
+        .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+        .send(receiptRecoveryBody(LATER_HEAD, "recover-unbound"));
+      expect(receipt.status, JSON.stringify(receipt.body)).toBe(409);
+      expect(receipt.body.error).toBe("Delivery receipt recovery requires an approved decision");
+    });
+
+    it("PATCH: approvals bound to different heads write no completed ladder (fail closed)", async () => {
+      const seeded = await seedIssueAwaitingReview("S24233C", { stageCount: 2 });
+      await recordBoardDecisions(seeded, "approved", APPROVED_AT, [
+        { stageId: seeded.firstStageId, decidedForAgentId: seeded.reviewerAgentId },
+        { stageId: seeded.secondStageId, decidedForAgentId: seeded.secondReviewerAgentId },
+      ]);
+      await db.update(issueExecutionDecisions).set({ deliveredHeadSha: APPROVED_HEAD })
+        .where(and(eq(issueExecutionDecisions.issueId, seeded.issueId), eq(issueExecutionDecisions.stageId, seeded.firstStageId)));
+      await db.update(issueExecutionDecisions).set({ deliveredHeadSha: LATER_HEAD })
+        .where(and(eq(issueExecutionDecisions.issueId, seeded.issueId), eq(issueExecutionDecisions.stageId, seeded.secondStageId)));
+
+      const res = await reopenAndClose(seeded);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const row = await issueRow(seeded.issueId);
+      expect(row?.status).toBe("done");
+      expect(row?.executionState).toBeNull();
     });
 
     it("PATCH: an approval superseded by a later changes_requested still re-arms the stage (fail closed)", async () => {
@@ -3900,6 +3978,59 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       );
 
       await expectCloseRefusedAsStale(seeded, res, "in_progress");
+    });
+
+    // Release assurance (SUP-24233 B2): a reopen that commits while a `done`
+    // close is in flight wins. The close re-reads the issue under the row lock
+    // and refuses, so it never lands its done/completed write after the reopen.
+    async function expectCloseRefusedAfterReopen(seeded: SeededCard, res: request.Response, reopenedStatus: string) {
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      const row = await issueRow(seeded.issueId);
+      expect(row?.status).toBe(reopenedStatus);
+      expect((row?.executionState as { status?: string } | null)?.status).not.toBe("completed");
+    }
+
+    it("PATCH: a reopen to todo that commits first makes the in-flight durable-approval close refuse", async () => {
+      const seeded = await seedParticipantApprovedCard("S24233D");
+      await bindDecisionRowsToHead(seeded.issueId, APPROVED_HEAD);
+      let reopen: request.Response | undefined;
+
+      const res = await reopenAndClose(seeded, () =>
+        mockMergedBranchWithConcurrentWrite(async () => {
+          const closer = currentActor;
+          currentActor = boardOwner(seeded.companyId);
+          reopen = await request(app)
+            .patch(`/api/issues/${seeded.identifier}`)
+            .send({ status: "todo", comment: "Reopening: the delivery needs another change." });
+          currentActor = closer;
+        }),
+      );
+
+      expect(reopen?.status, JSON.stringify(reopen?.body)).toBe(200);
+      await expectCloseRefusedAfterReopen(seeded, res, "todo");
+    });
+
+    it("PATCH: a close and a reopen that both commit first make the in-flight durable-approval close refuse", async () => {
+      const seeded = await seedParticipantApprovedCard("S24233E");
+      await bindDecisionRowsToHead(seeded.issueId, APPROVED_HEAD);
+      let winner: request.Response | undefined;
+
+      const res = await reopenAndClose(seeded, () =>
+        mockMergedBranchWithConcurrentWrite(async () => {
+          winner = await request(app)
+            .patch(`/api/issues/${seeded.identifier}`)
+            .send({ status: "done", comment: "Concurrent close.", doneTier: TIER2_DONE });
+          // The reopen writer moves the card back in_progress with a null
+          // projection: the same status and projection the stale close read.
+          await db
+            .update(issues)
+            .set({ status: "in_progress", executionState: null, updatedAt: new Date() })
+            .where(eq(issues.id, seeded.issueId));
+        }),
+      );
+
+      expect(winner?.status, JSON.stringify(winner?.body)).toBe(200);
+      await expectCloseRefusedAfterReopen(seeded, res, "in_progress");
     });
 
     // SUP-24240: a `done` close that records no decision compares the execution
