@@ -101,6 +101,75 @@ describe("chat publication lock order: endpoint, issue, conversation", () => {
       expect(violation).toMatchObject({ file: "synthetic.ts", writer: "stageSomething" });
     });
 
+    it("names the enclosing writer, not an earlier declared function", () => {
+      const violations = scan(`
+        async function stageSomething(tx) {
+          return tx;
+        }
+        const settleLater = async (tx, conversationId, issueId): Promise<void> => {
+          await lockPublicationScope(tx, { endpointId: "e", conversationId }, "update");
+          await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+        };
+        const handlers = {
+          stopLater(tx, conversationId, issueId) {
+            return db.transaction(async (inner) => {
+              await lockPublicationScope(inner, { endpointId: "e", conversationId }, "update");
+              await inner.select().from(issues).where(eq(issues.id, issueId)).for("update");
+            });
+          },
+        };
+      `);
+      expect(violations.map((v) => v.writer)).toEqual(["settleLater", "stopLater"]);
+    });
+
+    it("once per transaction callback in the same writer", () => {
+      const violations = scan(`
+        async function stageSomething(db, conversationId, issueId) {
+          await db.transaction(async (tx) => {
+            await lockPublicationScope(tx, { endpointId: "e", conversationId }, "update");
+            await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+          });
+          await db.transaction(async (tx) => {
+            await lockPublicationScope(tx, { endpointId: "e", conversationId }, "update");
+            await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+          });
+        }
+      `);
+      expect(violations.map((v) => v.writer)).toEqual(["stageSomething", "stageSomething"]);
+    });
+
+    it("through an issue lock whose noWait option is not true", () => {
+      expect(
+        scan(`
+          async function maybeWait(tx, conversationId, issueId, nonblocking) {
+            await tx.select().from(chatConversations).where(eq(chatConversations.id, conversationId)).for("update");
+            await tx.select().from(issues).where(eq(issues.id, issueId)).for("update", { noWait: nonblocking });
+            await tx.select().from(issues).where(eq(issues.id, issueId)).for("update", { noWait: false });
+            await tx.select().from(issues).where(eq(issues.id, issueId)).for("update", nonblocking ? { noWait: true } : undefined);
+          }
+        `),
+      ).toHaveLength(1);
+      expect(
+        scan(`
+          async function maybeWait(tx, conversationId, issueId, nonblocking) {
+            await tx.select().from(chatConversations).where(eq(chatConversations.id, conversationId)).for("update");
+            await tx.select().from(issues).where(eq(issues.id, issueId)).for("update", nonblocking ? { noWait: true } : undefined);
+          }
+        `),
+      ).toHaveLength(1);
+    });
+
+    it("through a raw issue lock that mentions nowait outside its lock clause", () => {
+      expect(
+        scan(`
+          async function rawWait(tx, conversationId, issueId) {
+            await tx.execute(sql\`select id from chat_conversations where id = \${conversationId} for update\`);
+            await tx.execute(sql\`select id, 'nowait' as note from issues where id = \${issueId} for update\`);
+          }
+        `),
+      ).toHaveLength(1);
+    });
+
     it("through a join that locks the conversation", () => {
       expect(
         scan(`
