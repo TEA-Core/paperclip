@@ -2935,7 +2935,8 @@ export function durableApprovalHeadBinding(
   decisions: readonly HeadBoundDecisionRow[],
   stageIds: readonly string[],
 ): { headShas: string[]; unbound: boolean } {
-  const latest = latestDecisionPerStage(decisions);
+  const listed = new Set(stageIds);
+  const latest = latestDecisionPerStage(decisions.filter((decision) => listed.has(decision.stageId)));
   const headShas = new Set<string>();
   let unbound = false;
   for (const stageId of stageIds) {
