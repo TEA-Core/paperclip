@@ -8,6 +8,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { errorHandler } from "../middleware/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -39,6 +40,9 @@ describeEmbeddedPostgres("POST /agents/me/check-in", () => {
   }, 20_000);
 
   afterEach(async () => {
+    // tickTimers and cancelRun dispatch heartbeat work in the background; drain it
+    // so it cannot race (and deadlock) the truncate below.
+    await drainHeartbeatRunsToQuiescence(db, heartbeatService(db));
     await db.execute(sql`truncate table companies cascade`);
     telemetryTrack.mockReset();
   });

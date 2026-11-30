@@ -4423,6 +4423,7 @@ export function agentRoutes(
         agentId: actor.agentId,
         runId: actor.runId,
         agentApiKeyId: actor.agentApiKeyId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: "agent.external_pull_checked_in",
         entityType: "agent",
         entityId: agent.id,
