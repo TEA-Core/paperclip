@@ -1007,7 +1007,7 @@ export function AgentDetail() {
         if (cached === undefined) return agent;
         const cachedAt = new Date(cached.updatedAt).getTime();
         const lookupAt = new Date(agent.updatedAt).getTime();
-        return lookupAt > cachedAt ? agent : cached;
+        return lookupAt > cachedAt ? agent : undefined;
       });
     };
     if (urlRunId) {

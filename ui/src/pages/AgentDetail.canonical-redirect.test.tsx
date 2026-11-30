@@ -240,7 +240,7 @@ describe("AgentDetail canonical agent redirect", () => {
     queryClient.setQueryData([...queryKeys.agents.detail(agent.urlKey), "company-1"], {
       ...agent,
       name: newerName,
-    });
+    }, { updatedAt: 1 });
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -263,6 +263,7 @@ describe("AgentDetail canonical agent redirect", () => {
     expect(queryClient.getQueryData<typeof agent>([...queryKeys.agents.detail(agent.urlKey), "company-1"])?.name).toBe(
       newerName,
     );
+    expect(queryClient.getQueryState([...queryKeys.agents.detail(agent.urlKey), "company-1"])?.dataUpdatedAt).toBe(1);
     expect(container.textContent).toContain(newerName);
     expect(container.textContent).not.toContain(agent.name);
   });
