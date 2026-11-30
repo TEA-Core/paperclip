@@ -8358,7 +8358,7 @@ registry.registerPath({
   path: "/api/issues/{id}/interactions/{interactionId}/reconcile-close-on-accept",
   tags: ["issues"],
   summary: "Apply the close-on-accept transition for the one allowlisted accepted confirmation",
-  description: "Board only. The caller must be the human who accepted the confirmation. Runs the normal done-transition preflight and the shared close transition. A repeat call returns `already_applied` without a write. Every other issue and interaction pair returns 404.",
+  description: "Board only. The caller must be the human who accepted the confirmation. The issue must still be the canonical weekly-report publication card of the Wiki Maintainer, checked under the issue lock as on the accept. Runs the normal done-transition preflight and the shared close transition. A repeat call returns `already_applied` without a write. Every other issue and interaction pair returns 404.",
   request: {
     params: z.object({ id: z.string(), interactionId: z.string() }),
   },

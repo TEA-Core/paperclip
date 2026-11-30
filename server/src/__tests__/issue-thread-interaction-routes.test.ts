@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 import type * as DoneTransitionGuardModule from "../services/done-transition-guard.js";
 import type * as IssueThreadInteractionsModule from "../services/issue-thread-interactions.js";
+import type * as EnvironmentRuntimeModule from "../services/environment-runtime.js";
 
 const ASSIGNEE_AGENT_ID = "11111111-1111-4111-8111-111111111111";
 const UNRELATED_AGENT_ID = "33333333-3333-4333-8333-333333333333";
@@ -212,6 +213,20 @@ vi.mock("../services/issue-thread-interactions.js", async (importOriginal) => {
     ...actual,
     closeOnAcceptCardBindingIneligibleReason: mockCloseOnAcceptCardBinding,
     closeOnAcceptStageIneligibleReason: mockCloseOnAcceptStage,
+  };
+});
+
+// SUP-24788: a close-on-accept destroys the issue's reusable sandbox leases as
+// PATCH done does. The rest of the runtime service stays real.
+const mockDestroyReusableSandboxLeases = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock("../services/environment-runtime.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof EnvironmentRuntimeModule>();
+  return {
+    ...actual,
+    environmentRuntimeService: (...args: Parameters<typeof actual.environmentRuntimeService>) => ({
+      ...actual.environmentRuntimeService(...args),
+      destroyReusableSandboxLeases: mockDestroyReusableSandboxLeases,
+    }),
   };
 });
 
@@ -4186,6 +4201,47 @@ describe("issue thread interaction routes", () => {
         "issue.done_tier_declaration_skipped",
         expect.anything(),
       );
+      expect(mockDestroyReusableSandboxLeases).not.toHaveBeenCalled();
+    });
+
+    it("destroys reusable sandbox leases after an accept closes the issue, like PATCH done, without expiring interactions", async () => {
+      const interaction = publicationInteraction();
+      const closedIssue = { ...publicationIssue({ executionWorkspaceId: "workspace-1" }), status: "done" };
+      mockIssueService.getById.mockResolvedValue(publicationIssue({ executionWorkspaceId: "workspace-1" }));
+      mockInteractionService.getForIssue.mockResolvedValue(interaction);
+      mockEvaluateDoneTransitionGuard.mockResolvedValue(ALLOWED_GUARD);
+      mockInteractionService.acceptInteraction.mockResolvedValue({
+        ...acceptedPublication(interaction, "done"),
+        closeOnAccept: { issue: closedIssue, previous: publicationIssue(), decision: null },
+      });
+
+      const res = await request(await createApp())
+        .post(`/api/issues/${ISSUE_ID}/interactions/${PUBLICATION_INTERACTION_ID}/accept`)
+        .send({});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockDestroyReusableSandboxLeases).toHaveBeenCalledTimes(1);
+      expect(mockDestroyReusableSandboxLeases).toHaveBeenCalledWith({
+        companyId: "company-1",
+        issueId: ISSUE_ID,
+        executionWorkspaceId: "workspace-1",
+        failureReason: "issue_terminal_done",
+      });
+      expect(mockInteractionService.expirePendingInteractionsForTerminalIssue).not.toHaveBeenCalled();
+    });
+
+    it("keeps reusable sandbox leases when the accept does not close the issue", async () => {
+      const current = publicationInteraction({}, { closeIssueOnAccept: undefined });
+      mockIssueService.getById.mockResolvedValue(publicationIssue());
+      mockInteractionService.getForIssue.mockResolvedValue(current);
+      mockInteractionService.acceptInteraction.mockResolvedValue(acceptedPublication(current, "in_review"));
+
+      const res = await request(await createApp())
+        .post(`/api/issues/${ISSUE_ID}/interactions/${PUBLICATION_INTERACTION_ID}/accept`)
+        .send({});
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockDestroyReusableSandboxLeases).not.toHaveBeenCalled();
     });
 
     it("keeps an ordinary eligible-shape accept on the four-argument path when the flag is missing", async () => {
@@ -4243,6 +4299,12 @@ describe("issue thread interaction routes", () => {
         );
         expect(mockInteractionService.acceptInteraction).not.toHaveBeenCalled();
         expect(mockIssueService.update).not.toHaveBeenCalled();
+        expect(mockDestroyReusableSandboxLeases).toHaveBeenCalledWith({
+          companyId: "company-1",
+          issueId: ALLOWLISTED_ISSUE_ID,
+          executionWorkspaceId: null,
+          failureReason: "issue_terminal_done",
+        });
       });
 
       it("is a verified no-op once applied", async () => {

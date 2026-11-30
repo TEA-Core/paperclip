@@ -23,9 +23,11 @@ import {
   issueDocuments,
   issueExecutionDecisions,
   instanceSettings,
+  issueLabels,
   issueRelations,
   issueThreadInteractions,
   issues,
+  labels,
   pluginManagedResources,
   plugins,
   projectWorkspaces,
@@ -98,10 +100,9 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     await tempDb?.cleanup();
   });
 
-  async function seedConfirmationIssue(title = "Comment supersede") {
+  async function seedConfirmationIssue(title = "Comment supersede", issueId: string = randomUUID()) {
     const companyId = randomUUID();
     const goalId = randomUUID();
-    const issueId = randomUUID();
 
     await db.insert(companies).values({
       id: companyId,
@@ -6158,6 +6159,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       stage?: "pending" | "not_started";
       stageParticipant?: string;
       assignee?: "writer";
+      issueId?: string;
     };
 
     // The publication card the weekly-report emitter writes: canonical title,
@@ -6166,7 +6168,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     // default the review stage is pending on the reviewer, which reassigns the
     // card to the reviewer and keeps the Maintainer as the return assignee.
     async function seedPublicationIssue(overrides: Partial<typeof issues.$inferInsert> = {}, card: CardShape = {}) {
-      const { companyId, issueId } = await seedConfirmationIssue("Weekly report publication");
+      const { companyId, issueId } = await seedConfirmationIssue("Weekly report publication", card.issueId);
       const maintainerAgentId = await seedAgent(companyId);
       const writerAgentId = await seedAgent(companyId);
       await seedQuestionUser(companyId, REVIEWER_ID);
@@ -6798,6 +6800,83 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       expect((await readInteractionRow(created.id)).status).toBe("pending");
     });
 
+    // RA (close-on-accept-guard-snapshot-incomplete): every child field the
+    // laddered-children count reads, and the child's carve-out labels, are
+    // guard inputs. A change to any one of them after the preflight refuses.
+    const CHILD_STAGE_ID = randomUUID();
+    const childExecutionState = (overrides: Record<string, unknown> = {}) => ({
+      status: "completed",
+      currentStageId: null,
+      currentStageIndex: null,
+      currentStageType: null,
+      currentParticipant: null,
+      returnAssignee: null,
+      completedStageIds: [CHILD_STAGE_ID],
+      skippedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+      ...overrides,
+    });
+    type ChildChange = Partial<typeof issues.$inferInsert> | "carve_out_label";
+    const childGuardInputCases: Array<{ label: string; change: ChildChange }> = [
+      { label: "execution policy", change: { executionPolicy: null } },
+      { label: "completed stage ids", change: { executionState: childExecutionState({ completedStageIds: [] }) } },
+      { label: "skipped stage ids", change: { executionState: childExecutionState({ skippedStageIds: [CHILD_STAGE_ID] }) } },
+      { label: "origin kind", change: { originKind: "task_watchdog" } },
+      { label: "title", change: { title: "[redo] Laddered child" } },
+      { label: "description", change: { description: "work-type:redo\nReviewed sub-work." } },
+      { label: "parent link kind", change: { parentLinkKind: "process" } },
+      { label: "carve-out label membership", change: "carve_out_label" },
+    ];
+
+    async function seedLadderedChild(seeded: { companyId: string; issueId: string }) {
+      const childId = randomUUID();
+      await db.insert(issues).values({
+        id: childId,
+        companyId: seeded.companyId,
+        parentId: seeded.issueId,
+        title: "Laddered child",
+        description: "Reviewed sub-work.",
+        status: "todo",
+        priority: "medium",
+        executionPolicy: { mode: "normal", commentRequired: true, stages: [reviewStage(CHILD_STAGE_ID, [OTHER_USER_ID])] },
+        executionState: childExecutionState(),
+      });
+      return childId;
+    }
+
+    // The child row's updatedAt is left as is: the changed field itself must refuse.
+    async function changeChild(companyId: string, childId: string, change: ChildChange) {
+      if (change === "carve_out_label") {
+        const [label] = await db.insert(labels).values({ companyId, name: "work-type:redo", color: "#888888" }).returning();
+        await db.insert(issueLabels).values({ companyId, issueId: childId, labelId: label!.id });
+        return;
+      }
+      await db.update(issues).set(change).where(eq(issues.id, childId));
+    }
+
+    it.each(childGuardInputCases)("rolls back the issue and interaction when a child's $label changes between preflight and the lock", async ({ change }) => {
+      const seeded = await seedPublicationIssue();
+      const childId = await seedLadderedChild(seeded);
+      const created = await createPublicationConfirmation(seeded);
+      const options = await closeOptions(seeded);
+      await changeChild(seeded.companyId, childId, change);
+      const issueBefore = await readIssueRow(seeded.issueId);
+      const interactionBefore = await readInteractionRow(created.id);
+
+      await expect(interactionsSvc.acceptInteraction(
+        { id: seeded.issueId, companyId: seeded.companyId, projectId: null, goalId: null },
+        created.id,
+        {},
+        { userId: REVIEWER_ID },
+        options,
+      )).rejects.toMatchObject(refused("guard_inputs_changed"));
+
+      expect(await readIssueRow(seeded.issueId)).toEqual(issueBefore);
+      expect(await readInteractionRow(created.id)).toEqual(interactionBefore);
+      expect(interactionBefore.status).toBe("pending");
+    });
+
     it("keeps the ordinary accept for a flagged confirmation without the close option", async () => {
       const seeded = await seedPublicationIssue();
       const created = await createPublicationConfirmation(seeded);
@@ -6814,38 +6893,22 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       expect((await readIssueRow(seeded.issueId)).status).not.toBe("done");
     });
 
+    // The allowlisted acceptance sits on the Maintainer's bound publication
+    // card, the shape the reconciliation's binding check requires.
     async function seedAllowlistedAcceptance(overrides: {
       issue?: Partial<typeof issues.$inferInsert>;
       interaction?: Partial<typeof issueThreadInteractions.$inferInsert>;
+      card?: CardShape;
     } = {}) {
-      const companyId = randomUUID();
-      await db.insert(companies).values({
-        id: companyId,
-        name: "Paperclip",
-        issuePrefix: `R${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
-        requireBoardApprovalForNewAgents: false,
-      });
-      const creatorAgentId = await seedAgent(companyId);
-      await seedQuestionUser(companyId, REVIEWER_ID);
-      await seedQuestionUser(companyId, OTHER_USER_ID);
-      await db.insert(issues).values({
-        id: ALLOWLISTED_ISSUE_ID,
-        companyId,
-        title: "Weekly report publication",
-        status: "in_review",
-        priority: "medium",
-        assigneeUserId: REVIEWER_ID,
-        deliveryRequirement: "record_only",
-        ...overrides.issue,
-      });
+      const seeded = await seedPublicationIssue(overrides.issue, { ...overrides.card, issueId: ALLOWLISTED_ISSUE_ID });
       const resolvedAt = new Date("2026-11-16T12:00:00.000Z");
       await db.insert(issueThreadInteractions).values({
         id: ALLOWLISTED_INTERACTION_ID,
-        companyId,
+        companyId: seeded.companyId,
         issueId: ALLOWLISTED_ISSUE_ID,
         kind: "request_confirmation",
         status: "accepted",
-        createdByAgentId: creatorAgentId,
+        createdByAgentId: seeded.creatorAgentId,
         addresseeUserId: REVIEWER_ID,
         continuationPolicy: "wake_assignee_on_accept",
         requestedResolverPolicy: "human_only",
@@ -6858,7 +6921,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         updatedAt: resolvedAt,
         ...overrides.interaction,
       });
-      return { companyId, issue: { id: ALLOWLISTED_ISSUE_ID, companyId } };
+      return { companyId: seeded.companyId, issue: { id: ALLOWLISTED_ISSUE_ID, companyId: seeded.companyId } };
     }
 
     async function reconciliationRecords() {
@@ -6956,6 +7019,56 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         await readCloseOnAcceptGuardSnapshot(db, issue),
         await landingDebtFinalize(issue.id),
       )).rejects.toMatchObject(refusal);
+
+      expect(await readIssueRow(ALLOWLISTED_ISSUE_ID)).toEqual(issueBefore);
+      expect(await readInteractionRow(ALLOWLISTED_INTERACTION_ID)).toEqual(interactionBefore);
+      expect(await reconciliationRecords()).toHaveLength(0);
+    });
+
+    // RA (reconciliation-skips-publication-card-binding): the reconciliation
+    // re-runs the publication-card binding on the locked rows.
+    it.each<{ label: string; card: CardShape; reason: string }>([
+      { label: "the card is not a publication card", card: { title: "Internal chore: rotate the log bucket" }, reason: "card_title_not_canonical" },
+      { label: "the card has no report document for the date", card: { reportDocument: false }, reason: "card_report_document_missing" },
+      { label: "no Wiki Maintainer is registered", card: { maintainerRegistered: false }, reason: "card_maintainer_unresolved" },
+      { label: "another agent owns the card", card: { assignee: "writer" }, reason: "card_not_assigned_to_maintainer" },
+      { label: "an agent other than the Maintainer created the confirmation", card: { creator: "writer" }, reason: "interaction_not_created_by_maintainer" },
+      { label: "the addressee is not the review-stage participant", card: { stage: "not_started", stageParticipant: OTHER_USER_ID }, reason: "addressee_not_review_participant" },
+    ])("refuses the reconciliation of an unbound card without any write when $label", async ({ card, reason }) => {
+      const { issue } = await seedAllowlistedAcceptance({ card });
+      const issueBefore = await readIssueRow(ALLOWLISTED_ISSUE_ID);
+      const interactionBefore = await readInteractionRow(ALLOWLISTED_INTERACTION_ID);
+
+      await expect(interactionsSvc.reconcileAcceptedConfirmationClose(
+        issue,
+        ALLOWLISTED_INTERACTION_ID,
+        { userId: REVIEWER_ID },
+        await readCloseOnAcceptGuardSnapshot(db, issue),
+        await landingDebtFinalize(issue.id),
+      )).rejects.toMatchObject(reconciliationRefused(reason));
+
+      expect(await readIssueRow(ALLOWLISTED_ISSUE_ID)).toEqual(issueBefore);
+      expect(await readInteractionRow(ALLOWLISTED_INTERACTION_ID)).toEqual(interactionBefore);
+      expect(await reconciliationRecords()).toHaveLength(0);
+      expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, ALLOWLISTED_ISSUE_ID))).toHaveLength(0);
+    });
+
+    it.each(childGuardInputCases)("refuses the reconciliation without any write when a child's $label changes after the preflight", async ({ change }) => {
+      const { companyId, issue } = await seedAllowlistedAcceptance();
+      const childId = await seedLadderedChild({ companyId, issueId: issue.id });
+      const guardSnapshot = await readCloseOnAcceptGuardSnapshot(db, issue);
+      const finalize = await landingDebtFinalize(issue.id);
+      await changeChild(companyId, childId, change);
+      const issueBefore = await readIssueRow(ALLOWLISTED_ISSUE_ID);
+      const interactionBefore = await readInteractionRow(ALLOWLISTED_INTERACTION_ID);
+
+      await expect(interactionsSvc.reconcileAcceptedConfirmationClose(
+        issue,
+        ALLOWLISTED_INTERACTION_ID,
+        { userId: REVIEWER_ID },
+        guardSnapshot,
+        finalize,
+      )).rejects.toMatchObject(refused("guard_inputs_changed"));
 
       expect(await readIssueRow(ALLOWLISTED_ISSUE_ID)).toEqual(issueBefore);
       expect(await readInteractionRow(ALLOWLISTED_INTERACTION_ID)).toEqual(interactionBefore);

@@ -6322,17 +6322,20 @@ export function issueRoutes(
     });
   }
 
-  // SUP-24788: a close-on-accept is a close, so dependents blocked on the issue
-  // and a parent waiting on its children get the same wakes PATCH done emits.
+  // SUP-24788: a close-on-accept is a close, so it runs the post-commit effects
+  // PATCH done runs when an issue becomes terminal: reusable sandbox leases are
+  // destroyed, dependents blocked on the issue and a parent waiting on its
+  // children get the same wakes. Pending interactions are not expired here.
   // It never runs the merge-arming hook: a publication accept is not a head
   // approval, even when it records the final review stage decision.
   // Post-commit and non-fatal, like the recovery-action close path.
-  async function runCloseOnAcceptCompletionWakes(
+  async function runCloseOnAcceptTerminalEffects(
     closeOnAccept: CloseOnAcceptResult | undefined,
     actor: ReturnType<typeof getActorInfo>,
   ) {
     if (!closeOnAccept || closeOnAccept.issue.status !== "done") return;
     const issue = closeOnAccept.issue;
+    await destroyReusableSandboxLeasesForTerminalIssue(issue);
     try {
       const dependents = await svc.listWakeableBlockedDependents(issue.id);
       for (const dependent of dependents) {
@@ -26515,7 +26518,7 @@ export function issueRoutes(
       for (const publication of deferredPostCommit.activityPublications) publishActivity(publication);
       await flushIssuePostCommitActions(deferredPostCommit.postCommitActions);
       if (closeOnAccept) recordCloseOnAcceptGuardDisposition?.();
-      await runCloseOnAcceptCompletionWakes(closeOnAccept, actor);
+      await runCloseOnAcceptTerminalEffects(closeOnAccept, actor);
       let resolvedContinuationIssue = continuationIssue;
       // SUP-14919: accepting a review round-cap escalation resolves the stage as
       // a decision instead of vanishing. The interaction's own resolution leaves
@@ -26874,7 +26877,7 @@ export function issueRoutes(
       );
       if (reconciled.outcome === "applied") {
         closeOutcome.recordGuardSkipDisposition?.();
-        await runCloseOnAcceptCompletionWakes(reconciled.closeOnAccept, getActorInfo(req));
+        await runCloseOnAcceptTerminalEffects(reconciled.closeOnAccept, getActorInfo(req));
       }
       res.json({
         outcome: reconciled.outcome,

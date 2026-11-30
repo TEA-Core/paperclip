@@ -35,12 +35,14 @@ import {
   issueDeliveryReceipts,
   issueDocuments,
   issueExecutionDecisions,
+  issueLabels,
   issueQuestionResponseDeliveries,
   issueThreadInteractions,
   issueRelations,
   issues,
   toolActionRequests,
   toolOauthStates,
+  labels,
 } from "@paperclipai/db";
 import {
   trackInteractionCreated,
@@ -118,6 +120,7 @@ import {
 } from "./issue-interaction-kinds.js";
 import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
+import { LADDERED_CHILD_CARVE_OUT_LABEL_NAMES } from "./laddered-child-eligibility.js";
 import { getNativeReviewAssignment } from "./native-runtime/native-review-participant.js";
 import {
   assertIssueReviewVerdictActorAllowed,
@@ -1017,7 +1020,10 @@ function closeOnAcceptRefusedError(reason: string, message: string) {
  * SUP-24788: the stored inputs the done-transition guard reads (issue state,
  * blockers, children, execution and workspace binding). The route captures this
  * before the guard runs and the service re-reads it under the issue row lock.
- * Live external reads (GitHub) are not covered; they are checked at preflight only.
+ * Each child carries every field `countLadderedChildren` reads, plus the
+ * carve-out labels it holds, so a child change that could flip the laddered
+ * count refuses the close. Live external reads (GitHub) are not covered; they
+ * are checked at preflight only.
  */
 export async function readCloseOnAcceptGuardSnapshot(
   dbOrTx: Pick<Db, "select">,
@@ -1051,9 +1057,36 @@ export async function readCloseOnAcceptGuardSnapshot(
       ),
     );
   const children = await dbOrTx
-    .select({ id: issues.id, status: issues.status })
+    .select({
+      id: issues.id,
+      identifier: issues.identifier,
+      status: issues.status,
+      executionPolicy: issues.executionPolicy,
+      executionState: issues.executionState,
+      originKind: issues.originKind,
+      title: issues.title,
+      description: issues.description,
+      parentLinkKind: issues.parentLinkKind,
+    })
     .from(issues)
     .where(and(eq(issues.companyId, issue.companyId), eq(issues.parentId, issue.id)));
+  const childCarveOutLabels = await dbOrTx
+    .select({ issueId: issueLabels.issueId, name: labels.name })
+    .from(issueLabels)
+    .innerJoin(issues, eq(issues.id, issueLabels.issueId))
+    .innerJoin(labels, eq(labels.id, issueLabels.labelId))
+    .where(
+      and(
+        eq(issueLabels.companyId, issue.companyId),
+        eq(issues.parentId, issue.id),
+        eq(labels.companyId, issue.companyId),
+        inArray(labels.name, [...LADDERED_CHILD_CARVE_OUT_LABEL_NAMES]),
+      ),
+    );
+  const carveOutLabelsByChild = new Map<string, string[]>();
+  for (const row of childCarveOutLabels) {
+    carveOutLabelsByChild.set(row.issueId, [...(carveOutLabelsByChild.get(row.issueId) ?? []), row.name]);
+  }
   // The tier guard reads the latest comments, so a comment written between the
   // preflight and the lock must also refuse the close.
   const [comments] = await dbOrTx
@@ -1067,7 +1100,10 @@ export async function readCloseOnAcceptGuardSnapshot(
   return JSON.stringify({
     issue: row ?? null,
     blockers: [...blockers].sort(byId),
-    children: [...children].sort(byId),
+    children: [...children].sort(byId).map((child) => ({
+      ...child,
+      carveOutLabels: (carveOutLabelsByChild.get(child.id) ?? []).sort(),
+    })),
     comments: comments ?? null,
   });
 }
@@ -4809,6 +4845,15 @@ export function issueThreadInteractionService(
         }
         if (actor.userId !== row.resolvedByUserId) {
           throw forbidden("Only the human who accepted the confirmation can apply its close");
+        }
+        // The reconciliation closes the card through the same door as the
+        // accept, so the card must be the Maintainer's bound publication card.
+        const unbound =
+          interaction.kind === "request_confirmation"
+            ? await closeOnAcceptCardBindingIneligibleReason(txDb, lockedIssue, interaction)
+            : "not_request_confirmation";
+        if (unbound) {
+          throw refuse(unbound, "The allowlisted acceptance is not bound to the Maintainer's publication card");
         }
         await assertCloseOnAcceptGuardSnapshotCurrent(txDb, issue, guardSnapshot);
         const closeOnAccept = await closeIssueForAcceptedConfirmation({
