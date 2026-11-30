@@ -138,7 +138,7 @@ async function closeServer(server: Server | null) {
   });
 }
 
-describe.sequential("issue PATCH agent_default / projectWorkspaceId pair guard", () => {
+describe("issue PATCH agent_default / projectWorkspaceId pair guard", () => {
   afterAll(async () => {
     await closeServer(issueServer);
     issueServer = null;

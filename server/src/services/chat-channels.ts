@@ -836,6 +836,11 @@ const SUPPLIED_CREDENTIAL_KEYS: Record<ChatProvider, readonly string[]> = {
 
 const MAX_INBOUND_TEXT = 100_000;
 const MAX_ERROR_TEXT = 2_000;
+// Fixed, reviewed copy for a done_transition_missing_delivery refusal on a chat
+// accept; never derive chat text from the server error message.
+const PHOTON_ACCEPT_LANDING_PROOF_NOTICE =
+  "This completion review can't be accepted from chat because it needs landing proof. " +
+  "A board user must accept the completion review from the issue's review card in the board UI.";
 const DELIVERY_PROCESSING_STALE_MS = 60_000;
 // Reactions can beat the transaction that persists a just-sent provider
 // message link. Keep that narrow gap durable, but never retain an unbound
@@ -8941,7 +8946,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       ) {
         // The chat accept cannot attach landing proof; tell the user the card
         // awaits a board review instead of dropping the refusal silently.
-        await notice(error.message);
+        await notice(PHOTON_ACCEPT_LANDING_PROOF_NOTICE);
         return true;
       }
       if (error instanceof HttpError && [403, 404, 409].includes(error.status))

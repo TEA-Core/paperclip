@@ -813,11 +813,12 @@ describe("iMessage Photon channel control plane", () => {
         )
       )[0].status,
     ).toBe("pending");
-    expect(
-      t.f.client.messages.sendText.mock.calls.some((call) =>
-        call[1].includes("A board user must accept the completion review"),
-      ),
-    ).toBe(true);
+    const notices = t.f.client.messages.sendText.mock.calls.map((call) => call[1]);
+    expect(notices).toContain(
+      "This completion review can't be accepted from chat because it needs landing proof. " +
+        "A board user must accept the completion review from the issue's review card in the board UI.",
+    );
+    expect(notices.some((text) => text.includes("unpaid landing debt"))).toBe(false);
   }, 30_000);
   it("retries a delayed HEIC after restart without another comment or a premature wake", async () => {
     const t = await setup();
