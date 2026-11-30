@@ -961,32 +961,27 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
     /**
      * The pending shape: one agent review stage, pending on a reviewer agent that
      * is not the executor, card reclassified record_only after delivery (landing
-     * debt), in review with the reviewer, the executor as return assignee. The
-     * review round is bound to `roundHead` (default: PR #501's full merged head).
+     * debt), in review with the reviewer, the executor as return assignee. Like
+     * the live cards, it records no delivered head or version.
      */
-    async function seedPendingDebtCard(options: { secondStage?: "agent_review"; roundHead?: string | null } = {}) {
-      const { roundHead = HEAD_OF_MERGED, ...seedOptions } = options;
-      const card = await seedStuckCard({ participant: "agent", workflow: "pending", ...seedOptions });
+    async function seedPendingDebtCard(options: { secondStage?: "agent_review" } = {}) {
+      const card = await seedStuckCard({ participant: "agent", workflow: "pending", ...options });
       await reclassifyRecordOnly(card.issueId);
       expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
       const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, card.issueId));
       await db.update(issues).set({
         status: "in_review",
         assigneeAgentId: card.reviewerId,
-        executionState: {
-          ...(row!.executionState as object),
-          returnAssignee: { type: "agent", agentId: card.agentId, userId: null },
-          deliveredHeadSha: roundHead,
-        },
+        executionState: { ...(row!.executionState as object), returnAssignee: { type: "agent", agentId: card.agentId, userId: null } },
       }).where(eq(issues.id, card.issueId));
+      const [seeded] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, card.issueId));
+      expect((seeded!.executionState as Record<string, unknown>).deliveredHeadSha ?? null).toBeNull();
+      expect((seeded!.executionState as Record<string, unknown>).delivery ?? null).toBeNull();
       return card;
     }
 
-    async function setRoundHead(issueId: string, head: string | null) {
-      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
-      await db.update(issues).set({ executionState: { ...(row!.executionState as object), deliveredHeadSha: head } })
-        .where(eq(issues.id, issueId));
-    }
+    const decisionsOf = (issueId: string) =>
+      db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
 
     const TIER1 = `Closed at Tier 1 (landed, not liveness-probed): landed-at-tip merge commit ${MERGE_ON_BASE}. Liveness unverified.`;
     const approve = (id: string) => patch(id, { status: "done", comment: `Approved.\n\n${TIER1}` });
@@ -1016,37 +1011,47 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
         landingDebtDisposition: "discharged",
         landingProof: { head: MERGE_ON_BASE, source: "board_merged_pr", pullRequestNumber: 501, proofActivityId: proof!.id },
       });
-      const decisions = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, card.issueId));
-      expect(decisions.map((d) => [d.actorAgentId, d.outcome, d.deliveredHeadSha]))
+      expect((await decisionsOf(card.issueId)).map((d) => [d.actorAgentId, d.outcome, d.deliveredHeadSha]))
         .toEqual([[card.reviewerId, "approved", HEAD_OF_MERGED]]);
     });
 
-    it.each([
-      ["no head", null],
-      ["a different head", OTHER_SHA],
-      ["an abbreviated merged head", HEAD_OF_MERGED.slice(0, 12)],
-    ])("refuses the reviewer's approval bound to %s instead of the exact merged head", async (_label, head) => {
+    it("refuses the reviewer's approval given before any proof is attached, and records no decision", async () => {
       const card = await seedPendingDebtCard();
-      expect((await attach(card.issueId, goodProof())).status).toBe(201);
-      await setRoundHead(card.issueId, head);
       await actAsReviewer(card);
       const refused = await approve(card.issueId);
       expect(refused.status, JSON.stringify(refused.body)).toBe(409);
       expect(refused.body.code).toBe("done_transition_missing_delivery");
       expect(await statusOf(card.issueId)).toBe("in_review");
+      expect(await decisionsOf(card.issueId)).toHaveLength(0);
       expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
     });
 
-    it.each([
-      ["no head", null],
-      ["a different head", OTHER_SHA],
-      ["an abbreviated merged head", HEAD_OF_MERGED.slice(0, 12)],
-    ])("refuses the attach while the pending review round is bound to %s", async (_label, head) => {
-      const card = await seedPendingDebtCard({ roundHead: head });
-      const refused = await attach(card.issueId, goodProof());
+    it("refuses the close when the attached proof is replaced after the approval was stamped with its head", async () => {
+      const card = await seedPendingDebtCard();
+      expect((await attach(card.issueId, goodProof())).status).toBe(201);
+      const [original] = await proofRows(card.issueId);
+      let replaced = false;
+      mockGhFetch.mockImplementation(async (url: string) => {
+        const response = await fakeGitHub(url);
+        if (!replaced && new URL(url).pathname.endsWith("/pulls/501")) {
+          replaced = true;
+          await db.insert(activityLog).values({
+            ...original!,
+            id: randomUUID(),
+            createdAt: new Date(original!.createdAt.getTime() + 60_000),
+            details: { ...(original!.details as object), pullRequestNumber: 506, mergeCommitSha: LINKED_MERGE, headSha: sha("e7") },
+          });
+        }
+        return response;
+      });
+      await actAsReviewer(card);
+      const refused = await approve(card.issueId);
+      expect(replaced).toBe(true);
       expect(refused.status, JSON.stringify(refused.body)).toBe(409);
-      expect(refused.body.code).toBe("landing_proof_not_applicable");
-      expect(await proofRows(card.issueId)).toHaveLength(0);
+      expect(refused.body.code).toBe("done_transition_missing_delivery");
+      expect(await statusOf(card.issueId)).toBe("in_review");
+      expect(await decisionsOf(card.issueId)).toHaveLength(0);
+      expect((await debtDispositions(card.issueId)).map((d) => d.landingDebtDisposition)).toEqual(["outstanding"]);
     });
 
     it("closes on the reviewer's approval comment too", async () => {
@@ -1058,6 +1063,8 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
       expect(approved.status, JSON.stringify(approved.body)).toBe(201);
       expect(await statusOf(card.issueId)).toBe("done");
       expect((await debtDispositions(card.issueId))[0]).toMatchObject({ landingDebtDisposition: "discharged" });
+      expect((await decisionsOf(card.issueId)).map((d) => [d.actorAgentId, d.outcome, d.deliveredHeadSha]))
+        .toEqual([[card.reviewerId, "approved", HEAD_OF_MERGED]]);
     });
 
     it("refuses the close when the proof no longer verifies at the reviewer's approval", async () => {

@@ -506,6 +506,11 @@ type LandingHeadProof =
     head: string;
     source: typeof BOARD_LANDING_PROOF_SOURCE;
     proofActivityId: string;
+    /**
+     * The verified merged PR head. A pending final review approval closing on
+     * this proof is stamped with it, and the close boundary re-checks it.
+     */
+    prHeadSha: string;
     pullRequestNumber: number;
     repoUrl: string;
     baseRef: string;
@@ -639,6 +644,7 @@ export async function prepareLandingDebtClose(
           });
         }
         let verifiedHead: string | null = null;
+        let verifiedPrHead: string | null = null;
         try {
           const attached = await withLandingDeadline(loadAttachedBoardLandingProof(tx, issue));
           if (attached?.activityId === proof.proofActivityId) {
@@ -648,10 +654,11 @@ export async function prepareLandingDebtClose(
             }, attached.evidence));
             if (verified.ok && verified.proof.repoUrl === proof.repoUrl && verified.proof.baseRef === proof.baseRef) {
               verifiedHead = verified.proof.mergeCommitSha;
+              verifiedPrHead = verified.proof.headSha;
             }
           }
         } catch { verifiedHead = null; /* Failed and timed-out rechecks cannot discharge debt. */ }
-        if (verifiedHead !== proof.head) throw conflict("Board landing proof changed or could not be re-verified; retry the close.", {
+        if (verifiedHead !== proof.head || verifiedPrHead !== proof.prHeadSha) throw conflict("Board landing proof changed or could not be re-verified; retry the close.", {
           code: "done_transition_missing_delivery", issueId: issue.id,
         });
         await tx.update(activityLog).set({
@@ -8582,12 +8589,10 @@ export async function evaluateDoneTransitionGuard(
   landingDebtOwed = false,
   // SUP-25193: only a board close may present a board-attached merged-PR landing
   // proof, plus the final approval by the independent agent reviewer of a card
-  // waiting only on that review (pendingFinalAgentReview). That approval passes
-  // the full head it is bound to as `boardLandingProofHeadSha`, and only a proof
-  // whose merged PR head is exactly that head counts. Every other door (other
-  // agent closes, the landing backstop) leaves it off, so no other agent close
-  // path accepts more evidence than it did before.
-  options: { acceptBoardLandingProof?: boolean; boardLandingProofHeadSha?: string } = {},
+  // waiting only on that review (pendingFinalAgentReview). Every other door
+  // (other agent closes, the landing backstop) leaves it off, so no other agent
+  // close path accepts more evidence than it did before.
+  options: { acceptBoardLandingProof?: boolean } = {},
 ): Promise<DoneTransitionGuardResult> {
   const observer: { census?: DoneTransitionCensus; landingContext?: IssueRepoContext } = {};
   const result = await evaluateDoneTransitionGuardCore(
@@ -8606,11 +8611,7 @@ export async function evaluateDoneTransitionGuard(
     if (attached) {
       const fields = await loadTier1RepoFields(db, issue);
       const verified = await verifyBoardLandingProof(db, { id: issue.id, companyId: issue.companyId, ...fields }, attached.evidence);
-      if (verified.ok && options.boardLandingProofHeadSha !== undefined &&
-        verified.proof.headSha.toLowerCase() !== options.boardLandingProofHeadSha) {
-        boardProofRefusal = `The board-attached landing proof's merged pull request head ${verified.proof.headSha.slice(0, 12)} ` +
-          `is not the head ${options.boardLandingProofHeadSha.slice(0, 12)} this review approval is bound to.`;
-      } else if (verified.ok) {
+      if (verified.ok) {
         return {
           ...result,
           landingVerified: true,
@@ -8619,6 +8620,7 @@ export async function evaluateDoneTransitionGuard(
             head: verified.proof.mergeCommitSha,
             source: BOARD_LANDING_PROOF_SOURCE,
             proofActivityId: attached.activityId,
+            prHeadSha: verified.proof.headSha,
             pullRequestNumber: verified.proof.pullRequestNumber,
             repoUrl: verified.proof.repoUrl,
             baseRef: verified.proof.baseRef,
