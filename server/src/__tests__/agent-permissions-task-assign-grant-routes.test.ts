@@ -62,7 +62,7 @@ async function seedTarget(db: Db, fixture: TargetFixture = {}) {
   const nonce = randomUUID().slice(0, 8);
   const [company] = await db
     .insert(companies)
-    .values({ name: `Perms Co ${nonce}`, issuePrefix: `PG${nonce.slice(0, 4).toUpperCase()}` })
+    .values({ name: `Perms Co ${nonce}`, issuePrefix: `PG${nonce.toUpperCase()}` })
     .returning();
   const [agent] = await db
     .insert(agents)

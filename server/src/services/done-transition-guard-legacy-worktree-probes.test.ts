@@ -132,6 +132,118 @@ describe("countIssueAttributableCommits (repository_delivery ahead-of-base signa
     });
   });
 
+  it("counts commits naming the issue in any normalized id form, but not a longer id (SUP-25717)", async () => {
+    const repo = plainRepo("repo");
+    git(repo, "branch", "base");
+    for (const [file, message] of [
+      ["b.txt", "per-run usage (sup9)"],
+      ["c.txt", "Sup_9 follow-up"],
+      ["d.txt", "chore: SUP-90 is another card"],
+      ["e.txt", "unrelated work"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-9")).toEqual({
+      aheadCount: 4,
+      attributableCount: 2,
+    });
+  });
+
+  it("counts a bare card number only without another prefix and only for ids of four or more digits (SUP-25717)", async () => {
+    const repo = plainRepo("repo");
+    git(repo, "branch", "base");
+    for (const [file, message] of [
+      ["b.txt", "per-run usage for 25491"],
+      ["c.txt", "body line\n\nRefs: sup25491"],
+      ["d.txt", "TSP-25491 is another card"],
+      ["e.txt", "merge fm/tsp-25491-x"],
+      ["f.txt", "closes #25491"],
+      ["g.txt", "bump tsp25491"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-25491")).toEqual({
+      aheadCount: 6,
+      attributableCount: 2,
+    });
+    for (const [file, message] of [
+      ["h.txt", "bump node 22.42"],
+      ["i.txt", "fix/issue-42 and v1.42"],
+      ["j.txt", "SUP-42: fix"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-42")).toEqual({
+      aheadCount: 9,
+      attributableCount: 1,
+    });
+  });
+
+  it("counts a card id only between identifier boundaries on both sides (SUP-25717)", async () => {
+    const repo = plainRepo("repo");
+    git(repo, "branch", "base");
+    for (const [file, message] of [
+      ["b.txt", "bump v2.25491"],
+      ["c.txt", "see /25491/ for details"],
+      ["d.txt", "follow https://github.com/o/r/pull/25491/files"],
+      ["e.txt", "SUP-25491x is another card"],
+      ["f.txt", "rename sup25491x"],
+      ["g.txt", "bump 125491"],
+      ["h.txt", "TSP-25491 is another card"],
+      ["i.txt", "closes #25491"],
+      ["j.txt", "lands SUP-25491."],
+      ["k.txt", "usage (25491)"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-25491")).toEqual({
+      aheadCount: 10,
+      attributableCount: 2,
+    });
+  });
+
+  it("counts a prefixed id only as free text or as the card URL's final segment, never inside a URL query or fragment (SUP-25717)", async () => {
+    const repo = plainRepo("repo");
+    git(repo, "branch", "base");
+    for (const [file, message] of [
+      ["b.txt", "release 2026-25491-11"],
+      ["c.txt", "build_25491 artifacts"],
+      ["d.txt", "see #SUP-25491"],
+      ["e.txt", "bump x.SUP-25491"],
+      ["f.txt", "card http://paperclip.internal:3101/SUP/issues/SUP-25491"],
+      ["g.txt", "per-run usage (SUP-25491)"],
+      ["h.txt", "fm/paperclip-sup25491-x"],
+      ["i.txt", "bump XSUP-25491"],
+      ["j.txt", "rename 1SUP-25491"],
+      ["k.txt", "ports TSP-SUP-25491"],
+      ["l.txt", "login https://x.test/login?return=SUP-25491"],
+      ["m.txt", "see https://x.test/page#anchor-SUP-25491"],
+      ["n.txt", "see https://x.test/?a=1&x=SUP-25491"],
+      ["o.txt", "card http://paperclip.internal:3101/SUP/issues/SUP-25491#comment-1"],
+      ["p.txt", "fix(SUP-25491): usage"],
+      ["q.txt", "[SUP-25491] usage"],
+      ["r.txt", "#sup25491 usage"],
+      ["s.txt", "see x#SUP-25491"],
+      ["t.txt", "see ?a=SUP-25491"],
+    ]) {
+      writeFileSync(path.join(repo, file), `${message}\n`);
+      git(repo, "add", file);
+      git(repo, "commit", "-qm", message);
+    }
+    expect(await countIssueAttributableCommits(repo, "base", "SUP-25491")).toEqual({
+      aheadCount: 19,
+      attributableCount: 6,
+    });
+  });
+
   it("ignores inherited GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE that point at another repository", async () => {
     const repo = repoWithCommitsAhead();
     const other = plainRepo("other");

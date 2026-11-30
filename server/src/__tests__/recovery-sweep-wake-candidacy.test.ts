@@ -8,6 +8,7 @@ import {
   agents,
   companies,
   companySkills,
+  costEvents,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -81,6 +82,9 @@ describeEmbeddedPostgres("recovery sweep wake candidacy", () => {
     // `agent_runtime_state`) after the sweep resolves. Await it before deleting.
     await heartbeatService(db).drainActiveRunExecutions();
     mockAdapterExecute.mockClear();
+    // A completed run is cost-accounted, which writes a `cost_events` row that
+    // references both the run and its company.
+    await db.delete(costEvents);
     await db.delete(issueComments);
     await db.delete(issueThreadInteractions);
     await db.delete(issueRecoveryActions);
