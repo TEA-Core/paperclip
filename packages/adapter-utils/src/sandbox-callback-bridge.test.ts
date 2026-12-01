@@ -917,11 +917,10 @@ describe("sandbox callback bridge", () => {
       },
     });
 
-    for (let attempt = 0; attempt < 50 && seenRequestIds.length === 0; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-
-    expect(seenRequestIds).toHaveLength(1);
+    // Wait for the worker to claim the request rather than a fixed 250ms window:
+    // the claim crosses a real child process and loaded CI runners can be slower.
+    // The handler still sleeps 250ms after the claim, so stop() lands mid-handle.
+    await vi.waitFor(() => expect(seenRequestIds).toHaveLength(1), { timeout: 4_000, interval: 5 });
     await worker.stop({ drainTimeoutMs: 10 });
 
     const response = await responsePromise;
