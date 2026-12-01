@@ -9490,6 +9490,113 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
     },
   );
 
+  // SUP-25828: the card's worktree was created on its long title-slug branch,
+  // then its workspace record was re-pointed at a short delivery branch that
+  // the worktree cannot be switched to (the card's own commits are not on it).
+  // The card's own worktree on the branch it was created on is reused; another
+  // card's workspace, or a worktree parked on any other branch, is refused.
+  it.each([
+    ["the card's own worktree on its creation branch", "own", true],
+    ["another card's workspace", "other_card", false],
+    ["a worktree on a branch it was not created on", "unrelated_branch", false],
+  ] as const)("reuses a persisted worktree with a re-pointed record only for %s", async (_label, scenario, reuses) => {
+    const recordedBranch = "PAP-458-discord-fresh-after-close-flake";
+    const creationBranch =
+      "PAP-458-discord-fresh-after-close-e2e-group-is-flaky-on-the-fold-slightly-worse-after-the-chat-lock-order-fix";
+    const repoRoot = await createTempRepo();
+    await runGit(repoRoot, ["checkout", "-q", "-b", recordedBranch]);
+    await fs.writeFile(path.join(repoRoot, "delivery.txt"), "delivery\n", "utf8");
+    await runGit(repoRoot, ["add", "delivery.txt"]);
+    await runGit(repoRoot, ["commit", "-q", "-m", "Delivery branch work"]);
+    await runGit(repoRoot, ["checkout", "-q", "main"]);
+    const recordedTip = await readGit(repoRoot, ["rev-parse", recordedBranch]);
+    const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", creationBranch);
+    await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+    await runGit(repoRoot, ["worktree", "add", "-q", "-b", creationBranch, worktreePath, "main"]);
+    await fs.writeFile(path.join(worktreePath, "card.txt"), "card work\n", "utf8");
+    await runGit(worktreePath, ["add", "card.txt"]);
+    await runGit(worktreePath, ["commit", "-q", "-m", "Card branch work"]);
+    const cardTip = await readGit(worktreePath, ["rev-parse", "HEAD"]);
+    const ids = await seedDirtyQuarantineRecords({
+      repoRoot,
+      worktreePath,
+      expectedBranch: recordedBranch,
+      actualBranch: creationBranch,
+      sourceIdentifier: "PAP-458",
+      claimant: "none",
+    });
+    const createdBranch = scenario === "unrelated_branch" ? `${creationBranch}-original` : creationBranch;
+    await db.insert(workspaceOperations).values({
+      companyId: ids.companyId,
+      executionWorkspaceId: ids.sourceWorkspaceId,
+      issueId: ids.sourceIssueId,
+      phase: "worktree_prepare",
+      command: `git worktree add -b ${createdBranch} ${worktreePath} main`,
+      cwd: repoRoot,
+      status: "succeeded",
+      exitCode: 0,
+      metadata: { repoRoot, worktreePath, branchName: createdBranch, baseRef: "main", created: true },
+      finishedAt: new Date(),
+    });
+
+    const restore = ensurePersistedExecutionWorkspaceAvailable({
+      db,
+      base: {
+        baseCwd: repoRoot,
+        source: "project_primary",
+        projectId: ids.projectId,
+        workspaceId: ids.projectWorkspaceId,
+        repoUrl: null,
+        repoRef: "main",
+      },
+      workspace: {
+        id: ids.sourceWorkspaceId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        cwd: worktreePath,
+        providerRef: worktreePath,
+        projectId: ids.projectId,
+        projectWorkspaceId: ids.projectWorkspaceId,
+        repoUrl: null,
+        baseRef: "main",
+        branchName: recordedBranch,
+        metadata: { createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+      },
+      issue: {
+        id: scenario === "other_card" ? randomUUID() : ids.sourceIssueId,
+        identifier: scenario === "other_card" ? "PAP-459" : ids.sourceIdentifier,
+        title: "Discord fresh-after-close flake",
+      },
+      agent: {
+        id: ids.agentId,
+        name: "Codex Coder",
+        companyId: ids.companyId,
+      },
+      heartbeatRunId: ids.runId,
+    });
+
+    if (reuses) {
+      const restored = await restore;
+      expect(restored).toMatchObject({ cwd: worktreePath, branchName: creationBranch, branchCreatedByRuntime: false });
+      expect(restored?.warnings).toEqual(expect.arrayContaining([
+        expect.stringContaining(`is on "${creationBranch}", the branch it was created on for this issue`),
+      ]));
+    } else {
+      await expect(restore).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        resultJson: {
+          workspaceValidation: expect.objectContaining({
+            reason: "git_worktree_not_reusable",
+            reasonCode: "branch_mismatch",
+          }),
+        },
+      });
+    }
+    expect(await readGit(worktreePath, ["branch", "--show-current"])).toBe(creationBranch);
+    expect(await readGit(worktreePath, ["rev-parse", "HEAD"])).toBe(cardTip);
+    expect(await readGit(repoRoot, ["rev-parse", recordedBranch])).toBe(recordedTip);
+  }, 20_000);
+
   it("refuses dirty quarantine repair when the live branch has an active claimant", async () => {
     const expectedBranch = "PAP-456-recorded";
     const actualBranch = "PAP-456-live";

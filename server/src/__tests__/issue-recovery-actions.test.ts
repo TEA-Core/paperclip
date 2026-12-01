@@ -2023,8 +2023,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         errorCode,
         contextSnapshot: { retryReason: "issue_continuation_needed" },
         livenessState: "needs_followup",
+        // A transient workspace validation reason keeps the owner wake; a
+        // structural one waits for a repair (see the non-retryable tests).
         resultJson: errorCode === "workspace_validation_failed"
-          ? { workspaceValidation: { reason: "missing_workspace", fingerprint: "workspace:test" } }
+          ? { workspaceValidation: { reason: "git_worktree_registry_unreadable", fingerprint: "workspace:test" } }
           : null,
       } as const;
 
@@ -3033,9 +3035,11 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         }),
       }),
       nextAction: expect.stringContaining("git worktree branch incoherence"),
+      // Branch incoherence is a property of the stored workspace: a recovery
+      // run recomputes the same refusal, so the action waits for a repair.
       wakePolicy: expect.objectContaining({
-        type: "wake_owner",
-        reason: "source_scoped_recovery_action",
+        type: "manual_repair_required",
+        reason: "workspace_validation_failed",
         ownerAgentId: expect.any(String),
       }),
     });
@@ -3050,14 +3054,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       tone: "danger",
       title: "Workspace validation failed",
     });
-    expect(enqueueWakeup).toHaveBeenCalledTimes(2);
-    expect(enqueueWakeup).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({
-        reason: "source_scoped_recovery_action",
-        payload: expect.objectContaining({ recoveryCause: "workspace_validation_failed" }),
-      }),
-    );
+    expect(enqueueWakeup).not.toHaveBeenCalled();
     expect(escalationComments).toHaveLength(1);
     expect(escalationComments[0]?.presentation).toMatchObject({
       kind: "system_notice",
@@ -3065,6 +3062,59 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       title: "Workspace validation failed",
     });
   });
+
+  // SUP-25828: the stale-action sweep re-fired a workspace_validation_failed
+  // action onto the same refused workspace until it exhausted its five attempts.
+  // A structural refusal is skipped without spending an attempt; a transient
+  // read failure is still re-fired.
+  it.each([
+    ["git_worktree_not_reusable", false],
+    ["git_worktree_branch_incoherence", false],
+    ["git_worktree_registry_unreadable", true],
+    ["git_worktree_base_materialization_failed", true],
+  ] as const)(
+    "the stale-action sweep re-fires a workspace validation action with reason %s only when it is transient",
+    async (reason, reFires) => {
+      const { companyId, managerId, sourceIssueId } = await seedCompany();
+      const actionId = randomUUID();
+      await db.insert(issueRecoveryActions).values({
+        id: actionId,
+        companyId,
+        sourceIssueId,
+        kind: "workspace_validation",
+        status: "active",
+        ownerType: "agent",
+        ownerAgentId: managerId,
+        cause: "workspace_validation_failed",
+        fingerprint: `workspace:${reason}`,
+        evidence: { workspaceValidation: { reason } },
+        nextAction: "Repair the source issue workspace.",
+        wakePolicy: { type: "wake_owner", reason: "source_scoped_recovery_action", ownerAgentId: managerId },
+        attemptCount: 1,
+        maxAttempts: null,
+        lastAttemptAt: new Date(Date.now() - 30 * 60 * 1000),
+      });
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+
+      const sweep = await recovery.reconcileStaleRecoveryActionWakes({ intervalMs: 5 * 60 * 1000 });
+
+      const [row] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId));
+      if (reFires) {
+        expect(sweep.reFired).toBe(1);
+        expect(row?.attemptCount).toBe(2);
+        expect(enqueueWakeup).toHaveBeenCalledWith(
+          managerId,
+          expect.objectContaining({ reason: "source_scoped_recovery_action" }),
+        );
+      } else {
+        expect(sweep.reFired).toBe(0);
+        expect(sweep.nonWakeableSkipped).toBe(1);
+        expect(row).toMatchObject({ status: "active", attemptCount: 1 });
+        expect(enqueueWakeup).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   // SUP-13090: SUP-12986/SUP-12996 minted a fresh workspace_validation action every ~8s for
   // hours while `evidence.failureSummary` read only the "withheld" placeholder, so the real

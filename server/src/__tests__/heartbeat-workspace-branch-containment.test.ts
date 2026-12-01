@@ -696,11 +696,11 @@ async function expectContainedWorkspaceBranchFailure(input: {
     }),
     nextAction: expect.stringContaining("choose a new execution workspace"),
     // The fork routes a stranded recovery action to an owner AGENT via the
-    // manager ladder, not to the board as upstream's
-    // `board_escalation_no_takeover_v1` does. See issue-recovery-actions.test.ts.
+    // manager ladder, but branch incoherence is structural: the action waits for
+    // a repair instead of waking the owner onto the same refused workspace.
     wakePolicy: expect.objectContaining({
-      type: "wake_owner",
-      reason: "source_scoped_recovery_action",
+      type: "manual_repair_required",
+      reason: "workspace_validation_failed",
       ownerAgentId: expect.any(String),
     }),
   });

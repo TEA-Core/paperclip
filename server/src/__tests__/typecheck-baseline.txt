@@ -1170,10 +1170,10 @@ server/src/__tests__/workspace-runtime-https-live-exercise.test.ts(174,9): TS274
 server/src/__tests__/workspace-runtime-https-live-exercise.test.ts(187,11): TS2741
 server/src/__tests__/workspace-runtime-https-live-exercise.test.ts(246,9): TS2353
 server/src/__tests__/workspace-runtime-https-live-exercise.test.ts(84,19): TS2339
-server/src/__tests__/workspace-runtime.test.ts(10324,7): TS2741
-server/src/__tests__/workspace-runtime.test.ts(10497,105): TS2741
-server/src/__tests__/workspace-runtime.test.ts(11695,9): TS2353
-server/src/__tests__/workspace-runtime.test.ts(13600,5): TS2322
+server/src/__tests__/workspace-runtime.test.ts(10431,7): TS2741
+server/src/__tests__/workspace-runtime.test.ts(10604,105): TS2741
+server/src/__tests__/workspace-runtime.test.ts(11802,9): TS2353
+server/src/__tests__/workspace-runtime.test.ts(13707,5): TS2322
 server/src/__tests__/workspace-runtime.test.ts(472,3): TS2741
 server/src/__tests__/workspace-runtime.test.ts(5401,12): TS18047
 server/src/__tests__/workspace-runtime.test.ts(5402,12): TS18047

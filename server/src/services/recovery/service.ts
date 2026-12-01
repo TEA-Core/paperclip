@@ -611,6 +611,31 @@ function readWorkspaceValidationFingerprint(
   return readNonEmptyString(payload?.fingerprint);
 }
 
+// Workspace validation reasons caused by an external read that can fail once
+// and succeed unchanged on the next attempt: cloning the base repository and
+// listing the git worktree registry. Every other workspace validation failure
+// is a property of the stored workspace, branch, or configuration, so a
+// recovery run recomputes the same refusal on the same workspace. Recovery
+// waits for a repair instead of spending its attempts on those.
+const TRANSIENT_WORKSPACE_VALIDATION_REASONS = new Set<string>([
+  "git_worktree_base_materialization_failed",
+  "git_worktree_registry_unreadable",
+]);
+
+function isNonRetryableWorkspaceValidationReason(reason: unknown): boolean {
+  return !(typeof reason === "string" && TRANSIENT_WORKSPACE_VALIDATION_REASONS.has(reason));
+}
+
+function isNonRetryableWorkspaceValidationAction(action: {
+  cause: string;
+  evidence: unknown;
+}): boolean {
+  return action.cause === "workspace_validation_failed"
+    && isNonRetryableWorkspaceValidationReason(
+      parseObject(parseObject(action.evidence).workspaceValidation).reason,
+    );
+}
+
 function readConfigurationIncompletePayload(
   latestRun: LatestIssueRun,
 ): Record<string, unknown> | null {
@@ -4429,7 +4454,9 @@ export function recoveryService(
           type: "monitor_only",
           reason: recoveryCause,
         }
-        : recoveryCause === "configuration_incomplete"
+        : recoveryCause === "configuration_incomplete" ||
+          (recoveryCause === "workspace_validation_failed" &&
+            isNonRetryableWorkspaceValidationReason(readWorkspaceValidationPayload(input.latestRun)?.reason))
         ? {
           type: "manual_repair_required",
           reason: recoveryCause,
@@ -4496,6 +4523,7 @@ export function recoveryService(
   }): Promise<boolean> {
     if (input.recoveryCause === "provider_quota" && !input.action.ownerAgentId) return false;
     if (input.recoveryCause === "configuration_incomplete") return false;
+    if (isNonRetryableWorkspaceValidationAction(input.action)) return false;
     if (!input.action.ownerAgentId) return false;
     if (
       ownerWakeWouldRedispatchRefusedAgent({
@@ -12448,6 +12476,10 @@ export function recoveryService(
         return;
       }
       if (candidate.cause === "configuration_incomplete") {
+        result.nonWakeableSkipped += 1;
+        return;
+      }
+      if (isNonRetryableWorkspaceValidationAction(candidate)) {
         result.nonWakeableSkipped += 1;
         return;
       }
