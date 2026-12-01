@@ -110,6 +110,15 @@ type TransitionInput = {
    * counts as empty.
    */
   decidedStageIds?: readonly string[];
+  /**
+   * SUP-24233: the full 40-hex head this close delivers, set by the route only
+   * after it proved that the latest decision row of every stage in
+   * `decidedStageIds` names exactly this head (`durableApprovalHeadMismatches`);
+   * the route refuses the close otherwise. The all-approved close writes its
+   * completed projection only when this is set, so a completed ladder always
+   * rests on approvals of the head being closed.
+   */
+  decidedStagesHeadSha?: string | null;
 };
 
 export type ReviewEscalationSignal = {
@@ -1663,11 +1672,11 @@ function recordCompletedStageRounds(
 
 function buildCompletedState(
   previous: IssueExecutionState | null,
-  currentStage: IssueExecutionStage,
+  currentStage: IssueExecutionStage | null,
   decidedStageIds: readonly string[] = [],
 ): IssueExecutionState {
   const completedStageIds = Array.from(
-    new Set([...(previous?.completedStageIds ?? []), ...decidedStageIds, currentStage.id]),
+    new Set([...(previous?.completedStageIds ?? []), ...decidedStageIds, ...(currentStage ? [currentStage.id] : [])]),
   );
   return {
     status: COMPLETED_STATUS,
@@ -2495,11 +2504,26 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // approved decision row, nothing is re-armed and the requested `done` reaches
   // the done-transition guard, which recovers the ladder from the same rows
   // (SUP-14912). A partial ladder re-arms from the start as before.
+  // SUP-24233: when those approvals are bound to the head being closed
+  // (`decidedStagesHeadSha`), the close also writes the completed projection,
+  // so the readers of `completedStageIds`/`lastDecisionOutcome` (head review,
+  // delivery-receipt recovery, merge arming) see a completed ladder. Its stages
+  // are exactly the policy's, each of which `decidedStageIds` (built by the
+  // route from the decision rows) has just shown to be durably approved; no
+  // earlier projection id is carried. Without a bound head no projection is
+  // written (fail closed); the route refuses such a close before it gets here.
+  // `approvalStatus` is carried, not rebuilt.
   if (
     requestedStatus === "done" &&
     input.policy.stages.length > 0 &&
     input.policy.stages.every((stage) => (input.decidedStageIds ?? []).includes(stage.id))
   ) {
+    if (input.decidedStagesHeadSha) {
+      patch.executionState = {
+        ...buildCompletedState(existingState, null),
+        completedStageIds: input.policy.stages.map((stage) => stage.id),
+      };
+    }
     return { patch };
   }
   let pendingStage =
@@ -2895,7 +2919,70 @@ export type DurableApprovalDecisionRow = {
   actorAgentId: string | null;
   actorUserId: string | null;
   createdAt: Date;
+  /** The delivered head the decision was made on (SUP-25518); null on a legacy row. */
+  deliveredHeadSha?: string | null;
 };
+
+export type HeadBoundDecisionRow = Pick<DurableApprovalDecisionRow, "id" | "stageId" | "createdAt" | "deliveredHeadSha">;
+
+/**
+ * SUP-24233: a full commit SHA, lowercased: exactly 40 hexadecimal characters.
+ * Anything else (null, empty, abbreviated, padded) is null, so it can never be
+ * equal to a head.
+ */
+function fullCommitSha(value: string | null | undefined): string | null {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : null;
+}
+
+/**
+ * SUP-24233 (release assurance B1): the listed stages whose approval is not
+ * bound to `headSha`. A stage is bound only when its LATEST decision row
+ * records exactly that full 40-hex head. A stage with no row, a latest row with
+ * no head (a legacy row), an abbreviated head or another head is unbound, and
+ * so is every stage when `headSha` is not a full SHA. An empty result means
+ * every listed stage was approved on `headSha`.
+ */
+export function durableApprovalHeadMismatches(
+  decisions: readonly HeadBoundDecisionRow[],
+  stageIds: readonly string[],
+  headSha: string | null,
+): Array<{ stageId: string; deliveredHeadSha: string | null }> {
+  const head = fullCommitSha(headSha);
+  const listed = new Set(stageIds);
+  const latest = latestDecisionPerStage(decisions.filter((decision) => listed.has(decision.stageId)));
+  return stageIds.flatMap((stageId) => {
+    const recorded = latest.get(stageId)?.deliveredHeadSha ?? null;
+    return head !== null && fullCommitSha(recorded) === head ? [] : [{ stageId, deliveredHeadSha: recorded }];
+  });
+}
+
+/**
+ * SUP-24233: the policy stages whose recorded approval a `done` that records
+ * no decision of its own closes on. A stage counts when it has a decision row,
+ * one of the execution states lists it as completed or its latest decision row
+ * is `approved`, and no state or same-request skip lists it as skipped. Every
+ * returned stage must be bound to the closing head
+ * (`durableApprovalHeadMismatches`), so a stage whose latest row records no
+ * head (a legacy row) is a mismatch.
+ */
+export function reliedApprovalStageIds(input: {
+  policy: { stages: ReadonlyArray<{ id: string }> } | null;
+  states: ReadonlyArray<IssueExecutionState | Record<string, unknown> | null | undefined>;
+  decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>;
+  skippedStageIds?: readonly string[];
+}): string[] {
+  const stageIds = (input.policy?.stages ?? []).map(({ id }) => id);
+  if (stageIds.length === 0) return [];
+  const listed = new Set(stageIds);
+  const parsed = input.states.map((state) => parseIssueExecutionState(state));
+  const completed = new Set(parsed.flatMap((state) => state?.completedStageIds ?? []));
+  const skipped = new Set([...parsed.flatMap((state) => state?.skippedStageIds ?? []), ...(input.skippedStageIds ?? [])]);
+  const latest = latestDecisionPerStage(input.decisions.filter((decision) => listed.has(decision.stageId)));
+  return stageIds.filter((id) => {
+    const row = latest.get(id);
+    return row !== undefined && (completed.has(id) || row.outcome === "approved") && !skipped.has(id);
+  });
+}
 
 /** SUP-24054: the issue fields the durable-approval check reads. */
 export type DurableApprovalIssue = AssigneeLike & {

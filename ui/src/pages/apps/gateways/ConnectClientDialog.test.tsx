@@ -78,7 +78,8 @@ function storedToken(): ToolMcpGatewayToken {
     clientLabel: "research-client",
     ownerNote: "",
     allowedActions: ["tools/list", "tools/call"],
-    expiresAt: "2026-12-01T00:00:00.000Z",
+    // Relative to now so the stored token never ages into an expired one.
+    expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
     expiryOverrideReason: null,
     expiryOverrideByUserId: null,
     expiryOverrideByAgentId: null,

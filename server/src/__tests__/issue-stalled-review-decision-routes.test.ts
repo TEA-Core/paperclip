@@ -50,11 +50,16 @@ vi.mock("../services/secrets.js", () => ({
 // SUP-21902: the done-transition guard resolves the declared probe head and the
 // delivery default branch tip through the commits API; the mocked remote serves
 // the same head for both, so the fixtures' named probe heads match the merge head.
+// SUP-24233: the delivery-branch ref read answers `servedBranchHead.value` when
+// a test sets it, and 404 otherwise.
+const servedBranchHead = vi.hoisted(() => ({ value: null as string | null }));
 vi.mock("../services/github-fetch.js", () => ({
   ghFetch: (url: string) =>
     typeof url === "string" && /\/commits\//.test(url)
       ? Promise.resolve({ ok: true, status: 200, json: async () => ({ sha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" }) } as unknown as Response)
-      : Promise.resolve(new Response(JSON.stringify({}), { status: 404 })),
+      : typeof url === "string" && url.includes("/git/ref/heads/") && servedBranchHead.value
+        ? Promise.resolve(new Response(JSON.stringify({ object: { sha: servedBranchHead.value } }), { status: 200 }))
+        : Promise.resolve(new Response(JSON.stringify({}), { status: 404 })),
   gitHubApiBase: (hostname: string) =>
     hostname === "github.com" || hostname === "www.github.com"
       ? "https://api.github.com"
@@ -87,6 +92,7 @@ describeEmbeddedPostgres("stalled review decision routes", () => {
 
   afterEach(async () => {
     enqueueWakeup.mockClear();
+    servedBranchHead.value = null;
     // SUP-14359: a successful non-self commented PATCH dispatches an
     // issue_commented wake fire-and-forget (routes/issues.ts); the in-flight
     // wake can still be inserting heartbeat_runs / agent_wakeup_requests rows
@@ -960,6 +966,105 @@ async function seedTier2RepoContext(companyId: string, issueId: string) {
       .where(eq(issueExecutionDecisions.issueId, issueId));
     expect(all).toHaveLength(0);
   });
+
+  // SUP-24233 (release assurance round 6): a board approve on a delivery card
+  // whose pending stage belongs to another human takes the fallback, a `done`
+  // with no decision of its own that rests on the completed stage's recorded
+  // approval. It is held to the durable-approval head rule.
+  const DELIVERED_HEAD = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+  async function seedTwoStageDeliveryCard(input: {
+    companyId: string;
+    identifier: string;
+    firstParticipantUserId: string;
+    secondParticipantUserId: string;
+    returnAssigneeAgentId: string;
+    firstStageHead: string;
+  }) {
+    const issueId = randomUUID();
+    const firstStageId = randomUUID();
+    const secondStageId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: input.companyId,
+      identifier: input.identifier,
+      title: input.identifier,
+      status: "in_review",
+      priority: "medium",
+      assigneeAgentId: null,
+      assigneeUserId: input.secondParticipantUserId,
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [
+          {
+            id: firstStageId,
+            type: "review",
+            approvalsNeeded: 1,
+            participants: [{ id: randomUUID(), type: "user", userId: input.firstParticipantUserId }],
+          },
+          {
+            id: secondStageId,
+            type: "review",
+            approvalsNeeded: 1,
+            participants: [{ id: randomUUID(), type: "user", userId: input.secondParticipantUserId }],
+          },
+        ],
+      },
+      executionState: {
+        status: "pending",
+        currentStageId: secondStageId,
+        currentStageIndex: 1,
+        currentStageType: "review",
+        currentParticipant: { type: "user", userId: input.secondParticipantUserId },
+        returnAssignee: { type: "agent", agentId: input.returnAssigneeAgentId },
+        completedStageIds: [firstStageId],
+        lastDecisionId: null,
+        lastDecisionOutcome: "approved",
+      },
+    });
+    await db.insert(issueExecutionDecisions).values({
+      companyId: input.companyId,
+      issueId,
+      stageId: firstStageId,
+      stageType: "review",
+      actorUserId: input.firstParticipantUserId,
+      outcome: "approved",
+      body: "Stage one approved.",
+      deliveredHeadSha: input.firstStageHead,
+    });
+    await seedTier2RepoContext(input.companyId, issueId);
+    return issueId;
+  }
+
+  it.each([
+    ["refuses", "another head", "b".repeat(40), 409, "in_review"],
+    ["closes", "the delivered head", DELIVERED_HEAD, 200, "done"],
+  ] as const)(
+    "%s a board fallback approve when the completed stage's approval names %s (SUP-24233)",
+    async (_verb, _label, firstStageHead, expectedStatus, expectedIssueStatus) => {
+      const seeded = await seedCompany(firstStageHead === DELIVERED_HEAD ? "SHB" : "SHA");
+      const issueId = await seedTwoStageDeliveryCard({
+        companyId: seeded.companyId,
+        identifier: `${firstStageHead === DELIVERED_HEAD ? "SHB" : "SHA"}-1`,
+        firstParticipantUserId: seeded.peerUserId,
+        secondParticipantUserId: seeded.peerUserId,
+        returnAssigneeAgentId: seeded.peerAgentId,
+        firstStageHead,
+      });
+      servedBranchHead.value = DELIVERED_HEAD;
+
+      const res = await request(app(boardActor(seeded.companyId, seeded.memberUserId)))
+        .post(`/api/issues/${issueId}/stalled-review-decision`)
+        .send({ action: "approve", note: `Approving the stalled review.\n\n${DONE_TIER_DECLARATION}` });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(expectedStatus);
+      if (expectedStatus === 409) {
+        expect(res.body.details).toMatchObject({ code: "durable_approval_head_mismatch", closingHeadSha: DELIVERED_HEAD });
+      }
+      const [persisted] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+      expect(persisted!.status).toBe(expectedIssueStatus);
+    },
+  );
 
   it("rejects stale or covered reviews and serializes concurrent decisions", async () => {
     const seeded = await seedCompany("RCE");

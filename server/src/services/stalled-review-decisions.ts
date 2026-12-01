@@ -31,6 +31,12 @@ export interface DecideStalledReviewInput {
   action: StalledReviewDecisionAction;
   note?: string;
   actor: StalledReviewDecisionActor;
+  /**
+   * SUP-24233: runs under the issue row lock before the fallback path writes
+   * `done` (an approve that records no stage decision). A throw refuses the
+   * close and rolls back the transaction.
+   */
+  assertFallbackDoneAllowed?: (tx: Db, lockedIssue: typeof issues.$inferSelect) => Promise<void>;
 }
 
 // When a review escalates to a human hold, the assignment moves off the agent
@@ -159,6 +165,7 @@ export function stalledReviewDecisionService(db: Db) {
           return { issue: updated, comment: null };
         }
 
+        if (input.action === "approve") await input.assertFallbackDoneAllowed?.(txDb, lockedIssue);
         const comment = input.note
           ? await svc.addComment(
               lockedIssue.id,

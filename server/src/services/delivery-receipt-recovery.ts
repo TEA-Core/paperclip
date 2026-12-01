@@ -13,6 +13,7 @@ import {
 } from "./github-credential.js";
 import { canonicalizeExternalObjectUrl } from "@paperclipai/shared/external-objects-server";
 import { logActivityInTransaction } from "./activity-log.js";
+import { conflict, HttpError, unprocessable } from "../errors.js";
 
 type RecoveryBody = {
   owner: unknown;
@@ -140,7 +141,7 @@ async function readWithCandidates(db: Db, companyId: string, input: DeliveryRece
     if (result.ok || (result.status !== 401 && result.status !== 403)) return result;
     last = result;
   }
-  throw new Error(`GitHub PR read failed: HTTP ${last?.status ?? 0} ${last?.message ?? ""}`.trim());
+  return { ok: false as const, status: last?.status ?? 0, message: last?.message ?? null };
 }
 
 export async function recoverDeliveryReceipt(input: {
@@ -150,15 +151,24 @@ export async function recoverDeliveryReceipt(input: {
   sourceRunId?: string | null;
   actor: DeliveryReceiptActor;
   recovery: DeliveryReceiptRecoveryInput;
-  deliveryBranch: string | null;
+  /** The card's recorded delivery branch; the route refuses a card that records none (SUP-24233). */
+  deliveryBranch: string;
   projectRepo: { owner: string; repo: string };
+  /**
+   * Runs inside the receipt transaction, after the GitHub reads and before
+   * any write. It re-checks under the issue row lock what the caller checked
+   * before those reads, and throws to refuse the receipt (SUP-24233).
+   */
+  revalidate?: (tx: Db) => Promise<void>;
 }) {
   const { db, companyId, issueId, recovery, projectRepo } = input;
+  // Every refusal below is a typed 4xx: the request disagrees with the project
+  // or with the live PR. A plain Error here reached the error handler as a 500.
   if (
     recovery.owner.toLowerCase() !== projectRepo.owner.toLowerCase() ||
     recovery.repo.toLowerCase() !== projectRepo.repo.toLowerCase()
   ) {
-    throw new Error("PR repository does not match the project repository");
+    throw unprocessable("PR repository does not match the project repository", { code: "receipt_repository_mismatch" });
   }
   const existing = await db
     .select()
@@ -170,18 +180,32 @@ export async function recoverDeliveryReceipt(input: {
     .then((rows) => rows[0] ?? null);
   if (existing) {
     const same = existing.sourceIssueId === issueId && existing.provider === "github" && existing.owner.toLowerCase() === recovery.owner.toLowerCase() && existing.repo.toLowerCase() === recovery.repo.toLowerCase() && existing.pullRequestNumber === recovery.pullRequestNumber && existing.headSha === recovery.headSha && existing.recoveryReason === recovery.reason;
-    if (!same) throw new Error("idempotency key conflicts with an existing receipt");
+    if (!same) throw conflict("idempotency key conflicts with an existing receipt", { code: "receipt_idempotency_conflict" });
     return { receipt: existing, replayed: true };
   }
   const live = await readWithCandidates(db, companyId, recovery);
-  if (!live.ok) throw new Error(`GitHub PR read failed: HTTP ${live.status} ${live.message ?? ""}`.trim());
-  if (!live.open || live.draft) throw new Error("PR must be open and non-draft");
-  if (live.headRepoOwner?.toLowerCase() !== recovery.owner.toLowerCase() || live.headRepoName?.toLowerCase() !== recovery.repo.toLowerCase()) {
-    throw new Error("PR head repository does not match the requested repository");
+  if (!live.ok) {
+    // An upstream read failure is a 502, not an unexplained 500.
+    throw new HttpError(502, `GitHub PR read failed: HTTP ${live.status} ${live.message ?? ""}`.trim(), {
+      code: "receipt_pr_read_failed",
+      upstreamStatus: live.status,
+    });
   }
-  if (!live.branchName) throw new Error("PR head branch is unavailable");
-  if (live.headSha !== recovery.headSha) throw new Error("PR head does not match the requested receipt head");
-  if (input.deliveryBranch && live.branchName !== input.deliveryBranch) throw new Error("PR branch does not match the delivery branch");
+  if (!live.open || live.draft) throw conflict("PR must be open and non-draft", { code: "receipt_pr_not_open" });
+  if (live.headRepoOwner?.toLowerCase() !== recovery.owner.toLowerCase() || live.headRepoName?.toLowerCase() !== recovery.repo.toLowerCase()) {
+    throw conflict("PR head repository does not match the requested repository", { code: "receipt_head_repository_mismatch" });
+  }
+  if (!live.branchName) throw conflict("PR head branch is unavailable", { code: "receipt_head_branch_unavailable" });
+  if (live.headSha !== recovery.headSha) {
+    throw conflict("PR head does not match the requested receipt head", {
+      code: "receipt_head_mismatch",
+      requestedHeadSha: recovery.headSha,
+      liveHeadSha: live.headSha,
+    });
+  }
+  if (live.branchName !== input.deliveryBranch) {
+    throw conflict("PR branch does not match the delivery branch", { code: "receipt_delivery_branch_mismatch" });
+  }
   const now = new Date();
   const externalId = `${recovery.owner.toLowerCase()}/${recovery.repo.toLowerCase()}#pull/${recovery.pullRequestNumber}`;
   const externalObjectIdentity = buildRecoveredExternalObjectIdentity(recovery);
@@ -196,9 +220,10 @@ export async function recoverDeliveryReceipt(input: {
       .then((rows) => rows[0] ?? null);
     if (prior) {
       const same = prior.sourceIssueId === issueId && prior.owner.toLowerCase() === recovery.owner.toLowerCase() && prior.repo.toLowerCase() === recovery.repo.toLowerCase() && prior.pullRequestNumber === recovery.pullRequestNumber && prior.headSha === recovery.headSha && prior.recoveryReason === recovery.reason;
-      if (!same) throw new Error("idempotency key conflicts with an existing receipt");
+      if (!same) throw conflict("idempotency key conflicts with an existing receipt", { code: "receipt_idempotency_conflict" });
       return { receipt: prior, replayed: true };
     }
+    await input.revalidate?.(tx as unknown as Db);
     const [external] = await tx.insert(externalObjects).values({
       companyId,
       providerKey: "github",

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
+import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, durableApprovalHeadMismatches, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, reliedApprovalStageIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
 import { HttpError } from "../errors.js";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 
@@ -2025,7 +2025,9 @@ describe("issue execution policy transitions", () => {
       })!;
     }
 
-    function coderDoneOnNullState(policy: IssueExecutionPolicy, decidedStageIds?: string[]) {
+    const approvedHead = "b".repeat(40);
+
+    function coderDoneOnNullState(policy: IssueExecutionPolicy, decidedStageIds?: string[], decidedStagesHeadSha: string | null = approvedHead) {
       return applyIssueExecutionPolicyTransition({
         issue: {
           status: "in_progress",
@@ -2039,19 +2041,137 @@ describe("issue execution policy transitions", () => {
         requestedAssigneePatch: {},
         actor: { agentId: coderAgentId },
         commentBody: "Closing after the approved delivery",
-        ...(decidedStageIds ? { decidedStageIds } : {}),
+        ...(decidedStageIds ? { decidedStageIds, decidedStagesHeadSha } : {}),
       });
     }
 
-    it("leaves the requested done in place when every stage holds a current approval", () => {
+    it("closes on a completed projection of the policy's stages when every stage holds a current approval (SUP-24233)", () => {
       const policy = reviewPolicyReturningToCoder();
       const result = coderDoneOnNullState(policy, [policy.stages[0].id]);
 
       expect(result.patch.status).toBeUndefined();
       expect(result.patch.assigneeAgentId).toBeUndefined();
-      expect(result.patch.executionState).toBeUndefined();
+      expect(result.patch.executionState).toMatchObject({
+        status: "completed",
+        currentStageId: null,
+        currentParticipant: null,
+        completedStageIds: [policy.stages[0].id],
+        lastDecisionOutcome: "approved",
+      });
       expect(result.workflowControlledAssignment).toBeUndefined();
       expect(result.decision).toBeUndefined();
+    });
+
+    it("builds the completed projection from the policy's stages only, never an earlier projection id (SUP-24233)", () => {
+      const policy = twoStagePolicy();
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "changes_requested",
+            currentStageId: null,
+            currentStageIndex: null,
+            currentStageType: null,
+            currentParticipant: null,
+            returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+            reviewRequest: null,
+            completedStageIds: ["99999999-9999-4999-8999-999999999999"],
+            lastDecisionId: null,
+            lastDecisionOutcome: "changes_requested",
+          },
+        },
+        policy,
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        commentBody: "Closing after the approved delivery",
+        decidedStageIds: [policy.stages[1].id, policy.stages[0].id],
+        decidedStagesHeadSha: approvedHead,
+      });
+
+      expect(result.patch.executionState).toMatchObject({
+        status: "completed",
+        completedStageIds: policy.stages.map((stage) => stage.id),
+        lastDecisionOutcome: "approved",
+        returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+      });
+    });
+
+    it("closes without a completed projection when the approvals are bound to no single head (SUP-24233)", () => {
+      const policy = reviewPolicyReturningToCoder();
+      const result = coderDoneOnNullState(policy, [policy.stages[0].id], null);
+
+      expect(result.patch.status).toBeUndefined();
+      expect(result.patch.assigneeAgentId).toBeUndefined();
+      expect(result.patch.executionState).toBeUndefined();
+      expect(result.decision).toBeUndefined();
+    });
+
+    it("binds a stage's approval to a head only when its latest row names exactly that full 40-hex head (SUP-24233)", () => {
+      const row = (id: string, stageId: string, createdAt: string, deliveredHeadSha: string | null) =>
+        ({ id, stageId, createdAt: new Date(createdAt), deliveredHeadSha });
+      const headA = "a".repeat(40);
+      const headB = "b".repeat(40);
+
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", headA.toUpperCase())], ["s1", "s2"], headA)).toEqual([]);
+      // The latest row of a stage decides its head, not an older approval.
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s1", "2026-11-12T19:30:00Z", headB)], ["s1"], headB)).toEqual([]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headB), row("d-2", "s1", "2026-11-12T19:30:00Z", headA)], ["s1"], headB))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: headA }]);
+      // Another head, no head (a legacy row), no row, and an abbreviated head are all unbound.
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA), row("d-2", "s2", "2026-11-12T19:01:00Z", headB)], ["s1", "s2"], headA))
+        .toEqual([{ stageId: "s2", deliveredHeadSha: headB }]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", null)], ["s1"], headA))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: null }]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA)], ["s1", "s2"], headA))
+        .toEqual([{ stageId: "s2", deliveredHeadSha: null }]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA.slice(0, 12))], ["s1"], headA))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: headA.slice(0, 12) }]);
+      // An abbreviated or missing head being closed matches no row, not even an equal abbreviation.
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA.slice(0, 12))], ["s1"], headA.slice(0, 12)))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: headA.slice(0, 12) }]);
+      expect(durableApprovalHeadMismatches([row("d-1", "s1", "2026-11-12T19:00:00Z", headA)], ["s1"], null))
+        .toEqual([{ stageId: "s1", deliveredHeadSha: headA }]);
+    });
+
+    it("lists every stage a decision-less close rests on, including one whose latest row records no head (SUP-24233)", () => {
+      const head = "a".repeat(40);
+      const [s1, s2, s3, s4] = [1, 2, 3, 4].map((n) => `0000000${n}-0000-4000-8000-000000000000`);
+      const row = (id: string, stageId: string, createdAt: string, outcome: string, deliveredHeadSha: string | null) =>
+        ({ id, stageId, createdAt: new Date(createdAt), outcome, deliveredHeadSha });
+      const policy = { stages: [{ id: s1 }, { id: s2 }, { id: s3 }, { id: s4 }] };
+      const decisions = [
+        // s1: approved with a head -> counted.
+        row("d-1", s1, "2026-11-12T19:00:00Z", "approved", head),
+        // s2: completed in the state, latest row names a head -> counted even when not approved.
+        row("d-2", s2, "2026-11-12T19:00:00Z", "changes_requested", head),
+        // s3: approved but its latest row records no head -> counted (the head check refuses it).
+        row("d-3", s3, "2026-11-12T19:00:00Z", "approved", head),
+        row("d-4", s3, "2026-11-12T19:30:00Z", "approved", null),
+        // s4: approved with a head, but skipped -> not counted.
+        row("d-5", s4, "2026-11-12T19:00:00Z", "approved", head),
+        // a row for a stage outside the policy is ignored.
+        row("d-6", "99999999-9999-4999-8999-999999999999", "2026-11-12T19:00:00Z", "approved", head),
+      ];
+      const pendingState = {
+        status: "pending",
+        currentStageId: s3,
+        currentStageIndex: 2,
+        currentStageType: "review",
+        currentParticipant: null,
+        returnAssignee: null,
+        reviewRequest: null,
+        completedStageIds: [s2],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      };
+
+      expect(reliedApprovalStageIds({ policy, states: [pendingState, null], decisions, skippedStageIds: [s4] }))
+        .toEqual([s1, s2, s3]);
+      expect(reliedApprovalStageIds({ policy: null, states: [], decisions })).toEqual([]);
     });
 
     it("still arms the stage when no durable approval exists", () => {

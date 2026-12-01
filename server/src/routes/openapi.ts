@@ -4536,6 +4536,17 @@ registry.registerPath({
         .describe(
           "Sanctioned no-deliverable-head waiver for a transition to `done`. `disposition` must be one of `upstream-equivalent-fix-no-deliverable-head`, `child-delivery-parent-close`, `merged-elsewhere`, `control-plane-operation-no-deliverable`, or `decision-only-no-repository-deliverable` (any other value is refused, 409 `done_transition_missing_delivery`). The decision-only disposition requires `Closed at Tier 0 (decision-only): <reason>` in the close comment. A no-deliverable-head override does not clear a review-ladder refusal.",
         ),
+      durableApprovalCloseOverride: z
+        .object({
+          reason: z.string().trim().min(10).max(2000),
+          issueId: z.string().uuid(),
+          headSha: z.string().regex(/^[0-9a-f]{40}$/).nullable(),
+        })
+        .strict()
+        .optional()
+        .describe(
+          "Board-only override for a `done` that rests on recorded approvals (a `done` that records no decision of its own, or a final-stage approval that rests on other stages' approvals) on a card with any execution decision row that records a delivery: a delivery branch, a recorded delivery identity (`executionState.delivery`, also when the workspace pointer is cleared), a `pull_request` work product or a delivery receipt. A card with no delivery record of any kind closes as before. Such a close is otherwise refused unless the delivered head is proven (the live head of the card's recorded delivery branch, or, when the card records no branch or the branch is gone, the one head its consumed delivery receipts for its recorded merged pull request name in the database; a `ready`, `claimed` or `invalidated` receipt does not count) and the latest decision row of every stage it rests on records exactly that full 40-hex head (409 `durable_approval_head_unproven` with `reason` `no_recorded_delivery_branch`, `delivery_head_unreadable` or `recorded_merge_heads_conflict`, or 409 `durable_approval_head_mismatch`). With a written `reason` (10 to 2000 characters, else 400), the card's own `issueId`, and the `headSha` the close was refused on (the refusal's `closingHeadSha`, or null when no head is proven), the board closes without that proof; the close records `issue.durable_approval_close_override` with the reason, the head and the waived refusal. The override is single use and explicit: another card, a closed card, or a request the head rule does not refuse gets 409 `durable_approval_close_override_not_applicable`; another head gets 409 `durable_approval_close_override_head_mismatch`; a reason already recorded on an earlier override in the company gets 409 `durable_approval_close_override_consumed`; a head that moves before the locked write gets 409 `durable_approval_close_conflict`. Any other actor gets 403 `durable_approval_close_override_board_only`. It waives only the head proof, not other close checks.",
+        ),
       deliveryIdentity: z
         .object({
           repo: z
@@ -4705,6 +4716,8 @@ registry.registerPath({
   path: "/api/issues/{id}/stalled-review-decision",
   tags: ["issues"],
   summary: "Resolve a stalled issue review",
+  description:
+    "Board-only. An `approve` that the acting user cannot record as the pending stage's decision closes the card directly with no decision of its own. On a card with any execution decision row that records a delivery, that close follows the durable-approval head rule of `PATCH /api/issues/{id}`: it is refused with 409 `durable_approval_head_unproven` or `durable_approval_head_mismatch` unless every recorded approval it rests on names the proven delivered head, and with 409 `durable_approval_close_conflict` when that changes before the locked write. This route has no override.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(stalledReviewDecisionSchema),
@@ -8589,7 +8602,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Recover an existing GitHub pull request delivery receipt",
   description:
-    "Board-only recovery for an approved, terminal-ladder issue (including done, but not cancelled) with an existing open, non-draft GitHub pull request. The request is bound to the exact repository, delivery branch, pull request number, and head SHA, and is idempotent by idempotencyKey. A receipt is optional only when the current decision has a certified final-delivery PR binding; without that binding, publication requires a board receipt. An existing receipt for the PR must match the published head. This endpoint creates a receipt only; it never writes a GitHub status.",
+    "Board-only recovery for an approved, terminal-ladder issue (including done, but not cancelled) with an existing open, non-draft GitHub pull request. The request is bound to the exact repository, delivery branch, pull request number, and head SHA, and is idempotent by idempotencyKey. The head SHA must be the head every stage approval was made on: when the latest decision row of a completed stage does not record exactly that full 40-hex head (another head, an abbreviated head, or no head), the request is refused with 409 approval_head_mismatch before any GitHub read. A card that records no delivery branch (for example after workspace cleanup cleared its execution-workspace pointer) is refused with 409 receipt_delivery_head_unproven (reason no_recorded_delivery_branch) before any GitHub read; the branch and its live head are re-read under the issue row lock, and a cleared or changed branch, or a head that moved or cannot be read, refuses the same way (reason no_recorded_delivery_branch, delivery_branch_changed, delivery_head_changed or delivery_head_unreadable). A receipt is optional only when the current decision has a certified final-delivery PR binding; without that binding, publication requires a board receipt. An existing receipt for the PR must match the published head. A repository that is not the project repository returns 422; a pull request that disagrees with the request (not open, other head repository, branch or head, or a reused idempotency key) returns a typed 409; a failed GitHub pull request read returns 502 receipt_pr_read_failed. This endpoint creates a receipt only; it never writes a GitHub status.",
   request: {
     params: z.object({ id: z.string() }),
     body: jsonBody(z.object({
@@ -8609,6 +8622,8 @@ registry.registerPath({
     403: r.forbidden,
     404: r.notFound,
     409: r.conflict,
+    422: r.unprocessable,
+    502: r.serverError,
   },
 });
 

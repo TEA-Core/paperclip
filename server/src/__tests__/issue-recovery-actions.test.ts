@@ -61,7 +61,9 @@ vi.mock("../services/github-fetch.js", async (importOriginal) => {
     ghFetch: (url: string, init?: RequestInit) =>
       tier2GuardMock.enabled && typeof url === "string" && /\/commits\//.test(url)
         ? Promise.resolve({ ok: true, status: 200, json: async () => ({ sha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" }) } as unknown as Response)
-        : actual.ghFetch(url, init),
+        : tier2GuardMock.enabled && typeof url === "string" && /\/git\/ref\/heads\//.test(url)
+          ? Promise.resolve(new Response(JSON.stringify({ object: { sha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" } }), { status: 200 }))
+          : actual.ghFetch(url, init),
   };
 });
 // Gate on the same flag via the secrets service (the credential module stays
@@ -4127,13 +4129,53 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       outcome: "approved",
       body: "Approved earlier; the run failed after approval.",
       createdAt: new Date(),
+      deliveredHeadSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19",
     });
+    // SUP-24233: the card has review history, so it records the delivery
+    // branch whose live head the approval was made on.
+    const deliveryProjectId = randomUUID();
+    const deliveryWorkspaceId = randomUUID();
+    const deliveryNow = new Date();
+    await db.insert(projects).values({
+      id: deliveryProjectId,
+      companyId,
+      name: "Delivery Fixture Project",
+      status: "active",
+      createdAt: deliveryNow,
+      updatedAt: deliveryNow,
+    });
+    await db.insert(executionWorkspaces).values({
+      id: deliveryWorkspaceId,
+      companyId,
+      projectId: deliveryProjectId,
+      projectWorkspaceId: null,
+      sourceIssueId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "delivery-fixture-ws",
+      status: "active",
+      cwd: "/tmp/test",
+      repoUrl: "https://github.com/TEA-Core/paperclip",
+      baseRef: "fold/tea-patches-v2026.722.0",
+      branchName: "delivery-fixture-ws",
+      providerType: "git_worktree",
+      providerRef: "/tmp/test",
+      lastUsedAt: deliveryNow,
+      openedAt: deliveryNow,
+      createdAt: deliveryNow,
+      updatedAt: deliveryNow,
+    });
+    await db
+      .update(issues)
+      .set({ projectId: deliveryProjectId, executionWorkspaceId: deliveryWorkspaceId })
+      .where(eq(issues.id, sourceIssueId));
     const executionStageWakeupEnqueue = vi.fn(async () => ({ id: randomUUID() } as never));
     const app = createApp(
       { type: "board", source: "local_implicit", userId: "board-user" },
       { executionStageWakeupEnqueue },
     );
 
+    tier2GuardMock.enabled = true;
     const resolved = await request(app)
       .post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`)
       .send({
@@ -4148,9 +4190,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
           disposition: "upstream-equivalent-fix-no-deliverable-head",
           reason: "Operator-confirmed completion with no deliverable head.",
         },
-      })
-      .expect(200);
+      });
+    tier2GuardMock.enabled = false;
 
+    expect(resolved.status, JSON.stringify(resolved.body)).toBe(200);
     expect(resolved.body.issue).toMatchObject({ id: sourceIssueId, status: "done" });
     expect(executionStageWakeupEnqueue).not.toHaveBeenCalled();
   });

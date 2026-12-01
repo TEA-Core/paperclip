@@ -1162,6 +1162,25 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       return { companyId, agentId, reviewerAgentId, issueId, identifier };
     }
 
+    // SUP-24233: a durable approval binds to the delivery head it approved, and
+    // the card's delivery branch is read for that head at close. These fixtures
+    // record that head on every approval and serve it as the branch head.
+    const APPROVED_HEAD = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+
+    function deliveryBranchRefAnswer(url: string): Response | null {
+      return url.includes("/git/ref/heads/")
+        ? new Response(JSON.stringify({ object: { sha: APPROVED_HEAD } }), { status: 200 })
+        : null;
+    }
+
+    /** Answer the delivery-branch ref read with the approved head; every other GitHub read is 404. */
+    function serveApprovedDeliveryHead() {
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) =>
+        deliveryBranchRefAnswer(url) ?? new Response(JSON.stringify({}), { status: 404 }));
+    }
+
     async function recordApprovedDecision(
       companyId: string,
       issueId: string,
@@ -1178,6 +1197,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         actorUserId: null,
         outcome: "approved",
         body: `stage ${stageId} approved`,
+        deliveredHeadSha: APPROVED_HEAD,
       });
     }
 
@@ -1222,6 +1242,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       // Leg 2 — the ONLY change is a durable approved row for the re-armed rung.
       // The refusal now moves on to the next unsatisfied rung (stage3): the row,
       // not the projection, is what opens the re-armed gate.
+      serveApprovedDeliveryHead();
       await recordApprovedDecision(companyId, issueId, agentId, stage2Id, "review");
       const advanced = await request(app)
         .patch(`/api/issues/${identifier}`)
@@ -1240,6 +1261,8 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
       mockResolveSecretValue.mockResolvedValue("test-token");
       mockGhFetch.mockImplementation(async (url: string) => {
+        const ref = deliveryBranchRefAnswer(url);
+        if (ref) return ref;
         if (url.includes("/compare/")) {
           return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
         }
@@ -1308,6 +1331,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       // Leg 3 — the durable decision row is the ONLY change. The refusal now
       // advances to the terminal rung (stage3), proving the re-armed gate opened
       // only once the row existed.
+      serveApprovedDeliveryHead();
       await recordApprovedDecision(companyId, issueId, reviewerAgentId, stage2Id, "review");
       const advanced = await request(app)
         .patch(`/api/issues/${identifier}`)
@@ -3437,6 +3461,9 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           lastDecisionOutcome: null,
         },
       }).where(eq(issues.id, seeded.issueId));
+      // SUP-24233: the card has review history, so its board close rests on
+      // approvals made on the live head of its recorded delivery branch.
+      const deliveredHeadSha = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
       for (const stage of policy.stages) {
         await db.insert(issueExecutionDecisions).values({
           companyId: seeded.companyId,
@@ -3447,8 +3474,15 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           actorUserId: null,
           outcome: "approved",
           body: `stage ${stage.id} approved`,
+          deliveredHeadSha,
         });
       }
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) =>
+        url.includes("/git/ref/heads/")
+          ? new Response(JSON.stringify({ object: { sha: deliveredHeadSha } }), { status: 200 })
+          : new Response(JSON.stringify({}), { status: 404 }));
       currentActor = localBoard();
 
       const res = await request(app)

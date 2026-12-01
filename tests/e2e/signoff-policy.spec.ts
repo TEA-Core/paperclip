@@ -16,7 +16,8 @@ import {
  *   2. Create an issue with a two-stage execution policy (review → approval)
  *   3. Executor marks done → issue routes to reviewer (in_review)
  *   4. Reviewer approves → issue routes to approver
- *   5. Approver approves → execution completes, issue marked done
+ *   5. Approver approves → refused (409 durable_approval_head_unproven): the
+ *      card records a merged delivery but no delivered head the approvals name
  *   6. Verify "changes requested" flow returns to executor
  *
  * Requires local_trusted deployment mode (set in playwright.config.ts webServer env).
@@ -498,7 +499,7 @@ test.describe("Signoff execution policy", () => {
     await rm(ctx.projectCwd, { recursive: true, force: true });
   });
 
-  test("happy path: executor → review → approval → done", async ({ page }) => {
+  test("signoff ladder: executor → review → approval; final close refused without a proven head", async ({ page }) => {
     const issue = await createIssueWithPolicy(ctx, "Signoff happy path");
     const issueId = issue.id;
 
@@ -548,18 +549,28 @@ test.describe("Signoff execution policy", () => {
     await page.reload();
     await expect(page.locator("text=Approval pending")).toBeVisible({ timeout: 10_000 });
 
-    // Step 5: Approver approves → should complete
+    // Step 5: the approver's final approval completes the ladder on the
+    // reviewer's recorded approval. The card records a delivery (its merged
+    // pull request), so that close must name a delivered head proven from the
+    // card's records. It records no delivery branch and no consumed delivery
+    // receipt, so no head is proven and the close is refused with the card
+    // left as it was. Only a board close with durableApprovalCloseOverride
+    // gets past it (covered by the server route suites).
     const step5Res = await agentPatch(
       ctx.boardRequest, ctx.approver, issueId,
       { status: "done", comment: `Approved. Ship it.\n\n${TIER2_CLOSE_LINE}` },
     );
-    expect(step5Res.ok()).toBe(true);
-    const step5Issue = await step5Res.json();
-
-    expect(step5Issue.status).toBe("done");
-    expect(step5Issue.executionState.status).toBe("completed");
-    expect(step5Issue.executionState.completedStageIds).toHaveLength(2);
-    expect(step5Issue.executionState.lastDecisionOutcome).toBe("approved");
+    expect(step5Res.status()).toBe(409);
+    expect((await step5Res.json()).details).toMatchObject({
+      code: "durable_approval_head_unproven",
+      reason: "no_recorded_delivery_branch",
+    });
+    const refusedIssue = await (await ctx.boardRequest.get(`${BASE_URL}/api/issues/${issueId}`)).json();
+    expect(refusedIssue.status).toBe("in_review");
+    expect(refusedIssue.assigneeAgentId).toBe(ctx.approver.agentId);
+    expect(refusedIssue.executionState.status).toBe("pending");
+    expect(refusedIssue.executionState.currentStageType).toBe("approval");
+    expect(refusedIssue.executionState.completedStageIds).toHaveLength(1);
   });
 
   test("changes requested: reviewer bounces back to executor", async () => {
