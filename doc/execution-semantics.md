@@ -480,6 +480,13 @@ that names the blocker, and an execution state that is still `pending` with a
 only make it exit as a no-op. A descriptor with no pending stage, or a pending
 stage with no descriptor, is not this park and still heals.
 
+The zero-blocker heal also does not wake a self-owned descriptor park: a
+`blocked` card with no blocker edge and a usable `unblockDescriptor` whose
+explicit agent owner (`{ agentId }`) is the card's current assignee. The
+assignee parked the card on itself on purpose, so a wake would re-dispatch it
+into the same park. A descriptor owned by a user, the board, or another agent
+still heals.
+
 If a parent is truly waiting on a child, model that with blockers. Do not rely on the parent/child relationship alone.
 
 ### Child→Parent Reporting
