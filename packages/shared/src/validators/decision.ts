@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ISSUE_STATUSES } from "../constants.js";
+import { nulFreeTextSchema } from "./text.js";
 
 export const decisionEffectStalenessSchema = z.enum(["strict", "lenient"]);
 export const decisionOptionStyleSchema = z.enum(["default", "primary", "destructive"]);
@@ -12,7 +13,7 @@ const decisionEffectBaseShape = {
 export const commentOnIssueDecisionEffectSchema = z.object({
   type: z.literal("comment_on_issue"),
   ...decisionEffectBaseShape,
-  bodyMarkdown: z.string().trim().min(1).max(20_000),
+  bodyMarkdown: nulFreeTextSchema.trim().min(1).max(20_000),
 });
 
 export const createIssueDecisionEffectSchema = z.object({
@@ -34,7 +35,7 @@ export const updateIssueStatusDecisionEffectSchema = z.object({
   type: z.literal("update_issue_status"),
   ...decisionEffectBaseShape,
   status: z.enum(ISSUE_STATUSES),
-  comment: z.string().trim().min(1).max(20_000).nullable().optional(),
+  comment: nulFreeTextSchema.trim().min(1).max(20_000).nullable().optional(),
 });
 
 export const assignIssueDecisionEffectSchema = z.object({
@@ -42,14 +43,14 @@ export const assignIssueDecisionEffectSchema = z.object({
   ...decisionEffectBaseShape,
   assigneeAgentId: z.string().guid().nullable().optional(),
   assigneeUserId: z.string().trim().min(1).nullable().optional(),
-  comment: z.string().trim().min(1).max(20_000).nullable().optional(),
+  comment: nulFreeTextSchema.trim().min(1).max(20_000).nullable().optional(),
 });
 
 export const cancelIssueTreeDecisionEffectSchema = z.object({
   type: z.literal("cancel_issue_tree"),
   targetIssueId: z.string().guid(),
   staleness: z.literal("strict"),
-  reasonComment: z.string().trim().min(1).max(20_000),
+  reasonComment: nulFreeTextSchema.trim().min(1).max(20_000),
 });
 
 export const resolveBlockerDecisionEffectSchema = z.object({

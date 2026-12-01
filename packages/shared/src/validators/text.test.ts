@@ -4,6 +4,12 @@ import {
   createDocumentAnnotationCommentSchema,
   createDocumentAnnotationThreadSchema,
 } from "./document-annotation.js";
+import {
+  assignIssueDecisionEffectSchema,
+  cancelIssueTreeDecisionEffectSchema,
+  commentOnIssueDecisionEffectSchema,
+  updateIssueStatusDecisionEffectSchema,
+} from "./decision.js";
 import { addIssueCommentSchema, updateIssueSchema } from "./issue.js";
 import { NUL_BYTE_REJECTION_MESSAGE, commentBodyTextSchema, nulFreeTextSchema } from "./text.js";
 
@@ -26,6 +32,23 @@ describe("comment body NUL byte rejection", () => {
     for (const result of results) {
       expect(messages(result)).toContain(NUL_BYTE_REJECTION_MESSAGE);
     }
+  });
+
+  it("rejects a NUL byte on every decision-effect comment field", () => {
+    const id = "00000000-0000-4000-8000-000000000001";
+    const base = { targetIssueId: id, staleness: "strict" as const };
+    const results = [
+      commentOnIssueDecisionEffectSchema.safeParse({ type: "comment_on_issue", ...base, bodyMarkdown: withNul }),
+      updateIssueStatusDecisionEffectSchema.safeParse({ type: "update_issue_status", ...base, status: "done", comment: withNul }),
+      assignIssueDecisionEffectSchema.safeParse({ type: "assign_issue", ...base, comment: withNul }),
+      cancelIssueTreeDecisionEffectSchema.safeParse({ type: "cancel_issue_tree", ...base, reasonComment: withNul }),
+    ];
+    for (const result of results) {
+      expect(messages(result)).toContain(NUL_BYTE_REJECTION_MESSAGE);
+    }
+    expect(
+      assignIssueDecisionEffectSchema.parse({ type: "assign_issue", ...base, comment: "  ok  " }).comment,
+    ).toBe("ok");
   });
 
   it("does not alter other characters in an accepted body", () => {
