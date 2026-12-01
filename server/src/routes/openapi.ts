@@ -4645,7 +4645,7 @@ registry.registerPath({
   path: "/api/issues/{id}/review-entry-blockers",
   tags: ["issues"],
   summary: "Inspect company-scoped first-review entry blockers",
-  description: "Board-operator diagnostic for an active isolated-worktree binding; viewer sessions and read-only board keys are refused. Returns this company's blockers only: source table, row id, recorded path (or null), review_entry_* code and reason. Admission checks concrete managed-tree writers across companies without exposing foreign identities; valid broad ancestors at or above the managed projects root are company-scoped. Missing paths resolve symlink targets before dot-dot segments; uncertainty reaching the managed root refuses even when the link is outside it. This read performs no Git command/provider proof, locks or mutation and grants no admission token.",
+  description: "Board-operator diagnostic for an active card-owned Git worktree binding (isolated, or the shared_workspace row that ownWorktreeDocument admits); viewer sessions and read-only board keys are refused. Returns this company's blockers only: source table, row id, recorded path (or null), review_entry_* code and reason. Admission checks concrete managed-tree writers across companies without exposing foreign identities; valid broad ancestors at or above the managed projects root are company-scoped. Missing paths resolve symlink targets before dot-dot segments; uncertainty reaching the managed root refuses even when the link is outside it. This read performs no Git command/provider proof, locks or mutation and grants no admission token.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });

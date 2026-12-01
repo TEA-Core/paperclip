@@ -606,7 +606,8 @@ uses the existing review workflow. Final closure still needs fresh, lawful Tier
 evidence and all existing landing checks; an entry receipt is not that evidence.
 
 `GET /api/issues/{id}/review-entry-blockers` is a board-operator diagnostic for an
-active isolated-worktree binding. Local/instance operators and active non-viewer
+active card-owned Git worktree binding (isolated, or the `shared_workspace` row
+`ownWorktreeDocument` admits). Local/instance operators and active non-viewer
 company board members may read it; viewer sessions and read-only board keys may
 not. It lists this company's blockers using admission's liveness and physical-path
 predicates: source table, row id, recorded path (null for an issue/workspace claim),
