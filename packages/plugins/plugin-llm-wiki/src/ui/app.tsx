@@ -3346,7 +3346,15 @@ function PageDetail({ context, path, spaceSlug }: { context: { companyId: string
     );
   }
   if (content.error) return <div style={{ padding: isMobile ? 16 : 28 }}><Callout tone="danger">Failed to read {path}: {content.error.message}</Callout></div>;
-  if (!content.data) return <div style={{ padding: isMobile ? 16 : 28, color: tokens.muted, fontSize: 13 }}>No content for {path}.</div>;
+  if (!content.data) {
+    return (
+      <div style={{ padding: isMobile ? 16 : 28 }}>
+        <Callout tone="warn">
+          <Mono>{path}</Mono> is indexed but no longer exists in the configured wiki folder. Refresh the wiki to update the index.
+        </Callout>
+      </div>
+    );
+  }
   const { contents, title, sourceRefs, updatedAt, hash } = content.data;
   const visibleFrontmatter = parsedMarkdown.frontmatter.filter((property) => property.key.toLowerCase() !== "title");
   const displayTitle = (BASELINE_FILES as readonly string[]).includes(path) ? basename(path) : title ?? basename(path);

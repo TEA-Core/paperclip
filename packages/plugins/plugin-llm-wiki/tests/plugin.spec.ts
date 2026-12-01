@@ -4378,11 +4378,18 @@ Duplicate headings receive stable suffixes.
       harness.executeTool("wiki_read_page", { companyId: COMPANY_ID, wikiId: "default", path: "wiki/gone.md" }),
     ).resolves.toMatchObject({ error: "Wiki page not found: wiki/gone.md", data: { found: false } });
 
+    await expect(
+      harness.getData("page-content", { companyId: COMPANY_ID, wikiId: "default", path: "wiki/gone.md" }),
+    ).resolves.toBeNull();
+
     harness.ctx.localFolders.readText = async () => {
       throw new Error("Local folder relative paths must stay inside the configured root");
     };
     await expect(
       harness.executeTool("wiki_read_source", { companyId: COMPANY_ID, wikiId: "default", rawPath: "raw/bad.md" }),
+    ).rejects.toThrow("must stay inside");
+    await expect(
+      harness.getData("page-content", { companyId: COMPANY_ID, wikiId: "default", path: "wiki/bad.md" }),
     ).rejects.toThrow("must stay inside");
   });
 
