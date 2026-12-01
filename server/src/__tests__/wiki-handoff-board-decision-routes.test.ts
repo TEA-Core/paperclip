@@ -530,28 +530,25 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
     });
   });
 
-  it("closes an agent reviewer's final-stage done on the canonical Maintainer", async () => {
-    const { company, maintainer, reviewer } = await seedWikiCompany();
-    const card = await seedInReviewHandoff({
-      companyId: company.id,
-      reviewerId: reviewer.id,
-      assigneeAgentId: reviewer.id,
-      returnAssigneeAgentId: maintainer.id,
-    });
+  async function reviewerDone(input: {
+    companyId: string;
+    reviewerId: string;
+    cardId: string;
+    extra?: Record<string, unknown>;
+  }) {
     // A wiki report has no repository deliverable.
-    await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, card.id));
+    await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, input.cardId));
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({
       id: runId,
-      companyId: company.id,
-      agentId: reviewer.id,
+      companyId: input.companyId,
+      agentId: input.reviewerId,
       status: "running",
       startedAt: new Date(Date.now() - 60_000),
-      contextSnapshot: { issueId: card.id },
+      contextSnapshot: { issueId: input.cardId },
     });
-
-    const res = await request(createApp(agentActor(reviewer.id, company.id, runId)))
-      .patch(`/api/issues/${card.id}`)
+    return request(createApp(agentActor(input.reviewerId, input.companyId, runId)))
+      .patch(`/api/issues/${input.cardId}`)
       .set("X-Paperclip-Run-Id", runId)
       .send({
         status: "done",
@@ -561,7 +558,20 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
           probeEvidence:
             `record-only probe \`curl -sf https://wiki.example/weekly\` target https://wiki.example/weekly observed ${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")} result: pass exit 0 report page renders`,
         },
+        ...input.extra,
       });
+  }
+
+  it("closes an agent reviewer's final-stage done on the canonical Maintainer", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: maintainer.id,
+    });
+
+    const res = await reviewerDone({ companyId: company.id, reviewerId: reviewer.id, cardId: card.id });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const after = await readBack(card.id);
@@ -569,6 +579,85 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
     expect(after.executionState).toMatchObject({ status: "completed", completedStageIds: [STAGE_ID] });
     await expect(decisionCount(card.id)).resolves.toBe(1);
     expect(wakeups).toEqual([]);
+  });
+
+  it("closes an agent reviewer's final-stage done with no return-to on the canonical Maintainer", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: null,
+    });
+
+    const res = await reviewerDone({ companyId: company.id, reviewerId: reviewer.id, cardId: card.id });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const after = await readBack(card.id);
+    expect(after).toMatchObject({ status: "done", assigneeAgentId: maintainer.id, assigneeUserId: null });
+    expect(after.executionState).toMatchObject({ status: "completed", completedStageIds: [STAGE_ID] });
+    await expect(decisionCount(card.id)).resolves.toBe(1);
+  });
+
+  it("still refuses an agent reviewer's final-stage done when no live canonical Maintainer resolves", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, maintainer.id));
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: null,
+    });
+
+    const res = await reviewerDone({ companyId: company.id, reviewerId: reviewer.id, cardId: card.id });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ subGuard: "wiki_handoff" });
+    const after = await readBack(card.id);
+    expect(after).toMatchObject({ status: "in_review", assigneeAgentId: reviewer.id, assigneeUserId: null });
+    expect(after.executionState).toMatchObject({ status: "pending", currentStageId: STAGE_ID });
+    await expect(decisionCount(card.id)).resolves.toBe(0);
+  });
+
+  it("does not reroute an agent reviewer's final-stage done that names an explicit assignee", async () => {
+    const { company, maintainer, reviewer, intruder } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: maintainer.id,
+    });
+
+    const res = await reviewerDone({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      cardId: card.id,
+      extra: { assigneeAgentId: intruder.id },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ subGuard: "wiki_handoff", reason: "wiki_handoff_non_canonical_assignee" });
+    const after = await readBack(card.id);
+    expect(after).toMatchObject({ status: "in_review", assigneeAgentId: reviewer.id, assigneeUserId: null });
+    await expect(decisionCount(card.id)).resolves.toBe(0);
+  });
+
+  it("leaves a non-Wiki card's agent reviewer done on its reviewer", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: maintainer.id,
+      title: "Weekly report — plain card",
+    });
+
+    const res = await reviewerDone({ companyId: company.id, reviewerId: reviewer.id, cardId: card.id });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const after = await readBack(card.id);
+    expect(after).toMatchObject({ status: "done", assigneeAgentId: reviewer.id, assigneeUserId: null });
+    await expect(decisionCount(card.id)).resolves.toBe(1);
   });
 
   it("leaves a non-Wiki user-assigned card with no return-to queued unassigned", async () => {
