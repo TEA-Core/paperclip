@@ -1631,6 +1631,182 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       expect(await statusOf(fixture.issueId)).toBe("in_progress");
       expect(await activityCount(fixture.issueId, "issue.review_entry_accepted")).toBe(1);
     });
+
+    describe("own Git worktree document deliverable (SUP-25922)", () => {
+      // A record_only card whose deliverable is its own issue document, running
+      // in its own isolated git worktree, entered under an independent entry ruling.
+      async function documentFixture(
+        options: Parameters<typeof seed>[0] & { entryRulingAuthor?: "own agent" | "independent agent" } = {},
+      ) {
+        const fixture = await seed(options);
+        const policy = {
+          mode: "normal", commentRequired: true, stages: [{
+            id: randomUUID(), type: "review", participants: [{
+              type: "agent", agentId: fixture.rulerAgentId, userId: null,
+            }],
+          }],
+        };
+        await db.update(issues).set({
+          executionPolicy: policy, executionRunId: fixture.actor.runId, checkoutRunId: fixture.actor.runId,
+        }).where(eq(issues.id, fixture.issueId));
+        await db.update(heartbeatRuns).set({ contextSnapshot: {
+          issueId: fixture.issueId, executionWorkspaceId: fixture.executionWorkspaceId,
+        } }).where(eq(heartbeatRuns.id, fixture.actor.runId!));
+        const documentId = await insertRuling({
+          companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.closerAgentId, key: "ruling",
+          body: "Ruling: the architecture decision recorded here is the whole deliverable; no repository change.",
+        });
+        const entryRulingId = await insertRuling({
+          companyId: fixture.companyId, issueId: fixture.issueId,
+          authorAgentId: options.entryRulingAuthor === "own agent" ? fixture.closerAgentId : fixture.rulerAgentId,
+        });
+        const [revision] = await db.select().from(documentRevisions).where(eq(documentRevisions.documentId, documentId));
+        const [entryRuling] = await db.select().from(documentRevisions).where(eq(documentRevisions.documentId, entryRulingId));
+        const [issue] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+        return { ...fixture, revision: revision!, entryRuling: entryRuling!, policy, body: {
+          status: "done", comment: "Submit the recorded ruling for independent review.",
+          reviewEntryPrecondition: {
+            kind: "noRepositoryDelivery", expectedStatusVersion: issue!.statusVersion,
+            expectedExecutionWorkspaceId: fixture.executionWorkspaceId,
+            expectedExecutionPolicy: issue!.executionPolicy, expectedExecutionState: issue!.executionState,
+            entryRulingRevisionId: entryRuling!.id,
+            artifact: { documentKey: "ruling", revisionId: revision!.id },
+          } as Record<string, unknown>,
+        } as Record<string, unknown> & { reviewEntryPrecondition: Record<string, unknown> } };
+      }
+
+      async function refused(fixture: Awaited<ReturnType<typeof documentFixture>>, status: number, code?: string) {
+        const response = await request(app).patch(`/api/issues/${fixture.identifier}`).send(fixture.body);
+        expect(response.status, JSON.stringify(response.body)).toBe(status);
+        if (code) expect(response.body.code).toBe(code);
+        expect(await statusOf(fixture.issueId)).toBe("in_progress");
+        await noAcceptedEntry(fixture.issueId);
+        return response;
+      }
+
+      it("admits its own document under an independent agent's entry ruling and records the server-measured base and head", async () => {
+        const fixture = await documentFixture();
+        const response = await request(app).patch(`/api/issues/${fixture.identifier}`).send(fixture.body);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+        expect(response.body).toMatchObject({
+          status: "in_review", assigneeAgentId: fixture.rulerAgentId, completedAt: null,
+          executionState: { status: "pending", currentStageId: fixture.policy.stages[0]!.id, currentStageIndex: 0,
+            completedStageIds: [], skippedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null },
+        });
+        const baseSha = git(currentOrigin, "rev-parse", "main");
+        const headSha = git(fixture.worktree, "rev-parse", "HEAD");
+        const [receipt] = await db.select().from(issueReviewEntryReceipts)
+          .where(eq(issueReviewEntryReceipts.issueId, fixture.issueId));
+        expect(receipt).toMatchObject({
+          id: response.body.reviewEntryReceiptId, rulingRevisionId: fixture.entryRuling.id, artifactRevisionId: fixture.revision.id,
+          evidence: {
+            kind: "noRepositoryDelivery", ruling: { revisionId: fixture.entryRuling.id }, baseSha, headSha, noLandingDebt: true,
+            artifact: { documentKey: "ruling", revisionId: fixture.revision.id },
+            workspaceOwnership: { kind: "isolated_card_run", sourceIssueId: fixture.issueId, runId: fixture.actor.runId },
+            snapshot: { ok: true, headSha, worktreePath: await fs.realpath(fixture.worktree) },
+          },
+        });
+        expect(await activityRows(fixture.issueId, "issue.review_entry_accepted")).toEqual([{ details: {
+          receiptId: response.body.reviewEntryReceiptId, stageId: fixture.policy.stages[0]!.id,
+          kind: "noRepositoryDelivery", baseSha, headSha,
+        } }]);
+        expect((await db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId)))
+          .map((comment) => comment.body)).toEqual([fixture.body.comment]);
+        await expect(db.update(documentRevisions).set({ body: "Changed after entry" })
+          .where(eq(documentRevisions.id, fixture.revision.id))).rejects.toThrow();
+      });
+
+      it("refuses an entry ruling the card's own agent wrote", async () => {
+        const fixture = await documentFixture({ entryRulingAuthor: "own agent" });
+        await refused(fixture, 409, "review_entry_precondition_failed");
+      });
+
+      it("refuses a dirty worktree", async () => {
+        const fixture = await documentFixture();
+        writeFileSync(path.join(fixture.worktree, "notes.md"), "unrecorded work\n");
+        await refused(fixture, 409, "review_entry_git_refused");
+      });
+
+      it.each(["unpublished", "pushed to a side branch"] as const)("refuses a commit ahead of the published base: %s", async (kind) => {
+        const fixture = await documentFixture();
+        writeFileSync(path.join(fixture.worktree, "README.md"), "changed\n");
+        git(fixture.worktree, "commit", "-qam", "work ahead of main");
+        if (kind === "pushed to a side branch") git(fixture.worktree, "push", "-q", currentOrigin, `HEAD:refs/heads/${fixture.branch}`);
+        await refused(fixture, 409, "review_entry_repository_work_owed");
+      });
+
+      it("refuses a card that is not record_only", async () => {
+        const fixture = await documentFixture({ deliveryRequirement: "repository_delivery" });
+        await refused(fixture, 409, "review_entry_precondition_failed");
+      });
+
+      it.each(["missing", "superseded", "empty"] as const)("refuses a %s document revision", async (kind) => {
+        const fixture = await documentFixture();
+        if (kind === "missing") {
+          fixture.body.reviewEntryPrecondition.artifact = { documentKey: "summary", revisionId: fixture.revision.id };
+        } else {
+          const body = kind === "empty" ? "   " : "Ruling: revised after the client read the issue.";
+          await db.insert(documentRevisions).values({ companyId: fixture.companyId, documentId: fixture.revision.documentId,
+            revisionNumber: 2, body, createdByAgentId: fixture.closerAgentId });
+          await db.update(documents).set({ latestBody: body, latestRevisionNumber: 2 })
+            .where(eq(documents.id, fixture.revision.documentId));
+          if (kind === "empty") {
+            const [latest] = await db.select().from(documentRevisions).where(and(
+              eq(documentRevisions.documentId, fixture.revision.documentId), eq(documentRevisions.revisionNumber, 2)));
+            fixture.body.reviewEntryPrecondition.artifact = { documentKey: "ruling", revisionId: latest!.id };
+          }
+        }
+        await refused(fixture, 409, "review_entry_revision_stale");
+      });
+
+      it("refuses a workspace another card owns", async () => {
+        const fixture = await documentFixture();
+        const ownerId = randomUUID();
+        await db.insert(issues).values({ id: ownerId, companyId: fixture.companyId, title: "Workspace owner" });
+        await db.update(executionWorkspaces).set({ sourceIssueId: ownerId })
+          .where(eq(executionWorkspaces.id, fixture.executionWorkspaceId));
+        await refused(fixture, 409, "review_entry_workspace_not_isolated");
+      });
+
+      it("refuses an own worktree another card is bound to", async () => {
+        const fixture = await documentFixture();
+        await db.insert(issues).values({ companyId: fixture.companyId, title: "Child sharing the worktree",
+          executionWorkspaceId: fixture.executionWorkspaceId });
+        await refused(fixture, 409, "review_entry_workspace_shared");
+      });
+
+      it("refuses a closed workspace", async () => {
+        const fixture = await documentFixture();
+        await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() })
+          .where(eq(executionWorkspaces.id, fixture.executionWorkspaceId));
+        await refused(fixture, 409, "review_entry_workspace_not_isolated");
+      });
+
+      it("refuses a shared worktree that a foreign writer can dirty between the final check and the commit", async () => {
+        const fixture = await documentFixture({ workspace: { mode: "shared_workspace" } });
+        // A shared worktree's other writers take no lock. Write after the final
+        // in-transaction Git recheck, before the status commit.
+        mockRecheckReviewEntry.mockImplementation(async (...args: Parameters<typeof recheckReviewEntryWorktree>) => {
+          const result = await realRecheckReviewEntry.current!(...args);
+          writeFileSync(path.join(fixture.worktree, "late-shared.txt"), "foreign write\n");
+          return result;
+        });
+        await refused(fixture, 409, "review_entry_workspace_not_isolated");
+      });
+
+      it("never accepts client-asserted proof", async () => {
+        const fixture = await documentFixture();
+        writeFileSync(path.join(fixture.worktree, "notes.md"), "unrecorded work\n");
+        const claimed = { baseSha: git(currentOrigin, "rev-parse", "main"), headSha: git(fixture.worktree, "rev-parse", "HEAD"), clean: true };
+        fixture.body.reviewEntryPrecondition.proof = claimed;
+        await refused(fixture, 400);
+        delete fixture.body.reviewEntryPrecondition.proof;
+        fixture.body.proof = claimed;
+        await refused(fixture, 400);
+        delete fixture.body.proof;
+        await refused(fixture, 409, "review_entry_git_refused");
+      });
+    });
   });
 
   it("closes a record_only issue whose own worktree is empty and whose entry ruling another agent wrote", async () => {

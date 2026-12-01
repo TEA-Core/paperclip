@@ -90,6 +90,9 @@ function assertSubject(issue: Subject, expected: ReviewEntryPrecondition, actor:
   return policy;
 }
 
+/** Entry admits only the card's own isolated worktree. A shared_workspace
+ * row has other writers that no database lock fences through the status commit
+ * (SUP-25922 release assurance), so its clean proof could be stale at commit. */
 async function readBinding(db: Db, issue: Subject, lock = false) {
   const workspaceQuery = db.select().from(executionWorkspaces).where(and(
     eq(executionWorkspaces.id, issue.executionWorkspaceId!), eq(executionWorkspaces.companyId, issue.companyId),
@@ -98,7 +101,7 @@ async function readBinding(db: Db, issue: Subject, lock = false) {
   if (!workspace || workspace.sourceIssueId !== issue.id || workspace.projectId !== issue.projectId ||
       workspace.projectWorkspaceId !== issue.projectWorkspaceId || workspace.status !== "active" || workspace.closedAt ||
       workspace.mode !== "isolated_workspace" || workspace.strategyType !== "git_worktree" || workspace.providerType !== "git_worktree") {
-    fail("workspace_not_isolated", "Run this card in its own isolated git worktree workspace. Shared project_primary directories and borrowed workspaces cannot supply strict first-entry proof.");
+    fail("workspace_not_isolated", "Run this card in its own isolated git worktree workspace. Shared workspaces (shared_workspace rows and project_primary directories) and borrowed workspaces cannot supply strict first-entry proof.");
   }
   if (!workspace.projectWorkspaceId || !workspace.cwd || !workspace.providerRef || workspace.cwd !== workspace.providerRef) {
     fail("workspace_unverified", "The isolated workspace must have one authoritative project binding and worktree path.");
@@ -491,14 +494,16 @@ export async function verifyReviewEntryAtTransition(
     sql`${activityLog.details}->>'requestedDeliveryRequirement' = 'record_only'`,
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
   return { transition, evidence: {
-    kind: "noRepositoryDelivery", actor, stageId: state.currentStageId, participant: state.currentParticipant,
+    kind: expected.kind, actor, stageId: state.currentStageId, participant: state.currentParticipant,
     policy: issue.executionPolicy, beforeState: issue.executionState, deliveryRequirement: "record_only",
     classificationProvenance: classification ?? {
       source: "issue_creation", createdByAgentId: issue.createdByAgentId, createdByUserId: issue.createdByUserId, recordedAt: issue.createdAt,
     },
-    ruling, artifact, noLandingDebt: true, noRepositoryDelivery: true,
+    ruling,
+    artifact: { documentKey: expected.artifact.documentKey, ...artifact }, noLandingDebt: true, noRepositoryDelivery: true,
     executionWorkspaceId: binding.workspace.id, projectWorkspaceId: binding.project.id, projectId: issue.projectId,
     repository: record.repository, baseBranch: record.baseBranch, baseSha: prepared.baseSha, remoteDefaultBranch: prepared.defaultBranch,
+    headSha: prepared.snapshot.headSha,
     workspaceOwnership: { kind: "isolated_card_run", sourceIssueId: issue.id, runId: actor.runId, ...exclusive },
     snapshot: prepared.snapshot,
   } };
