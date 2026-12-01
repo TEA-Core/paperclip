@@ -5639,8 +5639,46 @@ export function heartbeatService(
         },
       };
     }
-    const updated =
-      previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
+    // Fork seam (fold-s3d): cancelling a queued legacy run that never started
+    // commits before any issue-row wait, so a claim blocked on that row cannot
+    // start it afterwards. Nothing ran, so terminalizeLegacyExecution has no
+    // workspace to retain or reconcile. The write re-checks "still queued and
+    // never started"; a run claimed in between takes upstream's path below.
+    const cancelledBeforeStart =
+      status === "cancelled" &&
+      fromStatuses.includes("queued") &&
+      previousStatus?.runtimeMode === "legacy" &&
+      previousStatus.status === "queued" &&
+      !previousStatus.startedAt &&
+      !previousStatus.processPid
+        ? await db
+            .update(heartbeatRuns)
+            .set({
+              status,
+              ...patch,
+              executionStatusDeliveryId: randomUUID(),
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(heartbeatRuns.id, runId),
+                eq(heartbeatRuns.status, "queued"),
+                eq(heartbeatRuns.runtimeMode, "legacy"),
+                isNull(heartbeatRuns.startedAt),
+                isNull(heartbeatRuns.processPid),
+                ...(cancellationCondition ? [cancellationCondition] : []),
+                nativeRunnerOwnershipNotHeldCondition(),
+              ),
+            )
+            .returning()
+            .then((rows) => rows[0] ?? null)
+            .catch((error: unknown) => {
+              if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
+              throw error;
+            })
+        : null;
+    const updated = cancelledBeforeStart ??
+      (previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
         ? await terminalizeLegacyExecution({
             db,
             run: previousStatus,
@@ -5673,7 +5711,7 @@ export function heartbeatService(
             .catch((error: unknown) => {
               if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
               throw error;
-            });
+            }));
 
     if (updated) {
       publishLiveEvent({
