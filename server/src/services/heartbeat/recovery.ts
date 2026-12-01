@@ -71,6 +71,29 @@ import {
   type HotRestartReportRun,
 } from "../hot-restart.js";
 import { serverVersion } from "../../version.js";
+import {
+  UNMANAGED_BACKGROUND_TASK_LIVENESS_REASON,
+  UNMANAGED_BACKGROUND_TASK_STOP_REASON,
+} from "@paperclipai/adapter-utils/server-utils";
+import {
+  buildDispatchUnlaunchedEvidence,
+  buildDispatchUnlaunchedMessage,
+  buildStillbornRunMessage,
+  canDetectStillbornRun,
+  DEFAULT_DISPATCH_UNLAUNCHED_GRACE_MS,
+  DEFAULT_SELF_DECLARED_RUN_TTL_MS,
+  DEFAULT_STILLBORN_RUN_TTL_MS,
+  executionRecoveryForDispatchUnlaunched,
+  isDispatchUnlaunchedRun,
+  isSelfDeclaredRunExpired,
+  isStillbornRun,
+} from "../run-stillborn.js";
+import {
+  buildHostRestartMessage,
+  detectHostRestart,
+  HOST_BOOT_ID_CONTEXT_KEY,
+  resolveHostBootId,
+} from "../host-boot-identity.js";
 
 import type { environmentService } from "../environments.js";
 import type { environmentRuntimeService, ProviderResourceDisposition } from "../environment-runtime.js";
@@ -80,6 +103,11 @@ import type { HeartbeatRetryDependencies, createHeartbeatRetries } from "./retri
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRetries = ReturnType<typeof createHeartbeatRetries>;
+
+const MAX_NATIVE_RESTART_RECOVERY_LOCK_RETRIES = 3;
+const NATIVE_RESTART_RECOVERY_POST_CAP_RETRY_MS = 5_000;
+/** Module-wide, like the run sets: every service instance's drain cancels the same pending retries. */
+export const nativeRestartRecoveryRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 /** Recovery owns reconciliation; the service retains execution and lifecycle effects. */
 export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDependencies,
@@ -95,14 +123,15 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   runtimeEnv: Record<string, string | undefined>;
   // Preserve the module-wide sets shared by scheduler and route service instances.
   activeRunExecutions: Set<string>;
-  activeRunExecutionPromises: Set<Promise<void>>;
+  activeRunExecutionPromises: Set<Promise<unknown>>;
   scheduleBoundedRetryForRun: HeartbeatRetries["scheduleBoundedRetryForRun"];
   scheduleInteractionContinuationInfrastructureRetryIfEligible: HeartbeatRetries["scheduleInteractionContinuationInfrastructureRetryIfEligible"];
   timerClaimWasFirstHeartbeat: HeartbeatRetries["timerClaimWasFirstHeartbeat"];
   executeRun: (runId: string, options?: {
     nativeLeaseOwner?: string;
     nativeRestartRecovery?: NativeRestartRecoveryClaim;
-  }) => Promise<void>;
+    workspacePreparationOnly?: boolean;
+  }) => Promise<unknown>;
   scheduleNativeSessionResumeDispatch: (runId: string, nextAttemptAt: Date) => void;
   cancelHeartbeatNativeRun: (input: {
     db: Db; runId: string; reason: string; runtimeMode: string | null;
@@ -2531,7 +2560,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                   ? `${baseMessage}; retrying once`
                   : baseMessage,
               },
-            );
+            ) ?? {};
             if (hostRestartMarker) result.hostRestart = hostRestartMarker;
             if (dispatchUnlaunchedEvidence) result.dispatchUnlaunched = dispatchUnlaunchedEvidence;
             if (dispatchUnlaunchedBootstrapRecovery) {

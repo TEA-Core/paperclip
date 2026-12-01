@@ -710,7 +710,7 @@ export async function provisionIssueExecutionWorkspace(
         created: false,
         branchCreatedByRuntime: false,
       } as RealizedExecutionWorkspace,
-      reusedExecutionWorkspace: false,
+      reusedExecutionWorkspace: null,
       policy: workspaceReuseProvisioningPolicy,
       reprovisionedAfterUnavailableReuse: false,
       reprovisionAfterUnavailableReuseCause: null,

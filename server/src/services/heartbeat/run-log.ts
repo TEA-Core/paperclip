@@ -1,5 +1,11 @@
+import type { heartbeatRuns } from "@paperclipai/db";
 import { appendWithByteCap, MAX_EXCERPT_BYTES, parseObject } from "../../adapters/utils.js";
-import { redactSensitiveText } from "../../redaction.js";
+import {
+  redactCurrentUserText,
+  redactCurrentUserValue,
+  type CurrentUserRedactionOptions,
+} from "../../log-redaction.js";
+import { redactEventPayload, redactSensitiveText } from "../../redaction.js";
 
 const MAX_PERSISTED_LOG_CHUNK_CHARS = 64 * 1024;
 const MAX_RUN_EVENT_PAYLOAD_STRING_CHARS = 16 * 1024;
@@ -219,6 +225,31 @@ export function buildRunEventInsertValues(params: {
     error: sanitizedError,
     payload: sanitizedPayload,
   };
+}
+
+/**
+ * Names + Postgres codes along the error `cause` chain (bounded depth). Drizzle/postgres.js
+ * wrap driver failures, so the real Postgres error class and SQLSTATE are reachable only by
+ * walking the chain (same walk as `isUniqueViolation` in db-errors.ts).
+ */
+export function contextSnapshotWriteErrorClasses(
+  error: unknown,
+): Array<{ name: string; code: string | null }> {
+  const classes: Array<{ name: string; code: string | null }> = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    const candidate = current as { name?: unknown; code?: unknown; cause?: unknown };
+    const name =
+      typeof candidate.name === "string" && candidate.name.length > 0
+        ? candidate.name
+        : current instanceof Error
+          ? "Error"
+          : String(current);
+    const code = typeof candidate.code === "string" && candidate.code.length > 0 ? candidate.code : null;
+    classes.push({ name, code });
+    current = candidate.cause;
+  }
+  return classes;
 }
 
 // Builds the heartbeat_run_events input emitted when a guarded

@@ -3,6 +3,7 @@ import { classifyGitCloneFailure, GitConnectionFailureError, readGitConnectionFa
 import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
 import {
   PROJECT_REPOSITORIES_DIR,
+  PROJECT_REPOSITORIES_EXCLUDE_LINE,
   readGitWorkspaceSnapshot,
   disposeGitWorkspaceSnapshot,
 } from "@paperclipai/adapter-utils/git-workspace-sync";
@@ -96,6 +97,10 @@ import {
   type EffectiveRunConfigFingerprints,
   type EffectiveRunConfigSecretManifestEntry,
 } from "../effective-run-config-fingerprints.js";
+import { normalizeRepoUrl } from "../github-credential.js";
+import { ensureSharedGroupOwnership } from "../shared-group-ownership.js";
+import { isStrandedIssueRecoveryOriginKind } from "../recovery/origins.js";
+import { findReleasedSilentAuthorRunId } from "../issue-execution-lease.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -104,6 +109,24 @@ const REPO_ONLY_CWD_SENTINEL = "/__paperclip_repo_only__";
 const MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS = 10 * 60 * 1000;
 
 export const WORKSPACE_VALIDATION_FAILURE_CODE = "workspace_validation_failed";
+
+export const EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON = "execution_workspace_occupied";
+/**
+ * How long a dispatch will wait for a shared worktree before giving up on reuse.
+ *
+ * Sized against how long runs in shared workspaces actually take: p50 is ~5.6
+ * minutes and p90 ~37, with 54% exceeding five minutes. A short budget would not
+ * be a wait at all — it would spend latency and then fork anyway in the majority
+ * of cases, which is the worst of both. Forking is the anti-dead-block backstop,
+ * not the common path, so the budget has to outlast an ordinary sibling run.
+ *
+ * Forking is not free for the run that gets forked: a fresh workspace is cut
+ * from the base ref, so a child that needed its parent's branch state starts
+ * clean and either redoes the work or conflicts. That is still far cheaper than
+ * two agents in one worktree, but it is a reason to wait properly first.
+ */
+export const EXECUTION_WORKSPACE_OCCUPIED_MAX_DEFERRALS = 8;
+export const EXECUTION_WORKSPACE_OCCUPIED_DEFER_DELAY_MS = 5 * 60_000;
 
 const GITHUB_PR_WORKFLOW_SKILL_KEY =
   "paperclipai/bundled/software-development/github-pr-workflow";

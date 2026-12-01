@@ -1,9 +1,12 @@
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import {
+  EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON,
   WORKSPACE_VALIDATION_FAILURE_CODE,
   isWorkspaceValidationFailedRun,
   readWorkspaceValidationPayloadFromRun,
 } from "./workspaces.js";
+import { isUuidLike } from "@paperclipai/shared";
+import { DISPATCH_UNLAUNCHED_ERROR_CODE } from "../heartbeat-stop-metadata.js";
 import { admitExplicitContinuationRetry } from "../explicit-native-continuation.js";
 import {
   CONVERSATION_CONTINUATION_POLICY,
@@ -42,7 +45,7 @@ import {
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
-import { logActivity } from "../activity-log.js";
+import { logActivity, logActivityInTransaction } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
@@ -99,12 +102,12 @@ export interface HeartbeatRetryDependencies {
     run: HeartbeatRun | null;
   }>;
   setWakeupStatus: (wakeupRequestId: string | null | undefined, status: string, patch?: Partial<typeof agentWakeupRequests.$inferInsert>) => Promise<void>;
-  releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">) => Promise<unknown>;
+  releaseIssueExecutionAndPromote: (run: HeartbeatRun) => Promise<unknown>;
   finalizeAgentStatus: (
     agentId: string,
     outcome: "succeeded" | "interrupted" | "failed" | "cancelled" | "timed_out",
     failureReason?: string | null,
-    options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean },
+    options?: { keepIdleOnFailure?: boolean; errorCode?: string | null; wasFirstHeartbeat?: boolean },
   ) => Promise<void>;
   getWorktreeExecutionCutoff: () => Promise<Date | null>;
   applyRunDispatchPostCommitEffects: (effects: PostCommitEffect[]) => void;

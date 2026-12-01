@@ -4,6 +4,7 @@ import {
   isProcessAlive,
   CANCELLABLE_HEARTBEAT_RUN_STATUSES,
   createHeartbeatRecovery,
+  nativeRestartRecoveryRetryTimers,
 } from "./heartbeat/recovery.js";
 import {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
@@ -82,7 +83,6 @@ import {
   resolveRunScopedMentionedSkillKeys,
   resolveExecutionRunAdapterConfig,
   applyRunScopedMentionedSkillKeys,
-  MANAGED_GITHUB_TOKEN_KEYS,
   configuredPaperclipApiBaseUrl,
   buildPaperclipRuntimeMcpServers,
   createAdapterRuntimeToolAccess,
@@ -142,6 +142,17 @@ import {
   attachPaperclipSessionMetadataToSessionParams,
   type EffectiveRunSessionConfigMetadata,
   createHeartbeatWorkspaceResolver,
+  requiresPushCapabilityPreflight,
+  requiresPushCredentialBinding,
+  PUSH_CAPABILITY_ENV_KEYS,
+  isFailedSourceWorkspaceRecoveryCardIssue,
+  buildSessionWorkspaceConfigCategoryValue,
+  projectExecutionWorkspaceForSessionCategory,
+  assertPushCapabilityCheckoutValid,
+  readWorkspaceValidationPayloadFromRun,
+  EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON,
+  EXECUTION_WORKSPACE_OCCUPIED_MAX_DEFERRALS,
+  EXECUTION_WORKSPACE_OCCUPIED_DEFER_DELAY_MS,
 } from "./heartbeat/workspaces.js";
 export {
   WorkspaceValidationFailure,
@@ -154,6 +165,7 @@ export {
   preflightLowTrustWorkspaceIsolation,
   resolveWorkspaceAfterLowTrustPreflight,
   ensureManagedProjectWorkspace,
+  isSameManagedRepoUrl,
   prepareProjectRepositoryWorkspaces,
   type ResolveAdditionalProjectWorkspaceDeps,
   resolveAdditionalProjectWorkspace,
@@ -197,19 +209,42 @@ export {
   buildEffectiveRunWorkspaceConfigMetadata,
   resolveExecutionWorkspaceConfigFreshness,
   isTaskSessionCredentialCompatible,
-  shouldResetTaskSessionForModelChange,
-  stripConfiguredModelFromSessionParams,
   stripPaperclipSessionMetadataFromSessionParams,
   resolveTaskSessionConfigFreshness,
+  // Fork helpers that moved with the upstream module split; the fork's
+  // execution-workspace-provisioning module and tests import them from here.
+  requiresPushCredentialBinding,
+  PUSH_CAPABILITY_ENV_KEYS,
+  isFailedSourceWorkspaceRecoveryCardIssue,
+  buildSessionWorkspaceConfigCategoryValue,
+  projectExecutionWorkspaceForSessionCategory,
+  assertProjectPrimaryBaseWorkspaceReady,
+  readExecutionWorkspaceOccupancyDeferrals,
+  recordWorkspaceConfigFreshnessOperation,
+  resolveExecutionWorkspaceOccupancyDecision,
+  type WorkspaceConfigFreshnessOperationInput,
+  EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON,
+  EXECUTION_WORKSPACE_OCCUPIED_MAX_DEFERRALS,
+  EXECUTION_WORKSPACE_OCCUPIED_DEFER_DELAY_MS,
 } from "./heartbeat/workspaces.js";
 import {
   appendExcerpt,
   boundHeartbeatRunEventPayloadForStorage,
   compactRunLogChunk,
+  runEventErrorText,
+  buildRunEventInsertValues,
+  buildContextSnapshotWriteFailureEvent,
+  contextSnapshotWriteErrorClasses,
+  type HeartbeatRunEventInput,
 } from "./heartbeat/run-log.js";
 export {
   boundHeartbeatRunEventPayloadForStorage,
   compactRunLogChunk,
+  runEventErrorText,
+  buildRunEventInsertValues,
+  buildContextSnapshotWriteFailureEvent,
+  contextSnapshotWriteErrorClasses,
+  type HeartbeatRunEventInput,
 } from "./heartbeat/run-log.js";
 import { buildPaperclipTaskMarkdown } from "./heartbeat/task-markdown.js";
 export { buildPaperclipTaskMarkdown } from "./heartbeat/task-markdown.js";
@@ -948,31 +983,6 @@ import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTa
 const MAX_LIVE_LOG_CHUNK_BYTES = 8 * 1024;
 
 /**
- * Names + Postgres codes along the error `cause` chain (bounded depth). Drizzle/postgres.js
- * wrap driver failures, so the real Postgres error class and SQLSTATE are reachable only by
- * walking the chain (same walk as `isUniqueViolation` in db-errors.ts).
- */
-export function contextSnapshotWriteErrorClasses(
-  error: unknown,
-): Array<{ name: string; code: string | null }> {
-  const classes: Array<{ name: string; code: string | null }> = [];
-  let current: unknown = error;
-  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
-    const candidate = current as { name?: unknown; code?: unknown; cause?: unknown };
-    const name =
-      typeof candidate.name === "string" && candidate.name.length > 0
-        ? candidate.name
-        : current instanceof Error
-          ? "Error"
-          : String(current);
-    const code = typeof candidate.code === "string" && candidate.code.length > 0 ? candidate.code : null;
-    classes.push({ name, code });
-    current = candidate.cause;
-  }
-  return classes;
-}
-
-/**
  * Guard a single `heartbeat_runs.context_snapshot` write (SUP-15284): a driver-level failure is
  * recorded via `record` and the run continues instead of dying. The snapshot write is
  * diagnostic — losing it must never end the run. Never throws.
@@ -1041,11 +1051,6 @@ const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
   "scheduled_retry",
 ] as const;
 
-const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = [
-  "failed",
-  "cancelled",
-  "timed_out",
-] as const;
 const STALE_RUN_HANDOFF_HOPS_KEY = "staleRunHandoffHops";
 // A handoff wake that is itself cancelled as stale means issue ownership is still
 // contradictory (e.g. assignee and review participant disagree). Stop after one hop
@@ -1168,7 +1173,6 @@ function countConsecutivePreAdapterSetupFailures(
 }
 const OPENCODE_DB_GROWTH_LIMIT_RECOVERY_CAUSE = "opencode_db_growth_limit";
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON = "execution_review_participant_recovery";
-const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON = "execution_review_participant_recovery";
 // Statuses the scheduled monitor dispatcher selects (tickDueIssueMonitors).
 const ISSUE_MONITOR_DISPATCH_STATUSES = ["in_progress", "in_review", "blocked"] as const;
 const ISSUE_MONITOR_UNFIREABLE_ACTION = "issue.monitor_unfireable";
@@ -1241,25 +1245,8 @@ class ChatControlRecoveryUnresolvedError extends Error {
   }
 }
 
-export const EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON = "execution_workspace_occupied";
 export const EXECUTION_WORKSPACE_OCCUPIED_WAKE_REASON = "execution_workspace_occupied_retry";
 export const EXECUTION_WORKSPACE_OCCUPIED_FAILURE_CODE = "execution_workspace_occupied";
-/**
- * How long a dispatch will wait for a shared worktree before giving up on reuse.
- *
- * Sized against how long runs in shared workspaces actually take: p50 is ~5.6
- * minutes and p90 ~37, with 54% exceeding five minutes. A short budget would not
- * be a wait at all — it would spend latency and then fork anyway in the majority
- * of cases, which is the worst of both. Forking is the anti-dead-block backstop,
- * not the common path, so the budget has to outlast an ordinary sibling run.
- *
- * Forking is not free for the run that gets forked: a fresh workspace is cut
- * from the base ref, so a child that needed its parent's branch state starts
- * clean and either redoes the work or conflicts. That is still far cheaper than
- * two agents in one worktree, but it is a reason to wait properly first.
- */
-const EXECUTION_WORKSPACE_OCCUPIED_MAX_DEFERRALS = 8;
-const EXECUTION_WORKSPACE_OCCUPIED_DEFER_DELAY_MS = 5 * 60_000;
 export { MAX_TURN_CONTINUATION_RETRY_REASON };
 export const MAX_TURN_CONTINUATION_WAKE_REASON = "max_turns_continuation_retry";
 const MAX_TURN_CONTINUATION_DEFAULT_MAX_ATTEMPTS = 2;
@@ -1443,9 +1430,6 @@ const nativeSessionResumeDispatchTimers = new Map<
   string,
   ReturnType<typeof setTimeout>
 >();
-const MAX_NATIVE_RESTART_RECOVERY_LOCK_RETRIES = 3;
-const NATIVE_RESTART_RECOVERY_POST_CAP_RETRY_MS = 5_000;
-const nativeRestartRecoveryRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 // Shared with HTTP admission so an idle hold fences work before inspection.
 export { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain } from "./task-admission.js";
 
@@ -8910,13 +8894,8 @@ export function heartbeatService(
       if (staleness.stale) {
         const cancelledRun = await cancelRunForStaleIssue(run, issueId, staleness);
         logger.info(
-          {
-            runId: run.id,
-            issueId,
-            outcome: staleness.outcome,
-            errorCode: staleness.outcome === "cancelled" ? staleness.errorCode : undefined,
-          },
-          "claimQueuedRun: withheld queued run at the execution gate",
+          { runId: run.id, issueId, errorCode: staleness.errorCode },
+          "claimQueuedRun: cancelled stale queued run",
         );
         if (cancelledRun) {
           // Runs after the cancellation so the issue execution lock is already
@@ -16813,7 +16792,7 @@ export function heartbeatService(
                     billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
                     managedAiCredentialIdentity: managedAiRuntime?.identity,
                     managedAiCredentialHome: managedAiRuntime ? String((managedAiRuntime.config.env as Record<string, unknown>).CODEX_HOME) : undefined,
-                    dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
+                    dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && parseObject(resolvedConfig).dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
                     runnerEnvironment: {
                       ...configuredEnvironmentProjection(configuredTaskEnvironment),
                       ...buildNativeProviderEnvironment(
