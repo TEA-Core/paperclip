@@ -3111,9 +3111,16 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     // SUP-24233 (captain decision, option C): after the merge the delivery branch
     // is deleted (the ref read answers 404). The card's merged delivery is
     // recorded in the database: the pr-delivery merge record of PR 42 and the
-    // board's delivery receipt at the fixture head. That recorded head is the
+    // board's consumed delivery receipt at the fixture head. That recorded head is the
     // proof the post-merge ladder closes on; no GitHub read stands in for it.
-    async function recordMergeAndDeleteBranch(fixture: Fixture, metadataHeadSha?: string) {
+    async function recordMergeAndDeleteBranch(
+      fixture: Fixture,
+      metadataHeadSha?: string,
+      receiptState: "consumed" | "ready" = "consumed",
+    ) {
+      await db.update(issueDeliveryReceipts)
+        .set(receiptState === "consumed" ? { state: "consumed", consumedAt: new Date() } : { state: receiptState })
+        .where(eq(issueDeliveryReceipts.sourceIssueId, fixture.issue.id));
       const [product] = await db.insert(issueWorkProducts).values({
         companyId: fixture.company.id, issueId: fixture.issue.id, type: "pull_request", provider: "github",
         externalId: "TEA-Core/paperclip#42", title: "PR #42 TEA-Core/paperclip",
@@ -3160,6 +3167,21 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         closingHeadSha: "a".repeat(40),
         unboundStages: [{ stageId: fixture.stageIds[1], deliveredHeadSha: "b".repeat(40) }],
       });
+      const stored = await fixture.read();
+      expect(stored.status).toBe(before.status);
+      expect(stored.executionState).toEqual(before.executionState);
+      expect((await decisionsOf(fixture)).filter((row) => row.stageId === fixture.stageIds[2])).toEqual([]);
+    });
+
+    // A ready receipt records the head the pull request was open at when the
+    // board recovered it; nothing ties it to the head that merged.
+    it.each(["PATCH", "comment"] as const)("%s: refuses that close when a ready receipt is the only recorded head", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, atStage: 2, mentionState: "merged" });
+      await recordMergeAndDeleteBranch(fixture, undefined, "ready");
+      const before = await fixture.read();
+      const response = await approveAtDoor(fixture, door);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.details).toMatchObject({ code: "durable_approval_head_unproven" });
       const stored = await fixture.read();
       expect(stored.status).toBe(before.status);
       expect(stored.executionState).toEqual(before.executionState);

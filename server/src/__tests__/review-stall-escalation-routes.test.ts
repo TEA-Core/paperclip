@@ -1521,7 +1521,7 @@ describeEmbeddedPostgres("review stall escalation through the routes (R20)", () 
       companyId: seeded.companyId, sourceIssueId: issueId, provider: "github", owner: "TEA-Core", repo: "paperclip",
       pullRequestNumber: 1117, headSha: deliveredHeadSha, branchName: "delivery-branch", sourceDeliveryRecord: { fixture: true },
       recoveryReason: "authorized test delivery", authorizedByActorType: "user", authorizedByActorId: "board-user",
-      idempotencyKey: `fixture-${issueId}-1117`, state: "consumed",
+      idempotencyKey: `fixture-${issueId}-1117`, state: "consumed", consumedAt: new Date(),
     });
     const first = await seedEscalationInteraction(seeded, issueId, stageId);
     const second = await seedEscalationInteraction(seeded, issueId, stageId);

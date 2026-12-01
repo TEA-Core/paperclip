@@ -4775,9 +4775,11 @@ export type CardClosingHeadRefusalReason =
  * `issue.work_product_updated` activity row of the `pr-delivery` system actor
  * with status `merged`) and that no other actor wrote or edited. Its own
  * metadata head is the head the pull request was opened or posted at, not the
- * head it merged at, so it proves nothing; only the head of each delivery
- * receipt of the card (a board-authorized row, not invalidated) for that
- * merged pull request counts.
+ * head it merged at, so it proves nothing; only the head of each consumed
+ * delivery receipt of the card (a board-authorized row whose approval status
+ * was published on exactly that head) for that merged pull request counts. A
+ * `ready` or `claimed` receipt records an open-time head and counts for
+ * nothing.
  */
 async function readCardRecordedMergeHeads(db: Db, issue: { id: string; companyId: string }): Promise<string[]> {
   const products = await db
@@ -4810,7 +4812,7 @@ async function readCardRecordedMergeHeads(db: Db, issue: { id: string; companyId
     .where(and(
       eq(issueDeliveryReceipts.companyId, issue.companyId),
       eq(issueDeliveryReceipts.sourceIssueId, issue.id),
-      sql`${issueDeliveryReceipts.state} <> 'invalidated'`,
+      eq(issueDeliveryReceipts.state, "consumed"),
     ));
   const heads = new Set<string>();
   for (const product of products) {

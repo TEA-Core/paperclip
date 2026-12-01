@@ -347,7 +347,7 @@ describeEmbeddedPostgres("approval-arming refusal suppresses merge arming (SUP-1
       companyId: companyId, sourceIssueId: issueId, provider: "github", owner: "TEA-Core", repo: "paperclip",
       pullRequestNumber: 404, headSha: DELIVERED_HEAD_SHA, branchName: "delivery-branch", sourceDeliveryRecord: { fixture: true },
       recoveryReason: "authorized test delivery", authorizedByActorType: "user", authorizedByActorId: "board-user",
-      idempotencyKey: `fixture-${issueId}-404`, state: "consumed",
+      idempotencyKey: `fixture-${issueId}-404`, state: "consumed", consumedAt: new Date(),
     });
 
     // A pre-completed stage must be backed by a decision row or guard-b
