@@ -1649,7 +1649,9 @@ const FIRST_QUOTED_TOKEN = /(["'`])(.+?)\1/;
 // A `router.<method>(IDENT, …)` registration whose path is an unquoted constant.
 // The quoted-token scan cannot see these, so they must be resolved explicitly or
 // surfaced — never silently skipped (AC #2/#3: "fail loudly, never silently skip").
-const BARE_PATH_ARG = /router\.(get|post|put|patch|delete|all)\(\s*([A-Za-z_$][A-Za-z0-9_$]*)/;
+// An optional `+ "/suffix"` (upstream's `router.post(oauthPath + "/token", …)`) is
+// captured in group 4 and appended to the resolved constant.
+const BARE_PATH_ARG = /router\.(get|post|put|patch|delete|all)\(\s*([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*\+\s*(["'`])([^"'`]+)\3)?/;
 // Known unquoted path constants. Values come from the shared/route modules so the
 // map can never drift from what the handler actually mounts.
 const BARE_PATH_CONSTANTS: Record<string, string> = {
@@ -1664,6 +1666,26 @@ const BARE_PATH_CONSTANTS: Record<string, string> = {
   // Upstream #14846: the public MCP ingress (OAuth bearer, mounted outside /api).
   PUBLIC_MCP_PATH: PUBLIC_MCP_PATH,
 };
+
+// Upstream's Dot runner routes (#15402) and parameterised public MCP ingress
+// (#15414) register through route-local variables, so resolve those per file:
+// dot-runner.ts reads each local's literal from its source, as upstream's
+// coverage collector does; public-mcp.ts resolves the public ingress instance
+// (the Dot instance mounts the same handlers under DOT_RUNNER_MCP_PATH).
+function routeLocalPathConstant(file: string, name: string): string | undefined {
+  if (file === "dot-runner.ts" && (name === "path" || name === "invitePath")) {
+    const source = fs.readFileSync(path.join(ROUTES_DIR, file), "utf8");
+    return new RegExp(`const ${name} = "([^"]+)"`).exec(source)?.[1];
+  }
+  if (file === "public-mcp.ts" && name === "endpoint") return PUBLIC_MCP_PATH;
+  if (file === "public-mcp.ts" && name === "oauthPath") return "/mcp/oauth";
+  return undefined;
+}
+
+function bareRoutePath(file: string, bare: RegExpMatchArray): string | undefined {
+  const base = routeLocalPathConstant(file, bare[2]) ?? BARE_PATH_CONSTANTS[bare[2]];
+  return base === undefined ? undefined : base + (bare[4] ?? "");
+}
 
 // Strip `if (req.actor.type !== "agent") { ... }` blocks: an assertBoard inside
 // such a guard only applies to board actors (agents are allowed through), so it
@@ -1698,9 +1720,9 @@ function resolveAuthRoute(file: string, prefix: string, candidateLines: string[]
   // Unquoted path constant (`router.post(COMPANY_IMPORT_ROUTE_PATH, …)`): the
   // quoted-token scan misses these, so resolve against the known map first.
   const bare = candidateLines[0]?.match(BARE_PATH_ARG);
-  if (bare && bare[2] in BARE_PATH_CONSTANTS) {
-    const raw = BARE_PATH_CONSTANTS[bare[2]];
-    return `${bare[1].toUpperCase()} ${normalizeExpressPath(resolveMountedPath(file, prefix, raw))}`;
+  const bareRaw = bare ? bareRoutePath(file, bare) : undefined;
+  if (bare && bareRaw !== undefined) {
+    return `${bare[1].toUpperCase()} ${normalizeExpressPath(resolveMountedPath(file, prefix, bareRaw))}`;
   }
   for (const line of candidateLines) {
     if (!line) continue;
@@ -1751,7 +1773,7 @@ function buildAuthRouteBlocks(): { byRoute: Map<string, AuthBlock>; unresolvedBa
       const text = lines.slice(startIdx, endIdx).join("\n");
       if (route && !byRoute.has(route)) {
         byRoute.set(route, { file, text });
-      } else if (bare && !(bare[2] in BARE_PATH_CONSTANTS)) {
+      } else if (bare && bareRoutePath(file, bare) === undefined) {
         // A registration whose path is an unquoted constant we do not know. Skip
         // it silently and the guard cannot see a board-only handler behind it, so
         // surface it instead.

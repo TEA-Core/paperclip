@@ -270,7 +270,9 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     const heartbeat = heartbeatService(db);
     const tickAt = new Date("2026-04-11T12:31:00.000Z");
     const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
-    const unrelatedPolicy = { commentRequired: false, futureAuthorization: { preserve: true } };
+    // The fork's execution-policy schema is strict, so a persisted policy cannot
+    // carry unknown keys; preserve a known field the monitor does not own instead.
+    const unrelatedPolicy = { commentRequired: false };
     await db.update(issues).set({ executionPolicy: { ...before.executionPolicy, ...unrelatedPolicy } }).where(eq(issues.id, issueId));
 
     const result = await heartbeat.tickTimers(tickAt);

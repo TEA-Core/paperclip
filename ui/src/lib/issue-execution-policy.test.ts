@@ -82,7 +82,7 @@ describe("buildExecutionPolicy", () => {
     })).toEqual({
       mode: "normal",
       commentRequired: true,
-      stages: [],
+      // Fork: an empty stages array is omitted from the write payload (SUP-13634).
       monitor: monitorOnlyPolicy.monitor,
     });
   });
@@ -263,8 +263,10 @@ describe("buildExecutionPolicy", () => {
       mode: "normal", commentRequired: true, stages: [],
       authorizationPolicy: { trustPreset: "standard" },
     } as IssueExecutionPolicy;
+    // Fork: the empty stages array is omitted from the write payload (SUP-13634).
+    const { stages: _omittedStages, ...expected } = existingPolicy;
     expect(buildExecutionPolicy({ existingPolicy, reviewerValues: [], approverValues: [] }))
-      .toEqual(existingPolicy);
+      .toEqual(expected);
   });
 
   it.each([
@@ -274,7 +276,7 @@ describe("buildExecutionPolicy", () => {
     ] }] },
   ])("retains an independent review-round limit when no participants remain: %j", (existingPolicy) => {
     expect(buildExecutionPolicy({ existingPolicy: existingPolicy as IssueExecutionPolicy, reviewerValues: [], approverValues: [] }))
-      .toEqual({ mode: "normal", commentRequired: true, stages: [], maxReviewRounds: 4 });
+      .toEqual({ mode: "normal", commentRequired: true, maxReviewRounds: 4 });
   });
 
   it("still clears a policy with no participants, monitor, or other settings", () => {

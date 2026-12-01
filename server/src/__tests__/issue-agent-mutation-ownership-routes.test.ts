@@ -1229,7 +1229,9 @@ describe("agent issue mutation checkout ownership", () => {
   it("keeps true issue mutations denied for mentioned peer agents", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue({ status: "todo", assigneeAgentId: ownerAgentId }));
     mockAccessService.decide.mockImplementation(async (input: { action: string }) => ({
-      allowed: input.action === "issue:comment" || input.action === "issue:mutate",
+      // Upstream private tasks check issue:read before any mutation; a mentioned
+      // peer can read the issue, so the fork's ownership refusal is what answers.
+      allowed: input.action === "issue:comment" || input.action === "issue:mutate" || input.action === "issue:read",
       action: input.action,
       reason:
         input.action === "issue:comment"
