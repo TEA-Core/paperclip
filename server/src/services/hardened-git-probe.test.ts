@@ -1047,6 +1047,15 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
       expect(otherCardIdentifiers("run ace0ff12-ace-4098-a475-84ad4ff26234 beside ACE-9", "ACE-7")).toEqual(["ACE-9"]);
     });
 
+    it("reads a real own-prefix card beside hex-letter words", () => {
+      expect(otherCardIdentifiers("delivered on ace-99-add-feature branch", "ACE-7")).toEqual(["ACE-99"]);
+      expect(otherCardIdentifiers("see BEEF-12-a too", "BEEF-7")).toEqual(["BEEF-12"]);
+    });
+
+    it("reads a real other card of this company", () => {
+      expect(otherCardIdentifiers("also closes SUP-999", "SUP-7")).toEqual(["SUP-999"]);
+    });
+
     it("never exempts this card's own prefix as a standard name", () => {
       expect(otherCardIdentifiers("closes ISO-7 beside ISO-9, iso-9 and ISO-8601", "ISO-7").sort())
         .toEqual(["ISO-8601", "ISO-9"]);
