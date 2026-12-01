@@ -3549,6 +3549,18 @@ async function proveLinkedGitWorktreeRegistration(
   const commonDir = commonDirRead.value;
 
   const resolvedGitDir = path.resolve(absoluteGitDir);
+  // `git worktree list` also names the main worktree, and upstream's persisted
+  // source check (#15528) inspects a retained repository root as its own
+  // worktree. The main worktree's git dir is the common dir itself, and its
+  // checkout is that `.git` directory's parent.
+  if (await resolvePathForWorktreeComparison(resolvedGitDir) === await resolvePathForWorktreeComparison(commonDir)) {
+    const mainCheckout = path.basename(resolvedGitDir) === ".git"
+      ? await resolvePathForWorktreeComparison(path.dirname(resolvedGitDir))
+      : null;
+    return mainCheckout !== null && mainCheckout === await resolvePathForWorktreeComparison(worktreePath)
+      ? { registered: true }
+      : { registered: false };
+  }
   const worktreesAdmin = path.resolve(commonDir, "worktrees");
   const relativeAdmin = path.relative(worktreesAdmin, resolvedGitDir);
   if (
