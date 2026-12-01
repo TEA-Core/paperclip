@@ -8322,6 +8322,104 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.tier).toBe("tier2");
         expect(result.tier2Audit).toMatchObject({ tierForm: "record-only", probeEvidence: evidence });
       });
+
+      // The sanctioned sweep declaration: a passing primary scan followed by the
+      // required `--vet=N --repo=OWNER/REPO` hand-vets, each of which prints REFUSED
+      // for a missing approval status. REFUSED in those trailing vet entries is
+      // expected evidence; REFUSED anywhere else in the predicate is not.
+      const PRIMARY_SCAN = "scan exit 0 repos=4 scanned=4 failed=0 matched=6 armed=0";
+      const VET_ENTRIES = [1, 2, 3, 4, 5, 6]
+        .map((n) => `--vet=${n} --repo=acme/app-${n} REFUSED missing approval status`)
+        .join("; ");
+      const sweepDeclaration = (predicate: string) => evaluateDoneTierDeclaration(
+        mockDb, recordOnlyTierIssue(),
+        tier2Line(RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, `result: pass ${predicate}`)),
+        null, () => Promise.resolve([]),
+      );
+
+      it("accepts a passing scan followed by six REFUSED --vet hand-vets", async () => {
+        const result = await sweepDeclaration(`${PRIMARY_SCAN}; ${VET_ENTRIES}`);
+        expect(result.allowed).toBe(true);
+        expect(result.tier).toBe("tier2");
+        expect(result.tier2Audit).toMatchObject({ tierForm: "record-only" });
+      });
+
+      it.each([
+        ["failed_positive", "scan exit 0 scanned=4 failed=2 armed=0"],
+        ["exit_nonzero", "scan exit 2 scanned=4 failed=0 armed=0"],
+        ["scanned_zero", "scan exit 0 scanned=0 failed=0 armed=0"],
+        ["failed_closed", "scan failed closed on all 4 repos exit 0 scanned=4 failed=0 armed=0"],
+      ])("still refuses a failed primary scan (%s) alongside REFUSED hand-vets", async (marker, scan) => {
+        const result = await sweepDeclaration(`${scan}; ${VET_ENTRIES}`);
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+        expect(result.reason).toContain(marker);
+        expect(result.tier2Audit).toBeUndefined();
+      });
+
+      it("still refuses result: fail even with a clean scan counter and REFUSED hand-vets", async () => {
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(),
+          tier2Line(RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, `result: fail ${PRIMARY_SCAN}; ${VET_ENTRIES}`)),
+          null, () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("result: fail");
+      });
+
+      // The REFUSED exemption is anchored: only the trailing hand-vet entries, after a
+      // primary scan asserting an explicit exit 0 and armed=0, are exempt.
+      it.each([
+        ["unrelated REFUSED line", `${PRIMARY_SCAN}; diagnostic probe REFUSED by upstream; ${VET_ENTRIES}`],
+        ["unrelated REFUSED line, no hand-vets", `${PRIMARY_SCAN}; diagnostic probe REFUSED by upstream`],
+        ["REFUSED primary scan", `scan REFUSED exit 0 scanned=4 failed=0 armed=0; ${VET_ENTRIES}`],
+        ["forged vet-shaped line after a REFUSED primary", `scan REFUSED exit 0 scanned=4 failed=0 armed=0; --vet=1 --repo=OWNER/REPO REFUSED`],
+        ["REFUSED vet text lacking the entry shape", `${PRIMARY_SCAN}; six hand-vets each printed REFUSED (missing approval status)`],
+        ["vet entry with a bare --vet marker", `${PRIMARY_SCAN}; --vet REFUSED missing approval status`],
+        ["vet entry followed by trailing REFUSED text", `${PRIMARY_SCAN}; ${VET_ENTRIES}; scan REFUSED`],
+        ["vet entry in the middle of the predicate", `scan exit 0 scanned=4 failed=0 --vet=1 --repo=acme/app REFUSED missing x; armed=0`],
+        ["armed=1", `scan exit 0 repos=4 scanned=4 failed=0 matched=6 armed=1; ${VET_ENTRIES}`],
+        ["missing armed counter", `scan exit 0 scanned=4 failed=0; ${VET_ENTRIES}`],
+        ["one armed=0 beside armed=1", `scan exit 0 scanned=4 failed=0 armed=0 armed=1; ${VET_ENTRIES}`],
+      ])("still refuses REFUSED outside the anchored hand-vet tail: %s", async (_name, predicate) => {
+        const result = await sweepDeclaration(predicate);
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+        expect(result.reason).toContain("(refused)");
+        expect(result.tier2Audit).toBeUndefined();
+      });
+
+      it("names the exempt hand-vet entry form in the refused-marker refusal", async () => {
+        const result = await sweepDeclaration(
+          `${PRIMARY_SCAN}; \`--vet=722 --repo=acme/app\` REFUSED (missing paperclip/approved, head 2d365ab)`,
+        );
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+        expect(result.reason).toContain("(refused)");
+        for (const text of [result.reason, result.remedy]) {
+          expect(text).toContain("`--vet=<digits> --repo=<owner>/<repo> REFUSED missing <text>`, separated by `; `");
+          expect(text).toContain("whole tail of the predicate after a primary scan asserting `exit 0` and `armed=0`");
+        }
+        const scanRefusal = await sweepDeclaration(`scan exit 0 scanned=4 failed=2 armed=0; ${VET_ENTRIES}`);
+        expect(scanRefusal.reason).toContain("failed_positive");
+        expect(scanRefusal.remedy).not.toContain("--vet=<digits>");
+      });
+
+      it("still refuses REFUSED hand-vets when only a vet entry asserts exit 0 (no explicit scan exit)", async () => {
+        const result = await sweepDeclaration(
+          "scanned=4 failed=0 armed=0; --vet=1 --repo=acme/app REFUSED missing approval status",
+        );
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("(refused)");
+      });
+
+      it("refuses a hand-vet entry that carries its own nonzero exit code", async () => {
+        const result = await sweepDeclaration(
+          `${PRIMARY_SCAN}; --vet=1 --repo=acme/app REFUSED missing paperclip/approved exit 1`,
+        );
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toContain("exit_nonzero");
+      });
     });
 
     // SUP-24299: "Liveness unverified." is the Tier 1 suffix. The record-only
