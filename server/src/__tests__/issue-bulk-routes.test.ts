@@ -212,7 +212,8 @@ describePostgres("bounded bulk issue read", () => {
     const single = await request(app(restricted)).get(`/api/issues/${issueIds[1]}`);
     const bulk = await request(app(restricted)).get(`/api/companies/${companyId}/issues/bulk`)
       .query({ ids: `${issueIds[0]},${issueIds[1]}` });
-    expect(single.status).toBe(403);
+    // Upstream's private-task gate answers a denied single read with 404.
+    expect(single.status).toBe(404);
     expect(bulk.status, JSON.stringify(bulk.body)).toBe(200);
     expect(bulk.body.issues.map((row: { id: string }) => row.id)).toEqual([issueIds[0]]);
     expect(bulk.body.missing).toEqual([issueIds[1]]);
