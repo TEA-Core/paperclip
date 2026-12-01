@@ -21,7 +21,9 @@ describe("private task production review", () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-private-review-");
     db = createDb(tempDb.connectionString);
     // Load the current route dependency graph during setup, outside assertion timeouts.
-    await Promise.all([import("../routes/issues.js"), import("../routes/projects.js")]);
+    // Fork guard (no-concurrent-module-imports): one module graph at a time.
+    await import("../routes/issues.js");
+    await import("../routes/projects.js");
   }, 120_000);
   afterAll(async () => { await tempDb?.cleanup(); });
 

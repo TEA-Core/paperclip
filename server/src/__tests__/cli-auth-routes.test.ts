@@ -101,7 +101,9 @@ describe("cli auth routes", () => {
     vi.resetAllMocks();
     // Cold route transforms are fixture setup, not HTTP request latency.
     // Use the hook budget while preserving the request tests' normal timeout.
-    await Promise.all([import("../routes/access.js"), import("../middleware/index.js")]);
+    // Fork guard (no-concurrent-module-imports): one module graph at a time.
+    await import("../routes/access.js");
+    await import("../middleware/index.js");
   });
 
   it("creates a CLI auth challenge with approval metadata", async () => {

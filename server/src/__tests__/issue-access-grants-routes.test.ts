@@ -73,7 +73,9 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
     db = createDb(tempDb.connectionString);
     process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
     // Load the current route dependency graph during setup, outside assertion timeouts.
-    await Promise.all([import("../routes/issues.js"), import("../routes/projects.js")]);
+    // Fork guard (no-concurrent-module-imports): one module graph at a time.
+    await import("../routes/issues.js");
+    await import("../routes/projects.js");
   }, 120_000);
 
   afterEach(async () => {
