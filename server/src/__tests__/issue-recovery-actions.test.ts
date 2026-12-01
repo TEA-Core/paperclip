@@ -3070,8 +3070,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   it.each([
     ["git_worktree_not_reusable", false],
     ["git_worktree_branch_incoherence", false],
+    ["git_worktree_recorded_branch_repointed", false],
     ["git_worktree_registry_unreadable", true],
     ["git_worktree_base_materialization_failed", true],
+    ["git_worktree_live_contention", true],
   ] as const)(
     "the stale-action sweep re-fires a workspace validation action with reason %s only when it is transient",
     async (reason, reFires) => {
@@ -3111,6 +3113,57 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         expect(sweep.reFired).toBe(0);
         expect(sweep.nonWakeableSkipped).toBe(1);
         expect(row).toMatchObject({ status: "active", attemptCount: 1 });
+        expect(enqueueWakeup).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  // A refusal caused by another workspace's live run on the same worktree or
+  // branch clears when that run ends, so its owner is woken; a recorded branch
+  // re-pointed away from the worktree's branch waits for a manual repair.
+  it.each([
+    ["git_worktree_live_contention", true],
+    ["git_worktree_recorded_branch_repointed", false],
+  ] as const)(
+    "wakes the owner of a workspace validation action with reason %s only when it is transient",
+    async (reason, wakesOwner) => {
+      const { companyId, managerId, coderId, sourceIssue, prefix } = await seedCompany();
+      await seedUnresolvedBlocker({ companyId, prefix, relatedIssueId: sourceIssue.id });
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+
+      await recovery.escalateStrandedAssignedIssue({
+        issue: sourceIssue,
+        previousStatus: "in_progress",
+        latestRun: {
+          id: randomUUID(),
+          agentId: coderId,
+          status: "failed",
+          error: "workspace not reusable",
+          errorCode: "workspace_validation_failed",
+          contextSnapshot: {},
+          livenessState: "failed",
+          resultJson: { workspaceValidation: { reason, fingerprint: `workspace:${reason}` } },
+        },
+        recoveryCause: "workspace_validation_failed",
+      });
+
+      const [action] = await db
+        .select()
+        .from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
+      if (wakesOwner) {
+        expect(action?.wakePolicy).toMatchObject({ type: "wake_owner", ownerAgentId: managerId });
+        expect(enqueueWakeup).toHaveBeenCalledWith(
+          managerId,
+          expect.objectContaining({ reason: "source_scoped_recovery_action" }),
+        );
+      } else {
+        expect(action?.wakePolicy).toMatchObject({
+          type: "manual_repair_required",
+          reason: "workspace_validation_failed",
+        });
+        expect(action?.nextAction).toContain("Check out or merge the recorded branch");
         expect(enqueueWakeup).not.toHaveBeenCalled();
       }
     },

@@ -16,7 +16,6 @@ import {
   issues,
   MIGRATIONS_FOLDER,
   projectWorkspaces,
-  workspaceOperations,
   workspaceRuntimeServices,
 } from "@paperclipai/db";
 import {
@@ -1335,6 +1334,8 @@ function stripRemoteUrlCredentials(remoteUrl: string): string {
 }
 
 const GIT_WORKTREE_BRANCH_INCOHERENCE_REASON = "git_worktree_branch_incoherence";
+const GIT_WORKTREE_LIVE_CONTENTION_REASON = "git_worktree_live_contention";
+const GIT_WORKTREE_RECORDED_BRANCH_REPOINTED_REASON = "git_worktree_recorded_branch_repointed";
 const WORKTREE_METADATA_MISSING_REASON = "worktree_metadata_missing";
 
 type GitWorktreeCleanliness = SharedGitWorktreeBranchIncoherenceEvidence["cleanliness"];
@@ -2100,7 +2101,11 @@ function branchIncoherenceValidationFailure(evidence: GitWorktreeBranchIncoheren
   return new WorkspaceRuntimeValidationFailure(
     message,
     {
-      workspaceValidation: evidence,
+      workspaceValidation: evidence.reason === GIT_WORKTREE_BRANCH_INCOHERENCE_REASON
+        && !evidence.safeRepair.succeeded
+        && evidence.contention?.activeRun
+        ? { ...evidence, reason: GIT_WORKTREE_LIVE_CONTENTION_REASON }
+        : evidence,
     },
   );
 }
@@ -6859,45 +6864,55 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
   return `Persisted git worktree at ${input.worktreePath} was on "${currentBranch}" but the workspace records branch "${recordedBranch}", so Paperclip switched the clean worktree to "${recordedBranch}".${createdNote} Commits on "${currentBranch}" remain reachable from that branch.`;
 }
 
-// The branch a persisted worktree was created on is recorded by the
-// `git worktree add` operation that created (or re-attached) it. The
-// workspace's recorded branch can be re-pointed later, for example at a branch
-// a pull request was opened from in another checkout, while the worktree stays
-// on the branch it was created on. Returns the worktree's checked-out branch
-// only when it differs from the recorded branch, it is the branch the latest
-// successful `git worktree add` for this execution workspace checked out, and
-// the workspace belongs to `sourceIssueId`. Returns null in every other case,
-// so a worktree on an unrelated branch or owned by another issue stays refused.
-async function readOwnWorktreeCreationBranchCheckout(input: {
+// Names why a persisted worktree whose HEAD is on another local branch than
+// the recorded one could not be switched to it. Another workspace's live run on
+// that worktree or branch clears on its own, so that refusal is retryable.
+// Otherwise the recorded branch was re-pointed after the worktree was created
+// on its own branch (or HEAD moved off it), and only a manual repair resolves
+// it. The recorded branch is never rewritten here.
+async function describePersistedWorktreeBranchMismatchRefusal(input: {
   db: Db | null;
   worktreePath: string;
   recordedBranch: string | null;
   executionWorkspaceId: string | null;
-  sourceIssueId: string | null;
-}): Promise<string | null> {
-  if (!input.db || !input.executionWorkspaceId || !input.sourceIssueId) return null;
+  sourceIssue: ExecutionWorkspaceIssueRef | null;
+}): Promise<{
+  reason: typeof GIT_WORKTREE_LIVE_CONTENTION_REASON | typeof GIT_WORKTREE_RECORDED_BRANCH_REPOINTED_REASON;
+  detail: string;
+  recordedBranch: string;
+  currentBranch: string;
+  contention: GitWorktreeBranchContention | null;
+} | null> {
+  const recordedBranch = input.recordedBranch?.trim();
+  if (!recordedBranch) return null;
   const currentBranch = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], input.worktreePath)
     .catch(() => null);
-  if (!currentBranch || currentBranch === input.recordedBranch?.trim()) return null;
-  const [workspace] = await input.db
-    .select({ companyId: executionWorkspaces.companyId, sourceIssueId: executionWorkspaces.sourceIssueId })
-    .from(executionWorkspaces)
-    .where(eq(executionWorkspaces.id, input.executionWorkspaceId));
-  if (!workspace || workspace.sourceIssueId !== input.sourceIssueId) return null;
-  const [creation] = await input.db
-    .select({ metadata: workspaceOperations.metadata })
-    .from(workspaceOperations)
-    .where(and(
-      eq(workspaceOperations.companyId, workspace.companyId),
-      eq(workspaceOperations.executionWorkspaceId, input.executionWorkspaceId),
-      eq(workspaceOperations.phase, "worktree_prepare"),
-      eq(workspaceOperations.status, "succeeded"),
-      sql`${workspaceOperations.command} like 'git worktree add %'`,
-    ))
-    .orderBy(desc(workspaceOperations.startedAt))
-    .limit(1);
-  const creationBranch = creation?.metadata?.branchName;
-  return typeof creationBranch === "string" && creationBranch === currentBranch ? currentBranch : null;
+  if (!currentBranch || currentBranch === recordedBranch) return null;
+  const contention = await findGitWorktreeBranchContention({
+    db: input.db,
+    sourceIssue: input.sourceIssue,
+    executionWorkspaceId: input.executionWorkspaceId,
+    worktreePath: input.worktreePath,
+    actualBranchName: currentBranch,
+  });
+  if (contention?.activeRun) {
+    return {
+      reason: GIT_WORKTREE_LIVE_CONTENTION_REASON,
+      detail: `The worktree HEAD is on branch "${currentBranch}", not the recorded branch "${recordedBranch}": `
+        + `${formatBranchContentionRefusal("switching to the recorded branch", contention)}. Recovery retries after that run ends.`,
+      recordedBranch,
+      currentBranch,
+      contention,
+    };
+  }
+  return {
+    reason: GIT_WORKTREE_RECORDED_BRANCH_REPOINTED_REASON,
+    detail: `The worktree HEAD is on branch "${currentBranch}", not the recorded branch "${recordedBranch}": the workspace's recorded branch was re-pointed to "${recordedBranch}" after the worktree was created, or HEAD was moved off it since, and the worktree cannot be switched to "${recordedBranch}" safely. `
+      + `Check out or merge "${recordedBranch}" in that worktree, or reset the issue to a new execution workspace.`,
+    recordedBranch,
+    currentBranch,
+    contention,
+  };
 }
 
 export async function ensurePersistedExecutionWorkspaceAvailable(input: {
@@ -6984,20 +6999,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   if (await directoryExists(cwd)) {
     const reuseWorktreePath = realized.worktreePath ?? cwd;
     const repairWarnings: string[] = [];
-    const reuseIsGitCheckout = await isGitCheckout(reuseWorktreePath);
-    // A worktree still on the branch it was created on for this issue is not
-    // drift when only the recorded branch moved: the coherence repairs below
-    // would quarantine or re-point that branch's work, so they are skipped.
-    const ownCreationBranchCheckout = reuseIsGitCheckout
-      ? await readOwnWorktreeCreationBranchCheckout({
-          db: input.db ?? null,
-          worktreePath: reuseWorktreePath,
-          recordedBranch: realized.branchName,
-          executionWorkspaceId: input.workspace.id ?? null,
-          sourceIssueId: input.issue?.id ?? null,
-        })
-      : null;
-    if (reuseIsGitCheckout && realized.branchCreatedByRuntime && !ownCreationBranchCheckout) {
+    if (await isGitCheckout(reuseWorktreePath) && realized.branchCreatedByRuntime) {
       // Branch-coherence repair may check out another branch, adopt a forward
       // branch, or move the recorded ref from a detached HEAD. Those repairs
       // are valid only for a branch that this runtime created. An attached
@@ -7081,45 +7083,17 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
         });
       }
     }
-    if (
-      !validation.valid
-      && validation.reasonCode === "branch_mismatch"
-      && input.preserveRecordedCheckoutBranch !== true
-      && ownCreationBranchCheckout
-    ) {
-      // The recorded branch was re-pointed after this issue's own worktree was
-      // created, and the worktree could not be switched to it safely. Reuse
-      // the worktree on the branch it was created on, unless another workspace
-      // has a live run on it, and record that branch again so finalization
-      // checks the branch the run actually used. The re-pointed branch's tip
-      // is not moved.
-      const contention = await findGitWorktreeBranchContention({
-        db: input.db ?? null,
-        sourceIssue: input.issue,
-        executionWorkspaceId: input.workspace.id ?? null,
-        worktreePath: reuseWorktreePath,
-        actualBranchName: ownCreationBranchCheckout,
-      });
-      if (!contention?.activeRun) {
-        const ownBranchValidation = await validateLinkedGitWorktree({
-          repoRoot,
-          worktreePath: reuseWorktreePath,
-          expectedBranchName: ownCreationBranchCheckout,
-        });
-        if (ownBranchValidation.valid) {
-          repairWarnings.push(
-            `Persisted git worktree at ${reuseWorktreePath} is on "${ownCreationBranchCheckout}", the branch it was created on for this issue, `
-              + `but the workspace records branch "${realized.branchName ?? ""}". Paperclip reused the worktree on "${ownCreationBranchCheckout}" `
-              + `and records that branch for the workspace again; "${realized.branchName ?? ""}" was not changed.`,
-          );
-          realized.branchName = ownCreationBranchCheckout;
-          // Ownership metadata described the re-pointed branch, not this one.
-          realized.branchCreatedByRuntime = false;
-          validation = ownBranchValidation;
-        }
-      }
-    }
     if (!validation.valid) {
+      const branchMismatchRefusal = validation.reasonCode === "branch_mismatch"
+        && input.preserveRecordedCheckoutBranch !== true
+        ? await describePersistedWorktreeBranchMismatchRefusal({
+            db: input.db ?? null,
+            worktreePath: reuseWorktreePath,
+            recordedBranch: realized.branchName,
+            executionWorkspaceId: input.workspace.id ?? null,
+            sourceIssue: input.issue,
+          })
+        : null;
       throw new WorkspaceRuntimeValidationFailure(
         // `repoRoot` is the repository the registration was looked up in, and
         // `baseCwd` is what it was derived from. Without them a `not_registered`
@@ -7128,11 +7102,19 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
         // it is compared against is re-derived on every run and can move. That
         // ambiguity is what made one such move take a day to find.
         `Persisted git worktree "${reuseWorktreePath}" is not reusable (${validation.reason}), `
-          + `as resolved against repository root "${repoRoot}".`,
+          + `as resolved against repository root "${repoRoot}".`
+          + (branchMismatchRefusal ? ` ${branchMismatchRefusal.detail}` : ""),
         {
           workspaceValidation: {
-            reason: "git_worktree_not_reusable",
+            reason: branchMismatchRefusal?.reason ?? "git_worktree_not_reusable",
             reasonCode: validation.reasonCode,
+            ...(branchMismatchRefusal
+              ? {
+                  expectedBranch: branchMismatchRefusal.recordedBranch,
+                  actualBranch: branchMismatchRefusal.currentBranch,
+                  contention: branchMismatchRefusal.contention,
+                }
+              : {}),
             worktreePath: reuseWorktreePath,
             repoRoot,
             baseCwd,

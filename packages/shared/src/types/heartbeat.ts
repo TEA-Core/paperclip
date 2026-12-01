@@ -101,7 +101,10 @@ export type GitWorktreeBranchAncestryVerdict =
 export type GitWorktreeInProgressOperation =
   "rebase" | "merge" | "cherry_pick" | "revert" | "bisect";
 
-export type GitWorktreeBranchIncoherenceReason = "git_worktree_branch_incoherence" | "worktree_metadata_missing";
+export type GitWorktreeBranchIncoherenceReason =
+  | "git_worktree_branch_incoherence"
+  | "git_worktree_live_contention"
+  | "worktree_metadata_missing";
 
 export interface GitWorktreeBranchIncoherenceEvidence {
   reason: GitWorktreeBranchIncoherenceReason;

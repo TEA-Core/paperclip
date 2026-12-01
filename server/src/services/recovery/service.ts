@@ -611,15 +611,18 @@ function readWorkspaceValidationFingerprint(
   return readNonEmptyString(payload?.fingerprint);
 }
 
-// Workspace validation reasons caused by an external read that can fail once
-// and succeed unchanged on the next attempt: cloning the base repository and
-// listing the git worktree registry. Every other workspace validation failure
-// is a property of the stored workspace, branch, or configuration, so a
-// recovery run recomputes the same refusal on the same workspace. Recovery
-// waits for a repair instead of spending its attempts on those.
+// Workspace validation reasons that can clear without a repair: an external
+// read that can fail once and succeed unchanged on the next attempt (cloning
+// the base repository, listing the git worktree registry), and another
+// workspace's live run on the same worktree or branch, which ends on its own.
+// Every other workspace validation failure is a property of the stored
+// workspace, branch, or configuration, so a recovery run recomputes the same
+// refusal on the same workspace. Recovery waits for a repair instead of
+// spending its attempts on those.
 const TRANSIENT_WORKSPACE_VALIDATION_REASONS = new Set<string>([
   "git_worktree_base_materialization_failed",
   "git_worktree_registry_unreadable",
+  "git_worktree_live_contention",
 ]);
 
 function isNonRetryableWorkspaceValidationReason(reason: unknown): boolean {
@@ -4425,6 +4428,10 @@ export function recoveryService(
         : recoveryCause === "workspace_validation_failed"
           ? readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_branch_incoherence"
             ? "Repair the source issue git worktree branch incoherence, or choose a new execution workspace, before resuming adapter execution."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_live_contention"
+              ? "Wait for the other workspace's live run on this git worktree or branch to finish; recovery retries the original assignee afterwards."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_repointed"
+              ? "Check out or merge the recorded branch in the persisted git worktree, or reset the issue to a new execution workspace, before resuming adapter execution."
             : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_base_materialization_failed"
               ? "Repair the project workspace repository URL or clone access, or configure a local checkout cwd, before resuming adapter execution."
               : "Repair the source issue workspace link, project workspace cwd, or git checkout before resuming adapter execution."

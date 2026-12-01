@@ -612,7 +612,7 @@ async function expectContainedWorkspaceBranchFailure(input: {
   const workspaceValidation = asRecord(asRecord(finishedRun?.resultJson).workspaceValidation);
   const provenance = asRecord(workspaceValidation.provenance);
   expect(workspaceValidation).toMatchObject({
-    reason: "git_worktree_branch_incoherence",
+    reason: "git_worktree_live_contention",
     sourceIssueId: input.sourceIssueId,
     expectedBranch: input.expectedBranch,
     actualBranch: input.actualBranch,
@@ -694,13 +694,13 @@ async function expectContainedWorkspaceBranchFailure(input: {
         }),
       }),
     }),
-    nextAction: expect.stringContaining("choose a new execution workspace"),
+    nextAction: expect.stringContaining("live run on this git worktree or branch to finish"),
     // The fork routes a stranded recovery action to an owner AGENT via the
-    // manager ladder, but branch incoherence is structural: the action waits for
-    // a repair instead of waking the owner onto the same refused workspace.
+    // manager ladder. Another workspace's live run on the branch ends on its
+    // own, so the contention refusal keeps the owner wake.
     wakePolicy: expect.objectContaining({
-      type: "manual_repair_required",
-      reason: "workspace_validation_failed",
+      type: "wake_owner",
+      reason: "source_scoped_recovery_action",
       ownerAgentId: expect.any(String),
     }),
   });
