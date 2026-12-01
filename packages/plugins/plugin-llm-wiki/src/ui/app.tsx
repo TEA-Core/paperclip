@@ -3335,22 +3335,14 @@ function PageDetail({ context, path, spaceSlug }: { context: { companyId: string
 
   if (!path) return <div style={{ padding: isMobile ? 16 : 28, color: tokens.muted, fontSize: 13 }}>Pick a page from the tree.</div>;
   if (content.loading) return <div style={{ padding: isMobile ? 16 : 28, color: tokens.muted, fontSize: 13 }}>Loading {path}…</div>;
-  if (content.error && path.startsWith("raw/")) {
-    return (
-      <div style={{ padding: isMobile ? 16 : 28, display: "grid", gap: 12 }}>
-        <Callout tone="warn">
-          The captured source <Mono>{path}</Mono> is indexed but no longer exists in the configured wiki folder. Refresh the wiki or re-ingest the source to restore it.
-        </Callout>
-        <Tiny>{content.error.message}</Tiny>
-      </div>
-    );
-  }
   if (content.error) return <div style={{ padding: isMobile ? 16 : 28 }}><Callout tone="danger">Failed to read {path}: {content.error.message}</Callout></div>;
   if (!content.data) {
     return (
       <div style={{ padding: isMobile ? 16 : 28 }}>
         <Callout tone="warn">
-          <Mono>{path}</Mono> is indexed but no longer exists in the configured wiki folder. Refresh the wiki to update the index.
+          {path.startsWith("raw/")
+            ? <>The captured source <Mono>{path}</Mono> is indexed but no longer exists in the configured wiki folder. Refresh the wiki or re-ingest the source to restore it.</>
+            : <><Mono>{path}</Mono> is indexed but no longer exists in the configured wiki folder. Refresh the wiki to update the index.</>}
         </Callout>
       </div>
     );
