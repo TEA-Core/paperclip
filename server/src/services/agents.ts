@@ -3,7 +3,7 @@ import { withAccountingTransaction } from "./accounting-transaction.js";
 import type { ActivityPublication } from "./activity-log.js";
 import { agentAppearanceSchema, randomAgentAppearance, resolveAgentAppearance, agentAvatarUrl } from "@paperclipai/shared";
 import { createHash, randomBytes } from "node:crypto";
-import { and, desc, eq, gte, inArray, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -20,8 +20,11 @@ import {
   decisionRetention,
   decisionTriage,
   decisionTriageEvents,
+  dotAgentBindings,
+  dotRunnerAssignments,
   heartbeatRuns,
   issues,
+  mcpOauthGrants,
   principalPermissionGrants,
 } from "@paperclipai/db";
 import {
@@ -1170,6 +1173,19 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           eq(principalPermissionGrants.principalType, "agent"),
           eq(principalPermissionGrants.principalId, id),
         ));
+        // The fork keeps a tombstone row, so upstream's ON DELETE effects from
+        // agents never fire. Apply them here: clear personal primaries, revoke the
+        // agent's OAuth grants and Dot bindings, and fence its live Dot assignments.
+        await clearPrimaryAgent(tx as unknown as Db, existing.companyId, id);
+        const revokedAt = new Date();
+        await tx.update(mcpOauthGrants).set({ revokedAt })
+          .where(and(eq(mcpOauthGrants.agentId, id), isNull(mcpOauthGrants.revokedAt)));
+        await tx.update(dotAgentBindings).set({
+          status: "revoked", generation: sql`${dotAgentBindings.generation} + 1`, revokedAt,
+          pairingCodeHash: null, challengeHash: null, updatedAt: revokedAt,
+        }).where(and(eq(dotAgentBindings.agentId, id), isNull(dotAgentBindings.revokedAt)));
+        await tx.update(dotRunnerAssignments).set({ status: "fenced" })
+          .where(and(eq(dotRunnerAssignments.agentId, id), inArray(dotRunnerAssignments.status, ["offered", "accepted"])));
         const tombstone = await tx
           .update(agents)
           .set({

@@ -110,7 +110,8 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       const [agent] = await queryDb.select().from(agents).where(and(eq(agents.id, grant.agentId), eq(agents.companyId, grant.companyId)));
       // Paused Dot connections retain only the broker's fence inbox and ack
       // authority. Each task/tool method independently rejects paused agents.
-      if (!agent || ["terminated", "pending_approval"].includes(agent.status)) throw invalidGrant();
+      // Fork: removed agents stay as `deleted` tombstones instead of hard-deleted rows.
+      if (!agent || ["terminated", "deleted", "pending_approval"].includes(agent.status)) throw invalidGrant();
       return { type: "agent", source: "mcp_oauth", agentId: agent.id, companyId: grant.companyId };
     }
     if (grant.purpose !== "personal") throw invalidGrant();
@@ -275,7 +276,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     if (!binding || binding.status !== "pairing" || binding.grantId || !binding.pairingExpiresAt || binding.pairingExpiresAt <= new Date()) throw invalidGrant();
     if (request.requestedCompanyId && request.requestedCompanyId !== binding.companyId) throw invalidGrant();
     const [agent] = await queryDb.select().from(agents).where(and(eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId))).for("update");
-    if (!agent || agent.adapterType !== "paperclip_runner" || ["paused", "terminated", "pending_approval"].includes(agent.status)) throw invalidGrant();
+    if (!agent || agent.adapterType !== "paperclip_runner" || ["paused", "terminated", "deleted", "pending_approval"].includes(agent.status)) throw invalidGrant();
     return { request, binding, agent };
   }
 
