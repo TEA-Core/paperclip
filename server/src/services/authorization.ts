@@ -558,6 +558,14 @@ const memoizeRunPolicy = createRequestPromiseMemo<
   AuthorizationMemoContext,
   { companyId: string; executionPolicy: Record<string, unknown> } | null
 >();
+// Fork (decision-queue listing keeps a flat query count): one batched privacy
+// read for a known actor and issue set. decide() reuses a positive result for
+// that exact actor object instead of two privacy queries per issue; a negative
+// or missing entry still takes the full per-issue path (and its audit log).
+const primedIssuePrivacyReads = new WeakMap<
+  AuthorizationMemoContext,
+  { actor: AuthorizationActor; companyId: string; readable: Set<string> }
+>();
 
 const responsibleUserSnapshotCache = new Map<
   string,
@@ -673,6 +681,20 @@ export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: Au
   return db.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), issuePrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
+}
+
+/** Prime decide() on this memo context with one privacy query over `issueIds`. */
+export async function primeIssuePrivacyReads(
+  db: Db | DbTransaction,
+  memoContext: AuthorizationMemoContext,
+  actor: AuthorizationActor,
+  companyId: string,
+  issueIds: string[],
+) {
+  if (issuePrivacyMode() === "off" || issueIds.length === 0) return;
+  const rows = await db.select({ id: issues.id }).from(issues)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds), issuePrivacyCondition(actor)));
+  primedIssuePrivacyReads.set(memoContext, { actor, companyId, readable: new Set(rows.map((row) => row.id)) });
 }
 
 /** Filter every externally reachable task query with the same privacy predicate. */
@@ -2788,6 +2810,13 @@ function authorizationServiceWithMemo(
       || intersectedDecision.reason === "allow_instance_admin"
       || intersectedDecision.reason === "allow_local_board"
       || issuePrivacyMode() === "off"
+    ) return intersectedDecision;
+
+    const primed = primedIssuePrivacyReads.get(memoContext);
+    if (
+      primed?.actor === input.actor
+      && primed.companyId === input.resource.companyId
+      && primed.readable.has(input.resource.issueId)
     ) return intersectedDecision;
 
     const issue = await db
