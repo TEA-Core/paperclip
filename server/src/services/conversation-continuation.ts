@@ -110,15 +110,13 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
         or ${environmentLeases.cleanupStatus} = 'failed'))`;
   const candidates = await db.select({
     // Only what the loop below probes and the blocker it returns; execution
-    // payloads (context, profile, usage) stay in storage. resultJson carries the
-    // upstream workspace-restore-recovery marker the loop reads.
+    // payloads (context, profile, result, usage) stay in storage.
     run: {
       id: heartbeatRuns.id,
       agentId: heartbeatRuns.agentId,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
-      resultJson: heartbeatRuns.resultJson,
     },
     activeLease,
   }).from(heartbeatRuns)
@@ -131,11 +129,18 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
         sql`${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'`),
     )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
   for (const { run, activeLease: leaseHeld } of candidates) {
-    if (hasRequiredWorkspaceRecovery(run.resultJson)) {
+    // Upstream's workspace-restore-recovery check reads two result keys. Fetch
+    // just those for this candidate rather than the whole result payload.
+    const [recoveryKeys] = await db.select({
+      workspaceRestoreFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceRestoreFailure'`,
+      workspaceRestoreRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'`,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    const recoveryResult: Record<string, unknown> | null = recoveryKeys ?? null;
+    if (hasRequiredWorkspaceRecovery(recoveryResult)) {
       const leases = await db.select().from(environmentLeases).where(and(
         eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, run.id),
       ));
-      const retainedIds = (run.resultJson!.workspaceRestoreRecovery as { leaseIds?: unknown }).leaseIds;
+      const retainedIds = (recoveryResult!.workspaceRestoreRecovery as { leaseIds?: unknown }).leaseIds;
       const remoteLeases = leases.filter(lease => lease.provider !== "local");
       const remoteStopped = Array.isArray(retainedIds) && retainedIds.length > 0
         && retainedIds.every(id => typeof id === "string" && remoteLeases.some(lease =>
