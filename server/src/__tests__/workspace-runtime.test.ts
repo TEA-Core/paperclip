@@ -9508,6 +9508,7 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
       "git_worktree_recorded_branch_repointed",
     ],
     ["the recorded branch cannot be fetched from origin", "none", false, "unreachable_origin", "git_worktree_recorded_branch_fetch_failed"],
+    ["the recorded branch was deleted on origin", "none", false, "deleted_on_origin", "git_worktree_recorded_branch_repointed"],
   ] as const)("refuses a persisted worktree with a re-pointed recorded branch when %s", async (
     _label,
     claimant,
@@ -9527,8 +9528,13 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
       await runGit(repoRoot, ["commit", "-q", "-m", "Delivery branch work"]);
       await runGit(repoRoot, ["checkout", "-q", "main"]);
       recordedTip = await readGit(repoRoot, ["rev-parse", recordedBranch]);
-    } else {
+    } else if (recordedSource === "unreachable_origin") {
       await runGit(repoRoot, ["remote", "add", "origin", path.join(repoRoot, "missing-origin.git")]);
+    } else {
+      const originPath = path.join(repoRoot, "origin.git");
+      await runGit(repoRoot, ["init", "-q", "--bare", originPath]);
+      await runGit(repoRoot, ["remote", "add", "origin", originPath]);
+      await runGit(repoRoot, ["push", "-q", "origin", "main"]);
     }
     const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", creationBranch);
     await fs.mkdir(path.dirname(worktreePath), { recursive: true });
@@ -9640,6 +9646,7 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
       code: "workspace_validation_failed",
       resultJson: {
         workspaceValidation: expect.objectContaining({
+          reason: "git_worktree_live_contention",
           cleanliness: "dirty",
           dirtyPathSample: expect.arrayContaining(["README.md", "untracked.txt"]),
           contention: expect.objectContaining({
@@ -9686,6 +9693,7 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
       code: "workspace_validation_failed",
       resultJson: {
         workspaceValidation: expect.objectContaining({
+          reason: "git_worktree_branch_incoherence",
           cleanliness: "dirty",
           dirtyPathSample: expect.arrayContaining(["README.md", "untracked.txt"]),
           contention: expect.objectContaining({

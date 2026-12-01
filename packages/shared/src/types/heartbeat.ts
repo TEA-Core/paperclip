@@ -157,6 +157,12 @@ export interface GitWorktreeBranchIncoherenceEvidence {
     attempted: boolean;
     succeeded: boolean;
     reason: string;
+    /**
+     * True when another workspace's claim on the branch was the only blocker
+     * of the safe repair. Optional so previously persisted evidence payloads
+     * stay valid.
+     */
+    blockedOnlyByLiveContention?: boolean;
   };
 }
 

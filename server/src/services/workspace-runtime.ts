@@ -2040,7 +2040,7 @@ async function inspectGitWorktreeBranchIncoherence(input: {
           ? "recorded branch is deleted but worktree is clean and already on the default branch"
           : "expected branch does not exist"
       : liveContention
-        ? formatRecordedBranchRestoreContentionRefusal(liveContention)
+        ? formatBranchContentionRefusal("recorded branch restore", liveContention)
         : !sameHead
           ? "expected branch and current HEAD differ"
           : "safe repair could not be proven";
@@ -2091,6 +2091,12 @@ async function inspectGitWorktreeBranchIncoherence(input: {
       attempted: false,
       succeeded: false,
       reason: safeRepairReason,
+      blockedOnlyByLiveContention: !eligible
+        && cleanliness === "clean"
+        && Boolean(registered)
+        && registeredBranchMatchesHead
+        && expectedBranchExists
+        && Boolean(liveContention),
     },
   };
 }
@@ -2102,7 +2108,10 @@ function branchIncoherenceValidationFailure(evidence: GitWorktreeBranchIncoheren
   return new WorkspaceRuntimeValidationFailure(
     message,
     {
-      workspaceValidation: isRefusedOnlyByLiveContention(evidence)
+      workspaceValidation: evidence.reason === GIT_WORKTREE_BRANCH_INCOHERENCE_REASON
+        && !evidence.safeRepair.succeeded
+        && evidence.safeRepair.blockedOnlyByLiveContention === true
+        && evidence.contention?.activeRun
         ? { ...evidence, reason: GIT_WORKTREE_LIVE_CONTENTION_REASON }
         : evidence,
     },
@@ -2114,20 +2123,6 @@ function formatBranchContentionRefusal(repairLabel: string, contention: GitWorkt
     ? ` with active run ${contention.activeRun.id}`
     : " with no active run";
   return `${repairLabel} refused because workspace ${contention.claimedByWorkspaceId} already claims the live branch${activeRunText}`;
-}
-
-function formatRecordedBranchRestoreContentionRefusal(contention: GitWorktreeBranchContention) {
-  return formatBranchContentionRefusal("recorded branch restore", contention);
-}
-
-// The safe-repair reason names the first blocker found, and another
-// workspace's live run is checked only after every other blocker. Any later
-// refusal overwrites that reason, so the reason itself is the marker.
-function isRefusedOnlyByLiveContention(evidence: GitWorktreeBranchIncoherenceEvidence) {
-  return evidence.reason === GIT_WORKTREE_BRANCH_INCOHERENCE_REASON
-    && !evidence.safeRepair.succeeded
-    && Boolean(evidence.contention?.activeRun)
-    && evidence.safeRepair.reason === formatRecordedBranchRestoreContentionRefusal(evidence.contention!);
 }
 
 function formatDirtyQuarantineContentionRefusal(contention: GitWorktreeBranchContention) {
@@ -2360,6 +2355,7 @@ async function quarantineDirtyWorktreeBranchIncoherence(input: {
   if (freshContention) {
     input.evidence.safeRepair.eligible = false;
     input.evidence.safeRepair.reason = formatDirtyQuarantineContentionRefusal(freshContention);
+    input.evidence.safeRepair.blockedOnlyByLiveContention = true;
     throw branchIncoherenceValidationFailure(input.evidence);
   }
 
@@ -2788,6 +2784,7 @@ export async function ensureGitWorktreeBranchCoherent(input: {
     if (evidence.contention) {
       evidence.safeRepair.eligible = false;
       evidence.safeRepair.reason = formatDirtyQuarantineContentionRefusal(evidence.contention);
+      evidence.safeRepair.blockedOnlyByLiveContention = true;
       throw branchIncoherenceValidationFailure(evidence);
     }
     await assertDirtyQuarantineRuntimeServicesStopped({
@@ -6838,7 +6835,13 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
     const remoteRef = `origin/${recordedBranch}`;
     if (!await remoteExists(input.repoRoot, "origin")) return refuse("unsafe");
     const fetchWarnings = await refreshRemoteTrackingBaseRef(input.repoRoot, remoteRef, input.resolveGitAuth);
-    if (fetchWarnings.length > 0) return refuse("recorded_branch_fetch_failed");
+    if (fetchWarnings.length > 0) {
+      return refuse(
+        fetchWarnings.some((warning) => /couldn't find remote ref/i.test(warning))
+          ? "unsafe"
+          : "recorded_branch_fetch_failed",
+      );
+    }
     createdFromRemote = await runGit(
       ["rev-parse", "--verify", `refs/remotes/${remoteRef}^{commit}`],
       input.repoRoot,

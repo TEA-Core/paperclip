@@ -3124,6 +3124,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   // re-pointed away from the worktree's branch waits for a manual repair.
   it.each([
     ["git_worktree_live_contention", true],
+    ["git_worktree_recorded_branch_fetch_failed", true],
     ["git_worktree_recorded_branch_repointed", false],
   ] as const)(
     "wakes the owner of a workspace validation action with reason %s only when it is transient",
@@ -3153,6 +3154,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         .select()
         .from(issueRecoveryActions)
         .where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
+      if (reason === "git_worktree_recorded_branch_fetch_failed") {
+        expect(action?.nextAction).toContain("Recovery retries fetching the recorded branch from origin");
+      }
       if (wakesOwner) {
         expect(action?.wakePolicy).toMatchObject({ type: "wake_owner", ownerAgentId: managerId });
         expect(enqueueWakeup).toHaveBeenCalledWith(

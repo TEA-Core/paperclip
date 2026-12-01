@@ -4432,6 +4432,8 @@ export function recoveryService(
             ? "Repair the source issue git worktree branch incoherence, or choose a new execution workspace, before resuming adapter execution."
             : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_live_contention"
               ? "Wait for the other workspace's live run on this git worktree or branch to finish; recovery retries the original assignee afterwards."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_fetch_failed"
+              ? "Recovery retries fetching the recorded branch from origin; if it keeps failing, check that origin is reachable and its credentials are valid."
             : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_repointed"
               ? "Check out or merge the recorded branch in the persisted git worktree, or reset the issue to a new execution workspace, before resuming adapter execution."
             : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_base_materialization_failed"
