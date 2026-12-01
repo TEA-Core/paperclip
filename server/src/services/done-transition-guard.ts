@@ -3027,6 +3027,8 @@ const RECORD_ONLY_PASS_CONTRADICTIONS = [
   phraseMarker("non_clean", /\bnon-clean\b/i),
   // Literal scan-failure contexts only; bare expected-negative "failed closed" stays valid.
   phraseMarker("failed_closed", /\b(?:failed[ \t]+closed\.[ \t]+All|scan[ \t]+failed[ \t]+closed[ \t]+on[ \t]+all[ \t]+4[ \t]+repos)\b/i),
+  // Judged on the whole predicate except a trailing run of `--vet` hand-vet entries
+  // that follows a clean primary scan (see recordOnlyRefusedScope).
   phraseMarker("refused", /\bREFUSED\b/),
   phraseMarker("partial_failure", /\bpartial[ \t]+failure\b/i),
 ] as const;
@@ -3039,6 +3041,36 @@ const RECORD_ONLY_PROBE_RUN_COUNTER_RE = new RegExp(
   "gi",
 );
 const RECORD_ONLY_PROBE_COUNTERS_REQUIRED_ENV = "PAPERCLIP_RECORD_ONLY_PROBE_COUNTERS_REQUIRED";
+
+// A `--vet=N --repo=OWNER/REPO` hand-vet prints REFUSED for a missing approval
+// status, which is expected evidence and not a failed scan. Only that exact entry
+// shape, as the trailing run of the predicate after the primary scan's counters, is
+// exempt from the REFUSED marker. Entries are separated by `;` or `,`.
+const HAND_VET_ENTRY =
+  String.raw`--vet=\d+ --repo=[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:: | - | )REFUSED(?: missing [\w/. -]+)?`;
+const HAND_VET_TAIL_RE = new RegExp(String.raw`^${HAND_VET_ENTRY}(?:[;,] ${HAND_VET_ENTRY})*$`);
+const RECORD_ONLY_HAND_VET_FORM =
+  "REFUSED is accepted only in hand-vet entries of the exact form " +
+  "`--vet=<digits> --repo=<owner>/<repo> REFUSED missing <text>`, separated by `; `, " +
+  "forming the whole tail of the predicate after a primary scan asserting `exit 0` and `armed=0`; " +
+  "keep each vet's nonzero exit code outside the predicate.";
+
+// The text the REFUSED marker is judged on. REFUSED is exempt only in the hand-vet
+// tail, and only when the primary scan portion before it asserts an explicit
+// `exit 0` and `armed=0` (every armed= counter zero) and holds no `--vet` or
+// REFUSED text itself. Anything else is judged whole, so a REFUSED primary probe,
+// unrelated REFUSED text, or a lookalike vet line in the middle stays fatal.
+function recordOnlyRefusedScope(predicate: string): string {
+  const tailStart = predicate.indexOf("--vet=");
+  if (tailStart < 0) return predicate;
+  const primary = predicate.slice(0, tailStart);
+  if (!HAND_VET_TAIL_RE.test(predicate.slice(tailStart).trim().replace(/\.$/, ""))) return predicate;
+  const counters = [...primary.matchAll(RECORD_ONLY_PROBE_RUN_COUNTER_RE)];
+  const explicitExitZero = counters.some((m) => m[1]!.trim().toLowerCase() === "exit" && isZeroDecimal(m[2]!));
+  const armed = [...primary.matchAll(new RegExp(String.raw`\barmed=${DECIMAL}`, "gi"))];
+  const armedZero = armed.length > 0 && armed.every((m) => isZeroDecimal(m[1]!));
+  return explicitExitZero && armedZero ? primary : predicate;
+}
 
 const NON_NEGATIVE_INTEGER_RE = /^\+?\d+\.?$/;
 
@@ -3282,11 +3314,14 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
   const normalizedPredicate = predicateResult!.replace(/\s+/g, " ");
   const counterRefusal = checkRecordOnlyProbeCounters(normalizedPredicate);
   if (counterRefusal) return counterRefusal;
+  const refusedScope = recordOnlyRefusedScope(normalizedPredicate);
   for (const marker of RECORD_ONLY_PASS_CONTRADICTIONS) {
-    if (marker.matches(normalizedPredicate)) {
+    if (marker.matches(marker.name === "refused" ? refusedScope : normalizedPredicate)) {
       const remedy =
         "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
-        `predicate genuinely passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+        "predicate genuinely passes. " +
+        (marker.name === "refused" ? `${RECORD_ONLY_HAND_VET_FORM} ` : "") +
+        `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
       return {
         ...refuseTier2(
           `record-only close Tier 2 result: pass contradicts failed probe evidence (${marker.name}); ` +
