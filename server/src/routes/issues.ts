@@ -6844,13 +6844,13 @@ export function issueRoutes(
         })
     ).filter((stageId) => stageId !== close.decidedStageId);
   /**
-   * Whether the close must prove its head: the card has a decision row, the
-   * close rests on at least one recorded approval (a final-stage approval
-   * rests only on the other stages' approvals), and the card records a
-   * delivery (`cardRecordsDelivery`: a delivery branch, a recorded delivery
-   * identity in `executionState.delivery`, a pull request or a delivery
-   * receipt). A review ladder with no delivery record of any kind closes as
-   * before.
+   * Whether the close must prove its head: the card has a decision row and
+   * records a delivery (`cardRecordsDelivery`: a delivery branch, a recorded
+   * delivery identity in `executionState.delivery`, a pull request or a
+   * delivery receipt). A `done` that records no decision of its own needs the
+   * proof even when it rests on no approved stage; only a final-stage approval
+   * that rests on no other stage's recorded approval is exempt. A review
+   * ladder with no delivery record of any kind closes as before.
    */
   const closeNeedsHeadProof = async (
     executor: Db,
