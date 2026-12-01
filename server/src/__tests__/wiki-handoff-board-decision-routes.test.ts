@@ -530,6 +530,47 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
     });
   });
 
+  it("closes an agent reviewer's final-stage done on the canonical Maintainer", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: maintainer.id,
+    });
+    // A wiki report has no repository deliverable.
+    await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, card.id));
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: reviewer.id,
+      status: "running",
+      startedAt: new Date(Date.now() - 60_000),
+      contextSnapshot: { issueId: card.id },
+    });
+
+    const res = await request(createApp(agentActor(reviewer.id, company.id, runId)))
+      .patch(`/api/issues/${card.id}`)
+      .set("X-Paperclip-Run-Id", runId)
+      .send({
+        status: "done",
+        comment: "Approved: weekly report reads correctly.",
+        doneTier: {
+          tier: "tier2",
+          probeEvidence:
+            `record-only probe \`curl -sf https://wiki.example/weekly\` target https://wiki.example/weekly observed ${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")} result: pass exit 0 report page renders`,
+        },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const after = await readBack(card.id);
+    expect(after).toMatchObject({ status: "done", assigneeAgentId: maintainer.id, assigneeUserId: null });
+    expect(after.executionState).toMatchObject({ status: "completed", completedStageIds: [STAGE_ID] });
+    await expect(decisionCount(card.id)).resolves.toBe(1);
+    expect(wakeups).toEqual([]);
+  });
+
   it("leaves a non-Wiki user-assigned card with no return-to queued unassigned", async () => {
     const { company, reviewer } = await seedWikiCompany();
     const card = await seedInReviewHandoff({

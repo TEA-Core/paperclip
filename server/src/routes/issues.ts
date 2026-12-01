@@ -22192,6 +22192,29 @@ export function issueRoutes(
       };
     }
     Object.assign(updateFields, transition.patch);
+    // A reviewer's final-stage `done` approval of a Wiki handoff keeps the
+    // reviewer as assignee, which the Wiki handoff guard refuses. Close the
+    // card on the live canonical Maintainer instead (a closed card is not
+    // woken). With no live canonical Maintainer the guard still refuses it.
+    if (
+      transition.decision?.outcome === "approved" &&
+      updateFields.status === "done" &&
+      updateFields.assigneeAgentId === undefined &&
+      updateFields.assigneeUserId === undefined &&
+      isWikiHandoffTitle(updateFields.title !== undefined ? updateFields.title : existing.title)
+    ) {
+      const canonicalMaintainerAgentId = await resolveCanonicalWikiMaintainerAgentId(db, existing.companyId, {
+        title: updateFields.title !== undefined ? updateFields.title : existing.title,
+        description: updateFields.description !== undefined ? updateFields.description : existing.description,
+      });
+      if (
+        isResolvedWikiMaintainerAgentId(canonicalMaintainerAgentId) &&
+        existing.assigneeAgentId !== canonicalMaintainerAgentId
+      ) {
+        updateFields.assigneeAgentId = canonicalMaintainerAgentId;
+        updateFields.assigneeUserId = null;
+      }
+    }
     // Reject a precondition that would otherwise degrade to close, auto-skip or
     // a reviewer decision before any goal/run side effect can occur.
     if (preparedReviewEntry && (transition.patch.status !== "in_review" || transition.decision)) {
