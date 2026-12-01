@@ -1763,6 +1763,17 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         await refused(fixture, 409, "review_entry_workspace_shared");
       });
 
+      it("lists the blockers of its own shared worktree on the operator read", async () => {
+        const fixture = await documentFixture();
+        const sharerId = randomUUID();
+        await db.insert(issues).values({ id: sharerId, companyId: fixture.companyId, title: "Child sharing the worktree",
+          executionWorkspaceId: fixture.executionWorkspaceId });
+        const read = await request(app).get(`/api/issues/${fixture.identifier}/review-entry-blockers`).set("x-test-actor",
+          JSON.stringify({ type: "board", source: "session", userId: "cloud-user-1", companyIds: [fixture.companyId] }));
+        expect(read.status, JSON.stringify(read.body)).toBe(200);
+        expect(read.body.map((row: { source: string; id: string }) => [row.source, row.id])).toEqual([["issues", sharerId]]);
+      });
+
       it("refuses a closed workspace", async () => {
         const fixture = await documentFixture();
         await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() })

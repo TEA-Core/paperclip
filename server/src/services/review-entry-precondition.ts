@@ -364,7 +364,7 @@ async function* reviewEntryBlockers(
 
 /** Diagnostic only: no Git/provider proof, locks, mutation or admission token. */
 export async function listReviewEntryBlockers(db: Db, issue: Subject) {
-  const { workspace } = await readBinding(db, issue, "noRepositoryDelivery");
+  const { workspace } = await readBinding(db, issue, "ownWorktreeDocument");
   const own = await physicalPath(workspace.providerRef!).catch(() =>
     fail("workspace_unverified", "The isolated workspace path could not be verified."));
   const blockers: ReviewEntryBlocker[] = [];
