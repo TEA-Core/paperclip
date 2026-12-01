@@ -4105,7 +4105,7 @@ async function resolveMergedBeforeVerdictLanding(
       ...refusal,
       landingProofRefusal: {
         code: "merged_first_reviewed_head_unrecorded",
-        reason: `the linked pull request ${label} is MERGED, but the control plane recorded no reviewed head with its approval time (executionState.approvalStatus.approvedHeadSha and approvedAt) for this card`,
+        reason: `the linked pull request ${primaryPr.owner}/${primaryPr.repo}#${primaryPr.pullRequestNumber} is MERGED, but the control plane recorded no reviewed head with its approval time (executionState.approvalStatus.approvedHeadSha and approvedAt) for this card`,
       },
       remedy:
         "every linked pull_request work product is MERGED, but the control plane recorded no reviewed head for this " +
