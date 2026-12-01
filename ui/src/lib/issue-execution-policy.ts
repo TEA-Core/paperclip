@@ -69,7 +69,10 @@ export function buildExecutionPolicy(input: {
   const mode = existingPolicy?.mode ?? "normal";
   const stages: IssueExecutionPolicy["stages"] = [];
   const monitor = input.existingPolicy?.monitor ?? null;
-  const existingStages = existingPolicy?.stages ?? [];
+  // Read stages from the caller's policy, not the parsed copy: parsing fills
+  // the `pre_merge` phase default, and a re-save must not write a phase the
+  // stage never had.
+  const existingStages = input.existingPolicy?.stages ?? [];
 
   const existingReviewStage = existingStages.find((stage) => stage.type === "review");
   const reviewParticipants = mergeParticipants(existingReviewStage?.participants, input.reviewerValues);
