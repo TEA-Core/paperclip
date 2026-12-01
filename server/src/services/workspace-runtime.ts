@@ -6763,6 +6763,28 @@ async function finishPreservedCheckout(
   };
 }
 
+// `git ls-remote --exit-code` exits 2 only when the remote answered and has no
+// matching ref, independent of the locale git prints messages in. Any other
+// failure (an unreachable remote, rejected credentials) is not proof the
+// branch is gone.
+async function isBranchMissingOnRemote(
+  repoRoot: string,
+  remote: string,
+  branch: string,
+  resolveGitAuth?: GitRemoteAuthProvider | null,
+): Promise<boolean> {
+  const remoteUrl = await runGit(["remote", "get-url", remote], repoRoot).catch(() => null);
+  if (!remoteUrl) return false;
+  const auth = resolveGitAuth ? await resolveGitAuth(remoteUrl).catch(() => null) : null;
+  const proc = await executeProcess({
+    command: "git",
+    args: [...(auth?.configArgs ?? []), "ls-remote", "--exit-code", remote, `refs/heads/${branch}`],
+    cwd: repoRoot,
+    env: auth ? { ...process.env, ...auth.env } : undefined,
+  }).catch(() => null);
+  return proc?.code === 2;
+}
+
 // A workspace's recorded branch can change after its worktree was created, for
 // example when the record is aligned to the branch a pull request was opened
 // from. The persisted worktree then stays on the branch it was created on, and
@@ -6837,7 +6859,7 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
     const fetchWarnings = await refreshRemoteTrackingBaseRef(input.repoRoot, remoteRef, input.resolveGitAuth);
     if (fetchWarnings.length > 0) {
       return refuse(
-        fetchWarnings.some((warning) => /couldn't find remote ref/i.test(warning))
+        await isBranchMissingOnRemote(input.repoRoot, "origin", recordedBranch, input.resolveGitAuth)
           ? "unsafe"
           : "recorded_branch_fetch_failed",
       );
