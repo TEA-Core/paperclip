@@ -57,7 +57,7 @@ function withRoot(fn) {
   }
 }
 
-function runHelper(root, { action, input, curlMode, apiBase, access } = {}) {
+function runHelper(root, { action, input, curlMode, apiBase, access, extraEnv } = {}) {
   const env = {
     ...process.env,
     PAPERCLIP_API_URL: apiBase ?? "http://broker.invalid",
@@ -67,6 +67,7 @@ function runHelper(root, { action, input, curlMode, apiBase, access } = {}) {
     FAKE_CURL_MODE: curlMode ?? "ok",
     FAKE_CURL_CALLS: path.join(root, "curl-calls.log"),
     PATH: `${root}/bin:${process.env.PATH}`,
+    ...extraEnv,
   };
   return spawnSync("bash", [HELPER, action ?? "get"], {
     input: input ?? "protocol=https\nhost=github.com\n",
@@ -86,7 +87,7 @@ function readCalls(root) {
     .filter((s) => s.length > 0);
 }
 
-function runWrapper(root, { args = [], curlMode, tokenFile } = {}) {
+function runWrapper(root, { args = [], curlMode, tokenFile, extraEnv } = {}) {
   const env = {
     ...process.env,
     PAPERCLIP_API_URL: "http://broker.invalid",
@@ -97,6 +98,7 @@ function runWrapper(root, { args = [], curlMode, tokenFile } = {}) {
     FAKE_CURL_MODE: curlMode ?? "ok",
     FAKE_CURL_CALLS: path.join(root, "curl-calls.log"),
     PATH: `${root}/bin:${process.env.PATH}`,
+    ...extraEnv,
   };
   return spawnSync("bash", [WRAPPER, ...args], { env, cwd: root, encoding: "utf8" });
 }
@@ -292,6 +294,70 @@ test("gh wrapper fails legibly when the broker reports app_not_configured", () =
   });
 });
 
+// SUP-25936: the assurance mint (#1127) refuses any owner/repo that is not the registered
+// canonical spelling byte-for-byte, so neither client may fold case. The ordinary broker
+// path compares case-insensitively (normalizeRepoUrl) and GitHub's API is case-insensitive,
+// so preserving case is safe there.
+const CANONICAL = { owner: "TEA-Core", repo: "paperclip-agent-tools" };
+
+for (const [label, extraEnv] of [
+  ["PAPERCLIP_GIT_REPO", { PAPERCLIP_GIT_REPO: "TEA-Core/paperclip-agent-tools" }],
+  [
+    "PAPERCLIP_WORKSPACE_REPO_URL",
+    { PAPERCLIP_GIT_REPO: "", PAPERCLIP_WORKSPACE_REPO_URL: "https://github.com/TEA-Core/paperclip-agent-tools.git" },
+  ],
+]) {
+  test(`helper sends the canonical owner/repo case from ${label} unchanged`, () => {
+    withRoot((root) => {
+      const res = runHelper(root, { action: "get", access: "read", extraEnv });
+      assert.equal(res.status, 0, res.stderr);
+      assert.deepEqual(JSON.parse(readCalls(root)[0]), { ...CANONICAL, permissions: { contents: "read" } });
+    });
+  });
+}
+
+test("gh wrapper sends the canonical owner/repo case from GH_REPO and a git remote unchanged", () => {
+  withRoot((root, binDir) => {
+    writeFakeGh(binDir);
+    const fromEnv = runWrapper(root, {
+      args: ["issue", "list"],
+      extraEnv: { GH_REPO: "TEA-Core/paperclip-agent-tools" },
+    });
+    assert.equal(fromEnv.status, 0, fromEnv.stderr);
+    assert.deepEqual(JSON.parse(readCalls(root)[0]), CANONICAL);
+
+    const repoDir = path.join(root, "work");
+    mkdirSync(repoDir);
+    spawnSync("git", ["init", "-q"], { cwd: repoDir });
+    spawnSync("git", ["remote", "add", "origin", "git@github.com:TEA-Core/paperclip-agent-tools.git"], { cwd: repoDir });
+    const fromRemote = spawnSync("bash", [WRAPPER, "issue", "list"], {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PAPERCLIP_API_URL: "http://broker.invalid",
+        PAPERCLIP_API_KEY: "run-key",
+        PAPERCLIP_GIT_REPO: "",
+        PAPERCLIP_GH_REAL: path.join(root, "bin", "fake-gh"),
+        FAKE_GH_TOKEN_FILE: path.join(root, "gh-token.out"),
+        FAKE_CURL_CALLS: path.join(root, "curl-calls.log"),
+        PATH: `${root}/bin:${process.env.PATH}`,
+      },
+    });
+    assert.equal(fromRemote.status, 0, fromRemote.stderr);
+    assert.deepEqual(JSON.parse(readCalls(root)[1]), CANONICAL);
+  });
+});
+
+test("gh wrapper sends the canonical owner/repo case from an api path unchanged", () => {
+  withRoot((root, binDir) => {
+    writeFakeGh(binDir);
+    const res = runWrapper(root, { args: ["api", "repos/TEA-Core/paperclip-agent-tools/contents/README.md"] });
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(JSON.parse(readCalls(root)[0]), CANONICAL);
+  });
+});
+
 for (const [label, repoArgs] of [
   ["--repo owner/repo", ["--repo", "TEA-Core/Other-Repo"]],
   ["--repo=owner/repo", ["--repo=TEA-Core/Other-Repo"]],
@@ -305,7 +371,7 @@ for (const [label, repoArgs] of [
       assert.equal(res.status, 0, res.stderr);
       const calls = readCalls(root);
       assert.equal(calls.length, 1);
-      assert.deepEqual(JSON.parse(calls[0]), { owner: "tea-core", repo: "other-repo" });
+      assert.deepEqual(JSON.parse(calls[0]), { owner: "TEA-Core", repo: "Other-Repo" });
     });
   });
 }
@@ -319,7 +385,7 @@ for (const [label, repoArgs] of [
       writeFakeGh(binDir);
       const res = runWrapper(root, { args: ["pr", "view", "7", ...repoArgs] });
       assert.equal(res.status, 0, res.stderr);
-      assert.deepEqual(JSON.parse(readCalls(root)[0]), { owner: "tea-core", repo: "other-repo" });
+      assert.deepEqual(JSON.parse(readCalls(root)[0]), { owner: "TEA-Core", repo: "Other-Repo" });
     });
   });
 }
@@ -341,7 +407,7 @@ test("gh wrapper mints for the repo in a `gh api repos/<owner>/<repo>/...` path"
       args: ["api", "-X", "GET", "/repos/TEA-Core/Other-Repo/commits/abc/status?per_page=1", "--jq", ".state"],
     });
     assert.equal(res.status, 0, res.stderr);
-    assert.deepEqual(JSON.parse(readCalls(root)[0]), { owner: "tea-core", repo: "other-repo" });
+    assert.deepEqual(JSON.parse(readCalls(root)[0]), { owner: "TEA-Core", repo: "Other-Repo" });
   });
 });
 
@@ -384,7 +450,7 @@ test("gh wrapper identifies `api` behind a leading option", () => {
     writeFakeGh(binDir);
     const res = runWrapper(root, { args: ["--hostname", "github.com", "api", "repos/TEA-Core/Other-Repo/pulls"] });
     assert.equal(res.status, 0, res.stderr);
-    assert.deepEqual(JSON.parse(readCalls(root)[0]), { owner: "tea-core", repo: "other-repo" });
+    assert.deepEqual(JSON.parse(readCalls(root)[0]), { owner: "TEA-Core", repo: "Other-Repo" });
   });
 });
 
