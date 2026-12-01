@@ -97,7 +97,12 @@ describe("fold decision D1 call-site guard", () => {
         // repo workspace. It is classified RUN-BEARING per D1 and passes environmentDriver
         // (selectedEnvironmentForConfig?.driver ?? null) -- upstream's own version omits it,
         // which would have silently re-armed managed identity in host mode.
-        "services/heartbeat.ts": 5,
+        // Upstream then split heartbeat.ts into services/heartbeat/ modules; the anchor,
+        // managed-clone and project-repositories sites moved to heartbeat/workspaces.ts.
+        // That module also gains upstream's reused git worktree anchor (#15528), whose
+        // original-repository clone is RUN-BEARING and passes environmentDriver (5 + 1 -> 6).
+        "services/heartbeat.ts": 1,
+        "services/heartbeat/workspaces.ts": 5,
         "services/execution-workspace-provisioning.ts": 1,
         // Both workspace refresh and reaper reachability fetch are NON-RUN:
         // neither supplies heartbeatRunId, so D1 keeps host credentials by default.
@@ -125,8 +130,9 @@ describe("fold decision D1 call-site guard", () => {
         "services/native-runtime/native-session-executor.ts": 1,
         "services/skill-source-github-access.ts": 1,
       },
+      // Upstream moved both run-preparation sites to heartbeat/run-preparation.ts.
       filterResolvedGitHubConnectionsForRun: {
-        "services/heartbeat.ts": 2,
+        "services/heartbeat/run-preparation.ts": 2,
         "services/native-runtime/runtime-context.ts": 1,
       },
       // D3: executeRun reaches the probe only through prepareGitExecutionEnvironmentWithHostFallback,

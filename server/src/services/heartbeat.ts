@@ -14115,6 +14115,7 @@ export function heartbeatService(
                   workspace: reusableExistingExecutionWorkspace,
                   responsibleUserId,
                   immutableNativeBinding: Boolean(nativeRecoveryExecutionWorkspaceId),
+                  environmentDriver: selectedEnvironmentForConfig?.driver ?? null,
                   projectId: nativeRecoveryExecutionWorkspaceId
                     ? reusableExistingExecutionWorkspace.projectId
                     : issueRef?.projectId ?? readNonEmptyString(context.projectId),

@@ -3838,6 +3838,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     runId: string;
     responsibleUserId: string | null;
     immutableNativeBinding: boolean;
+    /** Fold decision D1: a run-bearing credential provider carries the run's environment driver. */
+    environmentDriver: string | null;
   }): Promise<ResolvedAnchorWorkspaceForRun> {
     const { workspace, agent } = input;
     // Configuration preparation may have awaited credentials and skills since
@@ -3881,6 +3883,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           resolveGitAuth: createGitRemoteAuthProvider(db, agent.companyId, {
             issueId: input.issueId, heartbeatRunId: input.runId, agentId: agent.id,
             responsibleUserId: input.responsibleUserId,
+            environmentDriver: input.environmentDriver,
           }),
         });
         return original.cwd;
