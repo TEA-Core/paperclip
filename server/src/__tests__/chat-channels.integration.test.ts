@@ -45,7 +45,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agents,
   agentWakeupRequests,
@@ -209,6 +209,21 @@ if (!embeddedPostgresSupport.supported) {
   console.warn(
     `Skipping chat-channel integration tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
   );
+}
+
+// Wall-clock milliseconds for test-minted Discord snowflakes. This host's
+// clock steps forward by about 30 s for a few milliseconds at a time, and an
+// id minted during a step lands after server receipt, so intake refuses it as
+// before_or_unproven chronology. Elapsed time comes from the monotonic clock;
+// the wall offset keeps the lowest value seen, so a stepped read never pushes
+// a minted id ahead. The 1 ms margin absorbs truncation between the clocks.
+let snowflakeWallOffsetMs: bigint | null = null;
+function snowflakeClockMs(): bigint {
+  const monotonicMs = process.hrtime.bigint() / 1_000_000n;
+  const offsetMs = BigInt(Date.now()) - monotonicMs;
+  if (snowflakeWallOffsetMs === null || offsetMs < snowflakeWallOffsetMs)
+    snowflakeWallOffsetMs = offsetMs;
+  return monotonicMs + snowflakeWallOffsetMs - 1n;
 }
 
 // vitest resolves `vi.waitFor` against a hard-coded 1000 ms default budget
@@ -46960,7 +46975,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         overrides: Record<string, unknown> = {},
       ) => ({
         id: (
-          ((BigInt(Date.now()) - 1420070400000n) << 22n) +
+          ((snowflakeClockMs() - 1420070400000n) << 22n) +
           interactionSequence++
         ).toString(),
         applicationId,
@@ -47996,15 +48011,24 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     );
 
     describe("fresh-after-close publication bindings", () => {
-      let lastFreshDiscordMessageId = 0n;
-      const freshDiscordMessageId = () => {
-        const current = ((BigInt(Date.now()) - 1420070400000n) << 22n) + 1000n;
-        lastFreshDiscordMessageId =
-          current > lastFreshDiscordMessageId
-            ? current
-            : lastFreshDiscordMessageId + 1n;
-        return lastFreshDiscordMessageId.toString();
-      };
+      // Each fixture owns a fresh endpoint, so ids only need to be unique and
+      // ordered within one case. A running maximum across cases misbehaves
+      // only when the host wall clock steps backward: a read taken during a
+      // forward jump pins later ids (+1 each) until real time catches up, and
+      // intake refuses them as before_or_unproven chronology. Measured here:
+      // Date.now() vs process.hrtime drift of 30043 ms (the clock reads +30 s
+      // for about 30 ms every 5 s), and filtered delivery rows whose ids rose
+      // by exactly +1 across cases.
+      let freshDiscordMessageSequence = 0n;
+      beforeEach(() => {
+        freshDiscordMessageSequence = 0n;
+      });
+      const freshDiscordMessageId = () =>
+        (
+          ((snowflakeClockMs() - 1420070400000n) << 22n) +
+          1000n +
+          freshDiscordMessageSequence++
+        ).toString();
       async function reopenedFixture(includeDuringConfirmationSource = false) {
         const f = await commandFixture();
         const threadId = `discord:${guildId}:${channelId}:${rootMessageId}`;
