@@ -13,9 +13,11 @@ import {
   heartbeatRuns,
   issueComments,
   issueExecutionDecisions,
+  executionWorkspaces,
   issues,
   pluginManagedResources,
   plugins,
+  projects,
 } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
 import {
@@ -25,6 +27,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { issueService } from "../services/issues.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import type { StorageService } from "../storage/types.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -83,6 +86,8 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
     await db.delete(issueComments);
     await db.delete(activityLog);
     await db.delete(issues);
+    await db.delete(executionWorkspaces);
+    await db.delete(projects);
     await db.delete(pluginManagedResources);
     await db.delete(plugins);
     await db.delete(companyMemberships);
@@ -90,6 +95,7 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
     await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
   });
 
   afterAll(async () => {
@@ -810,5 +816,88 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     await expect(readBack(card.id)).resolves.toMatchObject({ status: "todo", assigneeAgentId: null, assigneeUserId: null });
+  });
+
+  /**
+   * The execution workspace a review run's provisioning binds the card to.
+   * Isolated workspaces are on, as in production; otherwise the update drops
+   * the binding keys before the guard.
+   */
+  async function seedExecutionWorkspace(companyId: string, issueId: string) {
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+    const projectId = randomUUID();
+    const workspaceId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Wiki workspace project", status: "active" });
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      projectId,
+      projectWorkspaceId: null,
+      sourceIssueId: issueId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "wiki-review-ws",
+      status: "active",
+    });
+    return workspaceId;
+  }
+
+  // The binding provisionIssueExecutionWorkspace writes when a run starts.
+  function workspaceBinding(companyId: string, workspaceId: string) {
+    return {
+      executionWorkspaceId: workspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      executionWorkspaceSettings: { mode: "isolated_workspace" },
+      systemWorkspaceBinding: true,
+      companyGuard: companyId,
+    };
+  }
+
+  it("lets a review run on a handoff with a seated agent reviewer bind its execution workspace", async () => {
+    const { company, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: null,
+    });
+    const workspaceId = await seedExecutionWorkspace(company.id, card.id);
+
+    await issueService(db).update(card.id, workspaceBinding(company.id, workspaceId) as never);
+
+    const [row] = await db
+      .select({ executionWorkspaceId: issues.executionWorkspaceId, assigneeAgentId: issues.assigneeAgentId, status: issues.status })
+      .from(issues)
+      .where(eq(issues.id, card.id));
+    expect(row).toEqual({ executionWorkspaceId: workspaceId, assigneeAgentId: reviewer.id, status: "in_review" });
+  });
+
+  it("still guards a workspace-binding write that carries an assignee, and a non-system write of the binding keys", async () => {
+    const { company, reviewer, intruder } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: null,
+    });
+    const workspaceId = await seedExecutionWorkspace(company.id, card.id);
+    const svc = issueService(db);
+    const { systemWorkspaceBinding: _system, ...nonSystemBinding } = workspaceBinding(company.id, workspaceId);
+
+    for (const write of [
+      { ...workspaceBinding(company.id, workspaceId), assigneeAgentId: intruder.id },
+      { ...workspaceBinding(company.id, workspaceId), assigneeAgentId: null },
+      nonSystemBinding,
+    ]) {
+      await expect(svc.update(card.id, write as never), JSON.stringify(write)).rejects.toMatchObject({
+        status: 422,
+        details: expect.objectContaining({ subGuard: "wiki_handoff" }),
+      });
+    }
+    const [row] = await db
+      .select({ executionWorkspaceId: issues.executionWorkspaceId, assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(eq(issues.id, card.id));
+    expect(row).toEqual({ executionWorkspaceId: null, assigneeAgentId: reviewer.id });
   });
 });
