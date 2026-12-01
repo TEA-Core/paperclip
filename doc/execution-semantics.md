@@ -1273,7 +1273,7 @@ still refuses the decision with 422 `wiki_handoff_unassigned`.
 The board self-approval refusal runs first and is unchanged.
 
 When a review participant approves the final stage of a Wiki handoff with
-`PATCH {status: "done"}`, the close would keep the reviewer as assignee, which
+`PATCH {status: "done"}` and sends no assignee, the close would keep the reviewer as assignee, which
 the guard refuses. If a live canonical Wiki Maintainer resolves, the close
 instead lands on that Maintainer (`assigneeUserId` null). A closed card is not
 woken. With no live canonical Maintainer the guard still refuses the close.
