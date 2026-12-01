@@ -4105,14 +4105,14 @@ async function resolveMergedBeforeVerdictLanding(
       ...refusal,
       landingProofRefusal: {
         code: "merged_first_reviewed_head_unrecorded",
-        reason: "the control plane recorded no reviewed head with its approval time (executionState.approvalStatus.approvedHeadSha and approvedAt) for this card",
+        reason: `the linked pull request ${primaryPr.owner}/${primaryPr.repo}#${primaryPr.pullRequestNumber} is MERGED, but the control plane recorded no reviewed head with its approval time (executionState.approvalStatus.approvedHeadSha and approvedAt) for this card`,
       },
       remedy:
         "every linked pull_request work product is MERGED, but the control plane recorded no reviewed head for this " +
         "card: executionState.approvalStatus.approvedHeadSha or its approvedAt is missing. It is written only when a " +
         "review stage is approved over a live, certified PR head; work-product metadata.headSha is agent-writable and " +
-        "is not used. This path cannot admit the verdict; close the card with an accepted doneTransitionOverride " +
-        "(disposition merged-elsewhere) instead. Do not open a replacement PR.",
+        "is not used. This path cannot admit the verdict; have a board user close the card with an accepted " +
+        "doneTransitionOverride (disposition merged-elsewhere) instead. Do not open a replacement PR.",
     };
   }
   const reviewedHeadSha = reviewed.sha;

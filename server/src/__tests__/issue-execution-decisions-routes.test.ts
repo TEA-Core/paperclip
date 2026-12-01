@@ -904,7 +904,12 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     const MERGE_SHA = "5248066639ab65daa2883012ae82d181a0b6430b";
     const OTHER_MERGE_SHA = "e".repeat(40);
     const HEAD_SHA = "d".repeat(40);
-    type Product = { number: number; status: string; isPrimary: boolean; metadata: Record<string, unknown>; externalId?: string };
+    type Product = {
+      number: number; status: string; isPrimary: boolean; metadata: Record<string, unknown>;
+      /** The recorded externalId; null records none, so only metadata names the pull request. */
+      externalId?: string | null;
+      title?: string;
+    };
     const REPO_ID = 4242;
     const MERGED_AT = "2026-11-27T16:16:00Z";
     // The control plane recorded the reviewed head before the merge.
@@ -978,7 +983,8 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       for (const product of products) {
         const [row] = await db.insert(issueWorkProducts).values({
           companyId: fixture.company.id, issueId: fixture.issue.id, type: "pull_request", provider: "github",
-          externalId: product.externalId ?? `TEA-Core/paperclip#${product.number}`, title: `PR #${product.number} TEA-Core/paperclip`,
+          externalId: product.externalId === undefined ? `TEA-Core/paperclip#${product.number}` : product.externalId,
+          title: product.title ?? `PR #${product.number} TEA-Core/paperclip`,
           url: `https://github.com/TEA-Core/paperclip/pull/${product.number}`, status: product.status,
           reviewState: "none", isPrimary: product.isPrimary, healthStatus: "unknown", metadata: product.metadata,
         }).returning();
@@ -1279,9 +1285,53 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       });
 
       await expectRefused(fixture, await review.approve(MERGE_SHA), {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: /),
         landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded" },
         remedy: expect.stringContaining("approvalStatus.approvedHeadSha"),
       });
+    });
+
+    // A merge-first delivery whose PR merged before the review stage armed: the merged PR is linked,
+    // so the refusal names the merged-first gate and the board close, never a missing PR.
+    it("names the merged-first gate, not no-pr, when a linked PR is merged but no reviewed head was recorded", async () => {
+      const fixture = await pendingDelivery({ missing: true });
+      const review = await mergedFirstReview(fixture, [merged(4412, true, { mergeCommitSha: MERGE_SHA })], {
+        reviewedHeadSha: null,
+      });
+
+      const response = await review.approve(MERGE_SHA);
+
+      await expectRefused(fixture, response, {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: the linked pull request TEA-Core\/paperclip#4412 is MERGED/),
+        landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded", reason: expect.stringContaining("TEA-Core/paperclip#4412") },
+        deterministic: true,
+        remedy: expect.stringContaining(
+          "have a board user close the card with an accepted doneTransitionOverride (disposition merged-elsewhere)",
+        ),
+      });
+      expect(response.body.details.reason).not.toContain("no-pr");
+      expect(response.body.details.remedy).not.toContain("no-pr");
+    });
+
+    // The metadata form (repository + prNumber, no externalId) is a supported PR identity; the refusal names that
+    // canonical owner/repo#N, never the work product's free-text title.
+    it("names a metadata-only linked PR by its canonical identity, not the work-product title", async () => {
+      const fixture = await pendingDelivery({ missing: true });
+      const review = await mergedFirstReview(fixture, [{
+        ...merged(4412, true, { mergeCommitSha: MERGE_SHA, repository: "TEA-Core/paperclip", prNumber: 4412 }),
+        externalId: null,
+        title: "Delivery note",
+      }], { reviewedHeadSha: null });
+
+      const response = await review.approve(MERGE_SHA);
+
+      await expectRefused(fixture, response, {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: the linked pull request TEA-Core\/paperclip#4412 is MERGED/),
+        landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded", reason: expect.stringContaining("TEA-Core/paperclip#4412") },
+        deterministic: true,
+      });
+      expect(response.body.details.reason).not.toContain("Delivery note");
+      expect(response.body.details.landingProofRefusal.reason).not.toContain("Delivery note");
     });
 
     it("refuses when the reviewed head was recorded after the primary pull request merged", async () => {
@@ -1305,6 +1355,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       });
 
       await expectRefused(fixture, await review.approve(MERGE_SHA), {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: /),
         landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded", reason: expect.stringContaining("approvedAt") },
       });
     });
