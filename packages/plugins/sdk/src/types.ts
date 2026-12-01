@@ -534,7 +534,10 @@ export interface PluginLocalFoldersClient {
   status(companyId: string, folderKey: string): Promise<PluginLocalFolderStatus>;
   /** List entries below a configured folder after containment checks. */
   list(companyId: string, folderKey: string, options?: PluginLocalFolderListOptions): Promise<PluginLocalFolderListing>;
-  /** Read a UTF-8 text file below a configured folder after containment checks. */
+  /**
+   * Read a UTF-8 text file below a configured folder after containment checks.
+   * A missing file rejects with an error whose message starts with "Local folder file not found".
+   */
   readText(companyId: string, folderKey: string, relativePath: string): Promise<string>;
   /** Write a UTF-8 text file below a configured folder using atomic rename. */
   writeTextAtomic(
