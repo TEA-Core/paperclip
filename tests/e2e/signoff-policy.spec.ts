@@ -487,8 +487,14 @@ async function setupCompany(boardRequest: APIRequestContext): Promise<TestContex
   const projectCwd = await mkdtemp(path.join(os.tmpdir(), "paperclip-signoff-project-"));
   const projectId = (await seedTier2Project(boardRequest, companyId, "E2E Signoff Repo", projectCwd)).id;
 
-  // Helper: hire/approve agent + API key + request context
-  async function createAgent(name: string, role: string, title: string): Promise<AgentAuth> {
+  // Helper: hire/approve agent + API key + request context. Each agent is a
+  // `process` adapter running `script` under node as its heartbeat run.
+  async function createAgent(
+    name: string,
+    role: string,
+    title: string,
+    script = "process.stdout.write('done\\n')",
+  ): Promise<AgentAuth> {
     const agentRes = await boardRequest.post(`${BASE_URL}/api/companies/${companyId}/agent-hires`, {
       data: {
         name,
@@ -497,7 +503,7 @@ async function setupCompany(boardRequest: APIRequestContext): Promise<TestContex
         adapterType: "process",
         adapterConfig: {
           command: process.execPath,
-          args: ["-e", "process.stdout.write('done\\n')"],
+          args: ["-e", script],
         },
       },
     });
@@ -527,7 +533,21 @@ async function setupCompany(boardRequest: APIRequestContext): Promise<TestContex
 
   const executor = await createAgent("Executor", "engineer", "Software Engineer");
   const reviewer = await createAgent("Reviewer", "qa", "QA Engineer");
-  const approver = await createAgent("Approver", "cto", "CTO");
+  // The approver's run must outlive the test that reads the approval stage.
+  // A participant run that ends while its stage is still pending is a dead
+  // participant to the server: the periodic heartbeat sweep retries it once
+  // (execution_review_participant_recovery) and then moves the card to
+  // `blocked`. A run that exits at once lets that sweep land between the
+  // refused final close and the read that proves the card is unchanged. A real
+  // approver sends its close from inside a live run, so this run stays alive
+  // for the per-test timeout (60_000 ms in tests/e2e/playwright.config.ts) and
+  // then exits by itself.
+  const approver = await createAgent(
+    "Approver",
+    "cto",
+    "CTO",
+    "setTimeout(() => process.stdout.write('done\\n'), 60_000)",
+  );
 
   return {
     companyId,
