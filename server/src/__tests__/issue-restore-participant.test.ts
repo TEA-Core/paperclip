@@ -970,7 +970,10 @@ describeDb("POST /api/issues/:id/restore-participant", () => {
     const release = new Promise<void>((resolve) => { releaseIssue = resolve; });
     const blocker = db.transaction(async (tx) => {
       const [connection] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid()::int AS pid`);
-      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, ISSUE)).for("update");
+      // A writer's FOR NO KEY UPDATE still blocks the restore's FOR UPDATE, but
+      // admits the KEY SHARE check of upstream's heartbeat_runs.issue_id foreign
+      // key, so the test can insert the competing queued run while it holds the row.
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, ISSUE)).for("no key update");
       signalLocked(connection!.pid);
       await release;
     });

@@ -862,11 +862,11 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
 
     getInvocationBlock: async (
       companyId: string,
-      agentId: string,
+      agentId: string | null,
       context?: { issueId?: string | null; projectId?: string | null },
     ) => {
       const scopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
-        { scopeType: "company", scopeId: companyId }, { scopeType: "agent", scopeId: agentId },
+        { scopeType: "company", scopeId: companyId }, ...(agentId ? [{ scopeType: "agent" as const, scopeId: agentId }] : []),
         ...(context?.projectId ? [{ scopeType: "project" as const, scopeId: context.projectId }] : []),
       ];
       for (const { scopeType, scopeId } of scopes) {
@@ -1049,7 +1049,7 @@ export function budgetService(db: Db, hooks: BudgetServiceHooks = {}) {
       mutate(companyId, (service) => service.upsertPolicy(companyId, input, actorUserId, boardApiKeyId)),
     evaluateCostEvent: (event: typeof costEvents.$inferSelect) =>
       mutate(event.companyId, (service) => service.evaluateCostEvent(event)),
-    getInvocationBlock: (companyId: string, agentId: string, context?: { issueId?: string | null; projectId?: string | null }) =>
+    getInvocationBlock: (companyId: string, agentId: string | null, context?: { issueId?: string | null; projectId?: string | null }) =>
       mutate(companyId, (service) => service.getInvocationBlock(companyId, agentId, context)),
     resolveIncident: (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string, boardApiKeyId?: string | null) =>
       mutate(companyId, (service) => service.resolveIncident(companyId, incidentId, input, actorUserId, boardApiKeyId)),

@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { WebSocket } from "ws";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   activityLog,
   agentApiKeys,
@@ -234,12 +235,16 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
   const isActivityFor = (issueId: string) => (event: LiveEvent) =>
     event.type === "activity.logged" && event.payload.entityId === issueId;
 
+  // Upstream (#10633) owns live-event privacy: a scoped agent key cannot
+  // subscribe, an event about an issue, project or run the subscriber cannot
+  // read is not delivered, and every `activity.logged` payload carries only
+  // its identifiers (clients read details through viewer-filtered HTTP reads).
+  // The fork recipient filter still runs after upstream's filter.
   async function seedScopedAndReaderKeys(companyId: string, userId: string, ownIssueId: string) {
     const scopedAgent = await seedAgent(db, companyId);
     const readerAgent = await seedAgent(db, companyId);
-    // A skill-test key may read only its own harness issue, so GET on any
-    // other issue answers 403 for it.
-    const nonReaderToken = await seedAgentKey(db, {
+    // A skill-test key may read only its own harness issue.
+    const scopedToken = await seedAgentKey(db, {
       companyId,
       agentId: scopedAgent.id,
       responsibleUserId: userId,
@@ -251,53 +256,58 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
       responsibleUserId: userId,
       scopeConfig: null,
     });
-    return { scopedAgent, nonReaderToken, readerToken };
+    return { scopedAgent, readerAgent, scopedToken, readerToken };
   }
 
-  it("withholds a restricted issue's content from a live-events subscriber that cannot read it", async () => {
-    const { company, userId } = await seedCompany(db);
-    const restrictedIssue = await seedIssue(db, company.id, {
-      title: RESTRICTED_TITLE,
-      description: RESTRICTED_DESCRIPTION,
-    });
-    const ownIssue = await seedIssue(db, company.id, {
-      title: "Skill-test harness issue",
-      description: "Visible to the scoped key",
-    });
-    const { nonReaderToken, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+  /** A private issue only its creating user can read; no agent holds a grant. */
+  async function seedPrivateIssue(companyId: string, creatorUserId: string) {
+    return db
+      .insert(issues)
+      .values({
+        companyId,
+        title: RESTRICTED_TITLE,
+        description: RESTRICTED_DESCRIPTION,
+        status: "todo",
+        priority: "medium",
+        visibility: "private",
+        createdByUserId: creatorUserId,
+      })
+      .returning()
+      .then((rows) => rows[0]!);
+  }
 
-    const port = await startLiveEventsServer();
-    const nonReaderEvents = await connect(port, company.id, nonReaderToken);
-    const readerEvents = await connect(port, company.id, readerToken);
-
-    await logIssueCreated(db, company.id, restrictedIssue);
-    // A later event the scoped key can read proves the earlier one was
-    // processed for that socket rather than still in flight.
-    await logIssueCreated(db, company.id, ownIssue);
-
-    await waitFor(() => nonReaderEvents.some(isActivityFor(ownIssue.id)));
-    await waitFor(() => readerEvents.some(isActivityFor(ownIssue.id)));
-
-    expect(JSON.stringify(nonReaderEvents)).not.toContain(RESTRICTED_DESCRIPTION);
-    // Only the content is withheld: the entry keeps its identifiers and metadata.
-    const nonReaderRestricted = nonReaderEvents.find(isActivityFor(restrictedIssue.id));
-    expect(nonReaderRestricted?.payload).toMatchObject({
-      action: "issue.created",
-      entityType: "issue",
-      entityId: restrictedIssue.id,
-      details: { title: RESTRICTED_TITLE, identifier: restrictedIssue.identifier },
-    });
-    expect(nonReaderRestricted?.payload.details).not.toHaveProperty("description");
-
-    // A subscriber that can read the issue still receives the full payload.
-    const readerRestricted = readerEvents.find(isActivityFor(restrictedIssue.id));
-    expect(readerRestricted?.payload.details).toMatchObject({
-      title: RESTRICTED_TITLE,
-      description: RESTRICTED_DESCRIPTION,
-    });
+  const sessionFor = (userId: string) => async () => ({
+    session: { id: `session-${randomUUID()}`, userId },
+    user: { id: userId },
   });
 
-  it("strips the titles of unreadable referenced issues from activity the subscriber can read", async () => {
+  const identifiersOnly = (action: string, entityType: string, entityId: string) => ({ action, entityType, entityId });
+
+  it("refuses a scoped agent key at upgrade and sends a reader only activity identifiers", async () => {
+    const { company, userId } = await seedCompany(db);
+    const issue = await seedIssue(db, company.id, {
+      title: RESTRICTED_TITLE,
+      description: RESTRICTED_DESCRIPTION,
+    });
+    const ownIssue = await seedIssue(db, company.id, {
+      title: "Skill-test harness issue",
+      description: "Visible to the scoped key",
+    });
+    const { scopedToken, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+
+    const port = await startLiveEventsServer();
+    await expect(connect(port, company.id, scopedToken)).rejects.toThrow("upgrade rejected: 403");
+    const readerEvents = await connect(port, company.id, readerToken);
+
+    await logIssueCreated(db, company.id, issue);
+    await waitFor(() => readerEvents.some(isActivityFor(issue.id)));
+
+    expect(readerEvents.find(isActivityFor(issue.id))?.payload).toEqual(identifiersOnly("issue.created", "issue", issue.id));
+    expect(JSON.stringify(readerEvents)).not.toContain(RESTRICTED_TITLE);
+    expect(JSON.stringify(readerEvents)).not.toContain(RESTRICTED_DESCRIPTION);
+  });
+
+  it("sends no referenced-issue titles in activity identifiers", async () => {
     const { company, userId } = await seedCompany(db);
     const restrictedIssue = await seedIssue(db, company.id, {
       title: RESTRICTED_TITLE,
@@ -307,20 +317,13 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
       title: "Skill-test harness issue",
       description: "Visible to the scoped key",
     });
-    const { nonReaderToken, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+    const { readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
 
     const port = await startLiveEventsServer();
-    const nonReaderEvents = await connect(port, company.id, nonReaderToken);
     const readerEvents = await connect(port, company.id, readerToken);
 
     const restrictedSummary = { id: restrictedIssue.id, identifier: restrictedIssue.identifier, title: RESTRICTED_TITLE };
     const ownSummary = { id: ownIssue.id, identifier: ownIssue.identifier, title: ownIssue.title };
-    const details = {
-      key: "plan",
-      addedReferencedIssues: [restrictedSummary, ownSummary],
-      currentReferencedIssues: [restrictedSummary, ownSummary],
-      blockedByIssues: [restrictedSummary],
-    };
     await logActivity(db, {
       companyId: company.id,
       actorType: "system",
@@ -328,26 +331,23 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
       action: "issue.document_updated",
       entityType: "issue",
       entityId: ownIssue.id,
-      details,
+      details: {
+        key: "plan",
+        addedReferencedIssues: [restrictedSummary, ownSummary],
+        currentReferencedIssues: [restrictedSummary, ownSummary],
+        blockedByIssues: [restrictedSummary],
+      },
     });
 
-    await waitFor(() => nonReaderEvents.some(isActivityFor(ownIssue.id)));
     await waitFor(() => readerEvents.some(isActivityFor(ownIssue.id)));
-
-    expect(JSON.stringify(nonReaderEvents)).not.toContain(RESTRICTED_TITLE);
-    const strippedSummary = { id: restrictedIssue.id, identifier: restrictedIssue.identifier };
-    expect(nonReaderEvents.find(isActivityFor(ownIssue.id))?.payload.details).toEqual({
-      key: "plan",
-      addedReferencedIssues: [strippedSummary, ownSummary],
-      currentReferencedIssues: [strippedSummary, ownSummary],
-      blockedByIssues: [strippedSummary],
-    });
-    expect(readerEvents.find(isActivityFor(ownIssue.id))?.payload.details).toEqual(details);
+    expect(readerEvents.find(isActivityFor(ownIssue.id))?.payload)
+      .toEqual(identifiersOnly("issue.document_updated", "issue", ownIssue.id));
+    expect(JSON.stringify(readerEvents)).not.toContain(RESTRICTED_TITLE);
   });
 
-  it("withholds a restricted issue's document quote from a subscriber that cannot read it and keeps the document title", async () => {
+  it("sends no document quote or document title in activity identifiers", async () => {
     const { company, userId } = await seedCompany(db);
-    const restrictedIssue = await seedIssue(db, company.id, {
+    const issue = await seedIssue(db, company.id, {
       title: RESTRICTED_TITLE,
       description: RESTRICTED_DESCRIPTION,
     });
@@ -355,17 +355,14 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
       title: "Skill-test harness issue",
       description: "Visible to the scoped key",
     });
-    const { nonReaderToken, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+    const { readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
 
     const port = await startLiveEventsServer();
-    const nonReaderEvents = await connect(port, company.id, nonReaderToken);
     const readerEvents = await connect(port, company.id, readerToken);
 
-    const quoteDetails = { key: "plan", documentKey: "plan", threadId: "thread-1", quote: RESTRICTED_DESCRIPTION };
-    const documentDetails = { key: "plan", documentId: "doc-1", title: RESTRICTED_DOCUMENT_TITLE, revisionNumber: 2 };
     for (const [action, details] of [
-      ["issue.document_annotation_thread_created", quoteDetails],
-      ["issue.document_updated", documentDetails],
+      ["issue.document_annotation_thread_created", { key: "plan", documentKey: "plan", threadId: "thread-1", quote: RESTRICTED_DESCRIPTION }],
+      ["issue.document_updated", { key: "plan", documentId: "doc-1", title: RESTRICTED_DOCUMENT_TITLE, revisionNumber: 2 }],
     ] as const) {
       await logActivity(db, {
         companyId: company.id,
@@ -373,30 +370,24 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
         actorId: "system",
         action,
         entityType: "issue",
-        entityId: restrictedIssue.id,
+        entityId: issue.id,
         details,
       });
     }
     await logIssueCreated(db, company.id, ownIssue);
-
-    await waitFor(() => nonReaderEvents.some(isActivityFor(ownIssue.id)));
     await waitFor(() => readerEvents.some(isActivityFor(ownIssue.id)));
 
-    const restrictedDetails = (events: LiveEvent[]) =>
-      events.filter(isActivityFor(restrictedIssue.id)).map((event) => event.payload.details);
-    expect(JSON.stringify(nonReaderEvents)).not.toContain(RESTRICTED_DESCRIPTION);
-    // Titles are metadata: the document title stays, like the issue's own title.
-    expect(restrictedDetails(nonReaderEvents)).toEqual([
-      { key: "plan", documentKey: "plan", threadId: "thread-1" },
-      documentDetails,
+    expect(readerEvents.filter(isActivityFor(issue.id)).map((event) => event.payload)).toEqual([
+      identifiersOnly("issue.document_annotation_thread_created", "issue", issue.id),
+      identifiersOnly("issue.document_updated", "issue", issue.id),
     ]);
-    expect(restrictedDetails(readerEvents)).toEqual([quoteDetails, documentDetails]);
-    expect(nonReaderEvents.find(isActivityFor(ownIssue.id))?.payload.details).toMatchObject({ title: ownIssue.title });
+    expect(JSON.stringify(readerEvents)).not.toContain(RESTRICTED_DESCRIPTION);
+    expect(JSON.stringify(readerEvents)).not.toContain(RESTRICTED_DOCUMENT_TITLE);
   });
 
-  it("sends a non-reader only the metadata of nested issue-update details", async () => {
+  it("sends no nested issue-update details in activity identifiers", async () => {
     const { company, userId } = await seedCompany(db);
-    const restrictedIssue = await seedIssue(db, company.id, {
+    const issue = await seedIssue(db, company.id, {
       title: RESTRICTED_TITLE,
       description: RESTRICTED_DESCRIPTION,
     });
@@ -404,67 +395,45 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
       title: "Skill-test harness issue",
       description: "Visible to the scoped key",
     });
-    const { nonReaderToken, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+    const { readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
 
     const port = await startLiveEventsServer();
-    const nonReaderEvents = await connect(port, company.id, nonReaderToken);
     const readerEvents = await connect(port, company.id, readerToken);
 
-    const details = {
-      identifier: restrictedIssue.identifier,
-      title: RESTRICTED_TITLE,
-      status: "in_progress",
-      description: RESTRICTED_DESCRIPTION,
-      labelIds: ["label-1"],
-      changes: {
-        status: { from: "todo", to: "in_progress" },
-        description: { from: "Restricted previous description", to: RESTRICTED_DESCRIPTION },
-      },
-      _previous: { status: "todo", description: "Restricted previous description" },
-    };
     await logActivity(db, {
       companyId: company.id,
       actorType: "system",
       actorId: "system",
       action: "issue.updated",
       entityType: "issue",
-      entityId: restrictedIssue.id,
-      details,
+      entityId: issue.id,
+      details: {
+        identifier: issue.identifier,
+        title: RESTRICTED_TITLE,
+        status: "in_progress",
+        description: RESTRICTED_DESCRIPTION,
+        changes: { description: { from: "Restricted previous description", to: RESTRICTED_DESCRIPTION } },
+        _previous: { description: "Restricted previous description" },
+      },
     });
-    await logIssueCreated(db, company.id, ownIssue);
 
-    await waitFor(() => nonReaderEvents.some(isActivityFor(ownIssue.id)));
-    await waitFor(() => readerEvents.some(isActivityFor(ownIssue.id)));
-
-    expect(JSON.stringify(nonReaderEvents)).not.toContain("Restricted previous description");
-    expect(JSON.stringify(nonReaderEvents)).not.toContain(RESTRICTED_DESCRIPTION);
-    expect(nonReaderEvents.find(isActivityFor(restrictedIssue.id))?.payload.details).toEqual({
-      identifier: restrictedIssue.identifier,
-      title: RESTRICTED_TITLE,
-      status: "in_progress",
-      labelIds: ["label-1"],
-      changes: { status: { from: "todo", to: "in_progress" } },
-      _previous: { status: "todo" },
-    });
-    expect(readerEvents.find(isActivityFor(restrictedIssue.id))?.payload.details).toEqual(details);
+    await waitFor(() => readerEvents.some(isActivityFor(issue.id)));
+    expect(readerEvents.find(isActivityFor(issue.id))?.payload).toEqual(identifiersOnly("issue.updated", "issue", issue.id));
+    expect(JSON.stringify(readerEvents)).not.toContain("Restricted previous description");
+    expect(JSON.stringify(readerEvents)).not.toContain(RESTRICTED_TITLE);
   });
 
-  it("sends activity about a non-issue entity unchanged to a subscriber without company-wide read", async () => {
+  it("sends activity about a non-issue entity as identifiers only", async () => {
     const { company, userId } = await seedCompany(db);
     const ownIssue = await seedIssue(db, company.id, {
       title: "Skill-test harness issue",
       description: "Visible to the scoped key",
     });
-    const { scopedAgent, nonReaderToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+    const { scopedAgent, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
 
     const port = await startLiveEventsServer();
-    const scopedEvents = await connect(port, company.id, nonReaderToken);
+    const readerEvents = await connect(port, company.id, readerToken);
 
-    const details = {
-      name: "Renamed agent",
-      changes: { name: { from: "Old agent", to: "Renamed agent" } },
-      reason: "Free-text reason for the rename",
-    };
     await logActivity(db, {
       companyId: company.id,
       actorType: "system",
@@ -472,79 +441,76 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
       action: "agent.updated",
       entityType: "agent",
       entityId: scopedAgent.id,
-      details,
+      details: {
+        name: "Renamed agent",
+        changes: { name: { from: "Old agent", to: "Renamed agent" } },
+        reason: "Free-text reason for the rename",
+      },
     });
 
     const isAgentActivity = (event: LiveEvent) => event.payload.entityType === "agent";
-    await waitFor(() => scopedEvents.some(isAgentActivity));
-
-    expect(scopedEvents.find(isAgentActivity)?.payload.details).toEqual(details);
+    await waitFor(() => readerEvents.some(isAgentActivity));
+    expect(readerEvents.find(isAgentActivity)?.payload).toEqual(identifiersOnly("agent.updated", "agent", scopedAgent.id));
   });
 
-  it("sends run output that names no issue only as metadata to a subscriber without company-wide read", async () => {
+  it("sends run output that names no issue in full to a subscriber that can read the run", async () => {
     const { company, userId } = await seedCompany(db);
     const ownIssue = await seedIssue(db, company.id, {
       title: "Skill-test harness issue",
       description: "Visible to the scoped key",
     });
-    const { scopedAgent, nonReaderToken, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
-    // The run's context names no issue, so no issue read decides its output.
+    const { readerAgent, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+    // The run's context names no issue, so it is company-scoped.
     const run = await db
       .insert(heartbeatRuns)
-      .values({ companyId: company.id, agentId: scopedAgent.id, status: "running", contextSnapshot: {} })
+      .values({ companyId: company.id, agentId: readerAgent.id, status: "running", contextSnapshot: {} })
       .returning()
       .then((rows) => rows[0]!);
 
     const port = await startLiveEventsServer();
-    const scopedEvents = await connect(port, company.id, nonReaderToken);
     const readerEvents = await connect(port, company.id, readerToken);
 
     const progress = {
       runId: run.id,
-      agentId: scopedAgent.id,
+      agentId: readerAgent.id,
       issueId: null,
       phase: "working",
-      message: RESTRICTED_DESCRIPTION,
-      lastAssistantSnippet: RESTRICTED_DESCRIPTION,
+      message: "Run progress message",
+      lastAssistantSnippet: "Run assistant snippet",
     };
     publishLiveEvent({ companyId: company.id, type: "heartbeat.run.progress", payload: progress });
-    publishLiveEvent({ companyId: company.id, type: "agent.status", payload: { agentId: scopedAgent.id, status: "idle" } });
+    publishLiveEvent({ companyId: company.id, type: "agent.status", payload: { agentId: readerAgent.id, status: "idle" } });
 
     const isAgentStatus = (event: LiveEvent) => event.type === "agent.status";
-    await waitFor(() => scopedEvents.some(isAgentStatus));
     await waitFor(() => readerEvents.some(isAgentStatus));
-
-    expect(JSON.stringify(scopedEvents)).not.toContain(RESTRICTED_DESCRIPTION);
-    expect(scopedEvents[0]!.payload).toEqual({ runId: run.id, agentId: scopedAgent.id, issueId: null, phase: "working" });
-    // A subscriber with company-wide read still receives the full event.
-    expect(readerEvents[0]!.payload).toEqual(progress);
+    expect(readerEvents.map((event) => event.payload)).toEqual([progress, { agentId: readerAgent.id, status: "idle" }]);
   });
 
-  it("sends run and goal events about an unreadable issue without their issue content", async () => {
+  it("does not deliver run and goal events about an issue the subscriber cannot read", async () => {
     const { company, userId } = await seedCompany(db);
-    const restrictedIssue = await seedIssue(db, company.id, {
-      title: RESTRICTED_TITLE,
-      description: RESTRICTED_DESCRIPTION,
-    });
+    const privateIssue = await seedPrivateIssue(company.id, userId);
     const ownIssue = await seedIssue(db, company.id, {
       title: "Skill-test harness issue",
       description: "Visible to the scoped key",
     });
-    const { scopedAgent, nonReaderToken, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+    // The non-reader is an unscoped agent key; the private issue grants it nothing.
+    const { readerAgent: nonReaderAgent, readerToken: nonReaderToken } =
+      await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
     const run = await db
       .insert(heartbeatRuns)
-      .values({ companyId: company.id, agentId: scopedAgent.id, status: "running", contextSnapshot: { issueId: restrictedIssue.id } })
+      .values({ companyId: company.id, agentId: nonReaderAgent.id, status: "running", contextSnapshot: { issueId: privateIssue.id } })
       .returning()
       .then((rows) => rows[0]!);
 
-    const port = await startLiveEventsServer();
+    // The issue's creator reads it through a board session.
+    const port = await startLiveEventsServer({ resolveSessionFromHeaders: sessionFor(userId) });
     const nonReaderEvents = await connect(port, company.id, nonReaderToken);
-    const readerEvents = await connect(port, company.id, readerToken);
+    const readerEvents = await connect(port, company.id, null);
 
     const progress = {
       runId: run.id,
-      agentId: scopedAgent.id,
-      issueId: restrictedIssue.id,
+      agentId: nonReaderAgent.id,
+      issueId: privateIssue.id,
       phase: "working",
       message: RESTRICTED_DESCRIPTION,
       currentToolName: "Bash",
@@ -553,79 +519,42 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     // A run event that does not name its issue still concerns the run's issue.
     const status = {
       runId: run.id,
-      agentId: scopedAgent.id,
+      agentId: nonReaderAgent.id,
       issueId: null,
       status: "failed",
       errorCode: "adapter_failed",
       error: RESTRICTED_DESCRIPTION,
-      finalText: RESTRICTED_DESCRIPTION,
     };
-    const runEvent = {
-      runId: run.id,
-      agentId: scopedAgent.id,
-      issueId: restrictedIssue.id,
-      seq: 1,
-      eventType: "assistant",
-      message: RESTRICTED_DESCRIPTION,
-      error: null,
-      lastAssistantSnippet: null,
-      payload: { text: RESTRICTED_DESCRIPTION },
-    };
-    const log = { runId: run.id, agentId: scopedAgent.id, issueId: restrictedIssue.id, seq: 1, stream: "stdout", chunk: RESTRICTED_DESCRIPTION };
     const goal = {
-      issueId: restrictedIssue.id,
-      agentId: scopedAgent.id,
+      issueId: privateIssue.id,
+      agentId: nonReaderAgent.id,
       revision: 3,
-      goal: { objective: RESTRICTED_DESCRIPTION, lastReason: RESTRICTED_DESCRIPTION, status: "active", iterations: 2 },
+      goal: { objective: RESTRICTED_DESCRIPTION, status: "active", iterations: 2 },
     };
     publishLiveEvent({ companyId: company.id, type: "heartbeat.run.progress", payload: progress });
     publishLiveEvent({ companyId: company.id, type: "heartbeat.run.status", payload: status });
-    publishLiveEvent({ companyId: company.id, type: "heartbeat.run.event", payload: runEvent });
-    publishLiveEvent({ companyId: company.id, type: "heartbeat.run.log", payload: log });
     publishLiveEvent({ companyId: company.id, type: "agent.session.goal.changed", payload: goal });
     // An event without issue content reaches every subscriber and marks the end of the batch.
-    publishLiveEvent({
-      companyId: company.id,
-      type: "agent.status",
-      payload: { agentId: scopedAgent.id, status: "idle" },
-    });
+    publishLiveEvent({ companyId: company.id, type: "agent.status", payload: { agentId: nonReaderAgent.id, status: "idle" } });
 
     const isAgentStatus = (event: LiveEvent) => event.type === "agent.status";
     await waitFor(() => nonReaderEvents.some(isAgentStatus));
     await waitFor(() => readerEvents.some(isAgentStatus));
 
-    expect(JSON.stringify(nonReaderEvents)).not.toContain(RESTRICTED_DESCRIPTION);
-    // Only metadata passes: identifiers, states, enums, counters and timestamps.
-    expect(nonReaderEvents.map((event) => event.payload)).toEqual([
-      { runId: run.id, agentId: scopedAgent.id, issueId: restrictedIssue.id, phase: "working", currentToolName: "Bash" },
-      { runId: run.id, agentId: scopedAgent.id, issueId: null, status: "failed", errorCode: "adapter_failed" },
-      { runId: run.id, agentId: scopedAgent.id, issueId: restrictedIssue.id, seq: 1, eventType: "assistant" },
-      { runId: run.id, agentId: scopedAgent.id, issueId: restrictedIssue.id, seq: 1, stream: "stdout" },
-      { issueId: restrictedIssue.id, agentId: scopedAgent.id, revision: 3, goal: { status: "active" } },
-      { agentId: scopedAgent.id, status: "idle" },
-    ]);
-    // A subscriber that can read the issue still receives every event in full.
+    expect(nonReaderEvents.map((event) => event.payload)).toEqual([{ agentId: nonReaderAgent.id, status: "idle" }]);
     expect(readerEvents.map((event) => event.payload)).toEqual([
       progress,
       status,
-      runEvent,
-      log,
       goal,
-      { agentId: scopedAgent.id, status: "idle" },
+      { agentId: nonReaderAgent.id, status: "idle" },
     ]);
   });
 
-  it("stops sending issue content to a session once its instance-admin role is removed", async () => {
+  it("stops delivering events to a non-member session once its instance-admin role is removed", async () => {
     const { company } = await seedCompany(db);
-    const firstIssue = await seedIssue(db, company.id, {
-      title: RESTRICTED_TITLE,
-      description: RESTRICTED_DESCRIPTION,
-    });
-    const secondIssue = await seedIssue(db, company.id, {
-      title: "Second restricted title",
-      description: RESTRICTED_DESCRIPTION,
-    });
-    // An instance admin with no company membership reads issues only through the role.
+    const firstIssue = await seedIssue(db, company.id, { title: RESTRICTED_TITLE, description: RESTRICTED_DESCRIPTION });
+    const secondIssue = await seedIssue(db, company.id, { title: "Second issue", description: RESTRICTED_DESCRIPTION });
+    // An instance admin with no company membership is admitted only through the role.
     const adminUserId = `admin-${randomUUID()}`;
     const now = new Date();
     await db.insert(authUsers).values({
@@ -638,35 +567,26 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     });
     await db.insert(instanceUserRoles).values({ userId: adminUserId, role: "instance_admin" });
 
-    const port = await startLiveEventsServer({
-      resolveSessionFromHeaders: async () => ({
-        session: { id: `session-${randomUUID()}`, userId: adminUserId },
-        user: { id: adminUserId },
-      }),
-    });
+    const port = await startLiveEventsServer({ resolveSessionFromHeaders: sessionFor(adminUserId) });
     const events = await connect(port, company.id, null);
 
     await logIssueCreated(db, company.id, firstIssue);
     await waitFor(() => events.some(isActivityFor(firstIssue.id)));
-    expect(events.find(isActivityFor(firstIssue.id))?.payload.details).toMatchObject({
-      description: RESTRICTED_DESCRIPTION,
-    });
+    expect(events.find(isActivityFor(firstIssue.id))?.payload).toEqual(identifiersOnly("issue.created", "issue", firstIssue.id));
 
+    // Authorization is checked at delivery time, not cached from the upgrade.
     await db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, adminUserId));
     await logIssueCreated(db, company.id, secondIssue);
-    await waitFor(() => events.some(isActivityFor(secondIssue.id)));
-
-    const afterRemoval = events.find(isActivityFor(secondIssue.id));
-    expect(afterRemoval?.payload.details).toMatchObject({ title: "Second restricted title" });
-    expect(afterRemoval?.payload.details).not.toHaveProperty("description");
+    // A non-member session receives nothing once the role is gone, so no later
+    // delivery can mark this event as decided; a short settle window is the only
+    // observable proof of non-delivery on the socket.
+    await delay(750);
+    expect(events.some(isActivityFor(secondIssue.id))).toBe(false);
   });
 
-  it("withholds issue content from a key without a responsible user and strips details of a missing issue", async () => {
+  it("sends a key without a responsible user only activity identifiers and drops events about a missing issue", async () => {
     const { company, userId } = await seedCompany(db);
-    const issue = await seedIssue(db, company.id, {
-      title: RESTRICTED_TITLE,
-      description: RESTRICTED_DESCRIPTION,
-    });
+    const issue = await seedIssue(db, company.id, { title: RESTRICTED_TITLE, description: RESTRICTED_DESCRIPTION });
     const agent = await seedAgent(db, company.id);
     // The HTTP API refuses every request from a key that names no responsible user.
     const orphanToken = `pcp_test_${randomUUID()}`;
@@ -713,48 +633,37 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     await waitFor(() => orphanEvents.some(isAgentActivity));
     await waitFor(() => readerEvents.some(isAgentActivity));
 
-    expect(JSON.stringify(orphanEvents)).not.toContain(RESTRICTED_DESCRIPTION);
-    expect(orphanEvents.find((event) => event.payload.entityId === issue.id)?.payload.details)
-      .toMatchObject({ title: RESTRICTED_TITLE });
-
-    const missing = readerEvents.find((event) => event.payload.entityId === missingIssueId);
-    expect(missing?.payload).toMatchObject({ action: "issue.deleted", details: null });
-    expect(readerEvents.find((event) => event.payload.entityId === issue.id)?.payload.details)
-      .toMatchObject({ description: RESTRICTED_DESCRIPTION });
+    expect(orphanEvents.find(isActivityFor(issue.id))?.payload).toEqual(identifiersOnly("issue.created", "issue", issue.id));
+    expect(JSON.stringify(orphanEvents)).not.toContain(RESTRICTED_TITLE);
+    expect(orphanEvents.some(isActivityFor(missingIssueId))).toBe(false);
+    expect(readerEvents.some(isActivityFor(missingIssueId))).toBe(false);
+    expect(readerEvents.find(isActivityFor(issue.id))?.payload).toEqual(identifiersOnly("issue.created", "issue", issue.id));
   });
 
-  it("keeps a deleted issue's title for a subscriber that could read it and withholds it from one that could not", async () => {
+  it("does not deliver activity about an issue whose row is already deleted", async () => {
     const { company, userId } = await seedCompany(db);
-    const restrictedIssue = await seedIssue(db, company.id, {
-      title: RESTRICTED_TITLE,
-      description: RESTRICTED_DESCRIPTION,
-    });
+    const issue = await seedIssue(db, company.id, { title: RESTRICTED_TITLE, description: RESTRICTED_DESCRIPTION });
     const ownIssue = await seedIssue(db, company.id, {
       title: "Skill-test harness issue",
       description: "Visible to the scoped key",
     });
-    const { scopedAgent, nonReaderToken, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+    const { scopedAgent, readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
 
     const port = await startLiveEventsServer();
-    const scopedEvents = await connect(port, company.id, nonReaderToken);
     const readerEvents = await connect(port, company.id, readerToken);
 
-    // The rows are gone before the activity is published, as in DELETE /issues/:id.
-    const deletedDetails = new Map<string, Record<string, unknown>>();
-    for (const issue of [restrictedIssue, ownIssue]) {
-      const details = deletedIssueActivityDetails(issue);
-      deletedDetails.set(issue.id, details);
-      await db.delete(issues).where(eq(issues.id, issue.id));
-      await logActivity(db, {
-        companyId: company.id,
-        actorType: "system",
-        actorId: "system",
-        action: "issue.deleted",
-        entityType: "issue",
-        entityId: issue.id,
-        details,
-      });
-    }
+    // The row is gone before the activity is published, as in DELETE /issues/:id.
+    const details = deletedIssueActivityDetails(issue);
+    await db.delete(issues).where(eq(issues.id, issue.id));
+    await logActivity(db, {
+      companyId: company.id,
+      actorType: "system",
+      actorId: "system",
+      action: "issue.deleted",
+      entityType: "issue",
+      entityId: issue.id,
+      details,
+    });
     await logActivity(db, {
       companyId: company.id,
       actorType: "system",
@@ -766,21 +675,9 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     });
 
     const isAgentActivity = (event: LiveEvent) => event.payload.entityType === "agent";
-    await waitFor(() => scopedEvents.some(isAgentActivity));
     await waitFor(() => readerEvents.some(isAgentActivity));
-
-    // Each subscriber is decided by the issue as the entry recorded it.
-    expect(readerEvents.find(isActivityFor(restrictedIssue.id))?.payload.details).toEqual(deletedDetails.get(restrictedIssue.id));
-    expect(readerEvents.find(isActivityFor(ownIssue.id))?.payload.details).toEqual(deletedDetails.get(ownIssue.id));
-    expect(scopedEvents.find(isActivityFor(ownIssue.id))?.payload.details).toMatchObject({ title: ownIssue.title });
-    // A subscriber that could not read the issue keeps the entry's identifiers only.
-    expect(JSON.stringify(scopedEvents)).not.toContain(RESTRICTED_TITLE);
-    expect(scopedEvents.find(isActivityFor(restrictedIssue.id))?.payload).toMatchObject({
-      action: "issue.deleted",
-      entityType: "issue",
-      entityId: restrictedIssue.id,
-      details: null,
-    });
+    expect(readerEvents.some(isActivityFor(issue.id))).toBe(false);
+    expect(JSON.stringify(readerEvents)).not.toContain(RESTRICTED_TITLE);
   });
 
   it("withholds the issue description from a plugin that cannot read the issue", async () => {
@@ -833,7 +730,7 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     }
   });
 
-  it("gives a plugin without issues.read only the title of an ordinary issue and keeps a restricted comment's title withheld from live-event non-readers", async () => {
+  it("gives a plugin without issues.read only the title of an ordinary issue and live-event subscribers only activity identifiers", async () => {
     const { company, userId } = await seedCompany(db);
     const ordinaryIssue = await seedIssue(db, company.id, {
       title: "Ordinary issue title",
@@ -843,9 +740,9 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
       title: "Skill-test harness issue",
       description: "Visible to the scoped key",
     });
-    const { nonReaderToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
+    const { readerToken } = await seedScopedAndReaderKeys(company.id, userId, ownIssue.id);
     const port = await startLiveEventsServer();
-    const nonReaderEvents = await connect(port, company.id, nonReaderToken);
+    const liveEvents = await connect(port, company.id, readerToken);
     const bus = createPluginEventBus();
     setPluginEventBus(bus);
 
@@ -889,7 +786,7 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
       await logIssueCreated(db, company.id, ownIssue);
       const isComment = (event: PluginEvent) => event.eventType === "issue.comment.created";
       await waitFor(() => nonReader.received.some(isComment) && reader.received.some(isComment));
-      await waitFor(() => nonReaderEvents.some(isActivityFor(ownIssue.id)));
+      await waitFor(() => liveEvents.some(isActivityFor(ownIssue.id)));
 
       const nonReaderCreated = nonReader.received.find((event) => event.eventType === "issue.created");
       expect(nonReaderCreated?.payload).toMatchObject({ title: ordinaryIssue.title, identifier: ordinaryIssue.identifier });
@@ -912,13 +809,12 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
       });
       expect(reader.received.find(isComment)?.payload).toMatchObject(commentDetails);
 
-      // A live-events subscriber that cannot read the issue keeps the earlier
-      // rule: the top-level title only, without the comment's issueTitle.
-      const nonReaderActivity = nonReaderEvents.filter(isActivityFor(ordinaryIssue.id));
-      expect(nonReaderActivity.map((event) => event.payload.details)).toEqual([
-        { title: ordinaryIssue.title, identifier: ordinaryIssue.identifier },
-        { commentId: commentDetails.commentId, identifier: ordinaryIssue.identifier },
+      // A live-events subscriber gets the identifiers of each entry only.
+      expect(liveEvents.filter(isActivityFor(ordinaryIssue.id)).map((event) => event.payload)).toEqual([
+        identifiersOnly("issue.created", "issue", ordinaryIssue.id),
+        identifiersOnly("issue.comment_added", "issue", ordinaryIssue.id),
       ]);
+      expect(JSON.stringify(liveEvents)).not.toContain(commentDetails.bodySnippet);
     } finally {
       nonReader.services.dispose();
       reader.services.dispose();

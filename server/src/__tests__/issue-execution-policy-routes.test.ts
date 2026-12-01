@@ -2621,6 +2621,21 @@ describe("issue execution policy routes", () => {
       };
     }
 
+    // Upstream private-task checks gate issue:read on PATCH before the assign
+    // gate. Grant every action except `tasks:assign` so these cases land on the
+    // gate they are about, as the child-create case does.
+    function grantEverythingButAssign() {
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => {
+        const allowed = input.action !== "tasks:assign";
+        return {
+          allowed,
+          action: input.action,
+          reason: allowed ? "allow_explicit_grant" : "deny_missing_grant",
+          explanation: allowed ? "Allowed by test grant." : `Missing permission: ${input.action ?? "action"}`,
+        };
+      });
+    }
+
     it("requires tasks:assign to create an issue with returnAssigneeAgentId in policy", async () => {
       const assigneeAgentId = randomUUID();
       const reviewerAgentId = randomUUID();
@@ -2696,6 +2711,7 @@ describe("issue execution policy routes", () => {
 
     it("requires tasks:assign to set returnAssigneeAgentId via issue update", async () => {
       const issueId = randomUUID();
+      grantEverythingButAssign();
       const returnAssigneeAgentId = randomUUID();
       const reviewerAgentId = randomUUID();
       const issue = {
@@ -2731,6 +2747,7 @@ describe("issue execution policy routes", () => {
 
     it("requires tasks:assign to change returnAssigneeAgentId via issue update", async () => {
       const issueId = randomUUID();
+      grantEverythingButAssign();
       const oldReturnAssigneeAgentId = randomUUID();
       const newReturnAssigneeAgentId = randomUUID();
       const reviewerAgentId = randomUUID();
@@ -2770,6 +2787,7 @@ describe("issue execution policy routes", () => {
 
     it("requires tasks:assign to clear returnAssigneeAgentId via issue update", async () => {
       const issueId = randomUUID();
+      grantEverythingButAssign();
       const returnAssigneeAgentId = randomUUID();
       const reviewerAgentId = randomUUID();
       const issue = {

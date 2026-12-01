@@ -647,7 +647,8 @@ export function normalizeIssueExecutionPolicy(
     !reviewPreset &&
     !authorizationPolicy &&
     !returnAssigneeAgentId &&
-    !baseRef
+    !baseRef &&
+    parsed.data.maxReviewRounds == null
   ) {
     // SUP-17459: an explicitly-provided policy with no stages is "no ladder",
     // distinct from a null policy (which inherits the project default at

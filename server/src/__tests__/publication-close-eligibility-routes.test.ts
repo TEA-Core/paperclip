@@ -471,8 +471,9 @@ describeEmbeddedPostgres("GET /api/issues/:id/publication-close-eligibility", ()
 
     currentActor = agentActor(companyId, outsider!.id);
     const denied = await readEligibility(issue.id);
-    expect(denied.status, JSON.stringify(denied.body)).toBe(403);
-    expect(denied.body.error).toBe("Issue is outside this actor's authorization boundary");
+    // Upstream (#10633) answers an unreadable issue with 404, not the earlier 403.
+    expect(denied.status, JSON.stringify(denied.body)).toBe(404);
+    expect(denied.body.error).toBe("Issue not found");
 
     currentActor = agentActor(companyId, agentId);
     const allowed = await readEligibility(issue.id);

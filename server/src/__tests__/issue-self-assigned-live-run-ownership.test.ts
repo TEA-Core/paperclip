@@ -486,16 +486,19 @@ describeEmbeddedPostgres("SUP-20121 a self-assigning live run keeps its card", (
       { timeout: WAKE_SETTLE_MS * 2, interval: 50 },
     );
 
-    // The card's own monitor is already due and fires now that it has an agent.
+    // The card's own monitor is already due. Upstream (#15446) defers a monitor
+    // whose wake cannot start while the author holds the card: the claim is
+    // released and the monitor stays armed, so it fires once the card is free.
     await heartbeat.tickTimers(new Date());
-    expect((await cardRow(issueId)).monitorLastTriggeredAt).not.toBeNull();
+    const armed = await cardRow(issueId);
+    expect(armed.monitorLastTriggeredAt).toBeNull();
+    expect(armed.monitorWakeRequestedAt).toBeNull();
+    expect(armed.monitorAttemptCount).toBe(0);
+    expect(armed.monitorNextCheckAt?.getTime()).toBe(monitorDueAt.getTime());
 
     await expectAuthorKeepsCard(issueId, writerAgentId, writerRunId);
-    // The monitor wake joined the held assignment wake instead of a new run.
     const held = await wakesForCard(issueId, writerAgentId);
     expect(held).toHaveLength(1);
-    expect(held[0]?.coalescedCount).toBe(1);
-    expect((held[0]?.payload as Record<string, unknown>).monitorAttemptCount).toBe(1);
     expect((await cardRow(issueId)).status).toBe("blocked");
 
     // A status-preserving re-park from the assigning run still succeeds.
@@ -510,6 +513,14 @@ describeEmbeddedPostgres("SUP-20121 a self-assigning live run keeps its card", (
     const [finished] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, writerRunId));
     await heartbeat.releaseIssueExecutionAndPromote(finished!, { suppressImmediateRecovery: true });
     expect(await otherRunsForCard(issueId, writerAgentId, writerRunId)).toHaveLength(1);
+
+    // Once the continuation run also finished and released the card, the
+    // still-armed monitor fires.
+    await heartbeat.drainActiveRunExecutions();
+    await heartbeat.tickTimers(new Date());
+    const fired = await cardRow(issueId);
+    expect(fired.monitorLastTriggeredAt).not.toBeNull();
+    expect(fired.monitorAttemptCount).toBe(1);
   });
 
   it("record_only card created unassigned, then claimed by PATCH: a later wake waits behind the claiming run", async () => {

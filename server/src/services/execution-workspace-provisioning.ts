@@ -137,6 +137,8 @@ export interface ExecutionWorkspaceProvisioningInput {
    * touches the issue's binding, because a newer run may already have moved or cleared it.
    */
   skipIssueBinding?: boolean;
+  /** OpenAI Dot runs use private controller storage and provision no task workspace. */
+  isDotRun?: boolean;
   runId: string;
   effectiveExecutionWorkspaceMode: ParsedExecutionWorkspaceMode;
   trustPreset: TrustPresetResolution;
@@ -557,7 +559,7 @@ export async function provisionIssueExecutionWorkspace(
       resolveWorkspace: () => input.resolveWorkspace(input.previousSessionParams),
     });
 
-  const hostExecutionWorkspaceConfig = stripHostWorkspaceProvisionForLowTrustSandbox({
+  const hostExecutionWorkspaceConfig = input.isDotRun ? {} : stripHostWorkspaceProvisionForLowTrustSandbox({
     config: {
       workspaceStrategy: input.projectExecutionWorkspacePolicy?.workspaceStrategy,
       ...input.mergedConfig,
@@ -584,6 +586,7 @@ export async function provisionIssueExecutionWorkspace(
     anchor: {
       baseCwdFallback: resolvedWorkspace.baseCwdFallback,
       materializationFailures: resolvedWorkspace.materializationFailures,
+      localPathOnlyWorkspace: resolvedWorkspace.localPathOnlyWorkspace,
     },
   });
   await assertProjectPrimaryBaseWorkspaceReady({
@@ -622,15 +625,16 @@ export async function provisionIssueExecutionWorkspace(
     trustPreset: input.trustPreset.kind,
     lowTrustSandboxDriver: lowTrustPreflightEnvironmentDriver,
   };
+  const workspaceFreshnessSource = resolvedWorkspace.freshnessSource ?? executionWorkspaceBase;
   const latestWorkspaceConfigMetadata = buildEffectiveRunWorkspaceConfigMetadata({
     mode: input.effectiveExecutionWorkspaceMode,
-    projectId: executionWorkspaceBase.projectId,
-    projectWorkspaceId: executionWorkspaceBase.workspaceId,
+    projectId: workspaceFreshnessSource.projectId,
+    projectWorkspaceId: workspaceFreshnessSource.workspaceId,
     strategyType: latestWorkspaceStrategyType,
     workspaceStrategy: workspaceStrategyFingerprintValue,
-    repoUrl: executionWorkspaceBase.repoUrl,
+    repoUrl: workspaceFreshnessSource.repoUrl,
     repoRef:
-      readNonEmptyString(workspaceStrategyForFingerprint.baseRef) ?? executionWorkspaceBase.repoRef,
+      readNonEmptyString(workspaceStrategyForFingerprint.baseRef) ?? workspaceFreshnessSource.repoRef,
     configSnapshot: input.configSnapshot,
     environment: workspaceEnvironmentFingerprint,
     realization: workspaceRealizationFingerprint,
@@ -695,7 +699,22 @@ export async function provisionIssueExecutionWorkspace(
     reprovisionedAfterUnavailableReuse,
     reprovisionAfterUnavailableReuseCause,
   } =
-    await provisionExecutionWorkspaceForFreshnessDecision<RealizedExecutionWorkspace>({
+    input.isDotRun ? {
+      executionWorkspace: {
+        ...executionWorkspaceBase,
+        strategy: "project_primary" as const,
+        cwd: resolvedWorkspace.cwd,
+        branchName: null,
+        worktreePath: null,
+        warnings: [],
+        created: false,
+        branchCreatedByRuntime: false,
+      } as RealizedExecutionWorkspace,
+      reusedExecutionWorkspace: null,
+      policy: workspaceReuseProvisioningPolicy,
+      reprovisionedAfterUnavailableReuse: false,
+      reprovisionAfterUnavailableReuseCause: null,
+    } : await provisionExecutionWorkspaceForFreshnessDecision<RealizedExecutionWorkspace>({
       requestedShouldReuseExisting,
       existingExecutionWorkspaceId: workspaceReuseRequest.requestedExecutionWorkspaceId,
       issueRef,
@@ -813,7 +832,10 @@ export async function provisionIssueExecutionWorkspace(
 
   const resolvedProjectId =
     executionWorkspace.projectId ?? issueRef?.projectId ?? input.executionProjectId ?? null;
-  const resolvedProjectWorkspaceId = issueRef?.projectWorkspaceId ?? resolvedWorkspace.workspaceId ?? null;
+  const resolvedProjectWorkspaceId =
+    resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace && reusableExistingExecutionWorkspace?.strategyType === "git_worktree"
+      ? reusableExistingExecutionWorkspace.projectWorkspaceId
+      : issueRef?.projectWorkspaceId ?? resolvedWorkspace.workspaceId ?? null;
   let persistedExecutionWorkspace: ExecutionWorkspace | null = null;
   const baseExecutionWorkspaceMetadata = mergeExecutionWorkspaceMetadataForPersistence({
     existingMetadata: resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace
