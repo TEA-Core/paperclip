@@ -110,13 +110,15 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
         or ${environmentLeases.cleanupStatus} = 'failed'))`;
   const candidates = await db.select({
     // Only what the loop below probes and the blocker it returns; execution
-    // payloads (context, profile, result, usage) stay in storage.
+    // payloads (context, profile, usage) stay in storage. resultJson carries the
+    // upstream workspace-restore-recovery marker the loop reads.
     run: {
       id: heartbeatRuns.id,
       agentId: heartbeatRuns.agentId,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
+      resultJson: heartbeatRuns.resultJson,
     },
     activeLease,
   }).from(heartbeatRuns)

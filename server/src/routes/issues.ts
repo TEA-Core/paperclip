@@ -8906,6 +8906,7 @@ export function issueRoutes(
         assigneeAgentId: issueRows.assigneeAgentId,
         assigneeUserId: issueRows.assigneeUserId,
         status: issueRows.status,
+        createdByAgentId: issueRows.createdByAgentId,
       })
       .from(issueRows)
       .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, uniqueIds)));
@@ -24998,7 +24999,7 @@ export function issueRoutes(
       blockedBy?: unknown;
       blocks?: unknown;
       activeRecoveryAction?: unknown;
-      relatedWork?: Awaited<ReturnType<typeof issueReferencesSvc.listIssueReferenceSummary>>;
+      relatedWork?: unknown;
       referencedIssueIdentifiers?: string[];
     } = issue;
     let updatedRelations: Awaited<ReturnType<typeof svc.getRelationSummaries>> | null = null;

@@ -9,7 +9,6 @@ import { normalizeAgentApiKeyScope, type DeploymentMode, type LiveEvent } from "
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { loadResponsibleUserMemberships } from "../middleware/auth.js";
 import { logger } from "../middleware/logger.js";
-import type { AuthorizationActor } from "../services/authorization.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { createLiveEventIssueVisibility } from "./live-event-issue-visibility.js";
 import { trackIdleWork } from "../services/task-admission.js";
@@ -48,7 +47,6 @@ import { authorizationService, type AuthorizationActor } from "../services/autho
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 
 interface UpgradeContext {
-  actor: AuthorizationActor;
   apiKeyId?: string;
   companyId: string;
   actorType: "board" | "agent";

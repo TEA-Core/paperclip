@@ -2297,11 +2297,20 @@ function redactedTask(
     | "priority"
     | "workMode"
     | "assigneeAgentId"
+    | "assigneeUserId"
     | "executionRunId"
+    | "monitorNextCheckAt"
+    | "monitorLastTriggeredAt"
+    | "monitorAttemptCount"
+    | "monitorNotes"
+    | "monitorScheduledBy"
     | "parentId"
     | "projectId"
     | "goalId"
-  >,
+  >
+    // The fork's issue list projection omits execution policy and state, so
+    // search_tasks rows summarize the monitor from its columns alone.
+    & Partial<Pick<typeof issues.$inferSelect, "executionPolicy" | "executionState">>,
 ) {
   return {
     id: task.id,
