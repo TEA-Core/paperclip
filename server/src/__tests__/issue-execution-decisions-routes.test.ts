@@ -3113,13 +3113,16 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     // recorded in the database: the pr-delivery merge record of PR 42 and the
     // board's delivery receipt at the fixture head. That recorded head is the
     // proof the post-merge ladder closes on; no GitHub read stands in for it.
-    async function recordMergeAndDeleteBranch(fixture: Fixture) {
+    async function recordMergeAndDeleteBranch(fixture: Fixture, metadataHeadSha?: string) {
       const [product] = await db.insert(issueWorkProducts).values({
         companyId: fixture.company.id, issueId: fixture.issue.id, type: "pull_request", provider: "github",
         externalId: "TEA-Core/paperclip#42", title: "PR #42 TEA-Core/paperclip",
         url: "https://github.com/TEA-Core/paperclip/pull/42", status: "merged", reviewState: "none",
         isPrimary: true, healthStatus: "unknown",
-        metadata: { prNumber: 42, repository: "TEA-Core/paperclip", mergedAt: "2026-11-30T12:00:00Z" },
+        metadata: {
+          prNumber: 42, repository: "TEA-Core/paperclip", mergedAt: "2026-11-30T12:00:00Z",
+          ...(metadataHeadSha ? { headSha: metadataHeadSha } : {}),
+        },
       }).returning();
       for (const status of ["ready_for_review", "merged"]) {
         await db.insert(activityLog).values({
@@ -3160,6 +3163,22 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       const stored = await fixture.read();
       expect(stored.status).toBe(before.status);
       expect(stored.executionState).toEqual(before.executionState);
+      expect((await decisionsOf(fixture)).filter((row) => row.stageId === fixture.stageIds[2])).toEqual([]);
+    });
+
+    // The merged pull request's own metadata head is the head it was posted at,
+    // not the head it merged at, so it never proves the closing head.
+    it.each(["PATCH", "comment"] as const)("%s: refuses that close when the merge record's metadata head is the only recorded head", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, atStage: 2, mentionState: "merged" });
+      await recordMergeAndDeleteBranch(fixture, "a".repeat(40));
+      await db.update(issueDeliveryReceipts).set({ state: "invalidated", invalidatedAt: new Date() })
+        .where(eq(issueDeliveryReceipts.sourceIssueId, fixture.issue.id));
+      const before = await fixture.read();
+      const response = await approveAtDoor(fixture, door);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.details).toMatchObject({ code: "durable_approval_head_unproven" });
+      const stored = await fixture.read();
+      expect(stored.status).toBe(before.status);
       expect((await decisionsOf(fixture)).filter((row) => row.stageId === fixture.stageIds[2])).toEqual([]);
     });
 

@@ -3814,6 +3814,34 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       },
     );
 
+    it.each(["patch", "comment"] as const)(
+      "%s: a final-stage approval closes a two-stage record_only card that records no delivery (SUP-24233)",
+      async (door) => {
+        const seeded = await seedIssueAwaitingReview(door === "patch" ? "S24239P" : "S24239C", { stageCount: 2, deliveryRequirement: "record_only" });
+        const { companyId, reviewerAgentId, secondReviewerAgentId, issueId, identifier } = seeded;
+        await clearWorkspacePointer(issueId);
+        await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+        mockNoOpenPulls();
+        currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+        const first = await request(app).post(`/api/issues/${identifier}/comments`).send({ body: "## Review: APPROVED\n\nStage one." });
+        expect(first.status, JSON.stringify(first.body)).toBe(201);
+        expect(await statusOf(issueId)).toBe("in_review");
+        currentActor = agentActor(companyId, secondReviewerAgentId, await seedRun(companyId, secondReviewerAgentId, issueId));
+
+        const res = door === "patch"
+          ? await request(app).patch(`/api/issues/${identifier}`)
+            .send({ status: "done", comment: `Approved.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): ${RECORD_ONLY_EVIDENCE}` })
+          : await request(app).post(`/api/issues/${identifier}/comments`)
+            .send({ body: `## Review: APPROVED\n\nShip it.\n\nClosed at Tier 2 (live): ${RECORD_ONLY_EVIDENCE}` });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(door === "patch" ? 200 : 201);
+        expect(await statusOf(issueId)).toBe("done");
+        const secondStageDecisions = await db.select().from(issueExecutionDecisions)
+          .where(and(eq(issueExecutionDecisions.issueId, issueId), eq(issueExecutionDecisions.stageId, seeded.secondStageId)));
+        expect(secondStageDecisions.map((row) => row.outcome)).toEqual(["approved"]);
+      },
+    );
+
     it("PATCH: a board done is refused when the delivery-branch head moves before the locked write (SUP-24233)", async () => {
       const seeded = await seedParticipantApprovedCard("S24237T");
       currentActor = boardOwner(seeded.companyId);

@@ -12,6 +12,7 @@ import {
   executionWorkspaces,
   heartbeatRuns,
   issueComments,
+  issueDeliveryReceipts,
   issueExecutionDecisions,
   issueRecoveryActions,
   issueWorkProducts,
@@ -324,14 +325,15 @@ describeEmbeddedPostgres("approval-arming refusal suppresses merge arming (SUP-1
       .where(eq(executionWorkspaces.id, executionWorkspaceId));
     // SUP-21902: recorded delivery merge commit for the Tier 2 origin guard.
     // SUP-24233 (option C): the merge sweep recorded it (pr-delivery activity)
-    // with the delivered head. The branch ref reads 404 (deleted after the
-    // merge), so that recorded head is the one the earlier approval must name.
+    // and the board's delivery receipt records the delivered head. The branch
+    // ref reads 404 (deleted after the merge), so that recorded head is the
+    // one the earlier approval must name.
     const [mergeRecord] = await db.insert(issueWorkProducts).values({
       companyId, issueId, type: "pull_request", provider: "github",
       externalId: "TEA-Core/paperclip#404", title: "PR #404 TEA-Core/paperclip",
       url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
       reviewState: "none", isPrimary: true, healthStatus: "unknown",
-      metadata: { prNumber: 404, repository: "TEA-Core/paperclip", headSha: DELIVERED_HEAD_SHA, mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+      metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
     }).returning();
     for (const status of ["ready_for_review", "merged"]) {
       await db.insert(activityLog).values({
@@ -341,6 +343,12 @@ describeEmbeddedPostgres("approval-arming refusal suppresses merge arming (SUP-1
         details: { workProductId: mergeRecord!.id, type: "pull_request", status },
       });
     }
+    await db.insert(issueDeliveryReceipts).values({
+      companyId: companyId, sourceIssueId: issueId, provider: "github", owner: "TEA-Core", repo: "paperclip",
+      pullRequestNumber: 404, headSha: DELIVERED_HEAD_SHA, branchName: "delivery-branch", sourceDeliveryRecord: { fixture: true },
+      recoveryReason: "authorized test delivery", authorizedByActorType: "user", authorizedByActorId: "board-user",
+      idempotencyKey: `fixture-${issueId}-404`, state: "consumed",
+    });
 
     // A pre-completed stage must be backed by a decision row or guard-b
     // (stage-without-decision) refuses the card before the merge-arming hook.

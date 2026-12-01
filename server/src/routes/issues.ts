@@ -278,6 +278,7 @@ import {
   ladderIsTerminallyApproved,
   readCardDeliveryHead,
   readCardClosingHead,
+  cardRecordsDelivery,
   type CardClosingHead,
   MERGE_ARMING_REFUSED_ON_CLOSE_ACTION,
   MERGE_ARMING_ACTOR_ID,
@@ -6839,10 +6840,20 @@ export function issueRoutes(
   /**
    * Whether the close must prove its head: the card has a decision row, and
    * the close rests on at least one recorded approval. A final-stage approval
-   * that rests on no other stage's recorded approval needs no proof.
+   * needs proof only when it rests on another stage's recorded approval and
+   * the card records a delivery (`cardRecordsDelivery`); a review ladder with
+   * no delivery record of any kind closes on it as before.
    */
-  const closeNeedsHeadProof = (close: RecordedApprovalClose, decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>) =>
-    decisions.length > 0 && (!close.decidedStageId || recordedCloseStageIds(close, decisions).length > 0);
+  const closeNeedsHeadProof = async (
+    executor: Db,
+    issue: DeliveryHeadIssue,
+    close: RecordedApprovalClose,
+    decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>,
+  ) => {
+    if (decisions.length === 0) return false;
+    if (!close.decidedStageId) return true;
+    return recordedCloseStageIds(close, decisions).length > 0 && await cardRecordsDelivery(executor, issue);
+  };
   /**
    * SUP-24233 (release assurance B1; captain decision, option B: refuse unless
    * proven). A `done` that rests on approvals already recorded: a close on
@@ -6874,7 +6885,7 @@ export function issueRoutes(
   ): Promise<RecordedApprovalCloseBinding | undefined> => {
     if (known && "override" in known) return known;
     const decisions = await loadCloseDecisionRows(db, issue);
-    if (!closeNeedsHeadProof(close, decisions)) return undefined;
+    if (!(await closeNeedsHeadProof(db, issue, close, decisions))) return undefined;
     const head = known?.proof ?? await readCardClosingHead(db, issue);
     let refusal: { message: string; details: Record<string, unknown> };
     if (!head.ok) {
@@ -6948,7 +6959,7 @@ export function issueRoutes(
       return;
     }
     const decisions = await loadCloseDecisionRows(tx, lockedIssue);
-    if (binding === undefined && !closeNeedsHeadProof(close, decisions)) return;
+    if (binding === undefined && !(await closeNeedsHeadProof(tx, lockedIssue, close, decisions))) return;
     if (
       binding &&
       isDeepStrictEqual(await readCardClosingHead(tx, lockedIssue), binding.proof) &&

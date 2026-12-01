@@ -4698,6 +4698,38 @@ export async function readCardDeliveryBranch(
 }
 
 /**
+ * SUP-24233: whether the card records a delivery of any kind: a recorded
+ * delivery branch, a `pull_request` work product, or a delivery receipt. Reads
+ * only the database. A card that records none (a doc, plan or record_only
+ * review ladder) has no delivered head to prove.
+ */
+export async function cardRecordsDelivery(
+  db: Db,
+  issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+): Promise<boolean> {
+  if (await readCardDeliveryBranch(db, issue)) return true;
+  const [product] = await db
+    .select({ id: issueWorkProducts.id })
+    .from(issueWorkProducts)
+    .where(and(
+      eq(issueWorkProducts.companyId, issue.companyId),
+      eq(issueWorkProducts.issueId, issue.id),
+      eq(issueWorkProducts.type, "pull_request"),
+    ))
+    .limit(1);
+  if (product) return true;
+  const [receipt] = await db
+    .select({ id: issueDeliveryReceipts.id })
+    .from(issueDeliveryReceipts)
+    .where(and(
+      eq(issueDeliveryReceipts.companyId, issue.companyId),
+      eq(issueDeliveryReceipts.sourceIssueId, issue.id),
+    ))
+    .limit(1);
+  return Boolean(receipt);
+}
+
+/**
  * SUP-24233 (captain decision, option B): the delivered head a `done` closes,
  * proven from what the card records: the live full head of its recorded
  * delivery branch, read across the resolvable token candidates. Nothing else
@@ -4741,10 +4773,11 @@ export type CardClosingHeadRefusalReason =
  * record is a `pull_request` work product of the card whose merge the
  * pr-delivery merge sweep recorded (status `merged` and an
  * `issue.work_product_updated` activity row of the `pr-delivery` system actor
- * with status `merged`). It contributes the head in its metadata when only
- * pr-delivery ever wrote it, and the head of each delivery receipt of the card
- * (a board-authorized row, not invalidated) for the same pull request. A row
- * any other actor wrote or edited contributes nothing.
+ * with status `merged`) and that no other actor wrote or edited. Its own
+ * metadata head is the head the pull request was opened or posted at, not the
+ * head it merged at, so it proves nothing; only the head of each delivery
+ * receipt of the card (a board-authorized row, not invalidated) for that
+ * merged pull request counts.
  */
 async function readCardRecordedMergeHeads(db: Db, issue: { id: string; companyId: string }): Promise<string[]> {
   const products = await db
@@ -4787,8 +4820,6 @@ async function readCardRecordedMergeHeads(db: Db, issue: { id: string; companyId
       !own.some((write) => write.details?.status === "merged")
     ) continue;
     const metadata = (product.metadata ?? {}) as Record<string, unknown>;
-    const head = readFullSha(metadata.headSha);
-    if (head) heads.add(head);
     const repository = typeof metadata.repository === "string" ? metadata.repository.toLowerCase() : null;
     for (const receipt of receipts) {
       const receiptHead = readFullSha(receipt.headSha);
