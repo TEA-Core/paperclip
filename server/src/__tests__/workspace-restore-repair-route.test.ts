@@ -152,7 +152,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(repeated.body.issue.activeRecoveryAction).toMatchObject({ id: f.newerId });
     const after = await request(app).get(`/api/issues/${f.issueId}/recovery-actions`).expect(200);
     expect(after.body.active).toMatchObject({ id: f.newerId });
-    expect(after.body.actions.map((action: { id: string }) => action.id)).toEqual([f.newerId]);
+    // Fork: GET recovery-actions lists every action for the issue (SUP-15847), so the
+    // repaired source stays listed; only the newer action is still an active hold.
+    expect(after.body.actions.filter((action: { status: string }) => action.status === "active")
+      .map((action: { id: string }) => action.id)).toEqual([f.newerId]);
     await assertSourceUnchanged(f);
     expect(wake).not.toHaveBeenCalled();
   });
