@@ -276,9 +276,9 @@ import {
   shouldPublishApprovalStatus,
   ladderIncompleteStageIds,
   ladderIsTerminallyApproved,
-  readCardDeliveryBranch,
   readCardDeliveryHead,
-  type CardDeliveryHead,
+  readCardClosingHead,
+  type CardClosingHead,
   MERGE_ARMING_REFUSED_ON_CLOSE_ACTION,
   MERGE_ARMING_ACTOR_ID,
   type ArmingOutcome,
@@ -616,7 +616,12 @@ const updateIssueRouteSchema = stripCreateOnlyIssueAttribution(updateIssueObject
   // SUP-24233 (captain decision, option B): the board-only override of the
   // delivered-head proof a `done` on recorded approvals needs. The written
   // reason is recorded on the card's activity log with the refusal it waived.
-  durableApprovalCloseOverride: z.object({ reason: z.string().trim().min(10).max(2000) }).strict().optional(),
+  // It names the one card and the one head (null when none is proven) it is for.
+  durableApprovalCloseOverride: z.object({
+    reason: z.string().trim().min(10).max(2000),
+    issueId: z.string().uuid(),
+    headSha: z.string().regex(/^[0-9a-f]{40}$/).nullable(),
+  }).strict().optional(),
   // Request-level compare-and-set token, not an issue column. Stripped before
   // the column update. Absent leaves the write unconditional.
   expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
@@ -6656,7 +6661,12 @@ export function issueRoutes(
     projectWorkspaceId: string | null;
     executionWorkspaceId: string | null;
   };
-  /** A `done` that records no decision of its own, and the stages it rests on. */
+  /**
+   * A `done` that rests on approvals already recorded, and the stages it rests
+   * on. A close that records a decision of its own (a final-stage approval)
+   * names that stage in `decidedStageId`: its approval is the new decision, so
+   * the close rests only on the recorded approvals of the other stages.
+   */
   type RecordedApprovalClose = {
     policy: NormalizedExecutionPolicy | null;
     /** The execution states the close reads its completed and skipped stages from. */
@@ -6664,58 +6674,76 @@ export function issueRoutes(
     skippedStageIds: readonly string[];
     /** Every policy stage holds a durable approval, so the close rests on all of them. */
     coversPolicy: boolean;
+    decidedStageId?: string | null;
   };
+  /** The board's written override of the head proof, bound to one card and the one head it was refused on. */
+  type DurableApprovalCloseOverride = { reason: string; headSha: string | null };
   /**
    * How a `done` on recorded approvals was admitted on a card with review
    * history: on a proven delivered head, or by the board's written override
-   * of that proof (with the refusal it waived).
+   * of that proof (with the head and the refusal it waived).
    */
   type RecordedApprovalCloseBinding =
-    | { proof: CardDeliveryHead }
-    | { override: { reason: string; refusal: Record<string, unknown> } };
+    | { proof: CardClosingHead }
+    | { override: DurableApprovalCloseOverride & { refusal: Record<string, unknown> } };
   const recordedCloseStageIds = (close: RecordedApprovalClose, decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>) =>
-    close.coversPolicy
+    (close.coversPolicy
       ? (close.policy?.stages ?? []).map((stage) => stage.id)
       : reliedApprovalStageIds({
           policy: close.policy,
           states: close.states as Parameters<typeof reliedApprovalStageIds>[0]["states"],
           decisions,
           skippedStageIds: close.skippedStageIds,
-        });
+        })
+    ).filter((stageId) => stageId !== close.decidedStageId);
+  /**
+   * Whether the close must prove its head: the card has a decision row, and
+   * the close rests on at least one recorded approval. A final-stage approval
+   * that rests on no other stage's recorded approval needs no proof.
+   */
+  const closeNeedsHeadProof = (close: RecordedApprovalClose, decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>) =>
+    decisions.length > 0 && (!close.decidedStageId || recordedCloseStageIds(close, decisions).length > 0);
   /**
    * SUP-24233 (release assurance B1; captain decision, option B: refuse unless
-   * proven). A `done` that records no decision of its own closes on approvals
-   * already recorded: a close on durable approvals after a reopen, a board
-   * close of a pending or completed ladder, or the assignee's close of a
-   * completed one. On a card with any execution decision row it is admitted
-   * only when the delivered head is proven from what the card records (the
-   * live head of its recorded delivery branch, `readCardDeliveryHead`) and the latest
-   * decision row of every stage the close rests on records exactly that full
-   * 40-hex head. Anything unknown refuses with 409:
-   * `durable_approval_head_unproven` (no recorded delivery branch, or its head
-   * cannot be read, for example a deleted branch)
+   * proven). A `done` that rests on approvals already recorded: a close on
+   * durable approvals after a reopen, a board close of a pending or completed
+   * ladder, the assignee's close of a completed one, or a final-stage approval
+   * that completes the ladder on other stages' recorded approvals. On a card
+   * with any execution decision row it is admitted only when the delivered head
+   * is proven from what the card records (`readCardClosingHead`: the live head
+   * of its recorded delivery branch, else, when it records none or the branch
+   * is gone, the one head its merged delivery records in the database) and the
+   * latest decision row of every stage the close rests on records exactly that
+   * full 40-hex head. Anything unknown refuses with 409:
+   * `durable_approval_head_unproven` (no recorded delivery branch and no
+   * recorded merge head, a branch head that cannot be read, or two different
+   * recorded merge heads)
    * or `durable_approval_head_mismatch` (an approval on another, abbreviated or
-   * no head). Only a board `overrideReason` admits such a close; the door
-   * records it. A card with no decision row returns undefined and closes as
-   * before. `known` is a binding this request already made. The door re-checks
-   * the binding under the issue row lock (`assertRecordedApprovalCloseStillBound`).
+   * no head). Only a board `override` admits such a close, and only for the
+   * head the close was refused on (null when no head is proven); the door
+   * records it. A close that needs no proof (`closeNeedsHeadProof`) returns
+   * undefined and closes as before. `known` is a binding this request already
+   * made. The door re-checks the binding under the issue row lock
+   * (`assertRecordedApprovalCloseStillBound`).
    */
   const bindRecordedApprovalClose = async (
     issue: DeliveryHeadIssue,
     close: RecordedApprovalClose,
-    overrideReason: string | null,
+    override: DurableApprovalCloseOverride | null,
     known?: RecordedApprovalCloseBinding,
   ): Promise<RecordedApprovalCloseBinding | undefined> => {
     if (known && "override" in known) return known;
     const decisions = await loadCloseDecisionRows(db, issue);
-    if (decisions.length === 0) return undefined;
-    const head = known?.proof ?? await readCardDeliveryHead(db, issue);
+    if (!closeNeedsHeadProof(close, decisions)) return undefined;
+    const head = known?.proof ?? await readCardClosingHead(db, issue);
     let refusal: { message: string; details: Record<string, unknown> };
     if (!head.ok) {
       refusal = {
         message: head.reason === "no_recorded_delivery_branch"
-          ? "The card has review history but records no delivery branch, so no delivered head is proven for the approvals to cover; the card was not closed. Restore the delivery branch, or have a board user close it with durableApprovalCloseOverride and a written reason."
-          : "The head of the card's delivery branch cannot be read (the branch may be deleted), so no delivered head is proven for the approvals to cover; the card was not closed. Retry, or have a board user close it with durableApprovalCloseOverride and a written reason.",
+          ? "The card has review history but records no delivery branch and no merged delivery head, so no delivered head is proven for the approvals to cover; the card was not closed. Restore the delivery branch, or have a board user close it with durableApprovalCloseOverride and a written reason."
+          : head.reason === "recorded_merge_heads_conflict"
+            ? "The card's merged delivery records more than one head, so no delivered head is proven for the approvals to cover; the card was not closed. Have a board user close it with durableApprovalCloseOverride and a written reason."
+            : "The head of the card's delivery branch cannot be read, so no delivered head is proven for the approvals to cover (only a deleted branch is replaced by the one merged delivery head the card records); the card was not closed. Retry, or have a board user close it with durableApprovalCloseOverride and a written reason.",
         details: { code: "durable_approval_head_unproven", reason: head.reason },
       };
     } else {
@@ -6726,16 +6754,27 @@ export function issueRoutes(
         details: { code: "durable_approval_head_mismatch", closingHeadSha: head.headSha, unboundStages },
       };
     }
-    if (overrideReason !== null) return { override: { reason: overrideReason, refusal: refusal.details } };
-    throw conflict(refusal.message, refusal.details);
+    if (override === null) throw conflict(refusal.message, refusal.details);
+    const closingHeadSha = head.ok ? head.headSha : null;
+    if (override.headSha !== closingHeadSha) {
+      throw conflict(
+        "The override names another head than the one this close was refused on; the card was not closed. Send the override with the refused head (headSha null when no head is proven).",
+        { code: "durable_approval_close_override_head_mismatch", overrideHeadSha: override.headSha, closingHeadSha, refusal: refusal.details },
+      );
+    }
+    return { override: { ...override, refusal: refusal.details } };
   };
   /**
-   * Under the issue row lock: what admitted the close must still hold. A card
-   * that had no decision row must still have none; a proof must still be what
-   * the card records (the same delivery branch), and every approval the close rests on must still name its
-   * head. Otherwise the close is refused with 409
-   * `durable_approval_close_conflict`. A board override already waived the
-   * head proof.
+   * Under the issue row lock: what admitted the close must still hold. A close
+   * that needed no proof must still need none. A proof must still be the live
+   * head of the same recorded delivery branch (read again here, so a push
+   * between the first read and the locked write refuses the close), and every
+   * approval the close rests on must still name it. Otherwise the close is
+   * refused with 409 `durable_approval_close_conflict`. A board override is
+   * single use: its reason must not be on any earlier
+   * `issue.durable_approval_close_override` row of the company (409
+   * `durable_approval_close_override_consumed`; an advisory lock serializes
+   * concurrent uses), and the head it names must still be the card's head.
    */
   const assertRecordedApprovalCloseStillBound = async (
     tx: Db,
@@ -6743,18 +6782,39 @@ export function issueRoutes(
     close: RecordedApprovalClose,
     binding: RecordedApprovalCloseBinding | undefined,
   ): Promise<void> => {
-    if (binding && "override" in binding) return;
-    const decisions = await loadCloseDecisionRows(tx, lockedIssue);
-    if (binding === undefined && decisions.length === 0) return;
-    if (binding) {
-      const { proof } = binding;
-      const stillRecorded = isDeepStrictEqual(await readCardDeliveryBranch(tx, lockedIssue), { owner: proof.owner, repo: proof.repo, branch: proof.branch });
-      if (stillRecorded && durableApprovalHeadMismatches(decisions, recordedCloseStageIds(close, decisions), proof.headSha).length === 0) return;
-    }
-    throw conflict(
-      "The card's stage decisions or its recorded delivery branch changed while this close was in flight; the card was not closed. Re-read the issue before closing it.",
+    const changed = () => conflict(
+      "The card's stage decisions, its recorded delivery branch or that branch's head changed while this close was in flight; the card was not closed. Re-read the issue before closing it.",
       { code: "durable_approval_close_conflict", issueId: lockedIssue.id },
     );
+    if (binding && "override" in binding) {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`durable-approval-close-override:${lockedIssue.companyId}`}))`);
+      const [used] = await tx
+        .select({ id: activityLog.id })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.companyId, lockedIssue.companyId),
+          eq(activityLog.action, "issue.durable_approval_close_override"),
+          sql`${activityLog.details} ->> 'reason' = ${binding.override.reason}`,
+        ))
+        .limit(1);
+      if (used) {
+        throw conflict(
+          "This override reason was already used to close a card; an override is single use. Write a new reason for this card.",
+          { code: "durable_approval_close_override_consumed", issueId: lockedIssue.id },
+        );
+      }
+      const live = await readCardClosingHead(tx, lockedIssue);
+      if ((live.ok ? live.headSha : null) !== binding.override.headSha) throw changed();
+      return;
+    }
+    const decisions = await loadCloseDecisionRows(tx, lockedIssue);
+    if (binding === undefined && !closeNeedsHeadProof(close, decisions)) return;
+    if (
+      binding &&
+      isDeepStrictEqual(await readCardClosingHead(tx, lockedIssue), binding.proof) &&
+      durableApprovalHeadMismatches(decisions, recordedCloseStageIds(close, decisions), binding.proof.headSha).length === 0
+    ) return;
+    throw changed();
   };
   const projectsSvc = projectService(db);
   const goalsSvc = goalService(db);
@@ -12673,12 +12733,15 @@ export function issueRoutes(
     // SUP-24233 (captain decision, option B): the receipt's head is proven only
     // on the card's recorded delivery branch, so a card that records none (for
     // example after workspace cleanup cleared its pointer) is refused before
-    // any GitHub read, and again if the branch changes during those reads.
-    const unprovenDeliveryBranch = (reason: "no_recorded_delivery_branch" | "delivery_branch_changed") =>
+    // any GitHub read, and again if the branch or its live head changes during
+    // those reads.
+    const unprovenDeliveryBranch = (
+      reason: "no_recorded_delivery_branch" | "delivery_branch_changed" | "delivery_head_unreadable" | "delivery_head_changed",
+    ) =>
       conflict(
         reason === "no_recorded_delivery_branch"
           ? "The card records no delivery branch, so the receipt head cannot be proven to be the card's delivery; no receipt was created."
-          : "The card's recorded delivery branch changed while the receipt was being verified; no receipt was created. Re-read the issue before recovering a receipt.",
+          : "The card's recorded delivery branch or its head changed, or could not be read again, while the receipt was being verified; no receipt was created. Re-read the issue before recovering a receipt.",
         { code: "receipt_delivery_head_unproven", reason },
       );
     const deliveryBranch = context?.branch;
@@ -12717,6 +12780,10 @@ export function issueRoutes(
           throw unprovenDeliveryBranch(lockedBranch ? "delivery_branch_changed" : "no_recorded_delivery_branch");
         }
         await assertReceiptHeadApproved(tx, lockedState.completedStageIds ?? []);
+        const lockedHead = await readCardDeliveryHead(tx, locked);
+        if (!lockedHead.ok || lockedHead.headSha !== recovery.headSha) {
+          throw unprovenDeliveryBranch(lockedHead.ok ? "delivery_head_changed" : lockedHead.reason);
+        }
       },
     });
     res.status(result.replayed ? 200 : 201).json({
@@ -15282,11 +15349,11 @@ export function issueRoutes(
           commentBody: doneTierResolutionNote,
           decidedStageIds: recoveryDurableApprovals?.stageIds,
         });
-        // This door has no board override: an unproven close is refused.
+        // This door has no board override: an unproven close is refused. A
+        // close that records a decision rests on the other stages' approvals.
         if (
           existing.status !== "done" &&
           (doneCarryTransition.patch.status ?? "done") === "done" &&
-          !doneCarryTransition.decision &&
           recoveryDonePolicy?.stages.length
         ) {
           recoveryCloseBinding = await bindRecordedApprovalClose(
@@ -15296,6 +15363,7 @@ export function issueRoutes(
               states: [existing.executionState, doneCarryTransition.patch.executionState],
               skippedStageIds: [],
               coversPolicy: durableApprovalsCoverPolicy(recoveryDurableApprovals, recoveryDonePolicy),
+              decidedStageId: doneCarryTransition.decision?.stageId ?? null,
             },
             null,
           );
@@ -15698,8 +15766,7 @@ export function issueRoutes(
               sourceIssueStatus === "done" &&
               lockedIssue.status !== "done" &&
               Boolean(executionPolicy?.stages.length) &&
-              (transition.patch.status ?? sourceIssueStatus) === "done" &&
-              !transition.decision
+              (transition.patch.status ?? sourceIssueStatus) === "done"
             ) {
               await assertRecordedApprovalCloseStillBound(
                 tx as unknown as Db,
@@ -15709,6 +15776,7 @@ export function issueRoutes(
                   states: [lockedIssue.executionState, transition.patch.executionState],
                   skippedStageIds: [],
                   coversPolicy: durableApprovalsCoverPolicy(durableApprovals, executionPolicy),
+                  decidedStageId: transition.decision?.stageId ?? null,
                 },
                 recoveryCloseBinding,
               );
@@ -20592,7 +20660,18 @@ export function issueRoutes(
         { code: "durable_approval_close_override_board_only" },
       );
     }
-    const durableCloseOverrideReason: string | null = durableApprovalCloseOverride?.reason ?? null;
+    // The override is for one card, and it cannot be replayed on a closed card.
+    if (durableApprovalCloseOverride !== undefined && (durableApprovalCloseOverride.issueId !== existing.id || existing.status === "done")) {
+      throw conflict(
+        durableApprovalCloseOverride.issueId !== existing.id
+          ? "The override names another card; an override closes only the card it names."
+          : "The card is already closed; an override applies only to a close that the head rule refuses.",
+        { code: "durable_approval_close_override_not_applicable", issueId: existing.id },
+      );
+    }
+    const durableCloseOverride: DurableApprovalCloseOverride | null = durableApprovalCloseOverride
+      ? { reason: durableApprovalCloseOverride.reason, headSha: durableApprovalCloseOverride.headSha }
+      : null;
     if (
       expectedUpdatedAtRaw !== undefined &&
       existing.updatedAt.getTime() !== new Date(expectedUpdatedAtRaw).getTime()
@@ -21292,7 +21371,7 @@ export function issueRoutes(
       ? await bindRecordedApprovalClose(
           existing,
           { policy: nextExecutionPolicy, states: [], skippedStageIds: [], coversPolicy: true },
-          durableCloseOverrideReason,
+          durableCloseOverride,
         )
       : undefined;
     const reviewEntryActor = {
@@ -22425,23 +22504,29 @@ export function issueRoutes(
       ) {
         throw unresolvableLadderConflict();
       }
-      // SUP-24233: a close that records no decision of its own on a card with
-      // review stages rests on approvals already recorded. On a card with
+      // SUP-24233: a close on a card with review stages rests on approvals
+      // already recorded: all of them when it records no decision of its own,
+      // the other stages' when it is a final-stage approval. On a card with
       // review history it needs a proven delivered head that each of them
-      // names, checked here before the guard and again under the row lock.
-      if (!transition.decision && (nextExecutionPolicy?.stages.length || previousExecutionPolicy?.stages.length)) {
+      // names, checked before the write (a decision-less close before the
+      // guard; a final-stage approval after the guard and the final delivery
+      // preflight, which keep their refusals) and again under the row lock.
+      if (nextExecutionPolicy?.stages.length || previousExecutionPolicy?.stages.length) {
         recordedApprovalClose = {
           policy: nextExecutionPolicy,
           states: [existing.executionState, transition.patch.executionState],
           skippedStageIds: trustedSameRequestSkippedIds,
           coversPolicy: durableApprovalClose,
+          decidedStageId: transition.decision?.stageId ?? null,
         };
-        recordedApprovalCloseBinding = await bindRecordedApprovalClose(
-          existing,
-          recordedApprovalClose,
-          durableCloseOverrideReason,
-          durableApprovalBinding,
-        );
+        if (!transition.decision) {
+          recordedApprovalCloseBinding = await bindRecordedApprovalClose(
+            existing,
+            recordedApprovalClose,
+            durableCloseOverride,
+            durableApprovalBinding,
+          );
+        }
       }
       const patchState = transition.patch.executionState;
       const guardedPatch = requestRewritesPolicy
@@ -22514,6 +22599,9 @@ export function issueRoutes(
           prefetched: finalDeliveryPrefetch,
         });
       }
+      if (recordedApprovalClose && transition.decision) {
+        recordedApprovalCloseBinding = await bindRecordedApprovalClose(existing, recordedApprovalClose, durableCloseOverride);
+      }
     } else if (transition.decision) {
       if (terminalApprovalNeedsPreflight) {
         deferFinalDeliveryPrefetch = Boolean(existing.assigneeAgentId && (assigneeWillChange || terminalizingIssue));
@@ -22528,6 +22616,13 @@ export function issueRoutes(
           prefetched: finalDeliveryPrefetch,
         });
       }
+    }
+    // The override is explicit: one that admits no refused close is refused, not ignored.
+    if (durableCloseOverride && !(recordedApprovalCloseBinding && "override" in recordedApprovalCloseBinding)) {
+      throw conflict(
+        "The head rule does not refuse this request, so the override does not apply; send it only with a close that is refused for an unproven or mismatched head.",
+        { code: "durable_approval_close_override_not_applicable", issueId: existing.id },
+      );
     }
 
     // An execution decision was computed from the unlocked read. Compare it
@@ -26619,7 +26714,18 @@ export function issueRoutes(
         decision: MergeArmingDecision | null | undefined;
       } | null = null;
       let escalationCertifiedDelivery: Record<string, unknown> | null = null;
+      // SUP-24233: a final-stage escalation approval rests on the other stages'
+      // recorded approvals, like a final-stage approval on the other doors.
+      let escalationRecordedClose: RecordedApprovalClose | null = null;
+      let escalationCloseBinding: RecordedApprovalCloseBinding | undefined;
       if (reviewEscalationCompletesLadder) {
+        escalationRecordedClose = {
+          policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
+          states: [issue.executionState],
+          skippedStageIds: [],
+          coversPolicy: false,
+          decidedStageId: parseIssueExecutionState(issue.executionState)?.currentStageId ?? null,
+        };
         const closeOutcome = await evaluateDoneTransitionGuards({
           issue,
           override: null,
@@ -26667,6 +26773,7 @@ export function issueRoutes(
         await preflightTerminalApproval(issue, projected.patch, projected.decision, issue.executionPolicy, {
           prefetched: escalationApproval?.prefetch,
         });
+        escalationCloseBinding = await bindRecordedApprovalClose(issue, escalationRecordedClose, null);
         const projectedState = projected.patch.executionState as Record<string, unknown> | undefined;
         if (projected.decision && projectedState) {
           const { finalDelivery, ...projectedApprovalStatus } =
@@ -26730,6 +26837,16 @@ export function issueRoutes(
             // The decision commits in the interaction's transaction, under the issue
             // lock taken by the revalidation, so a stale verdict leaves both pending.
             afterResolveInTransaction: async (tx) => {
+              if (escalationRecordedClose) {
+                const lockedIssue = await svc.getByIdForUpdate(issue.id, tx as unknown as Db);
+                if (!lockedIssue) throw notFound("Issue not found");
+                await assertRecordedApprovalCloseStillBound(
+                  tx as unknown as Db,
+                  lockedIssue,
+                  { ...escalationRecordedClose, states: [lockedIssue.executionState] },
+                  escalationCloseBinding,
+                );
+              }
               acceptedEscalationDecision.value = await applyEscalationApproval(tx as unknown as Db);
               if (acceptedEscalationDecision.value?.issue.status === "done") {
                 await finalizeInteractionLandingDebt?.(tx as unknown as Db, acceptedEscalationDecision.value.issue);
@@ -28555,6 +28672,11 @@ export function issueRoutes(
     let pendingAutoApproveCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
     let finalizeAutoApproveLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
     let autoApproveApprovalStampHeadSha: string | undefined;
+    // SUP-24233: a final-stage approval comment that closes the card rests on
+    // the other stages' recorded approvals; on a card with review history they
+    // must all name the proven delivered head (re-checked under the row lock).
+    let autoApproveRecordedClose: RecordedApprovalClose | null = null;
+    let autoApproveCloseBinding: RecordedApprovalCloseBinding | undefined;
     const shouldAutoApproveReviewComment =
       currentIssue.status === "in_review" &&
       currentExecutionState?.status === "pending" &&
@@ -28609,6 +28731,15 @@ export function issueRoutes(
         if (transition.decision) transition.decision.body = commentBody;
       }
       if (autoApproveEffectiveStatus === "done" && currentIssue.status !== "done") {
+        if (transition.decision && currentExecutionPolicy?.stages.length) {
+          autoApproveRecordedClose = {
+            policy: currentExecutionPolicy,
+            states: [currentIssue.executionState, transition.patch.executionState],
+            skippedStageIds: [],
+            coversPolicy: false,
+            decidedStageId: transition.decision.stageId,
+          };
+        }
         const outcome = await evaluateDoneTransitionGuards({
           issue: currentIssue,
           override: null,
@@ -28669,6 +28800,9 @@ export function issueRoutes(
       await preflightTerminalApproval(currentIssue, transition.patch, transition.decision, currentExecutionPolicy, {
         prefetched: finalDeliveryPrefetch,
       });
+      if (autoApproveRecordedClose) {
+        autoApproveCloseBinding = await bindRecordedApprovalClose(currentIssue, autoApproveRecordedClose, null);
+      }
 
       issueBeforeCommentDecision = currentIssue;
       const updatePatch = {
@@ -28713,6 +28847,14 @@ export function issueRoutes(
               currentIssue.id,
               currentIssue.status,
             );
+            if (autoApproveRecordedClose) {
+              await assertRecordedApprovalCloseStillBound(
+                tx as unknown as Db,
+                lockedIssue,
+                { ...autoApproveRecordedClose, states: [lockedIssue.executionState, transition.patch.executionState] },
+                autoApproveCloseBinding,
+              );
+            }
           }
           if (
             lockedIssue &&

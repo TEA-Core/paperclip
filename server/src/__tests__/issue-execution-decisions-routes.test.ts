@@ -221,6 +221,7 @@ async function seedDecision(db: Db, input: {
   outcome: string;
   body: string;
   createdAt: Date;
+  deliveredHeadSha?: string | null;
 }) {
   const [row] = await db.insert(issueExecutionDecisions).values({
     companyId: input.companyId,
@@ -233,6 +234,7 @@ async function seedDecision(db: Db, input: {
     body: input.body,
     createdByRunId: null,
     createdAt: input.createdAt,
+    deliveredHeadSha: input.deliveredHeadSha ?? null,
   }).returning();
   return row!;
 }
@@ -403,13 +405,15 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         lastDecisionId: null, lastDecisionOutcome: null,
       },
     }).where(eq(issues.id, issue.id));
-    // Completed stages carry their approved decision rows, as a real ladder does.
+    // Completed stages carry their approved decision rows, as a real ladder does,
+    // each made on the delivered head (the fixture PR head below).
     const decidedStageIds = [...stageIds.slice(0, atStage), ...(laterStages === "completed" ? laterStageIds : [])];
     for (const [index, decidedStageId] of decidedStageIds.entries()) {
       await seedDecision(db, {
         companyId: company.id, issueId: issue.id, stageId: decidedStageId,
         stageType: stages.find((stage) => stage.id === decidedStageId)!.type, actorUserId: "board-user",
         outcome: "approved", body: "Earlier stage approved.", createdAt: new Date(Date.now() - 120_000 + index * 1_000),
+        deliveredHeadSha: "a".repeat(40),
       });
     }
     // SUP-22346: mentionState models the out-of-band-merged carrier — the
@@ -3102,6 +3106,61 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         url: `https://api.github.com/repos/TEA-Core/paperclip/statuses/${fixture.pr.head.sha}`,
         body: expect.objectContaining({ state: "success", context: "paperclip/approved" }),
       }]);
+    });
+
+    // SUP-24233 (captain decision, option C): after the merge the delivery branch
+    // is deleted (the ref read answers 404). The card's merged delivery is
+    // recorded in the database: the pr-delivery merge record of PR 42 and the
+    // board's delivery receipt at the fixture head. That recorded head is the
+    // proof the post-merge ladder closes on; no GitHub read stands in for it.
+    async function recordMergeAndDeleteBranch(fixture: Fixture) {
+      const [product] = await db.insert(issueWorkProducts).values({
+        companyId: fixture.company.id, issueId: fixture.issue.id, type: "pull_request", provider: "github",
+        externalId: "TEA-Core/paperclip#42", title: "PR #42 TEA-Core/paperclip",
+        url: "https://github.com/TEA-Core/paperclip/pull/42", status: "merged", reviewState: "none",
+        isPrimary: true, healthStatus: "unknown",
+        metadata: { prNumber: 42, repository: "TEA-Core/paperclip", mergedAt: "2026-11-30T12:00:00Z" },
+      }).returning();
+      for (const status of ["ready_for_review", "merged"]) {
+        await db.insert(activityLog).values({
+          companyId: fixture.company.id, actorType: "system", actorId: "pr-delivery",
+          action: status === "merged" ? "issue.work_product_updated" : "issue.work_product_created",
+          entityType: "issue", entityId: fixture.issue.id,
+          details: { workProductId: product!.id, type: "pull_request", status },
+        });
+      }
+      const served = github.getMockImplementation()!;
+      github.mockImplementation(async (input, init) =>
+        String(input).includes("/git/ref/") ? new Response("{}", { status: 404 }) : served(input, init));
+    }
+
+    it.each(["PATCH", "comment"] as const)("%s: closes a post-merge ladder on the recorded merge head when the delivery branch is deleted", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, atStage: 2, mentionState: "merged" });
+      await recordMergeAndDeleteBranch(fixture);
+      const response = await approveAtDoor(fixture, door);
+      expect(response.status, JSON.stringify(response.body)).toBe(accepted[door]);
+      const stored = await fixture.read();
+      expect(stored.status).toBe("done");
+      expect(stored.executionState).toMatchObject({ completedStageIds: fixture.stageIds, lastDecisionOutcome: "approved" });
+    });
+
+    it.each(["PATCH", "comment"] as const)("%s: refuses that close when one relied-on approval names another head", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, atStage: 2, mentionState: "merged" });
+      await recordMergeAndDeleteBranch(fixture);
+      await db.update(issueExecutionDecisions).set({ deliveredHeadSha: "b".repeat(40) })
+        .where(eq(issueExecutionDecisions.stageId, fixture.stageIds[1]!));
+      const before = await fixture.read();
+      const response = await approveAtDoor(fixture, door);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.details).toEqual({
+        code: "durable_approval_head_mismatch",
+        closingHeadSha: "a".repeat(40),
+        unboundStages: [{ stageId: fixture.stageIds[1], deliveredHeadSha: "b".repeat(40) }],
+      });
+      const stored = await fixture.read();
+      expect(stored.status).toBe(before.status);
+      expect(stored.executionState).toEqual(before.executionState);
+      expect((await decisionsOf(fixture)).filter((row) => row.stageId === fixture.stageIds[2])).toEqual([]);
     });
 
     it("certifies the no-pr delivery branch head on a closing final-stage approve with an accepted override", async () => {

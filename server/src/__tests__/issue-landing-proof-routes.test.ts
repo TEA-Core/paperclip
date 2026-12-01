@@ -798,7 +798,11 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
       const closed = await patch(issueId, {
         status: "done",
         comment: "Landing proven by the board-attached PR.",
-        durableApprovalCloseOverride: { reason: "The delivery branch was never recorded; the board-attached PR proves the landing." },
+        durableApprovalCloseOverride: {
+          reason: "The delivery branch was never recorded; the board-attached PR proves the landing.",
+          issueId,
+          headSha: null,
+        },
       });
       expect(closed.status, JSON.stringify(closed.body)).toBe(200);
       expect(await statusOf(issueId)).toBe("done");

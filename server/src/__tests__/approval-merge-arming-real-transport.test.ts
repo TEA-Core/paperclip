@@ -138,6 +138,10 @@ describeEmbeddedPostgres("approval arming fires the real actuator through transp
       if (url === `https://api.github.com/repos/${OWNER}/${REPO}/statuses/${HEAD_SHA}`) {
         return { ok: true, status: 201, json: async () => ({}) } as unknown as Response;
       }
+      // SUP-24233: the live head of the recorded delivery branch, the head the earlier approval names.
+      if (url === `https://api.github.com/repos/${OWNER}/${REPO}/git/ref/heads/${DELIVERY_BRANCH}`) {
+        return { ok: true, status: 200, json: async () => ({ object: { sha: HEAD_SHA } }) } as unknown as Response;
+      }
       if (url === GRAPHQL_URL) {
         return {
           ok: true,
@@ -334,6 +338,7 @@ describeEmbeddedPostgres("approval arming fires the real actuator through transp
       actorUserId: null,
       outcome: "approved",
       body: "Stage 1 approved",
+      deliveredHeadSha: HEAD_SHA,
       createdAt: now,
       updatedAt: now,
     });

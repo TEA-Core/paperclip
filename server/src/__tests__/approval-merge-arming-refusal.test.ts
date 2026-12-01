@@ -4,6 +4,7 @@ import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   companies,
   companyMemberships,
@@ -25,6 +26,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+
+// SUP-24233: the head the fixture's merged delivery records and its earlier approval names.
+const DELIVERED_HEAD_SHA = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c";
 
 // SUP-14722 (ADR-091 D-D): the merge-arming post-hook in the issues route
 // (`runApprovalMergeArming`) must NOT reach `armMergeOnApproval` when the
@@ -319,13 +323,24 @@ describeEmbeddedPostgres("approval-arming refusal suppresses merge arming (SUP-1
       .set({ sourceIssueId: issueId })
       .where(eq(executionWorkspaces.id, executionWorkspaceId));
     // SUP-21902: recorded delivery merge commit for the Tier 2 origin guard.
-    await db.insert(issueWorkProducts).values({
+    // SUP-24233 (option C): the merge sweep recorded it (pr-delivery activity)
+    // with the delivered head. The branch ref reads 404 (deleted after the
+    // merge), so that recorded head is the one the earlier approval must name.
+    const [mergeRecord] = await db.insert(issueWorkProducts).values({
       companyId, issueId, type: "pull_request", provider: "github",
       externalId: "TEA-Core/paperclip#404", title: "PR #404 TEA-Core/paperclip",
       url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
       reviewState: "none", isPrimary: true, healthStatus: "unknown",
-      metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
-    });
+      metadata: { prNumber: 404, repository: "TEA-Core/paperclip", headSha: DELIVERED_HEAD_SHA, mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+    }).returning();
+    for (const status of ["ready_for_review", "merged"]) {
+      await db.insert(activityLog).values({
+        companyId, actorType: "system", actorId: "pr-delivery",
+        action: status === "merged" ? "issue.work_product_updated" : "issue.work_product_created",
+        entityType: "issue", entityId: issueId,
+        details: { workProductId: mergeRecord!.id, type: "pull_request", status },
+      });
+    }
 
     // A pre-completed stage must be backed by a decision row or guard-b
     // (stage-without-decision) refuses the card before the merge-arming hook.
@@ -339,6 +354,7 @@ describeEmbeddedPostgres("approval-arming refusal suppresses merge arming (SUP-1
         actorUserId: null,
         outcome: "approved",
         body: "Stage 1 approved",
+        deliveredHeadSha: DELIVERED_HEAD_SHA,
         createdAt: now,
         updatedAt: now,
       });

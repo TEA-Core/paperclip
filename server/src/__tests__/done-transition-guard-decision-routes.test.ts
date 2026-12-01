@@ -3762,6 +3762,79 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(await auditRows(companyId, issueId, "issue.done_transition_ladder_recovered_from_decisions")).toHaveLength(0);
     });
 
+    // Release assurance round 5: a final-stage approval that completes the
+    // ladder rests on the earlier stages' recorded approvals, so each of them
+    // must name the proven delivery head on the PATCH and comment doors too.
+    const TIER2_APPROVAL_LINE =
+      "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: the reviewer probe verified the changed path.";
+    async function approveFinalStage(door: "patch" | "comment", firstStageHead: string) {
+      const seeded = await seedIssueAwaitingReview(door === "patch" ? `S24237${firstStageHead[0]!.toUpperCase()}P` : `S24237${firstStageHead[0]!.toUpperCase()}C`, { stageCount: 2 });
+      const { companyId, reviewerAgentId, secondReviewerAgentId, issueId, identifier } = seeded;
+      mockMergedBranch();
+      serveDeliveryBranchHead(DELIVERY_HEAD);
+      currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+      const first = await request(app).post(`/api/issues/${identifier}/comments`).send({ body: "## Review: APPROVED\n\nStage one." });
+      expect(first.status, JSON.stringify(first.body)).toBe(201);
+      expect(await statusOf(issueId)).toBe("in_review");
+      await bindDecisionRowsToHead(issueId, firstStageHead);
+      currentActor = agentActor(companyId, secondReviewerAgentId, await seedRun(companyId, secondReviewerAgentId, issueId));
+      const res = door === "patch"
+        ? await request(app).patch(`/api/issues/${identifier}`)
+          .send({ status: "done", comment: `Approved.\n\nkind: review\ndecision: approved\n\n${TIER2_APPROVAL_LINE}` })
+        : await request(app).post(`/api/issues/${identifier}/comments`)
+          .send({ body: `## Review: APPROVED\n\nShip it.\n\n${TIER2_APPROVAL_LINE}` });
+      return { seeded, res };
+    }
+
+    it.each(["patch", "comment"] as const)(
+      "%s: a final-stage approval is refused when an earlier stage's approval names another head (SUP-24233)",
+      async (door) => {
+        const { seeded, res } = await approveFinalStage(door, APPROVED_HEAD);
+
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.details).toEqual({
+          code: "durable_approval_head_mismatch",
+          closingHeadSha: DELIVERY_HEAD,
+          unboundStages: [{ stageId: seeded.firstStageId, deliveredHeadSha: APPROVED_HEAD }],
+        });
+        expect(await statusOf(seeded.issueId)).toBe("in_review");
+        const secondStageDecisions = await db.select().from(issueExecutionDecisions)
+          .where(and(eq(issueExecutionDecisions.issueId, seeded.issueId), eq(issueExecutionDecisions.stageId, seeded.secondStageId)));
+        expect(secondStageDecisions).toHaveLength(0);
+      },
+    );
+
+    it.each(["patch", "comment"] as const)(
+      "%s: a final-stage approval closes when every earlier stage's approval names the delivery head (SUP-24233)",
+      async (door) => {
+        const { seeded, res } = await approveFinalStage(door, DELIVERY_HEAD);
+
+        expect(res.status, JSON.stringify(res.body)).toBe(door === "patch" ? 200 : 201);
+        expect(await statusOf(seeded.issueId)).toBe("done");
+      },
+    );
+
+    it("PATCH: a board done is refused when the delivery-branch head moves before the locked write (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24237T");
+      currentActor = boardOwner(seeded.companyId);
+      let liveHead = DELIVERY_HEAD;
+      mockMergedBranchWithConcurrentWrite(async () => {
+        liveHead = LATER_HEAD;
+      });
+      const answer = mockGhFetch.getMockImplementation();
+      mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) =>
+        url.includes("/git/ref/heads/")
+          ? new Response(JSON.stringify({ object: { sha: liveHead } }), { status: 200 })
+          : answer!(url, init));
+
+      const res = await request(app).patch(`/api/issues/${seeded.identifier}`).send({ status: "done", comment: "Board close." });
+
+      expect(liveHead).toBe(LATER_HEAD);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toEqual({ code: "durable_approval_close_conflict", issueId: seeded.issueId });
+      expect(await statusOf(seeded.issueId)).toBe("in_review");
+    });
+
     it("PATCH: a record_only card with review history is held to the same head proof (SUP-24233)", async () => {
       const card = await seedBoardApprovedCard("S24233R", { deliveryRequirement: "record_only" });
 
@@ -3964,7 +4037,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       await clearWorkspacePointer(seeded.issueId);
       const reason = "The approval predates head recording; the merged delivery was checked by hand.";
 
-      const res = await boardDone(seeded, { durableApprovalCloseOverride: { reason } });
+      const res = await boardDone(seeded, { durableApprovalCloseOverride: { reason, issueId: seeded.issueId, headSha: null } });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect((await cardRow(seeded.issueId))?.status).toBe("done");
@@ -3972,6 +4045,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect(overrides).toHaveLength(1);
       expect(overrides[0]?.details).toEqual({
         reason,
+        headSha: null,
         refusal: { code: "durable_approval_head_unproven", reason: "no_recorded_delivery_branch" },
       });
     });
@@ -3984,7 +4058,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       const seeded = await seedParticipantApprovedCard(prefix);
       await clearWorkspacePointer(seeded.issueId);
 
-      const res = await boardDone(seeded, { durableApprovalCloseOverride: override });
+      const res = await boardDone(seeded, { durableApprovalCloseOverride: { issueId: seeded.issueId, headSha: null, ...override } });
 
       expect(res.status, JSON.stringify(res.body)).toBe(400);
       expect((await cardRow(seeded.issueId))?.status).toBe("in_review");
@@ -4002,13 +4076,87 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         status: "done",
         comment: "Closing after the approved delivery.",
         doneTier: TIER2_DONE,
-        durableApprovalCloseOverride: { reason: "An agent tries to waive the head proof." },
+        durableApprovalCloseOverride: { reason: "An agent tries to waive the head proof.", issueId: seeded.issueId, headSha: null },
       });
 
       expect(res.status, JSON.stringify(res.body)).toBe(403);
       expect(res.body.details).toEqual({ code: "durable_approval_close_override_board_only" });
       expect((await cardRow(seeded.issueId))?.status).toBe("in_progress");
       expect(await auditRows(seeded.companyId, seeded.issueId, "issue.durable_approval_close_override")).toHaveLength(0);
+    });
+
+    // Release assurance round 5: an override is bound to one card and one head,
+    // and is single use.
+    it("PATCH: a board override cannot be replayed on the card it closed (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24238A");
+      await clearWorkspacePointer(seeded.issueId);
+      const override = { reason: "Replay check: the delivery was verified by hand.", issueId: seeded.issueId, headSha: null };
+      expect((await boardDone(seeded, { durableApprovalCloseOverride: override })).status).toBe(200);
+
+      const replay = await boardDone(seeded, { durableApprovalCloseOverride: override });
+
+      expect(replay.status, JSON.stringify(replay.body)).toBe(409);
+      expect(replay.body.details).toEqual({ code: "durable_approval_close_override_not_applicable", issueId: seeded.issueId });
+      expect(await auditRows(seeded.companyId, seeded.issueId, "issue.durable_approval_close_override")).toHaveLength(1);
+    });
+
+    it("PATCH: a board override names one card, and a used reason cannot close another card (SUP-24233)", async () => {
+      const first = await seedParticipantApprovedCard("S24238B");
+      const second = await seedParticipantApprovedCard("S24238C");
+      await clearWorkspacePointer(first.issueId);
+      await clearWorkspacePointer(second.issueId);
+      const reason = "Cross-card check: the delivery was verified by hand.";
+      expect((await boardDone(first, { durableApprovalCloseOverride: { reason, issueId: first.issueId, headSha: null } })).status).toBe(200);
+
+      const otherCard = await boardDone(second, { durableApprovalCloseOverride: { reason, issueId: first.issueId, headSha: null } });
+      expect(otherCard.status, JSON.stringify(otherCard.body)).toBe(409);
+      expect(otherCard.body.details).toEqual({ code: "durable_approval_close_override_not_applicable", issueId: second.issueId });
+
+      // The same reason was already used on another card of this company.
+      await db.insert(activityLog).values({
+        companyId: second.companyId,
+        actorType: "user",
+        actorId: "cloud-user-1",
+        action: "issue.durable_approval_close_override",
+        entityType: "issue",
+        entityId: randomUUID(),
+        details: { reason, headSha: null, refusal: { code: "durable_approval_head_unproven", reason: "no_recorded_delivery_branch" } },
+      });
+      const reused = await boardDone(second, { durableApprovalCloseOverride: { reason, issueId: second.issueId, headSha: null } });
+      expect(reused.status, JSON.stringify(reused.body)).toBe(409);
+      expect(reused.body.details).toEqual({ code: "durable_approval_close_override_consumed", issueId: second.issueId });
+      expect((await cardRow(second.issueId))?.status).toBe("in_review");
+      expect(await auditRows(second.companyId, second.issueId, "issue.durable_approval_close_override")).toHaveLength(0);
+    });
+
+    it("PATCH: a board override applies only to the head the close was refused on (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24238D");
+      await bindDecisionRowsToHead(seeded.issueId, APPROVED_HEAD);
+      const reason = "Head check: the stale approval was re-checked by hand.";
+
+      const wrongHead = await boardDone(seeded, { durableApprovalCloseOverride: { reason, issueId: seeded.issueId, headSha: null } });
+      expect(wrongHead.status, JSON.stringify(wrongHead.body)).toBe(409);
+      expect(wrongHead.body.details).toMatchObject({
+        code: "durable_approval_close_override_head_mismatch", overrideHeadSha: null, closingHeadSha: DELIVERY_HEAD,
+      });
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_review");
+
+      const closed = await boardDone(seeded, { durableApprovalCloseOverride: { reason, issueId: seeded.issueId, headSha: DELIVERY_HEAD } });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      const overrides = await auditRows(seeded.companyId, seeded.issueId, "issue.durable_approval_close_override");
+      expect(overrides.map((row) => (row.details as Record<string, unknown>).headSha)).toEqual([DELIVERY_HEAD]);
+    });
+
+    it("PATCH: a board override on a close the head rule admits is refused, not ignored (SUP-24233)", async () => {
+      const seeded = await seedParticipantApprovedCard("S24238E");
+
+      const res = await boardDone(seeded, {
+        durableApprovalCloseOverride: { reason: "Not needed: the head is proven.", issueId: seeded.issueId, headSha: DELIVERY_HEAD },
+      });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toEqual({ code: "durable_approval_close_override_not_applicable", issueId: seeded.issueId });
+      expect((await cardRow(seeded.issueId))?.status).toBe("in_review");
     });
 
     it("PATCH: a board done is refused when the workspace pointer is cleared while it is in flight (SUP-24233)", async () => {
@@ -4075,7 +4223,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         status: "done",
         comment: "Closing on the landing proof.",
         doneTier: TIER2_DONE,
-        durableApprovalCloseOverride: { reason: "An agent tries to waive the head proof." },
+        durableApprovalCloseOverride: { reason: "An agent tries to waive the head proof.", issueId: seeded.issueId, headSha: null },
       });
       expect(agentAttempt.status, JSON.stringify(agentAttempt.body)).toBe(403);
       expect(agentAttempt.body.details).toEqual({ code: "durable_approval_close_override_board_only" });
@@ -4085,13 +4233,14 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       currentActor = boardOwner(seeded.companyId);
       const overridden = await request(app)
         .patch(`/api/issues/${seeded.identifier}`)
-        .send({ status: "done", comment: "Board close.", durableApprovalCloseOverride: { reason } });
+        .send({ status: "done", comment: "Board close.", durableApprovalCloseOverride: { reason, issueId: seeded.issueId, headSha: null } });
       expect(overridden.status, JSON.stringify(overridden.body)).toBe(200);
       expect((await cardRow(seeded.issueId))?.status).toBe("done");
       const overrides = await auditRows(seeded.companyId, seeded.issueId, "issue.durable_approval_close_override");
       expect(overrides).toHaveLength(1);
       expect(overrides[0]?.details).toEqual({
         reason,
+        headSha: null,
         refusal: { code: "durable_approval_head_unproven", reason: "delivery_head_unreadable" },
       });
     });

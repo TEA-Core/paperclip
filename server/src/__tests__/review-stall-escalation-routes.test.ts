@@ -14,6 +14,7 @@ import {
   issueExecutionDecisions,
   issueRecoveryActions,
   issueThreadInteractions,
+  issueWorkProducts,
   issues,
   projects,
 } from "@paperclipai/db";
@@ -1491,7 +1492,29 @@ describeEmbeddedPostgres("review stall escalation through the routes (R20)", () 
       ...policy.stages[1],
       participants: [{ id: randomUUID(), type: "user", userId: seeded.userId }],
     };
-    await db.update(issues).set({ executionPolicy: policy }).where(eq(issues.id, issueId));
+    // SUP-24233 (option C): the retried accept completes the ladder on the
+    // first stage's recorded approval, so the card records the delivered head
+    // that approval is made on, and the merge sweep's record of that head.
+    const deliveredHeadSha = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c";
+    await db.update(issues).set({
+      executionPolicy: policy,
+      executionState: { ...(current.executionState as Record<string, unknown>), deliveredHeadSha },
+    }).where(eq(issues.id, issueId));
+    const [mergeRecord] = await db.insert(issueWorkProducts).values({
+      companyId: seeded.companyId, issueId, type: "pull_request", provider: "github",
+      externalId: "TEA-Core/paperclip#1117", title: "PR #1117 TEA-Core/paperclip",
+      url: "https://github.com/TEA-Core/paperclip/pull/1117", status: "merged",
+      reviewState: "none", isPrimary: true, healthStatus: "unknown",
+      metadata: { prNumber: 1117, repository: "TEA-Core/paperclip", headSha: deliveredHeadSha, mergedAt: "2026-11-30T12:00:00Z" },
+    }).returning();
+    for (const status of ["ready_for_review", "merged"]) {
+      await db.insert(activityLog).values({
+        companyId: seeded.companyId, actorType: "system", actorId: "pr-delivery",
+        action: status === "merged" ? "issue.work_product_updated" : "issue.work_product_created",
+        entityType: "issue", entityId: issueId,
+        details: { workProductId: mergeRecord!.id, type: "pull_request", status },
+      });
+    }
     const first = await seedEscalationInteraction(seeded, issueId, stageId);
     const second = await seedEscalationInteraction(seeded, issueId, stageId);
     const accept = (interactionId: string) =>
