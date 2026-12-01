@@ -37,6 +37,8 @@ command -v curl >/dev/null 2>&1 || fail "curl is required but was not found."
 
 # --- resolve owner/repo -------------------------------------------------------
 
+# Prints `owner/repo` with its case preserved: the broker's assurance mint requires the
+# registered canonical spelling exactly, so the target is never case-folded here.
 parse_owner_repo() {
   url="$1"
   rest=""
@@ -61,7 +63,7 @@ parse_owner_repo() {
   [ -n "$rest" ] || return 0
   rest="${rest%.git}"
   case "$rest" in
-    */*) printf '%s\n' "$rest" | tr '[:upper:]' '[:lower:]' ;;
+    */*) printf '%s\n' "$rest" ;;
     *)   return 0 ;;
   esac
 }
