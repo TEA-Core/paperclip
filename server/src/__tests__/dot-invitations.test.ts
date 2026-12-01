@@ -57,6 +57,16 @@ it("honors hiring approval before issuing a pairing capability", async () => {
   await expect(dotRunnerBroker(db).createPairing({ ...f, operatorId: f.userId, agentId: invite.agent.id })).rejects.toThrow("approved");
   expect((await dotInvitationService(db).create(f.companyId, f.userId)).approvalId).toBe(invite.approvalId);
 });
+it("does not resume or pair a removed agent's deleted tombstone", async () => {
+  const f = await fixture();
+  const service = dotInvitationService(db);
+  const removed = await service.create(f.companyId, f.userId);
+  await db.update(agents).set({ status: "deleted" }).where(eq(agents.id, removed.agent.id));
+  expect(await service.resume(f.companyId, f.userId)).toBeNull();
+  await expect(dotRunnerBroker(db).createPairing({ ...f, operatorId: f.userId, agentId: removed.agent.id })).rejects.toThrow("approved");
+  const fresh = await service.create(f.companyId, f.userId);
+  expect(fresh.agent.id).not.toBe(removed.agent.id);
+});
 it("replaces only the named pending capability and refuses to revoke a connected binding", async () => {
   const f = await fixture(); const broker = dotRunnerBroker(db);
   const invite = await dotInvitationService(db).create(f.companyId, f.userId);

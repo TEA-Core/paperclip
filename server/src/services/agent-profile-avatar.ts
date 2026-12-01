@@ -34,7 +34,7 @@ export async function setAgentProfileAvatar(db: Db, storage: StorageService, com
   // Authorization belongs to the REST/MCP boundary. Validate scope and eligibility before decoding.
   const [target] = await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
   if (!target) throw notFound("Agent not found");
-  if (["terminated", "pending_approval"].includes(target.status)) throw conflict("Agent avatar cannot be updated in its current state");
+  if (["terminated", "deleted", "pending_approval"].includes(target.status)) throw conflict("Agent avatar cannot be updated in its current state");
   const png = parsed.imageBase64 === null ? null : await normalizeAgentAvatar(parsed.imageBase64);
   const digest = png ? createHash("sha256").update(png).digest("hex") : null;
   let newObjectKey: string | undefined;
@@ -44,7 +44,7 @@ export async function setAgentProfileAvatar(db: Db, storage: StorageService, com
       const txDb = tx as unknown as Db;
       const [agent] = await tx.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
       const [company] = await tx.select().from(companies).where(eq(companies.id, companyId));
-      if (!agent || company?.status !== "active" || ["terminated", "pending_approval"].includes(agent.status)) throw conflict("Agent avatar cannot be updated in its current state");
+      if (!agent || company?.status !== "active" || ["terminated", "deleted", "pending_approval"].includes(agent.status)) throw conflict("Agent avatar cannot be updated in its current state");
       const appearance = resolveAgentAppearance(agent.appearance, agent.id);
       const current = appearance.customAvatarAssetId
         ? (await tx.select().from(assets).where(and(eq(assets.id, appearance.customAvatarAssetId), eq(assets.companyId, companyId))))[0]

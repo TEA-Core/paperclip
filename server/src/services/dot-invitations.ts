@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, notInArray, sql } from "drizzle-orm";
 import { activityLog, agents, companies, dotAgentBindings, type Db } from "@paperclipai/db";
 import { agentService } from "./agents.js";
 import { approvalService } from "./approvals.js";
@@ -14,7 +14,7 @@ export function dotInvitationService(db: Db) {
   async function pending(database: Db, companyId: string, operatorId: string) {
     const rows = await database.select({ agent: agents, binding: dotAgentBindings })
       .from(agents).leftJoin(dotAgentBindings, and(eq(dotAgentBindings.agentId, agents.id), isNull(dotAgentBindings.revokedAt)))
-      .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated"),
+      .where(and(eq(agents.companyId, companyId), notInArray(agents.status, ["terminated", "deleted"]),
         eq(agents.adapterType, "paperclip_runner"), sql`${agents.adapterConfig}->>'provider' = 'openai_dot'`,
         sql`exists (select 1 from ${activityLog} where ${activityLog.companyId} = ${agents.companyId}
           and ${activityLog.entityId} = ${agents.id}::text and ${activityLog.entityType} = 'agent'

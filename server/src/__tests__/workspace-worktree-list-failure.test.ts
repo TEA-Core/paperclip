@@ -35,10 +35,10 @@ afterAll(async () => {
 });
 
 describe("inspectManagedGitWorktreeBranch worktree-list triage (SUP-17380)", () => {
-  it("reports worktree_list_failed — not not_registered — when the registration proof cannot run", async () => {
+  it("reports git_inspection_failed — not not_registered — when the registration proof cannot run", async () => {
     // A directory that exists but is not a git checkout. The proof runs
-    // `git rev-parse` here, not `git worktree list`. The error must name that
-    // command and must not be described as a list failure.
+    // `git rev-parse` here, not `git worktree list`. The reason must name that
+    // command without copying git's stderr.
     const notAGitRepo = trackTempDir(await mkdtemp(path.join(os.tmpdir(), "pc-wt-notrepo-")));
     const result = await inspectManagedGitWorktreeBranch({
       worktreePath: notAGitRepo,
@@ -46,11 +46,10 @@ describe("inspectManagedGitWorktreeBranch worktree-list triage (SUP-17380)", () 
       repoRoot: notAGitRepo,
     });
     expect(result.valid).toBe(false);
-    expect(result.reasonCode).toBe("worktree_list_failed");
-    expect(result.reasonCode).not.toBe("not_registered");
+    expect(result.reasonCode).toBe("git_inspection_failed");
+    expect(result.inspectionDiagnostic).toMatchObject({ command: "worktree_list", failure: "nonzero_exit" });
     expect(result.reason).toMatch(/rev-parse/i);
-    expect(result.reason).toMatch(/fatal|not a git repository/i);
-    expect(result.reason).not.toMatch(/git worktree list failed/i);
+    expect(result.reason).not.toMatch(/fatal|not a git repository/i);
     expect(result.reason).not.toMatch(/not registered/i);
   });
 

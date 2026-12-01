@@ -54,7 +54,7 @@ export function primaryAgentService(db: Db) {
         const [agent] = await tx.select().from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
         if (!agent) throw notFound("Agent not found");
-        if (agent.status === "terminated" || agent.status === "pending_approval") {
+        if (agent.status === "terminated" || agent.status === "deleted" || agent.status === "pending_approval") {
           throw unprocessable("Choose an active, approved agent as your primary.");
         }
         await resourceMembershipService(txDb).updateAgent({ companyId, userId, agentId, state: "joined", actor });

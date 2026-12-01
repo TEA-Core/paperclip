@@ -43,7 +43,7 @@ function createBroker(db: Db) {
     const [agent] = await db.select().from(agents).where(and(eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId)));
     const access = grant ? await boardAuthService(db).resolveBoardAccess(grant.userId) : null;
     const membership = access?.memberships.find(m => m.companyId === binding.companyId && m.status === "active");
-    if (!access?.user || !membership || membership.membershipRole === "viewer" || !grant || grant.agentId !== binding.agentId || !agent || ["terminated", "pending_approval", ...(allowPaused ? [] : ["paused"])].includes(agent.status)) throw fail("Agent connection authority is unavailable.");
+    if (!access?.user || !membership || membership.membershipRole === "viewer" || !grant || grant.agentId !== binding.agentId || !agent || ["terminated", "deleted", "pending_approval", ...(allowPaused ? [] : ["paused"])].includes(agent.status)) throw fail("Agent connection authority is unavailable.");
     return binding;
   }
 
@@ -76,7 +76,7 @@ function createBroker(db: Db) {
         || !ownsTask
         || !coordinator || coordinator.controllerGeneration !== a.controllerGeneration || !coordinator.leaseExpiresAt || coordinator.leaseExpiresAt <= new Date()
         || ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")
-        || !company || company.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)
+        || !company || company.status !== "active" || !agent || ["paused", "terminated", "deleted", "pending_approval"].includes(agent.status)
         || (company.budgetMonthlyCents > 0 && company.spentMonthlyCents >= company.budgetMonthlyCents)
         || (agent.budgetMonthlyCents > 0 && agent.spentMonthlyCents >= agent.budgetMonthlyCents)) {
       throw fail("The run no longer owns this task or its execution authority.");
@@ -115,7 +115,7 @@ function createBroker(db: Db) {
       const code = randomBytes(24).toString("base64url");
       const binding = await db.transaction(async tx => {
         const [agent] = await tx.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))).for("update");
-        if (!agent || agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "openai_dot" || ["pending_approval", "terminated", "paused"].includes(agent.status)) throw fail("Choose an approved Paperclip Runner agent.");
+        if (!agent || agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "openai_dot" || ["pending_approval", "terminated", "deleted", "paused"].includes(agent.status)) throw fail("Choose an approved Paperclip Runner agent.");
         const [existing] = await tx.select().from(bindings).where(and(eq(bindings.companyId, input.companyId), eq(bindings.agentId, input.agentId), isNull(bindings.revokedAt)));
         if (existing) {
           if (existing.id !== input.replaceBindingId || existing.status !== "pairing" || existing.operatorId !== input.operatorId) {
@@ -143,7 +143,7 @@ function createBroker(db: Db) {
         if (!b || b.status !== "pairing" || !b.pairingExpiresAt || b.pairingExpiresAt <= new Date()) throw fail("Pairing code expired or was consumed.");
         const [agent] = await tx.select().from(agents).where(and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId))).for("update");
         const [grant] = await tx.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, principal.grant.id), isNull(mcpOauthGrants.revokedAt))).for("update");
-        if (!grant || grant.agentId || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)) throw fail("Pairing authority is unavailable.");
+        if (!grant || grant.agentId || !agent || ["paused", "terminated", "deleted", "pending_approval"].includes(agent.status)) throw fail("Pairing authority is unavailable.");
         await tx.update(bindings).set({ grantId: grant.id, status: "connected", pairingCodeHash: null, pairingExpiresAt: null, updatedAt: new Date() }).where(eq(bindings.id, b.id));
         await tx.update(mcpOauthGrants).set({ agentId: b.agentId }).where(eq(mcpOauthGrants.id, grant.id));
         await agentService(tx as unknown as Db).update(agent.id, { adapterConfig: { ...agent.adapterConfig, dotBindingId: b.id } },
@@ -195,7 +195,7 @@ function createBroker(db: Db) {
           eq(bindings.generation, binding.generation), isNull(bindings.revokedAt))).for("update");
         if (!b) throw fail("Binding authority is unavailable.");
         const [agent] = await tx.select().from(agents).where(eq(agents.id, b.agentId));
-        if (!agent || ["terminated", "pending_approval"].includes(agent.status)) throw fail("Agent connection authority is unavailable.");
+        if (!agent || ["terminated", "deleted", "pending_approval"].includes(agent.status)) throw fail("Agent connection authority is unavailable.");
         const paused = agent.status === "paused";
         const items = await tx.select().from(mailbox).where(and(eq(mailbox.companyId, b.companyId), eq(mailbox.bindingId, b.id),
           eq(mailbox.bindingGeneration, b.generation), gt(mailbox.id, after), paused ? eq(mailbox.kind, "authority_revoked") : undefined)).orderBy(asc(mailbox.id)).limit(50);
@@ -279,7 +279,7 @@ function createBroker(db: Db) {
         if (!current || current.revokedAt || current.generation !== b.generation || current.status !== "ready") throw fail("Binding changed before admission.");
         const [company] = await tx.select().from(companies).where(eq(companies.id, b.companyId));
         const [agent] = await tx.select().from(agents).where(eq(agents.id, b.agentId));
-        if (company?.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)
+        if (company?.status !== "active" || !agent || ["paused", "terminated", "deleted", "pending_approval"].includes(agent.status)
           || (company.budgetMonthlyCents > 0 && company.spentMonthlyCents >= company.budgetMonthlyCents)
           || (agent.budgetMonthlyCents > 0 && agent.spentMonthlyCents >= agent.budgetMonthlyCents)) throw fail("Company, agent, or budget authority is unavailable.");
         const decision = await authorizationService(tx as unknown as Db).decide({

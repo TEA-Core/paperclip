@@ -3502,7 +3502,7 @@ async function findRegisteredGitWorktreeByPath(repoRoot: string, worktreePath: s
 type LinkedGitWorktreeRegistration =
   | { registered: true }
   | { registered: false }
-  | { registered: false; failed: string };
+  | { registered: false; failed: string; diagnostic: ManagedGitInspectionDiagnostic };
 
 /**
  * Prove one path is a registered linked checkout of `repoRoot` without reading
@@ -3515,36 +3515,45 @@ type LinkedGitWorktreeRegistration =
  * does not resolve back to this path is not this path's registration.
  *
  * Output is a few hundred bytes. A path that cannot be proven registered is
- * not registered. A git failure is a list failure, not a silent absence.
+ * not registered. A git failure is an inspection failure, not a silent absence.
  */
 async function proveLinkedGitWorktreeRegistration(
   repoRoot: string,
   worktreePath: string,
 ): Promise<LinkedGitWorktreeRegistration> {
   const readAbsoluteGitPath = async (args: string[], cwd: string) => {
+    const label = `git ${args.join(" ")}`;
+    const failure = (failed: string, diagnostic: Record<string, unknown>) => ({
+      ok: false as const,
+      failed,
+      diagnostic: readManagedGitInspectionDiagnostic({ command: "worktree_list", ...diagnostic })!,
+    });
+    let proc: Awaited<ReturnType<typeof executeProcess>>;
     try {
-      const value = await runGit(args, cwd);
-      if (!value || value.includes("\n") || !path.isAbsolute(value)) {
-        return {
-          ok: false as const,
-          failed: `git ${args.join(" ")} returned an unusable path: ${value || "no output"}`,
-        };
-      }
-      return { ok: true as const, value };
+      proc = await executeProcess({ command: "git", args, cwd });
     } catch (error) {
-      return {
-        ok: false as const,
-        failed: `git ${args.join(" ")} failed: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return failure(`${label} could not start`, {
+        failure: "spawn_failed",
+        errorCode: (error as NodeJS.ErrnoException)?.code,
+      });
     }
+    if (proc.code !== 0) {
+      return failure(`${label} exited with code ${proc.code ?? "unknown"}`, { failure: "nonzero_exit", exitCode: proc.code });
+    }
+    if (proc.stdoutTruncated) return failure(`${label} output was truncated`, { failure: "output_truncated" });
+    const value = proc.stdout.trim();
+    if (!value || value.includes("\n") || !path.isAbsolute(value)) {
+      return failure(`${label} returned an unusable path`, { failure: "nonzero_exit" });
+    }
+    return { ok: true as const, value };
   };
   const gitDirRead = await readAbsoluteGitPath(["rev-parse", "--absolute-git-dir"], worktreePath);
-  if (!gitDirRead.ok) return { registered: false, failed: gitDirRead.failed };
+  if (!gitDirRead.ok) return { registered: false, failed: gitDirRead.failed, diagnostic: gitDirRead.diagnostic };
   const commonDirRead = await readAbsoluteGitPath(
     ["rev-parse", "--path-format=absolute", "--git-common-dir"],
     repoRoot,
   );
-  if (!commonDirRead.ok) return { registered: false, failed: commonDirRead.failed };
+  if (!commonDirRead.ok) return { registered: false, failed: commonDirRead.failed, diagnostic: commonDirRead.diagnostic };
   const absoluteGitDir = gitDirRead.value;
   const commonDir = commonDirRead.value;
 
@@ -3578,7 +3587,11 @@ async function proveLinkedGitWorktreeRegistration(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return { registered: false };
-    return { registered: false, failed: error instanceof Error ? error.message : String(error) };
+    return {
+      registered: false,
+      failed: `worktree registration gitdir could not be read (${code ?? "unknown"})`,
+      diagnostic: readManagedGitInspectionDiagnostic({ command: "worktree_list", failure: "spawn_failed", errorCode: code })!,
+    };
   }
   if (!registeredGitdir) return { registered: false };
   const registeredCheckout = path.resolve(resolvedGitDir, path.dirname(registeredGitdir));
@@ -3729,9 +3742,10 @@ export async function inspectManagedGitWorktreeBranch(input: {
     return {
       ...base,
       valid: false,
-      reason: registration.failed,
-      reasonCode: "worktree_list_failed",
+      reason: `could not prove git worktree registration: ${registration.failed}`,
+      reasonCode: "git_inspection_failed",
       repoRoot,
+      inspectionDiagnostic: registration.diagnostic,
     };
   }
   if (!registration.registered) {
