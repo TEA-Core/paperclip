@@ -9494,29 +9494,50 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
   // then its workspace record was re-pointed at a short delivery branch that
   // the worktree cannot be switched to (the card's own commits are not on it).
   // Reuse refuses once with a reason recovery does not retry, and leaves the
-  // recorded branch, HEAD, and both branch tips alone. When another workspace
-  // has a live run on the worktree's branch, the refusal is the retryable
-  // contention reason instead.
+  // recorded branch, HEAD, and both branch tips alone. Only when another
+  // workspace's live run is the sole blocker of the switch, or fetching the
+  // recorded branch from origin fails, is the refusal retryable.
   it.each([
-    ["no other workspace has a live run", "none", "git_worktree_recorded_branch_repointed"],
-    ["another workspace has a live run on the worktree's branch", "active", "git_worktree_live_contention"],
-  ] as const)("refuses a persisted worktree whose recorded branch was re-pointed when %s", async (_label, claimant, reason) => {
+    ["the card's commits are not on the recorded branch", "none", true, "local", "git_worktree_recorded_branch_repointed"],
+    ["another workspace's live run is the only blocker", "active", false, "local", "git_worktree_live_contention"],
+    [
+      "another workspace has a live run and the card's commits are not on the recorded branch",
+      "active",
+      true,
+      "local",
+      "git_worktree_recorded_branch_repointed",
+    ],
+    ["the recorded branch cannot be fetched from origin", "none", false, "unreachable_origin", "git_worktree_recorded_branch_fetch_failed"],
+  ] as const)("refuses a persisted worktree with a re-pointed recorded branch when %s", async (
+    _label,
+    claimant,
+    cardCommits,
+    recordedSource,
+    reason,
+  ) => {
     const recordedBranch = "PAP-458-discord-fresh-after-close-flake";
     const creationBranch =
       "PAP-458-discord-fresh-after-close-e2e-group-is-flaky-on-the-fold-slightly-worse-after-the-chat-lock-order-fix";
     const repoRoot = await createTempRepo();
-    await runGit(repoRoot, ["checkout", "-q", "-b", recordedBranch]);
-    await fs.writeFile(path.join(repoRoot, "delivery.txt"), "delivery\n", "utf8");
-    await runGit(repoRoot, ["add", "delivery.txt"]);
-    await runGit(repoRoot, ["commit", "-q", "-m", "Delivery branch work"]);
-    await runGit(repoRoot, ["checkout", "-q", "main"]);
-    const recordedTip = await readGit(repoRoot, ["rev-parse", recordedBranch]);
+    let recordedTip: string | null = null;
+    if (recordedSource === "local") {
+      await runGit(repoRoot, ["checkout", "-q", "-b", recordedBranch]);
+      await fs.writeFile(path.join(repoRoot, "delivery.txt"), "delivery\n", "utf8");
+      await runGit(repoRoot, ["add", "delivery.txt"]);
+      await runGit(repoRoot, ["commit", "-q", "-m", "Delivery branch work"]);
+      await runGit(repoRoot, ["checkout", "-q", "main"]);
+      recordedTip = await readGit(repoRoot, ["rev-parse", recordedBranch]);
+    } else {
+      await runGit(repoRoot, ["remote", "add", "origin", path.join(repoRoot, "missing-origin.git")]);
+    }
     const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", creationBranch);
     await fs.mkdir(path.dirname(worktreePath), { recursive: true });
     await runGit(repoRoot, ["worktree", "add", "-q", "-b", creationBranch, worktreePath, "main"]);
-    await fs.writeFile(path.join(worktreePath, "card.txt"), "card work\n", "utf8");
-    await runGit(worktreePath, ["add", "card.txt"]);
-    await runGit(worktreePath, ["commit", "-q", "-m", "Card branch work"]);
+    if (cardCommits) {
+      await fs.writeFile(path.join(worktreePath, "card.txt"), "card work\n", "utf8");
+      await runGit(worktreePath, ["add", "card.txt"]);
+      await runGit(worktreePath, ["commit", "-q", "-m", "Card branch work"]);
+    }
     const cardTip = await readGit(worktreePath, ["rev-parse", "HEAD"]);
     const ids = await seedDirtyQuarantineRecords({
       repoRoot,
@@ -9570,7 +9591,9 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
                 + `.*Check out or merge "${recordedBranch}" in that worktree, or reset the issue to a new execution workspace`,
             ),
           )
-        : expect.stringContaining("Recovery retries after that run ends"),
+        : reason === "git_worktree_live_contention"
+          ? expect.stringContaining("Recovery retries after that run ends")
+          : expect.stringContaining(`fetching "${recordedBranch}" from origin failed`),
       resultJson: {
         workspaceValidation: expect.objectContaining({
           reason,
@@ -9589,7 +9612,9 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
     expect(await readGit(worktreePath, ["branch", "--show-current"])).toBe(creationBranch);
     expect(await readGit(worktreePath, ["rev-parse", "HEAD"])).toBe(cardTip);
     expect(await readGit(repoRoot, ["rev-parse", creationBranch])).toBe(cardTip);
-    expect(await readGit(repoRoot, ["rev-parse", recordedBranch])).toBe(recordedTip);
+    if (recordedTip) {
+      expect(await readGit(repoRoot, ["rev-parse", recordedBranch])).toBe(recordedTip);
+    }
   }, 20_000);
 
   it("refuses dirty quarantine repair when the live branch has an active claimant", async () => {

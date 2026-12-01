@@ -613,7 +613,8 @@ function readWorkspaceValidationFingerprint(
 
 // Workspace validation reasons that can clear without a repair: an external
 // read that can fail once and succeed unchanged on the next attempt (cloning
-// the base repository, listing the git worktree registry), and another
+// the base repository, listing the git worktree registry, fetching the
+// recorded branch from origin), and another
 // workspace's live run on the same worktree or branch, which ends on its own.
 // Every other workspace validation failure is a property of the stored
 // workspace, branch, or configuration, so a recovery run recomputes the same
@@ -623,6 +624,7 @@ const TRANSIENT_WORKSPACE_VALIDATION_REASONS = new Set<string>([
   "git_worktree_base_materialization_failed",
   "git_worktree_registry_unreadable",
   "git_worktree_live_contention",
+  "git_worktree_recorded_branch_fetch_failed",
 ]);
 
 function isNonRetryableWorkspaceValidationReason(reason: unknown): boolean {

@@ -3074,6 +3074,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     ["git_worktree_registry_unreadable", true],
     ["git_worktree_base_materialization_failed", true],
     ["git_worktree_live_contention", true],
+    ["git_worktree_recorded_branch_fetch_failed", true],
   ] as const)(
     "the stale-action sweep re-fires a workspace validation action with reason %s only when it is transient",
     async (reason, reFires) => {
