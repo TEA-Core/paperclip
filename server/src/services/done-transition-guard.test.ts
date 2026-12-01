@@ -8229,6 +8229,22 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.tier2Audit).toBeUndefined();
       });
 
+      it("names the exempt hand-vet entry form in the refused-marker refusal", async () => {
+        const result = await sweepDeclaration(
+          `${PRIMARY_SCAN}; \`--vet=722 --repo=acme/app\` REFUSED (missing paperclip/approved, head 2d365ab)`,
+        );
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+        expect(result.reason).toContain("(refused)");
+        for (const text of [result.reason, result.remedy]) {
+          expect(text).toContain("`--vet=<digits> --repo=<owner>/<repo> REFUSED missing <text>`, separated by `; `");
+          expect(text).toContain("whole tail of the predicate after a primary scan asserting `exit 0` and `armed=0`");
+        }
+        const scanRefusal = await sweepDeclaration(`scan exit 0 scanned=4 failed=2 armed=0; ${VET_ENTRIES}`);
+        expect(scanRefusal.reason).toContain("failed_positive");
+        expect(scanRefusal.remedy).not.toContain("--vet=<digits>");
+      });
+
       it("still refuses REFUSED hand-vets when only a vet entry asserts exit 0 (no explicit scan exit)", async () => {
         const result = await sweepDeclaration(
           "scanned=4 failed=0 armed=0; --vet=1 --repo=acme/app REFUSED missing approval status",

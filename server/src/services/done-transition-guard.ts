@@ -2963,6 +2963,11 @@ const RECORD_ONLY_PROBE_COUNTERS_REQUIRED_ENV = "PAPERCLIP_RECORD_ONLY_PROBE_COU
 const HAND_VET_ENTRY =
   String.raw`--vet=\d+ --repo=[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:: | - | )REFUSED(?: missing [\w/. -]+)?`;
 const HAND_VET_TAIL_RE = new RegExp(String.raw`^${HAND_VET_ENTRY}(?:[;,] ${HAND_VET_ENTRY})*$`);
+const RECORD_ONLY_HAND_VET_FORM =
+  "REFUSED is accepted only in hand-vet entries of the exact form " +
+  "`--vet=<digits> --repo=<owner>/<repo> REFUSED missing <text>`, separated by `; `, " +
+  "forming the whole tail of the predicate after a primary scan asserting `exit 0` and `armed=0`; " +
+  "keep each vet's nonzero exit code outside the predicate.";
 
 // The text the REFUSED marker is judged on. REFUSED is exempt only in the hand-vet
 // tail, and only when the primary scan portion before it asserts an explicit
@@ -3228,7 +3233,9 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
     if (marker.matches(marker.name === "refused" ? refusedScope : normalizedPredicate)) {
       const remedy =
         "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
-        `predicate genuinely passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+        "predicate genuinely passes. " +
+        (marker.name === "refused" ? `${RECORD_ONLY_HAND_VET_FORM} ` : "") +
+        `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
       return {
         ...refuseTier2(
           `record-only close Tier 2 result: pass contradicts failed probe evidence (${marker.name}); ` +
