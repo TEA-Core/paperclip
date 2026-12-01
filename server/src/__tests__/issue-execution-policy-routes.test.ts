@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_MAX_REVIEW_ROUNDS, normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.ts";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
@@ -368,7 +368,17 @@ function dbChainNode(rows: unknown[]): Record<string, unknown> {
 }
 
 describe("issue execution policy routes", () => {
+  // Fixtures pin dates (monitor nextCheckAt 2026-12-01, startedAt 2026-11-04);
+  // freeze Date so "future"/"past" comparisons never depend on the wall clock.
+  // Only Date is faked: supertest and the route stack keep real timers.
+  const FIXTURE_NOW = new Date("2026-11-04T10:00:00.000Z");
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: FIXTURE_NOW });
     vi.resetModules();
     vi.doUnmock("../services/index.js");
     vi.doUnmock("../routes/issues.js");
