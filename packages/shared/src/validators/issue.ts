@@ -1230,7 +1230,7 @@ const reviewEntryPreconditionSchema = z.discriminatedUnion("kind", [
     entryRulingRevisionId: z.string().uuid(),
   }).strict(),
   // SUP-25922: the deliverable is the card's own issue document, entered from
-  // a git worktree the card owns; no independent entry ruling.
+  // the card's own isolated git worktree; no independent entry ruling.
   z.object({
     kind: z.literal("ownWorktreeDocument"),
     ...reviewEntryPreconditionBase,

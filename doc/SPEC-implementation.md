@@ -479,21 +479,22 @@ The current reviewed document revision must be separate from that ruling.
 A record_only card whose deliverable is its own issue document may instead send
 `"kind": "ownWorktreeDocument"` without `entryRulingRevisionId` (SUP-25922).
 `artifact` then names that document and its current, non-empty revision; no
-`entry-ruling` document is needed. The card must own the Git worktree
-(`sourceIssueId` is the card, strategy and provider `git_worktree`). The mode
-may be `isolated_workspace` or `shared_workspace`. A shared row that any other
-card is bound to refuses with `review_entry_workspace_shared`. Every other
-check below is unchanged: clean tree, every tip covered by the published base,
+`entry-ruling` document is needed. The card must own its isolated Git worktree
+(`sourceIssueId` is the card, mode `isolated_workspace`, strategy and provider
+`git_worktree`). A `shared_workspace` row refuses with
+`review_entry_workspace_not_isolated`, even when the card owns it and it is
+clean. Its other writers take no lock, so a write after the final check and
+before the status commit would leave a stale clean proof. Every other check
+below is unchanged: clean tree, every tip covered by the published base,
 provisioned Git identity, writer scan, locked recheck and independent reviewer.
 The server measures the base and head SHAs itself. The request schema is
 strict, so a client SHA or cleanliness claim is refused with 400. The receipt
 stores the reviewed revision in both revision columns. Its evidence carries
 `kind`, `baseSha`, `headSha`, `entryRuling: null` and the worktree snapshot.
 The `issue.review_entry_accepted` activity records `kind`, `baseSha` and
-`headSha`. The `entryRulingRevisionId` kind keeps its isolated-worktree-only rule.
+`headSha`.
 
-Only the card's own active, managed isolated Git worktree is supported, plus
-the card-owned `shared_workspace` row that `ownWorktreeDocument` admits.
+Only the card's own active, managed isolated Git worktree is supported.
 Entry is checked, optimistic admission: the server observes the tree and its
 possible writers and refuses what it sees, but it does not exclude writers.
 Inside the locked transaction the server resolves the physical path (realpath and device:inode, including
@@ -606,8 +607,7 @@ uses the existing review workflow. Final closure still needs fresh, lawful Tier
 evidence and all existing landing checks; an entry receipt is not that evidence.
 
 `GET /api/issues/{id}/review-entry-blockers` is a board-operator diagnostic for an
-active card-owned Git worktree binding (isolated, or the `shared_workspace` row
-`ownWorktreeDocument` admits). Local/instance operators and active non-viewer
+active isolated-worktree binding. Local/instance operators and active non-viewer
 company board members may read it; viewer sessions and read-only board keys may
 not. It lists this company's blockers using admission's liveness and physical-path
 predicates: source table, row id, recorded path (null for an issue/workspace claim),

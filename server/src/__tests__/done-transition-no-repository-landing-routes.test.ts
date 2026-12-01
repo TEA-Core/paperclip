@@ -1633,11 +1633,10 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     });
 
     describe("own Git worktree document deliverable (SUP-25922)", () => {
-      // The live shape: a record_only card whose deliverable is its own issue
-      // document, running in a git worktree it owns (provisioned shared_workspace),
-      // with no independent entry ruling.
+      // A record_only card whose deliverable is its own issue document, running
+      // in its own isolated git worktree, with no independent entry ruling.
       async function documentFixture(options: Parameters<typeof seed>[0] = {}) {
-        const fixture = await seed({ ...options, workspace: { mode: "shared_workspace", ...options.workspace } });
+        const fixture = await seed(options);
         const policy = {
           mode: "normal", commentRequired: true, stages: [{
             id: randomUUID(), type: "review", participants: [{
@@ -1695,7 +1694,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
           evidence: {
             kind: "ownWorktreeDocument", entryRuling: null, baseSha, headSha, noLandingDebt: true,
             artifact: { documentKey: "ruling", revisionId: fixture.revision.id },
-            workspaceOwnership: { kind: "card_owned_git_worktree", mode: "shared_workspace", sourceIssueId: fixture.issueId },
+            workspaceOwnership: { kind: "isolated_card_run", sourceIssueId: fixture.issueId, runId: fixture.actor.runId },
             snapshot: { ok: true, headSha, worktreePath: await fs.realpath(fixture.worktree) },
           },
         });
@@ -1756,28 +1755,29 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         await refused(fixture, 409, "review_entry_workspace_not_isolated");
       });
 
-      it("refuses a shared worktree another card is bound to", async () => {
+      it("refuses an own worktree another card is bound to", async () => {
         const fixture = await documentFixture();
         await db.insert(issues).values({ companyId: fixture.companyId, title: "Child sharing the worktree",
           executionWorkspaceId: fixture.executionWorkspaceId });
         await refused(fixture, 409, "review_entry_workspace_shared");
       });
 
-      it("lists the blockers of its own shared worktree on the operator read", async () => {
-        const fixture = await documentFixture();
-        const sharerId = randomUUID();
-        await db.insert(issues).values({ id: sharerId, companyId: fixture.companyId, title: "Child sharing the worktree",
-          executionWorkspaceId: fixture.executionWorkspaceId });
-        const read = await request(app).get(`/api/issues/${fixture.identifier}/review-entry-blockers`).set("x-test-actor",
-          JSON.stringify({ type: "board", source: "session", userId: "cloud-user-1", companyIds: [fixture.companyId] }));
-        expect(read.status, JSON.stringify(read.body)).toBe(200);
-        expect(read.body.map((row: { source: string; id: string }) => [row.source, row.id])).toEqual([["issues", sharerId]]);
-      });
-
       it("refuses a closed workspace", async () => {
         const fixture = await documentFixture();
         await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() })
           .where(eq(executionWorkspaces.id, fixture.executionWorkspaceId));
+        await refused(fixture, 409, "review_entry_workspace_not_isolated");
+      });
+
+      it("refuses a shared worktree that a foreign writer can dirty between the final check and the commit", async () => {
+        const fixture = await documentFixture({ workspace: { mode: "shared_workspace" } });
+        // A shared worktree's other writers take no lock. Write after the final
+        // in-transaction Git recheck, before the status commit.
+        mockRecheckReviewEntry.mockImplementation(async (...args: Parameters<typeof recheckReviewEntryWorktree>) => {
+          const result = await realRecheckReviewEntry.current!(...args);
+          writeFileSync(path.join(fixture.worktree, "late-shared.txt"), "foreign write\n");
+          return result;
+        });
         await refused(fixture, 409, "review_entry_workspace_not_isolated");
       });
 

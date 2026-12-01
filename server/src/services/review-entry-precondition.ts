@@ -93,18 +93,18 @@ function assertSubject(issue: Subject, expected: ReviewEntryPrecondition, actor:
   return policy;
 }
 
-/** SUP-25922: the document kind also admits a card-owned shared_workspace git
- * worktree; the writer scan still refuses any other card bound to that row. */
-async function readBinding(db: Db, issue: Subject, kind: ReviewEntryPrecondition["kind"], lock = false) {
+/** Both kinds admit only the card's own isolated worktree. A shared_workspace
+ * row has other writers that no database lock fences through the status commit
+ * (SUP-25922 release assurance), so its clean proof could be stale at commit. */
+async function readBinding(db: Db, issue: Subject, lock = false) {
   const workspaceQuery = db.select().from(executionWorkspaces).where(and(
     eq(executionWorkspaces.id, issue.executionWorkspaceId!), eq(executionWorkspaces.companyId, issue.companyId),
   ));
   const [workspace] = await (lock ? workspaceQuery.for("update") : workspaceQuery);
-  const ownModes = kind === "ownWorktreeDocument" ? ["isolated_workspace", "shared_workspace"] : ["isolated_workspace"];
   if (!workspace || workspace.sourceIssueId !== issue.id || workspace.projectId !== issue.projectId ||
       workspace.projectWorkspaceId !== issue.projectWorkspaceId || workspace.status !== "active" || workspace.closedAt ||
-      !ownModes.includes(workspace.mode) || workspace.strategyType !== "git_worktree" || workspace.providerType !== "git_worktree") {
-    fail("workspace_not_isolated", "Run this card in its own isolated git worktree workspace. Shared project_primary directories and borrowed workspaces cannot supply strict first-entry proof.");
+      workspace.mode !== "isolated_workspace" || workspace.strategyType !== "git_worktree" || workspace.providerType !== "git_worktree") {
+    fail("workspace_not_isolated", "Run this card in its own isolated git worktree workspace. Shared workspaces (shared_workspace rows and project_primary directories) and borrowed workspaces cannot supply strict first-entry proof.");
   }
   if (!workspace.projectWorkspaceId || !workspace.cwd || !workspace.providerRef || workspace.cwd !== workspace.providerRef) {
     fail("workspace_unverified", "The isolated workspace must have one authoritative project binding and worktree path.");
@@ -138,7 +138,7 @@ export async function prepareReviewEntry(
   db: Db, issue: Subject, expected: ReviewEntryPrecondition, actor: ReviewEntryActor,
 ): Promise<PreparedReviewEntry> {
   assertSubject(issue, expected, actor);
-  const binding = await readBinding(db, issue, expected.kind);
+  const binding = await readBinding(db, issue);
   const provisionedGitAdminIdentity = parseGitAdminIdentity(
     binding.workspace.metadata?.[PROVISIONED_GIT_ADMIN_IDENTITY_KEY],
   );
@@ -364,7 +364,7 @@ async function* reviewEntryBlockers(
 
 /** Diagnostic only: no Git/provider proof, locks, mutation or admission token. */
 export async function listReviewEntryBlockers(db: Db, issue: Subject) {
-  const { workspace } = await readBinding(db, issue, "ownWorktreeDocument");
+  const { workspace } = await readBinding(db, issue);
   const own = await physicalPath(workspace.providerRef!).catch(() =>
     fail("workspace_unverified", "The isolated workspace path could not be verified."));
   const blockers: ReviewEntryBlocker[] = [];
@@ -429,7 +429,7 @@ export async function verifyReviewEntryAtTransition(
   if (!isDeepStrictEqual(issueProofBinding(issue), prepared.issueBinding)) {
     fail("stale", "The issue's classification, ownership or review authority changed after capture.");
   }
-  const binding = await readBinding(tx, issue, expected.kind, true);
+  const binding = await readBinding(tx, issue, true);
   const record = await readRecord(tx, issue, actor, expected.kind);
   if (!isDeepStrictEqual(binding, prepared.binding) || !isDeepStrictEqual(record, prepared.record)) {
     fail("stale", "Workspace, repository configuration or entry ruling changed after the published-base proof.");
@@ -507,28 +507,19 @@ export async function verifyReviewEntryAtTransition(
     eq(activityLog.entityType, "issue"), eq(activityLog.action, "issue.delivery_requirement_reclassified"),
     sql`${activityLog.details}->>'requestedDeliveryRequirement' = 'record_only'`,
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-  const common = {
-    actor, stageId: state.currentStageId, participant: state.currentParticipant,
+  return { transition, evidence: {
+    kind: expected.kind, actor, stageId: state.currentStageId, participant: state.currentParticipant,
     policy: issue.executionPolicy, beforeState: issue.executionState, deliveryRequirement: "record_only",
     classificationProvenance: classification ?? {
       source: "issue_creation", createdByAgentId: issue.createdByAgentId, createdByUserId: issue.createdByUserId, recordedAt: issue.createdAt,
     },
+    // The document kind records `entryRuling: null`: no entry ruling exists.
+    ...(ruling ? { ruling } : { entryRuling: null }),
     artifact: { documentKey: expected.artifact.documentKey, ...artifact }, noLandingDebt: true, noRepositoryDelivery: true,
     executionWorkspaceId: binding.workspace.id, projectWorkspaceId: binding.project.id, projectId: issue.projectId,
     repository: record.repository, baseBranch: record.baseBranch, baseSha: prepared.baseSha, remoteDefaultBranch: prepared.defaultBranch,
     headSha: prepared.snapshot.headSha,
-    snapshot: prepared.snapshot,
-  };
-  if (expected.kind === "ownWorktreeDocument") {
-    return { transition, evidence: {
-      kind: expected.kind, ...common, entryRuling: null,
-      workspaceOwnership: {
-        kind: "card_owned_git_worktree", mode: binding.workspace.mode, sourceIssueId: issue.id, runId: actor.runId, ...exclusive,
-      },
-    } };
-  }
-  return { transition, evidence: {
-    kind: expected.kind, ...common, ruling,
     workspaceOwnership: { kind: "isolated_card_run", sourceIssueId: issue.id, runId: actor.runId, ...exclusive },
+    snapshot: prepared.snapshot,
   } };
 }
