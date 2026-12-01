@@ -23813,11 +23813,7 @@ export function issueRoutes(
               companyId: updated.companyId, issueId: updated.id,
               beforeStatusVersion: reviewEntryPrecondition.expectedStatusVersion,
               afterStatusVersion: updated.statusVersion,
-              // SUP-25922: the document kind has no entry ruling; both pinned
-              // revision columns retain the one reviewed document revision.
-              rulingRevisionId: reviewEntryPrecondition.kind === "noRepositoryDelivery"
-                ? reviewEntryPrecondition.entryRulingRevisionId
-                : reviewEntryPrecondition.artifact.revisionId,
+              rulingRevisionId: reviewEntryPrecondition.entryRulingRevisionId,
               artifactRevisionId: reviewEntryPrecondition.artifact.revisionId,
               evidence: entryProof.evidence, capturedAt: preparedReviewEntry.capturedAt,
               recordedAt: sql`clock_timestamp()`,

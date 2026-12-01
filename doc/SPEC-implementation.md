@@ -476,23 +476,19 @@ reviewer, no linked repository delivery and no outstanding landing debt.
 The current `entry-ruling` revision must be substantive and independently authored.
 The current reviewed document revision must be separate from that ruling.
 
-A record_only card whose deliverable is its own issue document may instead send
-`"kind": "ownWorktreeDocument"` without `entryRulingRevisionId` (SUP-25922).
-`artifact` then names that document and its current, non-empty revision; no
-`entry-ruling` document is needed. The card must own its isolated Git worktree
-(`sourceIssueId` is the card, mode `isolated_workspace`, strategy and provider
-`git_worktree`). A `shared_workspace` row refuses with
+A card whose deliverable is its own issue document (for example `ruling`) uses
+this same request: `artifact` names that document and its current, non-empty
+revision (SUP-25922). The independent `entry-ruling` stays required, so the
+card's own agent cannot authorize its own review entry. An `entry-ruling` with
+any revision by the submitting actor refuses with
+`review_entry_precondition_failed`. A `shared_workspace` row refuses with
 `review_entry_workspace_not_isolated`, even when the card owns it and it is
 clean. Its other writers take no lock, so a write after the final check and
-before the status commit would leave a stale clean proof. Every other check
-below is unchanged: clean tree, every tip covered by the published base,
-provisioned Git identity, writer scan, locked recheck and independent reviewer.
-The server measures the base and head SHAs itself. The request schema is
-strict, so a client SHA or cleanliness claim is refused with 400. The receipt
-stores the reviewed revision in both revision columns. Its evidence carries
-`kind`, `baseSha`, `headSha`, `entryRuling: null` and the worktree snapshot.
-The `issue.review_entry_accepted` activity records `kind`, `baseSha` and
-`headSha`.
+before the status commit would leave a stale clean proof. The server measures
+the base and head SHAs itself. The request schema is strict, so a client SHA or
+cleanliness claim is refused with 400. The receipt evidence carries `kind`,
+`baseSha`, `headSha`, the artifact `documentKey` and the worktree snapshot. The
+`issue.review_entry_accepted` activity records `kind`, `baseSha` and `headSha`.
 
 Only the card's own active, managed isolated Git worktree is supported.
 Entry is checked, optimistic admission: the server observes the tree and its

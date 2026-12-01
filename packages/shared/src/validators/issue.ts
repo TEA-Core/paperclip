@@ -1211,31 +1211,18 @@ export const doneTierDeclarationSchema = z.discriminatedUnion("tier", [
 export type DoneTierDeclaration = z.infer<typeof doneTierDeclarationSchema>;
 
 // This is a request to prove first-review admission, never a close declaration.
-// The server measures every Git and provider fact itself; strict shapes refuse
-// any client-supplied SHA or cleanliness claim.
-const reviewEntryPreconditionBase = {
+const reviewEntryPreconditionSchema = z.object({
+  kind: z.literal("noRepositoryDelivery"),
   expectedStatusVersion: z.number().int().nonnegative(),
   expectedExecutionWorkspaceId: z.string().uuid(),
   expectedExecutionPolicy: z.record(z.string(), z.unknown()).nullable(),
   expectedExecutionState: z.record(z.string(), z.unknown()).nullable(),
+  entryRulingRevisionId: z.string().uuid(),
   artifact: z.object({
     documentKey: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
     revisionId: z.string().uuid(),
   }).strict(),
-};
-const reviewEntryPreconditionSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("noRepositoryDelivery"),
-    ...reviewEntryPreconditionBase,
-    entryRulingRevisionId: z.string().uuid(),
-  }).strict(),
-  // SUP-25922: the deliverable is the card's own issue document, entered from
-  // the card's own isolated git worktree; no independent entry ruling.
-  z.object({
-    kind: z.literal("ownWorktreeDocument"),
-    ...reviewEntryPreconditionBase,
-  }).strict(),
-]);
+}).strict();
 
 export const updateIssueObjectSchema = objectWithoutDefaults(
   createIssueBaseSchema.omit({

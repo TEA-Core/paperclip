@@ -5010,8 +5010,8 @@ interface OwnWorktreeBinding {
   repoRef: string | null;
 }
 
-/** Everything a review entry rests on that the database holds, apart from an entry ruling. */
-export type OwnWorktreeReviewEntryRecord = Omit<NoRepositoryLandingRecord, "ruling">;
+/** Everything a no-repository record rests on that the database holds, apart from its entry ruling. */
+type OwnWorktreeRecord = Omit<NoRepositoryLandingRecord, "ruling">;
 
 async function readOwnWorktreeRecord(
   db: Db,
@@ -5019,7 +5019,7 @@ async function readOwnWorktreeRecord(
   identifier: string,
   executionWorkspaceId: string,
   { workspace, repoUrl, baseBranch, repoRef }: OwnWorktreeBinding,
-): Promise<NoRepositoryLandingRefusal | { ok: true; record: OwnWorktreeReviewEntryRecord }> {
+): Promise<NoRepositoryLandingRefusal | { ok: true; record: OwnWorktreeRecord }> {
   const linkedWork = await linkedRepositoryWorkRefusal(db, issue);
   if (linkedWork) return linkedWork;
 
@@ -5079,25 +5079,6 @@ export async function readNoRepositoryReviewEntryRecord(
   actor: DoneTierClosingActor,
 ): Promise<NoRepositoryLandingRead> {
   return readNoRepositoryLandingRecord(db, issue, actor, { lockRuling: true });
-}
-
-/** SUP-25922: the same database predicates for a record_only card whose reviewed
- * deliverable is its own issue document, without an entry ruling. The card must
- * own its isolated git worktree. */
-export async function readOwnWorktreeDocumentReviewEntryRecord(
-  db: Db,
-  issue: NoRepositoryLandingSubject,
-): Promise<NoRepositoryLandingRefusal | { ok: true; record: OwnWorktreeReviewEntryRecord }> {
-  if (issue.deliveryRequirement !== "record_only") {
-    return noRepositoryRefusal("is accepted only on a record_only issue.", REPOSITORY_DELIVERY_RECLASSIFY_REMEDY);
-  }
-  if (!issue.identifier) {
-    return noRepositoryRefusal("requires an issue identifier to tie the worktree's branch to this issue.");
-  }
-  if (!issue.executionWorkspaceId) return noRepositoryRefusal(NO_WORKSPACE_REFUSAL_REASON);
-  const binding = await readOwnWorktreeBinding(db, issue, issue.executionWorkspaceId);
-  if (!binding.ok) return binding;
-  return readOwnWorktreeRecord(db, issue, issue.identifier, issue.executionWorkspaceId, binding);
 }
 
 /**

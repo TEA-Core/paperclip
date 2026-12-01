@@ -1634,8 +1634,10 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
 
     describe("own Git worktree document deliverable (SUP-25922)", () => {
       // A record_only card whose deliverable is its own issue document, running
-      // in its own isolated git worktree, with no independent entry ruling.
-      async function documentFixture(options: Parameters<typeof seed>[0] = {}) {
+      // in its own isolated git worktree, entered under an independent entry ruling.
+      async function documentFixture(
+        options: Parameters<typeof seed>[0] & { entryRulingAuthor?: "own agent" | "independent agent" } = {},
+      ) {
         const fixture = await seed(options);
         const policy = {
           mode: "normal", commentRequired: true, stages: [{
@@ -1654,14 +1656,20 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
           companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.closerAgentId, key: "ruling",
           body: "Ruling: the architecture decision recorded here is the whole deliverable; no repository change.",
         });
+        const entryRulingId = await insertRuling({
+          companyId: fixture.companyId, issueId: fixture.issueId,
+          authorAgentId: options.entryRulingAuthor === "own agent" ? fixture.closerAgentId : fixture.rulerAgentId,
+        });
         const [revision] = await db.select().from(documentRevisions).where(eq(documentRevisions.documentId, documentId));
+        const [entryRuling] = await db.select().from(documentRevisions).where(eq(documentRevisions.documentId, entryRulingId));
         const [issue] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
-        return { ...fixture, revision: revision!, policy, body: {
+        return { ...fixture, revision: revision!, entryRuling: entryRuling!, policy, body: {
           status: "done", comment: "Submit the recorded ruling for independent review.",
           reviewEntryPrecondition: {
-            kind: "ownWorktreeDocument", expectedStatusVersion: issue!.statusVersion,
+            kind: "noRepositoryDelivery", expectedStatusVersion: issue!.statusVersion,
             expectedExecutionWorkspaceId: fixture.executionWorkspaceId,
             expectedExecutionPolicy: issue!.executionPolicy, expectedExecutionState: issue!.executionState,
+            entryRulingRevisionId: entryRuling!.id,
             artifact: { documentKey: "ruling", revisionId: revision!.id },
           } as Record<string, unknown>,
         } as Record<string, unknown> & { reviewEntryPrecondition: Record<string, unknown> } };
@@ -1676,7 +1684,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         return response;
       }
 
-      it("enters the first review stage and records the server-measured base and head", async () => {
+      it("admits its own document under an independent agent's entry ruling and records the server-measured base and head", async () => {
         const fixture = await documentFixture();
         const response = await request(app).patch(`/api/issues/${fixture.identifier}`).send(fixture.body);
         expect(response.status, JSON.stringify(response.body)).toBe(200);
@@ -1690,9 +1698,9 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         const [receipt] = await db.select().from(issueReviewEntryReceipts)
           .where(eq(issueReviewEntryReceipts.issueId, fixture.issueId));
         expect(receipt).toMatchObject({
-          id: response.body.reviewEntryReceiptId, rulingRevisionId: fixture.revision.id, artifactRevisionId: fixture.revision.id,
+          id: response.body.reviewEntryReceiptId, rulingRevisionId: fixture.entryRuling.id, artifactRevisionId: fixture.revision.id,
           evidence: {
-            kind: "ownWorktreeDocument", entryRuling: null, baseSha, headSha, noLandingDebt: true,
+            kind: "noRepositoryDelivery", ruling: { revisionId: fixture.entryRuling.id }, baseSha, headSha, noLandingDebt: true,
             artifact: { documentKey: "ruling", revisionId: fixture.revision.id },
             workspaceOwnership: { kind: "isolated_card_run", sourceIssueId: fixture.issueId, runId: fixture.actor.runId },
             snapshot: { ok: true, headSha, worktreePath: await fs.realpath(fixture.worktree) },
@@ -1700,12 +1708,17 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         });
         expect(await activityRows(fixture.issueId, "issue.review_entry_accepted")).toEqual([{ details: {
           receiptId: response.body.reviewEntryReceiptId, stageId: fixture.policy.stages[0]!.id,
-          kind: "ownWorktreeDocument", baseSha, headSha,
+          kind: "noRepositoryDelivery", baseSha, headSha,
         } }]);
         expect((await db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId)))
           .map((comment) => comment.body)).toEqual([fixture.body.comment]);
         await expect(db.update(documentRevisions).set({ body: "Changed after entry" })
           .where(eq(documentRevisions.id, fixture.revision.id))).rejects.toThrow();
+      });
+
+      it("refuses an entry ruling the card's own agent wrote", async () => {
+        const fixture = await documentFixture({ entryRulingAuthor: "own agent" });
+        await refused(fixture, 409, "review_entry_precondition_failed");
       });
 
       it("refuses a dirty worktree", async () => {
@@ -1792,14 +1805,6 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         await refused(fixture, 400);
         delete fixture.body.proof;
         await refused(fixture, 409, "review_entry_git_refused");
-      });
-
-      it("keeps the entry-ruling kind on isolated worktrees only", async () => {
-        const fixture = await reviewFixture({ workspace: { mode: "shared_workspace" } });
-        const response = await request(app).patch(`/api/issues/${fixture.identifier}`).send(fixture.body);
-        expect(response.status, JSON.stringify(response.body)).toBe(409);
-        expect(response.body.code).toBe("review_entry_workspace_not_isolated");
-        await noAcceptedEntry(fixture.issueId);
       });
     });
   });
