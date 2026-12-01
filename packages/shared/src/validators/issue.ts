@@ -38,7 +38,7 @@ import {
   REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT,
   REQUEST_ITEM_VERDICTS_ITEM_LIMIT,
 } from "../constants.js";
-import { multilineTextSchema } from "./text.js";
+import { commentBodyTextSchema, multilineTextSchema } from "./text.js";
 import {
   lowTrustReviewPresetPolicySchema,
   trustAuthorizationPolicySchema,
@@ -1238,7 +1238,7 @@ export const updateIssueObjectSchema = objectWithoutDefaults(
   .extend({
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
-    comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
+    comment: commentBodyTextSchema.pipe(z.string().min(1)).optional(),
     doneTier: doneTierDeclarationSchema.optional(),
     reviewEntryPrecondition: reviewEntryPreconditionSchema.optional(),
     commentClientRequestId: z.string().uuid().optional(),
@@ -1525,7 +1525,7 @@ export type IssueCommentMetadata = z.infer<typeof issueCommentMetadataSchema>;
 
 export const addIssueCommentSchema = z.object({
   clientRequestId: z.string().uuid().optional(),
-  body: multilineTextSchema.pipe(z.string().min(1)),
+  body: commentBodyTextSchema.pipe(z.string().min(1)),
   doneTier: doneTierDeclarationSchema.optional(),
   attachmentIds: issueCommentAttachmentIdsSchema.optional(),
   onBehalfOfUserId: z.string().trim().min(1).optional().nullable(),

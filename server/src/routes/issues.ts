@@ -11,7 +11,7 @@ import {
   prepareReviewEntry,
   verifyReviewEntryAtTransition,
 } from "../services/review-entry-precondition.js";
-import { setIssueTitleSchema } from "@paperclipai/shared";
+import { nulFreeTextSchema, setIssueTitleSchema } from "@paperclipai/shared";
 import type { DoneTierDeclaration } from "@paperclipai/shared/validators/issue";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
@@ -665,8 +665,7 @@ const queuedCommentInterruptTargetSchema = queuedCommentMutationTargetSchema.ext
   targetRunId: z.string().min(1).nullable(),
 });
 const editQueuedCommentSchema = queuedCommentMutationTargetSchema.extend({
-  body: z
-    .string()
+  body: nulFreeTextSchema
     .min(1)
     .max(200_000)
     .refine(
