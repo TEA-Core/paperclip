@@ -869,12 +869,33 @@ function otherCardTokens(text: string, identifier: string, patterns: readonly Re
 }
 
 /**
- * Card identifiers a declaration names other than `identifier`: every
- * `<word>-<number>` token in any case, so `other-999`, `SUP-70` and `phase-2`
- * all refuse the declaration (fail closed).
+ * A dash-joined hex token: a UUID, a UUID fragment, or a digest. Masked when a
+ * group has eight or more characters or the token has three or more groups, so
+ * `b23e2fb9-2d01` and `a475-84ad-4ff2` are never read as card identifiers. The
+ * token starts after a non-word, non-dash character, so the number of a
+ * `SUP-25892-…` identifier never starts one.
+ */
+const HEX_RUN = /(?<![0-9A-Za-z-])[0-9A-Fa-f]+(?:-[0-9A-Fa-f]+)+(?![0-9A-Za-z])/g;
+
+function maskHexRuns(text: string): string {
+  return text.replace(HEX_RUN, (run) => {
+    const groups = run.split("-");
+    return groups.length >= 3 || groups.some((group) => group.length >= 8) ? " ".repeat(run.length) : run;
+  });
+}
+
+/**
+ * Card identifiers a declaration names other than `identifier`: tokens of this
+ * card's own issue prefix (the company's), in any case, as a whole word and
+ * never inside a UUID or hex run. For SUP-7, `SUP-70` and `sup-70` are other
+ * cards; prose tokens such as `CONDITION-3`, `ADR-072` or `phase-2`, UUID
+ * fragments such as `B23E2FB9-2`, and `XSUP-7` are not.
  */
 export function otherCardIdentifiers(text: string, identifier: string): string[] {
-  return otherCardTokens(text, identifier, [/(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*-\d+(?![0-9])/g]);
+  const ownPrefix = identifier.toUpperCase().replace(/-\d+$/, "");
+  return otherCardTokens(maskHexRuns(text), identifier, [
+    new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(ownPrefix)}-\\d+(?![0-9])`, "gi"),
+  ]);
 }
 
 /**

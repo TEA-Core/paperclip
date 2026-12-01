@@ -3075,11 +3075,13 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     expect(stored).toEqual({ status: "in_progress", projectWorkspaceId: fixture.projectWorkspaceId });
   });
 
+  /** Another card of this card's company: the same issue prefix, another number. */
+  const sibling = (fixture: { identifier: string }) => fixture.identifier.replace(/-\d+$/, "-999999");
+
   it.each([
-    ["another card's branch", () => "Delivered on OTHER-999-branch", () => "OTHER-999"],
-    ["another card in lower case", () => "delivered on other-999-work", () => "OTHER-999"],
+    ["another card's branch", (fixture: SeededIssue) => `Delivered on ${sibling(fixture)}-branch`, (fixture: SeededIssue) => sibling(fixture)],
+    ["another card in lower case", (fixture: SeededIssue) => `delivered on ${sibling(fixture).toLowerCase()}-work`, (fixture: SeededIssue) => sibling(fixture)],
     ["a card whose number extends this one's", (fixture: SeededIssue) => `Recorded alongside ${fixture.identifier}0`, (fixture: SeededIssue) => `${fixture.identifier}0`],
-    ["a card whose prefix extends this one's", (fixture: SeededIssue) => `Recorded alongside X${fixture.identifier}`, (fixture: SeededIssue) => `X${fixture.identifier}`],
   ] as const)("refuses a declaration that names %s", async (_label, reason, other) => {
     const fixture = await seed();
     await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
@@ -3094,6 +3096,9 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
   it.each([
     ["this card itself", (fixture: SeededIssue) => `The deliverable of ${fixture.identifier} is the recorded entry ruling`],
     ["a standard name written like an identifier", () => "The ruling is recorded with ISO-8601 timestamps"],
+    ["a token of another prefix", (fixture: SeededIssue) => `Recorded alongside X${fixture.identifier} and OTHER-999`],
+    ["prose word-number tokens", () => "Decided in phase-2 under CONDITION-3, ADR-072, STEP-5, AT-1 and T-13392"],
+    ["a UUID and its fragments", () => "SWEEP_CARD=b23e2fb9-2d01-4098-a475-84ad4ff26234 (B23E2FB9-2, A475-84) skipped"],
   ] as const)("accepts a declaration that names %s", async (_label, reason) => {
     const fixture = await seed();
     await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
@@ -3168,16 +3173,6 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(422);
     expect(res.body.error).toContain("the recovery source identifier changed after the close was measured");
     expect(await statusOf(fixture.issueId)).toBe("in_progress");
-  });
-
-  it("still refuses a declaration that carries a word-number token, whatever its case", async () => {
-    const fixture = await seed();
-    await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
-
-    const res = await close(fixture.identifier, { ...NO_REPOSITORY_DONE_TIER, reason: "Decided in phase-2 of the rollout" });
-
-    expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(res.body.error).toContain("the declaration names another card (PHASE-2)");
   });
 
   /** Commits ignore rules on the issue branch and makes them the remote default branch. */
@@ -5556,10 +5551,10 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     it("refuses a declaration that names another card", async () => {
       const fixture = await seedAdmissible();
 
-      const res = await close(fixture.identifier, { ...NO_REPOSITORY_DONE_TIER, reason: "Settled together with OTHER-7" });
+      const res = await close(fixture.identifier, { ...NO_REPOSITORY_DONE_TIER, reason: `Settled together with ${sibling(fixture)}` });
 
       expect(res.status, JSON.stringify(res.body)).toBe(422);
-      expect(res.body.error).toContain("the declaration names another card (OTHER-7)");
+      expect(res.body.error).toContain(`the declaration names another card (${sibling(fixture)})`);
       expect(await statusOf(fixture.issueId)).toBe("in_progress");
     });
 
