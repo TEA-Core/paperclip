@@ -2533,11 +2533,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       : nextPendingStage(input.policy, existingState);
   if (!pendingStage) return { patch };
 
+  // Arming from a non-pending state (idle, changes_requested, completed): a
+  // leftover state whose returnAssignee is null must not erase who the work
+  // returns to, so fall back to the current assignee as a fresh arm does.
   const returnAssignee = resolveReturnAssignee({
     policy: input.policy,
     existingState,
     currentAssignee,
-  });
+  }) ?? currentAssignee;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   const newlySkippedStageIds: string[] = [];
   let participant = selectStageParticipant(pendingStage, {

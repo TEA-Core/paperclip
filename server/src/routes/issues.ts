@@ -531,7 +531,7 @@ import {
 import { resolveSummaryGenerationReturnAssignee } from "../services/summary-slots.js";
 import { applyReviewEscalationDecision } from "../services/issue-stage-decision.js";
 import { assertIssueUpdateSeatsLawful } from "../services/execution-policy-seat-rules.js";
-import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isWikiHandoffTitle, resolveCanonicalWikiMaintainerAgentId } from "../services/issue-assignee-review-gate.js";
+import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isResolvedWikiMaintainerAgentId, isWikiHandoffTitle, resolveCanonicalWikiMaintainerAgentId } from "../services/issue-assignee-review-gate.js";
 import {
   type CallerSeat,
   type RefusalCaller,
@@ -14222,6 +14222,29 @@ export function issueRoutes(
         if (unassignedWikiHandoffNoopAssigneeWrite) {
           delete stagePatch.assigneeAgentId;
           delete stagePatch.assigneeUserId;
+        } else if (
+          // An approved decision writes null/null assignees only on the final-stage
+          // hand-back with no return-to (a next stage seats its participant).
+          result.decision.outcome === "approved" &&
+          isWikiHandoffTitle(lockedIssue.title) &&
+          result.patch.assigneeAgentId === null &&
+          result.patch.assigneeUserId === null
+        ) {
+          // A held Wiki handoff (user or agent assignee) whose review was armed
+          // with no return-to would be handed back to nobody, which the Wiki
+          // handoff guard refuses. Hand it to the live canonical Maintainer
+          // instead; the assignee change wakes it below. With no live canonical
+          // Maintainer the patch is left alone and the guard still refuses it.
+          const canonicalMaintainerAgentId = await resolveCanonicalWikiMaintainerAgentId(
+            tx as unknown as Db,
+            lockedIssue.companyId,
+            lockedIssue,
+          );
+          if (isResolvedWikiMaintainerAgentId(canonicalMaintainerAgentId)) {
+            stagePatch.assigneeAgentId = canonicalMaintainerAgentId;
+            stagePatch.assigneeUserId = null;
+            stagePatch.status = "in_progress";
+          }
         }
 
         const updated = await svc.update(

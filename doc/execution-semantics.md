@@ -1262,6 +1262,23 @@ the patch fields the plugin SDK declares for `issues.update`
 service's internal flags (`boardStageDecision`, `workflowControlledAssignment`,
 `companyGuard`, `expectedUpdatedAt`).
 
+When that route approves the final stage of a Wiki handoff that has an agent or
+user assignee but no return-to, the hand-back would leave the card with no
+assignee, which the guard refuses. If a live canonical Wiki Maintainer
+resolves, the route instead hands the card to that Maintainer
+(`assigneeUserId` null) `in_progress`, and the assignee change wakes it. The
+write goes through the guard unchanged. If the canonical Maintainer is
+ambiguous or unresolved, the route does not reassign the card and the guard
+still refuses the decision with 422 `wiki_handoff_unassigned`.
+The board self-approval refusal runs first and is unchanged.
+
+A review that is armed from an execution state that is not pending (`idle`,
+`changes_requested`, or `completed`) stamps a `returnAssignee` of the policy's
+`returnAssigneeAgentId`, else the state's stored return assignee, else the
+current assignee. A leftover `idle` state with a null `returnAssignee` thus no
+longer erases who the work returns to. A Maintainer `done` on such a card
+records the Maintainer as the return assignee.
+
 The boundary is the write path. Per-card isolation is required for every
 startup sweep that writes issue rows through the guarded issue service
 (`issueService.update`), because the Wiki handoff guard and the other assignee

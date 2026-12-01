@@ -248,6 +248,18 @@ export async function resolveCanonicalWikiMaintainerAgentId(
   return candidateIds.length > 0 ? UNRESOLVED_WIKI_MAINTAINER_AGENT_ID : null;
 }
 
+/**
+ * True when {@link resolveCanonicalWikiMaintainerAgentId} named a live agent,
+ * not null and not one of its fail-closed ambiguous/unresolved markers.
+ */
+export function isResolvedWikiMaintainerAgentId(agentId: string | null): agentId is string {
+  return (
+    agentId !== null &&
+    agentId !== AMBIGUOUS_WIKI_MAINTAINER_AGENT_ID &&
+    agentId !== UNRESOLVED_WIKI_MAINTAINER_AGENT_ID
+  );
+}
+
 function isWorkflowControlledPendingReviewParticipant(input: {
   executionPolicy: unknown;
   executionState: unknown;

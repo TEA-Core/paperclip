@@ -5,10 +5,12 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   companyMemberships,
   createDb,
+  heartbeatRuns,
   issueComments,
   issueExecutionDecisions,
   issues,
@@ -84,6 +86,8 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
     await db.delete(pluginManagedResources);
     await db.delete(plugins);
     await db.delete(companyMemberships);
+    await db.delete(agentWakeupRequests);
+    await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -194,15 +198,21 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
     assigneeAgentId: string | null;
     returnAssigneeAgentId: string | null;
     title?: string;
+    assigneeUserId?: string | null;
+    reviewerUserId?: string;
+    deliveryAuthorUserId?: string;
   }) {
     issueCounter += 1;
+    const participant = input.reviewerUserId
+      ? { type: "user" as const, agentId: null, userId: input.reviewerUserId }
+      : { type: "agent" as const, agentId: input.reviewerId, userId: null };
     const [issue] = await db.insert(issues).values({
       companyId: input.companyId,
       title: input.title ?? HANDOFF_TITLE,
       status: "in_review",
       priority: "medium",
       assigneeAgentId: input.assigneeAgentId,
-      assigneeUserId: null,
+      assigneeUserId: input.assigneeUserId ?? null,
       issueNumber: issueCounter,
       identifier: `WB-${issueCounter}`,
       executionPolicy: {
@@ -213,7 +223,9 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
           id: STAGE_ID,
           type: "review",
           approvalsNeeded: 1,
-          participants: [{ type: "agent", agentId: input.reviewerId }],
+          participants: [input.reviewerUserId
+            ? { type: "user", userId: input.reviewerUserId }
+            : { type: "agent", agentId: input.reviewerId }],
         }],
       },
       executionState: {
@@ -221,11 +233,13 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
         currentStageId: STAGE_ID,
         currentStageIndex: 0,
         currentStageType: "review",
-        currentParticipant: { type: "agent", agentId: input.reviewerId, userId: null },
+        currentParticipant: participant,
         returnAssignee: input.returnAssigneeAgentId
           ? { type: "agent", agentId: input.returnAssigneeAgentId, userId: null }
           : null,
-        deliveryAuthor: null,
+        deliveryAuthor: input.deliveryAuthorUserId
+          ? { type: "user", agentId: null, userId: input.deliveryAuthorUserId }
+          : null,
         completedStageIds: [],
         skippedStageIds: [],
         lastDecisionId: null,
@@ -234,6 +248,60 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
       },
     }).returning();
     return issue!;
+  }
+
+  /**
+   * A handoff assigned to the canonical Maintainer (not checked out), carrying a
+   * leftover `idle` execution state (returnAssignee null) under a single agent
+   * review stage.
+   */
+  async function seedIdleHandoff(input: { companyId: string; maintainerId: string; reviewerId: string }) {
+    issueCounter += 1;
+    const [issue] = await db.insert(issues).values({
+      companyId: input.companyId,
+      title: HANDOFF_TITLE,
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: input.maintainerId,
+      assigneeUserId: null,
+      issueNumber: issueCounter,
+      identifier: `WB-${issueCounter}`,
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: STAGE_ID,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ type: "agent", agentId: input.reviewerId }],
+        }],
+      },
+      executionState: {
+        status: "idle",
+        currentStageId: null,
+        currentStageIndex: null,
+        currentStageType: null,
+        currentParticipant: null,
+        returnAssignee: null,
+        deliveryAuthor: null,
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+        monitor: null,
+      },
+    }).returning();
+    return issue!;
+  }
+
+  function agentActor(agentId: string, companyId: string, runId: string = randomUUID()): Express.Request["actor"] {
+    return {
+      type: "agent",
+      agentId,
+      companyId,
+      source: "agent_key",
+      runId,
+    } as unknown as Express.Request["actor"];
   }
 
   async function readBack(issueId: string) {
@@ -330,8 +398,27 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
     await expect(decisionCount(card.id)).resolves.toBe(0);
   });
 
-  it("still refuses a stage decision on a Wiki handoff owned by a non-canonical agent with no return-to", async () => {
-    const { company, reviewer, intruder } = await seedWikiCompany();
+  it("hands an agent-reviewer-held handoff with no return-to to the canonical Maintainer (SUP-25892 class)", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: null,
+    });
+
+    const res = await approve(createApp(boardActor(company.id)), card.id);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const after = await readBack(card.id);
+    expect(after).toMatchObject({ status: "in_progress", assigneeAgentId: maintainer.id, assigneeUserId: null });
+    expect(after.executionState).toMatchObject({ status: "completed", completedStageIds: [STAGE_ID] });
+    await expect(decisionCount(card.id)).resolves.toBe(1);
+    expect(wakeups).toEqual([{ agentId: maintainer.id }]);
+  });
+
+  it("hands a non-canonical-agent-held handoff with no return-to to the canonical Maintainer, never to the holder", async () => {
+    const { company, maintainer, reviewer, intruder } = await seedWikiCompany();
     const card = await seedInReviewHandoff({
       companyId: company.id,
       reviewerId: reviewer.id,
@@ -341,10 +428,125 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
 
     const res = await approve(createApp(boardActor(company.id)), card.id);
 
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    await expect(readBack(card.id)).resolves.toMatchObject({
+      status: "in_progress",
+      assigneeAgentId: maintainer.id,
+      assigneeUserId: null,
+    });
+    expect(wakeups).toEqual([{ agentId: maintainer.id }]);
+  });
+
+  it("hands a user-assigned in_review handoff with no return-to to the canonical Maintainer in_progress", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: null,
+      assigneeUserId: "human-reviewer",
+      reviewerUserId: "human-reviewer",
+      returnAssigneeAgentId: null,
+    });
+
+    const res = await approve(createApp(boardActor(company.id)), card.id);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const after = await readBack(card.id);
+    expect(after).toMatchObject({ status: "in_progress", assigneeAgentId: maintainer.id, assigneeUserId: null });
+    expect(after.executionState).toMatchObject({ status: "completed", completedStageIds: [STAGE_ID] });
+    await expect(decisionCount(card.id)).resolves.toBe(1);
+    expect(wakeups).toEqual([{ agentId: maintainer.id }]);
+  });
+
+  it("still refuses the user-assigned handoff when no live canonical Maintainer resolves, and reassigns nobody", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, maintainer.id));
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: null,
+      assigneeUserId: "human-reviewer",
+      reviewerUserId: "human-reviewer",
+      returnAssigneeAgentId: null,
+    });
+
+    const res = await approve(createApp(boardActor(company.id)), card.id);
+
     expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(res.body.details).toMatchObject({ subGuard: "wiki_handoff" });
-    await expect(readBack(card.id)).resolves.toMatchObject({ status: "in_review", assigneeAgentId: intruder.id });
+    expect(res.body.details).toMatchObject({ subGuard: "wiki_handoff", reason: "wiki_handoff_unassigned" });
+    await expect(readBack(card.id)).resolves.toMatchObject({
+      status: "in_review",
+      assigneeAgentId: null,
+      assigneeUserId: "human-reviewer",
+    });
     await expect(decisionCount(card.id)).resolves.toBe(0);
+    expect(wakeups).toEqual([]);
+  });
+
+  it("keeps refusing a board user's self-approval of a handoff with no return-to", async () => {
+    const { company, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: null,
+      deliveryAuthorUserId: "board-user",
+    });
+
+    const res = await approve(createApp(boardActor(company.id)), card.id);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body).toMatchObject({ outcome: "rejected", reason: "self_approval" });
+    await expect(readBack(card.id)).resolves.toMatchObject({ status: "in_review", assigneeAgentId: reviewer.id });
+    await expect(decisionCount(card.id)).resolves.toBe(0);
+  });
+
+  it("stamps the Maintainer as return-to when its done re-enters review from a leftover idle state", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    const card = await seedIdleHandoff({ companyId: company.id, maintainerId: maintainer.id, reviewerId: reviewer.id });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: maintainer.id,
+      status: "running",
+      startedAt: new Date(),
+      contextSnapshot: { issueId: card.id },
+    });
+
+    const res = await request(createApp(agentActor(maintainer.id, company.id, runId)))
+      .patch(`/api/issues/${card.id}`)
+      .set("X-Paperclip-Run-Id", runId)
+      .send({ status: "done", comment: "Weekly report published; ready for review." });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const armed = await readBack(card.id);
+    expect(armed).toMatchObject({ status: "in_review", assigneeAgentId: reviewer.id, assigneeUserId: null });
+    expect(armed.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: STAGE_ID,
+      currentParticipant: { type: "agent", agentId: reviewer.id },
+      returnAssignee: { type: "agent", agentId: maintainer.id, userId: null },
+    });
+  });
+
+  it("leaves a non-Wiki user-assigned card with no return-to queued unassigned", async () => {
+    const { company, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: null,
+      assigneeUserId: "human-reviewer",
+      reviewerUserId: "human-reviewer",
+      returnAssigneeAgentId: null,
+      title: "Weekly report — plain card",
+    });
+
+    const res = await approve(createApp(boardActor(company.id)), card.id);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    await expect(readBack(card.id)).resolves.toMatchObject({ status: "todo", assigneeAgentId: null, assigneeUserId: null });
+    expect(wakeups).toEqual([]);
   });
 
   it("does not open any other assignee write on the unassigned handoff", async () => {
@@ -386,18 +588,12 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
       assigneeAgentId: null,
       returnAssigneeAgentId: null,
     });
-    const agentActor = {
-      type: "agent",
-      agentId: intruder.id,
-      companyId: company.id,
-      source: "agent_key",
-      runId: randomUUID(),
-    } as unknown as Express.Request["actor"];
+    const agentActorForIntruder = agentActor(intruder.id, company.id);
     const nested = { assigneeFieldWritten: false, currentAssigneeUserId: null };
     const markers = [{ boardStageDecision: true }, { boardStageDecision: nested }];
     const writes = [{ assigneeAgentId: intruder.id }, { assigneeAgentId: null }, { status: "todo" }];
 
-    for (const actor of [boardActor(company.id), agentActor]) {
+    for (const actor of [boardActor(company.id), agentActorForIntruder]) {
       const app = createApp(actor);
       for (const marker of markers) {
         for (const write of writes) {
