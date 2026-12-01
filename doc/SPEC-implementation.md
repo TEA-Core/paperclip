@@ -476,7 +476,24 @@ reviewer, no linked repository delivery and no outstanding landing debt.
 The current `entry-ruling` revision must be substantive and independently authored.
 The current reviewed document revision must be separate from that ruling.
 
-Only the card's own active, managed isolated Git worktree is supported.
+A record_only card whose deliverable is its own issue document may instead send
+`"kind": "ownWorktreeDocument"` without `entryRulingRevisionId` (SUP-25922).
+`artifact` then names that document and its current, non-empty revision; no
+`entry-ruling` document is needed. The card must own the Git worktree
+(`sourceIssueId` is the card, strategy and provider `git_worktree`). The mode
+may be `isolated_workspace` or `shared_workspace`. A shared row that any other
+card is bound to refuses with `review_entry_workspace_shared`. Every other
+check below is unchanged: clean tree, every tip covered by the published base,
+provisioned Git identity, writer scan, locked recheck and independent reviewer.
+The server measures the base and head SHAs itself. The request schema is
+strict, so a client SHA or cleanliness claim is refused with 400. The receipt
+stores the reviewed revision in both revision columns. Its evidence carries
+`kind`, `baseSha`, `headSha`, `entryRuling: null` and the worktree snapshot.
+The `issue.review_entry_accepted` activity records `kind`, `baseSha` and
+`headSha`. The `entryRulingRevisionId` kind keeps its isolated-worktree-only rule.
+
+Only the card's own active, managed isolated Git worktree is supported, plus
+the card-owned `shared_workspace` row that `ownWorktreeDocument` admits.
 Entry is checked, optimistic admission: the server observes the tree and its
 possible writers and refuses what it sees, but it does not exclude writers.
 Inside the locked transaction the server resolves the physical path (realpath and device:inode, including

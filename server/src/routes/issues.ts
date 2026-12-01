@@ -23813,7 +23813,11 @@ export function issueRoutes(
               companyId: updated.companyId, issueId: updated.id,
               beforeStatusVersion: reviewEntryPrecondition.expectedStatusVersion,
               afterStatusVersion: updated.statusVersion,
-              rulingRevisionId: reviewEntryPrecondition.entryRulingRevisionId,
+              // SUP-25922: the document kind has no entry ruling; both pinned
+              // revision columns retain the one reviewed document revision.
+              rulingRevisionId: reviewEntryPrecondition.kind === "noRepositoryDelivery"
+                ? reviewEntryPrecondition.entryRulingRevisionId
+                : reviewEntryPrecondition.artifact.revisionId,
               artifactRevisionId: reviewEntryPrecondition.artifact.revisionId,
               evidence: entryProof.evidence, capturedAt: preparedReviewEntry.capturedAt,
               recordedAt: sql`clock_timestamp()`,
@@ -23824,7 +23828,10 @@ export function issueRoutes(
               boardApiKeyId: actor.boardApiKeyId,
               agentId: actor.agentId, runId: actor.runId,
               action: "issue.review_entry_accepted", entityType: "issue", entityId: updated.id, issueId: updated.id,
-              details: { receiptId: reviewEntryReceiptId, stageId: entryProof.evidence.stageId },
+              details: {
+                receiptId: reviewEntryReceiptId, stageId: entryProof.evidence.stageId,
+                kind: reviewEntryPrecondition.kind, baseSha: entryProof.evidence.baseSha, headSha: entryProof.evidence.headSha,
+              },
             }, postCommitActivityPublications);
           }
           if (updated.status === "done") await finalizePatchLandingDebt?.(tx as unknown as Db, updated);

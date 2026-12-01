@@ -12,7 +12,10 @@ import {
 import type { UpdateIssue } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { resolveManagedProjectWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { readNoRepositoryReviewEntryRecord, unpaidLandingDebt, type NoRepositoryLandingRecord } from "./done-transition-guard.js";
+import {
+  readNoRepositoryReviewEntryRecord, readOwnWorktreeDocumentReviewEntryRecord, unpaidLandingDebt,
+  type OwnWorktreeReviewEntryRecord,
+} from "./done-transition-guard.js";
 import { resolveGitHubToken } from "./github-credential.js";
 import { ghFetch, gitHubApiBase } from "./github-fetch.js";
 import {
@@ -33,7 +36,7 @@ type PhysicalWorkspace = { path: string; identity: string };
 export interface PreparedReviewEntry {
   binding: { workspace: typeof executionWorkspaces.$inferSelect; project: typeof projectWorkspaces.$inferSelect };
   issueBinding: Record<string, unknown>;
-  record: NoRepositoryLandingRecord;
+  record: OwnWorktreeReviewEntryRecord;
   snapshot: Extract<ReviewEntryWorktreeSnapshot, { ok: true }>;
   baseSha: string;
   defaultBranch: string;
@@ -90,14 +93,17 @@ function assertSubject(issue: Subject, expected: ReviewEntryPrecondition, actor:
   return policy;
 }
 
-async function readBinding(db: Db, issue: Subject, lock = false) {
+/** SUP-25922: the document kind also admits a card-owned shared_workspace git
+ * worktree; the writer scan still refuses any other card bound to that row. */
+async function readBinding(db: Db, issue: Subject, kind: ReviewEntryPrecondition["kind"], lock = false) {
   const workspaceQuery = db.select().from(executionWorkspaces).where(and(
     eq(executionWorkspaces.id, issue.executionWorkspaceId!), eq(executionWorkspaces.companyId, issue.companyId),
   ));
   const [workspace] = await (lock ? workspaceQuery.for("update") : workspaceQuery);
+  const ownModes = kind === "ownWorktreeDocument" ? ["isolated_workspace", "shared_workspace"] : ["isolated_workspace"];
   if (!workspace || workspace.sourceIssueId !== issue.id || workspace.projectId !== issue.projectId ||
       workspace.projectWorkspaceId !== issue.projectWorkspaceId || workspace.status !== "active" || workspace.closedAt ||
-      workspace.mode !== "isolated_workspace" || workspace.strategyType !== "git_worktree" || workspace.providerType !== "git_worktree") {
+      !ownModes.includes(workspace.mode) || workspace.strategyType !== "git_worktree" || workspace.providerType !== "git_worktree") {
     fail("workspace_not_isolated", "Run this card in its own isolated git worktree workspace. Shared project_primary directories and borrowed workspaces cannot supply strict first-entry proof.");
   }
   if (!workspace.projectWorkspaceId || !workspace.cwd || !workspace.providerRef || workspace.cwd !== workspace.providerRef) {
@@ -112,7 +118,12 @@ async function readBinding(db: Db, issue: Subject, lock = false) {
   return { workspace, project };
 }
 
-async function readRecord(db: Db, issue: Subject, actor: ReviewEntryActor) {
+async function readRecord(db: Db, issue: Subject, actor: ReviewEntryActor, kind: ReviewEntryPrecondition["kind"]) {
+  if (kind === "ownWorktreeDocument") {
+    const read = await readOwnWorktreeDocumentReviewEntryRecord(db, issue);
+    if (!read.ok) fail("precondition_failed", read.reason);
+    return read.record;
+  }
   const read = await readNoRepositoryReviewEntryRecord(db, issue, actor);
   if (!read.ok) fail("precondition_failed", read.reason);
   if (read.proof !== "isolated_worktree") fail("workspace_not_isolated", "Run this card in an isolated git worktree.");
@@ -127,14 +138,14 @@ export async function prepareReviewEntry(
   db: Db, issue: Subject, expected: ReviewEntryPrecondition, actor: ReviewEntryActor,
 ): Promise<PreparedReviewEntry> {
   assertSubject(issue, expected, actor);
-  const binding = await readBinding(db, issue);
+  const binding = await readBinding(db, issue, expected.kind);
   const provisionedGitAdminIdentity = parseGitAdminIdentity(
     binding.workspace.metadata?.[PROVISIONED_GIT_ADMIN_IDENTITY_KEY],
   );
   if (!provisionedGitAdminIdentity) {
     fail("workspace_unverified", "No provisioned Git admin-directory identity is recorded. Reprovision this card in a fresh isolated worktree.");
   }
-  const record = await readRecord(db, issue, actor);
+  const record = await readRecord(db, issue, actor, expected.kind);
   const signal = AbortSignal.timeout(15_000);
   const { hostname, owner, repo } = record.repositoryLocation;
   const headers = { accept: "application/vnd.github+json", "user-agent": "paperclip-review-entry" };
@@ -353,7 +364,7 @@ async function* reviewEntryBlockers(
 
 /** Diagnostic only: no Git/provider proof, locks, mutation or admission token. */
 export async function listReviewEntryBlockers(db: Db, issue: Subject) {
-  const { workspace } = await readBinding(db, issue);
+  const { workspace } = await readBinding(db, issue, "noRepositoryDelivery");
   const own = await physicalPath(workspace.providerRef!).catch(() =>
     fail("workspace_unverified", "The isolated workspace path could not be verified."));
   const blockers: ReviewEntryBlocker[] = [];
@@ -418,8 +429,8 @@ export async function verifyReviewEntryAtTransition(
   if (!isDeepStrictEqual(issueProofBinding(issue), prepared.issueBinding)) {
     fail("stale", "The issue's classification, ownership or review authority changed after capture.");
   }
-  const binding = await readBinding(tx, issue, true);
-  const record = await readRecord(tx, issue, actor);
+  const binding = await readBinding(tx, issue, expected.kind, true);
+  const record = await readRecord(tx, issue, actor, expected.kind);
   if (!isDeepStrictEqual(binding, prepared.binding) || !isDeepStrictEqual(record, prepared.record)) {
     fail("stale", "Workspace, repository configuration or entry ruling changed after the published-base proof.");
   }
@@ -435,23 +446,29 @@ export async function verifyReviewEntryAtTransition(
   const [delivery] = await tx.select({ id: issueDeliveryReceipts.id }).from(issueDeliveryReceipts)
     .where(and(eq(issueDeliveryReceipts.companyId, issue.companyId), eq(issueDeliveryReceipts.sourceIssueId, issue.id)));
   if (debt || delivery) fail("repository_work_owed", "Repository landing debt or a repository delivery receipt contradicts no owed repository work. First entry never discharges debt.");
-  const ruling = await pinnedRevision(tx, issue, "entry-ruling", expected.entryRulingRevisionId);
+  // SUP-25922: the document kind has no entry ruling; its reviewed document and
+  // the server-measured worktree proof are the whole admission record.
+  const ruling = expected.kind === "noRepositoryDelivery"
+    ? await pinnedRevision(tx, issue, "entry-ruling", expected.entryRulingRevisionId)
+    : null;
   const artifact = await pinnedRevision(tx, issue, expected.artifact.documentKey, expected.artifact.revisionId);
-  if (ruling.documentId === artifact.documentId) fail("revision_refused", "The reviewed artifact must be separate from the independent entry ruling.");
-  const rulingAuthors = await tx.select({ agentId: documentRevisions.createdByAgentId, userId: documentRevisions.createdByUserId })
-    .from(documentRevisions).where(eq(documentRevisions.documentId, ruling.documentId));
-  for (const author of rulingAuthors) {
-    if (author.agentId) {
-      const [agent] = await tx.select({ id: agents.id }).from(agents)
-        .where(and(eq(agents.id, author.agentId), eq(agents.companyId, issue.companyId))).for("share");
-      if (!agent) fail("ruling_refused", "An entry-ruling author does not belong to this company.");
-    } else {
-      const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
-        eq(companyMemberships.companyId, issue.companyId), eq(companyMemberships.principalType, "user"),
-        eq(companyMemberships.principalId, author.userId!), eq(companyMemberships.status, "active"),
-        ne(companyMemberships.membershipRole, "viewer"),
-      )).for("share");
-      if (!member) fail("ruling_refused", "An entry-ruling author is not an active board member of this company.");
+  if (ruling) {
+    if (ruling.documentId === artifact.documentId) fail("revision_refused", "The reviewed artifact must be separate from the independent entry ruling.");
+    const rulingAuthors = await tx.select({ agentId: documentRevisions.createdByAgentId, userId: documentRevisions.createdByUserId })
+      .from(documentRevisions).where(eq(documentRevisions.documentId, ruling.documentId));
+    for (const author of rulingAuthors) {
+      if (author.agentId) {
+        const [agent] = await tx.select({ id: agents.id }).from(agents)
+          .where(and(eq(agents.id, author.agentId), eq(agents.companyId, issue.companyId))).for("share");
+        if (!agent) fail("ruling_refused", "An entry-ruling author does not belong to this company.");
+      } else {
+        const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+          eq(companyMemberships.companyId, issue.companyId), eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, author.userId!), eq(companyMemberships.status, "active"),
+          ne(companyMemberships.membershipRole, "viewer"),
+        )).for("share");
+        if (!member) fail("ruling_refused", "An entry-ruling author is not an active board member of this company.");
+      }
     }
   }
   const transition = applyIssueExecutionPolicyTransition({
@@ -490,16 +507,28 @@ export async function verifyReviewEntryAtTransition(
     eq(activityLog.entityType, "issue"), eq(activityLog.action, "issue.delivery_requirement_reclassified"),
     sql`${activityLog.details}->>'requestedDeliveryRequirement' = 'record_only'`,
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-  return { transition, evidence: {
-    kind: "noRepositoryDelivery", actor, stageId: state.currentStageId, participant: state.currentParticipant,
+  const common = {
+    actor, stageId: state.currentStageId, participant: state.currentParticipant,
     policy: issue.executionPolicy, beforeState: issue.executionState, deliveryRequirement: "record_only",
     classificationProvenance: classification ?? {
       source: "issue_creation", createdByAgentId: issue.createdByAgentId, createdByUserId: issue.createdByUserId, recordedAt: issue.createdAt,
     },
-    ruling, artifact, noLandingDebt: true, noRepositoryDelivery: true,
+    artifact: { documentKey: expected.artifact.documentKey, ...artifact }, noLandingDebt: true, noRepositoryDelivery: true,
     executionWorkspaceId: binding.workspace.id, projectWorkspaceId: binding.project.id, projectId: issue.projectId,
     repository: record.repository, baseBranch: record.baseBranch, baseSha: prepared.baseSha, remoteDefaultBranch: prepared.defaultBranch,
-    workspaceOwnership: { kind: "isolated_card_run", sourceIssueId: issue.id, runId: actor.runId, ...exclusive },
+    headSha: prepared.snapshot.headSha,
     snapshot: prepared.snapshot,
+  };
+  if (expected.kind === "ownWorktreeDocument") {
+    return { transition, evidence: {
+      kind: expected.kind, ...common, entryRuling: null,
+      workspaceOwnership: {
+        kind: "card_owned_git_worktree", mode: binding.workspace.mode, sourceIssueId: issue.id, runId: actor.runId, ...exclusive,
+      },
+    } };
+  }
+  return { transition, evidence: {
+    kind: expected.kind, ...common, ruling,
+    workspaceOwnership: { kind: "isolated_card_run", sourceIssueId: issue.id, runId: actor.runId, ...exclusive },
   } };
 }
