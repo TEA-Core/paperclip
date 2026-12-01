@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { BASE_MAX_REVIEW_ROUNDS, DEFAULT_MAX_REVIEW_ROUNDS, applyIssueExecutionPolicyTransition, assertExecutionDecisionSnapshotCurrent, assertPatchableExecutionPolicyWrite, buildIssueMonitorClearedPatch, buildIssueMonitorTriggeredPatch, durableApprovalHeadMismatches, executionStateWithSameRequestSkips, foldExecutionPolicyAgentIds, foldExecutionStateAgentIds, reliedApprovalStageIds, isReviewChangesRequestedTransition, listCurrentPolicyApprovedStageIds, normalizeIssueExecutionPolicy, parseIssueExecutionState, resolvePatchExecutionPolicy, skippedStageIdsFromExecutionState, stallHoldControlsDiffer, stripMonitorFromExecutionPolicy, type DurableApprovalDecisionRow } from "../services/issue-execution-policy.ts";
 import { HttpError } from "../errors.js";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
+import { buildExecutionPolicy } from "../../../ui/src/lib/issue-execution-policy.ts";
 
 const coderAgentId = "11111111-1111-4111-8111-111111111111";
 const qaAgentId = "22222222-2222-4222-8222-222222222222";
@@ -62,6 +63,23 @@ describe("normalizeIssueExecutionPolicy", () => {
     expect(
       normalizeIssueExecutionPolicy({ stages: [] }, { preserveEmptyPolicy: false }),
     ).toBeNull();
+  });
+
+  it("retains an independent review limit through removing and restoring the last reviewer", () => {
+    const original = normalizeIssueExecutionPolicy({
+      maxReviewRounds: 4,
+      stages: [{ type: "review", participants: [{ type: "agent", agentId: qaAgentId }] }],
+    });
+    const edited = buildExecutionPolicy({ existingPolicy: original, reviewerValues: [], approverValues: [] });
+    const saved = normalizeIssueExecutionPolicy(edited);
+    expect(saved).toEqual({ mode: "normal", commentRequired: true, stages: [], maxReviewRounds: 4 });
+    expect(applyIssueExecutionPolicyTransition({
+      issue: { status: "in_progress", assigneeAgentId: coderAgentId },
+      policy: saved, requestedStatus: "done", requestedAssigneePatch: {}, actor: { agentId: coderAgentId },
+    })).toEqual({ patch: {} });
+    expect(normalizeIssueExecutionPolicy(buildExecutionPolicy({
+      existingPolicy: saved, reviewerValues: [`agent:${qaAgentId}`], approverValues: [],
+    }))).toMatchObject({ maxReviewRounds: 4, stages: [{ type: "review" }] });
   });
 
   it("throws when all participants are invalid (missing agentId)", () => {

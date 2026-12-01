@@ -117,6 +117,11 @@ import {
 } from "./workspace-git-operation-scheduler.js";
 import { checkWorkspaceDiskHeadroom } from "./workspace-disk-headroom.js";
 import {
+  MANAGED_GIT_WORKTREE_REASON_CODES,
+  readManagedGitInspectionDiagnostic,
+  type ManagedGitInspectionDiagnostic,
+} from "./workspace-validation-diagnostics.js";
+import {
   cleanupWorktreeInstanceArtifacts,
   deriveWorktreeInstanceId,
   readWorktreeInstancePointer,
@@ -3407,14 +3412,8 @@ type GitWorktreeListEntry = {
 export type ManagedGitWorktreeBranchInspection = {
   valid: boolean;
   reason: string | null;
-  reasonCode:
-    | "missing_worktree"
-    | "not_a_git_checkout"
-    | "not_registered"
-    | "worktree_list_failed"
-    | "wrong_repository_root"
-    | "branch_mismatch"
-    | null;
+  reasonCode: typeof MANAGED_GIT_WORKTREE_REASON_CODES[number] | null;
+  inspectionDiagnostic?: ManagedGitInspectionDiagnostic;
   repoRoot: string | null;
   worktreePath: string;
   expectedBranchName: string | null;
@@ -3993,6 +3992,7 @@ async function validateLinkedGitWorktree(input: {
     reason: string;
     reasonCode: Exclude<ManagedGitWorktreeBranchInspection["reasonCode"], null>;
     actualBranchName?: string | null;
+    inspectionDiagnostic?: ManagedGitInspectionDiagnostic;
   }
 > {
   const inspection = await inspectManagedGitWorktreeBranch({
@@ -4006,6 +4006,7 @@ async function validateLinkedGitWorktree(input: {
       reason: inspection.reason ?? "unknown git worktree mismatch",
       reasonCode: inspection.reasonCode ?? "not_a_git_checkout",
       actualBranchName: inspection.actualBranchName,
+        ...(inspection.inspectionDiagnostic ? { inspectionDiagnostic: inspection.inspectionDiagnostic } : {}),
     };
   }
   await assertGitIndexIntegrity(input.worktreePath);
@@ -4022,6 +4023,7 @@ export function formatManagedGitWorktreeBranchInspection(input: ManagedGitWorktr
     worktreePath: input.worktreePath,
     expectedBranchName: input.expectedBranchName,
     actualBranchName: input.actualBranchName,
+    ...(input.inspectionDiagnostic ? { inspectionDiagnostic: input.inspectionDiagnostic } : {}),
   };
 }
 
@@ -7044,6 +7046,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
             repoRoot,
             baseCwd,
             executionWorkspaceId: input.workspace.id ?? null,
+            ...(validation.inspectionDiagnostic ? { inspectionDiagnostic: validation.inspectionDiagnostic } : {}),
           },
         },
       );
@@ -9646,6 +9649,7 @@ export function resolveRuntimeProvisionCommand(input: {
 
   if (input.workspace.strategy !== "git_worktree") return "";
 
+  if (existsSync(path.join(input.workspace.cwd, ".paperclip", "seed-empty"))) return "";
   const provisionScript = path.join(
     input.workspace.baseCwd,
     "scripts",

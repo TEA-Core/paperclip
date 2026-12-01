@@ -2402,6 +2402,55 @@
       "when": 1795853842082,
       "tag": "0344_breezy_harrier",
       "breakpoints": true
+    },
+    {
+      "idx": 343,
+      "version": "7",
+      "when": 1795853843082,
+      "tag": "0345_private_task_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 344,
+      "version": "7",
+      "when": 1795853844082,
+      "tag": "0346_private_task_draft_assets",
+      "breakpoints": true
+    },
+    {
+      "idx": 345,
+      "version": "7",
+      "when": 1795853845082,
+      "tag": "0347_rapid_emma_frost",
+      "breakpoints": true
+    },
+    {
+      "idx": 346,
+      "version": "7",
+      "when": 1795853846082,
+      "tag": "0348_premium_slayback",
+      "breakpoints": true
+    },
+    {
+      "idx": 347,
+      "version": "7",
+      "when": 1795853847082,
+      "tag": "0349_messy_famine",
+      "breakpoints": true
+    },
+    {
+      "idx": 348,
+      "version": "7",
+      "when": 1795853848082,
+      "tag": "0350_strong_blacklash",
+      "breakpoints": true
+    },
+    {
+      "idx": 349,
+      "version": "7",
+      "when": 1795853849082,
+      "tag": "0351_heavy_captain_midlands",
+      "breakpoints": true
     }
   ]
 }

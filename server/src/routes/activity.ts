@@ -16,6 +16,8 @@ import {
   evaluateStageIntegrity,
   findStageIntegrityAuditCandidates,
 } from "../services/approval-status-reconciler.js";
+import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -278,6 +280,7 @@ export function activityRoutes(db: Db) {
       actorType: parsedQuery.data.actorType,
       from: parsedQuery.data.from,
       to: parsedQuery.data.to,
+      readCondition: await issueReadSqlCondition(db, req.actor),
     };
     const result = await svc.list(filters);
     res.json(result);
@@ -489,6 +492,10 @@ export function activityRoutes(db: Db) {
     }
     assertCompanyAccess(req, run.companyId);
     if (!(await assertCompanyScopeReadAllowed(req, res, run.companyId))) return;
+    if (!(await canActorReadHeartbeatRun(db, access, req.actor, run))) {
+      res.json([]);
+      return;
+    }
     const result = await svc.issuesForRun(runId);
     res.json(result);
   });
