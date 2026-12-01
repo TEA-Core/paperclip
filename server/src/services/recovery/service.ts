@@ -191,7 +191,7 @@ import {
   type SuccessfulRunHandoffNotice,
 } from "./successful-run-handoff.js";
 import { hydrateSuccessfulRunHandoffLiveness, SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES } from "../successful-run-handoff-state.js";
-import { isExternalPullAgent } from "../agent-work-delivery.js";
+import { isExternalPullAgent, runStampedLastHeartbeatAt } from "../agent-work-delivery.js";
 import {
   decideExternalPullRecoveryExemption,
   EXTERNAL_PULL_RECOVERY_EXEMPTION_CLEARED_ACTION,
@@ -1727,11 +1727,58 @@ export function recoveryService(
     return decideExternalPullRecoveryExemption({
       ownerIsExternalPull: true,
       ownerStatusInvokable: isAgentStatusInvokable(owner.status),
+      ownerLastCheckInAt: owner.lastHeartbeatAt,
       issueStatus: issue.status,
       lastActivityAt: await externalPullExemptionClockAt(issue, owner.id, runner),
       boardCleared: await isExternalPullRecoveryExemptionBoardCleared(issue.companyId, issue.id, runner),
       now,
     });
+  }
+
+  async function resolveExternalPullOwnerLiveHold(issue: Pick<typeof issues.$inferSelect, "id" | "companyId">) {
+    const existingHold = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
+    if (existingHold?.kind !== "no_live_path_owner_unavailable") return false;
+    const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+      companyId: issue.companyId,
+      sourceIssueId: issue.id,
+      actionId: existingHold.id,
+      status: "resolved",
+      outcome: "restored",
+      resolutionNote:
+        "The external_pull owner checked in within the liveness window, so it is a live path for this card; " +
+        "no_live_path_owner_unavailable hold cleared.",
+    });
+    return Boolean(resolved);
+  }
+
+  // Called by the owner's check-in: resolves the owner-unavailable holds on
+  // its cards that its liveness now exempts. Returns how many it resolved.
+  async function resolveExternalPullOwnerLiveHolds(companyId: string, agentId: string, now: Date = new Date()) {
+    const heldIssues = await db
+      .selectDistinct({
+        id: issues.id,
+        companyId: issues.companyId,
+        status: issues.status,
+        createdAt: issues.createdAt,
+      })
+      .from(issues)
+      .innerJoin(
+        issueRecoveryActions,
+        and(
+          eq(issueRecoveryActions.companyId, issues.companyId),
+          eq(issueRecoveryActions.sourceIssueId, issues.id),
+          eq(issueRecoveryActions.kind, "no_live_path_owner_unavailable"),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        ),
+      )
+      .where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId)));
+    let resolved = 0;
+    for (const issue of heldIssues) {
+      const exemption = await evaluateExternalPullRecoveryExemption(issue, agentId, now);
+      if (exemption.kind !== "exempt" || exemption.reason !== "owner_live") continue;
+      if (await resolveExternalPullOwnerLiveHold(issue)) resolved += 1;
+    }
+    return resolved;
   }
 
   async function postExternalPullRecoveryNotice(
@@ -3543,7 +3590,7 @@ export function recoveryService(
       .update(agents)
       .set({
         status: nextStatus,
-        lastHeartbeatAt: new Date(),
+        lastHeartbeatAt: runStampedLastHeartbeatAt(new Date()),
         updatedAt: new Date(),
       })
       .where(and(eq(agents.id, run.agentId), notInArray(agents.status, ["paused", "terminated", "deleted"])));
@@ -6667,6 +6714,7 @@ export function recoveryService(
       noLivePathOwnerUnavailable: 0,
       executionHoldSurfaced: 0,
       staleReplayHoldsCleared: 0,
+      externalPullOwnerLiveHoldsCleared: 0,
       issueIds: [] as string[],
     };
 
@@ -7064,6 +7112,10 @@ export function recoveryService(
       // first passes the normal live-path guards.
       const externalPullExemption = await evaluateExternalPullRecoveryExemption(issue, agentId, now);
       if (externalPullExemption.kind === "exempt") {
+        // A hold filed while the owner was silent clears once it checks in.
+        if (externalPullExemption.reason === "owner_live" && (await resolveExternalPullOwnerLiveHold(issue))) {
+          result.externalPullOwnerLiveHoldsCleared += 1;
+        }
         result.skipped += 1;
         return;
       }
@@ -13635,6 +13687,7 @@ export function recoveryService(
     scanSilentActiveRuns,
     scanTerminableSilentActiveRuns,
     reconcileStrandedAssignedIssues,
+    resolveExternalPullOwnerLiveHolds,
     reconcileLegacyContinuation,
     escalateExhaustedRunLivenessContinuation,
     legacyRepairDispatchBlock,

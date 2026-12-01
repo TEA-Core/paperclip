@@ -33,6 +33,7 @@ const agent = {
   runtimeConfig: {},
   chainOfCommand: [],
   access: { canAssignTasks: true, taskAssignSource: "explicit_grant", membership: null, grants: [] },
+  updatedAt: "2026-02-01T00:00:00.000Z",
 };
 
 const failedRun = {
@@ -239,7 +240,7 @@ describe("AgentDetail canonical agent redirect", () => {
     queryClient.setQueryData([...queryKeys.agents.detail(agent.urlKey), "company-1"], {
       ...agent,
       name: newerName,
-    });
+    }, { updatedAt: 1 });
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -262,7 +263,41 @@ describe("AgentDetail canonical agent redirect", () => {
     expect(queryClient.getQueryData<typeof agent>([...queryKeys.agents.detail(agent.urlKey), "company-1"])?.name).toBe(
       newerName,
     );
+    expect(queryClient.getQueryState([...queryKeys.agents.detail(agent.urlKey), "company-1"])?.dataUpdatedAt).toBe(1);
     expect(container.textContent).toContain(newerName);
     expect(container.textContent).not.toContain(agent.name);
+  });
+
+  it("refreshes an older canonical cache entry with the newer UUID lookup", async () => {
+    const staleName = "Stale name from an earlier session";
+    queryClient.setQueryData([...queryKeys.agents.detail(agent.urlKey), "company-1"], {
+      ...agent,
+      name: staleName,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <MemoryRouter initialEntries={[`/ACME/agents/${AGENT_ID}/runs/${RUN_ID}`]} useTransitions={false}>
+              <LocationProbe />
+              <Routes>
+                <Route path="/:companyPrefix/agents/:agentId/runs/:runId" element={<AgentDetail />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe(
+      `/ACME/agents/codexcoder/runs/${RUN_ID}`,
+    );
+    expect(queryClient.getQueryData<typeof agent>([...queryKeys.agents.detail(agent.urlKey), "company-1"])?.name).toBe(
+      agent.name,
+    );
+    expect(container.textContent).toContain(agent.name);
+    expect(container.textContent).not.toContain(staleName);
   });
 });

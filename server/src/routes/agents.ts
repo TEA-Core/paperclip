@@ -1,4 +1,4 @@
-import { aiRoutingHarness } from "@paperclipai/shared";
+import { aiRoutingHarness, isAgentStatusInvokable } from "@paperclipai/shared";
 import { agentIdentityService } from "../services/agent-identity.js";
 import { aiConnectionRouterService, poolMemberRuntimeConfig } from "../services/ai-connection-router.js";
 import { connectionIntentService } from "../services/connection-intents.js";
@@ -252,6 +252,7 @@ import { buildOnboardingFirstAgentInstructionsBundle } from "../services/onboard
 import { getTelemetryClient } from "../telemetry.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS } from "../services/recovery/external-pull-exemption.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { readObject } from "../lib/objects.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
@@ -4352,6 +4353,95 @@ export function agentRoutes(
       return;
     }
     res.json(await buildAgentDetail(agent));
+  });
+
+  // Liveness signal for an `external_pull` agent. Paperclip never invokes such
+  // an agent, so this call is the only evidence that it is working. It stamps
+  // the caller's own `lastHeartbeatAt`; recovery treats an invokable owner that
+  // checked in within EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS as a live path for its
+  // cards, and the call resolves the owner-unavailable holds that liveness now
+  // exempts. An activity row is written only when the owner becomes live (it
+  // was stale or never checked in) or holds were resolved; a routine refresh
+  // while already live writes none.
+  router.post("/agents/me/check-in", async (req, res) => {
+    if (req.actor.type !== "agent" || !req.actor.agentId) {
+      res.status(401).json({ error: "Agent authentication required" });
+      return;
+    }
+    if (req.actor.keyScope && req.actor.keyScope.kind !== "standard") {
+      res.status(403).json({ error: "This API key scope cannot check in" });
+      return;
+    }
+    const [agent] = await db
+      .select({
+        id: agentsTable.id,
+        companyId: agentsTable.companyId,
+        status: agentsTable.status,
+        runtimeConfig: agentsTable.runtimeConfig,
+      })
+      .from(agentsTable)
+      .where(eq(agentsTable.id, req.actor.agentId));
+    if (!agent || agent.status === "deleted") {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    if (parseAgentWorkDelivery(agent) !== "external_pull") {
+      res.status(409).json({ error: "Only an external_pull agent can check in" });
+      return;
+    }
+    await heartbeat.trackExternalPullFirstHeartbeat(agent.id);
+    const checkedInAt = new Date();
+    const staleBefore = new Date(checkedInAt.getTime() - EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS);
+    const [wasStale] = await db
+      .update(agentsTable)
+      .set({ lastHeartbeatAt: checkedInAt })
+      .where(
+        and(
+          eq(agentsTable.id, agent.id),
+          sql`(${agentsTable.lastHeartbeatAt} is null or ${agentsTable.lastHeartbeatAt} <= ${staleBefore.toISOString()}::timestamptz)`,
+        ),
+      )
+      .returning({ id: agentsTable.id });
+    if (!wasStale) {
+      await db
+        .update(agentsTable)
+        .set({ lastHeartbeatAt: checkedInAt })
+        .where(eq(agentsTable.id, agent.id));
+    }
+    // A paused, terminated or pending-approval agent is recorded but not live.
+    const live = isAgentStatusInvokable(agent.status);
+    const becameLive = live && Boolean(wasStale);
+    const recoveryHoldsResolved = live
+      ? await recovery.resolveExternalPullOwnerLiveHolds(agent.companyId, agent.id, checkedInAt)
+      : 0;
+    if (becameLive || recoveryHoldsResolved > 0) {
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId: agent.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        boardApiKeyId: actor.boardApiKeyId,
+        action: "agent.external_pull_checked_in",
+        entityType: "agent",
+        entityId: agent.id,
+        details: {
+          becameLive,
+          recoveryHoldsResolved,
+          liveWindowMs: EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS,
+        },
+      });
+    }
+    res.json({
+      agentId: agent.id,
+      status: agent.status,
+      live,
+      checkedInAt: checkedInAt.toISOString(),
+      liveWindowMs: EXTERNAL_PULL_OWNER_LIVE_WINDOW_MS,
+      recoveryHoldsResolved,
+    });
   });
 
   router.get("/agents/me/inbox-lite", async (req, res) => {

@@ -1115,11 +1115,57 @@ function legacyProbeUnverifiedRefusal(
   };
 }
 
+/**
+ * SUP-25791: the merged-PR route's refusal when the card's PR links could not be
+ * read. A merged PR naming the card from a branch that does not name it counts
+ * only through those links, so the close is refused rather than allowed without
+ * the card's own branch.
+ */
+function cardLinksUnreadableRefusal(
+  db: Db,
+  issue: { id: string; companyId: string; identifier: string | null },
+  identifier: string,
+  at: { aheadBy: number | null; branch: string; defaultRef: string; owner: string; repo: string; skipReason: string | null },
+): DoneTransitionGuardResult {
+  const token = "merged_pr_probe_failed:card_links";
+  void writeAuditLog(db, issue, "issue.done_transition_guard_skipped", {
+    reason: token,
+    skipReason: appendSkipReason(at.skipReason, token),
+    branch: at.branch,
+    defaultRef: at.defaultRef,
+    owner: at.owner,
+    repo: at.repo,
+    aheadBy: at.aheadBy,
+  });
+  return {
+    ...at,
+    allowed: false,
+    reason:
+      `A merged PR references ${identifier} from a branch that does not name it, and the card's PR links could not be read, ` +
+      `so the merged-PR probe for ${identifier} could not be measured. The transition is refused rather than allowed on an unmeasured signal. ` +
+      "Retry the close once the card's links can be read.",
+    mechanism: "delivery",
+    skipped: false,
+    skipReason: appendSkipReason(at.skipReason, token),
+  };
+}
+
 /** How a merged PR naming the card is attributed to it (SUP-25777). */
 type MergedPrAttribution = {
   pullRequestNumber: number;
   via: "own_branch" | "linked";
 };
+
+/**
+ * The merged-PR probe result. `cardLinksUnreadable` marks a probe left
+ * unmeasured because the card's PR links could not be read (SUP-25791): a
+ * merged PR from a branch that does not name the card then cannot be
+ * attributed either way, and the merged-PR route refuses rather than failing
+ * open as it does for a GitHub probe that could not answer.
+ */
+type AttributedMergedPrProbe =
+  | { count: 0 | 1; pr: MergedPrAttribution | null; cardLinksUnreadable?: undefined }
+  | { count: null; pr: null; cardLinksUnreadable: true };
 
 function mergedPrAttributionNote(
   repository: { owner: string; repo: string },
@@ -1152,9 +1198,10 @@ function mergedPrAttributionNote(
  * no longer the default branch) did not land and never counts.
  *
  * Returns null when the probe could not be measured (non-OK response, malformed
- * body, transport failure, a hit whose live default branch cannot be read, or a
- * hit whose card links cannot be read) so no PR is counted on an unmeasured
- * signal; callers decide how to fail.
+ * body, transport failure, or a hit whose live default branch cannot be read) so
+ * no PR is counted on an unmeasured signal; callers decide how to fail. A hit
+ * whose card links cannot be read is skipped, and the `cardLinksUnreadable`
+ * result is returned only when no other hit is attributed to the card.
  */
 async function githubAttributedMergedPrForIdentifier(
   hostname: string,
@@ -1164,8 +1211,8 @@ async function githubAttributedMergedPrForIdentifier(
   token: string,
   expectedHead: string | null | undefined,
   liveDefaultBranch: () => Promise<string | null>,
-  cardLinkedPrs: () => Promise<Set<string> | null>,
-): Promise<{ count: 0 | 1; pr: MergedPrAttribution | null } | null> {
+  cardLinkedPrs: (forgeHost: string) => Promise<Set<string> | null>,
+): Promise<AttributedMergedPrProbe | null> {
   if (expectedHead !== undefined && !expectedHead) return null;
   const apiBase = gitHubApiBase(hostname);
   const headers: Record<string, string> = {
@@ -1176,6 +1223,7 @@ async function githubAttributedMergedPrForIdentifier(
   };
   const signal = AbortSignal.timeout(GITHUB_BASE_COMPARE_TIMEOUT_MS);
   const checkedPrNumbers = new Set<number>();
+  let cardLinksUnreadable = false;
   try {
     for (const term of issueIdentifierSearchTerms(identifier)) {
       const query = `repo:${owner}/${repo} is:pr is:merged in:title,body ${term}`;
@@ -1202,8 +1250,11 @@ async function githubAttributedMergedPrForIdentifier(
         const prNumber = item!.number as number;
         let via: MergedPrAttribution["via"] = "own_branch";
         if (typeof pr.head?.ref !== "string" || !textReferencesIssueIdentifier(pr.head.ref, identifier, "branch")) {
-          const links = await cardLinkedPrs();
-          if (links === null) return null;
+          const links = await cardLinkedPrs(hostname);
+          if (links === null) {
+            cardLinksUnreadable = true;
+            continue;
+          }
           if (!links.has(pullRequestKey(owner, repo, prNumber))) continue;
           via = "linked";
         }
@@ -1216,7 +1267,7 @@ async function githubAttributedMergedPrForIdentifier(
         if (ahead === 0) return { count: 1, pr: { pullRequestNumber: prNumber, via } };
       }
     }
-    return { count: 0, pr: null };
+    return cardLinksUnreadable ? { count: null, pr: null, cardLinksUnreadable: true } : { count: 0, pr: null };
   } catch {
     return null;
   }
@@ -2301,24 +2352,36 @@ const WORK_PRODUCT_EXTERNAL_ID_PR = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9
 const WORK_PRODUCT_URL_PR = /^https?:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)\/*$/i;
 const WORK_PRODUCT_REPOSITORY = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 
+type WorkProductLinkRow = {
+  provider: string;
+  status: string;
+  externalId: string | null;
+  url: string | null;
+  metadata: Record<string, unknown> | null;
+};
+
 /**
  * SUP-25777: one read per guard evaluation of the pull requests explicitly linked
  * to the card, as `pullRequestKey` values: its PR mention links and its
  * delivering PR work products (any status but closed, failed or archived), by
  * external id, URL, or repository and PR number. The reader yields null when the
  * work-product read fails.
+ *
+ * SUP-25791: a work product links a PR on the repository's forge host only. A
+ * work product from another provider, or whose URL points at another host (or
+ * cannot be parsed), links nothing, whatever its external id or repository
+ * metadata says.
  */
 function cardLinkedPullRequestReader(
   db: Db,
   issue: { id: string; companyId: string },
   mentionLinkedPrs: readonly LinkedPullRequest[],
-): () => Promise<Set<string> | null> {
-  let read: Promise<Set<string> | null> | undefined;
-  return () => (read ??= (async () => {
-    const keys = new Set(mentionLinkedPrs.map((pr) => pullRequestKey(pr.owner, pr.repo, pr.number)));
+): (forgeHost: string) => Promise<Set<string> | null> {
+  const readRows = async (): Promise<WorkProductLinkRow[] | null> => {
     try {
-      const rows = await db
+      return await db
         .select({
+          provider: issueWorkProducts.provider,
           status: issueWorkProducts.status,
           externalId: issueWorkProducts.externalId,
           url: issueWorkProducts.url,
@@ -2332,23 +2395,46 @@ function cardLinkedPullRequestReader(
             eq(issueWorkProducts.type, "pull_request"),
           ),
         );
-      for (const row of rows) {
-        if (NON_DELIVERING_WORK_PRODUCT_STATUSES.has(row.status)) continue;
-        const metadata = row.metadata ?? {};
-        const repository = typeof metadata.repository === "string" ? WORK_PRODUCT_REPOSITORY.exec(metadata.repository) : null;
-        const prNumber = metadata.prNumber;
-        if (repository && typeof prNumber === "number" && Number.isSafeInteger(prNumber) && prNumber > 0) {
-          keys.add(pullRequestKey(repository[1]!, repository[2]!, prNumber));
-        }
-        for (const match of [WORK_PRODUCT_EXTERNAL_ID_PR.exec(row.externalId ?? ""), WORK_PRODUCT_URL_PR.exec(row.url ?? "")]) {
-          if (match) keys.add(pullRequestKey(match[1]!, match[2]!, Number(match[3])));
-        }
-      }
-      return keys;
     } catch {
       return null;
     }
-  })());
+  };
+  let read: Promise<WorkProductLinkRow[] | null> | undefined;
+  return async (forgeHost) => {
+    const rows = await (read ??= readRows());
+    if (rows === null) return null;
+    const host = forgeHostKey(forgeHost);
+    const keys = new Set(mentionLinkedPrs.map((pr) => pullRequestKey(pr.owner, pr.repo, pr.number)));
+    for (const row of rows) {
+      if (NON_DELIVERING_WORK_PRODUCT_STATUSES.has(row.status)) continue;
+      if (row.provider.toLowerCase() !== "github") continue;
+      if (row.url && workProductUrlHost(row.url) !== host) continue;
+      const metadata = row.metadata ?? {};
+      const repository = typeof metadata.repository === "string" ? WORK_PRODUCT_REPOSITORY.exec(metadata.repository) : null;
+      const prNumber = metadata.prNumber;
+      if (repository && typeof prNumber === "number" && Number.isSafeInteger(prNumber) && prNumber > 0) {
+        keys.add(pullRequestKey(repository[1]!, repository[2]!, prNumber));
+      }
+      for (const match of [WORK_PRODUCT_EXTERNAL_ID_PR.exec(row.externalId ?? ""), WORK_PRODUCT_URL_PR.exec(row.url ?? "")]) {
+        if (match) keys.add(pullRequestKey(match[1]!, match[2]!, Number(match[3])));
+      }
+    }
+    return keys;
+  };
+}
+
+/** A forge host as WHATWG URL parsing lowercases it, with www.github.com as github.com. */
+function forgeHostKey(host: string): string {
+  return host === "www.github.com" ? "github.com" : host;
+}
+
+/** The forge host key of a work product's URL, or null when the URL cannot be parsed. */
+function workProductUrlHost(url: string): string | null {
+  try {
+    return forgeHostKey(new URL(url).hostname);
+  } catch {
+    return null;
+  }
 }
 
 async function proveLandingDelegated(
@@ -7926,7 +8012,8 @@ async function evaluateDoneTransitionGuardCore(
         // evidence of landing — fail open on it. A null attribution or
         // merged-PR result (git or GitHub ran and could not answer) still fails open
         // (SUP-13199); an unverified attribution fails closed, but only after the
-        // merged-PR check finds no such PR (SUP-23163).
+        // merged-PR check finds no such PR (SUP-23163). Unreadable card links
+        // fail closed too (SUP-25791).
         const deliveryHead = landingDebtOwed && issue.identifier ? await carrierDeliveryHead(ctx, parsed, token) : undefined;
         const mergedPr = issue.identifier
           ? await githubAttributedMergedPrForIdentifier(
@@ -7959,6 +8046,20 @@ async function evaluateDoneTransitionGuardCore(
         // decision-carrying transition keeps its exemption.
         if (attributionUnverified && !decisionCarried) {
           return legacyProbeUnverifiedRefusal(db, issue, "attribution", attributionUnverified, {
+            aheadBy: null,
+            branch,
+            defaultRef: ctx.defaultRef,
+            owner: parsed.owner,
+            repo: parsed.repo,
+            skipReason: prSkipReason,
+          });
+        }
+        // SUP-25791: a merged PR from a branch that does not name the card counts
+        // only through the card's links, so unreadable links refuse instead of
+        // closing without the card's own branch. A decision-carrying transition
+        // keeps its exemption.
+        if (mergedPr?.cardLinksUnreadable && !decisionCarried) {
+          return cardLinksUnreadableRefusal(db, issue, issue.identifier!, {
             aheadBy: null,
             branch,
             defaultRef: ctx.defaultRef,
@@ -8211,6 +8312,19 @@ async function evaluateDoneTransitionGuardCore(
     // attribution would have failed open.
     if (attributionUnverified && linkedMergedPr === null) {
       return legacyProbeUnverifiedRefusal(db, issue, "attribution", attributionUnverified, {
+        aheadBy,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        skipReason: appendSkipReason(prSkipReason, foreignToken),
+      });
+    }
+
+    // SUP-25791: with no live delivery proof, unreadable card links refuse
+    // instead of failing open as an unmeasured merged-PR probe.
+    if (mergedPr?.cardLinksUnreadable && linkedMergedPr === null) {
+      return cardLinksUnreadableRefusal(db, issue, identifier, {
         aheadBy,
         branch,
         defaultRef: ctx.defaultRef,
