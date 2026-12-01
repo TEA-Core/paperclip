@@ -1180,6 +1180,22 @@ export function isDescriptorOnlyStagePark(input: {
   return state != null && state.status === "pending" && Boolean(state.currentStageId);
 }
 
+// fork-specific — a card its own assignee agent deliberately parked: usable
+// unblockDescriptor whose explicit `{ agentId }` owner is the card's current
+// assignee. The firstmate_external facade parks cards this way (blocked, zero
+// blockers, descriptor naming itself); a zero-blocker heal would wake the same
+// agent seconds later and re-dispatch it into the park. Owner is matched on the
+// explicit agent owner field only: a user, "board", or another agent still heals.
+export function isSelfOwnedDescriptorPark(input: {
+  assigneeAgentId: string | null | undefined;
+  unblockDescriptor: IssueUnblockDescriptor | null | undefined;
+}): boolean {
+  const { assigneeAgentId, unblockDescriptor } = input;
+  if (!assigneeAgentId || !hasUsableUnblockDescriptor(unblockDescriptor)) return false;
+  const owner = unblockDescriptor!.owner;
+  return typeof owner === "object" && owner !== null && "agentId" in owner && owner.agentId === assigneeAgentId;
+}
+
 // ---------------------------------------------------------------------------
 // SUP-17884 — the orphan / stranded sweep may only hand a card to an agent that
 // can actually START a run. Configuration-invokability (`isAgentInvokable`)
@@ -8742,6 +8758,14 @@ export function recoveryService(
         // the zero-blocker heal: a stage-parked card whose real blockers have
         // all resolved still takes the normal blockers-resolved wake.
         if (zeroBlockerHeal && isDescriptorOnlyStagePark(candidate)) {
+          result.livePathSkipped += 1;
+          continue;
+        }
+
+        // fork-specific: a self-owned descriptor park (usable descriptor naming
+        // the card's own assignee agent, zero blockers) is a deliberate park by
+        // that agent; do not wake it back into the park. Zero-blocker heal only.
+        if (zeroBlockerHeal && isSelfOwnedDescriptorPark(candidate)) {
           result.livePathSkipped += 1;
           continue;
         }
