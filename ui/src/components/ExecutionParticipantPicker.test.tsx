@@ -53,7 +53,8 @@ describe("ExecutionParticipantPicker", () => {
     expect(remove).toBeTruthy();
     act(() => remove!.click());
     expect(onUpdate).toHaveBeenCalledWith({ executionPolicy: {
-      mode: "normal", commentRequired: true, stages: [],
+      // Fork: an empty stages array is omitted from the write payload (SUP-13634).
+      mode: "normal", commentRequired: true,
       authorizationPolicy: policy.authorizationPolicy, maxReviewRounds: 4,
     } });
     expect(policy.stages[0].participants).toHaveLength(1);

@@ -50,6 +50,8 @@ function databaseWithResults(...results: unknown[][]) {
     const query = {
       from: () => query,
       where: () => query,
+      // Fork: the agent-home fallback looks up a released silent author (limit 1).
+      limit: async () => rows,
       orderBy: async () => rows,
       then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
     };
@@ -129,7 +131,8 @@ describe("heartbeat workspace module", () => {
     expect(fallback).toMatchObject({ cwd: resolveDefaultAgentWorkspaceDir(agent().id), source: "agent_home", workspaceId: null });
     expect(fallback.warnings).toEqual([expect.stringContaining("is not available")]);
     expect((await fs.stat(fallback.cwd)).isDirectory()).toBe(true);
-    expect(database.select).not.toHaveBeenCalled();
+    // Fork: the agent-home fallback makes one released-silent-author lookup.
+    expect(database.select).toHaveBeenCalledTimes(1);
   });
 
   it("shares one in-flight checkout across legacy and direct module callers", async () => {

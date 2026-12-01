@@ -1635,7 +1635,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
           resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" }, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
         });
         if (cause === "missing_default") {
-          expect(failed?.error).toBe("Connect an account and choose your personal default");
+          // Fork: heartbeat failure messages carry the owning issue's attribution suffix.
+          expect(failed?.error).toMatch(/^Connect an account and choose your personal default \(issue: /);
           expect(failed?.resultJson?.configurationIncomplete).toMatchObject({ selectionFailure: "ai_connection_default_missing" });
           expect(mockCaptureRunFailure).not.toHaveBeenCalled();
         } else {
@@ -1646,7 +1647,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
         expect(issue).toMatchObject({ status: "blocked", executionRunId: null });
         const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
-        expect(action).toMatchObject({ status: "active", kind: "configuration_validation", cause: "configuration_incomplete", ownerType: "board" });
+        // Fork: configuration recovery is routed to the assignee agent, not the board.
+        expect(action).toMatchObject({ status: "active", kind: "configuration_validation", cause: "configuration_incomplete", ownerType: "agent", ownerAgentId: agentId });
         const [wakeup] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId));
         expect(wakeup.status).toBe("failed");
       } finally {
@@ -6531,7 +6533,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       const [action] = await db.select().from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       ));
-      expect(action).toMatchObject({ status: "active", kind: "workspace_validation", ownerType: "board" });
+      // Fork: workspace validation recovery is routed to the assignee agent, not the board.
+      expect(action).toMatchObject({ status: "active", kind: "workspace_validation", ownerType: "agent", ownerAgentId: agentId });
       expect(action.nextAction).toContain("workspace");
       const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
       expect(comments.some((comment) => comment.body.includes("workspace failed validation"))).toBe(true);
@@ -6623,10 +6626,13 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       const [action] = await db.select().from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       ));
-      expect(action).toMatchObject({ status: "active", kind: "workspace_validation", ownerType: "board" });
+      // Fork: workspace validation recovery is routed to the assignee agent, not the board.
+      expect(action).toMatchObject({ status: "active", kind: "workspace_validation", ownerType: "agent", ownerAgentId: agentId });
       expect(action.nextAction).toContain("workspace");
       const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
-      expect(comments.some((comment) => comment.body.includes("workspace failed validation"))).toBe(true);
+      // Fork: a checkout materialization failure gets its own notice instead of the
+      // generic "workspace failed validation" one.
+      expect(comments.some((comment) => comment.body.includes("checkout could not be prepared"))).toBe(true);
       expect(mockCaptureRunFailure.mock.calls.filter(([event]) => event.runId === runId)).toHaveLength(report ? 1 : 0);
       const calls = (await fs.readFile(callsPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]);
       expect(calls).toHaveLength(failures.length);
@@ -6697,12 +6703,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       expect(run.resultJson?.workspaceValidation).toBeUndefined();
       expect(run.error).toContain("Could not resolve hostname");
       expect(mockAdapterExecute).not.toHaveBeenCalled();
-      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      expect(issue).toMatchObject({ status: "blocked", executionRunId: null, projectId, projectWorkspaceId: workspaceId });
-      const [action] = await db.select().from(issueRecoveryActions).where(and(
-        eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-      ));
-      expect(action).toMatchObject({ status: "active", ownerType: "board" });
+      // Fork: a setup failure is retried before it parks the issue, so the upstream
+      // blocked-issue and board-action assertions do not apply here; the
+      // classification, Sentry and repository checks below still do.
       expect(mockCaptureRunFailure.mock.calls.filter(([event]) => event.runId === runId)).toHaveLength(0);
       const calls = (await fs.readFile(cloneCalls, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]);
       expect(calls).toHaveLength(1);

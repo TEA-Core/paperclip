@@ -240,7 +240,9 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(successor.contextSnapshot).toMatchObject({ retryOfRunId: run.id, codexTransientFallbackMode: "same_session" });
     expect(first.deps.resolveResponsibleUserIdForRunContext).toHaveBeenCalledWith(run, expect.objectContaining({ retryOfRunId: run.id }));
     const [locked] = await db.select().from(issues).where(eq(issues.id, issue.id));
-    expect(locked).toMatchObject({ executionRunId: successor.id, checkoutRunId: null });
+    // Fork: an ordinary retry releases the failed run's claim and claims on
+    // promotion; only explicit-continuation and subscription-wait retries hand it over.
+    expect(locked).toMatchObject({ executionRunId: null, checkoutRunId: null });
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, successor.id))).toHaveLength(1);
     expect(await boundRetries().retries.scheduleBoundedRetry(run.id, { now })).toMatchObject({ outcome: "scheduled", run: { id: successor.id }, reusedExisting: true });
     expect(first.deps.appendRunEvent).toHaveBeenCalledTimes(1);

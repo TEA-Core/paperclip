@@ -2975,7 +2975,8 @@ describe("IssueProperties", () => {
     await act(async () => { clearButton!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
 
     expect(onUpdate).toHaveBeenCalledWith({ executionPolicy: {
-      mode: "normal", commentRequired: true, stages: [],
+      // Fork: an empty stages array is omitted from the write payload (SUP-13634).
+      mode: "normal", commentRequired: true,
       ...(withAuthorization ? { authorizationPolicy: before.authorizationPolicy } : {}), maxReviewRounds: 4,
     } });
     expect(executionPolicy).toEqual(before);
@@ -3029,6 +3030,13 @@ describe("IssueProperties", () => {
       clearedAt: null,
       clearReason: null,
     };
+    // The policy keeps only policy fields: the fork's execution-policy schema is
+    // strict, and upstream's editor now refuses a policy that does not parse.
+    const basePolicyMonitor = {
+      nextCheckAt: baseMonitorState.nextCheckAt,
+      notes: baseMonitorState.notes,
+      scheduledBy: baseMonitorState.scheduledBy,
+    };
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const root = createRoot(container);
     const monitorRowText = () => container.querySelector('[data-testid="monitor-row-trigger"]')?.textContent;
@@ -3043,7 +3051,7 @@ describe("IssueProperties", () => {
     };
 
     renderMonitor(createIssue({
-      executionPolicy: createExecutionPolicy({ monitor: { ...baseMonitorState, serviceName: "vercel-deploy" } }),
+      executionPolicy: createExecutionPolicy({ monitor: { ...basePolicyMonitor, serviceName: "vercel-deploy" } }),
       executionState: createExecutionState({ monitor: baseMonitorState }),
       monitorAttemptCount: 1,
     }));
@@ -3056,7 +3064,7 @@ describe("IssueProperties", () => {
     expect(monitorRowText()).toContain("Today, 4:08 PM · Attempt 1");
 
     renderMonitor(createIssue({
-      executionPolicy: createExecutionPolicy({ monitor: { ...baseMonitorState, nextCheckAt: at(252) } }),
+      executionPolicy: createExecutionPolicy({ monitor: { ...basePolicyMonitor, nextCheckAt: at(252) } }),
       executionState: createExecutionState({ monitor: { ...baseMonitorState, nextCheckAt: at(132) } }),
       monitorNextCheckAt: new Date(at(192)),
     }));
@@ -3065,7 +3073,7 @@ describe("IssueProperties", () => {
     expect(monitorRowText()).toContain("Today, 4:08 PM");
 
     renderMonitor(createIssue({
-      executionPolicy: createExecutionPolicy({ monitor: { ...baseMonitorState, serviceName: "vercel-deploy" } }),
+      executionPolicy: createExecutionPolicy({ monitor: { ...basePolicyMonitor, serviceName: "vercel-deploy" } }),
       executionState: createExecutionState({ monitor: { ...baseMonitorState, attemptCount: 3 } }),
       monitorAttemptCount: 3,
     }));
@@ -3073,7 +3081,7 @@ describe("IssueProperties", () => {
     expect(monitorRowText()).toContain("Attempt 3");
 
     renderMonitor(createIssue({
-      executionPolicy: createExecutionPolicy({ monitor: { ...baseMonitorState, nextCheckAt: at(0) } }),
+      executionPolicy: createExecutionPolicy({ monitor: { ...basePolicyMonitor, nextCheckAt: at(0) } }),
       executionState: createExecutionState({ monitor: { ...baseMonitorState, nextCheckAt: at(0) } }),
     }));
     await flush();
@@ -3081,7 +3089,7 @@ describe("IssueProperties", () => {
     expect(monitorRowText()).toContain("checking momentarily…");
 
     renderMonitor(createIssue({
-      executionPolicy: createExecutionPolicy({ monitor: { ...baseMonitorState, nextCheckAt: at(-18) } }),
+      executionPolicy: createExecutionPolicy({ monitor: { ...basePolicyMonitor, nextCheckAt: at(-18) } }),
       executionState: createExecutionState({ monitor: { ...baseMonitorState, nextCheckAt: at(-18) } }),
     }));
     await flush();
