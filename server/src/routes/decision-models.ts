@@ -23,7 +23,8 @@ export function decisionModelRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId); assertBoard(req);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden("Manage connections permission is required");
-    res.json(await service.configure(companyId, getActorInfo(req).actorId, req.body));
+    const actor = getActorInfo(req);
+    res.json(await service.configure(companyId, actor.actorId, req.body, actor.boardApiKeyId));
   });
   router.get("/companies/:companyId/decision-model/availability", async (req, res) => {
     const companyId = req.params.companyId as string;

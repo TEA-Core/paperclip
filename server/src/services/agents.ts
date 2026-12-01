@@ -141,6 +141,8 @@ interface UpdateAgentOptions {
 
 interface CreateAgentOptions {
   createdByUserId?: string | null;
+  /** Board API key of the creating board user, for the primary-agent audit row. */
+  createdByBoardApiKeyId?: string | null;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
   allowBuiltInAgentMetadata?: boolean;
   claudeLogin?: ClaudeLoginContext;
@@ -1013,7 +1015,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         }
         await syncAgentSecretBindings(created, txDb);
         if (options?.createdByUserId && !readBuiltInAgentMarker(created.metadata)) {
-          await initializePrimaryAgent(txDb, companyId, options.createdByUserId, created.id);
+          await initializePrimaryAgent(txDb, companyId, options.createdByUserId, created.id, options.createdByBoardApiKeyId ?? null);
         }
         if (created.status !== "pending_approval" && created.status !== "terminated") {
           await recordResourceCreationEvent(txDb, companyId, "agent", created.id);

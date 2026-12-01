@@ -11,13 +11,16 @@ import { externalOperationDigest, type DotBindingSnapshot, type ExternalProvider
 import { McpOAuthError, type McpPrincipal } from "./public-mcp/oauth.js";
 import type { PublicMcpToolExtension } from "./public-mcp/dot-runner.js";
 import { boardAuthService } from "./board-auth.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import { authorizationService } from "./authorization.js";
 import { agentService } from "./agents.js";
 import { issueService } from "./issues.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 
+// Dot operator writes come only from session or cloud-tenant routes (routes/dot-runner.ts
+// `companyScope(req, true)`) or an MCP OAuth principal, so a board API key cannot author them.
+const NO_BOARD_API_KEY = null;
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const fail = (message: string) => new McpOAuthError("access_denied", message, 409);
 const instances = new WeakMap<Db, ReturnType<typeof createBroker>>();
@@ -128,7 +131,7 @@ function createBroker(db: Db) {
           if (!replaced) throw fail("Dot connected while this prompt was being replaced. Refresh the connection.");
         } else if (input.replaceBindingId) throw fail("This invitation changed. Refresh before creating a new prompt.");
         const [created] = await tx.insert(bindings).values({ companyId: input.companyId, agentId: input.agentId, operatorId: input.operatorId, dotUrl: input.dotUrl, pairingCodeHash: hash(code), pairingExpiresAt: new Date(Date.now() + 15 * 60_000) }).returning();
-        await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.operatorId,
+        await logActivityInTransaction(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.operatorId, boardApiKeyId: NO_BOARD_API_KEY,
           action: "dot.pairing_created", entityType: "agent", entityId: input.agentId, details: { bindingId: created!.id } });
         return created!;
       });
@@ -148,7 +151,7 @@ function createBroker(db: Db) {
         await tx.update(mcpOauthGrants).set({ agentId: b.agentId }).where(eq(mcpOauthGrants.id, grant.id));
         await agentService(tx as unknown as Db).update(agent.id, { adapterConfig: { ...agent.adapterConfig, dotBindingId: b.id } },
           { recordRevision: { createdByUserId: b.operatorId, source: "dot-pairing" } });
-        await logActivity(tx as unknown as Db, { companyId: b.companyId, actorType: "user", actorId: b.operatorId,
+        await logActivityInTransaction(tx as unknown as Db, { companyId: b.companyId, actorType: "user", actorId: b.operatorId, boardApiKeyId: NO_BOARD_API_KEY,
           action: "dot.paired", entityType: "agent", entityId: b.agentId, details: { bindingId: b.id, generation: b.generation } });
         return { companyId: b.companyId, bindingId: b.id, bindingGeneration: b.generation, agentId: b.agentId,
           event: "paperclip.dot.mailbox_updated", accounting: { usage: null, cost: null },
@@ -294,7 +297,7 @@ function createBroker(db: Db) {
           status: "todo", assigneeAgentId: b.agentId, responsibleUserId: b.operatorId, trustExplicitResponsibleUserId: true,
           createdByAgentId: b.agentId, originKind: "manual", originId, originFingerprint: fingerprint,
         });
-        await logActivity(tx as unknown as Db, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
+        await logActivityInTransaction(tx as unknown as Db, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
           action: "dot.intake_created", entityType: "issue", entityId: issue.id, details: { bindingId: b.id, requestId } });
         return issue;
       });
@@ -372,7 +375,7 @@ function createBroker(db: Db) {
         if (acknowledged) return acknowledged.outcome;
         const outcome = { status: "acknowledged", externalStopConfirmed: false, message: "Acknowledgement records that Dot saw the authority fence; it does not confirm a global external stop." };
         await tx.insert(operations).values({ companyId: a.companyId, assignmentId: a.id, requestId, digest, command, status: "completed", outcome });
-        await logActivity(tx as unknown as Db, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
+        await logActivityInTransaction(tx as unknown as Db, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
           action: "dot.authority_fence_acknowledged", entityType: "agent", entityId: b.agentId, details: { assignmentId, externalStopConfirmed: false } });
         return outcome;
       });
@@ -402,7 +405,7 @@ function createBroker(db: Db) {
         await tx.update(bindings).set({ challengeHash: hash(nonce), challengeExpiresAt: new Date(Date.now() + 10 * 60_000), updatedAt: new Date() }).where(eq(bindings.id, b.id));
         await tx.insert(mailbox).values({ companyId, bindingId: b.id, bindingGeneration: b.generation,
           kind: "readiness_challenge", sourceEventId: "challenge_" + randomUUID(), references: { challenge: nonce } });
-        await logActivity(tx as unknown as Db, { companyId, actorType: "user", actorId: b.operatorId,
+        await logActivityInTransaction(tx as unknown as Db, { companyId, actorType: "user", actorId: b.operatorId, boardApiKeyId: NO_BOARD_API_KEY,
           action: "dot.event_test_requested", entityType: "agent", entityId: agentId, details: { bindingId: b.id } });
       });
       if (available === false) return { status: "unavailable" };
@@ -433,7 +436,7 @@ function createBroker(db: Db) {
             { recordRevision: { createdByUserId: operatorId, source: "dot-revoke" } });
         }
         await tx.update(assignments).set({ status: "fenced" }).where(and(eq(assignments.bindingId, b.id), inArray(assignments.status, ["offered", "accepted"])));
-        await logActivity(tx as unknown as Db, { companyId, actorType: "user", actorId: operatorId,
+        await logActivityInTransaction(tx as unknown as Db, { companyId, actorType: "user", actorId: operatorId, boardApiKeyId: NO_BOARD_API_KEY,
           action: "dot.binding_revoked", entityType: "agent", entityId: agentId, details: { bindingId: b.id, externalStopConfirmed: false } });
         return active;
       });

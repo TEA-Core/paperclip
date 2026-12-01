@@ -5,9 +5,13 @@ import { approvalService } from "./approvals.js";
 import { accessService } from "./access.js";
 import { agentInstructionsService } from "./agent-instructions.js";
 import { loadDefaultAgentInstructionsBundle } from "./default-agent-instructions.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { notFound, unprocessable } from "../errors.js";
+
+// Dot invitations are created only through the session or cloud-tenant operator route
+// (routes/dot-runner.ts `companyScope(req, true)`), so a board API key cannot author them.
+const NO_BOARD_API_KEY = null;
 
 /** One unfinished invitation per operator/company. Only non-secret references are persisted. */
 export function dotInvitationService(db: Db) {
@@ -65,10 +69,10 @@ export function dotInvitationService(db: Db) {
               adapterType: created.adapterType, runtimeConfig: created.runtimeConfig, adapterConfig: created.adapterConfig,
             } },
         }) : null;
-        await logActivity(database, { companyId, actorType: "user", actorId: operatorId, action: "agent.hire_created",
+        await logActivityInTransaction(database, { companyId, actorType: "user", actorId: operatorId, boardApiKeyId: NO_BOARD_API_KEY, action: "agent.hire_created",
           entityType: "agent", entityId: created.id, details: { name: created.name, role: created.role,
             requiresApproval: !!approval, approvalId: approval?.id ?? null, source: "dot-invitation" } });
-        if (approval) await logActivity(database, { companyId, actorType: "user", actorId: operatorId, action: "approval.created",
+        if (approval) await logActivityInTransaction(database, { companyId, actorType: "user", actorId: operatorId, boardApiKeyId: NO_BOARD_API_KEY, action: "approval.created",
           entityType: "approval", entityId: approval.id, details: { type: "hire_agent", agentId: created.id } });
         return created;
       });

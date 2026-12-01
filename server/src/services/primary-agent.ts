@@ -11,7 +11,9 @@ const preferenceWhere = (companyId: string, userId: string) => and(
 
 /** Call inside the transaction that creates the human's agent. The unique key
  * arbitrates concurrent first creations; an explicit or cleared choice wins. */
-export async function initializePrimaryAgent(db: Db, companyId: string, userId: string, agentId: string) {
+export async function initializePrimaryAgent(
+  db: Db, companyId: string, userId: string, agentId: string, actorBoardApiKeyId: string | null = null,
+) {
   const [row] = await db.insert(userCompanyPreferences).values({
     companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true,
   }).onConflictDoUpdate({
@@ -20,7 +22,7 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
     setWhere: eq(userCompanyPreferences.primaryAgentInitialized, false),
   }).returning();
   if (row) await persistActivity(db, {
-    companyId, actorType: "user", actorId: userId, action: "primary_agent.initialized",
+    companyId, actorType: "user", actorId: userId, boardApiKeyId: actorBoardApiKeyId, action: "primary_agent.initialized",
     entityType: "user_preference", entityId: userId,
   });
 }
@@ -68,7 +70,9 @@ export function primaryAgentService(db: Db) {
           set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
         });
         const { publication } = await persistActivity(txDb, {
-          companyId, actorType: "user", actorId: userId, action: "primary_agent.updated",
+          companyId, actorType: "user", actorId: userId,
+          boardApiKeyId: actor.source === "board_key" ? actor.keyId ?? null : null,
+          action: "primary_agent.updated",
           // Activity and its live events are company-visible. Audit the change
           // without disclosing the user's private agent selection.
           entityType: "user_preference", entityId: userId,

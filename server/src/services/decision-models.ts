@@ -16,7 +16,7 @@ import { type AuthorizationActor } from "./authorization.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
 import { budgetPoliciesForRun, budgetService, budgetServiceInTransaction, computeObservedSpend, type BudgetServiceHooks } from "./budgets.js";
 import { createCostEventInTransaction } from "./costs.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { decisionReceipt, runDecisionProvider, type DecisionProviderOutcome } from "./decision-model-provider.js";
 
 const registeredFeatures = new WeakSet<object>();
@@ -65,7 +65,7 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
       return provider && row.ownership === "shared" ? [{ ...row, decisionModel: DECISION_MODELS[provider].id }] : [];
     });
   }
-  async function configure(companyId: string, userId: string, input: UpdateDecisionModel) {
+  async function configure(companyId: string, userId: string, input: UpdateDecisionModel, actorBoardApiKeyId: string | null = null) {
     const data = updateDecisionModelSchema.parse(input);
     return withAccountingTransaction(db, companyId, async (tx, publications) => {
       const [previous] = await tx.select().from(companyDecisionModels).where(eq(companyDecisionModels.companyId, companyId));
@@ -76,7 +76,7 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
       const provider = (disabling ? previous?.provider : row?.provider) as DecisionProvider | null | undefined;
       const values = { ...data, allowBackground: data.allowBackground ?? previous?.allowBackground ?? true, companyId, provider: provider ?? null, model: provider ? DECISION_MODELS[provider].id : null, updatedAt: new Date() };
       await tx.insert(companyDecisionModels).values(values).onConflictDoUpdate({ target: companyDecisionModels.companyId, set: values });
-      await logActivity(tx, { companyId, actorType: "user", actorId: userId, action: "decision_model.configured", entityType: "company", entityId: companyId,
+      await logActivityInTransaction(tx, { companyId, actorType: "user", actorId: userId, boardApiKeyId: actorBoardApiKeyId, action: "decision_model.configured", entityType: "company", entityId: companyId,
         details: { ...data, provider: values.provider, model: values.model } }, publications);
       return values;
     });

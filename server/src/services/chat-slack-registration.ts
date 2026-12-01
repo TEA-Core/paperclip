@@ -14,7 +14,7 @@ import { secretService } from "./secrets.js";
 import { writeConnectionCredential } from "./connection-credentials.js";
 import type { CredentialMutationLeaseGuard } from "./chat-credential-mutation-lease.js";
 
-export interface SlackSetupActor { userId: string; sessionId: string | null; bypassPermissionCheck: boolean }
+export interface SlackSetupActor { userId: string; sessionId: string | null; bypassPermissionCheck: boolean; boardApiKeyId?: string | null }
 type Registration = typeof chatSlackRegistrations.$inferSelect;
 const prefix = "slack-install.";
 const timeoutMs = 20_000;
@@ -81,7 +81,7 @@ export function slackChatRegistrationService(db: Db, options: {
       throw conflict("The Slack webhook address changed. Restore its configured address or update the Slack app and use manual setup.");
   }
   async function audit(row: Registration, actor: SlackSetupActor, action: string, code?: string) {
-    await logActivity(db, { companyId: row.companyId, actorType: "user", actorId: actor.userId,
+    await logActivity(db, { companyId: row.companyId, actorType: "user", actorId: actor.userId, boardApiKeyId: actor.boardApiKeyId ?? null,
       action: `chat_slack.${action}`, entityType: "chat_endpoint", entityId: row.endpointId,
       details: { endpointId: row.endpointId, appId: row.appId, ...(code ? { code } : {}) } });
   }

@@ -170,7 +170,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     assertBoard(req);
     const actor = getActorInfo(req);
     if (actor.actorType !== "user") throw forbidden("A board session is required");
-    return { userId: actor.actorId, sessionId: actor.sessionId,
+    return { userId: actor.actorId, sessionId: actor.sessionId, boardApiKeyId: actor.boardApiKeyId,
       bypassPermissionCheck: req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true };
   };
   router.post("/chat-endpoints/:endpointId/slack/registration", validate(slackRegistrationSchema), async (req, res) => {

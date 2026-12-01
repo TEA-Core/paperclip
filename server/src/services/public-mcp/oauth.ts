@@ -9,7 +9,7 @@ import {
 import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_PATH, PUBLIC_MCP_SCOPES, type McpConnectionRequest, type McpDotPairingPreview } from "@paperclipai/shared";
 import { agentService } from "../agents.js";
 import { boardAuthService } from "../board-auth.js";
-import { logActivity } from "../activity-log.js";
+import { logActivity, logActivityInTransaction } from "../activity-log.js";
 import { isTransactionHandle } from "../db-handle.js";
 import { createClientMetadataResolver, mcpRedirectMatches, validMcpRedirect as validRedirect, type MetadataFetch } from "./client-metadata.js";
 
@@ -463,7 +463,8 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           pairingExpiresAt: null, updatedAt: new Date() }).where(eq(dotAgentBindings.id, binding.id));
         await agentService(tx as unknown as Db).update(agent.id, { adapterConfig: { ...agent.adapterConfig, dotBindingId: binding.id } },
           { recordRevision: { createdByUserId: binding.operatorId, source: "dot-pairing" } });
-        await logActivity(tx as unknown as Db, { companyId: binding.companyId, actorType: "user", actorId: binding.operatorId,
+        // MCP OAuth pairing: the principal is an MCP OAuth bearer, never a board API key.
+        await logActivityInTransaction(tx as unknown as Db, { companyId: binding.companyId, actorType: "user", actorId: binding.operatorId, boardApiKeyId: null,
           action: "dot.paired", entityType: "agent", entityId: binding.agentId,
           details: { bindingId: binding.id, generation: binding.generation, via: "oauth_pairing_code" } });
         const code = secret("pcmcp_code_");

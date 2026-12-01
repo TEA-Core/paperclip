@@ -6,7 +6,7 @@ import { MAX_AGENT_AVATAR_BYTES, resolveAgentAppearance, agentAvatarUrl, setAgen
 import { conflict, notFound, unprocessable } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
 import { agentService } from "./agents.js";
-import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 
 /** Decode and re-encode: exclude SVG, animation, metadata and unbounded pixel counts. No URL fetching. */
 export async function normalizeAgentAvatar(input: string) {
@@ -28,7 +28,7 @@ export async function normalizeAgentAvatar(input: string) {
   }
 }
 
-type AvatarActor = Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId">;
+type AvatarActor = Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "boardApiKeyId">;
 export async function setAgentProfileAvatar(db: Db, storage: StorageService, companyId: string, agentId: string, input: SetAgentAvatarInput, actor: AvatarActor) {
   const parsed = setAgentAvatarSchema.parse(input);
   // Authorization belongs to the REST/MCP boundary. Validate scope and eligibility before decoding.
@@ -63,7 +63,7 @@ export async function setAgentProfileAvatar(db: Db, storage: StorageService, com
       await agentService(txDb).update(agentId, { appearance }, { recordRevision: {
         createdByAgentId: actor.agentId, createdByUserId: actor.actorType === "user" ? actor.actorId : null, source: "avatar-upload",
       } });
-      await logActivity(txDb, { ...actor, companyId, action: "agent.avatar_updated", entityType: "agent", entityId: agentId,
+      await logActivityInTransaction(txDb, { ...actor, boardApiKeyId: actor.boardApiKeyId ?? null, companyId, action: "agent.avatar_updated", entityType: "agent", entityId: agentId,
         details: { assetId: appearance.customAvatarAssetId ?? null, byteSize: png?.length ?? 0 } }, publications);
       return { agentId, appearance, avatarUrl: agentAvatarUrl(appearance) };
     });

@@ -2226,6 +2226,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   watchdogActorRunId?: string | null;
   actorRunId?: string | null;
   actorResponsibleUserId?: string | null;
+  /** Board API key of the creating board user, for audit rows written inside create. */
+  actorBoardApiKeyId?: string | null;
   trustExplicitResponsibleUserId?: boolean;
   trustExplicitExecutionPolicy?: boolean;
   /** Internal only: set by routine dispatch when it re-applies the routine's stored policy; not part of any API schema. */
@@ -4363,7 +4365,7 @@ export async function ensureAssignmentIssueAccessGrant(
   dbOrTx: any,
   issue: typeof issues.$inferSelect,
   previous: Pick<typeof issues.$inferSelect, "assigneeAgentId" | "assigneeUserId" | "visibility"> | null,
-  actor: { agentId?: string | null; userId?: string | null },
+  actor: { agentId?: string | null; userId?: string | null; boardApiKeyId?: string | null },
 ) {
   if (issue.visibility !== "private") return null;
   const subject = issue.assigneeAgentId
@@ -4406,11 +4408,12 @@ export async function ensureAssignmentIssueAccessGrant(
     })
     .returning()
     .then((rows: Array<typeof issueAccessGrants.$inferSelect>) => rows[0]!);
-  await logActivity(dbOrTx as Db, {
+  await logActivityInTransaction(dbOrTx as Db, {
     companyId: issue.companyId,
     actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
     actorId: actor.agentId ?? actor.userId ?? "issue_service",
     agentId: actor.agentId ?? null,
+    boardApiKeyId: actor.boardApiKeyId ?? null,
     action: "issue_access_grant.created",
     entityType: "issue_access_grant",
     entityId: grant.id,
@@ -9096,7 +9099,7 @@ export function issueService(
       if (!existing) throw new Error("Inbox archive conflict row missing");
       return existing;
     };
-    return dbOrTx === db ? db.transaction(runArchive) : runArchive(dbOrTx);
+    return isTransactionHandle(dbOrTx) ? runArchive(dbOrTx) : dbOrTx.transaction(runArchive);
   }
 
   const service = {
@@ -11065,6 +11068,7 @@ export function issueService(
         watchdogActorRunId,
         actorRunId,
         actorResponsibleUserId,
+        actorBoardApiKeyId,
         trustExplicitResponsibleUserId,
         trustExplicitExecutionPolicy,
         reapplyStoredExecutionPolicy,
@@ -11883,6 +11887,7 @@ export function issueService(
         await ensureAssignmentIssueAccessGrant(tx, issue, null, {
           agentId: issueData.createdByAgentId ?? null,
           userId: issueData.createdByUserId ?? null,
+          boardApiKeyId: actorBoardApiKeyId ?? null,
         });
         await recordChatHandoff(tx, issue, actorRunId);
         if (idempotencyKey) {
@@ -13201,13 +13206,14 @@ export function issueService(
           if (protectedRows.length) {
             const descendants = await tx.select().from(issues).where(inArray(issues.id, protectedRows.map((row: { id: string }) => row.id)));
             for (const descendant of descendants) await ensureAssignmentIssueAccessGrant(tx, descendant, null, {
-              agentId: actorAgentId ?? null, userId: actorUserId ?? null,
+              agentId: actorAgentId ?? null, userId: actorUserId ?? null, boardApiKeyId: boardApiKeyId ?? null,
             });
           }
         }
         await ensureAssignmentIssueAccessGrant(tx, updated, receiptExisting, {
           agentId: actorAgentId ?? null,
           userId: actorUserId ?? null,
+          boardApiKeyId: boardApiKeyId ?? null,
         });
         await recordChatCompletion(tx, receiptExisting, updated);
         if (await logLostFutureMonitorCheck(tx as unknown as Db, receiptExisting, updated, {

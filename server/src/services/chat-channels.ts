@@ -26814,7 +26814,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         ...(matchesCurrentUrl && setup.slackAccount?.status === "linked" && !setup.slackAccount.verificationStatus
           ? { slackAccount: { ...setup.slackAccount, verificationStatus: "pending" as const } } : {}),
       } as InternalSetupState, ...(matchesCurrentUrl ? { healthMessage: "Slack Events Request URL verified" } : {}), updatedAt: observedAt }).where(eq(chatEndpoints.id, current.id));
-      if (matchesCurrentUrl && !setup.webhookVerifiedAt) await logActivity(tx as unknown as Db, { companyId: current.companyId, actorType: "system", actorId: "slack-webhook",
+      if (matchesCurrentUrl && !setup.webhookVerifiedAt) await logActivityInTransaction(tx as unknown as Db, { companyId: current.companyId, actorType: "system", actorId: "slack-webhook",
         action: "chat_endpoint.webhook_verified", entityType: "tool_connection", entityId: current.connectionId,
         details: { endpointId: current.id, provider: "slack" } });
       notifyAccount = matchesCurrentUrl && setup.slackAccount?.status === "linked" && !setup.slackAccount.verificationStatus;
@@ -27383,7 +27383,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               updatedAt: observedAt,
             })
             .where(eq(chatEndpoints.id, endpoint.id));
-          if (connectionProved) await logActivity(tx as unknown as Db, {
+          if (connectionProved) await logActivityInTransaction(tx as unknown as Db, {
             companyId: current.companyId, actorType: "system", actorId: "slack-webhook",
             action: "chat_endpoint.webhook_verified", entityType: "tool_connection", entityId: current.connectionId,
             details: { endpointId: current.id, provider: "slack", evidence: "authenticated_event" },
