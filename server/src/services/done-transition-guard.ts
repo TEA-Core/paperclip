@@ -4915,21 +4915,6 @@ async function readNoRepositoryLandingRecord(
     };
   }
 
-  const binding = await readOwnWorktreeBinding(db, issue, issue.executionWorkspaceId);
-  if (!binding.ok) return binding;
-  const ruling = await readEntryRuling(db, issue, closingActor, { lock: options.lockRuling });
-  if (!ruling.ok) return ruling;
-  const own = await readOwnWorktreeRecord(db, issue, issue.identifier, issue.executionWorkspaceId, binding);
-  if (!own.ok) return own;
-  return { ok: true, proof: "isolated_worktree", record: { ...own.record, ruling: ruling.ruling } };
-}
-
-/** The card's own git worktree binding and the project's board-only base branch. */
-async function readOwnWorktreeBinding(
-  db: Db,
-  issue: NoRepositoryLandingSubject,
-  executionWorkspaceId: string,
-): Promise<NoRepositoryLandingRefusal | OwnWorktreeBinding> {
   const workspace = await db
     .select({
       sourceIssueId: executionWorkspaces.sourceIssueId,
@@ -4944,7 +4929,7 @@ async function readOwnWorktreeBinding(
     .from(executionWorkspaces)
     .where(
       and(
-        eq(executionWorkspaces.id, executionWorkspaceId),
+        eq(executionWorkspaces.id, issue.executionWorkspaceId),
         eq(executionWorkspaces.companyId, issue.companyId),
       ),
     )
@@ -4987,39 +4972,9 @@ async function readOwnWorktreeBinding(
   if (!baseBranch) {
     return noRepositoryRefusal("requires the project workspace to name its default branch.");
   }
-  return {
-    ok: true,
-    workspace: {
-      projectId: workspace.projectId,
-      projectWorkspaceId: workspace.projectWorkspaceId,
-      providerRef: workspace.providerRef,
-      cwd: workspace.cwd,
-    },
-    repoUrl: projectWorkspace?.repoUrl ?? null,
-    baseBranch,
-    repoRef,
-  };
-}
 
-/** The card-owned worktree row and its project's board-only base, as read. */
-interface OwnWorktreeBinding {
-  ok: true;
-  workspace: { projectId: string; projectWorkspaceId: string; providerRef: string | null; cwd: string | null };
-  repoUrl: string | null;
-  baseBranch: string;
-  repoRef: string | null;
-}
-
-/** Everything a no-repository record rests on that the database holds, apart from its entry ruling. */
-type OwnWorktreeRecord = Omit<NoRepositoryLandingRecord, "ruling">;
-
-async function readOwnWorktreeRecord(
-  db: Db,
-  issue: NoRepositoryLandingSubject,
-  identifier: string,
-  executionWorkspaceId: string,
-  { workspace, repoUrl, baseBranch, repoRef }: OwnWorktreeBinding,
-): Promise<NoRepositoryLandingRefusal | { ok: true; record: OwnWorktreeRecord }> {
+  const ruling = await readEntryRuling(db, issue, closingActor, { lock: options.lockRuling });
+  if (!ruling.ok) return ruling;
   const linkedWork = await linkedRepositoryWorkRefusal(db, issue);
   if (linkedWork) return linkedWork;
 
@@ -5032,7 +4987,7 @@ async function readOwnWorktreeRecord(
   // repository URL and the company credential: neither is writable by an agent
   // through its workspace, unlike every ref in the managed checkout. With no
   // such base the form refuses.
-  const repositoryLocation = parseRepoUrl(repoUrl);
+  const repositoryLocation = parseRepoUrl(projectWorkspace?.repoUrl ?? null);
   if (!repositoryLocation) {
     return noRepositoryRefusal("requires the project workspace to name a GitHub repository to measure the default branch against.");
   }
@@ -5055,10 +5010,11 @@ async function readOwnWorktreeRecord(
     .then((rows) => rows.map((row) => row.branchName!).sort());
   return {
     ok: true,
+    proof: "isolated_worktree",
     record: {
-      identifier,
+      identifier: issue.identifier,
       projectId: workspace.projectId,
-      executionWorkspaceId,
+      executionWorkspaceId: issue.executionWorkspaceId,
       issueProjectWorkspaceId: issue.projectWorkspaceId ?? null,
       workspaceProjectWorkspaceId: workspace.projectWorkspaceId,
       recordedWorktreePath,
@@ -5067,6 +5023,7 @@ async function readOwnWorktreeRecord(
       attributedBranches,
       baseBranch,
       repoRef,
+      ruling: ruling.ruling,
     },
   };
 }
