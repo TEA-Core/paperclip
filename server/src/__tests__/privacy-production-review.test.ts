@@ -42,7 +42,7 @@ describe("private task production review", () => {
     let actor = f.actor(f.owner);
     const app = express();
     app.use(express.json());
-    app.use((req, _res, next) => { req.actor = actor; next(); });
+    app.use((req, _res, next) => { req.actor = actor as Express.Request["actor"]; next(); });
     app.use("/api", projectRoutes(db));
     app.use(errorHandler);
     const created = await request(app).post(`/api/companies/${f.company.id}/projects`).send({ name: "Private project", visibility: "private", privacyOwnerUserId: f.outsider });
@@ -257,7 +257,7 @@ describe("private task production review", () => {
     const [rootGrant] = await db.insert(issueAccessGrants).values({ issueId: root.id, subjectType: "user", subjectId: f.owner, source: "explicit" }).returning();
     const [siblingGrant] = await db.insert(issueAccessGrants).values({ issueId: sibling.id, subjectType: "user", subjectId: f.owner, source: "explicit" }).returning();
     const app = express(); app.use(express.json());
-    app.use((req, _res, next) => { req.actor = f.actor(f.owner); next(); });
+    app.use((req, _res, next) => { req.actor = f.actor(f.owner) as Express.Request["actor"]; next(); });
     app.use("/api", issueRoutes(db, {} as any)); app.use(errorHandler);
     const audience = await request(app).get(`/api/issues/${child.id}/access-grants`).expect(200);
     expect(audience.body).toContainEqual(expect.objectContaining({ id: rootGrant.id, inherited: true }));
@@ -338,7 +338,7 @@ describe("private task production review", () => {
     const { errorHandler } = await import("../middleware/index.js");
     let actor = f.actor(f.outsider);
     const app = express(); app.use(express.json());
-    app.use((req, _res, next) => { req.actor = actor; next(); });
+    app.use((req, _res, next) => { req.actor = actor as Express.Request["actor"]; next(); });
     app.use("/api", executionWorkspaceRoutes(db)); app.use(errorHandler);
     const path = `/api/execution-workspaces/${workspace.id}/workspace-operations`;
     const outside = await request(app).get(path);
