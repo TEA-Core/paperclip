@@ -4366,6 +4366,35 @@ Duplicate headings receive stable suffixes.
     expect(files.get(path)).toBe(edited.trimEnd());
   });
 
+  it("reports a missing source or page as a not-found tool result instead of throwing", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.ctx.localFolders.readText = async (_companyId, _folderKey, relativePath) => {
+      throw Object.assign(new Error(`Local folder file not found: ${relativePath}`), { code: -32603 });
+    };
+    await plugin.definition.setup(harness.ctx);
+
+    await expect(
+      harness.executeTool("wiki_read_source", { companyId: COMPANY_ID, wikiId: "default", rawPath: "raw/gone.md" }),
+    ).resolves.toMatchObject({ error: "Wiki source not found: raw/gone.md", data: { found: false } });
+    await expect(
+      harness.executeTool("wiki_read_page", { companyId: COMPANY_ID, wikiId: "default", path: "wiki/gone.md" }),
+    ).resolves.toMatchObject({ error: "Wiki page not found: wiki/gone.md", data: { found: false } });
+
+    await expect(
+      harness.getData("page-content", { companyId: COMPANY_ID, wikiId: "default", path: "wiki/gone.md" }),
+    ).resolves.toBeNull();
+
+    harness.ctx.localFolders.readText = async () => {
+      throw new Error("Local folder relative paths must stay inside the configured root");
+    };
+    await expect(
+      harness.executeTool("wiki_read_source", { companyId: COMPANY_ID, wikiId: "default", rawPath: "raw/bad.md" }),
+    ).rejects.toThrow("must stay inside");
+    await expect(
+      harness.getData("page-content", { companyId: COMPANY_ID, wikiId: "default", path: "wiki/bad.md" }),
+    ).rejects.toThrow("must stay inside");
+  });
+
   it("accepts a read-then-write CAS round trip on a page whose raw bytes include a redactable span", async () => {
     const harness = createTestHarness({ manifest });
     const raw = "# Secrets note\n\nHeader used: Bearer live-root-session\n";

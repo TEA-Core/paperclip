@@ -1692,6 +1692,13 @@ async function readCurrentWithHash(
   }
 }
 
+/** The host answers a missing file with this message prefix; RPC drops the HTTP 404 status. */
+const LOCAL_FOLDER_FILE_NOT_FOUND_MESSAGE = "Local folder file not found";
+
+function isLocalFileNotFound(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith(LOCAL_FOLDER_FILE_NOT_FOUND_MESSAGE);
+}
+
 async function filterReadableRows<T>(
   ctx: PluginContext,
   companyId: string,
@@ -4384,7 +4391,13 @@ export async function registerWikiTools(ctx: PluginContext) {
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const path = assertPagePath(requireString(input.path, "path"));
-    const contents = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
+    let contents: string;
+    try {
+      contents = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
+    } catch (error) {
+      if (!isLocalFileNotFound(error)) throw error;
+      return { error: `Wiki page not found: ${path}`, data: { companyId, wikiId, spaceSlug: space.slug, path, found: false } };
+    }
     return { content: contents, data: { companyId, wikiId, spaceSlug: space.slug, path, hash: contentHash(contents) } };
   });
 
@@ -4482,7 +4495,13 @@ export async function registerWikiTools(ctx: PluginContext) {
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const rawPath = assertRawPath(requireString(input.rawPath, "rawPath"));
-    const contents = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, rawPath));
+    let contents: string;
+    try {
+      contents = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, rawPath));
+    } catch (error) {
+      if (!isLocalFileNotFound(error)) throw error;
+      return { error: `Wiki source not found: ${rawPath}`, data: { companyId, wikiId, spaceSlug: space.slug, rawPath, found: false } };
+    }
     return { content: contents, data: { companyId, wikiId, spaceSlug: space.slug, rawPath, hash: contentHash(contents) } };
   });
 
@@ -4737,7 +4756,13 @@ export async function readWikiPage(ctx: PluginContext, input: { companyId: strin
   const wikiId = normalizeWikiId(input.wikiId);
   const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
   const path = assertWikiPath(input.path);
-  const contents = await ctx.localFolders.readText(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
+  let contents: string;
+  try {
+    contents = await ctx.localFolders.readText(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
+  } catch (error) {
+    if (!isLocalFileNotFound(error)) throw error;
+    return null;
+  }
   const meta = await ctx.db.query<{ title: string | null; page_type: string | null; backlinks: unknown; source_refs: unknown; updated_at: string }>(
     `SELECT title, page_type, backlinks, source_refs, updated_at::text AS updated_at
        FROM ${tableName(ctx.db.namespace, "wiki_pages")}
