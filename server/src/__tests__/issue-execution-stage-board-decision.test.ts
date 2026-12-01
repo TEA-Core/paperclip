@@ -609,12 +609,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
     expect(decisions[0]!.stageId).toBe(SECOND_STAGE_ID);
   });
 
-  // SUP-24233: these cards have review history and no delivery branch, so no
-  // delivered head is proven; the board closes them with its written override.
-  const DURABLE_CLOSE_OVERRIDE_REASON = "No delivery branch is recorded; the board verified the delivery by hand.";
-  // The override names the one card it closes: the id `seedIssue` gives every card.
-  const SEEDED_ISSUE_ID = "55555555-5555-4555-8555-555555555555";
-
   it("after a board approval, a board PATCH to done is no longer refused by the stage guard", async () => {
     const { companyId, issueId } = await seedIssue();
     currentActor = boardActor(companyId);
@@ -623,7 +617,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         disposition: "upstream-equivalent-fix-no-deliverable-head",
         reason: "Tier 1",
       },
-      durableApprovalCloseOverride: { reason: DURABLE_CLOSE_OVERRIDE_REASON, issueId: SEEDED_ISSUE_ID, headSha: null },
     };
 
     // Control: with the stage still undecided, mechanism C refuses the close.
@@ -660,7 +653,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         disposition: "upstream-equivalent-fix-no-deliverable-head",
         reason: "Tier 1",
       },
-      durableApprovalCloseOverride: { reason: DURABLE_CLOSE_OVERRIDE_REASON, issueId: SEEDED_ISSUE_ID, headSha: null },
     };
     const note = "Closed as done: the work this card asks for has landed (PR merged).";
 
@@ -2444,7 +2436,6 @@ describeEmbeddedPostgres("POST /issues/:id/execution-stage/board-decision (SUP-1
         .send({
           status: "done",
           doneTransitionOverride: { disposition: "upstream-equivalent-fix-no-deliverable-head", reason: "Tier 1" },
-          durableApprovalCloseOverride: { reason: DURABLE_CLOSE_OVERRIDE_REASON, issueId: SEEDED_ISSUE_ID, headSha: null },
           comment: "Closed at Tier 2 (live): board accepted the delivery.",
         });
       expect(closed.status, JSON.stringify(closed.body)).toBe(200);

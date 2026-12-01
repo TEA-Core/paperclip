@@ -3842,6 +3842,91 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       },
     );
 
+    // Release assurance round 6: a card whose execution-workspace pointer is
+    // cleared still records its delivery identity in `executionState.delivery`.
+    // That identity makes it a delivery card, so a close that rests on recorded
+    // approvals needs a proven head; the identity itself proves none.
+    async function recordDeliveryIdentity(issueId: string, identifier: string) {
+      const [row] = await db.select({ executionState: issues.executionState }).from(issues).where(eq(issues.id, issueId));
+      await db.update(issues).set({
+        executionState: {
+          ...(row?.executionState as Record<string, unknown>),
+          delivery: {
+            branch: `${identifier}-test-branch`,
+            headSha: DELIVERY_HEAD,
+            prNumber: 404,
+            prUrl: "https://github.com/TEA-Core/paperclip/pull/404",
+          },
+        },
+      }).where(eq(issues.id, issueId));
+    }
+
+    it.each(["patch", "comment"] as const)(
+      "%s: a final-stage approval is refused when the pointer is cleared but the card records its delivery identity (SUP-24233)",
+      async (door) => {
+        const seeded = await seedIssueAwaitingReview(door === "patch" ? "S24241P" : "S24241C", { stageCount: 2, deliveryRequirement: "record_only" });
+        const { companyId, reviewerAgentId, secondReviewerAgentId, issueId, identifier } = seeded;
+        await clearWorkspacePointer(issueId);
+        await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+        mockNoOpenPulls();
+        currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+        const first = await request(app).post(`/api/issues/${identifier}/comments`).send({ body: "## Review: APPROVED\n\nStage one." });
+        expect(first.status, JSON.stringify(first.body)).toBe(201);
+        await recordDeliveryIdentity(issueId, identifier);
+        currentActor = agentActor(companyId, secondReviewerAgentId, await seedRun(companyId, secondReviewerAgentId, issueId));
+
+        const res = door === "patch"
+          ? await request(app).patch(`/api/issues/${identifier}`)
+            .send({ status: "done", comment: `Approved.\n\nkind: review\ndecision: approved\n\nClosed at Tier 2 (live): ${RECORD_ONLY_EVIDENCE}` })
+          : await request(app).post(`/api/issues/${identifier}/comments`)
+            .send({ body: `## Review: APPROVED\n\nShip it.\n\nClosed at Tier 2 (live): ${RECORD_ONLY_EVIDENCE}` });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.details).toEqual({ code: "durable_approval_head_unproven", reason: "no_recorded_delivery_branch" });
+        expect(await statusOf(issueId)).toBe("in_review");
+        const secondStageDecisions = await db.select().from(issueExecutionDecisions)
+          .where(and(eq(issueExecutionDecisions.issueId, issueId), eq(issueExecutionDecisions.stageId, seeded.secondStageId)));
+        expect(secondStageDecisions).toHaveLength(0);
+      },
+    );
+
+    // Release assurance round 6 (captain scope): a review ladder that records
+    // no delivery of any kind keeps its earlier close, also for a board done
+    // that rests on its recorded approvals. The same card with a recorded
+    // delivery identity is held to the head rule.
+    async function seedNoDeliveryApprovedCard(issuePrefix: string) {
+      const card = await seedBoardApprovedCard(issuePrefix, { deliveryRequirement: "record_only" });
+      await clearWorkspacePointer(card.issueId);
+      await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, card.issueId));
+      mockNoOpenPulls();
+      currentActor = boardOwner(card.companyId);
+      return card;
+    }
+
+    it("PATCH: a board done closes a record_only card with review history that records no delivery (SUP-24233)", async () => {
+      const card = await seedNoDeliveryApprovedCard("S24242A");
+
+      const res = await request(app)
+        .patch(`/api/issues/${card.identifier}`)
+        .send({ status: "done", comment: `Board close.\n\nClosed at Tier 2 (live): ${RECORD_ONLY_EVIDENCE}` });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(await statusOf(card.issueId)).toBe("done");
+    });
+
+    it("PATCH: a board done on the same card is refused once it records a delivery identity (SUP-24233)", async () => {
+      const card = await seedNoDeliveryApprovedCard("S24242B");
+      await recordDeliveryIdentity(card.issueId, card.identifier);
+
+      const res = await request(app)
+        .patch(`/api/issues/${card.identifier}`)
+        .send({ status: "done", comment: `Board close.\n\nClosed at Tier 2 (live): ${RECORD_ONLY_EVIDENCE}` });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toEqual({ code: "durable_approval_head_unproven", reason: "no_recorded_delivery_branch" });
+      expect(await statusOf(card.issueId)).toBe("in_progress");
+    });
+
     it("PATCH: a board done is refused when the delivery-branch head moves before the locked write (SUP-24233)", async () => {
       const seeded = await seedParticipantApprovedCard("S24237T");
       currentActor = boardOwner(seeded.companyId);

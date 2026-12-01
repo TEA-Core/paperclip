@@ -4699,14 +4699,24 @@ export async function readCardDeliveryBranch(
 
 /**
  * SUP-24233: whether the card records a delivery of any kind: a recorded
- * delivery branch, a `pull_request` work product, or a delivery receipt. Reads
- * only the database. A card that records none (a doc, plan or record_only
- * review ladder) has no delivered head to prove.
+ * delivery branch, a recorded delivery identity (`executionState.delivery`,
+ * present even when the workspace pointer is gone), a `pull_request` work
+ * product, or a delivery receipt. Reads only the database. A card that records
+ * none (a doc, plan or record_only review ladder) has no delivered head to
+ * prove. The recorded identity only classifies the card; it never proves a
+ * head.
  */
 export async function cardRecordsDelivery(
   db: Db,
   issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
 ): Promise<boolean> {
+  const [row] = await db
+    .select({ executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)))
+    .limit(1);
+  const recordedIdentity = (row?.executionState as Record<string, unknown> | null | undefined)?.delivery;
+  if (recordedIdentity !== undefined && recordedIdentity !== null) return true;
   if (await readCardDeliveryBranch(db, issue)) return true;
   const [product] = await db
     .select({ id: issueWorkProducts.id })

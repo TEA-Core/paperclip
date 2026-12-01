@@ -6844,11 +6844,13 @@ export function issueRoutes(
         })
     ).filter((stageId) => stageId !== close.decidedStageId);
   /**
-   * Whether the close must prove its head: the card has a decision row, and
-   * the close rests on at least one recorded approval. A final-stage approval
-   * needs proof only when it rests on another stage's recorded approval and
-   * the card records a delivery (`cardRecordsDelivery`); a review ladder with
-   * no delivery record of any kind closes on it as before.
+   * Whether the close must prove its head: the card has a decision row, the
+   * close rests on at least one recorded approval (a final-stage approval
+   * rests only on the other stages' approvals), and the card records a
+   * delivery (`cardRecordsDelivery`: a delivery branch, a recorded delivery
+   * identity in `executionState.delivery`, a pull request or a delivery
+   * receipt). A review ladder with no delivery record of any kind closes as
+   * before.
    */
   const closeNeedsHeadProof = async (
     executor: Db,
@@ -6857,17 +6859,19 @@ export function issueRoutes(
     decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>,
   ) => {
     if (decisions.length === 0) return false;
-    if (!close.decidedStageId) return true;
-    return recordedCloseStageIds(close, decisions).length > 0 && await cardRecordsDelivery(executor, issue);
+    if (close.decidedStageId && recordedCloseStageIds(close, decisions).length === 0) return false;
+    return cardRecordsDelivery(executor, issue);
   };
   /**
    * SUP-24233 (release assurance B1; captain decision, option B: refuse unless
    * proven). A `done` that rests on approvals already recorded: a close on
    * durable approvals after a reopen, a board close of a pending or completed
-   * ladder, the assignee's close of a completed one, or a final-stage approval
-   * that completes the ladder on other stages' recorded approvals. On a card
-   * with any execution decision row it is admitted only when the delivered head
-   * is proven from what the card records (`readCardClosingHead`: the live head
+   * ladder (including the stalled-review fallback approve), the assignee's
+   * close of a completed one, or a final-stage approval that completes the
+   * ladder on other stages' recorded approvals. On a card with review history
+   * that records a delivery (`closeNeedsHeadProof`) it is admitted only when
+   * the delivered head is proven from what the card records
+   * (`readCardClosingHead`: the live head
    * of its recorded delivery branch, else, when it records none or the branch
    * is gone, the one head its merged delivery records in the database) and the
    * latest decision row of every stage the close rests on records exactly that
@@ -20298,6 +20302,25 @@ export function issueRoutes(
       }
 
       const actor = getActorInfo(req);
+      // SUP-24233: an approve that the acting user cannot record as the pending
+      // stage's decision takes the service's fallback: a `done` with no decision
+      // of its own, resting on the approvals already recorded. It is held to the
+      // same head rule as a board PATCH done, before the write and again under
+      // the issue row lock.
+      const stalledPolicy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
+      const stalledClose: RecordedApprovalClose | null =
+        req.body.action === "approve" && stalledPolicy?.stages.length
+          ? { policy: stalledPolicy, states: [issue.executionState], skippedStageIds: [], coversPolicy: false }
+          : null;
+      let stalledCloseBinding: RecordedApprovalCloseBinding | undefined;
+      if (stalledClose) {
+        const stalledState = parseIssueExecutionState(issue.executionState);
+        const recordsStageDecision =
+          stalledState?.status === "pending" &&
+          stalledState.currentParticipant?.type === "user" &&
+          stalledState.currentParticipant.userId === actor.actorId;
+        if (!recordsStageDecision) stalledCloseBinding = await bindRecordedApprovalClose(issue, stalledClose, null);
+      }
       const result = await stalledReviewDecisionService(db).decide({
         issueId: issue.id,
         companyId: issue.companyId,
@@ -20308,6 +20331,15 @@ export function issueRoutes(
           runId: actor.runId,
           boardApiKeyId: actor.boardApiKeyId,
         },
+        ...(stalledClose ? {
+          assertFallbackDoneAllowed: (tx: Db, lockedIssue: typeof issueRows.$inferSelect) =>
+            assertRecordedApprovalCloseStillBound(
+              tx,
+              lockedIssue,
+              { ...stalledClose, states: [lockedIssue.executionState] },
+              stalledCloseBinding,
+            ),
+        } : {}),
       });
 
       // The decision transaction has already committed the status change. The
