@@ -1291,7 +1291,10 @@ A review that is armed from an execution state that is not pending (`idle`,
 `returnAssigneeAgentId`, else the state's stored return assignee, else the
 current assignee. A leftover `idle` state with a null `returnAssignee` thus no
 longer erases who the work returns to. A Maintainer `done` on such a card
-records the Maintainer as the return assignee.
+records the Maintainer as the return assignee. The fallback applies only to
+the stamped value. Participant selection and the review auto-skip still use
+the stored return assignee, so a stale state never excludes the card's
+assignee from a stage it alone can review, and never auto-skips that stage.
 
 The boundary is the write path. Per-card isolation is required for every
 startup sweep that writes issue rows through the guarded issue service
