@@ -666,6 +666,31 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
     await expect(decisionCount(card.id)).resolves.toBe(1);
   });
 
+  it("does not reassign a plain card that a reviewer's done PATCH renames to a Wiki handoff title", async () => {
+    const { company, maintainer, reviewer } = await seedWikiCompany();
+    const card = await seedInReviewHandoff({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      assigneeAgentId: reviewer.id,
+      returnAssigneeAgentId: null,
+      title: "Weekly report — plain card",
+    });
+
+    const res = await reviewerDone({
+      companyId: company.id,
+      reviewerId: reviewer.id,
+      cardId: card.id,
+      extra: { title: HANDOFF_TITLE },
+    });
+
+    const [after] = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId, title: issues.title })
+      .from(issues)
+      .where(eq(issues.id, card.id));
+    expect(after!.assigneeAgentId, JSON.stringify(res.body)).not.toBe(maintainer.id);
+    expect(after).toEqual({ assigneeAgentId: reviewer.id, title: "Weekly report — plain card" });
+  });
+
   it("leaves a non-Wiki user-assigned card with no return-to queued unassigned", async () => {
     const { company, reviewer } = await seedWikiCompany();
     const card = await seedInReviewHandoff({

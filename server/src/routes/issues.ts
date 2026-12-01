@@ -22196,16 +22196,18 @@ export function issueRoutes(
     // reviewer as assignee, which the Wiki handoff guard refuses. Close the
     // card on the live canonical Maintainer instead (a closed card is not
     // woken). With no live canonical Maintainer the guard still refuses it.
+    // The gate reads the STORED title and description only, so a done PATCH
+    // cannot rename a plain card into a Wiki handoff to trigger the reassign.
     if (
       transition.decision?.outcome === "approved" &&
       updateFields.status === "done" &&
       updateFields.assigneeAgentId === undefined &&
       updateFields.assigneeUserId === undefined &&
-      isWikiHandoffTitle(updateFields.title !== undefined ? updateFields.title : existing.title)
+      isWikiHandoffTitle(existing.title)
     ) {
       const canonicalMaintainerAgentId = await resolveCanonicalWikiMaintainerAgentId(db, existing.companyId, {
-        title: updateFields.title !== undefined ? updateFields.title : existing.title,
-        description: updateFields.description !== undefined ? updateFields.description : existing.description,
+        title: existing.title,
+        description: existing.description,
       });
       if (
         isResolvedWikiMaintainerAgentId(canonicalMaintainerAgentId) &&

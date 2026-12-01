@@ -1285,6 +1285,8 @@ When a review participant approves the final stage of a Wiki handoff with
 the guard refuses. If a live canonical Wiki Maintainer resolves, the close
 instead lands on that Maintainer (`assigneeUserId` null). A closed card is not
 woken. With no live canonical Maintainer the guard still refuses the close.
+The reroute reads the card's stored title, so a `done` PATCH that renames a
+plain card to a Wiki handoff title is not rerouted.
 
 A review that is armed from an execution state that is not pending (`idle`,
 `changes_requested`, or `completed`) stamps a `returnAssignee` of the policy's
