@@ -1,6 +1,7 @@
 import { readConfigFile, resolveDeploymentMode } from "./config-file.js";
 import { parseChatWebhookPublicBaseUrl } from "./chat-webhook-public-url.js";
 import { execFileSync } from "node:child_process";
+import { basename, dirname } from "node:path";
 import {
   bootEnvOrigin,
   captureOperatorEnv,
@@ -8,6 +9,7 @@ import {
   loadBootEnv,
 } from "@paperclipai/shared/boot-env";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles, readWorktreeBootIsolation } from "./worktree-config.js";
+import { applyEmptyWorktreeSigningSecrets } from "./dev-runner-worktree.js";
 import {
   AUTH_BASE_URL_MODES,
   BIND_MODES,
@@ -33,8 +35,14 @@ import {
 } from "./home-paths.js";
 
 captureOperatorEnv(process.env);
-loadBootEnv({ cwd: process.cwd() });
+const bootEnv = loadBootEnv({ cwd: process.cwd() });
 
+// An explicitly empty worktree owns its saved signing keys (upstream reads them
+// from `<root>/.paperclip/.env`). The boot env plan's state directory is that
+// `.paperclip` directory. A refused env file is never read for them.
+if (bootEnv.refusals.length === 0 && basename(bootEnv.plan.stateDir) === ".paperclip") {
+  applyEmptyWorktreeSigningSecrets(dirname(bootEnv.plan.stateDir));
+}
 maybeRepairLegacyWorktreeConfigAndEnvFiles();
 
 const TAILSCALE_DETECT_TIMEOUT_MS = 3000;

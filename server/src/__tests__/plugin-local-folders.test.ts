@@ -189,6 +189,20 @@ describe("plugin local folders", () => {
     });
   });
 
+  it("answers 404 for a missing file and 422 for a path outside the folder when reading text", async () => {
+    const root = await makeRoot();
+    const outside = await makeRoot();
+    await fs.writeFile(path.join(outside, "secret.txt"), "nope", "utf8");
+    await fs.symlink(path.join(outside, "secret.txt"), path.join(root, "linked.txt"));
+
+    await expect(readPluginLocalFolderText(root, "raw/missing.md")).rejects.toMatchObject({
+      status: 404,
+      message: "Local folder file not found: raw/missing.md",
+    });
+    await expect(readPluginLocalFolderText(root, "../outside.txt")).rejects.toMatchObject({ status: 422 });
+    await expect(readPluginLocalFolderText(root, "linked.txt")).rejects.toMatchObject({ status: 422 });
+  });
+
   it("detects required symlinks that escape the configured folder", async () => {
     const root = await makeRoot();
     const outside = await makeRoot();

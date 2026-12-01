@@ -122,6 +122,8 @@ describe("POST /projects/:id/workspaces/:workspaceId/base-repo/rescue-reset", ()
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false });
     mockProjectService.getById.mockResolvedValue(buildProject({}));
     mockProjectService.resolveByReference.mockResolvedValue({ ambiguous: false, project: null });
+    // Upstream resolves an agent's non-UUID project reference through the visible project list.
+    mockProjectService.list.mockResolvedValue([]);
     mockGetTelemetryClient.mockReturnValue({ track: vi.fn() });
   });
 

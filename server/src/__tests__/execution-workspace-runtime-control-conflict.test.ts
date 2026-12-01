@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,6 +9,14 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
+
+// This unit suite isolates runtime lifecycle behavior; privacy is covered with a
+// real database by privacy-production-review.test.ts.
+vi.mock("../services/authorization.js", async () => ({
+  ...(await vi.importActual<typeof import("../services/authorization.js")>("../services/authorization.js")),
+  executionWorkspaceReadSqlCondition: async () => sql<boolean>`true`,
+  canActorReadExecutionWorkspace: async () => true,
+}));
 
 const mockExecutionWorkspaceService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -158,8 +167,8 @@ function createRegisteredRepairFixture(
   prefix: string,
   options: { targetInstanceId?: string; withCli?: boolean } = {},
 ) {
-  const workspaceCwd = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const baseCwd = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}base-`));
+  const workspaceCwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  const baseCwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}base-`)));
   const configDir = path.join(workspaceCwd, ".paperclip");
   const sourceConfigPath = path.join(baseCwd, ".paperclip", "config.json");
   const targetInstanceId = options.targetInstanceId ?? "repair-target";
@@ -301,7 +310,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
       .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-services/stop`)
       .send({});
 
-    expect(res.status).toBe(409);
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
     expect(res.body.details ?? res.body).toMatchObject({
       code: "workspace_runtime_control_in_progress",
       activeAction: "start",
@@ -323,7 +332,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
       .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-services/start`)
       .send({});
 
-    expect(res.status).toBe(403);
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
     expect(mockWorkspaceOperationService.assertRuntimeControlAvailable).not.toHaveBeenCalled();
   });
 
@@ -368,7 +377,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
         .send({});
 
-      expect(res.status).toBe(422);
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(res.body).toMatchObject({
         code: "workspace_repair_precondition_failed",
         reason: "seed_manifest_malformed",
@@ -459,7 +468,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
           .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
           .send({});
 
-        expect(res.status).toBe(422);
+        expect(res.status, JSON.stringify(res.body)).toBe(422);
         expect(res.body).toMatchObject({
           code: "workspace_repair_precondition_failed",
           reason: "source_registration_invalid",
@@ -494,7 +503,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
         .send({});
 
-      expect(res.status).toBe(422);
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(res.body).toMatchObject({
         code: "workspace_repair_precondition_failed",
         reason: "source_registration_invalid",
@@ -515,7 +524,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
         .send({});
 
-      expect(res.status).toBe(422);
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(res.body).toMatchObject({
         code: "workspace_repair_precondition_failed",
         reason: "source_registration_invalid",
@@ -537,7 +546,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
         .send({});
 
-      expect(res.status).toBe(422);
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(res.body).toMatchObject({
         code: "workspace_repair_precondition_failed",
         reason: "seed_manifest_instance_mismatch",
@@ -617,7 +626,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
         .send({});
 
-      expect(res.status).toBe(200);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockStopRuntimeServicesForExecutionWorkspace).toHaveBeenCalledWith(
         expect.objectContaining({ executionWorkspaceId, workspaceCwd: fixture.workspaceCwd }),
       );
@@ -648,7 +657,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
         .send({});
 
-      expect(res.status).toBe(200);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockStopRuntimeServicesForExecutionWorkspace).toHaveBeenCalledTimes(1);
       expect(mockStartRuntimeServices).not.toHaveBeenCalled();
       expect(mockBuildWorkspaceRuntimeDesiredStatePatch).toHaveBeenCalledWith(
@@ -700,7 +709,7 @@ describe("execution workspace runtime control conflict and failure reconciliatio
         .post(`/api/execution-workspaces/${executionWorkspaceId}/runtime-commands/repair`)
         .send({});
 
-      expect(res.status).toBe(500);
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
       expect(res.body).toEqual({ error: "Internal server error" });
       expect(progress).toEqual(expect.arrayContaining([
         expect.objectContaining({ metadata: { seedFailurePhase: "restore" } }),
