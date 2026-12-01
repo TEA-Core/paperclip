@@ -249,6 +249,16 @@ describe("company decision service", () => {
     expect((await f.service.decide(context, DECISION_TEST_REQUEST)).status).toBe("succeeded");
     expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0]).toMatchObject({ agentId: f.agentId, projectId, amountCents: "2.0000000", state: "settled" });
   });
+  it("refuses a removed agent's deleted tombstone before reserving or paying", async () => {
+    const f = await fixture(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: "Removed agent task", assigneeAgentId: f.agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "running", invocationSource: "on_demand", responsibleUserId: "alice", contextSnapshot: { issueId } });
+    const context: DecisionContext = { companyId: f.companyId, feature: settingsDecisionTest, actor: { type: "agent", agentId: f.agentId, runId, companyId: f.companyId, source: "agent_jwt" } };
+    await db.update(agents).set({ status: "deleted" }).where(eq(agents.id, f.agentId));
+    expect(await f.service.decide(context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
+    expect(f.provider).not.toHaveBeenCalled();
+    expect(await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId))).toHaveLength(0);
+  });
   it("releases reservations when the provider rejects a request before model work", async () => {
     const f = await fixture();
     f.provider.mockResolvedValue({ noProviderWork: true, errorCode: "provider_auth_failed", receipt: { ...outcome.receipt, inputTokens: 0, costCents: "0", pricingProvenance: { source: "unknown", evidence: "HTTP 401" } } });
