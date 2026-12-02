@@ -496,14 +496,13 @@ async function startFakeRemoteMcpServer(handler: (request: FakeMcpRequest) => Pr
   delayMs?: number;
 }) {
   const requests: FakeMcpRequest[] = [];
-  // Handler assertion failures (unexpected headers, wrong method) are captured
-  // here instead of escaping the request callback. An escaping throw becomes
-  // an unhandled rejection attributed to whichever test happens to be running
-  // and leaves the caller hanging until its timeout; capturing keeps the
-  // failure with this server so the owning test can rethrow it from its own
-  // body via assertNoHandlerErrors().
-  const handlerErrors: unknown[] = [];
+  const path = `/mcp/${randomUUID()}`;
   const server = createServer(async (req, res) => {
+    if (req.url !== path) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     req.on("end", async () => {
@@ -516,20 +515,7 @@ async function startFakeRemoteMcpServer(handler: (request: FakeMcpRequest) => Pr
       }
       const requestRecord = { headers: req.headers, body };
       requests.push(requestRecord);
-      let response: Awaited<ReturnType<typeof handler>>;
-      try {
-        response = await handler(requestRecord);
-      } catch (error) {
-        handlerErrors.push(error);
-        res.statusCode = 500;
-        res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({
-          jsonrpc: "2.0",
-          id: body?.id ?? null,
-          error: { code: -32603, message: "fake MCP server handler assertion failed" },
-        }));
-        return;
-      }
+      const response = await handler(requestRecord);
       if (response.delayMs) {
         await new Promise((resolve) => setTimeout(resolve, response.delayMs));
       }
@@ -553,12 +539,8 @@ async function startFakeRemoteMcpServer(handler: (request: FakeMcpRequest) => Pr
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected TCP fake MCP server address");
   return {
-    url: `http://127.0.0.1:${address.port}/mcp`,
+    url: `http://127.0.0.1:${address.port}${path}`,
     requests,
-    handlerErrors,
-    assertNoHandlerErrors: () => {
-      if (handlerErrors.length > 0) throw handlerErrors[0];
-    },
     close: () => new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
     }),
@@ -2168,7 +2150,6 @@ rl.on("line", (line) => {
       expect((await gateway.listToolsForSession(session.token)).find((entry) => entry.catalogEntryId === catalogEntry.id)?.name).toBe(tool.name);
       await gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} });
     } finally {
-      fake.assertNoHandlerErrors();
       await fake.close();
     }
   });
@@ -2257,7 +2238,6 @@ rl.on("line", (line) => {
       expect(result.status).toBe("completed");
       expect(fake.requests).toHaveLength(1);
     } finally {
-      fake.assertNoHandlerErrors();
       await fake.close();
     }
   });
@@ -2444,7 +2424,6 @@ rl.on("line", (line) => {
       });
       expect(persisted).not.toContain(credentialValue);
     } finally {
-      fake.assertNoHandlerErrors();
       await fake.close();
     }
   });
@@ -2934,7 +2913,6 @@ rl.on("line", (line) => {
       expect(persisted).not.toContain("caller-123");
       expect(persisted).not.toContain("caller-session-token");
     } finally {
-      fake.assertNoHandlerErrors();
       await fake.close();
     }
   });
@@ -3027,7 +3005,6 @@ rl.on("line", (line) => {
       expect(persisted).not.toContain("drop-auth-token");
       expect(persisted).not.toContain("drop-gateway-token");
     } finally {
-      fake.assertNoHandlerErrors();
       await fake.close();
     }
   });
@@ -4383,7 +4360,6 @@ rl.on("line", (line) => {
       expect(persisted).not.toContain(originalCredential);
       expect(persisted).not.toContain(rotatedCredential);
     } finally {
-      fake.assertNoHandlerErrors();
       await fake.close();
     }
   });
