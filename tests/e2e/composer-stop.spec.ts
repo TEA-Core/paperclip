@@ -266,7 +266,11 @@ async function running(
             }
           return !!run;
         },
-        { timeout: 30_000 },
+        // A resumed card can wait for the periodic liveness backstop to wake it:
+        // once the replay-hold sweep has run, the reconcile only replays the
+        // settled action. CI shards run this spec on the default 30s scheduler
+        // interval, so the resume wait must outlast one full interval.
+        { timeout: resume ? 45_000 : 30_000 },
       )
       .toBe(true);
   } catch (error) {
