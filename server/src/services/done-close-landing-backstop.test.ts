@@ -5049,3 +5049,42 @@ describe("SUP-26042: a refused assignee wake neither repeats a report nor stops 
     expect(rows("issue.done_close_landing_draft_stranded")).toHaveLength(1);
   });
 });
+
+describe("SUP-26042: an unmeasured sibling defers the whole card", () => {
+  it("writes nothing while the merged sibling is unreadable, then treats the closed PR as superseded", async () => {
+    const wakeup = vi.fn().mockResolvedValue({ id: "wake" });
+    const { service } = makeService(
+      { candidates: [candidateRow()], existingLandingRows: [], ...ownDraftContext },
+      { wakeup },
+    );
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+      linkedPr(),
+      linkedPr({ id: "eo-368", number: 368, displayName: "paperclipai/paperclip#368" }),
+    ]);
+    let siblingReads = 0;
+    mockResolver(async (input: unknown) => {
+      if (!(input as { object: { externalId: string } }).object.externalId.endsWith("pull/368")) return closedSnapshot;
+      siblingReads += 1;
+      return siblingReads === 1 ? authUnavailable : mergedSnapshot;
+    });
+
+    const first = await service.sweep();
+
+    expect(first).toMatchObject({ deferred: 1, failed: 0, confirmed: 0 });
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+
+    const second = await service.sweep();
+
+    expect(second).toMatchObject({ deferred: 0, failed: 0, confirmed: 1 });
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "issue.done_close_landing_failed",
+      details: expect.objectContaining({ supersededBy: "paperclipai/paperclip#368" }),
+    }));
+  });
+});

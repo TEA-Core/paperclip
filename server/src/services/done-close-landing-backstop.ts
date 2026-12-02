@@ -886,7 +886,11 @@ export function createDoneCloseLandingBackstopService(
       const landed: Array<MeasuredLanding & { deliveryBaseRef: string }> = [];
       for (const pr of parkedPrs) {
         const landing = await measureLanding(pr);
-        if (landing?.state !== "merged") break;
+        if (landing === null) {
+          counts.deferred += 1;
+          return;
+        }
+        if (landing.state !== "merged") break;
         const deliveryBaseRef = await verifyDeliveryMerge(landing);
         if (!deliveryBaseRef) break;
         landed.push({ ...landing, deliveryBaseRef });
@@ -940,12 +944,14 @@ export function createDoneCloseLandingBackstopService(
       }
     }
 
+    let unmeasured = false;
     for (const pr of prs) {
       const prKey = `${pr.owner}/${pr.repo}#${pr.number}`;
       if (alreadyFailed.has(prKey) || alreadyConfirmed.has(prKey)) continue;
       const landing = await measureLanding(pr);
       if (landing === null) {
-        // Never disposition an unmeasured PR; retry on a later sweep.
+        // An unmeasured PR could be a merged sibling: retry on a later sweep.
+        unmeasured = true;
         counts.deferred += 1;
         continue;
       }
@@ -956,6 +962,7 @@ export function createDoneCloseLandingBackstopService(
       }
       measured.push(landing);
     }
+    if (unmeasured) return;
 
     const gatingFinalKey = closedUnmergedPark ? null : finalDeliveryKey;
     const finalMeasured = gatingFinalKey
