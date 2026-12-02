@@ -1166,16 +1166,9 @@ export function createDoneCloseLandingBackstopService(
           {},
           { authorType: "system" },
         );
-        if (opts.wakeup && issue.assigneeAgentId) {
-          await opts.wakeup(issue.assigneeAgentId, {
-            source: "automation",
-            triggerDetail: "system",
-            reason: "issue_commented",
-            payload: { issueId: issue.id, mutation: "comment" },
-          });
-        }
-        // The audit row follows the notification, or it would suppress a retry.
+        // The audit row follows the comment, or it would suppress a retry.
         await logActivity(db, audit);
+        await wakeAssignee(issue);
         counts.failed += 1;
         continue;
       }
@@ -1233,7 +1226,7 @@ export function createDoneCloseLandingBackstopService(
             },
           };
           // A merged sibling needs no notification. An unmerged draft's audit
-          // must follow the successful comment/wake, or it would suppress retry.
+          // must follow the successful comment, or it would suppress retry.
           if (hasMergedSibling) await logActivity(db, audit);
           else pendingDraftAudits.push(audit);
         }
@@ -1252,15 +1245,8 @@ export function createDoneCloseLandingBackstopService(
             {},
             { authorType: "system" },
           );
-          if (opts.wakeup && issue.assigneeAgentId) {
-            await opts.wakeup(issue.assigneeAgentId, {
-              source: "automation",
-              triggerDetail: "system",
-              reason: "issue_commented",
-              payload: { issueId: issue.id, mutation: "comment" },
-            });
-          }
           for (const audit of pendingDraftAudits) await logActivity(db, audit);
+          await wakeAssignee(issue);
           counts.draftStranded += 1;
         }
         continue;
@@ -1549,8 +1535,8 @@ export function createDoneCloseLandingBackstopService(
       counts.unarmable.push({ identifier: issue.identifier ?? issue.id, pr: prKey, reason: escalationReason });
       if (!alreadyEscalated.has(prKey)) {
         const reason = escalationReason;
-        // The park precedes notification, so a failed comment or wake leaves the
-        // card discoverable; it never replaces a draft or closed-unmerged park.
+        // The park precedes notification, so a failed comment leaves the card
+        // discoverable; it never replaces a draft or closed-unmerged park.
         if (!cardParked) {
           await deps.svc.update(issue.id, {
             status: "blocked",
@@ -1582,15 +1568,7 @@ export function createDoneCloseLandingBackstopService(
           {},
           { authorType: "system" },
         );
-        if (opts.wakeup && issue.assigneeAgentId) {
-          await opts.wakeup(issue.assigneeAgentId, {
-            source: "automation",
-            triggerDetail: "system",
-            reason: "issue_commented",
-            payload: { issueId: issue.id, mutation: "comment" },
-          });
-        }
-        // The ledger rows follow the notification, or they would suppress a retry.
+        // The ledger rows follow the comment, or they would suppress a retry.
         if (refusedHead) {
           // SUP-15315 (AC2): durable refusal row — the live head is not covered
           // by an authorized head, so no re-enqueue row is written for it.
@@ -1634,8 +1612,23 @@ export function createDoneCloseLandingBackstopService(
             refusal: isArmingRefusal,
           },
         });
+        await wakeAssignee(issue);
         counts.escalated += 1;
       }
+    }
+  }
+
+  async function wakeAssignee(issue: CandidateIssue) {
+    if (!opts.wakeup || !issue.assigneeAgentId) return;
+    try {
+      await opts.wakeup(issue.assigneeAgentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_commented",
+        payload: { issueId: issue.id, mutation: "comment" },
+      });
+    } catch (err) {
+      logger.warn({ err, issueId: issue.id }, "done-close landing backstop: assignee wake failed");
     }
   }
 

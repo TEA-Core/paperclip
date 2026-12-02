@@ -4936,13 +4936,13 @@ describe("SUP-26042: escalation parks stay in the sweep and retry their notifica
     expect(parkAction(mockUpdate.mock.calls[0]!)).toContain("Run gh pr ready 3158");
   });
 
-  it.each(["comment", "wake"])("retries an escalation from its park when the %s throws", async (failing) => {
+  it("retries an escalation from its park when the comment throws", async () => {
     const wakeup = vi.fn().mockResolvedValue({ id: "wake" });
     const state: DbState = { candidates: [candidateRow()], existingLandingRows: [], companyMergeArmingEnabled: false };
     const { service } = makeService(state, { wakeup });
     mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
     mockResolver(async () => openSnapshot);
-    (failing === "comment" ? mockAddComment : wakeup).mockRejectedValueOnce(new Error("notify failed"));
+    mockAddComment.mockRejectedValueOnce(new Error("comment failed"));
 
     await service.sweep();
     expect(escalatedRows()).toHaveLength(0);
@@ -4956,7 +4956,7 @@ describe("SUP-26042: escalation parks stay in the sweep and retry their notifica
 
     expect(result).toMatchObject({ candidates: 1, escalated: 1 });
     expect(escalatedRows()).toHaveLength(1);
-    expect(wakeup).toHaveBeenCalledTimes(failing === "comment" ? 1 : 2);
+    expect(wakeup).toHaveBeenCalledTimes(1);
   });
 
   it("negative control: a blocked card with an unmarked board action is not rediscovered", () => {
@@ -4965,5 +4965,87 @@ describe("SUP-26042: escalation parks stay in the sweep and retry their notifica
       unblockDescriptor: { owner: "board", action: "Manually merge or re-enqueue PR paperclipai/paperclip#3158" },
     });
     expect(selectLandingCandidates([unrelated], new Date("2026-08-12T00:00:00Z"), new Date("2026-08-18T00:00:00Z"))).toHaveLength(0);
+  });
+});
+
+describe("SUP-26042: a refused assignee wake neither repeats a report nor stops the card", () => {
+  const second = linkedPr({ number: 900, id: "eo-900", displayName: "paperclipai/paperclip#900" });
+  const rows = (action: string) => mockLogActivity.mock.calls
+    .map((call) => call[1] as { action: string; details: { pr: string } })
+    .filter((record) => record.action === action);
+
+  async function sweepTwice(input: { state: DbState; wakeup: ReturnType<typeof vi.fn>; action: string }) {
+    const { service } = makeService(input.state, { wakeup: input.wakeup });
+    const first = await service.sweep();
+    input.state.existingLandingRows.push(
+      ...rows(input.action).map((record) => ({ ...record, entityId: ISSUE })),
+    );
+    const parked = candidateRow({ status: "blocked" });
+    Object.assign(parked.issue, {
+      unblockDescriptor: (mockUpdate.mock.calls.at(-1)![1] as { unblockDescriptor: unknown }).unblockDescriptor,
+    });
+    input.state.candidates = [parked];
+    await service.sweep();
+    return first;
+  }
+
+  const pausedWake = () => vi.fn().mockRejectedValue(new HttpError(409, "Agent is not invokable"));
+  const acceptedWake = () => vi.fn().mockResolvedValue({ id: "wake" });
+
+  it.each([
+    ["paused assignee", pausedWake],
+    ["negative control: invokable assignee", acceptedWake],
+  ])("reports each closed-unmerged PR once across two sweeps (%s)", async (_name, makeWake) => {
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(), second]);
+    mockResolver(async () => closedSnapshot);
+
+    const result = await sweepTwice({
+      state: { candidates: [candidateRow()], existingLandingRows: [], ...ownDraftContext },
+      wakeup: makeWake(),
+      action: "issue.done_close_landing_failed",
+    });
+
+    expect(result.failed).toBe(2);
+    expect(mockAddComment).toHaveBeenCalledTimes(2);
+    expect(rows("issue.done_close_landing_failed").map((record) => record.details.pr)).toEqual([
+      "paperclipai/paperclip#3158",
+      "paperclipai/paperclip#900",
+    ]);
+  });
+
+  it.each([
+    ["paused assignee", pausedWake],
+    ["negative control: invokable assignee", acceptedWake],
+  ])("escalates each open PR once across two sweeps (%s)", async (_name, makeWake) => {
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(), second]);
+    mockResolver(async () => openSnapshot);
+
+    const result = await sweepTwice({
+      state: { candidates: [candidateRow()], existingLandingRows: [], companyMergeArmingEnabled: false },
+      wakeup: makeWake(),
+      action: "issue.done_close_landing_escalated",
+    });
+
+    expect(result.escalated).toBe(2);
+    expect(mockAddComment).toHaveBeenCalledTimes(2);
+    expect(rows("issue.done_close_landing_escalated")).toHaveLength(2);
+  });
+
+  it.each([
+    ["paused assignee", pausedWake],
+    ["negative control: invokable assignee", acceptedWake],
+  ])("reports a stranded draft once across two sweeps (%s)", async (_name, makeWake) => {
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr({ draft: true, headRefName: "SUP-13326-branch" })]);
+    mockResolver(async () => draftOpenSnapshot);
+
+    const result = await sweepTwice({
+      state: { candidates: [candidateRow()], existingLandingRows: [], ...ownDraftContext },
+      wakeup: makeWake(),
+      action: "issue.done_close_landing_draft_stranded",
+    });
+
+    expect(result.draftStranded).toBe(1);
+    expect(mockAddComment).toHaveBeenCalledTimes(1);
+    expect(rows("issue.done_close_landing_draft_stranded")).toHaveLength(1);
   });
 });
