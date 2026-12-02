@@ -41,15 +41,16 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
     const url = `postgres://paperclip:paperclip@127.0.0.1:${pid.split("\n")[3]}/paperclip`;
     const db = createDb(url);
     const company = await json(await request.post("/api/companies", { data: { name: `Legacy recovery ${action} ${Date.now()}` } }));
-    // queued_interrupt seeds a stranded queue: a terminal legacy run, an unlocked task, and a
-    // deferred user comment. That is the shape the periodic recovery sweep repairs by delivering
-    // the saved comment (resumeQueuedRuns stranded-queue promotion), so a tick landing between
-    // the seed and the Interrupt click completes the continuation first and the button never
-    // renders (measured: 2/20 and 8/40 failures with a 10s scheduler interval). Holding the task
-    // execution lock does not help, because sweepStaleIssueLocks clears a lock held by a
-    // terminal run and promotes the queue the same way. The sweeps cannot be scoped per spec,
-    // so engage the runtime dispatch quiesce (the gate that suppresses dispatch without
-    // cancelling anything) from before the seed until immediately before the click. The
+    // The seed is a resolved recovery action still holding replay blocked, which the periodic
+    // recovery pass treats as stale: it clears the hold, and the liveness backstop then runs the
+    // task to done before the test acts (task_retry: the recovery notice disappears;
+    // queued_interrupt: the Interrupt button never renders, measured 2/20 and 8/40 failures with
+    // a 10s scheduler interval). Holding the task execution lock does not help, because
+    // sweepStaleIssueLocks clears a lock held by a terminal run and promotes the queue the same
+    // way. The sweeps cannot be scoped per spec, so every variant that drives its own
+    // continuation engages the runtime dispatch quiesce (the gate that suppresses dispatch
+    // without cancelling anything) from before the seed until immediately before that action.
+    // automatic_message has no action: the periodic pass is what must run its saved input. The
     // quiesce carries a short TTL so an aborted test self-releases instead of parking the
     // shared server.
     let dispatchQuiesced = false;
@@ -84,9 +85,9 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
       } }));
       await recordTier2MergedDelivery(request, issue.id);
       const sourceRunId = randomUUID();
-      if (action === "queued_interrupt") {
+      if (action !== "automatic_message") {
         await json(await request.post("/api/instance/dispatch-quiesce", {
-          data: { reason: "legacy-failure-continuation queued_interrupt seed", ttlSeconds: 120 },
+          data: { reason: `legacy-failure-continuation ${action} seed`, ttlSeconds: 120 },
         }));
         dispatchQuiesced = true;
       }
@@ -162,6 +163,7 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
         // No Retry, duplicate message, or status change: the saved input runs.
       } else if (action === "message") {
         await page.getByRole("textbox", { name: "editable markdown" }).fill("Please continue the pending follow-up.");
+        await releaseDispatchQuiesce();
         await page.getByRole("button", { name: "Send", exact: true }).click();
       } else {
         // SUP-17740 (server-path drive, exec-CTO b4441ea3 §2): instead of waiting for and
@@ -177,6 +179,7 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
         // both drive the same server path; only the surface they started from differs.
         // json() asserts the wakeup dispatches (200), so a skipped/withheld admission
         // fails here instead of starving the post-dispatch completion waits.
+        await releaseDispatchQuiesce();
         await json(await request.post(`/api/agents/${agent.id}/wakeup`, {
           data: {
             source: "on_demand",
