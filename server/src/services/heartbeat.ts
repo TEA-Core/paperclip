@@ -13084,12 +13084,20 @@ export function heartbeatService(
             : null) ??
           readNonEmptyString(explicitResumeSessionParams?.sessionId),
       );
-      const resolvedExecutionWorkspaceMode = resolveExecutionWorkspaceMode({
-        projectPolicy: projectExecutionWorkspacePolicy,
-        issueSettings: issueExecutionWorkspaceSettings,
-        legacyUseProjectWorkspace:
-          issueAssigneeOverrides?.useProjectWorkspace ?? null,
-      });
+      // The exhausted-recovery mint (SUP-23493) names `agent_default`, but the
+      // create-time project-default auto-fill still stores the project's
+      // isolated mode in the card's settings, so resolution would pick an
+      // isolated git worktree and validate the unusable base checkout before
+      // the later git-sensitive exemption applies (SUP-24583). Only that exact
+      // card shape selects `agent_default`; every other issue keeps its policy.
+      const resolvedExecutionWorkspaceMode = isFailedSourceWorkspaceRecoveryCardIssue(issueContext)
+        ? "agent_default"
+        : resolveExecutionWorkspaceMode({
+            projectPolicy: projectExecutionWorkspacePolicy,
+            issueSettings: issueExecutionWorkspaceSettings,
+            legacyUseProjectWorkspace:
+              issueAssigneeOverrides?.useProjectWorkspace ?? null,
+          });
       const requestedExecutionWorkspaceMode =
         trustPreset.kind === "low_trust_review" &&
         resolvedExecutionWorkspaceMode === "shared_workspace"

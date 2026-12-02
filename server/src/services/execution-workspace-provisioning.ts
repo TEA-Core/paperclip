@@ -16,6 +16,7 @@ function readNonEmptyString(value: unknown): string | null {
 import { logger } from "../middleware/logger.js";
 import {
   assertGitWorktreeBaseWorkspaceReady,
+  isFailedSourceWorkspaceRecoveryCardIssue,
   assertProjectPrimaryBaseWorkspaceReady,
   buildEffectiveRunSessionConfigMetadata,
   buildEffectiveRunWorkspaceConfigMetadata,
@@ -561,7 +562,12 @@ export async function provisionIssueExecutionWorkspace(
 
   const hostExecutionWorkspaceConfig = input.isDotRun ? {} : stripHostWorkspaceProvisionForLowTrustSandbox({
     config: {
-      workspaceStrategy: input.projectExecutionWorkspacePolicy?.workspaceStrategy,
+      // The failed-source recovery card (SUP-24583) runs in `agent_default` mode, so the project's
+      // isolated git_worktree strategy must not be borrowed to realize a worktree off its
+      // unusable base checkout.
+      ...(isFailedSourceWorkspaceRecoveryCardIssue(issueRef)
+        ? {}
+        : { workspaceStrategy: input.projectExecutionWorkspacePolicy?.workspaceStrategy }),
       ...input.mergedConfig,
     },
     trustPreset: input.trustPreset,
