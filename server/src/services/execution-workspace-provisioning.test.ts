@@ -1046,7 +1046,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       return row!.branchName;
     }
 
-    it("carries the branch from the card's newest own row onto the fresh row, so final-approve narrowing resolves the PR", async () => {
+    it("carries the branch from the card's newest own shared_workspace row with strategyType project_primary onto the fresh row, so final-approve narrowing resolves the PR", async () => {
       const { result, issueId, companyId } = await provisionAfterPriorRows([
         { owner: "self", branchName: DELIVERY_BRANCH },
         { owner: "self", branchName: "fm/older-attempt" },
@@ -1139,9 +1139,9 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       expect(await persistedBranch(result)).toBeNull();
     });
 
-    it("does not carry a branch read from the card's own project_primary-mode row", async () => {
+    it.each(["project_primary", "legacy_mode"])("does not carry a branch read from the card's own %s-mode row", async (mode) => {
       const { result, issueId, companyId } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH, mode: "project_primary" },
+        { owner: "self", branchName: DELIVERY_BRANCH, mode },
       ]);
 
       expect(await persistedBranch(result)).toBeNull();

@@ -278,17 +278,25 @@ async function resolveIssueIdentifierAndDepth(
   return { identifier, depth: Number.isFinite(depth) ? depth : 0 };
 }
 
+const CARRY_SOURCE_ROW_MODES: Record<ExecutionWorkspace["mode"], true> = {
+  shared_workspace: true,
+  isolated_workspace: true,
+  operator_branch: true,
+  adapter_managed: true,
+  cloud_sandbox: true,
+};
+
 /**
  * SUP-26032: the delivery branch on this card's most recent own, non-archived
  * execution-workspace row for the same repository, or null. Newer branchless
  * rows are passed over (each wake mints one), but only the newest row that
  * records a branch is read: a refusal there never falls back to an older row.
- * The carry is refused when that branch is protected for the source row or for
- * the row it lands on (a `project_primary` source row records the project's own
- * checkout, never a card's delivery branch), and when any execution-workspace
- * row in the company that this card does not own records the same branch (a
- * branch another card or a sourceless row also claims is not provably this
- * card's delivery branch, ADR-091 D1).
+ * The carry reads only a source row whose mode is a valid execution-workspace
+ * mode, so `project_primary` and unknown modes are refused. It is also refused
+ * when the branch is protected by name or is a base or default ref, and when
+ * any execution-workspace row in the company that this card does not own
+ * records the same branch (a branch another card or a sourceless row also
+ * claims is not provably this card's delivery branch, ADR-091 D1).
  */
 async function resolvePriorOwnRowDeliveryBranch(
   db: Db,
@@ -298,7 +306,6 @@ async function resolvePriorOwnRowDeliveryBranch(
     projectId: string | null;
     repoUrl: string | null;
     baseRef: string | null;
-    workspaceMode: string;
     excludeExecutionWorkspaceId: string | null;
   },
 ): Promise<string | null> {
@@ -323,7 +330,7 @@ async function resolvePriorOwnRowDeliveryBranch(
     .orderBy(desc(executionWorkspaces.createdAt))
     .limit(1);
   const branch = prior?.branchName ?? null;
-  if (!branch || !isValidGitBranchName(branch)) return null;
+  if (!branch || !Object.hasOwn(CARRY_SOURCE_ROW_MODES, prior!.mode) || !isValidGitBranchName(branch)) return null;
   const projectRefs = input.projectId
     ? await db
         .select({ defaultRef: projectWorkspaces.defaultRef, repoRef: projectWorkspaces.repoRef })
@@ -331,12 +338,7 @@ async function resolvePriorOwnRowDeliveryBranch(
         .where(and(eq(projectWorkspaces.companyId, input.companyId), eq(projectWorkspaces.projectId, input.projectId)))
     : [];
   const defaultRefs = [prior!.baseRef, input.baseRef, ...projectRefs.flatMap((ref) => [ref.defaultRef, ref.repoRef])];
-  if (
-    isProtectedDeliveryBranch({ branch, defaultRefs, workspaceMode: prior!.mode }) ||
-    isProtectedDeliveryBranch({ branch, defaultRefs, workspaceMode: input.workspaceMode })
-  ) {
-    return null;
-  }
+  if (isProtectedDeliveryBranch({ branch, defaultRefs })) return null;
   const [foreignClaim] = await db
     .select({ id: executionWorkspaces.id })
     .from(executionWorkspaces)
@@ -1019,14 +1021,6 @@ export async function provisionIssueExecutionWorkspace(
     reusableExistingExecutionWorkspace.sourceIssueId != null &&
     reusableExistingExecutionWorkspace.sourceIssueId !== "" &&
     reusableExistingExecutionWorkspace.sourceIssueId !== issueId;
-  const freshExecutionWorkspaceMode =
-    input.effectiveExecutionWorkspaceMode === "isolated_workspace"
-      ? "isolated_workspace"
-      : input.effectiveExecutionWorkspaceMode === "operator_branch"
-        ? "operator_branch"
-        : input.effectiveExecutionWorkspaceMode === "agent_default"
-          ? "adapter_managed"
-          : "shared_workspace";
   const restoringExistingRow =
     resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace && reusableExistingExecutionWorkspace != null;
   const realizedOrRecordedBranch =
@@ -1043,7 +1037,7 @@ export async function provisionIssueExecutionWorkspace(
   // not archived) for the same repository. The approval-time resolver already
   // accepted that row's branch as this card's own delivery branch while the
   // card was bound to it, so the carry restores that verdict and widens
-  // nothing; a protected branch is refused exactly as the branch PATCH refuses it.
+  // nothing; a protected branch is refused.
   const priorOwnRowDeliveryBranch =
     realizedOrRecordedBranch === null &&
     !restoringOntoForeignRow &&
@@ -1055,7 +1049,6 @@ export async function provisionIssueExecutionWorkspace(
           projectId: resolvedProjectId,
           repoUrl: readNonEmptyString(executionWorkspace.repoUrl),
           baseRef: executionWorkspace.repoRef,
-          workspaceMode: restoringExistingRow ? reusableExistingExecutionWorkspace!.mode : freshExecutionWorkspaceMode,
           excludeExecutionWorkspaceId: restoringExistingRow ? reusableExistingExecutionWorkspace!.id : null,
         })
       : null;
@@ -1084,7 +1077,14 @@ export async function provisionIssueExecutionWorkspace(
               projectId: resolvedProjectId,
               projectWorkspaceId: resolvedProjectWorkspaceId,
               sourceIssueId: issueRef?.id ?? null,
-              mode: freshExecutionWorkspaceMode,
+              mode:
+                input.effectiveExecutionWorkspaceMode === "isolated_workspace"
+                  ? "isolated_workspace"
+                  : input.effectiveExecutionWorkspaceMode === "operator_branch"
+                    ? "operator_branch"
+                    : input.effectiveExecutionWorkspaceMode === "agent_default"
+                      ? "adapter_managed"
+                      : "shared_workspace",
               strategyType:
                 executionWorkspace.strategy === "git_worktree" ? "git_worktree" : "project_primary",
               name: branchNameForInitialPersistence ?? issueRef?.identifier ?? `workspace-${agent.id.slice(0, 8)}`,
