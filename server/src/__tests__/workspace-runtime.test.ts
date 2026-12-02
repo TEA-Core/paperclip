@@ -504,12 +504,9 @@ async function listenOnPort(port: number) {
 }
 
 async function findFreePort() {
-  const server = await listenOnPort(0);
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : null;
-  await closeNetServer(server);
-  if (!port) throw new Error("Failed to find a free test port");
-  return port;
+  const { basePort, servers } = await reserveContiguousPorts(1);
+  await closeNetServer(servers[0]!);
+  return basePort;
 }
 
 async function reserveContiguousPorts(count: number) {
@@ -11179,12 +11176,7 @@ describeEmbeddedPostgres("workspace runtime service control persistence", () => 
       workspaceModes: ["isolated_workspace", "isolated_workspace"],
     });
     const cleanupRuntimeHome = await createRuntimeHome();
-    // Ephemeral-range theft guard (see the slow-readiness test below): a stolen
-    // probe port shifts the fixed-port allocation and breaks the exact
-    // first-port assertion under load.
-    const baseReservation = await reserveContiguousPorts(1);
-    await closeNetServer(baseReservation.servers[0]!);
-    const basePort = baseReservation.basePort;
+    const basePort = await findFreePort();
     const config = fixedPortRuntimeConfig(basePort);
     const startedWorkspaceIds: string[] = [];
 
@@ -11254,14 +11246,7 @@ describeEmbeddedPostgres("workspace runtime service control persistence", () => 
     const fixture = await createRuntimeFixture();
     const cleanupRuntimeHome = await createRuntimeHome();
     const workspace = fixture.workspaces[0]!;
-    // Reserve the fixed base port out of the ephemeral range and hold it until
-    // just before the start. findFreePort() draws from the ephemeral range,
-    // where an outbound connection can steal the port between the probe and the
-    // child's bind; the start then lands on basePort + 1 and fails the
-    // exact-port assertions (seen once in 10 loaded full-file runs).
-    const baseReservation = await reserveContiguousPorts(1);
-    await closeNetServer(baseReservation.servers[0]!);
-    const basePort = baseReservation.basePort;
+    const basePort = await findFreePort();
     const spawnedMarkerPath = path.join(workspace.cwd, "slow-readiness-spawned.marker");
     const releaseMarkerPath = path.join(workspace.cwd, "slow-readiness-release.marker");
     const serverScript = [
@@ -11398,12 +11383,7 @@ describeEmbeddedPostgres("workspace runtime service control persistence", () => 
     const fixture = await createRuntimeFixture();
     const cleanupRuntimeHome = await createRuntimeHome();
     const workspace = fixture.workspaces[0]!;
-    // Same ephemeral-range theft guard as the slow-readiness test: the blocker
-    // must still own the base port when the first child binds. A stolen probe
-    // port makes the blocker's listen fail and the ready marker never appears.
-    const baseReservation = await reserveContiguousPorts(1);
-    await closeNetServer(baseReservation.servers[0]!);
-    const basePort = baseReservation.basePort;
+    const basePort = await findFreePort();
     const markerPath = path.join(workspace.cwd, "bind-race.marker");
     const blockerPidPath = path.join(workspace.cwd, "bind-race.pid");
     const blockerReadyPath = path.join(workspace.cwd, "bind-race.ready");
@@ -11736,26 +11716,6 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
     process.env.PAPERCLIP_HOME = paperclipHome;
     process.env.PAPERCLIP_INSTANCE_ID = `runtime-desired-reconcile-${randomUUID()}`;
 
-    const reservePorts = async () => {
-      const probes = [net.createServer(), net.createServer()];
-      try {
-        // Keep both sockets open until both allocations finish. Closing the
-        // first probe early lets the kernel return that same port again.
-        for (const probe of probes) await new Promise<void>((resolve, reject) => {
-          probe.once("error", reject);
-          probe.listen(0, "127.0.0.1", resolve);
-        });
-        return probes.map(probe => {
-          const address = probe.address();
-          if (!address || typeof address !== "object") throw new Error("Failed to reserve runtime reconciliation test port");
-          return address.port;
-        });
-      } finally {
-        await Promise.all(probes.filter(probe => probe.listening).map(probe => new Promise<void>((resolve, reject) => {
-          probe.close(error => error ? reject(error) : resolve());
-        })));
-      }
-    };
     const isLoopbackPortFree = async (port: number) => {
       const probe = net.createServer();
       return await new Promise<boolean>((resolve) => {
@@ -11775,8 +11735,10 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
       }
       throw new Error(`Port ${port} did not become free in time`);
     };
-    const [stoppedPort, livePort] = await reservePorts();
-    expect(stoppedPort).not.toBe(livePort);
+    const reservation = await reserveContiguousPorts(2);
+    await Promise.all(reservation.servers.map((server) => closeNetServer(server)));
+    const stoppedPort = reservation.basePort;
+    const livePort = stoppedPort + 1;
     const companyId = randomUUID();
     const projectId = randomUUID();
     const projectWorkspaceId = randomUUID();
@@ -12490,17 +12452,7 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
     process.env.PAPERCLIP_HOME = paperclipHome;
     process.env.PAPERCLIP_INSTANCE_ID = `runtime-unhealthy-adopt-${randomUUID()}`;
 
-    const portProbe = net.createServer();
-    await new Promise<void>((resolve) => portProbe.listen(0, "127.0.0.1", resolve));
-    const address = portProbe.address();
-    const stalePort = typeof address === "object" && address ? address.port : null;
-    await new Promise<void>((resolve, reject) => {
-      portProbe.close((err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-    expect(stalePort).toBeTypeOf("number");
+    const stalePort = await findFreePort();
 
     const companyId = randomUUID();
     const agentId = randomUUID();
