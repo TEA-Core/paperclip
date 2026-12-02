@@ -6467,6 +6467,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     [interruptQueuedComment],
   );
+  // A done or cancelled issue cannot be closed again (the server refuses a
+  // repeated done with 409), so "Stop and done" would stop the run and then
+  // report a failed task update.
+  const issueIsTerminal = issue?.status === "done" || issue?.status === "cancelled";
   const runFinalizationActions = useMemo<
     readonly IssueChatRunFinalizationAction[]
   >(
@@ -6485,22 +6489,27 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             () => undefined,
           ),
       },
-      {
-        id: "done",
-        label: "Stop and done",
-        pendingLabel: "Stopping and marking done...",
-        isPending:
-          stopAndFinalizeRun.isPending &&
-          stopAndFinalizeRun.variables?.status === "done",
-        disabled: stopAndFinalizeRun.isPending,
-        onSelect: (runId) =>
-          stopAndFinalizeRun.mutateAsync({ runId, status: "done" }).then(
-            () => undefined,
-            () => undefined,
-          ),
-      },
+      ...(issueIsTerminal
+        ? []
+        : [
+            {
+              id: "done" as const,
+              label: "Stop and done",
+              pendingLabel: "Stopping and marking done...",
+              isPending:
+                stopAndFinalizeRun.isPending &&
+                stopAndFinalizeRun.variables?.status === "done",
+              disabled: stopAndFinalizeRun.isPending,
+              onSelect: (runId: string) =>
+                stopAndFinalizeRun.mutateAsync({ runId, status: "done" }).then(
+                  () => undefined,
+                  () => undefined,
+                ),
+            },
+          ]),
     ],
     [
+      issueIsTerminal,
       stopAndFinalizeRun.isPending,
       stopAndFinalizeRun.mutateAsync,
       stopAndFinalizeRun.variables?.status,

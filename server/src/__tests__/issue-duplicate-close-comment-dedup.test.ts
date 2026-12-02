@@ -1,15 +1,17 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { sql, eq } from "drizzle-orm";
+import { and, sql, eq } from "drizzle-orm";
 import {
   afterAll,
   beforeAll,
   describe,
   expect,
   it,
+  vi,
 } from "vitest";
 import {
+  activityLog,
   agents,
   closeRegisteredClients,
   companies,
@@ -330,7 +332,14 @@ describeEmbeddedPostgres("duplicate close-comment dedup on terminal issues (SUP-
     expect(rows).toHaveLength(1);
   });
 
-  it("two simultaneous done-close PATCHes refuse without duplicating the caller comment", async () => {
+  async function waitingLocks() {
+    const [row] = await db.execute<{ waiting: number }>(
+      sql`select count(*)::int as waiting from pg_locks where not granted`,
+    );
+    return row?.waiting ?? 0;
+  }
+
+  it("two simultaneous done-close PATCHes refuse with one thread record and no duplicated caller comment", async () => {
     const { companyId, issueId, agentId, identifier } = await seedIssue(
       "SUP17808E",
       "done",
@@ -343,29 +352,63 @@ describeEmbeddedPostgres("duplicate close-comment dedup on terminal issues (SUP-
     );
     currentActor = boardActor(companyId);
 
-    const [first, second] = await Promise.all([
-      request(app)
-        .patch(`/api/issues/${identifier}`)
-        .send({
-          status: "done",
-          comment: "Closed at Tier 1 (landed): SUP-15882 twin literal.",
-        }),
-      request(app)
-        .patch(`/api/issues/${identifier}`)
-        .send({
-          status: "done",
-          comment: "Closed at Tier 1 (landed): SUP-15882 twin literal.",
-        }),
-    ]);
+    // Hold comment inserts until both refusals are in flight, so each one has
+    // read the thread before either record could land.
+    let releaseInserts!: () => void;
+    const insertsReleased = new Promise<void>((resolve) => {
+      releaseInserts = resolve;
+    });
+    let insertsHeld!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      insertsHeld = resolve;
+    });
+    const holder = db.transaction(async (tx) => {
+      await tx.execute(sql`lock table issue_comments in share mode`);
+      insertsHeld();
+      await insertsReleased;
+    });
+    await holding;
+    const pending = Promise.all(
+      [0, 1].map(() =>
+        request(app)
+          .patch(`/api/issues/${identifier}`)
+          .send({
+            status: "done",
+            comment: "Closed at Tier 1 (landed): SUP-15882 twin literal.",
+          })
+          .then((res) => res),
+      ),
+    );
+    try {
+      await vi.waitFor(async () => {
+        if ((await waitingLocks()) < 2) throw new Error("both refusals are not yet waiting");
+      }, { timeout: 20_000, interval: 25 });
+    } finally {
+      releaseInserts();
+      await holder;
+    }
+    const [first, second] = await pending;
 
     expect(first.status, JSON.stringify(first.body)).toBe(409);
     expect(second.status, JSON.stringify(second.body)).toBe(409);
     expect(first.body.code).toBe("done_transition_already_done");
     expect(second.body.code).toBe("done_transition_already_done");
+
+    // A retry of the same refused close adds an activity row, not a comment.
+    const third = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "done" });
+    expect(third.status, JSON.stringify(third.body)).toBe(409);
+
     const rows = await commentRowsFor(issueId);
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(2);
     expect(rows.filter((row) => row.id === target.id)).toHaveLength(1);
-    expect(rows.filter((row) => row.body.includes("done_transition_already_done"))).toHaveLength(2);
+    expect(rows.filter((row) => row.body.includes("done_transition_already_done"))).toHaveLength(1);
+    const refusals = await db
+      .select({ details: activityLog.details })
+      .from(activityLog)
+      .where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.done_transition_refused")));
+    expect(refusals).toHaveLength(3);
     expect(await statusOf(issueId)).toBe("done");
   });
 

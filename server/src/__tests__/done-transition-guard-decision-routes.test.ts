@@ -4440,7 +4440,9 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       });
     });
 
-    it("PATCH: a done re-asserted on an already closed card with headless approvals and a deleted branch is not refused (SUP-24233)", async () => {
+    // A done re-asserted on an already closed card is refused as already done
+    // at the request, before any delivered-head proof could refuse it.
+    it("PATCH: a done re-asserted on an already closed card with headless approvals and a deleted branch is refused only as already done (SUP-24233)", async () => {
       const seeded = await seedParticipantApprovedCard("S24236B");
       await bindDecisionRowsToHead(seeded.issueId, null);
       await db
@@ -4453,7 +4455,9 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
       const res = await request(app).patch(`/api/issues/${seeded.identifier}`).send({ status: "done", comment: "Still done." });
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("done_transition_already_done");
+      expect(res.body.details).toMatchObject({ stage: "request" });
       expect((await cardRow(seeded.issueId))?.status).toBe("done");
     });
 
@@ -4886,23 +4890,23 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       await expectCloseRefusedAfterReopen(seeded, res, "in_progress");
     });
 
-    // SUP-24240: a `done` close that records no decision compares the execution
-    // snapshot under the issue row lock, exactly as a decided close does. Two
-    // concurrent closes from the same unlocked read cannot both succeed: the one
-    // that reaches the lock second is refused with the decided path's conflict.
-    async function expectStaleCloseRefusedLikeDecidedClose(
+    // SUP-24240: two concurrent `done` closes from the same unlocked read
+    // cannot both succeed. The one that reaches the issue row lock second meets
+    // the committed close and is refused as already done before any snapshot
+    // compare, so the first close's completion stands.
+    async function expectStaleCloseRefusedAsAlreadyDone(
       seeded: SeededCard,
       stale: request.Response,
       winner: request.Response,
-      expectedDetails: Record<string, unknown> = { code: "review_stall_policy_changed", issueId: seeded.issueId, stageId: null },
     ) {
       expect(winner.status, JSON.stringify(winner.body)).toBe(200);
       expect(stale.status, JSON.stringify(stale.body)).toBe(409);
-      expect(stale.body.details).toEqual(expectedDetails);
+      expect(stale.body.code).toBe("done_transition_already_done");
+      expect(stale.body.details).toMatchObject({ stage: "locked_recheck", completedAt: winner.body.completedAt });
       expect(await statusOf(seeded.issueId)).toBe("done");
     }
 
-    it("PATCH: of two concurrent durable-approval closes, the one with the stale snapshot is refused", async () => {
+    it("PATCH: of two concurrent durable-approval closes, the one with the stale snapshot is refused as already done", async () => {
       const seeded = await seedParticipantApprovedCard("S24240A");
       let winner: request.Response | undefined;
 
@@ -4914,16 +4918,10 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         }),
       );
 
-      // SUP-24233: the winner's close is bound to the delivery head, so it
-      // writes the completed ladder. The stale close re-reads that state under
-      // the lock first and is refused by the durable-approval compare.
-      await expectStaleCloseRefusedLikeDecidedClose(seeded, stale, winner!, {
-        code: "durable_approval_close_conflict",
-        issueId: seeded.issueId,
-      });
+      await expectStaleCloseRefusedAsAlreadyDone(seeded, stale, winner!);
     });
 
-    it("PATCH: of two concurrent closes on a card with no review ladder, the one with the stale snapshot is refused", async () => {
+    it("PATCH: of two concurrent closes on a card with no review ladder, the one with the stale snapshot is refused as already done", async () => {
       const seeded = await seedIssueAwaitingReview("S24240B");
       await db.update(issues).set({ executionPolicy: null }).where(eq(issues.id, seeded.issueId));
       let winner: request.Response | undefined;
@@ -4936,7 +4934,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
         }),
       );
 
-      await expectStaleCloseRefusedLikeDecidedClose(seeded, stale, winner!);
+      await expectStaleCloseRefusedAsAlreadyDone(seeded, stale, winner!);
     });
 
     // Release-assurance B2: the closer of the `done` is a self-approval

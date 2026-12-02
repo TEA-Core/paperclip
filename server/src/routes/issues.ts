@@ -4744,7 +4744,9 @@ export function issueRoutes(
   // The record is a system comment in the issue thread — the surface every run
   // reads — carrying the HTTP status, the guard code, the reason, and the remedy.
   // Deduped per guard code within the last 50 comments so a retry does not stack
-  // an identical record.
+  // an identical record. A refusal keyed to a stored state (`oncePerState`) is
+  // posted at most once for that state, so a caller that keeps re-sending the
+  // refused write does not keep waking the thread.
   const TERMINAL_STATUS_REFUSAL_MARKER = "[Terminal status refused]";
 
   async function postTerminalStatusRefusalComment(
@@ -4758,9 +4760,43 @@ export function issueRoutes(
       runId: string | null;
       /** Board ruling 2026-10-02 (F1): the refusing caller's seat, so the record says whose remedy it is. */
       callerSeat?: CallerSeat;
+      /**
+       * Post at most one record per key: the issue row lock serializes the
+       * check and the insert, so concurrent refusals of the same state leave one.
+       */
+      oncePerState?: string;
     },
   ): Promise<void> {
-    const marker = `${TERMINAL_STATUS_REFUSAL_MARKER} ${input.code}`;
+    const marker = input.oncePerState
+      ? `${TERMINAL_STATUS_REFUSAL_MARKER} ${input.code} (${input.oncePerState})`
+      : `${TERMINAL_STATUS_REFUSAL_MARKER} ${input.code}`;
+    const lines = [
+      marker,
+      "",
+      `A terminal status write on this issue (status -> done) was refused with HTTP ${input.httpStatus} (\`${input.code}\`).`,
+      `Reason: ${input.error}`,
+      `Remedy: ${input.remedy}`,
+    ];
+    if (input.callerSeat) lines.push(`Caller seat: ${input.callerSeat}`);
+    if (input.runId) lines.push(`Refusing run: ${input.runId}`);
+    if (input.oncePerState) {
+      // Fail-closed like the path below; the row lock makes check-then-insert atomic.
+      await db.transaction(async (tx) => {
+        await tx.select({ id: issueRows.id }).from(issueRows).where(eq(issueRows.id, issueId)).for("update");
+        const [posted] = await tx
+          .select({ id: issueComments.id })
+          .from(issueComments)
+          .where(and(
+            eq(issueComments.issueId, issueId),
+            eq(issueComments.authorType, "system"),
+            sql`strpos(${issueComments.body}, ${marker}) > 0`,
+          ))
+          .limit(1);
+        if (posted) return;
+        await issueSvc.addComment(issueId, lines.join("\n"), {}, { authorType: "system" }, tx);
+      });
+      return;
+    }
     // Best-effort dedupe read: a read failure must not block the refusal itself. If
     // recent comments cannot be listed, post without dedupe — a stacked duplicate is
     // harmless next to a missing record.
@@ -4773,15 +4809,6 @@ export function issueRoutes(
     if (recent.some((c) => c.authorType === "system" && c.body?.includes(marker))) {
       return;
     }
-    const lines = [
-      marker,
-      "",
-      `A terminal status write on this issue (status -> done) was refused with HTTP ${input.httpStatus} (\`${input.code}\`).`,
-      `Reason: ${input.error}`,
-      `Remedy: ${input.remedy}`,
-    ];
-    if (input.callerSeat) lines.push(`Caller seat: ${input.callerSeat}`);
-    if (input.runId) lines.push(`Refusing run: ${input.runId}`);
     // Fail-closed (SUP-15878 precedent, SUP-17125): the thread record is the surface the
     // NEXT run reads, so persisting it is part of the refusal guarantee. A failure to
     // write it must NOT be swallowed and the 409/422 returned with no thread-readable
@@ -23051,32 +23078,58 @@ export function issueRoutes(
     // (SUP-13185).
     const effectiveStatus =
       typeof transition.patch.status === "string" ? transition.patch.status : requestedStatus;
-    if (effectiveStatus === "done" && existing.status === "done") {
-      const completedAt = existing.completedAt?.toISOString() ?? null;
+    // A repeated close must not re-stamp completion. It is refused with one 409
+    // at the request (the unlocked read is already done) and again under the
+    // issue row lock (a racing close committed after that read), so the first
+    // writer's completion stands and the losers never reach a later re-check.
+    const alreadyDoneError = "Issue is already done; reopen it before closing again.";
+    const alreadyDoneRefusal = (completedAt: Date | null, stage: "request" | "locked_recheck") =>
+      conflict(alreadyDoneError, {
+        code: "done_transition_already_done",
+        actorId: actor.actorId,
+        completedAt: completedAt?.toISOString() ?? null,
+        stage,
+      });
+    // One activity row per refused attempt; one thread record per completed
+    // state, so a caller that re-sends the close does not keep waking the thread.
+    const recordAlreadyDoneRefusal = async (completedAt: Date | null, stage: "request" | "locked_recheck") => {
+      const completedAtIso = completedAt?.toISOString() ?? null;
       await writeAuditLog(db, existing, "issue.done_transition_refused", {
         code: "done_transition_already_done",
         httpStatus: 409,
         reason: "already_done",
         actorId: actor.actorId,
-        completedAt,
+        completedAt: completedAtIso,
         decisionCarried: Boolean(transition.decision),
         runId: actor.runId ?? null,
         source: "done_transition_guard",
+        stage,
       });
       await postTerminalStatusRefusalComment(svc, existing.id, {
         httpStatus: 409,
         code: "done_transition_already_done",
-        error: "Issue is already done; reopen it before closing again.",
+        error: alreadyDoneError,
         remedy: "Reopen the issue before closing it again, then provide fresh completion evidence.",
         runId: actor.runId ?? null,
+        oncePerState: `completedAt ${completedAtIso ?? "unrecorded"}`,
       });
-      res.status(409).json({
-        error: "Issue is already done; reopen it before closing again.",
-        code: "done_transition_already_done",
-        details: { actorId: actor.actorId, completedAt },
-      });
-      return;
+    };
+    if (effectiveStatus === "done" && existing.status === "done") {
+      await recordAlreadyDoneRefusal(existing.completedAt, "request");
+      throw alreadyDoneRefusal(existing.completedAt, "request");
     }
+    // Set when a row-locked re-check finds the close already committed; the
+    // refusal is recorded after the rollback, outside the row lock.
+    const lockedAlreadyDone: { completedAt?: Date | null } = {};
+    const refuseIfLockedAlreadyDone = (locked: { status: string; completedAt: Date | null } | null) => {
+      if (effectiveStatus !== "done" || locked?.status !== "done") return;
+      lockedAlreadyDone.completedAt = locked.completedAt;
+      throw alreadyDoneRefusal(locked.completedAt, "locked_recheck");
+    };
+    const recordLockedAlreadyDoneRefusal = async () => {
+      if (lockedAlreadyDone.completedAt === undefined) return;
+      await recordAlreadyDoneRefusal(lockedAlreadyDone.completedAt, "locked_recheck");
+    };
     if (doneTier !== undefined && effectiveStatus === "done") {
       commentBody = resolvedDoneTierCommentBody ?? await resolveDoneTierSourcesOrRefuse({
         issue: existing,
@@ -23473,6 +23526,7 @@ export function issueRoutes(
       const computedSkipClose = trustedSameRequestSkippedIds.length > 0;
       if (!stallLockRequired && !snapshotCompareRequired && !durableApprovalClose && !computedSkipClose && !recordedApprovalClose) return;
       const locked = await svc.getByIdForUpdate(id, tx);
+      refuseIfLockedAlreadyDone(locked);
       if (
         computedSkipClose &&
         locked &&
@@ -23577,9 +23631,14 @@ export function issueRoutes(
       existing.assigneeAgentId &&
       (assigneeWillChange || terminalizingIssue)
     ) {
-      await db.transaction(async (tx) => {
-        await assertPatchExecutionDecisionLock(tx);
-      });
+      try {
+        await db.transaction(async (tx) => {
+          await assertPatchExecutionDecisionLock(tx);
+        });
+      } catch (err) {
+        await recordLockedAlreadyDoneRefusal();
+        throw err;
+      }
     }
 
     // Only this request may finish a mutation that intentionally stops its
@@ -24059,6 +24118,9 @@ export function issueRoutes(
             Object.assign(updateFields, entryProof.transition.patch);
             Object.assign(transition, entryProof.transition);
           }
+          // A racing close that committed after the unlocked read wins: this
+          // request is refused as already done before any other locked re-check.
+          if (effectiveStatus === "done") refuseIfLockedAlreadyDone(await svc.getByIdForUpdate(id, tx));
           // SUP-24429: re-read the stored requirement and status under the issue
           // row lock. A request that changed either after the unlocked read above
           // must not let this write store `done` together with record_only on a
@@ -24722,6 +24784,7 @@ export function issueRoutes(
           code: "review_entry_workspace_busy",
         });
       }
+      await recordLockedAlreadyDoneRefusal();
       if (recordOnlyCloseFlipLockedStored !== null) {
         await recordRecordOnlyCloseFlipRefusal(recordOnlyCloseFlipLockedStored, "locked_recheck");
       }

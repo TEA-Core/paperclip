@@ -12092,6 +12092,50 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
     }
   });
 
+  // The unlocked read sees `done`; a concurrent writer then reopens the card to
+  // `todo` and holds the row lock. The already-done refusal answers at the
+  // request stage, before any write transaction, so the record_only flip
+  // refusal at `locked_recheck` (done_transition_record_only_flip_refused) is
+  // no longer reachable for this interleaving. The request still writes
+  // nothing: the reopened row keeps its stored requirement and no
+  // reclassification is recorded.
+  it.each(["board", "agent"] as const)(
+    "refuses a %s close that the unlocked read saw as already done while the locked row is open again",
+    async (closer) => {
+      const { companyId, issueId, identifier } = await seedCard("repository_delivery", "done");
+      if (closer === "agent") {
+        const agentId = randomUUID();
+        await db.insert(agentsTable).values({
+          id: agentId, companyId, name: "Closer", role: "engineer", status: "active",
+          adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+        });
+        const runId = randomUUID();
+        await db.insert(heartbeatRunsTable).values({
+          id: runId, companyId, agentId, status: "running", contextSnapshot: { issueId },
+        });
+        currentActor = { type: "agent", agentId, companyId, source: "agent_key", runId } as Express.Request["actor"];
+      }
+      const release = await holdIssueRowLock(issueId, { status: "todo" });
+      try {
+        const pending = request(app)
+          .patch(`/api/issues/${identifier}`)
+          .send({ status: "done", deliveryRequirement: "record_only" })
+          .then((res) => res);
+        // The refusal's thread record waits for the reopening writer's row lock.
+        await waitForWaitingLocks(1);
+        await release();
+        const res = await pending;
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.code).toBe("done_transition_already_done");
+        expect(res.body.details).toMatchObject({ stage: "request", completedAt: null });
+        expect(await storedCard(issueId)).toEqual({ status: "todo", deliveryRequirement: "repository_delivery" });
+        expect(await reclassifiedRows(issueId)).toEqual([]);
+      } finally {
+        await release();
+      }
+    },
+  );
+
   it("rolls back a reclassification whose audit comment fails, so a committed flip never lacks its audit trail", async () => {
     const { issueId, identifier } = await seedCard("repository_delivery");
     mockIssueServiceAddComment.mockImplementation(async (realAddComment: AddCommentFn, ...args: unknown[]) => {
