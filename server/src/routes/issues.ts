@@ -6222,7 +6222,7 @@ export function issueRoutes(
             details: {
               issueId: issue.id,
               identifier: issue.identifier ?? null,
-              shas: nonexistentShas,
+              shas: refusedShas,
               results: citedShaResolution.results,
               decisionCarried,
               remedy,

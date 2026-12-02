@@ -198,7 +198,7 @@ export const DONE_TIER_TIER2_RECORD_ONLY_JSON =
 // Structured probeEvidence carries the grammar WITHOUT the Tier 2 prefix: the guard
 // composes the prefix itself (SUP-24079).
 export const DONE_TIER_RECORD_ONLY_PROBE_EVIDENCE_NOTE =
-  'probeEvidence excludes the "Closed at Tier 2 (live): " prefix because the guard composes that prefix; for a single instant, write "observed <UTC ISO-8601 timestamp>" in place of the range; include at least one probe-run counter: exit <exit code>, scanned=<count>, failed=<count>, or unevaluated=<count> (overrides and armed are decision counters, not probe-run counters)';
+  'probeEvidence excludes the "Closed at Tier 2 (live): " prefix because the guard composes that prefix; for a single instant, write "observed <UTC ISO-8601 timestamp>" in place of the range; the predicate must state the observed probe result: an explicit exit 0 and, for a scan, scanned=<count above 0> and failed=0 (overrides and armed are decision counters, not probe-run counters)';
 export const DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS =
   `${DONE_TIER_TIER2_RECORD_ONLY_JSON} (${DONE_TIER_RECORD_ONLY_PROBE_EVIDENCE_NOTE}); ${DONE_TIER_TIER1_LANDED_JSON}; ${DONE_TIER_TIER1_DELEGATED_JSON}`;
 // SUP-22570: the record_only close form. Advertised only on record_only issues,
@@ -2988,106 +2988,74 @@ const TIER2_RECORD_ONLY_PROBE_SHAPE_RE = new RegExp(
   "i",
 );
 
-// Named, token-anchored contradictions in the record-only declaration's trailing
-// predicate/result only. This is a bounded denylist, NOT natural-language verdict
-// inference: command/target text and unrelated comment prose are not evidence.
-// Numeric markers capture one COMPLETE signed decimal token (integer, fraction,
+// Positive proof over every declaration field except the probe command. A
+// `result: pass` is accepted only on observed probe-run COUNTERS — never on
+// vocabulary, so no prose denylist exists: expected-negative words such as
+// `REFUSED` or `failed closed` are valid report text and neither prove nor
+// contradict a pass. Judged over the declaration's TARGET and predicate/result
+// alike (a probe failure written into the target is as contradictory as one in
+// the predicate); the predicate alone supplies the positive proof.
+// A pass requires an explicit `exit 0`; a scan that asserts any of
+// scanned=/failed=/unevaluated= must also assert scanned=<N, N>0> and failed=0.
+// Command text and other comment lines are not evidence.
+//
+// Numeric counters capture one COMPLETE signed decimal token (integer, fraction,
 // or exponent form) and judge its numeric value, so `exit 0.0` / `exit -0` are zero.
 // scanned=/failed=/unevaluated= values must also be non-negative integers (an
-// optional sentence-ending period is allowed); checkRecordOnlyProbeCounters refuses
-// negative or fractional counts before these markers run. Keep these eight names
-// and forms synchronized with the done-close documentation.
+// optional sentence-ending period is allowed); negative or fractional counts are
+// refused as contradictions.
 const DECIMAL = String.raw`([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(?![\w]|\.\d)`;
 // Exact decimal zero test on the token text (no Number() coercion, which underflows
 // `1e-400` to 0): zero iff the mantissa has no nonzero digit, whatever the exponent.
 const DECIMAL_ZERO_RE = /^[+-]?(?:0+(?:\.0*)?|\.0+)(?:e[+-]?\d+)?$/i;
 const isZeroDecimal = (token: string) => DECIMAL_ZERO_RE.test(token);
 const isPositiveDecimal = (token: string) => !token.startsWith("-") && !isZeroDecimal(token);
-const numericMarker = (name: string, label: string, test: (token: string) => boolean) => {
-  const re = new RegExp(String.raw`\b${label}${DECIMAL}`, "gi");
-  return {
-    name,
-    matches: (text: string) => {
-      for (const m of text.matchAll(re)) {
-        if (test(m[1])) return true;
-      }
-      return false;
-    },
-  };
-};
-const phraseMarker = (name: string, pattern: RegExp) => ({
-  name,
-  matches: (text: string) => pattern.test(text),
-});
-const RECORD_ONLY_PASS_CONTRADICTIONS = [
-  numericMarker("exit_nonzero", String.raw`exit[ \t]+`, (t) => !isZeroDecimal(t)),
-  numericMarker("exited_nonzero", String.raw`exited[ \t]+`, (t) => !isZeroDecimal(t)),
-  numericMarker("failed_positive", "failed=", isPositiveDecimal),
-  numericMarker("scanned_zero", "scanned=", isZeroDecimal),
-  phraseMarker("non_clean", /\bnon-clean\b/i),
-  // Literal scan-failure contexts only; bare expected-negative "failed closed" stays valid.
-  phraseMarker("failed_closed", /\b(?:failed[ \t]+closed\.[ \t]+All|scan[ \t]+failed[ \t]+closed[ \t]+on[ \t]+all[ \t]+4[ \t]+repos)\b/i),
-  // Judged on the whole predicate except a trailing run of `--vet` hand-vet entries
-  // that follows a clean primary scan (see recordOnlyRefusedScope).
-  phraseMarker("refused", /\bREFUSED\b/),
-  phraseMarker("partial_failure", /\bpartial[ \t]+failure\b/i),
-] as const;
 
-// The primary evidence is the counters asserted in this declaration's predicate,
-// never the command, target, other comment lines, or historical invocations.
-// Retain the bounded marker list above unchanged as a secondary check.
 const RECORD_ONLY_PROBE_RUN_COUNTER_RE = new RegExp(
-  String.raw`\b(exit[ \t]+|(?:scanned|failed|unevaluated)=)${DECIMAL}`,
+  String.raw`\b(exit(?:ed)?[ \t]+|(?:scanned|failed|unevaluated)=)${DECIMAL}`,
   "gi",
 );
 const RECORD_ONLY_PROBE_COUNTERS_REQUIRED_ENV = "PAPERCLIP_RECORD_ONLY_PROBE_COUNTERS_REQUIRED";
 
-// A `--vet=N --repo=OWNER/REPO` hand-vet prints REFUSED for a missing approval
-// status, which is expected evidence and not a failed scan. Only that exact entry
-// shape, as the trailing run of the predicate after the primary scan's counters, is
-// exempt from the REFUSED marker. Entries are separated by `;` or `,`.
-const HAND_VET_ENTRY =
-  String.raw`--vet=\d+ --repo=[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:: | - | )REFUSED(?: missing [\w/. -]+)?`;
-const HAND_VET_TAIL_RE = new RegExp(String.raw`^${HAND_VET_ENTRY}(?:[;,] ${HAND_VET_ENTRY})*$`);
-const RECORD_ONLY_HAND_VET_FORM =
-  "REFUSED is accepted only in hand-vet entries of the exact form " +
-  "`--vet=<digits> --repo=<owner>/<repo> REFUSED missing <text>`, separated by `; `, " +
-  "forming the whole tail of the predicate after a primary scan asserting `exit 0` and `armed=0`; " +
-  "keep each vet's nonzero exit code outside the predicate.";
-
-// The text the REFUSED marker is judged on. REFUSED is exempt only in the hand-vet
-// tail, and only when the primary scan portion before it asserts an explicit
-// `exit 0` and `armed=0` (every armed= counter zero) and holds no `--vet` or
-// REFUSED text itself. Anything else is judged whole, so a REFUSED primary probe,
-// unrelated REFUSED text, or a lookalike vet line in the middle stays fatal.
-function recordOnlyRefusedScope(predicate: string): string {
-  const tailStart = predicate.indexOf("--vet=");
-  if (tailStart < 0) return predicate;
-  const primary = predicate.slice(0, tailStart);
-  if (!HAND_VET_TAIL_RE.test(predicate.slice(tailStart).trim().replace(/\.$/, ""))) return predicate;
-  const counters = [...primary.matchAll(RECORD_ONLY_PROBE_RUN_COUNTER_RE)];
-  const explicitExitZero = counters.some((m) => m[1]!.trim().toLowerCase() === "exit" && isZeroDecimal(m[2]!));
-  const armed = [...primary.matchAll(new RegExp(String.raw`\barmed=${DECIMAL}`, "gi"))];
-  const armedZero = armed.length > 0 && armed.every((m) => isZeroDecimal(m[1]!));
-  return explicitExitZero && armedZero ? primary : predicate;
-}
+// A sanctioned `--vet` hand-vet exits 1 when it refuses a candidate for a missing
+// approval status; that is the expected verdict, not a failed probe. Only that
+// exact `--vet[=<digits>] [--repo=<owner>/<repo>] exit 1` form is exempt from the
+// counters; any other exit code, or an `exit 1` elsewhere, still counts.
+const RECORD_ONLY_SANCTIONED_VET_EXIT_RE = new RegExp(
+  String.raw`--vet(?:=\d+)?(?:[ \t]+--repo=[^\s\x60]+)?\x60?[ \t]+exit(?:ed)?[ \t]+1(?![\w]|\.\d)`,
+  "gi",
+);
 
 const NON_NEGATIVE_INTEGER_RE = /^\+?\d+\.?$/;
 
-function checkRecordOnlyProbeCounters(predicateResult: string): DoneTierDeclarationResult | null {
-  let hasProbeRunCounter = false;
-  for (const match of predicateResult.matchAll(RECORD_ONLY_PROBE_RUN_COUNTER_RE)) {
-    hasProbeRunCounter = true;
-    const counter = match[1]!.trim().replace(/=$/, "").toLowerCase();
-    const value = match[2]!;
-    // scanned/failed/unevaluated are counts: a negative or fractional value is not a count.
-    const invalidCount = counter !== "exit" && !NON_NEGATIVE_INTEGER_RE.test(value);
-    const contradicts = invalidCount || (counter === "exit"
-      ? !isZeroDecimal(value)
-      : counter === "scanned"
-        ? isZeroDecimal(value)
-        : isPositiveDecimal(value));
-    if (contradicts) {
+interface RecordOnlyProbeCounter {
+  name: "exit" | "scanned" | "failed" | "unevaluated";
+  value: string;
+}
+
+function recordOnlyProbeCounters(text: string): RecordOnlyProbeCounter[] {
+  const withoutVetExits = text.replace(RECORD_ONLY_SANCTIONED_VET_EXIT_RE, " ");
+  return [...withoutVetExits.matchAll(RECORD_ONLY_PROBE_RUN_COUNTER_RE)].map((match) => ({
+    name: match[1]!.trim().replace(/=$/, "").toLowerCase().replace(/^exited$/, "exit") as RecordOnlyProbeCounter["name"],
+    value: match[2]!,
+  }));
+}
+
+function checkRecordOnlyProbeCounters(target: string, predicateResult: string): DoneTierDeclarationResult | null {
+  const predicateCounters = recordOnlyProbeCounters(predicateResult);
+  for (const [field, counters] of [
+    ["target", recordOnlyProbeCounters(target)],
+    ["predicate", predicateCounters],
+  ] as const) {
+    for (const { name: counter, value } of counters) {
+      // scanned/failed/unevaluated are counts: a negative or fractional value is not a count.
+      const invalidCount = counter !== "exit" && !NON_NEGATIVE_INTEGER_RE.test(value);
+      const contradicts = invalidCount || (counter === "exit"
+        ? !isZeroDecimal(value)
+        : counter === "scanned"
+          ? isZeroDecimal(value)
+          : isPositiveDecimal(value));
+      if (!contradicts) continue;
       const marker = invalidCount ? `${counter}_invalid_count`
         : counter === "exit" ? "exit_nonzero"
         : counter === "scanned" ? "scanned_zero" : `${counter}_positive`;
@@ -3096,25 +3064,36 @@ function checkRecordOnlyProbeCounters(predicateResult: string): DoneTierDeclarat
         `predicate genuinely passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
       return {
         ...refuseTier2(
-          `record-only close Tier 2 result: pass contradicts probe-run counter ${counter}=${value} (${marker}); ` +
-          remedy,
+          `record-only close Tier 2 result: pass contradicts probe-run counter ${counter}=${value} (${marker}) ` +
+          `in the declaration ${field}; ${remedy}`,
         ),
         code: "done_transition_record_only_probe_contradiction",
         remedy,
       };
     }
   }
-  if (hasProbeRunCounter) return null;
+
+  // Positive proof from the predicate. Every asserted counter is already known
+  // consistent, so the proof is: an explicit exit 0, and for a scan its
+  // scanned>0 and failed=0 asserted too.
+  const asserts = (name: RecordOnlyProbeCounter["name"]) => predicateCounters.some((c) => c.name === name);
+  const assertsScanCounter = asserts("scanned") || asserts("failed") || asserts("unevaluated");
+  const missing = [
+    ...(asserts("exit") ? [] : ["exit 0"]),
+    ...(assertsScanCounter && !asserts("scanned") ? ["scanned=<count above 0>"] : []),
+    ...(assertsScanCounter && !asserts("failed") ? ["failed=0"] : []),
+  ];
+  if (missing.length === 0) return null;
 
   const remedy =
-    "Add at least one observed probe-run counter to the declaration's result: pass predicate: " +
-    "exit <exit code>, scanned=<count>, failed=<count>, or unevaluated=<count>. " +
+    `Add the observed probe result to the result: pass predicate: ${missing.join(", ")}. ` +
+    "A pass is proven only by an explicit exit 0 and, for a scan, scanned=<count above 0> and failed=0. " +
     "Use the actual probe result; overrides=0 and armed=0 do not show that the probe ran. " +
     `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
-  const reason = "record-only close Tier 2 result: pass is undetermined: no probe-run counter " +
-    `(exit, scanned, failed, unevaluated) was asserted. ${remedy}`;
+  const reason = "record-only close Tier 2 result: pass is undetermined: the predicate does not assert " +
+    `${missing.join(", ")}. ${remedy}`;
   // Fork kill-switch convention: unset/empty defaults ON; an explicit false
-  // value disables only the new missing-counter refusal, never contradictions.
+  // value disables only the missing-proof refusal, never contradictions.
   if (/^(0|false|off|no)$/i.test(process.env[RECORD_ONLY_PROBE_COUNTERS_REQUIRED_ENV]?.trim() ?? "")) {
     logger.warn(
       { code: "done_transition_record_only_probe_missing_counter", mode: "log_only", remedy },
@@ -3312,26 +3291,8 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
   // feeds, which the `[ \t]+` counter separators do not match) so `exit<NBSP>0` is
   // judged like `exit 0` instead of drawing a false missing-counter refusal.
   const normalizedPredicate = predicateResult!.replace(/\s+/g, " ");
-  const counterRefusal = checkRecordOnlyProbeCounters(normalizedPredicate);
+  const counterRefusal = checkRecordOnlyProbeCounters(observedTarget!.replace(/\s+/g, " "), normalizedPredicate);
   if (counterRefusal) return counterRefusal;
-  const refusedScope = recordOnlyRefusedScope(normalizedPredicate);
-  for (const marker of RECORD_ONLY_PASS_CONTRADICTIONS) {
-    if (marker.matches(marker.name === "refused" ? refusedScope : normalizedPredicate)) {
-      const remedy =
-        "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
-        "predicate genuinely passes. " +
-        (marker.name === "refused" ? `${RECORD_ONLY_HAND_VET_FORM} ` : "") +
-        `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
-      return {
-        ...refuseTier2(
-          `record-only close Tier 2 result: pass contradicts failed probe evidence (${marker.name}); ` +
-          remedy,
-        ),
-        code: "done_transition_record_only_probe_contradiction",
-        remedy,
-      };
-    }
-  }
   // Every accepting door persists this audit as issue.done_transition_tier2_close
   // in the terminal write's transaction. tierForm=record-only counts this class;
   // contradictions above never mint a green row or an accepted-failure event.
