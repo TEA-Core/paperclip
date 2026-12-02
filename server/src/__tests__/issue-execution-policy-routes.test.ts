@@ -5660,8 +5660,9 @@ describe("issue execution policy routes", () => {
       // locked reads (stage-decision lock and snapshot revalidation) before the
       // final delivery preflight detects the replacement run. The assignee
       // write adds one more: the execution-policy seat rules are re-judged
-      // against the locked row.
-      expect(mockIssueService.getByIdForUpdate).toHaveBeenCalledTimes(6);
+      // against the locked row. The close write also re-checks already-done
+      // under the row lock before any other locked re-check.
+      expect(mockIssueService.getByIdForUpdate).toHaveBeenCalledTimes(7);
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
     });
