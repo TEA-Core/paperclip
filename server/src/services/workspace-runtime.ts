@@ -1346,9 +1346,11 @@ const GIT_WORKTREE_RECORDED_BRANCH_FETCH_FAILED_REASON = "git_worktree_recorded_
 // example `git checkout` on a held index.lock, or a `git status` read that did
 // not complete). The worktree itself may be switchable, so a retry can succeed.
 const GIT_WORKTREE_RECORDED_BRANCH_SWITCH_FAILED_REASON = "git_worktree_recorded_branch_switch_failed";
-// Safe repair was blocked only by a held git index lock or by a runtime
-// service on the workspace that has not stopped yet. Both clear on their own.
+// Safe repair was blocked only by a held git index lock or by runtime services
+// on the workspace that are starting or stopping. Both clear on their own; a
+// running or failed service does not, so it stays a structural refusal.
 const GIT_WORKTREE_REPAIR_BUSY_REASON = "git_worktree_repair_busy";
+const TRANSITIONAL_RUNTIME_SERVICE_STATUSES = new Set(["starting", "stopping", "provisioning"]);
 const WORKTREE_METADATA_MISSING_REASON = "worktree_metadata_missing";
 
 type GitWorktreeCleanliness = SharedGitWorktreeBranchIncoherenceEvidence["cleanliness"];
@@ -1492,7 +1494,7 @@ function executionWorkspaceUsesInheritedProjectRuntimeServices(
   return !readExecutionWorkspaceConfig((row.metadata as Record<string, unknown> | null) ?? null)?.workspaceRuntime;
 }
 
-async function findActiveRuntimeServiceBlockingDirtyQuarantine(input: {
+async function findActiveRuntimeServicesBlockingDirtyQuarantine(input: {
   db: Db;
   workspace: typeof executionWorkspaces.$inferSelect;
 }) {
@@ -1510,7 +1512,7 @@ async function findActiveRuntimeServiceBlockingDirtyQuarantine(input: {
         eq(workspaceRuntimeServices.executionWorkspaceId, input.workspace.id),
       );
 
-  const [service] = await input.db
+  const services = await input.db
     .select({
       id: workspaceRuntimeServices.id,
       serviceName: workspaceRuntimeServices.serviceName,
@@ -1519,9 +1521,8 @@ async function findActiveRuntimeServiceBlockingDirtyQuarantine(input: {
     })
     .from(workspaceRuntimeServices)
     .where(and(serviceScopeCondition, ne(workspaceRuntimeServices.status, "stopped")))
-    .orderBy(desc(workspaceRuntimeServices.updatedAt), desc(workspaceRuntimeServices.createdAt))
-    .limit(1);
-  return service ?? null;
+    .orderBy(desc(workspaceRuntimeServices.updatedAt), desc(workspaceRuntimeServices.createdAt));
+  return services;
 }
 
 async function assertDirtyQuarantineRuntimeServicesStopped(input: {
@@ -1545,16 +1546,18 @@ async function assertDirtyQuarantineRuntimeServicesStopped(input: {
     throw branchIncoherenceValidationFailure(input.evidence);
   }
 
-  const activeService = await findActiveRuntimeServiceBlockingDirtyQuarantine({
+  const activeServices = await findActiveRuntimeServicesBlockingDirtyQuarantine({
     db: input.db,
     workspace,
   });
+  const activeService = activeServices[0];
   if (!activeService) return;
 
   input.evidence.safeRepair.eligible = false;
   input.evidence.safeRepair.reason =
     `dirty quarantine repair requires runtime service "${activeService.serviceName}" (${activeService.id}) to be stopped; current status is ${activeService.status}`;
-  input.evidence.safeRepair.blockedOnlyByRepairBusy = true;
+  input.evidence.safeRepair.blockedOnlyByRepairBusy = activeServices.every((service) =>
+    TRANSITIONAL_RUNTIME_SERVICE_STATUSES.has(service.status));
   throw branchIncoherenceValidationFailure(input.evidence);
 }
 
@@ -2150,8 +2153,7 @@ function isGitIndexContentionError(error: unknown) {
   return (
     gitErrorIncludes(error, "index.lock") ||
     gitErrorIncludes(error, "index lock") ||
-    gitErrorIncludes(error, "another git process") ||
-    gitErrorIncludes(error, "Unable to create")
+    gitErrorIncludes(error, "another git process")
   );
 }
 

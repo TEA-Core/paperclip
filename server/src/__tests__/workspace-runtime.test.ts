@@ -9714,9 +9714,10 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
     await expect(readGit(worktreePath, ["status", "--porcelain", "--untracked-files=all"])).resolves.not.toBe("");
   }, 20_000);
 
-  // A runtime service that has not stopped yet blocks the quarantine only
-  // until it stops, so the refusal is retryable and the next attempt repairs.
-  it.each(["running", "stopping"] as const)(
+  // A runtime service that is starting or stopping blocks the quarantine only
+  // until it settles, so the refusal is retryable. A running or failed service
+  // does not stop by itself, so that refusal waits for a manual repair.
+  it.each(["starting", "stopping"] as const)(
     "refuses dirty quarantine repair while a runtime service is %s, retryably, and repairs once it stops",
     async (serviceStatus) => {
       const expectedBranch = "PAP-458-recorded";
@@ -9796,6 +9797,84 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
       const restored = await restoreDirtyQuarantine({ repoRoot, worktreePath, expectedBranch, actualBranch, ids });
       expect(restored?.branchName).toBe(expectedBranch);
       await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(expectedBranch);
+    },
+    20_000,
+  );
+
+  it(
+    "refuses dirty quarantine repair structurally while a runtime service is running",
+    async () => {
+      const serviceStatus = "running";
+      const expectedBranch = "PAP-458-recorded";
+      const actualBranch = "PAP-458-live";
+      const { repoRoot, worktreePath } = await createDirtyMismatchRepo({ expectedBranch, actualBranch });
+      const ids = await seedDirtyQuarantineRecords({
+        repoRoot,
+        worktreePath,
+        expectedBranch,
+        actualBranch,
+        sourceIdentifier: "PAP-458",
+        claimant: "none",
+      });
+      const runtimeServiceId = randomUUID();
+      await db.insert(workspaceRuntimeServices).values({
+        id: runtimeServiceId,
+        companyId: ids.companyId,
+        projectId: ids.projectId,
+        projectWorkspaceId: ids.projectWorkspaceId,
+        executionWorkspaceId: ids.sourceWorkspaceId,
+        issueId: ids.sourceIssueId,
+        scopeType: "execution_workspace",
+        scopeId: ids.sourceWorkspaceId,
+        serviceName: "paperclip-dev",
+        status: serviceStatus,
+        lifecycle: "shared",
+        reuseKey: `execution_workspace:${ids.sourceWorkspaceId}:paperclip-dev`,
+        command: "pnpm dev",
+        cwd: worktreePath,
+        port: 49195,
+        url: "http://127.0.0.1:49195",
+        provider: "local_process",
+        providerRef: "999999",
+        ownerAgentId: ids.agentId,
+        startedByRunId: ids.runId,
+        lastUsedAt: new Date(),
+        startedAt: new Date(),
+        stoppedAt: null,
+        stopPolicy: { type: "manual" },
+        healthStatus: "healthy",
+      });
+
+      await expect(restoreDirtyQuarantine({
+        repoRoot,
+        worktreePath,
+        expectedBranch,
+        actualBranch,
+        ids,
+      })).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        resultJson: {
+          workspaceValidation: expect.objectContaining({
+            reason: "git_worktree_branch_incoherence",
+            cleanliness: "dirty",
+            safeRepair: expect.objectContaining({
+              eligible: false,
+              attempted: false,
+              succeeded: false,
+              blockedOnlyByRepairBusy: false,
+              reason: expect.stringContaining(`current status is ${serviceStatus}`),
+            }),
+          }),
+        },
+      });
+      await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(actualBranch);
+      await expect(readGit(worktreePath, ["status", "--porcelain", "--untracked-files=all"])).resolves.not.toBe("");
+      await expect(readGit(repoRoot, [
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "refs/paperclip/rescue",
+      ])).resolves.toBe("");
+
     },
     20_000,
   );
