@@ -114,6 +114,16 @@ const SOURCE_RANK: Record<AttentionSourceKind, number> = {
 const PENDING_INTERACTION_STATUSES = ["pending"] as const;
 const OPEN_RECOVERY_STATUSES = ["active", "escalated"] as const;
 const HUMAN_RECOVERY_OWNER_TYPES = ["user", "board"] as const;
+const WORKSPACE_VALIDATION_RECOVERY_CAUSE = "workspace_validation_failed";
+const MANUAL_REPAIR_REQUIRED_WAKE_POLICY = "manual_repair_required";
+
+// Recovery parks a workspace validation failure that a retry cannot clear
+// with this wake policy: it wakes nobody and the stale sweep skips it.
+function isParkedWorkspaceValidationRecovery(recovery: { cause: string; wakePolicy: unknown }) {
+  return recovery.cause === WORKSPACE_VALIDATION_RECOVERY_CAUSE
+    && (recovery.wakePolicy as { type?: unknown } | null)?.type === MANUAL_REPAIR_REQUIRED_WAKE_POLICY;
+}
+
 const DETAIL_EXCERPT_LENGTH = 160;
 const DETAIL_IMAGE_LIMIT = 3;
 const OPEN_DECISION_DEFAULT_LIMIT = 500;
@@ -1515,6 +1525,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               eq(issueRecoveryActions.kind, TIMER_DISPATCH_PARK_RECOVERY_KIND),
               eq(issueRecoveryActions.cause, TIMER_DISPATCH_PARK_RECOVERY_CAUSE),
             ),
+            // A workspace validation failure that a retry cannot clear is
+            // parked for a manual repair: recovery wakes nobody and the sweep
+            // skips it, so the board must see it here.
+            and(
+              eq(issueRecoveryActions.cause, WORKSPACE_VALIDATION_RECOVERY_CAUSE),
+              sql`${issueRecoveryActions.wakePolicy} ->> 'type' = ${MANUAL_REPAIR_REQUIRED_WAKE_POLICY}`,
+            ),
           ),
         ))
         .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
@@ -1555,16 +1572,18 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           },
           whyNow: recovery.status === "escalated"
             ? "Recovery action escalated to a human owner."
-            : recovery.ownerType === "agent"
-              ? "Parked with no live continuation path; its assignee must finish, link a blocker, arm a monitor, or reassign."
-              : "Recovery action is assigned to a human owner.",
+            : isParkedWorkspaceValidationRecovery(recovery)
+              ? "Workspace validation failed in a way a retry cannot clear; repair the workspace, then resolve this recovery action or comment on the issue to resume."
+              : recovery.ownerType === "agent"
+                ? "Parked with no live continuation path; its assignee must finish, link a blocker, arm a monitor, or reassign."
+                : "Recovery action is assigned to a human owner.",
           decisionVerbs: decisionVerbs(
             { id: "resolve", label: "Resolve", description: "Record the recovery outcome." },
             { id: "reassign", label: "Reassign", description: "Move the recovery to another owner." },
             { id: "cancel", label: "Cancel", description: "Cancel the recovery action." },
           ),
           inlineResolvable: false,
-          entryRule: "issue_recovery_actions.status in ('active','escalated') and (owner_type in ('user','board') or kind = 'issue_graph_liveness' and cause = 'in_progress_without_live_continuation_path')",
+          entryRule: "issue_recovery_actions.status in ('active','escalated') and (owner_type in ('user','board') or kind = 'issue_graph_liveness' and cause = 'in_progress_without_live_continuation_path' or cause = 'workspace_validation_failed' and wake_policy->>'type' = 'manual_repair_required')",
           exitRule: "Recovery action resolves, is cancelled, or moves back to an agent/system owner.",
           dedupKey,
           severity: recovery.status === "escalated" ? "high" : "medium",

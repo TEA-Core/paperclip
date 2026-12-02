@@ -611,6 +611,62 @@ function readWorkspaceValidationFingerprint(
   return readNonEmptyString(payload?.fingerprint);
 }
 
+// Workspace validation reasons that can clear without a repair:
+// - an external read that can fail once and succeed unchanged on the next
+//   attempt: cloning the base repository, listing the git worktree registry,
+//   fetching the recorded branch from origin;
+// - a git command that failed during the clean switch to the recorded branch,
+//   or while attaching an existing branch (for example a held index.lock);
+// - a blocker that ends on its own: another workspace's live run on the same
+//   worktree or branch, a held git index lock, or a runtime service that has
+//   not stopped yet during the safe repair.
+// Every other workspace validation failure is a property of the stored
+// workspace, branch, or configuration, so a recovery run recomputes the same
+// refusal on the same workspace. Recovery waits for a repair instead of
+// spending its attempts on those, and the board attention feed lists the
+// parked action (see attention.ts).
+const TRANSIENT_WORKSPACE_VALIDATION_REASONS = new Set<string>([
+  "git_worktree_base_materialization_failed",
+  "git_worktree_registry_unreadable",
+  "git_worktree_live_contention",
+  "git_worktree_recorded_branch_fetch_failed",
+  "git_worktree_recorded_branch_switch_failed",
+  "git_worktree_repair_busy",
+  "existing_branch_attach_failed",
+]);
+
+// Reasons that wrap a git worktree inspection. Their `reasonCode`
+// `git_inspection_failed` means git could not run or read the worktree (EIO,
+// EMFILE, ENOMEM, a nonzero exit, an unreadable gitdir), which a retry can cure.
+const INSPECTION_WRAPPING_WORKSPACE_VALIDATION_REASONS = new Set<string>([
+  "git_worktree_not_reusable",
+  "existing_branch_worktree_not_reusable",
+  "git_worktree_branch_mismatch",
+]);
+const TRANSIENT_WORKSPACE_INSPECTION_REASON_CODE = "git_inspection_failed";
+
+// A missing or unknown reason is non-retryable: only a reason known to clear
+// on its own spends recovery attempts.
+function isNonRetryableWorkspaceValidation(payload: unknown): boolean {
+  const validation = parseObject(payload);
+  const reason = validation.reason;
+  if (typeof reason !== "string") return true;
+  if (TRANSIENT_WORKSPACE_VALIDATION_REASONS.has(reason)) return false;
+  if (INSPECTION_WRAPPING_WORKSPACE_VALIDATION_REASONS.has(reason)) {
+    const reasonCode = validation.reasonCode ?? parseObject(validation.managedGitWorktreeBranch).reasonCode;
+    if (reasonCode === TRANSIENT_WORKSPACE_INSPECTION_REASON_CODE) return false;
+  }
+  return true;
+}
+
+function isNonRetryableWorkspaceValidationAction(action: {
+  cause: string;
+  evidence: unknown;
+}): boolean {
+  return action.cause === "workspace_validation_failed"
+    && isNonRetryableWorkspaceValidation(parseObject(action.evidence).workspaceValidation);
+}
+
 function readConfigurationIncompletePayload(
   latestRun: LatestIssueRun,
 ): Record<string, unknown> | null {
@@ -4400,9 +4456,21 @@ export function recoveryService(
         : recoveryCause === "workspace_validation_failed"
           ? readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_branch_incoherence"
             ? "Repair the source issue git worktree branch incoherence, or choose a new execution workspace, before resuming adapter execution."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_live_contention"
+              ? "Wait for the other workspace's live run on this git worktree or branch to finish; recovery retries the original assignee afterwards."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_fetch_failed"
+              ? "Recovery retries fetching the recorded branch from origin; if it keeps failing, check that origin is reachable and its credentials are valid."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_switch_failed"
+              ? "Recovery retries switching the persisted git worktree to its recorded branch after a git command failed (for example a held index.lock); if it keeps failing, check the worktree's git state."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_repair_busy"
+              ? "Recovery retries the workspace repair after the git index lock is released and the workspace's runtime services stop; if it keeps failing, stop them or remove a stale index.lock."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_repointed"
+              ? "Check out or merge the recorded branch in the persisted git worktree, or reset the issue to a new execution workspace, then resolve this recovery action or comment on the issue to resume."
             : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_base_materialization_failed"
               ? "Repair the project workspace repository URL or clone access, or configure a local checkout cwd, before resuming adapter execution."
-              : "Repair the source issue workspace link, project workspace cwd, or git checkout before resuming adapter execution."
+            : !isNonRetryableWorkspaceValidation(readWorkspaceValidationPayload(input.latestRun))
+              ? "Recovery retries this workspace check because a git command could not run or read the worktree; if it keeps failing, repair the source issue git checkout."
+              : "Repair the source issue workspace link, project workspace cwd, or git checkout, then resolve this recovery action or comment on the issue to resume."
         : recoveryCause === "configuration_incomplete"
           // Upstream #12957 also reports a not-ready sandbox-provider plugin as
           // `configuration_incomplete`. Binding a secret cannot clear that, so name the
@@ -4429,7 +4497,9 @@ export function recoveryService(
           type: "monitor_only",
           reason: recoveryCause,
         }
-        : recoveryCause === "configuration_incomplete"
+        : recoveryCause === "configuration_incomplete" ||
+          (recoveryCause === "workspace_validation_failed" &&
+            isNonRetryableWorkspaceValidation(readWorkspaceValidationPayload(input.latestRun)))
         ? {
           type: "manual_repair_required",
           reason: recoveryCause,
@@ -4496,6 +4566,7 @@ export function recoveryService(
   }): Promise<boolean> {
     if (input.recoveryCause === "provider_quota" && !input.action.ownerAgentId) return false;
     if (input.recoveryCause === "configuration_incomplete") return false;
+    if (isNonRetryableWorkspaceValidationAction(input.action)) return false;
     if (!input.action.ownerAgentId) return false;
     if (
       ownerWakeWouldRedispatchRefusedAgent({
@@ -12461,6 +12532,10 @@ export function recoveryService(
         return;
       }
       if (candidate.cause === "configuration_incomplete") {
+        result.nonWakeableSkipped += 1;
+        return;
+      }
+      if (isNonRetryableWorkspaceValidationAction(candidate)) {
         result.nonWakeableSkipped += 1;
         return;
       }

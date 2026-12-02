@@ -389,7 +389,11 @@ function readWorkspaceDivergence(action: IssueRecoveryAction): WorkspaceDivergen
   if (action.kind !== "workspace_validation") return null;
   const workspaceValidation = asRecord(action.evidence?.workspaceValidation);
   if (!workspaceValidation) return null;
-  if (workspaceValidation.reason !== "git_worktree_branch_incoherence") return null;
+  if (
+    workspaceValidation.reason !== "git_worktree_branch_incoherence"
+    && workspaceValidation.reason !== "git_worktree_live_contention"
+    && workspaceValidation.reason !== "git_worktree_repair_busy"
+  ) return null;
   const provenance = asRecord(workspaceValidation.provenance) ?? {};
   const expectedBranch = asNonEmptyString(workspaceValidation.expectedBranch);
   const liveBranch = asNonEmptyString(workspaceValidation.actualBranch);
