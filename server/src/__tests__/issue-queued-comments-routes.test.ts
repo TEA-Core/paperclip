@@ -959,6 +959,28 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(stale.body.details?.code).toBe("queued_comment_revision_conflict");
   });
 
+  it("rejects a queued comment edit containing a NUL byte with a 400 and leaves the stored body untouched", async () => {
+    const seeded = await seedQueue();
+    const initial = await request(app(seeded.companyId))
+      .get(`/api/issues/${seeded.issueId}/queued-comments`);
+    const before = await db.select({ body: issueComments.body })
+      .from(issueComments)
+      .where(eq(issueComments.id, seeded.commentIds[0]))
+      .then((rows) => rows[0]);
+
+    const rejected = await request(app(seeded.companyId))
+      .patch(`/api/issues/${seeded.issueId}/queued-comments/${seeded.commentIds[0]}`)
+      .send({ queueId: seeded.wakeId, revision: initial.body.revision, body: "bad\u0000body" });
+    expect(rejected.status, JSON.stringify(rejected.body)).toBe(400);
+    expect(JSON.stringify(rejected.body)).toContain("NUL");
+
+    const after = await db.select({ body: issueComments.body })
+      .from(issueComments)
+      .where(eq(issueComments.id, seeded.commentIds[0]))
+      .then((rows) => rows[0]);
+    expect(after?.body).toBe(before?.body);
+  });
+
   it("writes one activity log row for each successful queue mutation, and none for a rejected one", async () => {
     const seeded = await seedQueue();
     const initial = await request(app(seeded.companyId))

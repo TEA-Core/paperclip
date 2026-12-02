@@ -1027,3 +1027,5 @@ export { restoreAgentInstructionSchema } from "./agent.js";
 
 export * from "./skill-source.js";
 export * from "./agent-commentary.js";
+
+export { NUL_BYTE_REJECTION_MESSAGE, nulFreeTextSchema, commentBodyTextSchema } from "./text.js";

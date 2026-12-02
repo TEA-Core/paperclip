@@ -8,3 +8,16 @@ export function normalizeEscapedLineBreaks(value: string): string {
 }
 
 export const multilineTextSchema = z.string().transform(normalizeEscapedLineBreaks);
+
+export const NUL_BYTE_REJECTION_MESSAGE =
+  "Text must not contain a NUL (\\u0000) byte; Postgres cannot store it. Remove the NUL byte and retry.";
+
+// Postgres text columns reject U+0000 ("invalid byte sequence for encoding UTF8: 0x00"),
+// which would otherwise surface as a generic 500. Rejected up front as a 400 validation
+// error; the body is never rewritten.
+export const nulFreeTextSchema = z
+  .string()
+  .refine((value) => !value.includes("\u0000"), { message: NUL_BYTE_REJECTION_MESSAGE });
+
+/** Comment body text: refuses NUL bytes, then normalizes escaped line breaks. */
+export const commentBodyTextSchema = nulFreeTextSchema.transform(normalizeEscapedLineBreaks);

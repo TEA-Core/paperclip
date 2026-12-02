@@ -4,7 +4,7 @@ import {
   DOCUMENT_ANNOTATION_ANCHOR_STATES,
   DOCUMENT_ANNOTATION_THREAD_STATUSES,
 } from "../constants.js";
-import { multilineTextSchema } from "./text.js";
+import { commentBodyTextSchema } from "./text.js";
 
 export const documentAnnotationThreadStatusSchema = z.enum(DOCUMENT_ANNOTATION_THREAD_STATUSES);
 export const documentAnnotationAnchorStateSchema = z.enum(DOCUMENT_ANNOTATION_ANCHOR_STATES);
@@ -47,12 +47,12 @@ export const createDocumentAnnotationThreadSchema = z.object({
   baseRevisionId: z.string().guid(),
   baseRevisionNumber: z.number().int().positive(),
   selector: documentAnnotationAnchorSelectorSchema,
-  body: multilineTextSchema.pipe(z.string().min(1).max(20_000)),
+  body: commentBodyTextSchema.pipe(z.string().min(1).max(20_000)),
   issueCommentId: z.string().guid().nullable().optional(),
 }).strict();
 
 export const createDocumentAnnotationCommentSchema = z.object({
-  body: multilineTextSchema.pipe(z.string().min(1).max(20_000)),
+  body: commentBodyTextSchema.pipe(z.string().min(1).max(20_000)),
   issueCommentId: z.string().guid().nullable().optional(),
 }).strict();
 

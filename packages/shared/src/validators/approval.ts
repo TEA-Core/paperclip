@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { APPROVAL_TYPES, ISSUE_GATING_APPROVAL_TYPES } from "../constants.js";
-import { multilineTextSchema } from "./text.js";
+import { commentBodyTextSchema, multilineTextSchema } from "./text.js";
 
 /**
  * Plain object form of the create-approval body. Consumers that need a
@@ -54,7 +54,7 @@ export const resubmitApprovalSchema = z.object({
 export type ResubmitApproval = z.infer<typeof resubmitApprovalSchema>;
 
 export const addApprovalCommentSchema = z.object({
-  body: multilineTextSchema.pipe(z.string().min(1)),
+  body: commentBodyTextSchema.pipe(z.string().min(1)),
 });
 
 export type AddApprovalComment = z.infer<typeof addApprovalCommentSchema>;
