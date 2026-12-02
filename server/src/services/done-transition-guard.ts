@@ -2143,13 +2143,13 @@ async function loadTier1RepoFields(
   };
 }
 
-export async function loadOwnDraftPredicate(
+export async function loadOwnPullRequestPredicate(
   db: Db,
   issue: { id: string; companyId: string; identifier: string | null },
   prs: LinkedPullRequest[],
 ): Promise<(pr: LinkedPullRequest) => boolean> {
   const identifier = issue.identifier?.toLowerCase() ?? null;
-  if (!identifier || !prs.some((pr) => pr.draft)) return () => false;
+  if (!identifier || prs.length === 0) return () => false;
   let deliveryBranch: string | null = null;
   let branchIsOwn = false;
   let deliveryRepo: string | null = null;
@@ -2164,7 +2164,7 @@ export async function loadOwnDraftPredicate(
     if (ownership.legitimate && ownership.branch !== null) deliveryBranch = ownership.branch.toLowerCase();
     branchIsOwn = ownership.branchIsOwn;
   } catch {
-    // An unresolved delivery identity is not proof that a linked draft belongs to this card.
+    // An unresolved delivery identity is not proof that a linked pull request belongs to this card.
   }
   return (pr) =>
     deliveryRepo !== null &&
@@ -2488,11 +2488,13 @@ async function proveLandingDelegated(
       );
     }
   }
+  let carrierMerged = pr.cachedState === "merged" || pr.merged === true;
   try {
     const candidates = await resolveGitHubTokenCandidatesForRepo(db, issue.companyId, pr.owner, pr.repo);
     for (const candidate of candidates) {
       const hydration = await hydrateLinkedPrState(pr, candidate.token);
       const live = hydration.pr;
+      if (hydration.hydrated) carrierMerged = live.merged === true;
       // A refusal must rest on live proof, never on a cached row: an unresolved
       // hydration degrades to the cached state, and failing closed on a provider
       // outage is the `stale_open_unverifiable` deadlock this file refuses to
@@ -2502,7 +2504,7 @@ async function proveLandingDelegated(
         hydration.hydrated &&
         live.cachedState === "open" &&
         live.draft &&
-        (await loadOwnDraftPredicate(db, issue, [live]))(live)
+        (await loadOwnPullRequestPredicate(db, issue, [live]))(live)
       ) {
         return refuseTier1(
           `head_draft: linked PR #${number} is an open draft; promote it out of draft before closing this card done.`,
@@ -2589,7 +2591,7 @@ async function proveLandingDelegated(
   // status write. Only the owner-gate verdict refuses: a child's own stamp skip
   // hands landing to the carrier owner by design. A merged carrier needs no arm,
   // and a gate read that throws is unverifiable, so neither refuses.
-  if (pr.cachedState !== "merged" && pr.merged !== true) {
+  if (!carrierMerged) {
     let carrierGate: string | null = null;
     try {
       carrierGate = await childCarrierStampBlock(
@@ -7800,7 +7802,7 @@ async function evaluateDoneTransitionGuardCore(
       prs: staleOpenUnverifiable.map((p) => p.displayName).join(", "),
     });
   }
-  const isOwnDraft = await loadOwnDraftPredicate(db, issue, resolvedPrs);
+  const isOwnDraft = await loadOwnPullRequestPredicate(db, issue, resolvedPrs.filter((p) => p.draft));
   const openPrs = resolvedPrs.filter(
     (p) =>
       p.cachedState === "open" &&

@@ -10110,6 +10110,18 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.allowed).toBe(true);
       });
 
+      it("does not read the gate when the live read shows a cached-open carrier merged", async () => {
+        mockChildCarrierStampBlock.mockResolvedValue(CHILD_CARRIER_OWNER_GATE_SKIP);
+        vi.mocked(resolveGitHubToken).mockResolvedValue({ token: "token" } as never);
+        vi.mocked(ghFetch).mockImplementation(async (url) =>
+          new Response(JSON.stringify(String(url).includes("/pulls/")
+            ? { state: "closed", merged: true }
+            : { allow_auto_merge: true }), { status: 200 }));
+        const result = await evaluateDoneTierDeclaration(mockDb, landedIssue(), delegatedLine, null, () => Promise.resolve([]));
+        expect(result.allowed).toBe(true);
+        expect(mockChildCarrierStampBlock).not.toHaveBeenCalled();
+      });
+
       it("does not read the gate for a carrier recorded as merged", async () => {
         mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(4103, "merged")]);
         mockChildCarrierStampBlock.mockResolvedValue(CHILD_CARRIER_OWNER_GATE_SKIP);

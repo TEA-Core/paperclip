@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { activityLog, companies, createDb, issueComments, issues } from "@paperclipai/db";
+import { activityLog, companies, createDb, issueComments, issues, projects, projectWorkspaces } from "@paperclipai/db";
 import { createDoneCloseLandingBackstopService } from "../services/done-close-landing-backstop.js";
 import type { ExternalObjectResolveResult } from "../services/external-objects.js";
 import {
@@ -11,8 +11,8 @@ import {
 
 // SUP-26042: the closed-unmerged park and its rediscovery against a real
 // database and the real issue service, so the compare-and-set under the row
-// lock is the production one. Only GitHub (linked PRs and the live PR
-// snapshot) is scripted.
+// lock is the production one. Only GitHub (linked PRs, the live PR
+// snapshot, tokens and the compare API) is scripted.
 
 vi.hoisted(() => {
   process.env.PAPERCLIP_HOME = "/tmp/paperclip-test-home";
@@ -29,6 +29,13 @@ const mockResolveLinkedPullRequestsWithState = vi.hoisted(() => vi.fn());
 vi.mock("../services/merge-arming.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/merge-arming.js")>()),
   resolveLinkedPullRequestsWithState: mockResolveLinkedPullRequestsWithState,
+  resolveGitHubTokenCandidatesForRepo: vi.fn().mockResolvedValue([{ token: "token" }]),
+}));
+
+const mockGhFetch = vi.hoisted(() => vi.fn());
+vi.mock("../services/github-fetch.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/github-fetch.js")>()),
+  ghFetch: mockGhFetch,
 }));
 
 const mockResolve = vi.hoisted(() => vi.fn());
@@ -47,12 +54,18 @@ const PR_KEY = "paperclipai/paperclip#3158";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function snapshot(state: "closed" | "merged" | "open"): ExternalObjectResolveResult {
-  const data =
+  const lifecycle =
     state === "merged"
       ? { state: "closed", merged: true, merged_at: "2026-08-18T20:34:57Z" }
       : state === "closed"
         ? { state: "closed", merged: false, closed_at: "2026-08-18T20:34:57Z" }
         : { state: "open", merged: false, draft: false };
+  const data = {
+    ...lifecycle,
+    headRef: "LANDING-1-branch",
+    headRepoFullName: "paperclipai/paperclip",
+    merge_commit_sha: "a".repeat(40),
+  };
   return { ok: true, snapshot: { statusKey: state, data } } as unknown as ExternalObjectResolveResult;
 }
 
@@ -66,6 +79,8 @@ describeEmbeddedPostgres("SUP-26042 closed-unmerged park races (real database)",
   }, 20_000);
 
   beforeEach(() => {
+    mockGhFetch.mockReset();
+    compareAheadBy(0);
     mockResolve.mockReset();
     mockResolveLinkedPullRequestsWithState.mockReset();
     mockResolveLinkedPullRequestsWithState.mockResolvedValue([{
@@ -83,10 +98,20 @@ describeEmbeddedPostgres("SUP-26042 closed-unmerged park races (real database)",
     }]);
   });
 
+  function compareAheadBy(aheadBy: number) {
+    mockGhFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
+      url.includes("/compare/")
+        ? { ahead_by: aheadBy, status: aheadBy === 0 ? "behind" : "diverged" }
+        : { object: { sha: "b".repeat(40) } },
+    ), { status: 200 }));
+  }
+
   afterEach(async () => {
     await db.delete(activityLog);
     await db.delete(issueComments);
     await db.delete(issues);
+    await db.delete(projectWorkspaces);
+    await db.delete(projects);
     await db.delete(companies);
   });
 
@@ -97,8 +122,20 @@ describeEmbeddedPostgres("SUP-26042 closed-unmerged park races (real database)",
       name: "Landing Company",
       issuePrefix: `L${randomUUID().replaceAll("-", "").slice(0, 6).toUpperCase()}`,
     }).returning().then((rows) => rows[0]!);
+    const project = await db.insert(projects).values({ companyId: company.id, name: "Landing" })
+      .returning().then((rows) => rows[0]!);
+    await db.insert(projectWorkspaces).values({
+      companyId: company.id,
+      projectId: project.id,
+      name: "primary",
+      repoUrl: "https://github.com/paperclipai/paperclip",
+      defaultRef: "main",
+      isPrimary: true,
+    });
     const issue = await db.insert(issues).values({
       companyId: company.id,
+      projectId: project.id,
+      identifier: "LANDING-1",
       title: "Delivered card",
       status: "done",
       priority: "medium",
@@ -241,6 +278,19 @@ describeEmbeddedPostgres("SUP-26042 closed-unmerged park races (real database)",
     expect(await actions(issue.id, "issue.done_close_landing_failed")).toHaveLength(1);
     expect(await actions(issue.id, "issue.done_close_landing_confirmed")).toHaveLength(0);
     expect(await backstopComments(issue.id)).toHaveLength(1);
+  });
+
+  it("negative control: a merge that is not on the delivery base keeps the park", async () => {
+    const issue = await seedDoneCard();
+    mockResolve.mockResolvedValue(snapshot("closed"));
+    await sweep();
+
+    compareAheadBy(3);
+    mockResolve.mockResolvedValue(snapshot("merged"));
+    await sweep();
+
+    expect((await readCard(issue.id)).status).toBe("blocked");
+    expect(await actions(issue.id, "issue.done_close_landing_confirmed")).toHaveLength(0);
   });
 
   it("a rediscovered park the board changed after discovery is not cleared by the stale sweep", async () => {
