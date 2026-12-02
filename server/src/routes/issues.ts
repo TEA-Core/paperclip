@@ -6184,8 +6184,14 @@ export function issueRoutes(
     // SHAs against their explicit and candidate repositories. Only an
     // explicitly scoped SHA reported absent everywhere, with a resolving
     // positive control in each candidate repository, refuses the close (422).
-    // Unverifiable SHAs are audited and allowed, and the resolver itself never
-    // blocks: a throw fails open so this stays a liar-detector, not a new close gate.
+    // On a repository_delivery card unverifiable SHAs are audited and allowed,
+    // and the resolver itself never blocks: a throw fails open so this stays a
+    // liar-detector, not a new close gate.
+    // SUP-25050: a record_only Tier 2 close has no landing proof beside its
+    // citation (Tier 1 carries its own verified landing proof), so a cited SHA
+    // that resolves `unverifiable` (ambiguous repository scope, a mangled SHA no
+    // repository could be probed for, an outage) is not evidence and refuses the
+    // close with the same code. A card that cites no SHA is unchanged.
     try {
       const citedShaResolution = await resolveCitedCommits(db, issue, commentBody);
       if (citedShaResolution.results.length > 0) {
@@ -6197,13 +6203,23 @@ export function issueRoutes(
       const nonexistentShas = citedShaResolution.results
         .filter((result) => result.status === "nonexistent")
         .map((result) => result.sha);
-      if (nonexistentShas.length > 0) {
-        const shaList = nonexistentShas.join(", ");
-        const refusalError =
-          nonexistentShas.length === 1
+      const unverifiableShas = issue.deliveryRequirement === "record_only" && tierResult.tier === "tier2"
+        ? citedShaResolution.results
+            .filter((result) => result.status === "unverifiable")
+            .map((result) => result.sha)
+        : [];
+      const refusedShas = nonexistentShas.length > 0 ? nonexistentShas : unverifiableShas;
+      if (refusedShas.length > 0) {
+        const shaList = refusedShas.join(", ");
+        const single = refusedShas.length === 1;
+        const refusalError = nonexistentShas.length > 0
+          ? single
             ? `Close comment cites commit SHA ${shaList}, which GitHub reports as not found in every candidate repository (a repository-scoped positive control resolved for each candidate).`
-            : `Close comment cites commit SHAs ${shaList}, which GitHub reports as not found in every candidate repository (repository-scoped positive controls resolved for each candidate).`;
-        const remedy = `Cite a commit that exists in a candidate repository (or drop the citation) and close again. Only provably nonexistent ${nonexistentShas.length === 1 ? "SHA" : "SHAs"} ${shaList} block this close; SHAs that could not be verified were allowed.`;
+            : `Close comment cites commit SHAs ${shaList}, which GitHub reports as not found in every candidate repository (repository-scoped positive controls resolved for each candidate).`
+          : `Close comment on a record_only Tier 2 close cites commit ${single ? "SHA" : "SHAs"} ${shaList} that could not be verified in any repository, so the citation is not evidence for this close.`;
+        const remedy = nonexistentShas.length > 0
+          ? `Cite a commit that exists in a candidate repository (or drop the citation) and close again. Only provably nonexistent ${single ? "SHA" : "SHAs"} ${shaList} block this close; SHAs that could not be verified were allowed.`
+          : `Cite the full commit SHA with its owner/repo (or its GitHub commit URL) so it resolves, or drop the citation, and close again. An unverifiable ${single ? "SHA" : "SHAs"} ${shaList} does not count as landing or identity evidence on a record_only Tier 2 close.`;
         if (persistRefusalComment) {
           await postTerminalStatusRefusalComment(svc, issue.id, {
             httpStatus: 422,
@@ -6222,7 +6238,7 @@ export function issueRoutes(
             details: {
               issueId: issue.id,
               identifier: issue.identifier ?? null,
-              shas: nonexistentShas,
+              shas: refusedShas,
               results: citedShaResolution.results,
               decisionCarried,
               remedy,

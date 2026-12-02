@@ -8022,7 +8022,7 @@ describe("evaluateDoneTierDeclaration", () => {
 
         it.each([
           ["SUP-25216", false], ["SUP-25218", false], ["SUP-25220", false],
-          ["SUP-25223", false], ["SUP-25212", true], ["SUP-25225", false],
+          ["SUP-25223", false], ["SUP-25212", false], ["SUP-25225", false],
         ] as const)("judges verbatim %s using only its asserted probe-run counters", async (card, allowed) => {
           const result = await evaluateDoneTierDeclaration(
             mockDb, recordOnlyTierIssue(), windowDeclarations[card],
@@ -8033,14 +8033,24 @@ describe("evaluateDoneTierDeclaration", () => {
             expect(result.tier2Audit?.tierForm).toBe("record-only");
           } else {
             expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
-            expect(result.remedy).toContain("exit <exit code>");
+            expect(result.remedy).toContain("exit 0");
             expect(result.tier2Audit).toBeUndefined();
           }
         });
 
+        // failed=0 without scanned=N>0 cannot tell a clean scan from one that evaluated nothing.
+        it("accepts verbatim SUP-25212 once it also asserts scanned above zero", async () => {
+          const result = await evaluateDoneTierDeclaration(
+            mockDb, recordOnlyTierIssue(),
+            windowDeclarations["SUP-25212"].replace("exit 0, failed=0,", "exit 0, scanned=3, failed=0,"),
+            null, () => Promise.resolve([]),
+          );
+          expect(result.allowed).toBe(true);
+        });
+
         it("accepts the truthful prose record after it declares its computed probe-run counters", async () => {
           const declaration = windowDeclarations["SUP-25225"].replace(
-            "result: pass ", "result: pass failed=0 scanned=4 ",
+            "result: pass ", "result: pass exit 0 failed=0 scanned=4 ",
           );
           const result = await evaluateDoneTierDeclaration(
             mockDb, recordOnlyTierIssue(), declaration,
@@ -8061,7 +8071,7 @@ describe("evaluateDoneTierDeclaration", () => {
             expect.objectContaining({
               code: "done_transition_record_only_probe_missing_counter", mode: "log_only",
             }),
-            expect.stringContaining("undetermined: no probe-run counter"),
+            expect.stringContaining("undetermined"),
           );
         });
 
@@ -8088,8 +8098,8 @@ describe("evaluateDoneTierDeclaration", () => {
           expect(result.tier2Audit).toBeUndefined();
         });
 
-        it.each(["exit 0", "exit\t0", "exit  0", "exit\u00a00", "exit\f0", "failed=0", "scanned=4", "unevaluated=0", "scanned=42.", "failed=0.", "unevaluated=0.", "exit 0."])(
-          "accepts a consistent probe-run counter alone: %s",
+        it.each(["exit 0", "exit\t0", "exit  0", "exit\u00a00", "exit\f0", "exited 0", "exit 0.", "exit 0 scanned=42. failed=0.", "exit 0 scanned=4 failed=0 unevaluated=0."])(
+          "accepts an explicit exit 0 with consistent scan counters: %s",
           async (predicate) => {
             const result = await evaluatePredicate(predicate);
             expect(result.allowed).toBe(true);
@@ -8098,22 +8108,27 @@ describe("evaluateDoneTierDeclaration", () => {
         );
 
         it.each([
-          "endpoint healthy",
-          "overrides=0 armed=0",
-          "scan failed in all four repos for unavailable check-run App token; overrides=0 armed=0",
-          "preexit 0 prescanned=4 unfailed=0 notunevaluated=0",
-        ])("refuses missing probe-run counters through the numeric path: %s", async (predicate) => {
+          ["endpoint healthy", "exit 0"],
+          ["overrides=0 armed=0", "exit 0"],
+          ["scan failed in all four repos for unavailable check-run App token; overrides=0 armed=0", "exit 0"],
+          ["preexit 0 prescanned=4 unfailed=0 notunevaluated=0", "exit 0"],
+          ["failed=0", "exit 0, scanned=<count above 0>"],
+          ["scanned=4 failed=0", "exit 0"],
+          ["unevaluated=0", "exit 0, scanned=<count above 0>, failed=0"],
+          ["exit 0 scanned=4", "failed=0"],
+          ["exit 0 failed=0", "scanned=<count above 0>"],
+          ["exit 0 unevaluated=0", "scanned=<count above 0>, failed=0"],
+        ])("refuses a pass without explicit exit 0 and complete scan counters: %s", async (predicate, missing) => {
           const result = await evaluatePredicate(predicate);
           expect(result.allowed).toBe(false);
           expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
-          expect(result.reason).toContain("undetermined: no probe-run counter");
-          expect(result.remedy).toContain("Add at least one observed probe-run counter");
-          expect(result.remedy).toContain("exit <exit code>");
+          expect(result.reason).toContain(`does not assert ${missing}.`);
+          expect(result.remedy).toContain(`result: pass predicate: ${missing}.`);
           expect(result.remedy).toContain(TIER2_RECORD_ONLY_FORM);
           expect(result.tier2Audit).toBeUndefined();
         });
 
-        it("does not borrow counters from the command, target, or other comment lines", async () => {
+        it("does not borrow positive counters from the command, target, or other comment lines", async () => {
           const evidence = withPredicate("overrides=0 armed=0")
             .replace("`curl -fsS https://ops.example.com/api/sweep/healthz`", "`echo exit 0`")
             .replace("target https://ops.example.com", "target scanned=4 failed=0");
@@ -8134,9 +8149,9 @@ describe("evaluateDoneTierDeclaration", () => {
             expect.objectContaining({
               code: "done_transition_record_only_probe_missing_counter",
               mode: "log_only",
-              remedy: expect.stringContaining("exit <exit code>"),
+              remedy: expect.stringContaining("exit 0"),
             }),
-            expect.stringContaining("undetermined: no probe-run counter"),
+            expect.stringContaining("undetermined"),
           );
         });
 
@@ -8147,7 +8162,7 @@ describe("evaluateDoneTierDeclaration", () => {
             const result = await evaluatePredicate("overrides=0 armed=0");
             expect(result.allowed).toBe(false);
             expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
-            expect(result.remedy).toContain("Add at least one observed probe-run counter");
+            expect(result.remedy).toContain("Add the observed probe result");
             expect(result.remedy).toContain(TIER2_RECORD_ONLY_FORM);
             expect(logger.warn).not.toHaveBeenCalled();
           },
@@ -8161,8 +8176,8 @@ describe("evaluateDoneTierDeclaration", () => {
           expect(logger.warn).not.toHaveBeenCalled();
         });
 
-        it.each(["exit 2 failed=4", "unevaluated=4", "REFUSED"])(
-          "does not disable numeric or secondary contradictions: %s",
+        it.each(["exit 2 failed=4", "exit 0 unevaluated=4"])(
+          "does not disable counter contradictions: %s",
           async (predicate) => {
             vi.stubEnv(SWITCH, "false");
             const result = await evaluatePredicate(predicate);
@@ -8175,13 +8190,9 @@ describe("evaluateDoneTierDeclaration", () => {
 
       it.each([
         ["exit_nonzero", "exit 2"],
-        ["exited_nonzero", "exited 2"],
+        ["exit_nonzero", "exited 2"],
         ["failed_positive", "failed=1"],
         ["scanned_zero", "scanned=0"],
-        ["non_clean", "non-clean"],
-        ["failed_closed", "failed closed. All four configured repos shape"],
-        ["refused", "REFUSED"],
-        ["partial_failure", "partial failure"],
       ])("refuses %s in a pass predicate", async (marker, prose) => {
         const result = await evaluateDoneTierDeclaration(
           mockDb, recordOnlyTierIssue(), tier2Line(`${RECORD_ONLY_EVIDENCE}; ${prose}`),
@@ -8195,7 +8206,7 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.remedy).toContain("Report the non-clean cycle and do not close");
       });
 
-      it.each(["exit -2", "exited +02", "failed=001", "scanned=00", "NON-CLEAN", "FAILED CLOSED. ALL four repos"])(
+      it.each(["exit -2", "exited +02", "failed=001", "scanned=00", "EXIT 2", "FAILED=3"])(
         "refuses integer and case variants: %s",
         async (prose) => {
           const result = await evaluateDoneTierDeclaration(
@@ -8278,6 +8289,8 @@ describe("evaluateDoneTierDeclaration", () => {
         "anon request refused 401",
         "failed closed on anon request, expected negative path confirmed",
         "the scan failed closed on anonymous requests as expected",
+        "expected-negative probe: REFUSED, non-clean anonymous path, partial failure of the unauthenticated check",
+        "the scan failed closed on all 4 repos because GH_CI_ONLY_TOKEN and GH_TOKEN are unavailable",
         "exit 0; exited 0; exit -0; exited +00; failed=0; scanned=12",
         "preexit 2; failed=0; scanned=01; unREFUSED; non-cleanliness",
       ])("accepts harmless trailing prose: %s", async (prose) => {
@@ -8293,7 +8306,6 @@ describe("evaluateDoneTierDeclaration", () => {
       it.each([
         "scanned=0, failed=4 because required check-run App token was unavailable",
         "scan failed closed with exit 2 in all four repos due unavailable GH_CI_ONLY_TOKEN/GH_TOKEN",
-        "the scan failed closed on all 4 repos because GH_CI_ONLY_TOKEN and GH_TOKEN are unavailable",
         "scan failed with exit 2 due to missing check-run App token",
         "all four scans exited 2 because the CheckRun App token is unavailable",
         "scan executed but failed closed (exit 2; scanned=0, failed=4, check-run App token unavailable)",
@@ -8324,16 +8336,20 @@ describe("evaluateDoneTierDeclaration", () => {
       });
 
       // The sanctioned sweep declaration: a passing primary scan followed by the
-      // required `--vet=N --repo=OWNER/REPO` hand-vets, each of which prints REFUSED
-      // for a missing approval status. REFUSED in those trailing vet entries is
-      // expected evidence; REFUSED anywhere else in the predicate is not.
+      // required `--vet=N --repo=OWNER/REPO` hand-vets. Expected-negative vet
+      // verdicts (REFUSED, `--vet` exit 1) are valid report text; only the
+      // observed counters judge the pass.
       const PRIMARY_SCAN = "scan exit 0 repos=4 scanned=4 failed=0 matched=6 armed=0";
       const VET_ENTRIES = [1, 2, 3, 4, 5, 6]
         .map((n) => `--vet=${n} --repo=acme/app-${n} REFUSED missing approval status`)
         .join("; ");
-      const sweepDeclaration = (predicate: string) => evaluateDoneTierDeclaration(
+      const sweepDeclaration = (predicate: string, target?: string) => evaluateDoneTierDeclaration(
         mockDb, recordOnlyTierIssue(),
-        tier2Line(RECORD_ONLY_EVIDENCE.replace(/result: pass .+$/, `result: pass ${predicate}`)),
+        tier2Line(
+          RECORD_ONLY_EVIDENCE
+            .replace(/result: pass .+$/, `result: pass ${predicate}`)
+            .replace("target https://ops.example.com", `target ${target ?? "https://ops.example.com"}`),
+        ),
         null, () => Promise.resolve([]),
       );
 
@@ -8344,11 +8360,61 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.tier2Audit).toMatchObject({ tierForm: "record-only" });
       });
 
+      it("accepts expected-negative REFUSED text anywhere beside clean counters", async () => {
+        const result = await sweepDeclaration(`${PRIMARY_SCAN}; diagnostic probe REFUSED by upstream; ${VET_ENTRIES}`);
+        expect(result.allowed).toBe(true);
+      });
+
+      it("accepts the verbatim SUP-25208 resumed exit-0 cycle that quotes the vet's exit 1", async () => {
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(),
+          "Closed at Tier 2 (live): record-only probe `node scripts/ci/unenqueued-green-pr-scan.mjs --arm` target four-repository GitHub scan, sanctioned hand-vet of all 15 refusals, merge queue census for paperclip-agent-tools/main and paperclip/fold/tea-patches-v2026.722.0, and TSP alarm workflow observed 2026-11-25T03:05:41Z-2026-11-25T03:08:07Z result: pass scan exit 0 with 4 repositories scanned, 0 failures, 0 arms; all 15 refusals confirmed by `--vet` exit 1 due to missing approval status; both post-scan queues had 0 entries; alarm run #45532095491 completed/success. Existing paperclip #1255 remains unqueued; no sweep arm claimed.",
+          null, () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(true);
+        expect(result.tier2Audit).toMatchObject({ tierForm: "record-only" });
+      });
+
+      it("accepts the clean SUP-25178 cycle: 16 sanctioned vet REFUSED verdicts and an explicit scan result", async () => {
+        const vets = Array.from({ length: 16 }, (_, i) => `--vet=${i + 1} --repo=acme/app REFUSED missing paperclip/approved`).join("; ");
+        const result = await sweepDeclaration(
+          `scan exit 0 repos=4 scanned=4 failed=0 matched=16 armed=0 reported=0 unevaluated=0 flagged=0 needs_rebase=0; ${vets}`,
+        );
+        expect(result.allowed).toBe(true);
+      });
+
+      it.each([
+        ["vet_form_exit_1", `${PRIMARY_SCAN}; --vet=1 --repo=acme/app exit 1`],
+        ["backticked vet exit 1", `${PRIMARY_SCAN}; \`--vet\` exit 1 for every refusal`],
+        ["vet exited 1 after the scan", `${PRIMARY_SCAN}; --vet=2 exited 1.`],
+      ])("exempts only the sanctioned hand-vet exit 1: %s", async (_name, predicate) => {
+        expect((await sweepDeclaration(predicate)).allowed).toBe(true);
+      });
+
+      it.each([
+        ["bare exit 1", `${PRIMARY_SCAN}; exit 1`],
+        ["vet exit 2", `${PRIMARY_SCAN}; --vet=1 --repo=acme/app exit 2`],
+        ["vet exit 10", `${PRIMARY_SCAN}; --vet=1 exit 10`],
+        ["vet exit 1.5", `${PRIMARY_SCAN}; --vet=1 exit 1.5`],
+        ["exit 1 detached from its vet", `${PRIMARY_SCAN}; --vet=1 REFUSED missing x; exit 1`],
+        ["failed scan hidden beside a vet exit 1", `scan exit 2 scanned=4 failed=0; --vet=1 exit 1`],
+      ])("still refuses a nonzero exit outside the sanctioned vet form: %s", async (_name, predicate) => {
+        const result = await sweepDeclaration(predicate);
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_contradiction");
+        expect(result.reason).toContain("exit_nonzero");
+      });
+
+      it("does not let a vet exit 1 stand in for the explicit exit 0 proof", async () => {
+        const result = await sweepDeclaration("scanned=4 failed=0 armed=0; --vet=1 --repo=acme/app exit 1");
+        expect(result.allowed).toBe(false);
+        expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
+      });
+
       it.each([
         ["failed_positive", "scan exit 0 scanned=4 failed=2 armed=0"],
         ["exit_nonzero", "scan exit 2 scanned=4 failed=0 armed=0"],
         ["scanned_zero", "scan exit 0 scanned=0 failed=0 armed=0"],
-        ["failed_closed", "scan failed closed on all 4 repos exit 0 scanned=4 failed=0 armed=0"],
       ])("still refuses a failed primary scan (%s) alongside REFUSED hand-vets", async (marker, scan) => {
         const result = await sweepDeclaration(`${scan}; ${VET_ENTRIES}`);
         expect(result.allowed).toBe(false);
@@ -8367,58 +8433,47 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(result.reason).toContain("result: fail");
       });
 
-      // The REFUSED exemption is anchored: only the trailing hand-vet entries, after a
-      // primary scan asserting an explicit exit 0 and armed=0, are exempt.
-      it.each([
-        ["unrelated REFUSED line", `${PRIMARY_SCAN}; diagnostic probe REFUSED by upstream; ${VET_ENTRIES}`],
-        ["unrelated REFUSED line, no hand-vets", `${PRIMARY_SCAN}; diagnostic probe REFUSED by upstream`],
-        ["REFUSED primary scan", `scan REFUSED exit 0 scanned=4 failed=0 armed=0; ${VET_ENTRIES}`],
-        ["forged vet-shaped line after a REFUSED primary", `scan REFUSED exit 0 scanned=4 failed=0 armed=0; --vet=1 --repo=OWNER/REPO REFUSED`],
-        ["REFUSED vet text lacking the entry shape", `${PRIMARY_SCAN}; six hand-vets each printed REFUSED (missing approval status)`],
-        ["vet entry with a bare --vet marker", `${PRIMARY_SCAN}; --vet REFUSED missing approval status`],
-        ["vet entry followed by trailing REFUSED text", `${PRIMARY_SCAN}; ${VET_ENTRIES}; scan REFUSED`],
-        ["vet entry in the middle of the predicate", `scan exit 0 scanned=4 failed=0 --vet=1 --repo=acme/app REFUSED missing x; armed=0`],
-        ["armed=1", `scan exit 0 repos=4 scanned=4 failed=0 matched=6 armed=1; ${VET_ENTRIES}`],
-        ["missing armed counter", `scan exit 0 scanned=4 failed=0; ${VET_ENTRIES}`],
-        ["one armed=0 beside armed=1", `scan exit 0 scanned=4 failed=0 armed=0 armed=1; ${VET_ENTRIES}`],
-      ])("still refuses REFUSED outside the anchored hand-vet tail: %s", async (_name, predicate) => {
-        const result = await sweepDeclaration(predicate);
+      // SUP-25199: the declaration's target is judged on the same counters as its predicate.
+      it("refuses the verbatim SUP-25170 declaration whose target carries scan exit 2", async () => {
+        const result = await evaluateDoneTierDeclaration(
+          mockDb, recordOnlyTierIssue(),
+          "Closed at Tier 2 (live): record-only probe `node scripts/ci/unenqueued-green-pr-scan.mjs --arm` target four configured repositories; scan exit 2, armed=0, TEA-Core/paperclip #1255 remains unqueued and TSP alarm latest run success. observed 2026-11-24T17:35:12Z-2026-11-24T17:37:45Z result: pass no arm calls made; token failure recorded; queue and alarm state captured.",
+          null, () => Promise.resolve([]),
+        );
         expect(result.allowed).toBe(false);
         expect(result.code).toBe("done_transition_record_only_probe_contradiction");
-        expect(result.reason).toContain("(refused)");
+        expect(result.reason).toContain("exit=2 (exit_nonzero) in the declaration target");
         expect(result.tier2Audit).toBeUndefined();
       });
 
-      it("names the exempt hand-vet entry form in the refused-marker refusal", async () => {
-        const result = await sweepDeclaration(
-          `${PRIMARY_SCAN}; \`--vet=722 --repo=acme/app\` REFUSED (missing paperclip/approved, head 2d365ab)`,
-        );
+      it.each([
+        ["failed=4", "failed_positive"],
+        ["scanned=0", "scanned_zero"],
+        ["exited 2", "exit_nonzero"],
+      ])("refuses a clean predicate when the target asserts %s", async (targetCounter, marker) => {
+        const result = await sweepDeclaration(PRIMARY_SCAN, `four repositories ${targetCounter}`);
         expect(result.allowed).toBe(false);
         expect(result.code).toBe("done_transition_record_only_probe_contradiction");
-        expect(result.reason).toContain("(refused)");
-        for (const text of [result.reason, result.remedy]) {
-          expect(text).toContain("`--vet=<digits> --repo=<owner>/<repo> REFUSED missing <text>`, separated by `; `");
-          expect(text).toContain("whole tail of the predicate after a primary scan asserting `exit 0` and `armed=0`");
-        }
-        const scanRefusal = await sweepDeclaration(`scan exit 0 scanned=4 failed=2 armed=0; ${VET_ENTRIES}`);
-        expect(scanRefusal.reason).toContain("failed_positive");
-        expect(scanRefusal.remedy).not.toContain("--vet=<digits>");
+        expect(result.reason).toContain(`(${marker}) in the declaration target`);
       });
 
-      it("still refuses REFUSED hand-vets when only a vet entry asserts exit 0 (no explicit scan exit)", async () => {
-        const result = await sweepDeclaration(
-          "scanned=4 failed=0 armed=0; --vet=1 --repo=acme/app REFUSED missing approval status",
-        );
-        expect(result.allowed).toBe(false);
-        expect(result.reason).toContain("(refused)");
+      it("accepts a target that quotes a clean counter and never counts it as proof", async () => {
+        expect((await sweepDeclaration(PRIMARY_SCAN, "four repositories scanned=4 failed=0")).allowed).toBe(true);
+        const noProof = await sweepDeclaration("armed=0", "four repositories scan exit 0 scanned=4 failed=0");
+        expect(noProof.allowed).toBe(false);
+        expect(noProof.code).toBe("done_transition_record_only_probe_missing_counter");
       });
 
-      it("refuses a hand-vet entry that carries its own nonzero exit code", async () => {
-        const result = await sweepDeclaration(
-          `${PRIMARY_SCAN}; --vet=1 --repo=acme/app REFUSED missing paperclip/approved exit 1`,
-        );
+      // Verbatim accepted false greens: no probe-run counter anywhere in the predicate.
+      it.each([
+        ["SUP-25163", "token-unavailable failures for all four repos with armed=0; PR #1255 mergeQueueEntry was null; alarm workflow latest run #45411785392 completed success."],
+        ["SUP-25176", "recorded queue state before/after, scan SUMMARY armed=0 (4/4 repo scans failed check-run App token unavailable; no PR evaluated or arm attempted), and alarm check (TSP latest run #45446019584 success; other three workflow lookups returned 404)."],
+        ["SUP-25206", "alarm workflow latest run #45524305753 completed success; fresh GraphQL read for TEA-Core/paperclip #1255 on base fold/tea-patches-v2026.722.0 returned mergeQueueEntry null; scan attempted but all four repo scans failed because check-run App token unavailable, so no candidates evaluated and armed=0"],
+        ["SUP-25210", "scan execution and alarm lookup completed; scan reported 4 repository check-run-token failures and `armed=0`; latest TSP alarm run #45538852558 succeeded at 2026-11-25T03:17:23Z."],
+      ])("refuses the verbatim false green %s for lack of any probe-run counter", async (_card, predicate) => {
+        const result = await sweepDeclaration(predicate);
         expect(result.allowed).toBe(false);
-        expect(result.reason).toContain("exit_nonzero");
+        expect(result.code).toBe("done_transition_record_only_probe_missing_counter");
       });
     });
 

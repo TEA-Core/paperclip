@@ -1489,7 +1489,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
       expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(res.body.code).toBe("done_transition_record_only_probe_missing_counter");
-      expect(res.body.details?.remedy).toContain("exit <exit code>");
+      expect(res.body.details?.remedy).toContain("exit 0");
       const refusals = await auditRows(companyId, issueId, "issue.done_transition_refused");
       expect(refusals).toHaveLength(1);
       expect(refusals[0]?.details).toMatchObject({
@@ -1501,14 +1501,10 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
 
     it.each([
       ["exit_nonzero", "exit 2"],
-      ["exited_nonzero", "exited 2"],
+      ["exit_nonzero", "exited 2"],
       ["failed_positive", "failed=1"],
       ["failed_invalid_count", "failed=1e-400"],
       ["scanned_zero", "scanned=0"],
-      ["non_clean", "non-clean"],
-      ["failed_closed", "failed closed. All four configured repos shape"],
-      ["refused", "REFUSED"],
-      ["partial_failure", "partial failure"],
     ])("PATCH refuses %s without a terminal write or green audit", async (marker, prose) => {
       const { companyId, reviewerAgentId, issueId, identifier } =
         await seedIssueAwaitingReview(`D25007R${marker.replaceAll("_", "").toUpperCase()}${prose.length}`, { deliveryRequirement: "record_only" });
@@ -1581,7 +1577,6 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     it.each([
       [1, "scanned=0, failed=4 because required check-run App token was unavailable"],
       [2, "scan failed closed with exit 2 in all four repos due unavailable GH_CI_ONLY_TOKEN/GH_TOKEN"],
-      [3, "the scan failed closed on all 4 repos because GH_CI_ONLY_TOKEN and GH_TOKEN are unavailable"],
       [4, "scan failed with exit 2 due to missing check-run App token"],
       [5, "all four scans exited 2 because the CheckRun App token is unavailable"],
       [6, "scan executed but failed closed (exit 2; scanned=0, failed=4, check-run App token unavailable)"],
@@ -3282,6 +3277,45 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
           probedRepos: [{ hostname: "github.com", owner: "TEA-Core", repo: "paperclip" }],
         }],
       });
+    });
+
+    // SUP-25050: SUP-25026 cited a mangled form of the real PR head and closed.
+    it("PATCH: a record_only close citing a SHA that cannot be verified is refused and records why", async () => {
+      const { companyId, reviewerAgentId, issueId, identifier } =
+        await seedIssueAwaitingReview("D25050A", { deliveryRequirement: "record_only" });
+      await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
+      currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+      mockNoOpenPulls();
+      const mangled = "00827af5f55a66b98939aa77f2d1111111111111";
+
+      const res = await request(app).patch(`/api/issues/${identifier}`).send({
+        status: "done",
+        comment: `Landed as \`${mangled}\`.\n\nClosed at Tier 2 (live): ${RECORD_ONLY_EVIDENCE}`,
+      });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.code).toBe("done_transition_cited_sha_unresolvable");
+      expect(res.body.error).toContain(mangled);
+      expect(res.body.error).toContain("could not be verified");
+      expect(res.body.details).toMatchObject({ shas: [mangled] });
+      expect(await statusOf(issueId)).toBe("in_review");
+      expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(0);
+    });
+
+    it("PATCH: a record_only close that cites no SHA is unchanged", async () => {
+      const { companyId, reviewerAgentId, issueId, identifier } =
+        await seedIssueAwaitingReview("D25050B", { deliveryRequirement: "record_only" });
+      await db.update(issues).set({ executionPolicy: null, executionState: null }).where(eq(issues.id, issueId));
+      currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+      mockNoOpenPulls();
+
+      const res = await request(app).patch(`/api/issues/${identifier}`).send({
+        status: "done",
+        comment: `Closed at Tier 2 (live): ${RECORD_ONLY_EVIDENCE}`,
+      });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(await statusOf(issueId)).toBe("done");
     });
 
     it("PATCH: a board close citing a nonexistent SHA is untouched by the resolver", async () => {
