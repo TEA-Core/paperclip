@@ -280,27 +280,6 @@ on a restored row another issue owns (for example an ancestor-owned
 branch is never read back as a legitimate carrier branch. Fresh rows and rows
 the card owns are carried normally.
 
-A card's delivery branch can also be recorded only on one of its own earlier
-workspace rows (for example by a board `PATCH` of the row's `branchName`). While
-the card is `in_review`, and when neither the realized workspace nor the recorded
-identity supplies a branch, provisioning carries that branch onto the fresh or
-restored branchless row. A re-provisioned reviewer wake then keeps it, and the
-final verdict is not refused with `delivery_identity_unresolved`.
-The carry reads the newest non-archived row whose source issue is this card,
-in the same company and with the same repository URL, that records a branch.
-Newer branchless rows are passed over, but a refusal on that row never falls
-back to an older row. The carry reads only a source row whose mode is a valid
-execution-workspace mode (`shared_workspace`, `isolated_workspace`,
-`operator_branch`, `adapter_managed`, `cloud_sandbox`) and refuses
-`project_primary` or unknown modes. It skips a protected branch (`main`,
-`master`, `release/*`, `releases/*`, `hotfix/*`, `fold/*`, `fold-sync/*`, or a
-base or default ref of the row or project) and a name git would refuse. It also
-skips a branch that any other
-workspace row in the company records (case-insensitive, in any status): a row
-of another issue, or a row with no source issue. It never lands on a restored
-row another issue owns. A card with no such row still refuses. The carry
-records the branch identity on the row only; it does not change the checkout.
-
 On both paths `branch` must also be a name git itself would accept as a branch
 (`git check-ref-format --branch` rules: no empty name, lone `@`, leading dash or
 the exact name `HEAD`; no control character or NUL, space, `~^:?*[\`, `..`,
@@ -316,6 +295,27 @@ other value with `400`, on every card. A legacy record that holds another
 non-empty value stays usable under the fail-closed rule above. The review
 stall trigger that reads this head is described in
 [Execution policy](guides/execution-policy.md).
+
+A card's delivery branch can also be recorded only on one of its own earlier
+workspace rows (for example by a board `PATCH` of the row's `branchName`). While
+the card is `in_review`, and when neither the realized workspace nor the recorded
+identity supplies a branch, provisioning carries that branch onto the fresh or
+restored branchless row. A re-provisioned reviewer wake then keeps it, and the
+final verdict is not refused with `delivery_identity_unresolved`.
+The carry reads the newest non-archived row whose source issue is this card,
+in the same company and with the same repository URL, that records a branch.
+Newer branchless rows are passed over, but a refusal on that row never falls
+back to an older row. The carry reads only a source row whose mode is a valid
+execution-workspace mode (`shared_workspace`, `isolated_workspace`,
+`operator_branch`, `adapter_managed`, `cloud_sandbox`) and refuses
+`project_primary` or unknown modes. It skips a protected branch (`main`,
+`master`, `release/*`, `releases/*`, `hotfix/*`, `fold/*`, `fold-sync/*`, or a
+base or default ref of the row or project) and a name git would refuse. It also
+skips a branch that any other workspace row in the company records
+(case-insensitive, in any status): a row of another issue, or a row with no
+source issue. It never lands on a restored row another issue owns. A card with
+no such row still refuses. The carry records the branch identity on the row
+only; it does not change the checkout.
 
 A `deliveryIdentity` write is validated against the workspace the card holds at
 the time of the request, so a `PATCH` that carries `deliveryIdentity` and also
