@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -2450,6 +2453,138 @@ describeEmbeddedPostgres("recovery reconcileBlockedWithoutBlockers", () => {
         ),
       );
     expect(recoveryIssues).toHaveLength(1);
+  });
+
+  // SUP-24583: the mint stores the isolated project default as the card's issue
+  // settings even though it names `agent_default`, so the resolved mode stayed
+  // isolated and the unusable (non-git) base checkout failed provisioning before
+  // the later git-sensitive exemption could apply. Only the failed-source card
+  // shape selects `agent_default`; every other record-only card keeps the policy.
+  describe("SUP-24583: recovery-card workspace mode on an isolated-default project", () => {
+    let nonGitBaseCwd: string;
+
+    beforeEach(async () => {
+      nonGitBaseCwd = await mkdtemp(path.join(os.tmpdir(), "paperclip-recovery-card-non-git-base-"));
+    });
+
+    afterEach(async () => {
+      await rm(nonGitBaseCwd, { recursive: true, force: true });
+    });
+
+    async function seedIsolatedDefaultProjectWithNonGitBase() {
+      const seeded = await seedCompanyAgentAndProject({
+        agentRole: "cto",
+        executionWorkspacePolicy: {
+          enabled: true,
+          defaultMode: "isolated_workspace",
+          workspaceStrategy: { type: "git_worktree" },
+        },
+      });
+      await db.update(projectWorkspaces).set({ cwd: nonGitBaseCwd }).where(eq(projectWorkspaces.id, seeded.projectWorkspaceId));
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+      return seeded;
+    }
+
+    async function runErrorCodesForIssue(agentId: string, issueId: string) {
+      const runs = await db
+        .select({ errorCode: heartbeatRuns.errorCode, contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.agentId, agentId));
+      return runs
+        .filter((run) => (run.contextSnapshot as { issueId?: unknown } | null)?.issueId === issueId)
+        .map((run) => run.errorCode);
+    }
+
+    it("wakes the recovery owner without validating the unusable base checkout", async () => {
+      const { companyId, agentId, projectId, projectWorkspaceId } = await seedIsolatedDefaultProjectWithNonGitBase();
+      const issueId = randomUUID();
+      const workspaceId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        projectId,
+        projectWorkspaceId,
+        title: "Todo behind an exhausted workspace validation, unassigned",
+        status: "todo",
+        priority: "high",
+        updatedAt: oldDate(),
+      });
+      await db.insert(executionWorkspaces).values({
+        id: workspaceId,
+        companyId,
+        projectId,
+        projectWorkspaceId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: `failed-source-${workspaceId}`,
+        status: "active",
+        cwd: "/tmp/not-a-real-worktree-path-recovery-card-mode",
+      });
+      await db.update(issues).set({
+        executionWorkspaceId: workspaceId,
+        executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: { mode: "isolated_workspace" },
+      }).where(eq(issues.id, issueId));
+      await seedExhaustedWorkspaceValidationAction(companyId, agentId, issueId);
+
+      mockAdapterExecute.mockClear();
+      const result = await heartbeatService(db).reconcileExhaustedRecoveryDrain();
+      expect(result.recoveryIssueMinted).toBe(1);
+      const [action] = await db
+        .select({ recoveryIssueId: issueRecoveryActions.recoveryIssueId })
+        .from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      const [card] = await db
+        .select({
+          executionWorkspaceId: issues.executionWorkspaceId,
+          executionWorkspacePreference: issues.executionWorkspacePreference,
+          projectWorkspaceId: issues.projectWorkspaceId,
+        })
+        .from(issues)
+        .where(eq(issues.id, action.recoveryIssueId!));
+      expect(card).toEqual({
+        executionWorkspaceId: null,
+        executionWorkspacePreference: "agent_default",
+        projectWorkspaceId: null,
+      });
+
+      await drainAgentRuns(agentId);
+      const errorCodes = await runErrorCodesForIssue(agentId, action.recoveryIssueId!);
+      expect(errorCodes.length).toBeGreaterThan(0);
+      expect(errorCodes).not.toContain("workspace_validation_failed");
+      expect(mockAdapterExecute).toHaveBeenCalled();
+    }, 60_000);
+
+    it("keeps an ordinary record-only card on the project isolated-workspace policy", async () => {
+      const { companyId, agentId, projectId } = await seedIsolatedDefaultProjectWithNonGitBase();
+      const ordinary = await issueService(db).create(companyId, {
+        projectId,
+        title: "Ordinary record-only card",
+        status: "todo",
+        assigneeAgentId: agentId,
+        deliveryRequirement: "record_only",
+        // Explicit so the isolated-default record-only create default does not
+        // apply and the card stays on the project policy, like the recovery mint.
+        executionWorkspacePreference: "agent_default",
+      });
+      expect(ordinary.originKind).not.toBe("stranded_issue_recovery");
+
+      mockAdapterExecute.mockClear();
+      await heartbeatService(db).wakeup(agentId, {
+        source: "on_demand",
+        triggerDetail: "manual",
+        reason: "issue_assigned",
+        requestedByActorType: "user",
+        requestedByActorId: "local-board",
+        payload: { issueId: ordinary.id },
+        contextSnapshot: { issueId: ordinary.id, taskKey: ordinary.id },
+      });
+      await drainAgentRuns(agentId);
+
+      const errorCodes = await runErrorCodesForIssue(agentId, ordinary.id);
+      expect(errorCodes).toContain("workspace_validation_failed");
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+    }, 60_000);
   });
 
   // F1 (SUP-23493 review): the recovery mint names `agent_default`, and issues.ts
