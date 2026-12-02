@@ -20,6 +20,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./se
 import { reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
 import { reconcileAbandonedExecutionControl } from "./services/execution-control-reconciliation.js";
 import { EXECUTION_RECONCILIATION_INTERVAL_MS } from "./services/execution-control-deadline.js";
+import { throttledSingleFlight } from "./services/throttled-single-flight.js";
 import { connectionIntentDeliveryService } from "./services/connection-intent-delivery.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
@@ -2053,7 +2054,11 @@ async function startServerWithDatabaseTeardown(
     // restart, so a leaked sandbox does not stay allocated across the restart.
     await runEnvironmentLeaseCleanupSweep(0);
 
-    const runRetentionSweep = async () => {
+    // Each sweep builds the full attention feed per company, which can take
+    // longer than one scheduler tick. Run it single-flight and at most once per
+    // five minutes so scheduler ticks cannot stack concurrent feed builds.
+    const ATTENTION_RETENTION_SWEEP_INTERVAL_MS = 5 * 60_000;
+    const runRetentionSweep = throttledSingleFlight(async () => {
       const activeCompanies = await db.select({ id: companies.id }).from(companies).where(eq(companies.status, "active"));
       let archived = 0;
       for (const company of activeCompanies) {
@@ -2069,7 +2074,7 @@ async function startServerWithDatabaseTeardown(
       }
       const notifications = await retentionExecutor.deliverNotifications();
       return { archived, ...notifications };
-    };
+    }, { minIntervalMs: ATTENTION_RETENTION_SWEEP_INTERVAL_MS });
     await runRetentionSweep();
 
     // SUP-24563: the router's run cap is a lower-only input to the global
