@@ -1342,6 +1342,13 @@ const GIT_WORKTREE_BRANCH_INCOHERENCE_REASON = "git_worktree_branch_incoherence"
 const GIT_WORKTREE_LIVE_CONTENTION_REASON = "git_worktree_live_contention";
 const GIT_WORKTREE_RECORDED_BRANCH_REPOINTED_REASON = "git_worktree_recorded_branch_repointed";
 const GIT_WORKTREE_RECORDED_BRANCH_FETCH_FAILED_REASON = "git_worktree_recorded_branch_fetch_failed";
+// A git command the clean switch to the recorded branch depends on failed (for
+// example `git checkout` on a held index.lock, or a `git status` read that did
+// not complete). The worktree itself may be switchable, so a retry can succeed.
+const GIT_WORKTREE_RECORDED_BRANCH_SWITCH_FAILED_REASON = "git_worktree_recorded_branch_switch_failed";
+// Safe repair was blocked only by a held git index lock or by a runtime
+// service on the workspace that has not stopped yet. Both clear on their own.
+const GIT_WORKTREE_REPAIR_BUSY_REASON = "git_worktree_repair_busy";
 const WORKTREE_METADATA_MISSING_REASON = "worktree_metadata_missing";
 
 type GitWorktreeCleanliness = SharedGitWorktreeBranchIncoherenceEvidence["cleanliness"];
@@ -1547,6 +1554,7 @@ async function assertDirtyQuarantineRuntimeServicesStopped(input: {
   input.evidence.safeRepair.eligible = false;
   input.evidence.safeRepair.reason =
     `dirty quarantine repair requires runtime service "${activeService.serviceName}" (${activeService.id}) to be stopped; current status is ${activeService.status}`;
+  input.evidence.safeRepair.blockedOnlyByRepairBusy = true;
   throw branchIncoherenceValidationFailure(input.evidence);
 }
 
@@ -2110,15 +2118,19 @@ function branchIncoherenceValidationFailure(evidence: GitWorktreeBranchIncoheren
   const message = evidence.reason === WORKTREE_METADATA_MISSING_REASON
     ? `Execution workspace at "${evidence.worktreePath}" is missing its git worktree metadata. Safe repair ${evidence.safeRepair.succeeded ? "succeeded" : "was not completed"}: ${evidence.safeRepair.reason}.`
     : `Execution workspace git worktree expected branch "${evidence.expectedBranch}" but found "${formatBranchForMessage(evidence.actualBranch)}" at "${evidence.worktreePath}". Safe repair ${evidence.safeRepair.succeeded ? "succeeded" : "was not completed"}: ${evidence.safeRepair.reason}.`;
+  // Retag a refusal whose only blocker clears on its own, so recovery retries
+  // it instead of waiting for a manual repair.
+  const transientReason = evidence.reason !== GIT_WORKTREE_BRANCH_INCOHERENCE_REASON || evidence.safeRepair.succeeded
+    ? null
+    : evidence.safeRepair.blockedOnlyByLiveContention === true && evidence.contention?.activeRun
+      ? GIT_WORKTREE_LIVE_CONTENTION_REASON
+      : evidence.safeRepair.blockedOnlyByRepairBusy === true
+        ? GIT_WORKTREE_REPAIR_BUSY_REASON
+        : null;
   return new WorkspaceRuntimeValidationFailure(
     message,
     {
-      workspaceValidation: evidence.reason === GIT_WORKTREE_BRANCH_INCOHERENCE_REASON
-        && !evidence.safeRepair.succeeded
-        && evidence.safeRepair.blockedOnlyByLiveContention === true
-        && evidence.contention?.activeRun
-        ? { ...evidence, reason: GIT_WORKTREE_LIVE_CONTENTION_REASON }
-        : evidence,
+      workspaceValidation: transientReason ? { ...evidence, reason: transientReason } : evidence,
     },
   );
 }
@@ -2134,14 +2146,18 @@ function formatDirtyQuarantineContentionRefusal(contention: GitWorktreeBranchCon
   return formatBranchContentionRefusal("dirty quarantine repair", contention);
 }
 
-function formatDirtyQuarantineFailure(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
-  if (
+function isGitIndexContentionError(error: unknown) {
+  return (
     gitErrorIncludes(error, "index.lock") ||
     gitErrorIncludes(error, "index lock") ||
     gitErrorIncludes(error, "another git process") ||
     gitErrorIncludes(error, "Unable to create")
-  ) {
+  );
+}
+
+function formatDirtyQuarantineFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (isGitIndexContentionError(error)) {
     return `dirty quarantine repair aborted because git reported index contention: ${message}`;
   }
   return `dirty quarantine repair failed: ${message}`;
@@ -2555,6 +2571,7 @@ async function quarantineDirtyWorktreeBranchIncoherence(input: {
     if (error instanceof WorkspaceRuntimeValidationFailure) throw error;
     input.evidence.safeRepair.succeeded = false;
     input.evidence.safeRepair.reason = formatDirtyQuarantineFailure(error);
+    input.evidence.safeRepair.blockedOnlyByRepairBusy = isGitIndexContentionError(error);
     throw branchIncoherenceValidationFailure(input.evidence);
   }
 }
@@ -6825,18 +6842,34 @@ async function isBranchMissingOnRemote(
 // moved. A recorded branch that is missing locally is created at its freshly
 // fetched `origin` tip. Returns null when HEAD is not on another local branch,
 // and otherwise either the switch warning or the cause of the refusal, so the
-// caller keeps its refusal and can name why.
-type PersistedWorktreeSwitchRefusalCause = "live_contention" | "recorded_branch_fetch_failed" | "unsafe";
+// caller keeps its refusal and can name why. A git command that fails or
+// cannot run (a held index.lock, an I/O error) is reported as
+// `switch_git_failed`, apart from the proven unsafe states, because a retry can
+// succeed where a proven unsafe state needs a repair.
+type PersistedWorktreeSwitchRefusalCause =
+  | "live_contention"
+  | "recorded_branch_fetch_failed"
+  | "switch_git_failed"
+  | "unsafe";
 
 type PersistedWorktreeSwitchResult =
   | { switched: true; warning: string }
   | {
       switched: false;
       cause: PersistedWorktreeSwitchRefusalCause;
+      // Why the switch was refused, in words for the operator.
+      why: string;
       currentBranch: string;
       recordedBranch: string;
       contention: GitWorktreeBranchContention | null;
     };
+
+// Exit code of a git probe whose nonzero codes carry meaning, or null when git
+// could not run at all.
+async function gitProbeExitCode(args: string[], cwd: string): Promise<number | null> {
+  const proc = await executeProcess({ command: "git", args, cwd }).catch(() => null);
+  return proc?.code ?? null;
+}
 
 async function switchCleanPersistedWorktreeToRecordedBranch(input: {
   db: Db | null;
@@ -6855,10 +6888,22 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
   if (!currentBranch || currentBranch === recordedBranch) return null;
   const refuse = (
     cause: PersistedWorktreeSwitchRefusalCause,
+    why: string,
     contention: GitWorktreeBranchContention | null = null,
-  ): PersistedWorktreeSwitchResult => ({ switched: false, cause, currentBranch, recordedBranch, contention });
-  if (!await localBranchExists(input.repoRoot, currentBranch)) return refuse("unsafe");
-  if (await detectGitWorktreeInProgressOperation(input.worktreePath)) return refuse("unsafe");
+  ): PersistedWorktreeSwitchResult => ({ switched: false, cause, why, currentBranch, recordedBranch, contention });
+  // `git show-ref --verify --quiet` exits 1 for a missing ref; any other
+  // nonzero code means git itself failed.
+  const branchProbe = async (branch: string) => {
+    const code = await gitProbeExitCode(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], input.repoRoot);
+    return code === 0 ? "exists" : code === 1 ? "missing" : "failed";
+  };
+  const currentBranchState = await branchProbe(currentBranch);
+  if (currentBranchState === "failed") return refuse("switch_git_failed", `reading branch "${currentBranch}" failed`);
+  if (currentBranchState === "missing") return refuse("unsafe", `HEAD's branch "${currentBranch}" does not exist`);
+  const inProgressOperation = await detectGitWorktreeInProgressOperation(input.worktreePath);
+  if (inProgressOperation) {
+    return refuse("unsafe", `a git ${GIT_IN_PROGRESS_OPERATION_LABELS[inProgressOperation]} is in progress in the worktree`);
+  }
   const status = await runExpensiveGitStatus({
     args: ["status", "--porcelain", "--untracked-files=all"],
     cwd: input.worktreePath,
@@ -6868,12 +6913,15 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
       ...(input.sourceIssue?.id ? [`issue:${input.sourceIssue.id}`] : []),
     ],
   }).catch(() => null);
-  if (status === null || status.trim().length > 0) return refuse("unsafe");
+  if (status === null) return refuse("switch_git_failed", "`git status` in the worktree failed");
+  if (status.trim().length > 0) return refuse("unsafe", "the worktree has uncommitted changes");
 
   let checkoutArgs: string[];
   let recordedHeadSha: string | null;
   let createdFromRemote: string | null = null;
-  if (await localBranchExists(input.repoRoot, recordedBranch)) {
+  const recordedBranchState = await branchProbe(recordedBranch);
+  if (recordedBranchState === "failed") return refuse("switch_git_failed", `reading branch "${recordedBranch}" failed`);
+  if (recordedBranchState === "exists") {
     // No --ignore-other-worktrees: a branch checked out in another worktree
     // stays refused rather than shared between two checkouts.
     checkoutArgs = ["checkout", recordedBranch];
@@ -6883,30 +6931,36 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
     ).catch(() => null);
   } else {
     const remoteRef = `origin/${recordedBranch}`;
-    if (!await remoteExists(input.repoRoot, "origin")) return refuse("unsafe");
+    // `git remote get-url` exits 2 when the remote is not configured.
+    const originCode = await gitProbeExitCode(["remote", "get-url", "origin"], input.repoRoot);
+    if (originCode === 2) return refuse("unsafe", `"${recordedBranch}" is not a local branch and no origin remote is configured`);
+    if (originCode !== 0) return refuse("switch_git_failed", "reading the origin remote failed");
     const fetchWarnings = await refreshRemoteTrackingBaseRef(input.repoRoot, remoteRef, input.resolveGitAuth);
     if (fetchWarnings.length > 0) {
-      return refuse(
-        await isBranchMissingOnRemote(input.repoRoot, "origin", recordedBranch, input.resolveGitAuth)
-          ? "unsafe"
-          : "recorded_branch_fetch_failed",
-      );
+      return await isBranchMissingOnRemote(input.repoRoot, "origin", recordedBranch, input.resolveGitAuth)
+        ? refuse("unsafe", `"${recordedBranch}" exists neither locally nor on origin`)
+        : refuse("recorded_branch_fetch_failed", `fetching "${recordedBranch}" from origin failed`);
     }
     createdFromRemote = await runGit(
       ["rev-parse", "--verify", `refs/remotes/${remoteRef}^{commit}`],
       input.repoRoot,
     ).catch(() => null);
-    if (!createdFromRemote) return refuse("unsafe");
+    if (!createdFromRemote) return refuse("switch_git_failed", `reading the fetched "${remoteRef}" failed`);
     checkoutArgs = ["checkout", "--track", "-b", recordedBranch, `refs/remotes/${remoteRef}`];
     recordedHeadSha = createdFromRemote;
   }
   const actualHeadSha = await runGit(["rev-parse", "--verify", "HEAD^{commit}"], input.worktreePath)
     .catch(() => null);
-  if (!await isActualHeadContainedInExpectedBranch({
-    repoRoot: input.repoRoot,
-    expectedHeadSha: recordedHeadSha,
-    actualHeadSha,
-  })) return refuse("unsafe");
+  if (!recordedHeadSha || !actualHeadSha) return refuse("switch_git_failed", "resolving the branch commits failed");
+  // `git merge-base --is-ancestor` exits 1 when HEAD is not contained.
+  const containedCode = await gitProbeExitCode(
+    ["merge-base", "--is-ancestor", actualHeadSha, recordedHeadSha],
+    input.repoRoot,
+  );
+  if (containedCode === 1) {
+    return refuse("unsafe", `"${currentBranch}" has commits that "${recordedBranch}" does not contain`);
+  }
+  if (containedCode !== 0) return refuse("switch_git_failed", "comparing the branch commits failed");
   const contention = await findGitWorktreeBranchContention({
     db: input.db,
     sourceIssue: input.sourceIssue,
@@ -6914,7 +6968,9 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
     worktreePath: input.worktreePath,
     actualBranchName: currentBranch,
   });
-  if (contention?.activeRun) return refuse("live_contention", contention);
+  if (contention?.activeRun) {
+    return refuse("live_contention", formatBranchContentionRefusal("switching to the recorded branch", contention), contention);
+  }
 
   try {
     await recordGitOperation(input.recorder, {
@@ -6934,12 +6990,21 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
       successMessage: `Switched clean git worktree at ${input.worktreePath} from ${currentBranch} to recorded branch ${recordedBranch}\n`,
       failureLabel: `git ${checkoutArgs.join(" ")}`,
     });
-  } catch {
-    return refuse("unsafe");
+  } catch (error) {
+    if (gitErrorIncludes(error, "already checked out") || gitErrorIncludes(error, "already used by worktree")) {
+      return refuse("unsafe", `"${recordedBranch}" is checked out in another worktree`);
+    }
+    // The worktree was proven clean and switchable just above, so any other
+    // failed checkout is a git failure (for example a held index.lock).
+    return refuse(
+      "switch_git_failed",
+      `\`git ${checkoutArgs.join(" ")}\` failed${isGitIndexContentionError(error) ? " because git reported index contention" : ""}`,
+    );
   }
   const switchedBranch = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], input.worktreePath)
     .catch(() => null);
-  if (switchedBranch !== recordedBranch) return refuse("unsafe");
+  if (switchedBranch === null) return refuse("switch_git_failed", "reading HEAD after the checkout failed");
+  if (switchedBranch !== recordedBranch) return refuse("unsafe", `HEAD is on "${switchedBranch}" after the checkout`);
 
   const createdNote = createdFromRemote
     ? ` The local branch was created from origin/${recordedBranch} at ${formatShortSha(createdFromRemote)}.`
@@ -6952,31 +7017,39 @@ async function switchCleanPersistedWorktreeToRecordedBranch(input: {
 
 // Names why a persisted worktree whose HEAD is on another local branch could
 // not be switched to the recorded one, from the cause the switch reported.
-// Another workspace's live run that was the only blocker, and a failed fetch
-// of the recorded branch, clear on their own, so those refusals are retryable.
-// Any other refusal means the recorded branch was re-pointed after the
-// worktree was created on its own branch (or HEAD moved off it), and only a
-// manual repair resolves it. The recorded branch is never rewritten here.
+// Another workspace's live run that was the only blocker, a failed fetch of the
+// recorded branch, and a failed git command clear on their own, so those
+// refusals are retryable. A proven unsafe state (commits the recorded branch
+// lacks, uncommitted changes, a git operation in progress, a recorded branch
+// that exists nowhere) needs a manual repair. The recorded branch is never
+// rewritten here.
 function describePersistedWorktreeSwitchRefusal(
   refusal: Extract<PersistedWorktreeSwitchResult, { switched: false }>,
 ): { reason: string; detail: string } {
-  const { currentBranch, recordedBranch } = refusal;
+  const { currentBranch, recordedBranch, why } = refusal;
   const mismatch = `The worktree HEAD is on branch "${currentBranch}", not the recorded branch "${recordedBranch}"`;
   if (refusal.cause === "live_contention" && refusal.contention) {
     return {
       reason: GIT_WORKTREE_LIVE_CONTENTION_REASON,
-      detail: `${mismatch}: ${formatBranchContentionRefusal("switching to the recorded branch", refusal.contention)}. Recovery retries after that run ends.`,
+      detail: `${mismatch}: ${why}. Recovery retries after that run ends.`,
     };
   }
   if (refusal.cause === "recorded_branch_fetch_failed") {
     return {
       reason: GIT_WORKTREE_RECORDED_BRANCH_FETCH_FAILED_REASON,
-      detail: `${mismatch}, and fetching "${recordedBranch}" from origin failed. Recovery retries the fetch.`,
+      detail: `${mismatch}, and ${why}. Recovery retries the fetch.`,
+    };
+  }
+  if (refusal.cause === "switch_git_failed") {
+    return {
+      reason: GIT_WORKTREE_RECORDED_BRANCH_SWITCH_FAILED_REASON,
+      detail: `${mismatch}, and switching to it was not completed: ${why}. Recovery retries the switch.`,
     };
   }
   return {
     reason: GIT_WORKTREE_RECORDED_BRANCH_REPOINTED_REASON,
-    detail: `${mismatch}: the workspace's recorded branch was re-pointed to "${recordedBranch}" after the worktree was created, or HEAD was moved off it since, and the worktree cannot be switched to "${recordedBranch}" safely. `
+    detail: `${mismatch}, and the worktree cannot be switched to "${recordedBranch}" safely: ${why}. `
+      + `This happens when the recorded branch was re-pointed after the worktree was created, or HEAD was moved off it since. `
       + `Check out or merge "${recordedBranch}" in that worktree, or reset the issue to a new execution workspace.`,
   };
 }

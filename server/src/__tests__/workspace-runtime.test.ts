@@ -9593,7 +9593,8 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
       message: reason === "git_worktree_recorded_branch_repointed"
         ? expect.stringMatching(
             new RegExp(
-              `HEAD is on branch "${creationBranch}".*re-pointed to "${recordedBranch}" after the worktree was created`
+              `HEAD is on branch "${creationBranch}".*cannot be switched to "${recordedBranch}" safely: .+\\. `
+                + `This happens when the recorded branch was re-pointed after the worktree was created`
                 + `.*Check out or merge "${recordedBranch}" in that worktree, or reset the issue to a new execution workspace`,
             ),
           )
@@ -9713,74 +9714,274 @@ describeEmbeddedPostgres("workspace dirty quarantine branch repair", () => {
     await expect(readGit(worktreePath, ["status", "--porcelain", "--untracked-files=all"])).resolves.not.toBe("");
   }, 20_000);
 
-  it("refuses dirty quarantine repair while the execution workspace has an active runtime service", async () => {
-    const expectedBranch = "PAP-458-recorded";
-    const actualBranch = "PAP-458-live";
+  // A runtime service that has not stopped yet blocks the quarantine only
+  // until it stops, so the refusal is retryable and the next attempt repairs.
+  it.each(["running", "stopping"] as const)(
+    "refuses dirty quarantine repair while a runtime service is %s, retryably, and repairs once it stops",
+    async (serviceStatus) => {
+      const expectedBranch = "PAP-458-recorded";
+      const actualBranch = "PAP-458-live";
+      const { repoRoot, worktreePath } = await createDirtyMismatchRepo({ expectedBranch, actualBranch });
+      const ids = await seedDirtyQuarantineRecords({
+        repoRoot,
+        worktreePath,
+        expectedBranch,
+        actualBranch,
+        sourceIdentifier: "PAP-458",
+        claimant: "none",
+      });
+      const runtimeServiceId = randomUUID();
+      await db.insert(workspaceRuntimeServices).values({
+        id: runtimeServiceId,
+        companyId: ids.companyId,
+        projectId: ids.projectId,
+        projectWorkspaceId: ids.projectWorkspaceId,
+        executionWorkspaceId: ids.sourceWorkspaceId,
+        issueId: ids.sourceIssueId,
+        scopeType: "execution_workspace",
+        scopeId: ids.sourceWorkspaceId,
+        serviceName: "paperclip-dev",
+        status: serviceStatus,
+        lifecycle: "shared",
+        reuseKey: `execution_workspace:${ids.sourceWorkspaceId}:paperclip-dev`,
+        command: "pnpm dev",
+        cwd: worktreePath,
+        port: 49195,
+        url: "http://127.0.0.1:49195",
+        provider: "local_process",
+        providerRef: "999999",
+        ownerAgentId: ids.agentId,
+        startedByRunId: ids.runId,
+        lastUsedAt: new Date(),
+        startedAt: new Date(),
+        stoppedAt: null,
+        stopPolicy: { type: "manual" },
+        healthStatus: "healthy",
+      });
+
+      await expect(restoreDirtyQuarantine({
+        repoRoot,
+        worktreePath,
+        expectedBranch,
+        actualBranch,
+        ids,
+      })).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        resultJson: {
+          workspaceValidation: expect.objectContaining({
+            reason: "git_worktree_repair_busy",
+            cleanliness: "dirty",
+            safeRepair: expect.objectContaining({
+              eligible: false,
+              attempted: false,
+              succeeded: false,
+              blockedOnlyByRepairBusy: true,
+              reason: expect.stringContaining(`current status is ${serviceStatus}`),
+            }),
+          }),
+        },
+      });
+      await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(actualBranch);
+      await expect(readGit(worktreePath, ["status", "--porcelain", "--untracked-files=all"])).resolves.not.toBe("");
+      await expect(readGit(repoRoot, [
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "refs/paperclip/rescue",
+      ])).resolves.toBe("");
+
+      await db
+        .update(workspaceRuntimeServices)
+        .set({ status: "stopped", stoppedAt: new Date() })
+        .where(eq(workspaceRuntimeServices.id, runtimeServiceId));
+      const restored = await restoreDirtyQuarantine({ repoRoot, worktreePath, expectedBranch, actualBranch, ids });
+      expect(restored?.branchName).toBe(expectedBranch);
+      await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(expectedBranch);
+    },
+    20_000,
+  );
+
+  // A held index.lock clears when the other git process exits, so the
+  // refusal is retryable and the next attempt repairs.
+  it("refuses dirty quarantine repair retryably when git reports index-lock contention, and repairs once the lock is released", async () => {
+    const expectedBranch = "PAP-459-recorded";
+    const actualBranch = "PAP-459-live";
     const { repoRoot, worktreePath } = await createDirtyMismatchRepo({ expectedBranch, actualBranch });
     const ids = await seedDirtyQuarantineRecords({
       repoRoot,
       worktreePath,
       expectedBranch,
       actualBranch,
-      sourceIdentifier: "PAP-458",
+      sourceIdentifier: "PAP-459",
       claimant: "none",
     });
-    const runtimeServiceId = randomUUID();
-    await db.insert(workspaceRuntimeServices).values({
-      id: runtimeServiceId,
-      companyId: ids.companyId,
-      projectId: ids.projectId,
-      projectWorkspaceId: ids.projectWorkspaceId,
-      executionWorkspaceId: ids.sourceWorkspaceId,
-      issueId: ids.sourceIssueId,
-      scopeType: "execution_workspace",
-      scopeId: ids.sourceWorkspaceId,
-      serviceName: "paperclip-dev",
-      status: "running",
-      lifecycle: "shared",
-      reuseKey: `execution_workspace:${ids.sourceWorkspaceId}:paperclip-dev`,
-      command: "pnpm dev",
-      cwd: worktreePath,
-      port: 49195,
-      url: "http://127.0.0.1:49195",
-      provider: "local_process",
-      providerRef: "999999",
-      ownerAgentId: ids.agentId,
-      startedByRunId: ids.runId,
-      lastUsedAt: new Date(),
-      startedAt: new Date(),
-      stoppedAt: null,
-      stopPolicy: { type: "manual" },
-      healthStatus: "healthy",
-    });
+    const lockPath = await readGit(worktreePath, ["rev-parse", "--git-path", "index.lock"]);
+    await fs.writeFile(lockPath, "locked\n", "utf8");
+    try {
+      await expect(restoreDirtyQuarantine({
+        repoRoot,
+        worktreePath,
+        expectedBranch,
+        actualBranch,
+        ids,
+      })).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        resultJson: {
+          workspaceValidation: expect.objectContaining({
+            reason: "git_worktree_repair_busy",
+            cleanliness: "dirty",
+            safeRepair: expect.objectContaining({
+              attempted: true,
+              succeeded: false,
+              blockedOnlyByRepairBusy: true,
+              reason: expect.stringContaining("index contention"),
+            }),
+          }),
+        },
+      });
+    } finally {
+      await fs.rm(lockPath, { force: true });
+    }
+    await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(actualBranch);
 
-    await expect(restoreDirtyQuarantine({
+    const restored = await restoreDirtyQuarantine({ repoRoot, worktreePath, expectedBranch, actualBranch, ids });
+    expect(restored?.branchName).toBe(expectedBranch);
+    await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(expectedBranch);
+  }, 20_000);
+
+  // The persisted worktree's HEAD is contained in its recorded branch, so the
+  // clean switch is safe. A held index.lock makes `git checkout` fail once:
+  // that is a git failure, retryable, and not a re-pointed branch. An
+  // untracked file makes the switch unsafe until it is removed: that refusal
+  // waits for a repair. In both cases the next attempt switches.
+  it.each([
+    ["a held index.lock fails the checkout", "index_lock", "git_worktree_recorded_branch_switch_failed"],
+    ["an untracked file makes the worktree unclean", "untracked_file", "git_worktree_recorded_branch_repointed"],
+  ] as const)("refuses the switch to the recorded branch once when %s, and switches on retry", async (
+    _label,
+    condition,
+    reason,
+  ) => {
+    const recordedBranch = "PAP-461-delivery";
+    const creationBranch = "PAP-461-long-card-slug-branch";
+    const repoRoot = await createTempRepo();
+    await runGit(repoRoot, ["checkout", "-q", "-b", recordedBranch]);
+    await fs.writeFile(path.join(repoRoot, "delivery.txt"), "delivery\n", "utf8");
+    await runGit(repoRoot, ["add", "delivery.txt"]);
+    await runGit(repoRoot, ["commit", "-q", "-m", "Delivery branch work"]);
+    await runGit(repoRoot, ["checkout", "-q", "main"]);
+    const recordedTip = await readGit(repoRoot, ["rev-parse", recordedBranch]);
+    const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", creationBranch);
+    await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+    await runGit(repoRoot, ["worktree", "add", "-q", "-b", creationBranch, worktreePath, "main"]);
+    const ids = await seedDirtyQuarantineRecords({
+      repoRoot,
+      worktreePath,
+      expectedBranch: recordedBranch,
+      actualBranch: creationBranch,
+      sourceIdentifier: "PAP-461",
+      claimant: "none",
+    });
+    const restore = () => ensurePersistedExecutionWorkspaceAvailable({
+      db,
+      base: {
+        baseCwd: repoRoot,
+        source: "project_primary",
+        projectId: ids.projectId,
+        workspaceId: ids.projectWorkspaceId,
+        repoUrl: null,
+        repoRef: "main",
+      },
+      workspace: {
+        id: ids.sourceWorkspaceId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        cwd: worktreePath,
+        providerRef: worktreePath,
+        projectId: ids.projectId,
+        projectWorkspaceId: ids.projectWorkspaceId,
+        repoUrl: null,
+        baseRef: "main",
+        branchName: recordedBranch,
+        metadata: { createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+      },
+      issue: { id: ids.sourceIssueId, identifier: ids.sourceIdentifier, title: "Switch to the delivery branch" },
+      agent: { id: ids.agentId, name: "Codex Coder", companyId: ids.companyId },
+      heartbeatRunId: ids.runId,
+    });
+    const conditionPath = condition === "index_lock"
+      ? await readGit(worktreePath, ["rev-parse", "--git-path", "index.lock"])
+      : path.join(worktreePath, "scratch.txt");
+    await fs.writeFile(conditionPath, "held\n", "utf8");
+    try {
+      await expect(restore()).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        message: condition === "index_lock"
+          ? expect.stringContaining("Recovery retries the switch")
+          : expect.stringContaining("the worktree has uncommitted changes"),
+        resultJson: {
+          workspaceValidation: expect.objectContaining({ reason, reasonCode: "branch_mismatch" }),
+        },
+      });
+    } finally {
+      await fs.rm(conditionPath, { force: true });
+    }
+    expect(await readGit(worktreePath, ["branch", "--show-current"])).toBe(creationBranch);
+
+    const restored = await restore();
+    expect(restored?.branchName).toBe(recordedBranch);
+    expect(await readGit(worktreePath, ["branch", "--show-current"])).toBe(recordedBranch);
+    expect(await readGit(repoRoot, ["rev-parse", recordedBranch])).toBe(recordedTip);
+  }, 20_000);
+
+  // The safe repair of a clean worktree on a live named branch is blocked only
+  // by another workspace's active run on that branch. The evidence says so
+  // (`blockedOnlyByLiveContention`), the refusal is retryable, and once the
+  // claimant's run ends the next attempt restores the recorded branch.
+  it("flags a repair blocked only by an active claimant as live contention, and repairs once the claimant run ends", async () => {
+    const expectedBranch = "PAP-462-recorded";
+    const actualBranch = "PAP-462-live";
+    const repoRoot = await createTempRepo();
+    const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", expectedBranch);
+    await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+    await runGit(repoRoot, ["branch", expectedBranch]);
+    await runGit(repoRoot, ["worktree", "add", "-q", "-b", actualBranch, worktreePath, expectedBranch]);
+    await fs.writeFile(path.join(worktreePath, "live.txt"), "live branch work\n", "utf8");
+    await runGit(worktreePath, ["add", "live.txt"]);
+    await runGit(worktreePath, ["commit", "-q", "-m", "Live branch work"]);
+    // Diverge the recorded branch, so the repair restores it over the live
+    // named branch rather than adopting the live branch as forward.
+    await runGit(repoRoot, ["checkout", "-q", expectedBranch]);
+    await fs.writeFile(path.join(repoRoot, "recorded.txt"), "recorded branch work\n", "utf8");
+    await runGit(repoRoot, ["add", "recorded.txt"]);
+    await runGit(repoRoot, ["commit", "-q", "-m", "Recorded branch work"]);
+    await runGit(repoRoot, ["checkout", "-q", "main"]);
+    const ids = await seedDirtyQuarantineRecords({
       repoRoot,
       worktreePath,
       expectedBranch,
       actualBranch,
-      ids,
-    })).rejects.toMatchObject({
+      sourceIdentifier: "PAP-462",
+      claimant: "active",
+    });
+
+    await expect(restoreDirtyQuarantine({ repoRoot, worktreePath, expectedBranch, actualBranch, ids })).rejects.toMatchObject({
       code: "workspace_validation_failed",
       resultJson: {
         workspaceValidation: expect.objectContaining({
-          cleanliness: "dirty",
-          safeRepair: expect.objectContaining({
-            eligible: false,
-            attempted: false,
-            succeeded: false,
-            reason: expect.stringContaining("runtime service"),
-          }),
+          reason: "git_worktree_live_contention",
+          cleanliness: "clean",
+          safeRepair: expect.objectContaining({ eligible: false, blockedOnlyByLiveContention: true }),
         }),
       },
     });
-    await expect(readGit(worktreePath, ["branch", "--show-current"])).resolves.toBe(actualBranch);
-    await expect(readGit(worktreePath, ["status", "--porcelain", "--untracked-files=all"])).resolves.not.toBe("");
-    await expect(readGit(repoRoot, [
-      "for-each-ref",
-      "--format=%(refname:short)",
-      "refs/paperclip/rescue",
-    ])).resolves.toBe("");
+    expect(await readGit(worktreePath, ["branch", "--show-current"])).toBe(actualBranch);
+
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "succeeded", finishedAt: new Date(), updatedAt: new Date() })
+      .where(eq(heartbeatRuns.id, ids.claimant!.runId!));
+    const restored = await restoreDirtyQuarantine({ repoRoot, worktreePath, expectedBranch, actualBranch, ids });
+    expect(restored?.branchName).toBe(expectedBranch);
   }, 20_000);
 
   it("falls back to validation failure when git reports index-lock contention during quarantine", async () => {
@@ -14153,6 +14354,107 @@ describe("realizeExecutionWorkspace with an exact existing branch", () => {
     await runGit(repoRoot, ["checkout", baseBranch]);
     return readGit(repoRoot, ["rev-parse", branchName]);
   }
+
+  // Puts a `git` wrapper first on PATH that fails the first invocation whose
+  // arguments contain `argvFragment` with exit code 128, then runs the real git.
+  async function installGitFailOnceShim(argvFragment: string) {
+    const realGit = (await execFileAsync("sh", ["-c", "command -v git"])).stdout.trim();
+    const shimDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-fail-once-"));
+    const flagPath = path.join(shimDir, "fail-once");
+    await fs.writeFile(flagPath, "", "utf8");
+    await fs.writeFile(
+      path.join(shimDir, "git"),
+      [
+        "#!/bin/sh",
+        `case " $* " in *"${argvFragment}"*) if [ -e "${flagPath}" ]; then rm -f "${flagPath}"; echo "fatal: injected git failure" >&2; exit 128; fi;; esac`,
+        `exec "${realGit}" "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${shimDir}${path.delimiter}${previousPath ?? ""}`;
+    return {
+      fired: () => !existsSync(flagPath),
+      restore: async () => {
+        process.env.PATH = previousPath;
+        await fs.rm(shimDir, { recursive: true, force: true });
+      },
+    };
+  }
+
+  // Each of these git failures clears on its own: the first attempt fails
+  // with a reason recovery retries, and a plain second attempt succeeds.
+  it("retries an exact-branch attach after `git worktree add` fails once", async () => {
+    const repoRoot = await createTempRepo();
+    await createBranchWithCommit(repoRoot, "feature/attach-once", "attach.txt");
+    const shim = await installGitFailOnceShim("worktree add");
+    try {
+      await expect(realizeExistingBranch(repoRoot, "feature/attach-once")).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        resultJson: { workspaceValidation: expect.objectContaining({ reason: "existing_branch_attach_failed" }) },
+      });
+      expect(shim.fired()).toBe(true);
+    } finally {
+      await shim.restore();
+    }
+
+    const workspace = await realizeExistingBranch(repoRoot, "feature/attach-once");
+    expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe("feature/attach-once");
+  });
+
+  it("retries a persisted worktree after the git dir read exits nonzero once", async () => {
+    const repoRoot = await createTempRepo();
+    await createBranchWithCommit(repoRoot, "feature/inspect-once", "inspect.txt");
+    const workspace = await realizeExistingBranch(repoRoot, "feature/inspect-once");
+    const metadata = { createdByRuntime: false, gitBranchOwnershipVersion: 1 };
+    const shim = await installGitFailOnceShim("rev-parse --absolute-git-dir");
+    try {
+      await expect(restoreExistingBranch(repoRoot, workspace, metadata)).rejects.toMatchObject({
+        code: "workspace_validation_failed",
+        resultJson: {
+          workspaceValidation: expect.objectContaining({
+            reason: "git_worktree_not_reusable",
+            reasonCode: "git_inspection_failed",
+          }),
+        },
+      });
+      expect(shim.fired()).toBe(true);
+    } finally {
+      await shim.restore();
+    }
+
+    const restored = await restoreExistingBranch(repoRoot, workspace, metadata);
+    expect(restored?.cwd).toBe(workspace.cwd);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "retries a persisted worktree after its registration gitdir is unreadable once",
+    async () => {
+      const repoRoot = await createTempRepo();
+      await createBranchWithCommit(repoRoot, "feature/gitdir-once", "gitdir.txt");
+      const workspace = await realizeExistingBranch(repoRoot, "feature/gitdir-once");
+      const metadata = { createdByRuntime: false, gitBranchOwnershipVersion: 1 };
+      const adminGitdir = path.join(await readGit(workspace.cwd, ["rev-parse", "--absolute-git-dir"]), "gitdir");
+      await fs.chmod(adminGitdir, 0o000);
+      try {
+        await expect(restoreExistingBranch(repoRoot, workspace, metadata)).rejects.toMatchObject({
+          code: "workspace_validation_failed",
+          resultJson: {
+            workspaceValidation: expect.objectContaining({
+              reason: "git_worktree_not_reusable",
+              reasonCode: "git_inspection_failed",
+            }),
+          },
+        });
+      } finally {
+        await fs.chmod(adminGitdir, 0o644);
+      }
+
+      const restored = await restoreExistingBranch(repoRoot, workspace, metadata);
+      expect(restored?.cwd).toBe(workspace.cwd);
+    },
+  );
 
   it("attaches an isolated worktree checked out on exactly the requested branch", async () => {
     const repoRoot = await createTempRepo();

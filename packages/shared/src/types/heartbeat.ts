@@ -104,6 +104,7 @@ export type GitWorktreeInProgressOperation =
 export type GitWorktreeBranchIncoherenceReason =
   | "git_worktree_branch_incoherence"
   | "git_worktree_live_contention"
+  | "git_worktree_repair_busy"
   | "worktree_metadata_missing";
 
 export interface GitWorktreeBranchIncoherenceEvidence {
@@ -163,6 +164,12 @@ export interface GitWorktreeBranchIncoherenceEvidence {
      * stay valid.
      */
     blockedOnlyByLiveContention?: boolean;
+    /**
+     * True when a held git index lock or a runtime service that has not
+     * stopped yet was the only blocker of the safe repair. Both clear on their
+     * own. Optional so previously persisted evidence payloads stay valid.
+     */
+    blockedOnlyByRepairBusy?: boolean;
   };
 }
 
