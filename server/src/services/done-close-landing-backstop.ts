@@ -149,7 +149,7 @@ export interface DoneCloseLandingBackstopOptions {
 export interface DoneCloseLandingSweepResult {
   /** False when the min-interval gate short-circuited the tick (no-op). */
   due: boolean;
-  /** Done cards in lookback plus this sweep's own blocked parks. */
+  /** Done cards in lookback plus this sweep's blocked draft parks. */
   candidates: number;
   confirmed: number;
   failed: number;
@@ -253,12 +253,8 @@ function readFinalDeliveryPullRequest(
   if (!owner || !repo || typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) {
     return null;
   }
-  return unmentionedPullRequest("final-delivery", owner, repo, number);
-}
-
-function unmentionedPullRequest(id: string, owner: string, repo: string, number: number): LinkedPullRequest {
   return {
-    id,
+    id: "final-delivery",
     owner,
     repo,
     number,
@@ -285,45 +281,6 @@ function isBackstopDraftPark(issue: CandidateIssue): boolean {
     descriptor.action.includes("merge-arming/republish");
 }
 
-// SUP-26042: the closed-unmerged park descriptor. The prefix and marker are
-// how discovery rediscovers this sweep's own park; keep them in step with the
-// LIKE pattern in buildDiscoveryQuery.
-const CLOSED_UNMERGED_PARK_PREFIX = "Re-open and merge ";
-const CLOSED_UNMERGED_PARK_MARKER = "closed unmerged past the done-close grace window";
-const CLOSED_UNMERGED_PARK_ALTERNATIVE = ", or land this card's deliverable";
-
-/** Only this sweep's board-owned closed-unmerged park may be rediscovered while blocked. */
-function isBackstopClosedUnmergedPark(issue: CandidateIssue): boolean {
-  const descriptor = issue.unblockDescriptor;
-  return issue.status === "blocked" &&
-    descriptor?.owner === "board" &&
-    descriptor.action.startsWith(CLOSED_UNMERGED_PARK_PREFIX) &&
-    descriptor.action.includes(CLOSED_UNMERGED_PARK_MARKER);
-}
-
-// Closes every escalation park descriptor; discovery rediscovers the park by it.
-const ESCALATION_PARK_MARKER = "[done-close landing escalation]";
-
-/** Only this sweep's board-owned escalation park may be rediscovered while blocked. */
-function isBackstopEscalationPark(issue: CandidateIssue): boolean {
-  const descriptor = issue.unblockDescriptor;
-  return issue.status === "blocked" &&
-    descriptor?.owner === "board" &&
-    descriptor.action.endsWith(ESCALATION_PARK_MARKER);
-}
-
-/** The PRs this sweep's closed-unmerged park names; only their merge clears it. */
-function readParkedPullRequests(issue: CandidateIssue): LinkedPullRequest[] {
-  if (!isBackstopClosedUnmergedPark(issue)) return [];
-  const named = issue.unblockDescriptor!.action
-    .slice(CLOSED_UNMERGED_PARK_PREFIX.length)
-    .split(CLOSED_UNMERGED_PARK_ALTERNATIVE)[0]!;
-  return named.split(", ").flatMap((key) => {
-    const match = /^([^/]+)\/([^#]+)#([1-9][0-9]*)$/.exec(key);
-    return match ? [unmentionedPullRequest("closed-unmerged-park", match[1]!, match[2]!, Number(match[3]))] : [];
-  });
-}
-
 /** A compare-and-set miss from issueService.update: the card changed since discovery. */
 function isIssueVersionConflict(err: unknown): boolean {
   return err instanceof HttpError &&
@@ -338,7 +295,7 @@ function refusalKey(pr: string, headSha: string, ejectionReason: string): string
 
 /**
  * Build (but do not execute) discovery for done cards whose linked PR may not
- * have landed and blocked cards parked by this sweep.
+ * have landed and blocked cards parked by this sweep for an open draft.
  * Extracted so the exact WHERE predicate can be asserted in isolation (AC1).
  *
  * Two candidate sources, both first-class activity rows:
@@ -406,16 +363,6 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
             sql`${issues.unblockDescriptor}->>'owner' = 'board'`,
             sql`${issues.unblockDescriptor}->>'action' LIKE 'Run gh pr ready %merge-arming/republish%'`,
           ),
-          and(
-            eq(issues.status, "blocked"),
-            sql`${issues.unblockDescriptor}->>'owner' = 'board'`,
-            sql`${issues.unblockDescriptor}->>'action' LIKE ${`${CLOSED_UNMERGED_PARK_PREFIX}%${CLOSED_UNMERGED_PARK_MARKER}%`}`,
-          ),
-          and(
-            eq(issues.status, "blocked"),
-            sql`${issues.unblockDescriptor}->>'owner' = 'board'`,
-            sql`${issues.unblockDescriptor}->>'action' LIKE ${`%${ESCALATION_PARK_MARKER}`}`,
-          ),
         ),
       ),
     );
@@ -423,7 +370,7 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
 
 /**
  * Qualify raw discovery rows: retain the latest transition-of-record per issue,
- * a done card inside lookback or this sweep's own blocked park (retained past
+ * a done card inside lookback or this sweep's blocked draft park (retained past
  * lookback), and a decision-carried skip or arming-refusal reason. Mirrors the
  * SQL WHERE before measurement.
  *
@@ -446,12 +393,10 @@ export function selectLandingCandidates(
     }
   }
   return [...latestByIssue.values()].filter((row) => {
-    const parked = isBackstopDraftPark(row.issue)
-      || isBackstopClosedUnmergedPark(row.issue)
-      || isBackstopEscalationPark(row.issue);
-    if (row.issue.status !== "done" && !parked) return false;
+    const parkedDraft = isBackstopDraftPark(row.issue);
+    if (row.issue.status !== "done" && !parkedDraft) return false;
     const createdAt = row.createdAt.getTime();
-    if (createdAt > discoveryCutoff.getTime() || (createdAt < windowStart.getTime() && !parked && !row.landingDebtOwed)) return false;
+    if (createdAt > discoveryCutoff.getTime() || (createdAt < windowStart.getTime() && !parkedDraft && !row.landingDebtOwed)) return false;
     const details = readRecord(row.details);
     const isDecisionCarried =
       readString(details?.reason)?.startsWith(DECISION_CARRIED_SKIP_REASON_PREFIX) === true;
@@ -602,14 +547,10 @@ export function createDoneCloseLandingBackstopService(
       issue.id,
       { includeDrafts: true },
     );
-    const closedUnmergedPark = isBackstopClosedUnmergedPark(issue);
-    const parkedPrs = readParkedPullRequests(issue);
-    for (const recorded of [...(finalDeliveryPr ? [finalDeliveryPr] : []), ...parkedPrs]) {
-      if (!prs.some((pr) =>
-        samePullRequestKey(`${pr.owner}/${pr.repo}#${pr.number}`, `${recorded.owner}/${recorded.repo}#${recorded.number}`),
-      )) {
-        prs.push(recorded);
-      }
+    if (finalDeliveryPr && finalDeliveryKey && !prs.some((pr) =>
+      samePullRequestKey(`${pr.owner}/${pr.repo}#${pr.number}`, finalDeliveryKey),
+    )) {
+      prs.push(finalDeliveryPr);
     }
     if (prs.length === 0) {
       // SUP-14917: zero cached mentions — the PR was delivered from a workspace and
@@ -844,106 +785,6 @@ export function createDoneCloseLandingBackstopService(
       };
     };
 
-    // The delivery base that provably contains this merge, or null when unproven.
-    // The recorded finalDelivery PR must also have merged at its certified head.
-    const verifyDeliveryMerge = async (landing: MeasuredLanding): Promise<string | null> => {
-      if (!landing.mergeCommitSha) return null;
-      if (
-        finalDeliveryKey
-        && samePullRequestKey(landing.prKey, finalDeliveryKey)
-        && (!finalDeliveryHeadSha || landing.headSha !== finalDeliveryHeadSha)
-      ) return null;
-      const tokenCandidates = await resolveGitHubTokenCandidatesForRepo(
-        db,
-        issue.companyId,
-        landing.pr.owner,
-        landing.pr.repo,
-      );
-      const baseRef = await resolveCardDeliveryBaseRef(db, issue.companyId, issue.id);
-      let verification: Awaited<ReturnType<typeof verifyMergedPullRequestOnBaseBranch>> = {
-        outcome: "unproven",
-        reason: "no GitHub credentials",
-      };
-      for (const candidate of tokenCandidates) {
-        verification = await verifyMergedPullRequestOnBaseBranch(
-          candidate.token,
-          landing.pr.owner,
-          landing.pr.repo,
-          baseRef,
-          landing.mergeCommitSha,
-          { requireVerifiedBranch: true },
-        );
-        if (verification.outcome !== "auth-failed") break;
-      }
-      return verification.outcome === "proven" ? baseRef : null;
-    };
-
-    if (closedUnmergedPark) {
-      // SUP-26042: this sweep's own closed-unmerged park clears only when every
-      // PR it names is merged and verified on the delivery base (also a merge
-      // between the pre-park re-measure and the park commit). Otherwise the card
-      // stays parked and its other dispositions continue below.
-      const landed: Array<MeasuredLanding & { deliveryBaseRef: string }> = [];
-      for (const pr of parkedPrs) {
-        const landing = await measureLanding(pr);
-        if (landing === null) {
-          counts.deferred += 1;
-          return;
-        }
-        if (landing.state !== "merged") break;
-        const deliveryBaseRef = await verifyDeliveryMerge(landing);
-        if (!deliveryBaseRef) break;
-        landed.push({ ...landing, deliveryBaseRef });
-      }
-      if (parkedPrs.length > 0 && landed.length === parkedPrs.length && issue.updatedAt) {
-        try {
-          // Compare-and-set: a card the board moved since discovery is left alone.
-          await deps.svc.update(issue.id, {
-            status: "done",
-            unblockDescriptor: null,
-            expectedUpdatedAt: issue.updatedAt,
-          });
-        } catch (err) {
-          if (isIssueVersionConflict(err)) return;
-          throw err;
-        }
-        for (const landing of landed) {
-          if (alreadyConfirmed.has(landing.prKey)) continue;
-          await logActivity(db, {
-            companyId: issue.companyId,
-            actorType: "system",
-            actorId: DONE_CLOSE_LANDING_ACTOR_ID,
-            agentId: null,
-            runId: null,
-            agentApiKeyId: null,
-            action: DONE_CLOSE_LANDING_CONFIRMED_ACTION,
-            entityType: "issue",
-            entityId: issue.id,
-            issueId: issue.id,
-            details: {
-              identifier: issue.identifier ?? null,
-              pr: landing.prKey,
-              prState: landing.state,
-              closedAt: landing.closedAt,
-              skipReason: skipReason ?? null,
-              refusal: isArmingRefusal,
-              mergeCommitSha: landing.mergeCommitSha,
-              deliveryBaseRef: landing.deliveryBaseRef,
-              parkCleared: true,
-            },
-          });
-          counts.confirmed += 1;
-        }
-        await deps.svc.addComment(
-          issue.id,
-          `[Done-close landing] ${issue.identifier ?? "(unknown issue)"}: PR ${landed.map((landing) => landing.prKey).join(", ")} merged after the closed-unmerged park and is verified on the delivery base. The park is cleared and this card is done again.`,
-          {},
-          { authorType: "system" },
-        );
-        return;
-      }
-    }
-
     let unmeasured = false;
     for (const pr of prs) {
       const prKey = `${pr.owner}/${pr.repo}#${pr.number}`;
@@ -955,23 +796,47 @@ export function createDoneCloseLandingBackstopService(
         counts.deferred += 1;
         continue;
       }
-      // A parked card is confirmed only by the park clear above.
-      if (closedUnmergedPark && landing.state === "merged") {
-        counts.deferred += 1;
-        continue;
-      }
       measured.push(landing);
     }
     if (unmeasured) return;
 
-    const gatingFinalKey = closedUnmergedPark ? null : finalDeliveryKey;
-    const finalMeasured = gatingFinalKey
-      ? measured.find((landing) => samePullRequestKey(landing.prKey, gatingFinalKey))
+    const finalMeasured = finalDeliveryKey
+      ? measured.find((landing) => samePullRequestKey(landing.prKey, finalDeliveryKey))
       : undefined;
-    if (gatingFinalKey && !finalMeasured) return;
+    if (finalDeliveryKey && !finalMeasured) return;
     if (finalMeasured?.state === "merged") {
-      const baseRef = verdictEligible ? await verifyDeliveryMerge(finalMeasured) : null;
-      if (!baseRef) {
+      if (
+        !verdictEligible
+        || !finalMeasured.mergeCommitSha
+        || !finalDeliveryHeadSha
+        || finalMeasured.headSha !== finalDeliveryHeadSha
+      ) {
+        counts.deferred += 1;
+        return;
+      }
+      const tokenCandidates = await resolveGitHubTokenCandidatesForRepo(
+        db,
+        issue.companyId,
+        finalMeasured.pr.owner,
+        finalMeasured.pr.repo,
+      );
+      const baseRef = await resolveCardDeliveryBaseRef(db, issue.companyId, issue.id);
+      let verification: Awaited<ReturnType<typeof verifyMergedPullRequestOnBaseBranch>> = {
+        outcome: "unproven",
+        reason: "no GitHub credentials",
+      };
+      for (const candidate of tokenCandidates) {
+        verification = await verifyMergedPullRequestOnBaseBranch(
+          candidate.token,
+          finalMeasured.pr.owner,
+          finalMeasured.pr.repo,
+          baseRef,
+          finalMeasured.mergeCommitSha,
+          { requireVerifiedBranch: true },
+        );
+        if (verification.outcome !== "auth-failed") break;
+      }
+      if (verification.outcome !== "proven") {
         counts.deferred += 1;
         return;
       }
@@ -999,7 +864,7 @@ export function createDoneCloseLandingBackstopService(
       });
       await deps.svc.addComment(
         issue.id,
-        `[Done-close landing] ${issue.identifier ?? "(unknown issue)"}: recorded finalDelivery ${finalMeasured.prKey} is merged, and merge commit ${finalMeasured.mergeCommitSha} is contained in the verified delivery base ${baseRef}. The landing-delegated obligation is discharged; this card ${issue.status === "done" ? "remains done" : "stays blocked for the board to close"}.`,
+        `[Done-close landing] ${issue.identifier ?? "(unknown issue)"}: recorded finalDelivery ${finalMeasured.prKey} is merged, and merge commit ${finalMeasured.mergeCommitSha} is contained in the verified delivery base ${baseRef}. The landing-delegated obligation is discharged; this card remains done.`,
         {},
         { authorType: "system" },
       );
@@ -1049,16 +914,16 @@ export function createDoneCloseLandingBackstopService(
     const newlyStrandedDrafts: string[] = [];
     const pendingDraftAudits: Array<Parameters<typeof logActivity>[1]> = [];
     // SUP-26042: an own closed-unmerged PR with no merged sibling is a lost
-    // deliverable. One blocked park per card names every such PR
-    // measured this sweep (a PR with a prior failed row is never measured here
-    // again, so a later sweep cannot re-park). It is written before any audit
+    // deliverable. One blocked park per card names every such PR measured this
+    // sweep (a PR with a prior failed row is never measured here again, so a
+    // later sweep cannot re-park). It is written before any audit
     // row: a failed update leaves the PRs unaudited and the next sweep retries.
     const closedUnmerged = verdictEligible && !hasMergedSibling
       ? measured.filter((m) => m.state === "closed" && isOwnPr(m.pr)).map((m) => m.prKey)
       : [];
-    // One park per card: no later park in this or a following sweep overwrites
-    // the descriptor of a draft park or a closed-unmerged park.
-    let cardParked = closedUnmergedPark || isBackstopDraftPark(issue);
+    // One park per card: no later park overwrites the descriptor of a draft park
+    // or a closed-unmerged park.
+    let cardParked = isBackstopDraftPark(issue);
     if (closedUnmerged.length > 0 && !cardParked) {
       if (!issue.updatedAt) {
         counts.deferred += 1;
@@ -1066,7 +931,6 @@ export function createDoneCloseLandingBackstopService(
       }
       // Re-measure every PR right before the write. A merge or reopen since the
       // first measurement defers the whole card; nothing is written this sweep.
-      // A merge after this read is cleared by the park rediscovery above.
       for (const landing of measured) {
         const again = await measureLanding(landing.pr);
         if (again === null || again.state !== landing.state) {
@@ -1081,7 +945,7 @@ export function createDoneCloseLandingBackstopService(
           status: "blocked",
           unblockDescriptor: {
             owner: "board",
-            action: `${CLOSED_UNMERGED_PARK_PREFIX}${closedUnmerged.join(", ")}${CLOSED_UNMERGED_PARK_ALTERNATIVE} through another linked PR, then verify it is on the delivery base branch before closing this card done; ${closedUnmerged.length === 1 ? "the PR was" : "the PRs were"} ${CLOSED_UNMERGED_PARK_MARKER} with no merged sibling, so the deliverable is not landed`,
+            action: `Re-open and merge ${closedUnmerged.join(", ")}, or land this card's deliverable through another linked PR, then verify it is on the delivery base branch before closing this card done; ${closedUnmerged.length === 1 ? "the PR was" : "the PRs were"} closed unmerged past the done-close grace window with no merged sibling, so the deliverable is not landed`,
           },
           expectedUpdatedAt: issue.updatedAt,
         });
@@ -1173,7 +1037,6 @@ export function createDoneCloseLandingBackstopService(
           {},
           { authorType: "system" },
         );
-        // The audit row follows the comment, or it would suppress a retry.
         await logActivity(db, audit);
         await wakeAssignee(issue);
         counts.failed += 1;
@@ -1328,9 +1191,10 @@ export function createDoneCloseLandingBackstopService(
                 },
               });
             }
-            // A candidate still `done` has no park yet, or it did not stick:
-            // apply it now.
-            if (issue.status !== "blocked" && !cardParked) {
+            // A candidate is only ever `done`; if it is not already `blocked`, the
+            // park has not (yet) stuck — apply it now. Idempotent: once parked the
+            // card leaves the `done` candidate set, so a later sweep is a no-op.
+            if (!cardParked) {
               const rootCauseSuffix =
                 rootCauseNames.length > 0
                   ? ` Root-cause non-terminal blockers: ${rootCauseNames.join(", ")}.`
@@ -1542,14 +1406,13 @@ export function createDoneCloseLandingBackstopService(
       counts.unarmable.push({ identifier: issue.identifier ?? issue.id, pr: prKey, reason: escalationReason });
       if (!alreadyEscalated.has(prKey)) {
         const reason = escalationReason;
-        // The park precedes notification, so a failed comment leaves the card
-        // discoverable; it never replaces a draft or closed-unmerged park.
+        // Never replace a draft or closed-unmerged park.
         if (!cardParked) {
           await deps.svc.update(issue.id, {
             status: "blocked",
             unblockDescriptor: {
               owner: "board",
-              action: `${deliveryRefusal
+              action: deliveryRefusal
                 ? `File the deliverable under a project bound to ${deliveryRefusal.headRepo} (ADR-091 D5); ${prKey} is not this card's delivery repo (${deliveryRefusal.deliveryRepo}), so the backstop will not re-enqueue it`
                 : reenqueueExhausted
                   ? `Fix and merge PR ${prKey} (re-enqueued ${MAX_REENQUEUE_ATTEMPTS}x, still not landing — check CI checks, conflicts, or rebase onto the base branch) or re-open the card`
@@ -1557,7 +1420,7 @@ export function createDoneCloseLandingBackstopService(
                     ? `Re-approve PR ${prKey} at its current head ${refusedHead.headSha.slice(0, 7)} to re-stamp paperclip/approved (approval stamp is ${refusedHead.approvedHeadSha ? `stranded on ${refusedHead.approvedHeadSha.slice(0, 7)}` : "missing"}) — re-review, not rebase/CI, is the unblock; the merge queue will not arm an unauthorized head`
                     : ejectionRefusal
                       ? `Rebase PR ${prKey} onto its base branch to produce a new head (last merge_conflict ejection left head ${ejectionRefusal.headSha.slice(0, 7)} unchanged) — the sweep re-enqueues it automatically once the head has moved`
-                      : `Manually merge or re-enqueue PR ${prKey} into the merge queue (merge arming lane is ${mergeArmingEnabled ? "open but re-enqueue failed" : "closed for this company"})`} ${ESCALATION_PARK_MARKER}`,
+                      : `Manually merge or re-enqueue PR ${prKey} into the merge queue (merge arming lane is ${mergeArmingEnabled ? "open but re-enqueue failed" : "closed for this company"})`,
             },
           });
         }
@@ -1575,7 +1438,6 @@ export function createDoneCloseLandingBackstopService(
           {},
           { authorType: "system" },
         );
-        // The ledger rows follow the comment, or they would suppress a retry.
         if (refusedHead) {
           // SUP-15315 (AC2): durable refusal row — the live head is not covered
           // by an authorized head, so no re-enqueue row is written for it.

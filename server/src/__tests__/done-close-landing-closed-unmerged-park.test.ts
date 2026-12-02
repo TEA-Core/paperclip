@@ -9,10 +9,9 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 
-// SUP-26042: the closed-unmerged park and its rediscovery against a real
-// database and the real issue service, so the compare-and-set under the row
-// lock is the production one. Only GitHub (linked PRs, the live PR
-// snapshot, tokens and the compare API) is scripted.
+// SUP-26042: the closed-unmerged park against a real database and the real
+// issue service, so the compare-and-set under the row lock is the production
+// one. Only GitHub (linked PRs and the live PR snapshot) is scripted.
 
 vi.hoisted(() => {
   process.env.PAPERCLIP_HOME = "/tmp/paperclip-test-home";
@@ -29,13 +28,6 @@ const mockResolveLinkedPullRequestsWithState = vi.hoisted(() => vi.fn());
 vi.mock("../services/merge-arming.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/merge-arming.js")>()),
   resolveLinkedPullRequestsWithState: mockResolveLinkedPullRequestsWithState,
-  resolveGitHubTokenCandidatesForRepo: vi.fn().mockResolvedValue([{ token: "token" }]),
-}));
-
-const mockGhFetch = vi.hoisted(() => vi.fn());
-vi.mock("../services/github-fetch.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../services/github-fetch.js")>()),
-  ghFetch: mockGhFetch,
 }));
 
 const mockResolve = vi.hoisted(() => vi.fn());
@@ -64,7 +56,6 @@ function snapshot(state: "closed" | "merged" | "open"): ExternalObjectResolveRes
     ...lifecycle,
     headRef: "LANDING-1-branch",
     headRepoFullName: "paperclipai/paperclip",
-    merge_commit_sha: "a".repeat(40),
   };
   return { ok: true, snapshot: { statusKey: state, data } } as unknown as ExternalObjectResolveResult;
 }
@@ -79,8 +70,6 @@ describeEmbeddedPostgres("SUP-26042 closed-unmerged park races (real database)",
   }, 20_000);
 
   beforeEach(() => {
-    mockGhFetch.mockReset();
-    compareAheadBy(0);
     mockResolve.mockReset();
     mockResolveLinkedPullRequestsWithState.mockReset();
     mockResolveLinkedPullRequestsWithState.mockResolvedValue([{
@@ -97,14 +86,6 @@ describeEmbeddedPostgres("SUP-26042 closed-unmerged park races (real database)",
       reviewDecision: null,
     }]);
   });
-
-  function compareAheadBy(aheadBy: number) {
-    mockGhFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
-      url.includes("/compare/")
-        ? { ahead_by: aheadBy, status: aheadBy === 0 ? "behind" : "diverged" }
-        : { object: { sha: "b".repeat(40) } },
-    ), { status: 200 }));
-  }
 
   afterEach(async () => {
     await db.delete(activityLog);
@@ -236,92 +217,5 @@ describeEmbeddedPostgres("SUP-26042 closed-unmerged park races (real database)",
 
     expect((await readCard(issue.id)).status).toBe("done");
     expect(await actions(issue.id, "issue.done_close_landing_failed")).toHaveLength(0);
-  });
-
-  it("F2: the next sweep rediscovers the park and clears it once the PR merged", async () => {
-    const issue = await seedDoneCard();
-    mockResolve.mockResolvedValue(snapshot("closed"));
-    await sweep();
-    expect((await readCard(issue.id)).status).toBe("blocked");
-
-    // A merge that lands after the park commit.
-    mockResolve.mockResolvedValue(snapshot("merged"));
-    const result = await sweep();
-
-    expect(result.candidates).toBe(1);
-    expect(result.confirmed).toBe(1);
-    const card = await readCard(issue.id);
-    expect(card.status).toBe("done");
-    expect(card.unblockDescriptor).toBeNull();
-    const confirmed = await actions(issue.id, "issue.done_close_landing_confirmed");
-    expect(confirmed).toHaveLength(1);
-    expect(confirmed[0]!.details).toMatchObject({ pr: PR_KEY, parkCleared: true });
-    expect(await backstopComments(issue.id)).toHaveLength(2);
-
-    // The cleared card is done again; a further sweep writes nothing new.
-    await sweep();
-    expect((await readCard(issue.id)).status).toBe("done");
-    expect(await actions(issue.id, "issue.done_close_landing_confirmed")).toHaveLength(1);
-    expect(await backstopComments(issue.id)).toHaveLength(2);
-  });
-
-  it("negative control: a rediscovered park whose PR is still closed stays parked with no new rows", async () => {
-    const issue = await seedDoneCard();
-    mockResolve.mockResolvedValue(snapshot("closed"));
-    await sweep();
-
-    const result = await sweep();
-
-    expect(result.candidates).toBe(1);
-    expect(result.confirmed).toBe(0);
-    expect((await readCard(issue.id)).status).toBe("blocked");
-    expect(await actions(issue.id, "issue.done_close_landing_failed")).toHaveLength(1);
-    expect(await actions(issue.id, "issue.done_close_landing_confirmed")).toHaveLength(0);
-    expect(await backstopComments(issue.id)).toHaveLength(1);
-  });
-
-  it("negative control: a merge that is not on the delivery base keeps the park", async () => {
-    const issue = await seedDoneCard();
-    mockResolve.mockResolvedValue(snapshot("closed"));
-    await sweep();
-
-    compareAheadBy(3);
-    mockResolve.mockResolvedValue(snapshot("merged"));
-    await sweep();
-
-    expect((await readCard(issue.id)).status).toBe("blocked");
-    expect(await actions(issue.id, "issue.done_close_landing_confirmed")).toHaveLength(0);
-  });
-
-  it("discovery rediscovers an escalation park past the lookback window", async () => {
-    const issue = await seedDoneCard();
-    await db.update(activityLog).set({ createdAt: new Date(Date.now() - 30 * DAY_MS) });
-    await db.update(issues)
-      .set({
-        status: "blocked",
-        unblockDescriptor: { owner: "board", action: `Manually merge ${PR_KEY} [done-close landing escalation]` },
-      })
-      .where(eq(issues.id, issue.id));
-    mockResolve.mockResolvedValue(snapshot("open"));
-
-    expect((await sweep()).candidates).toBe(1);
-  });
-
-  it("a rediscovered park the board changed after discovery is not cleared by the stale sweep", async () => {
-    const issue = await seedDoneCard();
-    mockResolve.mockResolvedValue(snapshot("closed"));
-    await sweep();
-
-    mockResolve.mockImplementation(async () => {
-      // The board edits the parked card after discovery read its token.
-      await db.update(issues)
-        .set({ status: "todo", unblockDescriptor: null, updatedAt: new Date(Date.now() + 1000) })
-        .where(eq(issues.id, issue.id));
-      return snapshot("merged");
-    });
-    await sweep();
-
-    expect((await readCard(issue.id)).status).toBe("todo");
-    expect(await actions(issue.id, "issue.done_close_landing_confirmed")).toHaveLength(0);
   });
 });
