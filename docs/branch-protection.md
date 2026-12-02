@@ -289,7 +289,8 @@ final verdict is not refused with `delivery_identity_unresolved`.
 The carry reads only the newest non-archived row whose source issue is this
 card, in the same company and with the same repository URL. It skips a protected
 branch (`main`, `master`, `release/*`, `releases/*`, `hotfix/*`, `fold/*`,
-`fold-sync/*`, or a base or default ref of the row or project) and a name git
+`fold-sync/*`, any branch on a `project_primary` row, or a base or default ref
+of the row or project) and a name git
 would refuse. It never reads a row another issue owns, and it never lands on a
 restored row another issue owns. A card with no such row still refuses.
 
