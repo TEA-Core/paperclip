@@ -286,13 +286,17 @@ the card is `in_review`, and when neither the realized workspace nor the recorde
 identity supplies a branch, provisioning carries that branch onto the fresh or
 restored branchless row. A re-provisioned reviewer wake then keeps it, and the
 final verdict is not refused with `delivery_identity_unresolved`.
-The carry reads only the newest non-archived row whose source issue is this
-card, in the same company and with the same repository URL. It skips a protected
-branch (`main`, `master`, `release/*`, `releases/*`, `hotfix/*`, `fold/*`,
-`fold-sync/*`, any branch on a `project_primary` row, or a base or default ref
-of the row or project) and a name git
-would refuse. It never reads a row another issue owns, and it never lands on a
-restored row another issue owns. A card with no such row still refuses.
+The carry reads the newest non-archived row whose source issue is this card,
+in the same company and with the same repository URL, that records a branch.
+Newer branchless rows are passed over, but a refusal on that row never falls
+back to an older row. The carry skips a protected branch (`main`, `master`,
+`release/*`, `releases/*`, `hotfix/*`, `fold/*`, `fold-sync/*`, any branch on a
+`project_primary` source or target row, or a base or default ref of the row or
+project) and a name git would refuse. It also skips a branch that any other
+workspace row in the company records (case-insensitive, in any status): a row
+of another issue, or a row with no source issue. It never lands on a restored
+row another issue owns. A card with no such row still refuses. The carry
+records the branch identity on the row only; it does not change the checkout.
 
 On both paths `branch` must also be a name git itself would accept as a branch
 (`git check-ref-format --branch` rules: no empty name, lone `@`, leading dash or
