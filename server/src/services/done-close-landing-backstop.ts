@@ -60,6 +60,10 @@ import type {
  * because a comment alone never wakes a closed/done issue). Unmeasurable PRs
  * are deferred to a later sweep — nothing unmeasured is ever reported.
  *
+ * A closed-unmerged PR with no merged sibling is a lost deliverable: the done
+ * card is parked `blocked` with a board-owned unblock descriptor (SUP-26042),
+ * so the board keeps a button instead of a terminal `done`.
+ *
  * A card's own live open draft past grace is not failed: the card is parked
  * `blocked` with a `gh pr ready` step (see docs/approval-final-delivery-preflight.md,
  * "Done-close draft safety").
@@ -883,7 +887,15 @@ export function createDoneCloseLandingBackstopService(
       : [];
     const newlyStrandedDrafts: string[] = [];
     const pendingDraftAudits: Array<Parameters<typeof logActivity>[1]> = [];
-    let draftParked = isBackstopDraftPark(issue);
+    // SUP-26042: the closed-unmerged park is per card too. One blocked update
+    // names every closed-unmerged PR measured this sweep (a PR with a prior
+    // failed row is never measured again, so a later sweep cannot re-park).
+    const closedUnmerged = verdictEligible && !hasMergedSibling
+      ? measured.filter((m) => m.state === "closed").map((m) => m.prKey)
+      : [];
+    // One park per card per sweep: a draft park and a closed-unmerged park do
+    // not overwrite each other's descriptor.
+    let cardParked = isBackstopDraftPark(issue);
 
     for (const { pr, prKey, state, draft, closedAt } of measured) {
       const foreignDraft = state === "open" && draft === true && !isOwnDraft(pr);
@@ -926,6 +938,20 @@ export function createDoneCloseLandingBackstopService(
           counts.deferred += 1;
           continue;
         }
+        // Closed-unmerged, no merged sibling: the deliverable is lost (SUP-26042).
+        // Park the done card before the audit row, as the draft park does: a
+        // failed update leaves the PR unaudited, so the next sweep measures it
+        // and parks again.
+        if (!isSupersededCarrier && !cardParked) {
+          await deps.svc.update(issue.id, {
+            status: "blocked",
+            unblockDescriptor: {
+              owner: "board",
+              action: `Re-open and merge ${closedUnmerged.join(", ")}, or land this card's deliverable through another linked PR, then verify it is on the delivery base branch before closing this card done; ${closedUnmerged.length === 1 ? "the PR was" : "the PRs were"} closed unmerged past the done-close grace window with no merged sibling, so the deliverable is not landed`,
+            },
+          });
+          cardParked = true;
+        }
         await logActivity(db, {
           companyId: issue.companyId,
           actorType: "system",
@@ -951,17 +977,16 @@ export function createDoneCloseLandingBackstopService(
         });
         if (isSupersededCarrier) {
           // The card's work provably landed via the merged sibling. The audit row
-          // above (with `supersededBy`) is the only record: neither the comment
-          // nor the assignee wake fires, and it does not count as failed.
+          // above (with `supersededBy`) is the only record: no park, neither the
+          // comment nor the assignee wake fires, and it does not count as failed.
           continue;
         }
-        // Closed-unmerged, no merged sibling: surface attention (existing behavior).
         const cause = isArmingRefusal
           ? `merge arming was REFUSED at close (${refusalReason}) and the approved head was never certified`
           : "the decision-carried merge never landed";
         await deps.svc.addComment(
           issue.id,
-          `[Done-close landing] ${issue.identifier ?? "(unknown issue)"}: PR ${prKey} is closed-unmerged past the done-close grace window — ${cause}. Re-open/merge the PR and verify the deliverable.`,
+          `[Done-close landing] ${issue.identifier ?? "(unknown issue)"}: PR ${prKey} is closed-unmerged past the done-close grace window — ${cause}. This card is parked blocked, not done: re-open/merge the PR and verify the deliverable.`,
           {},
           { authorType: "system" },
         );
@@ -993,7 +1018,7 @@ export function createDoneCloseLandingBackstopService(
           continue;
         }
         const alreadyReported = alreadyDraftStranded.has(prKey);
-        if (!hasMergedSibling && !draftParked) {
+        if (!hasMergedSibling && !cardParked) {
           // Persist the park before notification; a failed update leaves the
           // card done and eligible on the next sweep.
           await deps.svc.update(issue.id, {
@@ -1003,7 +1028,7 @@ export function createDoneCloseLandingBackstopService(
               action: `Run ${ownOpenDrafts.map((d) => `gh pr ready ${d.pr.number} for ${d.prKey}`).join("; ")}, then republish approval at the ready head via the board merge-arming/republish action; verify the PR lands before closing this card done`,
             },
           });
-          draftParked = true;
+          cardParked = true;
         }
         if (!alreadyReported) {
           const audit = {

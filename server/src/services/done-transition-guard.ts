@@ -78,6 +78,7 @@ import {
   type IssueRepoContext,
   type LinkedPullRequest,
 } from "./merge-arming.js";
+import { CHILD_CARRIER_OWNER_GATE_SKIP, childCarrierStampBlock } from "./child-carrier-attribution.js";
 import { logger } from "../middleware/logger.js";
 import type { IssueComment, IssueDeliveryRequirement, UpdateIssue } from "@paperclipai/shared";
 import type { DoneTierDeclaration } from "@paperclipai/shared/validators/issue";
@@ -2581,6 +2582,31 @@ async function proveLandingDelegated(
     }
   } catch {
     // Credential or provider resolution failed: auto-merge capability is unverifiable, so do not refuse.
+  }
+  // SUP-26042: the decision-time arm refuses a carrier that the child-carrier
+  // owner gate blocks, and the backstop defers that carrier as an owner-controlled
+  // wait, so no path arms it after the close. Evaluate the same gate before the
+  // status write. Only the owner-gate verdict refuses: a child's own stamp skip
+  // hands landing to the carrier owner by design. A merged carrier needs no arm,
+  // and a gate read that throws is unverifiable, so neither refuses.
+  if (pr.cachedState !== "merged" && pr.merged !== true) {
+    let carrierGate: string | null = null;
+    try {
+      carrierGate = await childCarrierStampBlock(
+        db,
+        issue.companyId,
+        { owner: pr.owner, repo: pr.repo, number: pr.number, headRef: pr.headRefName ?? null },
+        issue.id,
+      );
+    } catch {
+      carrierGate = null;
+    }
+    if (carrierGate === CHILD_CARRIER_OWNER_GATE_SKIP) {
+      return refuseTier1(
+        `carrier_owner_gate: Tier 1 declaration using "landing-delegated" names PR #${number}, but the child-carrier owner gate refuses to stamp or arm it (a required child attribution is missing, pending, stale, incomplete, or extra); no path arms the carrier after this close, so the landing obligation cannot transfer to done-close-landing-backstop.`,
+        `Make every child card's carrier attribution on PR #${number} current and approved, then close again, or keep the card open until the carrier can be armed.`,
+      );
+    }
   }
   return acceptTier1(reason, sameRun);
 }

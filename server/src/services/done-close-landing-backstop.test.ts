@@ -4376,4 +4376,209 @@ describe("SUP-17656: exhausted PR escalates inside the 24h verdict grace", () =>
   });
 });
 
+describe("SUP-26042: a closed-unmerged carrier with no merged sibling parks the done card", () => {
+  const closedUnmergedAction = (call: unknown[]) =>
+    ((call[1] as { unblockDescriptor?: { action?: string } }).unblockDescriptor?.action ?? "");
+
+  it("parks the card blocked with a board unblock descriptor before the audit row, comment and wake", async () => {
+    const wakeup = vi.fn().mockResolvedValue({ id: "wake" });
+    const { service } = makeService(
+      { candidates: [candidateRow()], existingLandingRows: [] },
+      { wakeup },
+    );
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    mockResolver(async () => closedSnapshot);
+
+    const result = await service.sweep();
+
+    expect(result.failed).toBe(1);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    const [parkedId, patch] = mockUpdate.mock.calls[0]! as [string, { status: string; unblockDescriptor: { owner: "board"; action: string } }];
+    expect(parkedId).toBe(ISSUE);
+    expect(patch.status).toBe("blocked");
+    expect(patch.unblockDescriptor.owner).toBe("board");
+    expect(patch.unblockDescriptor.action).toContain("Re-open and merge paperclipai/paperclip#3158");
+    // The blocked_without_blockers heal lane leaves a usable descriptor alone.
+    expect(hasUsableUnblockDescriptor(patch.unblockDescriptor)).toBe(true);
+    // The park is written first: a failed update must leave the PR unaudited.
+    expect(mockUpdate.mock.invocationCallOrder[0]!).toBeLessThan(mockLogActivity.mock.invocationCallOrder[0]!);
+    expect(mockLogActivity).toHaveBeenCalledTimes(1);
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "issue.done_close_landing_failed",
+      details: expect.objectContaining({ pr: "paperclipai/paperclip#3158", prState: "closed" }),
+    }));
+    expect(mockAddComment).toHaveBeenCalledTimes(1);
+    expect(mockAddComment.mock.calls[0]![1]).toContain("This card is parked blocked, not done");
+    expect(wakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it("is idempotent: the next tick neither re-parks nor re-comments, parked or re-closed done", async () => {
+    const wakeup = vi.fn().mockResolvedValue({ id: "wake" });
+    const state: DbState = { candidates: [candidateRow()], existingLandingRows: [] };
+    const { service } = makeService(state, { wakeup });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    mockResolver(async () => closedSnapshot);
+
+    await service.sweep();
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    const parked = (mockUpdate.mock.calls[0]![1] as { unblockDescriptor: { owner: "board"; action: string } }).unblockDescriptor;
+    state.existingLandingRows.push({
+      action: "issue.done_close_landing_failed",
+      entityId: ISSUE,
+      details: { identifier: "SUP-13326", pr: "paperclipai/paperclip#3158" },
+    });
+
+    // Tick 2: the card is now parked; it is not a candidate (not a draft park).
+    const parkedIssue = state.candidates[0]!.issue as Record<string, unknown>;
+    parkedIssue.status = "blocked";
+    parkedIssue.unblockDescriptor = parked;
+    const second = await service.sweep();
+    expect(second.candidates).toBe(0);
+
+    // Tick 3: the board closed the card done again over the same closed PR.
+    // The per-card failed row records the earlier park; it is not repeated.
+    parkedIssue.status = "done";
+    parkedIssue.unblockDescriptor = null;
+    const third = await service.sweep();
+    expect(third.candidates).toBe(1);
+    expect(third.failed).toBe(0);
+
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    expect(mockAddComment).toHaveBeenCalledTimes(1);
+    expect(mockLogActivity).toHaveBeenCalledTimes(1);
+    expect(wakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries the park on the next tick when the first update fails, without an audit row in between", async () => {
+    const { service } = makeService({ candidates: [candidateRow()], existingLandingRows: [] });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    mockResolver(async () => closedSnapshot);
+    mockUpdate.mockRejectedValueOnce(new Error("db down"));
+
+    const first = await service.sweep();
+    expect(first.failed).toBe(0);
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+
+    const second = await service.sweep();
+    expect(second.failed).toBe(1);
+    expect(mockUpdate).toHaveBeenCalledTimes(2);
+    expect((mockUpdate.mock.calls[1]![1] as { status: string }).status).toBe("blocked");
+    expect(mockLogActivity).toHaveBeenCalledTimes(1);
+    expect(mockAddComment).toHaveBeenCalledTimes(1);
+  });
+
+  it("parks once for two closed-unmerged PRs and names both", async () => {
+    const { service } = makeService({ candidates: [refusalCandidateRow()], existingLandingRows: [] });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+      linkedPr({ number: 364, displayName: "paperclipai/paperclip#364" }),
+      linkedPr({ id: "eo-368", number: 368, displayName: "paperclipai/paperclip#368" }),
+    ]);
+    mockResolver(async () => closedSnapshot);
+
+    const result = await service.sweep();
+
+    expect(result.failed).toBe(2);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    expect(closedUnmergedAction(mockUpdate.mock.calls[0]!)).toContain(
+      "Re-open and merge paperclipai/paperclip#364, paperclipai/paperclip#368",
+    );
+  });
+
+  it("does not park when a sibling merged (superseded carrier): audit row only", async () => {
+    const wakeup = vi.fn().mockResolvedValue({ id: "wake" });
+    const { service } = makeService(
+      { candidates: [refusalCandidateRow()], existingLandingRows: [] },
+      { wakeup },
+    );
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+      linkedPr({ number: 364, displayName: "paperclipai/paperclip#364" }),
+      linkedPr({ id: "eo-368", number: 368, displayName: "paperclipai/paperclip#368" }),
+    ]);
+    mockResolver(async (input: unknown) =>
+      (input as { object: { externalId: string } }).object.externalId.endsWith("pull/364")
+        ? closedSnapshot
+        : mergedSnapshot,
+    );
+
+    const result = await service.sweep();
+
+    expect(result.failed).toBe(0);
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+  });
+
+  it("does not park when the merged sibling was confirmed on an earlier sweep", async () => {
+    const { service } = makeService({
+      candidates: [refusalCandidateRow()],
+      existingLandingRows: [{
+        action: "issue.done_close_landing_confirmed",
+        entityId: ISSUE,
+        details: { pr: "paperclipai/paperclip#368" },
+      }],
+    });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+      linkedPr({ number: 364, displayName: "paperclipai/paperclip#364" }),
+      linkedPr({ id: "eo-368", number: 368, displayName: "paperclipai/paperclip#368" }),
+    ]);
+    mockResolver(async () => closedSnapshot);
+
+    const result = await service.sweep();
+
+    expect(result.failed).toBe(0);
+    expect(mockUpdate).not.toHaveBeenCalled();
+  });
+
+  it("does not park for a merged carrier or for an open carrier", async () => {
+    const { service } = makeService({ candidates: [candidateRow()], existingLandingRows: [] });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    mockResolver(async () => mergedSnapshot);
+    await service.sweep();
+    expect(mockUpdate).not.toHaveBeenCalled();
+
+    // An open carrier past grace takes the existing re-enqueue/escalation lane,
+    // never the closed-unmerged park.
+    const { service: openService } = makeService({
+      candidates: [candidateRow()],
+      existingLandingRows: [],
+      companyMergeArmingEnabled: false,
+    });
+    mockResolver(async () => openSnapshot);
+    await openService.sweep();
+    for (const call of mockUpdate.mock.calls) {
+      expect(closedUnmergedAction(call)).not.toContain("closed unmerged");
+    }
+  });
+
+  it("does not park inside the landing grace window", async () => {
+    const { service } = makeService({
+      candidates: [candidateRow({ createdAt: "2026-08-18T12:00:00Z" })],
+      existingLandingRows: [],
+    });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    mockResolver(async () => closedSnapshot);
+
+    const result = await service.sweep();
+
+    expect(result.deferred).toBe(1);
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
+  it("does not park a record-only card whose repository delivery is not required", async () => {
+    const { service } = makeService({
+      candidates: [candidateRow({ deliveryRequirement: "record_only" })],
+      existingLandingRows: [],
+    });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    mockResolver(async () => closedSnapshot);
+
+    await service.sweep();
+
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+  });
+});
+
 

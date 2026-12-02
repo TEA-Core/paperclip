@@ -390,6 +390,21 @@ vi.mock("./board-landing-proof.js", async (importOriginal) => {
   return { ...actual, verifyBoardLandingProof: mockVerifyBoardLandingProof };
 });
 
+// SUP-26042: the landing-delegated close evaluates the child-carrier owner gate
+// before the status write. The default delegates to the real gate.
+const mockChildCarrierStampBlock = vi.hoisted(() => vi.fn());
+vi.mock("./child-carrier-attribution.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./child-carrier-attribution.js")>();
+  mockChildCarrierStampBlock.mockImplementation(actual.childCarrierStampBlock);
+  return { ...actual, childCarrierStampBlock: mockChildCarrierStampBlock };
+});
+
+async function restoreRealChildCarrierStampBlock() {
+  const actual = await vi.importActual<typeof import("./child-carrier-attribution.js")>("./child-carrier-attribution.js");
+  mockChildCarrierStampBlock.mockReset();
+  mockChildCarrierStampBlock.mockImplementation(actual.childCarrierStampBlock);
+}
+
 // SUP-24429 test seam: route tests inject a failure into one issue-service
 // addComment call. The default delegates to the real implementation.
 type AddCommentFn = (...args: unknown[]) => Promise<unknown>;
@@ -422,6 +437,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 import { ghFetch } from "./github-fetch.js";
 import { resolveGitHubToken } from "./github-credential.js";
 import { resolveCardDeliveryBranchOwnership } from "./merge-arming.js";
+import { CHILD_CARRIER_OWNER_GATE_SKIP, CHILD_CARRIER_STAMP_SKIP } from "./child-carrier-attribution.js";
 
 const ownDeliveryBranch = (branch: string) => ({
   branch, branchIsOwn: true, carrier: false, legitimate: true, ownerIssueId: null, refusalReason: null,
@@ -9856,6 +9872,24 @@ describe("evaluateDoneTierDeclaration", () => {
         expect(urls.some((u) => u === `https://api.github.com/repos/${AGENT_TOOLS}/pulls/657`)).toBe(false);
       });
 
+      it("SUP-26042: a landed-at-tip close (no landing-delegated declaration) never reads the carrier owner gate", async () => {
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([crossLinkedPr()]);
+        crossRepoFetch();
+        mockChildCarrierStampBlock.mockClear();
+        mockChildCarrierStampBlock.mockResolvedValue(CHILD_CARRIER_OWNER_GATE_SKIP);
+        const result = await evaluateDoneTierDeclaration(
+          mockDb,
+          landedIssue(),
+          tier1Line(`landed-at-tip merge commit ${CROSS_SHA} via PR #657 (${AGENT_TOOLS}).`),
+          null,
+          () => Promise.resolve([]),
+        );
+        expect(result.allowed).toBe(true);
+        expect(result.tier).toBe("tier1");
+        expect(mockChildCarrierStampBlock).not.toHaveBeenCalled();
+        await restoreRealChildCarrierStampBlock();
+      });
+
       it("still refuses a project-repo 404 that names no linked PR", async () => {
         mockResolveLinkedPullRequestsWithState.mockResolvedValue([crossLinkedPr()]);
         crossRepoFetch();
@@ -10029,6 +10063,60 @@ describe("evaluateDoneTierDeclaration", () => {
       expect(mockResolveLinkedPullRequestsWithState).toHaveBeenCalledWith(
         mockDb, "company-1", "issue-1", { includeDrafts: true },
       );
+    });
+
+    describe("SUP-26042 child-carrier owner gate before the status write", () => {
+      const delegatedLine = tier1Line("landing-delegated PR #4103; post-merge carrier done-close-landing-backstop.");
+
+      beforeEach(() => {
+        mockChildCarrierStampBlock.mockReset();
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(4103, "open")]);
+      });
+
+      afterAll(restoreRealChildCarrierStampBlock);
+
+      it("accepts when the gate clears the carrier, after reading it for this card's PR", async () => {
+        mockChildCarrierStampBlock.mockResolvedValue(null);
+        const result = await evaluateDoneTierDeclaration(mockDb, landedIssue(), delegatedLine, null, () => Promise.resolve([]));
+        expect(result.allowed).toBe(true);
+        expect(result.tier).toBe("tier1");
+        expect(mockChildCarrierStampBlock).toHaveBeenCalledWith(
+          mockDb,
+          "company-1",
+          { owner: "TEA-Core", repo: "paperclip", number: 4103, headRef: null },
+          "issue-1",
+        );
+      });
+
+      it("refuses when the owner gate refuses to stamp or arm the carrier", async () => {
+        mockChildCarrierStampBlock.mockResolvedValue(CHILD_CARRIER_OWNER_GATE_SKIP);
+        const result = await evaluateDoneTierDeclaration(mockDb, landedIssue(), delegatedLine, null, () => Promise.resolve([]));
+        expect(result.allowed).toBe(false);
+        expect(result.skipped).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain("carrier_owner_gate");
+        expect(result.reason).toContain("PR #4103");
+      });
+
+      it("accepts a child card whose stamp skip hands landing to the carrier owner", async () => {
+        mockChildCarrierStampBlock.mockResolvedValue(CHILD_CARRIER_STAMP_SKIP);
+        const result = await evaluateDoneTierDeclaration(mockDb, landedIssue(), delegatedLine, null, () => Promise.resolve([]));
+        expect(result.allowed).toBe(true);
+      });
+
+      it("accepts when the gate read throws (unverifiable, never a refusal)", async () => {
+        mockChildCarrierStampBlock.mockRejectedValue(new Error("db down"));
+        const result = await evaluateDoneTierDeclaration(mockDb, landedIssue(), delegatedLine, null, () => Promise.resolve([]));
+        expect(result.allowed).toBe(true);
+      });
+
+      it("does not read the gate for a carrier recorded as merged", async () => {
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(4103, "merged")]);
+        mockChildCarrierStampBlock.mockResolvedValue(CHILD_CARRIER_OWNER_GATE_SKIP);
+        const result = await evaluateDoneTierDeclaration(mockDb, landedIssue(), delegatedLine, null, () => Promise.resolve([]));
+        expect(result.allowed).toBe(true);
+        expect(mockChildCarrierStampBlock).not.toHaveBeenCalled();
+      });
     });
 
     describe("SUP-24135 landing-delegated carrier re-check at close", () => {
