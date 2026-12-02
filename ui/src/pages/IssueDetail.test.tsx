@@ -5172,6 +5172,41 @@ describe("IssueDetail", () => {
     );
   });
 
+  it("does not offer Stop and done on a done issue whose run is still active", async () => {
+    mockHeartbeatsApi.cancel.mockClear();
+    mockIssuesApi.update.mockClear();
+    mockIssuesApi.get.mockResolvedValue(
+      createIssue({
+        status: "done",
+        assigneeAgentId: "agent-1",
+        executionRunId: "run-active-1",
+      }),
+    );
+    mockHeartbeatsApi.cancel.mockResolvedValue(undefined);
+    mockAgentsApi.list.mockResolvedValue([createAgent()]);
+    mockAuthApi.getSession.mockResolvedValue({
+      session: { userId: "user-1" },
+      user: { id: "user-1" },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <IssueDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const labels = Array.from(container.querySelectorAll("button")).map(
+      (button) => button.textContent?.trim(),
+    );
+    expect(labels).toContain("Stop and cancel");
+    expect(labels).not.toContain("Stop and done");
+    expect(mockHeartbeatsApi.cancel).not.toHaveBeenCalled();
+    expect(mockIssuesApi.update).not.toHaveBeenCalled();
+  });
+
   it("passes planning work mode to the issue chat thread", async () => {
     mockIssuesApi.get.mockResolvedValue(createIssue({ workMode: "planning" }));
     await act(async () => {

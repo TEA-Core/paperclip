@@ -1069,7 +1069,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     await concurrentReopen;
 
     const closed = await closePromise;
-    expect(closed?.status).toBe("done");
+    expect(closed?.status).toBe("done"); expect(closed?.completedAt).toEqual(expect.any(Date)); expect(closed?.completedAt).not.toEqual(issue.completedAt);
     const [cancelledWake] = await db
       .select({
         status: agentWakeupRequests.status,

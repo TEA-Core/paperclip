@@ -2926,8 +2926,10 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
   });
 
   // A terminal status is the one mismatch that leaves the row changed by someone
-  // else, so the issue keeps the status the other request gave it.
-  it.each(["done", "cancelled"] as const)("refuses at the compare-and-set when another request already moved the issue to %s", async (terminal) => {
+  // else, so the issue keeps the status the other request gave it. A racing
+  // close is refused as already done under the row lock, before the
+  // compare-and-set; a racing cancel still reaches the compare-and-set.
+  it.each(["done", "cancelled"] as const)("refuses at the status write when another request already moved the issue to %s", async (terminal) => {
     const fixture = await seed();
     await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
     mockMeasureNoRepositoryLanding.mockImplementation(async (...args: Parameters<typeof measureNoRepositoryLandingForClose>) => {
@@ -2939,8 +2941,14 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
 
     const res = await close(fixture.identifier);
 
-    expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(res.body.error).toContain("the issue's status changed after the close was measured");
+    if (terminal === "done") {
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("done_transition_already_done");
+      expect(res.body.details).toMatchObject({ stage: "locked_recheck" });
+    } else {
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.error).toContain("the issue's status changed after the close was measured");
+    }
     expect(await statusOf(fixture.issueId)).toBe(terminal);
     expect(await activityCount(fixture.issueId, "issue.done_transition_no_repository_landing_verified")).toBe(0);
   });
@@ -3149,7 +3157,20 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     }
   }, 120_000);
 
-  it("lets exactly one of twelve concurrent closes of one issue through; the rest refuse at the compare-and-set", async () => {
+  async function alreadyDoneRefusalComments(issueId: string) {
+    return db
+      .select({ body: issueComments.body })
+      .from(issueComments)
+      .where(eq(issueComments.issueId, issueId))
+      .then((rows) => rows.map((row) => row.body).filter((body) => body.includes("done_transition_already_done")));
+  }
+
+  async function completedAtOf(issueId: string) {
+    return db.select({ completedAt: issues.completedAt }).from(issues).where(eq(issues.id, issueId))
+      .then((rows) => rows[0]?.completedAt ?? null);
+  }
+
+  it("lets exactly one of twelve concurrent closes of one issue through; the rest refuse as already done under the row lock", async () => {
     const fixture = await seed();
     await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
     // Hold every request at its first GitHub compare until all twelve have read
@@ -3179,16 +3200,83 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     );
 
     const statuses = responses.map((res) => res.status).sort((a, b) => a - b);
-    expect(statuses, JSON.stringify(responses.map((res) => res.body))).toEqual([200, ...Array(racers - 1).fill(422)]);
-    for (const res of responses.filter((candidate) => candidate.status === 422)) {
-      expect(res.body.error).toContain("the issue's status changed after the close was measured");
+    expect(statuses, JSON.stringify(responses.map((res) => res.body))).toEqual([200, ...Array(racers - 1).fill(409)]);
+    const winner = responses.find((candidate) => candidate.status === 200)!;
+    for (const res of responses.filter((candidate) => candidate.status === 409)) {
+      expect(res.body.code).toBe("done_transition_already_done");
+      expect(res.body.details).toMatchObject({ stage: "locked_recheck", completedAt: winner.body.completedAt });
     }
     expect(await statusOf(fixture.issueId)).toBe("done");
+    expect((await completedAtOf(fixture.issueId))?.toISOString()).toBe(winner.body.completedAt);
     expect(await activityCount(fixture.issueId, "issue.done_transition_no_repository_landing_verified")).toBe(1);
     expect(await activityCount(fixture.issueId, "issue.updated")).toBe(1);
+    // Every refused attempt keeps its own activity row; the thread gets one record.
+    const refusals = await refusalRows(fixture.issueId);
+    expect(refusals).toHaveLength(racers - 1);
+    for (const row of refusals) {
+      expect(row.details).toMatchObject({ code: "done_transition_already_done", stage: "locked_recheck" });
+    }
+    expect(await alreadyDoneRefusalComments(fixture.issueId)).toHaveLength(1);
   }, 120_000);
 
-  it("answers a sequential re-close of an issue already closed with the form as before: 200, no second verification", async () => {
+  it("answers the loser of two closes that both read the issue open with 409 already done, keeping the first completion", async () => {
+    const fixture = await seed();
+    await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+    // Both requests are held at the pre-write measurement, which receives their
+    // re-read of the issue, until both have read it. The second measurement is
+    // released only after the first close has answered, so the loser meets the
+    // committed close under the issue row lock.
+    const measuredStatuses: Array<string | null | undefined> = [];
+    let bothMeasuring!: () => void;
+    const measuring = new Promise<void>((resolve) => {
+      bothMeasuring = resolve;
+    });
+    let firstAnswered!: () => void;
+    const answered = new Promise<void>((resolve) => {
+      firstAnswered = resolve;
+    });
+    mockMeasureNoRepositoryLanding.mockImplementation(async (...args: Parameters<typeof measureNoRepositoryLandingForClose>) => {
+      measuredStatuses.push(args[1].status);
+      const order = measuredStatuses.length;
+      if (order === 2) bothMeasuring();
+      await measuring;
+      if (order === 2) await answered;
+      return realMeasureNoRepositoryLandingRef.current!(...args);
+    });
+    const send = () =>
+      request(app)
+        .patch(`/api/issues/${fixture.identifier}`)
+        .set("x-test-actor", JSON.stringify(fixture.actor))
+        .send({ status: "done", doneTier: NO_REPOSITORY_DONE_TIER })
+        .then((res) => {
+          firstAnswered();
+          return res;
+        });
+
+    const responses = await Promise.all([send(), send()]);
+
+    expect(measuredStatuses).toEqual(["in_progress", "in_progress"]);
+    const winner = responses.find((res) => res.status === 200);
+    const loser = responses.find((res) => res.status !== 200);
+    expect(winner, JSON.stringify(responses.map((res) => res.body))).toBeDefined();
+    expect(loser?.status, JSON.stringify(loser?.body)).toBe(409);
+    expect(loser?.body.code).toBe("done_transition_already_done");
+    expect(loser?.body.details).toMatchObject({ stage: "locked_recheck", completedAt: winner!.body.completedAt });
+    expect(await statusOf(fixture.issueId)).toBe("done");
+    expect((await completedAtOf(fixture.issueId))?.toISOString()).toBe(winner!.body.completedAt);
+    expect(await activityCount(fixture.issueId, "issue.done_transition_no_repository_landing_verified")).toBe(1);
+    expect(await activityCount(fixture.issueId, "issue.updated")).toBe(1);
+    const refusals = await refusalRows(fixture.issueId);
+    expect(refusals).toHaveLength(1);
+    expect(refusals[0]?.details).toMatchObject({
+      code: "done_transition_already_done",
+      stage: "locked_recheck",
+      completedAt: winner!.body.completedAt,
+    });
+    expect(await alreadyDoneRefusalComments(fixture.issueId)).toHaveLength(1);
+  }, 120_000);
+
+  it("refuses a sequential re-close without running a second verification", async () => {
     const fixture = await seed();
     await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
     const first = await close(fixture.identifier);
@@ -3198,7 +3286,8 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
 
     const again = await close(fixture.identifier);
 
-    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect(again.status, JSON.stringify(again.body)).toBe(409);
+    expect(again.body.code).toBe("done_transition_already_done");
     expect(await statusOf(fixture.issueId)).toBe("done");
     expect(await activityCount(fixture.issueId, "issue.done_transition_no_repository_landing_verified")).toBe(verified);
   });

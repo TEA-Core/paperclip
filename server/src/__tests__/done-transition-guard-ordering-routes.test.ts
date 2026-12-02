@@ -2551,12 +2551,9 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         action: "issue.delivery_requirement_reclassified", entityType: "issue", entityId: issueId,
         details: { landingCheckOwed: true }, createdAt: new Date("2020-01-01"),
       });
-      expect((await patch(issueId, { status: "done" })).status).toBe(200);
-      const [audit] = await db.select().from(activityLog).where(and(
-        eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.updated"),
-      ));
-      expect(audit?.details?.status).toBe("done");
-      expect((audit?.details?._previous as Record<string, unknown> | undefined)?.status).toBeUndefined();
+      const repeated = await patch(issueId, { status: "done" });
+      expect(repeated.status).toBe(409);
+      expect(repeated.body.code).toBe("done_transition_already_done");
       const now = new Date();
       const candidates = selectLandingCandidates(await buildDiscoveryQuery(db, new Date(0), now), new Date(0), now);
       expect((await patch(issueId, { status: "todo" })).status).toBe(200);

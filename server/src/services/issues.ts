@@ -463,13 +463,14 @@ function assertTransition(from: string, to: string) {
 function applyStatusSideEffects(
   status: string | undefined,
   patch: Partial<typeof issues.$inferInsert>,
+  currentStatus?: string,
 ): Partial<typeof issues.$inferInsert> {
   if (!status) return patch;
 
   if (status === "in_progress" && !patch.startedAt) {
     patch.startedAt = new Date();
   }
-  if (status === "done") {
+  if (status === "done" && currentStatus !== "done") {
     patch.completedAt = new Date();
   }
   if (status === "cancelled") {
@@ -12911,7 +12912,7 @@ export function issueService(
         });
       }
 
-      applyStatusSideEffects(issueData.status, patch);
+      applyStatusSideEffects(issueData.status, patch, existing.status);
       if (issueData.status && issueData.status !== "done") {
         patch.completedAt = null;
       }
@@ -12955,6 +12956,9 @@ export function issueService(
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        if (issueData.status === "done") {
+          patch.completedAt = receiptExisting.status === "done" ? receiptExisting.completedAt : new Date();
+        }
         // Invalidate creation proof against the assignee this write locks.
         // A pre-lock echo can still change an interleaved writer's assignee.
         if (

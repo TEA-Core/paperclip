@@ -33,7 +33,9 @@ const mockIssueService = vi.hoisted(() => ({
   getComment: vi.fn(),
   getCommentCursor: vi.fn(),
   getRelationSummaries: vi.fn(),
+  listComments: vi.fn(async () => []),
   checkout: vi.fn(),
+  addComment: vi.fn(async () => ({})),
   update: vi.fn(),
   getDependencyReadiness: vi.fn(),
   // SUP-23854: the route resolves wired blocker sets through the service
@@ -701,7 +703,8 @@ describe("issue dependency wakeups in issue routes", () => {
     ]);
 
     const res = await request(await createApp()).patch(`/api/issues/${reviewIssueId}`).send({ status: "done" });
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("done_transition_already_done");
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(mockWakeup).not.toHaveBeenCalled();
     expect(mockIssueService.listWakeableBlockedDependents).not.toHaveBeenCalled();

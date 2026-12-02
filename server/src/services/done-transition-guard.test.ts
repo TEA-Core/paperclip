@@ -12147,6 +12147,13 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
     }
   });
 
+  // The unlocked read sees `done`; a concurrent writer then reopens the card to
+  // `todo` and holds the row lock. The already-done refusal answers at the
+  // request stage, before any write transaction, so the record_only flip
+  // refusal at `locked_recheck` (done_transition_record_only_flip_refused) is
+  // no longer reachable for this interleaving. The request still writes
+  // nothing: the reopened row keeps its stored requirement and no
+  // reclassification is recorded.
   it.each(["board", "agent"] as const)(
     "refuses a %s close that the unlocked read saw as already done while the locked row is open again",
     async (closer) => {
@@ -12163,25 +12170,19 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
         });
         currentActor = { type: "agent", agentId, companyId, source: "agent_key", runId } as Express.Request["actor"];
       }
-      // A concurrent writer reopens the card and holds the row lock. The
-      // request reads the committed `done` row, so no close is seen before the
-      // lock; the locked row is open again, so this write would close it.
       const release = await holdIssueRowLock(issueId, { status: "todo" });
       try {
         const pending = request(app)
           .patch(`/api/issues/${identifier}`)
           .send({ status: "done", deliveryRequirement: "record_only" })
           .then((res) => res);
+        // The refusal's thread record waits for the reopening writer's row lock.
         await waitForWaitingLocks(1);
         await release();
         const res = await pending;
         expect(res.status, JSON.stringify(res.body)).toBe(409);
-        expect(res.body.code).toBe("done_transition_record_only_flip_refused");
-        expect(res.body.details).toMatchObject({
-          storedDeliveryRequirement: "repository_delivery",
-          requestedDeliveryRequirement: "record_only",
-          stage: "locked_recheck",
-        });
+        expect(res.body.code).toBe("done_transition_already_done");
+        expect(res.body.details).toMatchObject({ stage: "request", completedAt: null });
         expect(await storedCard(issueId)).toEqual({ status: "todo", deliveryRequirement: "repository_delivery" });
         expect(await reclassifiedRows(issueId)).toEqual([]);
       } finally {

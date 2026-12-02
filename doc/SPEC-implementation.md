@@ -338,6 +338,12 @@ board user to accept from the issue's review card in the board UI.
 Acceptance, close, and discharge commit or roll back together.
 Board tier-form bypass and delivery overrides cannot discharge this debt;
 genuine record-only cards without debt retain their existing close behavior.
+A repeated close of an already-`done` issue is refused with HTTP 409
+`done_transition_already_done`, both on the unlocked read and again under the
+issue row lock, so a racing close loser gets the same 409 and the first writer's
+`completedAt` stands. The caller's comment is not appended; send a comment-only
+PATCH instead. Each refused attempt writes an `issue.done_transition_refused`
+activity row, but the thread refusal comment is posted once per completed state.
 An owing reclassification also writes a system-owned
 `issue.repository_landing_debt` marker linked to its source audit ID, without
 agent/run foreign keys. A missing source event cannot make that outstanding marker

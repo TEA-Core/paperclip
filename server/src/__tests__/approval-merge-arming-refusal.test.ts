@@ -674,7 +674,8 @@ describeEmbeddedPostgres("approval-arming refusal suppresses merge arming (SUP-1
     const second = await approveCurrentStage(identifier);
 
     expect(first.status, JSON.stringify(first.body)).toBe(200);
-    expect(second.status, JSON.stringify(second.body)).toBe(200);
+    expect(second.status, JSON.stringify(second.body)).toBe(409);
+    expect(second.body.code).toBe("done_transition_already_done");
     const actions = await closeArmRecoveryActions(issueId);
     expect(actions).toHaveLength(1);
     expect(actions[0]).toEqual(

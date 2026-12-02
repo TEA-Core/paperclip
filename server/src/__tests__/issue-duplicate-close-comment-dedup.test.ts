@@ -1,15 +1,17 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { sql, eq } from "drizzle-orm";
+import { and, sql, eq } from "drizzle-orm";
 import {
   afterAll,
   beforeAll,
   describe,
   expect,
   it,
+  vi,
 } from "vitest";
 import {
+  activityLog,
   agents,
   closeRegisteredClients,
   companies,
@@ -200,7 +202,7 @@ describeEmbeddedPostgres("duplicate close-comment dedup on terminal issues (SUP-
     return rows[0]?.status;
   }
 
-  it("terminal issue + byte-identical most-recent agent comment => no second row, status still done, response flags the dedup", async () => {
+  it("already-done close + byte-identical comment => 409 without a duplicate caller comment", async () => {
     const { companyId, issueId, agentId, identifier } = await seedIssue(
       "SUP17808A",
       "done",
@@ -220,22 +222,19 @@ describeEmbeddedPostgres("duplicate close-comment dedup on terminal issues (SUP-
         comment: "Closed at Tier 1 (landed): SUP-17808 dedup literal.",
       });
 
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-    // The status transition still returns success and the issue stays terminal.
-    expect(res.body.status).toBe("done");
-    // The response explicitly distinguishes a dedup from an append.
-    expect(res.body.commentDeduplicated).toBe(true);
-    expect(res.body.deduplicatedFromCommentId).toBe(target.id);
-    expect(res.body.comment).toBeNull();
-
-    // No second comment row: exactly the pre-existing agent close comment remains.
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.code).toBe("done_transition_already_done");
     const rows = await commentRowsFor(issueId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.id).toBe(target.id);
+    expect(rows).toHaveLength(2);
+    expect(rows.filter((row) => row.id === target.id)).toHaveLength(1);
+    const refusal = rows.find((row) => row.id !== target.id);
+    expect(refusal?.authorType).toBe("system");
+    expect(refusal?.body).toContain("done_transition_already_done");
+    expect(refusal?.body).toContain("Reopen the issue before closing it again");
     expect((await statusOf(issueId))).toBe("done");
   });
 
-  it("terminal issue + non-identical body => comment appends, response says not deduped", async () => {
+  it("already-done close + non-identical body => 409 without appending the caller comment", async () => {
     const { companyId, issueId, agentId, identifier } = await seedIssue(
       "SUP17808B",
       "done",
@@ -250,19 +249,14 @@ describeEmbeddedPostgres("duplicate close-comment dedup on terminal issues (SUP-
         comment: "A genuinely different second opinion on the close.",
       });
 
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body.status).toBe("done");
-    expect(res.body.commentDeduplicated).toBe(false);
-    expect(res.body.deduplicatedFromCommentId).toBeNull();
-    expect(res.body.comment).not.toBeNull();
-    expect(res.body.comment.body).toContain("genuinely different second opinion");
-
-    // The different close comment is kept visible (a real second opinion).
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.code).toBe("done_transition_already_done");
     const rows = await commentRowsFor(issueId);
     expect(rows).toHaveLength(2);
     expect(
       rows.some((row) => row.body === "A genuinely different second opinion on the close."),
-    ).toBe(true);
+    ).toBe(false);
+    expect(rows.some((row) => row.body.includes("done_transition_already_done"))).toBe(true);
   });
 
   it("non-terminal issue + byte-identical body => comment appends, response says not deduped", async () => {
@@ -338,7 +332,14 @@ describeEmbeddedPostgres("duplicate close-comment dedup on terminal issues (SUP-
     expect(rows).toHaveLength(1);
   });
 
-  it("two simultaneous identical done-close PATCHes against the same terminal issue yield exactly one comment row", async () => {
+  async function waitingLocks() {
+    const [row] = await db.execute<{ waiting: number }>(
+      sql`select count(*)::int as waiting from pg_locks where not granted`,
+    );
+    return row?.waiting ?? 0;
+  }
+
+  it("two simultaneous done-close PATCHes refuse with one thread record and no duplicated caller comment", async () => {
     const { companyId, issueId, agentId, identifier } = await seedIssue(
       "SUP17808E",
       "done",
@@ -351,36 +352,67 @@ describeEmbeddedPostgres("duplicate close-comment dedup on terminal issues (SUP-
     );
     currentActor = boardActor(companyId);
 
-    const [first, second] = await Promise.all([
-      request(app)
-        .patch(`/api/issues/${identifier}`)
-        .send({
-          status: "done",
-          comment: "Closed at Tier 1 (landed): SUP-15882 twin literal.",
-        }),
-      request(app)
-        .patch(`/api/issues/${identifier}`)
-        .send({
-          status: "done",
-          comment: "Closed at Tier 1 (landed): SUP-15882 twin literal.",
-        }),
-    ]);
+    // Hold comment inserts until both refusals are in flight, so each one has
+    // read the thread before either record could land.
+    let releaseInserts!: () => void;
+    const insertsReleased = new Promise<void>((resolve) => {
+      releaseInserts = resolve;
+    });
+    let insertsHeld!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      insertsHeld = resolve;
+    });
+    const holder = db.transaction(async (tx) => {
+      await tx.execute(sql`lock table issue_comments in share mode`);
+      insertsHeld();
+      await insertsReleased;
+    });
+    await holding;
+    const pending = Promise.all(
+      [0, 1].map(() =>
+        request(app)
+          .patch(`/api/issues/${identifier}`)
+          .send({
+            status: "done",
+            comment: "Closed at Tier 1 (landed): SUP-15882 twin literal.",
+          })
+          .then((res) => res),
+      ),
+    );
+    try {
+      await vi.waitFor(async () => {
+        if ((await waitingLocks()) < 2) throw new Error("both refusals are not yet waiting");
+      }, { timeout: 20_000, interval: 25 });
+    } finally {
+      releaseInserts();
+      await holder;
+    }
+    const [first, second] = await pending;
 
-    expect(first.status, JSON.stringify(first.body)).toBe(200);
-    expect(second.status, JSON.stringify(second.body)).toBe(200);
-    expect(first.body.commentDeduplicated).toBe(true);
-    expect(second.body.commentDeduplicated).toBe(true);
-    expect(first.body.deduplicatedFromCommentId).toBe(target.id);
-    expect(second.body.deduplicatedFromCommentId).toBe(target.id);
+    expect(first.status, JSON.stringify(first.body)).toBe(409);
+    expect(second.status, JSON.stringify(second.body)).toBe(409);
+    expect(first.body.code).toBe("done_transition_already_done");
+    expect(second.body.code).toBe("done_transition_already_done");
 
-    // Atomicity: exactly one close comment row, the original — not two.
+    // A retry of the same refused close adds an activity row, not a comment.
+    const third = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "done" });
+    expect(third.status, JSON.stringify(third.body)).toBe(409);
+
     const rows = await commentRowsFor(issueId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.id).toBe(target.id);
+    expect(rows).toHaveLength(2);
+    expect(rows.filter((row) => row.id === target.id)).toHaveLength(1);
+    expect(rows.filter((row) => row.body.includes("done_transition_already_done"))).toHaveLength(1);
+    const refusals = await db
+      .select({ details: activityLog.details })
+      .from(activityLog)
+      .where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.done_transition_refused")));
+    expect(refusals).toHaveLength(3);
     expect(await statusOf(issueId)).toBe("done");
   });
 
-  it("status transition and idempotency are unchanged by the dedup", async () => {
+  it("a repeated done transition is refused without changing terminal state", async () => {
     const { companyId, issueId, agentId, identifier } = await seedIssue(
       "SUP17808F",
       "done",
@@ -401,13 +433,12 @@ describeEmbeddedPostgres("duplicate close-comment dedup on terminal issues (SUP-
         comment: "Closed at Tier 1 (landed): idempotent close literal.",
       });
 
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-    // The transition is a no-op on an already-terminal card and stays done; no error.
-    expect(res.body.status).toBe("done");
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.code).toBe("done_transition_already_done");
     expect(await statusOf(issueId)).toBe("done");
-    // And the only close comment is still the original.
     const rows = await commentRowsFor(issueId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.id).toBe(target.id);
+    expect(rows).toHaveLength(2);
+    expect(rows.filter((row) => row.id === target.id)).toHaveLength(1);
+    expect(rows.some((row) => row.body.includes("done_transition_already_done"))).toBe(true);
   });
 });
