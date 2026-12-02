@@ -12983,6 +12983,27 @@ export function issueService(
           "unblockDescriptor",
           "companyGuard",
         ]);
+        // The platform's own workspace binding (provisionIssueExecutionWorkspace)
+        // writes only these keys and no assignee, so it cannot change who holds
+        // a Wiki handoff. Without this, a review run on a handoff whose seated
+        // agent reviewer is not the canonical Maintainer failed its setup.
+        // A binding write that carries any assignee key, and any non-system
+        // write of these keys, still runs the guard.
+        if (
+          systemWorkspaceBinding === true &&
+          data.assigneeAgentId === undefined &&
+          data.assigneeUserId === undefined
+        ) {
+          for (const key of [
+            "executionWorkspaceId",
+            "projectWorkspaceId",
+            "executionWorkspacePreference",
+            "executionWorkspaceSettings",
+            "systemWorkspaceBinding",
+          ]) {
+            wikiHandoffUnguardedWriteKeys.add(key);
+          }
+        }
         const presentWriteKeys = Object.entries(data)
           .filter(([, value]) => value !== undefined)
           .map(([key]) => key);

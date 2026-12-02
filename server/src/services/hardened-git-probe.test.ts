@@ -1022,15 +1022,38 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
 
   describe("otherCardIdentifiers", () => {
     it.each([
-      ["Delivered on OTHER-999-branch", ["OTHER-999"]],
-      ["delivered on other-999-work", ["OTHER-999"]],
-      ["Mixed Other-999 case", ["OTHER-999"]],
-      ["alongside SUP-70 and XSUP-7", ["SUP-70", "XSUP-7"]],
+      ["Delivered on SUP-999-branch", ["SUP-999"]],
+      ["delivered on sup-999-work", ["SUP-999"]],
+      ["Mixed Sup-999 case", ["SUP-999"]],
+      ["alongside SUP-70 and XSUP-7", ["SUP-70"]],
+      ["see SUP-25892-dead-beef-cafe", ["SUP-25892"]],
       ["recorded with ISO-8601 timestamps, SHA-256 digests and UTF-8 text", []],
       ["the ruling for SUP-7 and sup-7", []],
-      ["decided in phase-2 of sprint-12", ["PHASE-2", "SPRINT-12"]],
+      ["decided in phase-2 of sprint-12 and OTHER-999", []],
     ])("finds the other cards in %j", (text, expected) => {
       expect(otherCardIdentifiers(text, "SUP-7").sort()).toEqual(expected);
+    });
+
+    it.each([
+      ["a full UUID", "SWEEP_CARD=b23e2fb9-2d01-4098-a475-84ad4ff26234 skipped"],
+      ["a truncated UUID", "SWEEP_CARD=b23e2fb9-2d01-… skipped agent-reviewer-verdict-close"],
+      ["upper-cased UUID fragments", "fragments B23E2FB9-2, A475-84, E2FA8BD4-9268 and F809-40"],
+      ["prose tokens", "CONDITION-3, ADR-072, STEP-5, AT-1, AND-15 and T-13392"],
+    ])("reads no card identifier in %s", (_label, text) => {
+      expect(otherCardIdentifiers(text, "SUP-7")).toEqual([]);
+    });
+
+    it("reads no UUID run as a card even when the prefix is hex-like", () => {
+      expect(otherCardIdentifiers("run ace0ff12-ace-4098-a475-84ad4ff26234 beside ACE-9", "ACE-7")).toEqual(["ACE-9"]);
+    });
+
+    it("reads a real own-prefix card beside hex-letter words", () => {
+      expect(otherCardIdentifiers("delivered on ace-99-add-feature branch", "ACE-7")).toEqual(["ACE-99"]);
+      expect(otherCardIdentifiers("see BEEF-12-a too", "BEEF-7")).toEqual(["BEEF-12"]);
+    });
+
+    it("reads a real other card of this company", () => {
+      expect(otherCardIdentifiers("also closes SUP-999", "SUP-7")).toEqual(["SUP-999"]);
     });
 
     it("never exempts this card's own prefix as a standard name", () => {

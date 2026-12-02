@@ -869,12 +869,18 @@ function otherCardTokens(text: string, identifier: string, patterns: readonly Re
 }
 
 /**
- * Card identifiers a declaration names other than `identifier`: every
- * `<word>-<number>` token in any case, so `other-999`, `SUP-70` and `phase-2`
- * all refuse the declaration (fail closed).
+ * Card identifiers a declaration names other than `identifier`: tokens of this
+ * card's own issue prefix (the company's), in any case, standing as their own
+ * token (no letter, digit or dash before them, no letter or digit after them).
+ * For SUP-7, `SUP-70` and `sup-70` are other cards; prose tokens such as
+ * `CONDITION-3`, `ADR-072` or `phase-2`, UUID fragments such as `B23E2FB9-2`,
+ * and `XSUP-7` are not. For ACE-7, `ace-99-add-feature` still names ACE-99.
  */
 export function otherCardIdentifiers(text: string, identifier: string): string[] {
-  return otherCardTokens(text, identifier, [/(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*-\d+(?![0-9])/g]);
+  const ownPrefix = identifier.toUpperCase().replace(/-\d+$/, "");
+  return otherCardTokens(text, identifier, [
+    new RegExp(`(?<![0-9A-Za-z-])${escapeRegExp(ownPrefix)}-\\d+(?![0-9A-Za-z])`, "gi"),
+  ]);
 }
 
 /**

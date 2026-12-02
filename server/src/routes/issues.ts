@@ -531,7 +531,7 @@ import {
 import { resolveSummaryGenerationReturnAssignee } from "../services/summary-slots.js";
 import { applyReviewEscalationDecision } from "../services/issue-stage-decision.js";
 import { assertIssueUpdateSeatsLawful } from "../services/execution-policy-seat-rules.js";
-import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isWikiHandoffTitle, resolveCanonicalWikiMaintainerAgentId } from "../services/issue-assignee-review-gate.js";
+import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isResolvedWikiMaintainerAgentId, isWikiHandoffTitle, resolveCanonicalWikiMaintainerAgentId } from "../services/issue-assignee-review-gate.js";
 import {
   type CallerSeat,
   type RefusalCaller,
@@ -14222,6 +14222,29 @@ export function issueRoutes(
         if (unassignedWikiHandoffNoopAssigneeWrite) {
           delete stagePatch.assigneeAgentId;
           delete stagePatch.assigneeUserId;
+        } else if (
+          // An approved decision writes null/null assignees only on the final-stage
+          // hand-back with no return-to (a next stage seats its participant).
+          result.decision.outcome === "approved" &&
+          isWikiHandoffTitle(lockedIssue.title) &&
+          result.patch.assigneeAgentId === null &&
+          result.patch.assigneeUserId === null
+        ) {
+          // A held Wiki handoff (user or agent assignee) whose review was armed
+          // with no return-to would be handed back to nobody, which the Wiki
+          // handoff guard refuses. Hand it to the live canonical Maintainer
+          // instead; the assignee change wakes it below. With no live canonical
+          // Maintainer the patch is left alone and the guard still refuses it.
+          const canonicalMaintainerAgentId = await resolveCanonicalWikiMaintainerAgentId(
+            tx as unknown as Db,
+            lockedIssue.companyId,
+            lockedIssue,
+          );
+          if (isResolvedWikiMaintainerAgentId(canonicalMaintainerAgentId)) {
+            stagePatch.assigneeAgentId = canonicalMaintainerAgentId;
+            stagePatch.assigneeUserId = null;
+            stagePatch.status = "in_progress";
+          }
         }
 
         const updated = await svc.update(
@@ -22169,6 +22192,31 @@ export function issueRoutes(
       };
     }
     Object.assign(updateFields, transition.patch);
+    // A reviewer's final-stage `done` approval of a Wiki handoff keeps the
+    // reviewer as assignee, which the Wiki handoff guard refuses. Close the
+    // card on the live canonical Maintainer instead (a closed card is not
+    // woken). With no live canonical Maintainer the guard still refuses it.
+    // The gate reads the STORED title and description only, so a done PATCH
+    // cannot rename a plain card into a Wiki handoff to trigger the reassign.
+    if (
+      transition.decision?.outcome === "approved" &&
+      updateFields.status === "done" &&
+      updateFields.assigneeAgentId === undefined &&
+      updateFields.assigneeUserId === undefined &&
+      isWikiHandoffTitle(existing.title)
+    ) {
+      const canonicalMaintainerAgentId = await resolveCanonicalWikiMaintainerAgentId(db, existing.companyId, {
+        title: existing.title,
+        description: existing.description,
+      });
+      if (
+        isResolvedWikiMaintainerAgentId(canonicalMaintainerAgentId) &&
+        existing.assigneeAgentId !== canonicalMaintainerAgentId
+      ) {
+        updateFields.assigneeAgentId = canonicalMaintainerAgentId;
+        updateFields.assigneeUserId = null;
+      }
+    }
     // Reject a precondition that would otherwise degrade to close, auto-skip or
     // a reviewer decision before any goal/run side effect can occur.
     if (preparedReviewEntry && (transition.patch.status !== "in_review" || transition.decision)) {

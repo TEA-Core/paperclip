@@ -1176,7 +1176,15 @@ blocker bookkeeping. `assigneeUserId` is guarded, the same as
 allow-list: `status`, `blockedByIssueIds`, `lastStatusDecisionId`,
 `unblockDescriptor`, `companyGuard`. A status-only or blocker-only park still
 passes, and so does the native policy-review cleanup, which writes `status`,
-`lastStatusDecisionId` and `unblockDescriptor` together. Any other key,
+`lastStatusDecisionId` and `unblockDescriptor` together. The platform's own
+workspace binding, which run provisioning writes with the internal
+`systemWorkspaceBinding` flag, also adds `executionWorkspaceId`,
+`projectWorkspaceId`, `executionWorkspacePreference`,
+`executionWorkspaceSettings` and `systemWorkspaceBinding` to the allow-list,
+but only when it carries no `assigneeAgentId` and no `assigneeUserId`. Thus a
+review run on a Wiki handoff whose seated agent reviewer is not the canonical
+Maintainer can bind its workspace. A binding write with an assignee key, and a
+write of those keys without the flag, still runs the guard. Any other key,
 including `priority`, `labelIds`, `hiddenAt`, `parentId`, `billingCode`,
 `requestDepth`, `statusVersion`, and the monitor columns, runs the guard. The
 monitor re-arm paths always send `executionPolicy` with the monitor columns, and
@@ -1261,6 +1269,34 @@ the patch fields the plugin SDK declares for `issues.update`
 (`PluginIssueUpdatePatch`). It drops every other key, including the issue
 service's internal flags (`boardStageDecision`, `workflowControlledAssignment`,
 `companyGuard`, `expectedUpdatedAt`).
+
+When that route approves the final stage of a Wiki handoff that has an agent or
+user assignee but no return-to, the hand-back would leave the card with no
+assignee, which the guard refuses. If a live canonical Wiki Maintainer
+resolves, the route instead hands the card to that Maintainer
+(`assigneeUserId` null) `in_progress`, and the assignee change wakes it. The
+write goes through the guard unchanged. If the canonical Maintainer is
+ambiguous or unresolved, the route does not reassign the card and the guard
+still refuses the decision with 422 `wiki_handoff_unassigned`.
+The board self-approval refusal runs first and is unchanged.
+
+When a review participant approves the final stage of a Wiki handoff with
+`PATCH {status: "done"}` and sends no assignee, the close would keep the reviewer as assignee, which
+the guard refuses. If a live canonical Wiki Maintainer resolves, the close
+instead lands on that Maintainer (`assigneeUserId` null). A closed card is not
+woken. With no live canonical Maintainer the guard still refuses the close.
+The reroute reads the card's stored title, so a `done` PATCH that renames a
+plain card to a Wiki handoff title is not rerouted.
+
+A review that is armed from an execution state that is not pending (`idle`,
+`changes_requested`, or `completed`) stamps a `returnAssignee` of the policy's
+`returnAssigneeAgentId`, else the state's stored return assignee, else the
+current assignee. A leftover `idle` state with a null `returnAssignee` thus no
+longer erases who the work returns to. A Maintainer `done` on such a card
+records the Maintainer as the return assignee. The fallback applies only to
+the stamped value. Participant selection and the review auto-skip still use
+the stored return assignee, so a stale state never excludes the card's
+assignee from a stage it alone can review, and never auto-skips that stage.
 
 The boundary is the write path. Per-card isolation is required for every
 startup sweep that writes issue rows through the guarded issue service

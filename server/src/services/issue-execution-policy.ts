@@ -2533,11 +2533,18 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       : nextPendingStage(input.policy, existingState);
   if (!pendingStage) return { patch };
 
+  // Participant exclusion and the auto-skip test use the resolved return
+  // assignee as-is, so a stale state never turns a sole-participant review
+  // into an auto-skip.
   const returnAssignee = resolveReturnAssignee({
     policy: input.policy,
     existingState,
     currentAssignee,
   });
+  // Arming from a non-pending state (idle, changes_requested, completed): a
+  // leftover state whose returnAssignee is null must not erase who the work
+  // returns to, so the stamped value falls back to the current assignee.
+  const stampedReturnAssignee = returnAssignee ?? currentAssignee;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   const newlySkippedStageIds: string[] = [];
   let participant = selectStageParticipant(pendingStage, {
@@ -2605,7 +2612,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     policy: input.policy,
     stage: pendingStage,
     participant,
-    returnAssignee,
+    returnAssignee: stampedReturnAssignee,
     reviewRequest: input.reviewRequest ?? null,
     deliveryAuthor: currentAssignee,
     seatedBy: actor,
