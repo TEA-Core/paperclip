@@ -3647,6 +3647,36 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
+  it("pairs the reconciled continuation run's issueId with the recovery action's source issue", async () => {
+    const { action, heartbeat, companyId, sourceIssueId } =
+      await seedReconciledDelivery();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const [wake] = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(
+        eq(
+          agentWakeupRequests.idempotencyKey,
+          `execution-reconciliation:${action.id}`,
+        ),
+      );
+    expect(wake?.runId).toBeTruthy();
+    const [run] = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.id, wake!.runId!),
+        ),
+      );
+    // latestRecoveryActionRun filters on issueId = action.sourceIssueId.
+    expect(run?.contextSnapshot).toMatchObject({
+      issueId: sourceIssueId,
+      recoveryActionId: action.id,
+    });
+  });
+
   it("reconciles a lost wake acknowledgement after the exact successor has already finished", async () => {
     const { action, heartbeat, companyId, previousRunId } =
       await seedReconciledDelivery();

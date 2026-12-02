@@ -5473,6 +5473,10 @@ export function recoveryService(
     return scheduledRun;
   }
 
+  // Every producer of a recovery-action run writes `issueId` equal to the
+  // action's source issue. The `issueId` predicate lets the planner use the
+  // (company, ctx issueId, created_at) index. Without it, the scan reads every
+  // company run and detoasts each `context_snapshot` to test recoveryActionId.
   async function latestRecoveryActionRun(
     action: typeof issueRecoveryActions.$inferSelect,
   ) {
@@ -5482,6 +5486,7 @@ export function recoveryService(
       .where(
         and(
           eq(heartbeatRuns.companyId, action.companyId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${action.sourceIssueId}`,
           sql`${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' = ${action.id}`,
         ),
       )
