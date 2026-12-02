@@ -293,4 +293,74 @@ describe("persisted Git workspace source", () => {
     expect(await fs.readFile(path.join(worktree, "retained.txt"), "utf8")).toBe("keep this work\n");
   });
 
+  describe("origin identity", () => {
+    const recorded = "https://github.com/TEA-Core/Trading-Signal-Platform";
+    async function withOrigin(origin: string, repoUrl = recorded) {
+      const setup = await fixture();
+      await exec("git", ["-C", setup.original, "remote", "set-url", "origin", origin]);
+      return { ...setup, input: { ...setup.input, workspace: { ...setup.workspace, repoUrl } } };
+    }
+    const sameRepository = [
+      "https://github.com/TEA-Core/Trading-Signal-Platform.git",
+      "https://github.com/TEA-Core/Trading-Signal-Platform/",
+      "https://GitHub.com/tea-core/trading-signal-platform",
+      "git@github.com:TEA-Core/Trading-Signal-Platform.git",
+      "ssh://git@github.com/TEA-Core/Trading-Signal-Platform.git",
+    ];
+
+    it.each(sameRepository)("accepts a linked worktree whose owner origin is %s", async origin => {
+      const { original, input } = await withOrigin(origin);
+      expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
+    });
+
+    it.each(sameRepository)("accepts a recorded repoUrl spelled %s", async repoUrl => {
+      const { original, input } = await withOrigin(recorded, repoUrl);
+      expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
+    });
+
+    it("rebuilds a missing worktree from a source whose origin differs only in spelling", async () => {
+      const { original, worktree, input } = await withOrigin(`${recorded}.git`);
+      await exec("git", ["-C", original, "worktree", "remove", "--force", worktree]);
+      expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
+    });
+
+    it("accepts a materialized source whose origin differs only in spelling", async () => {
+      const { root, original, input } = await withOrigin(recorded);
+      const restored = path.join(root, "restored-source");
+      const missingWorktree = path.join(root, "missing-worktree");
+      const materializeOriginalRepository = vi.fn(async () => {
+        await exec("git", ["clone", original, restored]);
+        await exec("git", ["-C", restored, "remote", "set-url", "origin", "git@github.com:TEA-Core/Trading-Signal-Platform.git"]);
+        return restored;
+      });
+      expect(await resolvePersistedGitWorkspaceSource({ ...input,
+        workspace: { ...input.workspace, cwd: missingWorktree, providerRef: missingWorktree },
+        candidateBaseCwds: [restored], materializeOriginalRepository,
+      })).toBe(restored);
+    });
+
+    it.each([
+      "https://github.com/TEA-Core/Other-Platform.git",
+      "https://github.com/Other-Org/Trading-Signal-Platform.git",
+      "https://gitlab.com/TEA-Core/Trading-Signal-Platform.git",
+      "git@gitlab.com:TEA-Core/Trading-Signal-Platform.git",
+      "ssh://git@gitlab.com/TEA-Core/Trading-Signal-Platform",
+      "https://github.com/TEA-Core/Trading-Signal-Platform/extra",
+      "TEA-Core/Trading-Signal-Platform",
+    ])("still rejects a different repository identity %s", async origin => {
+      const { input } = await withOrigin(origin);
+      await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+        reasonCode: "source_repository_mismatch",
+      } } });
+    });
+
+    it("still rejects multiple origin URLs even when each names the same repository", async () => {
+      const { original, input } = await withOrigin(`${recorded}.git`);
+      await exec("git", ["-C", original, "config", "--add", "remote.origin.url", recorded]);
+      await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+        reasonCode: "source_repository_mismatch",
+      } } });
+    });
+  });
+
 });

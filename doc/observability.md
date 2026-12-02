@@ -634,7 +634,10 @@ For explicit reuse of a retained Git workspace, `persisted_workspace_source_conf
 uses the same two fields with the fixed reason codes `source_scope_mismatch`,
 `explicit_project_workspace_conflict`, `source_path_unproven`,
 `source_registration_unproven`, `source_repository_mismatch`, or
-`source_repository_unavailable`. These distinguish an unverified original source
+`source_repository_unavailable`. `source_repository_mismatch` compares the source
+clone's `origin` with the workspace `repoUrl` by repository identity (host and
+owner/repo), so a `.git` suffix, trailing slash, case, or HTTPS/SSH spelling
+alone does not cause it. These distinguish an unverified original source
 from a missing Git registration. Paths, repository URLs, and workspace IDs stay
 out of the diagnostic fields. The task remains blocked until its original source
 is available or the owner intentionally selects a different workspace. A failed
