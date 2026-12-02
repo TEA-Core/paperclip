@@ -12,6 +12,7 @@ import {
   agents,
   agentRuntimeState,
   authUsers,
+  boardApiKeys,
   agentWakeupRequests,
   activityLog,
   companies,
@@ -226,6 +227,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(companies);
+    await db.delete(boardApiKeys);
     await db.delete(authUsers);
   });
 
@@ -886,6 +888,48 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(upserted.id).not.toBe(actionId);
     expect(upserted.status).toBe("active");
     expect(upserted.attemptCount).toBe(1);
+  });
+
+  it("records a future monitor check lost when the resolve endpoint closes the source issue", async () => {
+    const { companyId, managerId, sourceIssueId } = await seedCompany();
+    await seedExhaustedSweepCandidate({ companyId, managerId, sourceIssueId, fingerprint: "recovery:monitor-close:fingerprint" });
+    const nextCheckAt = "2099-12-01T12:00:00.000Z";
+    await db.update(issues).set({
+      executionPolicy: { monitor: { nextCheckAt, recoveryPolicy: "wake_owner", notes: "Verify deployment tomorrow" } },
+      monitorNextCheckAt: new Date(nextCheckAt),
+    }).where(eq(issues.id, sourceIssueId));
+    const userId = "resolve-board-user";
+    await db.insert(authUsers).values({
+      id: userId, name: "Resolve Board", email: "resolve-board@example.com", createdAt: new Date(), updatedAt: new Date(),
+    });
+    const [boardKey] = await db.insert(boardApiKeys).values({
+      userId, name: "resolve-key", keyHash: randomUUID(), scope: "all_access",
+    }).returning();
+
+    await request(createApp({
+      type: "board", source: "board_key", userId, keyId: boardKey!.id,
+      companyIds: [companyId], isInstanceAdmin: true,
+    }))
+      .post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`)
+      .send({ outcome: "cancelled", sourceIssueStatus: "done", resolutionNote: "Board closed the source." })
+      .expect(200);
+
+    const [closed] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+    expect(closed).toMatchObject({ status: "done", monitorNextCheckAt: null });
+    const clears = (await db.select().from(activityLog).where(eq(activityLog.entityId, sourceIssueId)))
+      .filter((row) => row.action === "issue.monitor_cleared");
+    expect(clears).toHaveLength(1);
+    expect(clears[0]).toMatchObject({
+      actorType: "user",
+      actorId: userId,
+      boardApiKeyId: boardKey!.id,
+      details: {
+        previousNextCheckAt: nextCheckAt,
+        recoveryPolicy: "wake_owner",
+        reason: "cleared_by_close_future_check",
+        notes: "Verify deployment tomorrow",
+      },
+    });
   });
 
   it("lets the board dispose of a terminal-orphan recovery action on a cancelled source issue without corrupting the card", async () => {

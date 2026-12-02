@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentApiKeys,
   agentWakeupRequests,
   agents,
   approvals,
@@ -26,6 +27,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { applyReviewEscalationDecision } from "../services/issue-stage-decision.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -76,6 +78,7 @@ describeEmbeddedPostgres("review-escalation accept closes the final stage done",
     await db.delete(issueInboxArchives);
     await db.delete(issues);
     await db.delete(companyMemberships);
+    await db.delete(agentApiKeys);
     await db.delete(agents);
     await db.delete(companies);
     await db.delete(boardApiKeys);
@@ -410,5 +413,90 @@ describeEmbeddedPostgres("review-escalation accept closes the final stage done",
         reason: "cleared_by_close_future_check",
       },
     });
+  });
+
+  // The decision runs as the stage's seated agent: the lost-check record names
+  // that agent, its run, and the key's responsible user, and a run that Stop has
+  // cancelled cannot approve and close.
+  async function seedAgentSeatedFinalReview() {
+    const seeded = await seedCompany("RECAG");
+    const { issueId } = await seedRoundCapEscalation({
+      companyId: seeded.companyId,
+      reviewerAgentId: seeded.reviewerAgentId,
+      returnAgentId: seeded.returnAgentId,
+      escalationUserId: seeded.escalationUserId,
+      identifier: "RECAG-1",
+      deliveryRequirement: "record_only",
+    });
+    const nextCheckAt = "2099-12-01T12:00:00.000Z";
+    const [seededIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    await db.update(issues).set({
+      assigneeAgentId: seeded.reviewerAgentId,
+      assigneeUserId: null,
+      responsibleUserId: null,
+      executionPolicy: {
+        ...(seededIssue!.executionPolicy as Record<string, unknown>),
+        monitor: { nextCheckAt, recoveryPolicy: "wake_owner", notes: "Verify deployment tomorrow" },
+      },
+      executionState: {
+        ...(seededIssue!.executionState as Record<string, unknown>),
+        currentParticipant: { type: "agent", agentId: seeded.reviewerAgentId },
+      },
+      monitorNextCheckAt: new Date(nextCheckAt),
+    }).where(eq(issues.id, issueId));
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: seeded.companyId, agentId: seeded.reviewerAgentId, status: "running",
+      contextSnapshot: { issueId },
+    }).returning();
+    const [key] = await db.insert(agentApiKeys).values({
+      companyId: seeded.companyId, agentId: seeded.reviewerAgentId, name: "reviewer-key",
+      keyHash: randomUUID(), responsibleUserId: "key-owner",
+    }).returning();
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    return { seeded, issue: issue!, run: run!, key: key!, nextCheckAt };
+  }
+
+  it("records the seated agent, its run and its key on a future verification lost by the decision close", async () => {
+    const { seeded, issue, run, key, nextCheckAt } = await seedAgentSeatedFinalReview();
+    const resolution = await applyReviewEscalationDecision({
+      db,
+      issue,
+      requestedStatus: "done",
+      decisionBody: "Approved.",
+      finalStageDisposition: "done",
+      actor: { agentId: seeded.reviewerAgentId, userId: null, runId: run.id, agentApiKeyId: key.id },
+    });
+    expect(resolution?.status).toBe("done");
+    const clears = (await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id)))
+      .filter((row) => row.action === "issue.monitor_cleared");
+    expect(clears).toHaveLength(1);
+    expect(clears[0]).toMatchObject({
+      actorType: "agent",
+      actorId: seeded.reviewerAgentId,
+      agentId: seeded.reviewerAgentId,
+      runId: run.id,
+      responsibleUserId: "key-owner",
+      details: { previousNextCheckAt: nextCheckAt, reason: "cleared_by_close_future_check" },
+    });
+  });
+
+  it("refuses a decision close from a cancelled run and leaves the review and monitor untouched", async () => {
+    const { seeded, issue, run, key, nextCheckAt } = await seedAgentSeatedFinalReview();
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+    await expect(applyReviewEscalationDecision({
+      db,
+      issue,
+      requestedStatus: "done",
+      decisionBody: "Approved.",
+      finalStageDisposition: "done",
+      actor: { agentId: seeded.reviewerAgentId, userId: null, runId: run.id, agentApiKeyId: key.id },
+    })).rejects.toMatchObject({ details: { code: "agent_run_cancelled" } });
+    const [after] = await db.select().from(issues).where(eq(issues.id, issue.id));
+    expect(after).toMatchObject({ status: "in_review", monitorNextCheckAt: new Date(nextCheckAt) });
+    const decisions = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issue.id));
+    expect(decisions).toHaveLength(3);
+    const clears = (await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id)))
+      .filter((row) => row.action === "issue.monitor_cleared");
+    expect(clears).toEqual([]);
   });
 });
