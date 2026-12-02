@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, executionWorkspaces, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
 import type {
@@ -280,9 +280,15 @@ async function resolveIssueIdentifierAndDepth(
 
 /**
  * SUP-26032: the delivery branch on this card's most recent own, non-archived
- * execution-workspace row for the same repository, or null. Only the newest
- * such row is read: a protected or git-invalid branch there refuses the carry
- * instead of falling back to an older row.
+ * execution-workspace row for the same repository, or null. Newer branchless
+ * rows are passed over (each wake mints one), but only the newest row that
+ * records a branch is read: a refusal there never falls back to an older row.
+ * The carry is refused when that branch is protected for the source row or for
+ * the row it lands on (a `project_primary` source row records the project's own
+ * checkout, never a card's delivery branch), and when any execution-workspace
+ * row in the company that this card does not own records the same branch (a
+ * branch another card or a sourceless row also claims is not provably this
+ * card's delivery branch, ADR-091 D1).
  */
 async function resolvePriorOwnRowDeliveryBranch(
   db: Db,
@@ -298,7 +304,11 @@ async function resolvePriorOwnRowDeliveryBranch(
 ): Promise<string | null> {
   if (!input.repoUrl) return null;
   const [prior] = await db
-    .select({ branchName: executionWorkspaces.branchName, baseRef: executionWorkspaces.baseRef })
+    .select({
+      branchName: executionWorkspaces.branchName,
+      baseRef: executionWorkspaces.baseRef,
+      mode: executionWorkspaces.mode,
+    })
     .from(executionWorkspaces)
     .where(
       and(
@@ -320,15 +330,25 @@ async function resolvePriorOwnRowDeliveryBranch(
         .from(projectWorkspaces)
         .where(and(eq(projectWorkspaces.companyId, input.companyId), eq(projectWorkspaces.projectId, input.projectId)))
     : [];
+  const defaultRefs = [prior!.baseRef, input.baseRef, ...projectRefs.flatMap((ref) => [ref.defaultRef, ref.repoRef])];
   if (
-    isProtectedDeliveryBranch({
-      branch,
-      defaultRefs: [prior!.baseRef, input.baseRef, ...projectRefs.flatMap((ref) => [ref.defaultRef, ref.repoRef])],
-      workspaceMode: input.workspaceMode,
-    })
+    isProtectedDeliveryBranch({ branch, defaultRefs, workspaceMode: prior!.mode }) ||
+    isProtectedDeliveryBranch({ branch, defaultRefs, workspaceMode: input.workspaceMode })
   ) {
     return null;
   }
+  const [foreignClaim] = await db
+    .select({ id: executionWorkspaces.id })
+    .from(executionWorkspaces)
+    .where(
+      and(
+        eq(executionWorkspaces.companyId, input.companyId),
+        sql`lower(${executionWorkspaces.branchName}) = lower(${branch})`,
+        or(isNull(executionWorkspaces.sourceIssueId), ne(executionWorkspaces.sourceIssueId, input.issueId)),
+      ),
+    )
+    .limit(1);
+  if (foreignClaim) return null;
   return branch;
 }
 

@@ -442,10 +442,11 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
   });
 
   interface PriorExecutionWorkspaceRow {
-    owner: "self" | "unrelated";
-    branchName: string;
+    owner: "self" | "unrelated" | "sourceless";
+    branchName: string | null;
     repoUrl?: string;
     status?: string;
+    mode?: string;
   }
 
   async function provisionWithRecordedDeliveryBranch(
@@ -714,10 +715,10 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
         companyId,
         projectId,
         projectWorkspaceId,
-        sourceIssueId: row.owner === "self" ? issueId : unrelatedIssueId,
-        mode: "shared_workspace",
+        sourceIssueId: row.owner === "self" ? issueId : row.owner === "unrelated" ? unrelatedIssueId : null,
+        mode: row.mode ?? "shared_workspace",
         strategyType: "project_primary",
-        name: row.branchName,
+        name: row.branchName ?? "branchless",
         status: row.status ?? "active",
         cwd: tempRoot,
         repoUrl: row.repoUrl ?? opts.repoUrl ?? null,
@@ -1116,6 +1117,60 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       expect(await persistedBranch(result)).toBe(DELIVERY_BRANCH);
       const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727("fm/someone-else")]);
       expect(narrowed).toMatchObject({ outcome: "not-delivered", deliveryBranch: DELIVERY_BRANCH });
+    });
+
+    it("passes over newer branchless rows to the newest own row that records a branch (the reported shape)", async () => {
+      const { result } = await provisionAfterPriorRows([
+        { owner: "self", branchName: null },
+        { owner: "self", branchName: null },
+        { owner: "self", branchName: DELIVERY_BRANCH },
+      ]);
+
+      expect(await persistedBranch(result)).toBe(DELIVERY_BRANCH);
+    });
+
+    it("does not fall back past a refused newest branched row when newer rows are branchless (negative control)", async () => {
+      const { result } = await provisionAfterPriorRows([
+        { owner: "self", branchName: null },
+        { owner: "self", branchName: "fm/project-checkout", mode: "project_primary" },
+        { owner: "self", branchName: DELIVERY_BRANCH },
+      ]);
+
+      expect(await persistedBranch(result)).toBeNull();
+    });
+
+    it("does not carry a branch read from the card's own project_primary-mode row", async () => {
+      const { result, issueId, companyId } = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH, mode: "project_primary" },
+      ]);
+
+      expect(await persistedBranch(result)).toBeNull();
+      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
+      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
+    });
+
+    it.each([
+      ["another card's row", "unrelated" as const, DELIVERY_BRANCH],
+      ["another card's row in a different letter case", "unrelated" as const, DELIVERY_BRANCH.toUpperCase()],
+      ["a sourceless row", "sourceless" as const, DELIVERY_BRANCH],
+    ])("does not carry the card's own branch when %s also records it", async (_label, owner, foreignBranch) => {
+      const { result, issueId, companyId } = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH },
+        { owner, branchName: foreignBranch, status: "archived" },
+      ]);
+
+      expect(await persistedBranch(result)).toBeNull();
+      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
+      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
+    });
+
+    it("still carries the card's own branch when another card records a different branch (negative control)", async () => {
+      const { result } = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH },
+        { owner: "unrelated", branchName: "fm/other-card-work" },
+      ]);
+
+      expect(await persistedBranch(result)).toBe(DELIVERY_BRANCH);
     });
   });
 
