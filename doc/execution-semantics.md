@@ -1119,6 +1119,16 @@ not a transfer or a later wake. Past-due watchdogs retain their ordinary clear
 reason and require no disposition. The activity response contract is published
 in OpenAPI and the MCP `paperclipListIssueActivity` output schema.
 
+The review-approval comment and the review stage decision (including accepting
+a review-escalation confirmation) pass the acting agent run and key to that
+close write. A run that Stop has cancelled, or that has a pending Stop, has lost
+its run-scoped write authority, so a close through either door is refused with
+`403` and code `agent_run_cancelled`. The refusal leaves the issue status, the
+armed monitor, the review stage and its decision history unchanged and writes no
+`issue.monitor_cleared` activity. When the key has a responsible user and neither
+the run nor the issue names one, that user is recorded as the responsible user
+of the cleared-monitor activity.
+
 The task's waiting banner and composer countdown also display automatic retries
 while their run is `scheduled_retry`. Once a retry is `queued` or `running`, its
 retained `scheduledRetryAt` is historical and must not produce a waiting or overdue
