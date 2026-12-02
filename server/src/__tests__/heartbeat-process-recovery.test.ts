@@ -18989,4 +18989,108 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       }
     });
   }, 45_000);
+
+  it("finds the recovery-action run on the source issue when a newer run on another issue exists", async () => {
+    const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "cancelled",
+      retryReason: "issue_continuation_needed",
+      runErrorCode: "issue_continuation_waiting_on_review",
+    });
+    await db.delete(activityLog);
+    await db.delete(heartbeatRunEvents);
+    await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
+    const sourceIssue = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0]!);
+    const sourceState = await collectDispositionRepairSourceState(db, {
+      issue: sourceIssue,
+    });
+    const action = await db
+      .insert(issueRecoveryActions)
+      .values({
+        companyId,
+        sourceIssueId: issueId,
+        kind: "deliberate_wait_without_target",
+        status: "active",
+        ownerType: "agent",
+        ownerAgentId: agentId,
+        previousOwnerAgentId: agentId,
+        returnOwnerAgentId: agentId,
+        cause: "deliberate_wait_without_target",
+        fingerprint: sourceState.fingerprint,
+        evidence: { sourceStateFingerprint: sourceState.fingerprint },
+        nextAction: "Record a durable disposition.",
+        wakePolicy: {
+          type: "bounded_owner_disposition_repair",
+          attempt: 1,
+          maxAttempts: 5,
+        },
+        attemptCount: 1,
+        maxAttempts: 5,
+        timeoutAt: new Date(Date.now() - 60_000),
+      })
+      .returning()
+      .then((rows) => rows[0]!);
+    const repairContext = {
+      recoveryActionId: action.id,
+      retryReason: "issue_disposition_repair",
+      dispositionRepairFingerprint: sourceState.fingerprint,
+      dispositionRepairAttempt: 1,
+    };
+    const sourceRunId = randomUUID();
+    const otherIssueRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: sourceRunId,
+        companyId,
+        agentId,
+        invocationSource: "automation",
+        triggerDetail: "system",
+        status: "cancelled",
+        contextSnapshot: { issueId, taskId: issueId, ...repairContext },
+        createdAt: new Date("2026-03-19T00:00:00.000Z"),
+        finishedAt: new Date("2026-03-19T00:05:00.000Z"),
+      },
+      {
+        // A newer run on a different issue that carries the same
+        // recoveryActionId must not shadow the source-issue run.
+        id: otherIssueRunId,
+        companyId,
+        agentId,
+        invocationSource: "automation",
+        triggerDetail: "system",
+        status: "cancelled",
+        contextSnapshot: { issueId: randomUUID(), ...repairContext },
+        createdAt: new Date("2026-03-19T01:00:00.000Z"),
+        finishedAt: new Date("2026-03-19T01:05:00.000Z"),
+      },
+    ]);
+
+    await recoveryService(db, {
+      enqueueWakeup: vi.fn(async () => null),
+    }).reconcileActiveRecoveryActions();
+
+    const retries = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' = ${action.id}`,
+          sql`${heartbeatRuns.contextSnapshot} ->> 'dispositionRepairAttempt' = '2'`,
+        ),
+      );
+    expect(retries).toHaveLength(1);
+    // Producer pairing: latestRecoveryActionRun relies on every recovery-action
+    // run carrying the action's source issue as its issueId.
+    expect(retries[0]!.contextSnapshot).toMatchObject({
+      issueId,
+      recoveryActionId: action.id,
+      retryOfRunId: sourceRunId,
+    });
+  });
 });
