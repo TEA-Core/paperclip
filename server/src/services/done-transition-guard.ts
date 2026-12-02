@@ -61,7 +61,8 @@ import {
   resolveGitHubTokenCandidatesForRepo,
   type GitHubTokenScope,
 } from "./github-credential.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { isTransactionHandle } from "./db-handle.js";
 import {
   BOARD_LANDING_PROOF_SOURCE,
   loadAttachedBoardLandingProof,
@@ -1407,6 +1408,7 @@ async function writeAuditLog(
   },
   action: string,
   details: Record<string, unknown>,
+  postCommitPublications?: ActivityPublication[],
 ) {
   const isLadderRefusal = action === "issue.done_transition_ladder_refused";
   try {
@@ -1437,7 +1439,8 @@ async function writeAuditLog(
       issue.doneTransitionAuditProvenance.closeRowAudits.push(audit);
       return;
     }
-    await logActivity(db, audit);
+    if (postCommitPublications) await logActivity(db, audit, postCommitPublications);
+    else await logActivity(db, audit);
   } catch (err) {
     logger.warn({ err, issueId: issue.id, action }, "failed to write done-transition audit log");
   }
@@ -1462,12 +1465,21 @@ async function writeAuditLog(
  *
  * Only the audit row is bounded. The caller computes the refusal verdict
  * before this runs and returns it unchanged; nothing on the close path reads
- * these rows. A failed count read records the refusal row, as before the cap.
- * Two concurrent refusals can both read the same count, so the bound is
- * approximate under concurrency, never below the pre-cap behaviour.
+ * these rows. The count, the decision and the insert run in ONE transaction
+ * that first takes a transaction-scoped advisory lock on the cap signature, so
+ * concurrent refusals for the same signature (the reaper tick plus a route
+ * evaluation, or overlapping ticks) are serialized and the next one sees the
+ * previous one's committed row: the bound is exact, not approximate. The
+ * transaction also carries a server-side statement timeout
+ * (REPEAT_CAP_STATEMENT_TIMEOUT_MS) covering the lock wait, the count and the
+ * insert, so a stalled activity_log read cannot hold the refusal verdict or the
+ * reaper tick. A failed or timed-out cap transaction records the refusal row,
+ * as before the cap, never below the pre-cap behaviour.
  */
 export const LADDER_REFUSAL_REPEAT_LIMIT = 3;
 export const LADDER_REFUSAL_REPEAT_WINDOW_SECONDS = 60 * 60;
+/** Server-side statement timeout of the cap's lock + count + insert transaction. */
+export const REPEAT_CAP_STATEMENT_TIMEOUT_MS = 2_000;
 const LADDER_REFUSED_ACTION = "issue.done_transition_ladder_refused";
 const LADDER_REFUSAL_REPEATED_ACTION = "issue.done_transition_ladder_refusal_repeated";
 
@@ -1551,45 +1563,71 @@ async function writeRepeatCappedAuditLog(
   },
 ): Promise<boolean> {
   const { action, repeatedAction, signatureKey, signature, details } = cap;
-  let priorRefusals = 0;
-  let priorEscalations = 0;
+  const publications: ActivityPublication[] = [];
+  const lockKey = `repeat-cap:${issue.companyId}:${issue.id}:${action}:${signature}`;
+  let capped: boolean;
   try {
-    const [counts] = await db
-      .select({
-        refused: sql<number>`count(*) filter (where ${activityLog.action} = ${action})`,
-        escalated: sql<number>`count(*) filter (where ${activityLog.action} = ${repeatedAction})`,
-      })
-      .from(activityLog)
-      .where(
-        and(
-          eq(activityLog.companyId, issue.companyId),
-          eq(activityLog.entityType, "issue"),
-          eq(activityLog.entityId, issue.id),
-          inArray(activityLog.action, [action, repeatedAction]),
-          sql`${activityLog.details} ->> ${signatureKey}::text = ${signature}`,
-          sql`${activityLog.createdAt} > now() - make_interval(secs => ${LADDER_REFUSAL_REPEAT_WINDOW_SECONDS})`,
-        ),
+    capped = await db.transaction(async (tx) => {
+      const scoped = tx as unknown as Db;
+      // A caller already inside a transaction gets a savepoint here, and a
+      // SET LOCAL made inside it outlives the savepoint: hand the caller's
+      // own timeout back before returning.
+      let previousTimeout: string | null = null;
+      if (isTransactionHandle(db)) {
+        const rows = await scoped.execute(sql`select current_setting('statement_timeout') as statement_timeout`);
+        const first = Array.isArray(rows) ? (rows[0] as Record<string, unknown> | undefined) : undefined;
+        previousTimeout = typeof first?.statement_timeout === "string" ? first.statement_timeout : null;
+      }
+      await scoped.execute(
+        sql`select set_config('statement_timeout', ${String(REPEAT_CAP_STATEMENT_TIMEOUT_MS)}, true)`,
       );
-    const refused = Number(counts?.refused);
-    const escalated = Number(counts?.escalated);
-    if (Number.isFinite(refused)) priorRefusals = refused;
-    if (Number.isFinite(escalated)) priorEscalations = escalated;
+      await scoped.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+      let priorRefusals = 0;
+      let priorEscalations = 0;
+      const [counts] = await scoped
+        .select({
+          refused: sql<number>`count(*) filter (where ${activityLog.action} = ${action})`,
+          escalated: sql<number>`count(*) filter (where ${activityLog.action} = ${repeatedAction})`,
+        })
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.companyId, issue.companyId),
+            eq(activityLog.entityType, "issue"),
+            eq(activityLog.entityId, issue.id),
+            inArray(activityLog.action, [action, repeatedAction]),
+            sql`${activityLog.details} ->> ${signatureKey}::text = ${signature}`,
+            sql`${activityLog.createdAt} > now() - make_interval(secs => ${LADDER_REFUSAL_REPEAT_WINDOW_SECONDS})`,
+          ),
+        );
+      const refused = Number(counts?.refused);
+      const escalated = Number(counts?.escalated);
+      if (Number.isFinite(refused)) priorRefusals = refused;
+      if (Number.isFinite(escalated)) priorEscalations = escalated;
+      let wasCapped = true;
+      if (priorRefusals < LADDER_REFUSAL_REPEAT_LIMIT) {
+        await writeAuditLog(scoped, issue, action, details, publications);
+        wasCapped = false;
+      } else if (priorEscalations === 0) {
+        await writeAuditLog(scoped, issue, repeatedAction, {
+          ...details,
+          refusalCount: priorRefusals + 1,
+          repeatLimit: LADDER_REFUSAL_REPEAT_LIMIT,
+          windowSeconds: LADDER_REFUSAL_REPEAT_WINDOW_SECONDS,
+        }, publications);
+      }
+      if (previousTimeout !== null) {
+        await scoped.execute(sql`select set_config('statement_timeout', ${previousTimeout}, true)`);
+      }
+      return wasCapped;
+    });
   } catch (err) {
     logger.warn({ err, issueId: issue.id, action }, "failed to count prior repeats; recording the row");
-  }
-  if (priorRefusals < LADDER_REFUSAL_REPEAT_LIMIT) {
     await writeAuditLog(db, issue, action, details);
     return false;
   }
-  if (priorEscalations === 0) {
-    await writeAuditLog(db, issue, repeatedAction, {
-      ...details,
-      refusalCount: priorRefusals + 1,
-      repeatLimit: LADDER_REFUSAL_REPEAT_LIMIT,
-      windowSeconds: LADDER_REFUSAL_REPEAT_WINDOW_SECONDS,
-    });
-  }
-  return true;
+  for (const publication of publications) publishActivity(publication);
+  return capped;
 }
 
 async function writeLadderRefusalAuditLog(

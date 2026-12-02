@@ -10,7 +10,12 @@ import {
   reapStrandedSummaryGenerationIssues,
   SUMMARIZER_AGENT_ID,
 } from "./execution-control-reconciliation.js";
-import { evaluateDoneTransitionGuard, evaluateDoneTransitionGuardForBackstopClose } from "./done-transition-guard.js";
+import {
+  evaluateDoneTransitionGuard,
+  evaluateDoneTransitionGuardForBackstopClose,
+  LADDER_REFUSAL_REPEAT_LIMIT,
+  REPEAT_CAP_STATEMENT_TIMEOUT_MS,
+} from "./done-transition-guard.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -506,4 +511,47 @@ describeEmbeddedPostgres("SUP-24136 repeated identical review-ladder refusals", 
     });
     expect(await rows(second.issueId, REPEATED)).toHaveLength(0);
   });
+
+  it("bounds concurrent identical refusals at the cap: the limit rows plus one escalation, never more", async () => {
+    const { issueId } = await seedLadderCard();
+    const issue = await readIssue(issueId);
+    const verdicts = await Promise.all(
+      Array.from({ length: 12 }, () => evaluateDoneTransitionGuard(db, issue, null)),
+    );
+
+    expect(verdicts.every((verdict) => verdict.allowed === false)).toBe(true);
+    expect(await rows(issueId, REFUSED)).toHaveLength(LADDER_REFUSAL_REPEAT_LIMIT);
+    expect(await rows(issueId, REPEATED)).toHaveLength(1);
+  });
+
+  it("does not let a stalled cap bookkeeping hold the refusal verdict: the statement timeout fires and the row is recorded", async () => {
+    const { issueId, stageId } = await seedLadderCard();
+    const issue = await readIssue(issueId);
+    // Hold the cap's advisory lock from another session so the cap
+    // transaction stalls exactly where a slow activity_log read would.
+    const lockKey = `repeat-cap:${companyId}:${issueId}:${REFUSED}:review_ladder_unsatisfied:${stageId}`;
+    let signalLocked!: () => void;
+    const locked = new Promise<void>((resolve) => { signalLocked = resolve; });
+    let releaseLock!: () => void;
+    const released = new Promise<void>((resolve) => { releaseLock = resolve; });
+    const holding = db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+      signalLocked();
+      await released;
+    });
+    await locked;
+    try {
+      const startedAt = Date.now();
+      const verdict = await evaluateDoneTransitionGuard(db, issue, null);
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(verdict.allowed).toBe(false);
+      expect(elapsedMs).toBeGreaterThanOrEqual(REPEAT_CAP_STATEMENT_TIMEOUT_MS - 250);
+      expect(elapsedMs).toBeLessThan(REPEAT_CAP_STATEMENT_TIMEOUT_MS + 5_000);
+      expect(await rows(issueId, REFUSED)).toHaveLength(1);
+    } finally {
+      releaseLock();
+      await holding;
+    }
+  }, 30_000);
 });
