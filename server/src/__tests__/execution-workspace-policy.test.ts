@@ -7,6 +7,7 @@ import {
   applyDefaultIsolatedExecutionWorkspacePolicy,
   buildExecutionWorkspaceAdapterConfig,
   defaultIssueExecutionWorkspaceSettingsForProject,
+  defaultRecordOnlyIssueExecutionWorkspaceSettings,
   gateProjectExecutionWorkspacePolicy,
   isUnrunnableWorktreeCombo,
   issueExecutionWorkspaceModeForPersistedWorkspace,
@@ -38,6 +39,42 @@ describe("execution workspace policy helpers", () => {
       }),
     ).toEqual({ mode: "shared_workspace" });
     expect(defaultIssueExecutionWorkspaceSettingsForProject(null)).toBeNull();
+  });
+
+  describe("record_only create default (SUP-26008)", () => {
+    const sharedPolicy = { enabled: true, defaultMode: "shared_workspace", allowIssueOverride: true } as const;
+    const gitRepo = { sourceType: "git_repo", repoUrl: "https://github.com/acme/app" };
+
+    it("gives a record_only card in a shared Git project its own isolated git worktree", () => {
+      for (const projectWorkspace of [gitRepo, { sourceType: "local_path", repoUrl: "https://github.com/acme/app" }]) {
+        expect(defaultRecordOnlyIssueExecutionWorkspaceSettings({
+          deliveryRequirement: "record_only",
+          projectPolicy: { ...sharedPolicy, workspaceStrategy: { type: "git_worktree", provisionCommand: "pnpm i" } },
+          projectWorkspace,
+        })).toEqual({ mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree" } });
+      }
+    });
+
+    it.each([
+      ["a repository_delivery card", { deliveryRequirement: "repository_delivery" }],
+      ["a card without a delivery requirement", { deliveryRequirement: undefined }],
+      ["a project without a policy", { projectPolicy: null }],
+      ["a disabled project policy", { projectPolicy: { ...sharedPolicy, enabled: false } }],
+      ["a project that forbids issue overrides", { projectPolicy: { ...sharedPolicy, allowIssueOverride: false } }],
+      ["a project that already defaults to isolation", { projectPolicy: { ...sharedPolicy, defaultMode: "isolated_workspace" } }],
+      ["a non-worktree project strategy", { projectPolicy: { ...sharedPolicy, workspaceStrategy: { type: "cloud_sandbox" } } }],
+      ["no project workspace", { projectWorkspace: null }],
+      ["a plain local path", { projectWorkspace: { sourceType: "local_path", repoUrl: null } }],
+      ["a non-Git path", { projectWorkspace: { sourceType: "non_git_path", repoUrl: "https://github.com/acme/app" } }],
+      ["a remote-managed workspace", { projectWorkspace: { sourceType: "remote_managed", repoUrl: "https://github.com/acme/app" } }],
+    ] as const)("keeps the project default for %s", (_label, overrides) => {
+      expect(defaultRecordOnlyIssueExecutionWorkspaceSettings({
+        deliveryRequirement: "record_only",
+        projectPolicy: sharedPolicy,
+        projectWorkspace: gitRepo,
+        ...overrides,
+      })).toBeNull();
+    });
   });
 
   it("prefers explicit issue mode over project policy and legacy overrides", () => {
