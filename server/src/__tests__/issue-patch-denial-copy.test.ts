@@ -283,7 +283,7 @@ function agentActor(agentId: string, responsibleUserId?: string) {
   };
 }
 
-describe.sequential("issue PATCH authz denial copy", () => {
+describe("issue PATCH authz denial copy", () => {
   // Warm the route module cache outside the measured tests (see
   // issue-comment-reopen-routes.test.ts for the rationale).
   beforeAll(async () => {
@@ -310,10 +310,12 @@ describe.sequential("issue PATCH authz denial copy", () => {
   it("answers a grantless PATCH with the issue-write denial copy instead of a bare 403 string", async () => {
     const outsiderAgentId = "33333333-3333-4333-8333-333333333333";
     mockIssueService.getById.mockResolvedValue(makeIssue("todo"));
+    // Upstream private-task checks gate issue:read first; this outsider can read
+    // the open issue and is refused only the write.
     mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
-      allowed: false,
+      allowed: input.action === "issue:read",
       action: input.action,
-      reason: "deny_missing_grant",
+      reason: input.action === "issue:read" ? "allow_company_member" : "deny_missing_grant",
       explanation: "Missing issue write grant.",
     }));
 
@@ -346,9 +348,9 @@ describe.sequential("issue PATCH authz denial copy", () => {
     const outsiderAgentId = "33333333-3333-4333-8333-333333333333";
     mockIssueService.getById.mockResolvedValue(makeIssue("todo"));
     mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
-      allowed: false,
+      allowed: input.action === "issue:read",
       action: input.action,
-      reason: "deny_low_trust_boundary",
+      reason: input.action === "issue:read" ? "allow_company_member" : "deny_low_trust_boundary",
       explanation: "Actor-class boundary.",
     }));
 
@@ -390,7 +392,7 @@ describe.sequential("issue PATCH authz denial copy", () => {
         input.scope.assigneeAgentId === assigneeAgentId &&
         input.scope.createdByAgentId === creatorAgentId;
       return {
-        allowed: contextMatches,
+        allowed: contextMatches || input.action === "issue:read",
         action: input.action,
         reason: contextMatches ? "allow_self" : "deny_missing_grant",
         explanation: contextMatches
@@ -454,7 +456,7 @@ describe.sequential("issue PATCH authz denial copy", () => {
         input.scope.assigneeAgentId === creatorAssigneeId &&
         input.scope.createdByAgentId === creatorAssigneeId;
       return {
-        allowed: contextMatches,
+        allowed: contextMatches || input.action === "issue:read",
         action: input.action,
         reason: contextMatches ? "allow_self" : "deny_missing_grant",
         explanation: contextMatches

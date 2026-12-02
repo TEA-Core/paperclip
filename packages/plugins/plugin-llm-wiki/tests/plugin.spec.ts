@@ -568,6 +568,8 @@ function paperclipIssue(overrides: Partial<Issue> = {}): Issue {
     projectWorkspaceId: null,
     goalId: null,
     parentId: null,
+    visibility: "open",
+    privacyRootIssueId: null,
     title: "Design event ingestion controls",
     description: "Decide which Paperclip issues, comments, and documents can be ingested into the wiki.",
     status: "todo",
@@ -2845,6 +2847,53 @@ Duplicate headings receive stable suffixes.
     ]));
   });
 
+  it("auto-applies a generated patch that shrinks a large existing page without tripping the agent-tool shrink guard", async () => {
+    const harness = createTestHarness({ manifest });
+    const project = existingProject();
+    const issue = paperclipIssue({
+      id: "77777777-7777-4777-8777-777777777793",
+      identifier: "PAP-4102",
+      title: "Implement project page writer",
+      description: "Implementation completed enough to publish the generated project page.",
+      status: "done",
+      projectId: project.id,
+      updatedAt: new Date("2026-05-04T10:00:00Z"),
+    });
+    const standupPath = "wiki/projects/existing-wiki-project/standup.md";
+    const bigExisting = `# Standup\n\n${"Stale generated standup content. ".repeat(400)}\n`;
+    expect(Buffer.byteLength(bigExisting)).toBeGreaterThanOrEqual(4096);
+    const files = new Map<string, string>([
+      ["wiki/index.md", DEFAULT_INDEX],
+      ["wiki/log.md", DEFAULT_LOG],
+      [standupPath, bigExisting],
+    ]);
+    harness.seed({ projects: [project], issues: [issue] });
+    harness.ctx.localFolders.readText = async (_companyId, _folderKey, relativePath) => {
+      const contents = files.get(relativePath);
+      if (contents == null) throw new Error(`missing ${relativePath}`);
+      return contents;
+    };
+    harness.ctx.localFolders.writeTextAtomic = async (_companyId, _folderKey, relativePath, contents) => {
+      files.set(relativePath, contents);
+      return harness.ctx.localFolders.status(COMPANY_ID, "wiki-root");
+    };
+
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.performAction<{ status: string; appliedPages: string[] }>("distill-paperclip-project-page", {
+      companyId: COMPANY_ID,
+      projectId: project.id,
+      autoApply: true,
+      maxCharacters: 20000,
+      includeSupportingPages: false,
+    });
+
+    expect(result.status).toBe("applied");
+    expect(result.appliedPages).toContain(standupPath);
+    expect(Buffer.byteLength(files.get(standupPath) ?? "")).toBeLessThan(Buffer.byteLength(bigExisting) / 2);
+    expect(files.get(standupPath)).toContain("## Executive Readout");
+    expect(files.get("wiki/log.md")).toContain("paperclip-distill | proposed");
+  });
+
   it("refuses auto-apply Paperclip project page patches in authenticated/public deployments", async () => {
     process.env.PAPERCLIP_DEPLOYMENT_MODE = "authenticated";
     process.env.PAPERCLIP_DEPLOYMENT_EXPOSURE = "public";
@@ -3530,14 +3579,14 @@ Duplicate headings receive stable suffixes.
       wikiId: "default",
       path: "wiki/concepts/shared.md",
       contents: "# Default Shared\n",
-    });
+    }, { actor: { type: "user", userId: "board-user-1" } });
     await harness.performAction("write-page", {
       companyId: COMPANY_ID,
       wikiId: "default",
       spaceSlug: created.space.slug,
       path: "wiki/concepts/shared.md",
       contents: "# Space Shared\n",
-    });
+    }, { actor: { type: "user", userId: "board-user-1" } });
     await harness.performAction("capture-source", {
       companyId: COMPANY_ID,
       wikiId: "default",
@@ -3908,6 +3957,385 @@ Duplicate headings receive stable suffixes.
     expect(files.get(path)).toBe(original);
   });
 
+  describe("wiki_write_page destructive-shrink guard", () => {
+    const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+    const logEntry = (index: number) =>
+      `## [2026-01-01] ingest | entry ${index}\n${"- detail line that pads the entry out to a realistic size.\n".repeat(60)}`;
+    const buildLog = (entryCount: number) =>
+      `# Log\n\nAppend-only chronological record of wiki operations.\n\n${Array.from({ length: entryCount }, (_, i) => logEntry(i)).join("\n")}`;
+
+    async function setupFiles(initial: Record<string, string>) {
+      const harness = createTestHarness({ manifest });
+      const files = new Map<string, string>(Object.entries(initial));
+      const writes: Array<{ path: string; contents: string }> = [];
+      harness.ctx.localFolders.readText = async (_companyId, _folderKey, relativePath) => {
+        const value = files.get(relativePath);
+        if (value == null) throw new Error("missing");
+        return value;
+      };
+      harness.ctx.localFolders.writeTextAtomic = async (_companyId, _folderKey, relativePath, contents) => {
+        writes.push({ path: relativePath, contents });
+        files.set(relativePath, contents);
+        return harness.ctx.localFolders.status(COMPANY_ID, "wiki-root");
+      };
+      await plugin.definition.setup(harness.ctx);
+      return { harness, files, writes };
+    }
+
+    it("refuses the incident shape: a ~1.3 MB log with 382 entries replaced by one entry", async () => {
+      const original = buildLog(382);
+      expect(Buffer.byteLength(original)).toBeGreaterThan(1_000_000);
+      const { harness, files, writes } = await setupFiles({ "wiki/log.md": original });
+
+      // The CAS hash is correct, exactly as in the incident.
+      const rejection = harness.executeTool("wiki_write_page", {
+        companyId: COMPANY_ID,
+        wikiId: "default",
+        path: "wiki/log.md",
+        contents: logEntry(999),
+        expectedHash: sha256(original),
+      });
+      await expect(rejection).rejects.toThrow("Refusing to shrink wiki/log.md");
+      await expect(rejection).rejects.toThrow(/-\d+ bytes/);
+      await expect(rejection).rejects.toThrow("382 to 1");
+      await expect(rejection).rejects.toThrow("allowShrink");
+      expect(writes).toHaveLength(0);
+      expect(files.get("wiki/log.md")).toBe(original);
+      expect(harness.dbExecutes.some((execute) => execute.sql.includes("wiki_page_revisions"))).toBe(false);
+    });
+
+    it("refuses a log write that drops entries even when the byte size barely changes", async () => {
+      const original = buildLog(10);
+      const { harness, files } = await setupFiles({ "wiki/log.md": original });
+      // Drop one entry, replace it with a same-sized filler block.
+      const dropped = original.replace(logEntry(3), `${"x".repeat(logEntry(3).length - 1)}\n`);
+      await expect(
+        harness.executeTool("wiki_write_page", {
+          companyId: COMPANY_ID,
+          wikiId: "default",
+          path: "wiki/log.md",
+          contents: dropped,
+        }),
+      ).rejects.toThrow("10 to 9");
+      expect(files.get("wiki/log.md")).toBe(original);
+    });
+
+    it("refuses a non-log page shrunk below half its size", async () => {
+      const path = "wiki/concepts/big-page.md";
+      const original = `# Big page\n\n${"A paragraph of real content. ".repeat(400)}\n`;
+      const { harness, files } = await setupFiles({ [path]: original });
+      await expect(
+        harness.executeTool("wiki_write_page", {
+          companyId: COMPANY_ID,
+          wikiId: "default",
+          path,
+          contents: "# Big page\n\nstub\n",
+        }),
+      ).rejects.toThrow(`Refusing to shrink ${path}`);
+      expect(files.get(path)).toBe(original);
+    });
+
+    it("allows the same shrink with allowShrink: true and records the override on the revision", async () => {
+      const original = buildLog(382);
+      const { harness, files } = await setupFiles({ "wiki/log.md": original });
+      const replacement = logEntry(999);
+      await expect(
+        harness.executeTool("wiki_write_page", {
+          companyId: COMPANY_ID,
+          wikiId: "default",
+          path: "wiki/log.md",
+          contents: replacement,
+          expectedHash: sha256(original),
+          allowShrink: true,
+        }),
+      ).resolves.toBeTruthy();
+      expect(files.get("wiki/log.md")).toBe(replacement.trimEnd());
+
+      const revisionInsert = harness.dbExecutes.find((execute) => execute.sql.includes("wiki_page_revisions"));
+      const metadataParam = revisionInsert?.params?.find(
+        (param): param is string => typeof param === "string" && param.includes("shrinkOverride"),
+      );
+      expect(metadataParam).toBeTruthy();
+      expect(JSON.parse(metadataParam as string)).toEqual({
+        shrinkOverride: {
+          allowShrink: true,
+          previousBytes: Buffer.byteLength(original),
+          newBytes: Buffer.byteLength(replacement.trimEnd()),
+          previousEntries: 382,
+          newEntries: 1,
+          windowBaselineBytes: Buffer.byteLength(original),
+        },
+        writer: "agent_tool",
+        previousContentBytes: Buffer.byteLength(original),
+        contentBytes: Buffer.byteLength(replacement.trimEnd()),
+      });
+    });
+
+    it("measures the shrink in UTF-8 bytes, not string length", async () => {
+      const path = "wiki/concepts/multibyte.md";
+      // 2000 chars = 6000 bytes. A .length measure sees 2000 (< the 4096 minimum) and would never refuse.
+      const original = "€".repeat(2000);
+      const { harness, files } = await setupFiles({ [path]: original });
+      // 1200 chars = 3600 bytes = 60% retained: allowed.
+      await expect(
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "€".repeat(1200) }),
+      ).resolves.toBeTruthy();
+      // 966 chars = 2898 bytes < 50% of 6000 bytes.
+      const second = await setupFiles({ [path]: original });
+      await expect(
+        second.harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "€".repeat(966) }),
+      ).rejects.toThrow("6000 to 2898 bytes");
+      expect(second.files.get(path)).toBe(original);
+      expect(files.get(path)).toBe("€".repeat(1200));
+    });
+
+    it("pins the exact-half boundary: exactly 50% is allowed, one byte less is refused", async () => {
+      const path = "wiki/concepts/boundary.md";
+      const original = "a".repeat(8192);
+      const atHalf = await setupFiles({ [path]: original });
+      await expect(
+        atHalf.harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(4096) }),
+      ).resolves.toBeTruthy();
+      const belowHalf = await setupFiles({ [path]: original });
+      await expect(
+        belowHalf.harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(4095) }),
+      ).rejects.toThrow(`Refusing to shrink ${path}`);
+    });
+
+    async function setupWindowedFiles(path: string, original: string) {
+      const setup = await setupFiles({ [path]: original });
+      const { harness } = setup;
+      // Emulate the persisted revision rows (newest first) and the guard's window aggregate over them. The original
+      // page was last written before the window opened, so no in-window revision records its size as contentBytes.
+      const revisions: Array<Record<string, unknown>> = [];
+      const originalExecute = harness.ctx.db.execute.bind(harness.ctx.db);
+      harness.ctx.db.execute = async (sql: string, params?: unknown[]) => {
+        if (sql.includes("INSERT INTO") && sql.includes("wiki_page_revisions")) {
+          revisions.unshift(JSON.parse(params![8] as string));
+        }
+        return originalExecute(sql, params);
+      };
+      harness.ctx.db.query = async <T = Record<string, unknown>>(sql: string) => {
+        if (!sql.includes("wiki_page_revisions")) return [] as T[];
+        let baseline = 0;
+        for (const metadata of revisions) {
+          baseline = Math.max(baseline, metadata.contentBytes as number);
+          if (metadata.shrinkOverride || metadata.writer === "board_ui") break;
+          baseline = Math.max(baseline, (metadata.previousContentBytes as number | undefined) ?? 0);
+        }
+        return [{ baseline_bytes: String(baseline) }] as T[];
+      };
+      return { ...setup, revisions };
+    }
+
+    it("refuses sequential shrinks that are each under the per-write limit, until allowShrink resets the window", async () => {
+      const path = "wiki/concepts/sequential.md";
+      const { harness, files } = await setupWindowedFiles(path, "a".repeat(20_000));
+      const write = (contents: string, allowShrink?: boolean) =>
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents, allowShrink });
+
+      await write("a".repeat(12_000)); // -40%: allowed
+      await expect(write("a".repeat(7200))).rejects.toThrow(/24h/); // -40% again: 36% of the original
+      expect(files.get(path)).toBe("a".repeat(12_000));
+      await expect(write("a".repeat(7200), true)).resolves.toBeTruthy();
+      // The deliberate override resets the baseline: 4000 is 55% of 7200 (but 20% of 20000).
+      await expect(write("a".repeat(4000))).resolves.toBeTruthy();
+    });
+
+    it("refuses stepwise agent shrinks down to 35% without the override, even across an automated plugin write", async () => {
+      const path = "wiki/concepts/stepwise.md";
+      const { harness, files, revisions } = await setupWindowedFiles(path, "a".repeat(20_000));
+      const write = (contents: string, allowShrink?: boolean) =>
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents, allowShrink });
+
+      await write("a".repeat(13_000)); // 65% of the original: allowed
+      // An automated plugin_internal write (e.g. a distillation append) does not reset the window.
+      files.set(path, "a".repeat(13_100));
+      revisions.unshift({ contentBytes: 13_100, writer: "plugin_internal" });
+      // 7000 is 53% of the current page but 35% of the 20000-byte page from earlier in the window.
+      await expect(write("a".repeat(7000))).rejects.toThrow(/20000 bytes within the last 24h/);
+      expect(files.get(path)).toBe("a".repeat(13_100));
+      await expect(write("a".repeat(7000), true)).resolves.toBeTruthy();
+      expect(files.get(path)).toBe("a".repeat(7000));
+    });
+
+    it("never refuses a growing write, and a deliberate non-agent shrink resets the window", async () => {
+      const path = "wiki/concepts/board-trimmed.md";
+      const { harness, files } = await setupWindowedFiles(path, "a".repeat(20_000));
+      const agentWrite = (contents: string) =>
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents });
+
+      // An agent shrink to 12000 is within the per-write limit; growing from there is never a shrink.
+      await agentWrite("a".repeat(12_000));
+      await expect(agentWrite("a".repeat(9000).concat("b".repeat(3100)))).resolves.toBeTruthy();
+      expect(files.get(path)).toHaveLength(12_100);
+
+      // A board user deliberately trims the page; the agent then grows and lightly edits it.
+      await harness.performAction("write-page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(6000) }, { actor: { type: "user", userId: "board-user-1" } });
+      await expect(agentWrite("a".repeat(6100))).resolves.toBeTruthy();
+      await expect(agentWrite("a".repeat(5900))).resolves.toBeTruthy();
+      expect(files.get(path)).toBe("a".repeat(5900));
+    });
+
+    it("derives the board-edit reset from the authenticated actor, not from a caller-supplied writer field", async () => {
+      const path = "wiki/concepts/spoofed-writer.md";
+      const { harness, files } = await setupWindowedFiles(path, "a".repeat(20_000));
+      const agentWrite = (contents: string, actorType: "agent" | "system") =>
+        harness.performAction(
+          "write-page",
+          { companyId: COMPANY_ID, wikiId: "default", path, contents, writer: "board_ui", allowShrink: true },
+          { actor: { type: actorType, agentId: actorType === "agent" ? "agent-1" : null } },
+        );
+
+      // An agent claiming board_ui and allowShrink is an agent write: the per-write limit applies.
+      await expect(agentWrite("a".repeat(6000), "agent")).rejects.toThrow("Refusing to shrink");
+      expect(files.get(path)).toBe("a".repeat(20_000));
+
+      // And it does not reset the window: the second 40% shrink is measured against the original page.
+      await agentWrite("a".repeat(12_000), "agent");
+      await expect(agentWrite("a".repeat(7200), "agent")).rejects.toThrow(/24h/);
+      await expect(agentWrite("a".repeat(7200), "system")).rejects.toThrow(/24h/);
+      expect(files.get(path)).toBe("a".repeat(12_000));
+
+      // A real board user session does reset it.
+      await harness.performAction(
+        "write-page",
+        { companyId: COMPANY_ID, wikiId: "default", path, contents: "a".repeat(7200) },
+        { actor: { type: "user", userId: "board-user-1" } },
+      );
+      await expect(agentWrite("a".repeat(4000), "agent")).resolves.toBeTruthy();
+    });
+
+    it("resets the window on any explicit allowShrink write, including one the guard would have passed", async () => {
+      const path = "wiki/concepts/override-reset.md";
+      const { harness, files } = await setupWindowedFiles(path, "a".repeat(20_000));
+      const write = (contents: string, allowShrink?: boolean) =>
+        harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents, allowShrink });
+
+      await write("a".repeat(12_000));
+      await write("a".repeat(12_100), true); // not a destructive shrink, but an explicit override
+      // 7000 is 58% of 12100; without the reset it would be 35% of the 20000-byte baseline and refused.
+      await expect(write("a".repeat(7000))).resolves.toBeTruthy();
+      expect(files.get(path)).toBe("a".repeat(7000));
+    });
+
+    it("lets only one of two concurrent writers holding the same expectedHash write", async () => {
+      const path = "wiki/concepts/contended.md";
+      const original = "# Contended\n\nOriginal body.\n";
+      const { harness, files } = await setupFiles({ [path]: original });
+      const readText = harness.ctx.localFolders.readText.bind(harness.ctx.localFolders);
+      harness.ctx.localFolders.readText = async (...args) => {
+        const value = await readText(...args);
+        await new Promise((resolve) => setTimeout(resolve, 5)); // both writers read the old page before either writes
+        return value;
+      };
+      const write = (contents: string) =>
+        harness.executeTool("wiki_write_page", {
+          companyId: COMPANY_ID,
+          wikiId: "default",
+          path,
+          contents,
+          expectedHash: sha256(original),
+        });
+
+      const results = await Promise.allSettled([write("# Contended\n\nWriter A.\n"), write("# Contended\n\nWriter B.\n")]);
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      const loser = results.find((result) => result.status === "rejected") as PromiseRejectedResult;
+      expect(String(loser.reason)).toContain("expected hash");
+      expect(files.get(path)).toMatch(/Writer [AB]\./);
+    });
+
+    it("does not treat a non-boolean allowShrink as an opt-in", async () => {
+      const original = buildLog(20);
+      const { harness, files } = await setupFiles({ "wiki/log.md": original });
+      await expect(
+        harness.executeTool("wiki_write_page", {
+          companyId: COMPANY_ID,
+          wikiId: "default",
+          path: "wiki/log.md",
+          contents: logEntry(1),
+          allowShrink: "true",
+        }),
+      ).rejects.toThrow("Refusing to shrink wiki/log.md");
+      expect(files.get("wiki/log.md")).toBe(original);
+    });
+
+    it("passes a normal log append, a small edit, and a first write unchanged, with empty revision metadata", async () => {
+      const log = buildLog(50);
+      const pagePath = "wiki/concepts/edited.md";
+      const page = `# Edited\n\n${"Stable body text. ".repeat(300)}\n`;
+      const { harness, files } = await setupFiles({ "wiki/log.md": log, [pagePath]: page });
+
+      const appended = `${log}\n${logEntry(50)}`;
+      await harness.executeTool("wiki_write_page", {
+        companyId: COMPANY_ID,
+        wikiId: "default",
+        path: "wiki/log.md",
+        contents: appended,
+        expectedHash: sha256(log),
+      });
+      expect(files.get("wiki/log.md")).toBe(appended.trimEnd());
+
+      // A ~10% trim is a small edit.
+      const edited = page.slice(0, Math.floor(page.length * 0.9));
+      await harness.executeTool("wiki_write_page", {
+        companyId: COMPANY_ID,
+        wikiId: "default",
+        path: pagePath,
+        contents: edited,
+        expectedHash: sha256(page),
+      });
+      expect(files.get(pagePath)).toBe(edited.trimEnd());
+
+      // A first write to a new page has nothing to shrink.
+      await harness.executeTool("wiki_write_page", {
+        companyId: COMPANY_ID,
+        wikiId: "default",
+        path: "wiki/concepts/brand-new.md",
+        contents: "# Brand new\n",
+        create: true,
+      });
+      expect(files.get("wiki/concepts/brand-new.md")).toBe("# Brand new");
+
+      const revisionInserts = harness.dbExecutes.filter((execute) => execute.sql.includes("wiki_page_revisions"));
+      expect(revisionInserts).toHaveLength(3);
+      for (const insert of revisionInserts) {
+        expect(insert.params?.some((param) => typeof param === "string" && param.includes("shrinkOverride"))).toBe(false);
+      }
+    });
+
+    it("lets a small page be rewritten freely (below the guard's minimum size)", async () => {
+      const path = "wiki/concepts/tiny.md";
+      const { harness, files } = await setupFiles({ [path]: "# Tiny\n\nA short page of text.\n" });
+      await harness.executeTool("wiki_write_page", { companyId: COMPANY_ID, wikiId: "default", path, contents: "# T\n" });
+      expect(files.get(path)).toBe("# T");
+    });
+
+    it("still runs the redaction-placeholder and expectedHash guards before the shrink guard", async () => {
+      const original = buildLog(20);
+      const { harness, files } = await setupFiles({ "wiki/log.md": original });
+      await expect(
+        harness.executeTool("wiki_write_page", {
+          companyId: COMPANY_ID,
+          wikiId: "default",
+          path: "wiki/log.md",
+          contents: "***REDACTED***",
+          expectedHash: sha256(original),
+        }),
+      ).rejects.toThrow("contents carries redaction placeholder(s) absent from the current page");
+      await expect(
+        harness.executeTool("wiki_write_page", {
+          companyId: COMPANY_ID,
+          wikiId: "default",
+          path: "wiki/log.md",
+          contents: logEntry(1),
+          expectedHash: "stale",
+        }),
+      ).rejects.toThrow("expected hash stale");
+      expect(files.get("wiki/log.md")).toBe(original);
+    });
+  });
+
   it("accepts keeping placeholder lines verbatim while editing unrelated lines", async () => {
     const harness = createTestHarness({ manifest });
     const original = "# Access notes\n\napi_key: ***REDACTED***\n\nThe service is reached via the internal mesh gateway.\n";
@@ -3936,6 +4364,35 @@ Duplicate headings receive stable suffixes.
       }),
     ).resolves.toBeTruthy();
     expect(files.get(path)).toBe(edited.trimEnd());
+  });
+
+  it("reports a missing source or page as a not-found tool result instead of throwing", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.ctx.localFolders.readText = async (_companyId, _folderKey, relativePath) => {
+      throw Object.assign(new Error(`Local folder file not found: ${relativePath}`), { code: -32603 });
+    };
+    await plugin.definition.setup(harness.ctx);
+
+    await expect(
+      harness.executeTool("wiki_read_source", { companyId: COMPANY_ID, wikiId: "default", rawPath: "raw/gone.md" }),
+    ).resolves.toMatchObject({ error: "Wiki source not found: raw/gone.md", data: { found: false } });
+    await expect(
+      harness.executeTool("wiki_read_page", { companyId: COMPANY_ID, wikiId: "default", path: "wiki/gone.md" }),
+    ).resolves.toMatchObject({ error: "Wiki page not found: wiki/gone.md", data: { found: false } });
+
+    await expect(
+      harness.getData("page-content", { companyId: COMPANY_ID, wikiId: "default", path: "wiki/gone.md" }),
+    ).resolves.toBeNull();
+
+    harness.ctx.localFolders.readText = async () => {
+      throw new Error("Local folder relative paths must stay inside the configured root");
+    };
+    await expect(
+      harness.executeTool("wiki_read_source", { companyId: COMPANY_ID, wikiId: "default", rawPath: "raw/bad.md" }),
+    ).rejects.toThrow("must stay inside");
+    await expect(
+      harness.getData("page-content", { companyId: COMPANY_ID, wikiId: "default", path: "wiki/bad.md" }),
+    ).rejects.toThrow("must stay inside");
   });
 
   it("accepts a read-then-write CAS round trip on a page whose raw bytes include a redactable span", async () => {
@@ -4055,7 +4512,7 @@ Duplicate headings receive stable suffixes.
       wikiId: "default",
       path: "wiki/concepts/shared.md",
       contents: next,
-    });
+    }, { actor: { type: "user", userId: "board-user-1" } });
     expect(result.hash).toBe(createHash("sha256").update(next, "utf8").digest("hex"));
     expect(files.get("wiki/concepts/shared.md")).toBe(next);
   });
@@ -4089,7 +4546,7 @@ Duplicate headings receive stable suffixes.
       wikiId: "default",
       path: "AGENTS.md",
       contents: "# LLM Wiki Maintainer\n\nBoard-updated instructions.\n",
-    });
+    }, { actor: { type: "user", userId: "board-user-1" } });
 
     expect(result.hash).toHaveLength(64);
     expect(files.get("AGENTS.md")).toContain("Board-updated instructions.");
@@ -4285,6 +4742,37 @@ Duplicate headings receive stable suffixes.
     expect(harness.dbExecutes.some((execute) =>
       execute.sql.includes("wiki_query_sessions") && execute.params?.includes("completed"),
     )).toBe(true);
+  });
+
+  it("files an answer over a large existing page without tripping the agent-tool shrink guard", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    const path = "wiki/concepts/plugin-boundaries.md";
+    const files = new Map<string, string>([[path, `# Old\n\n${"Old filed answer content. ".repeat(400)}\n`]]);
+    expect(Buffer.byteLength(files.get(path) ?? "")).toBeGreaterThanOrEqual(4096);
+    harness.ctx.localFolders.readText = async (_companyId, _folderKey, relativePath) => {
+      const contents = files.get(relativePath);
+      if (contents == null) throw new Error(`missing ${relativePath}`);
+      return contents;
+    };
+    harness.ctx.localFolders.writeTextAtomic = async (_companyId, _folderKey, relativePath, contents) => {
+      files.set(relativePath, contents);
+      return harness.ctx.localFolders.status(COMPANY_ID, "wiki-root");
+    };
+    await plugin.definition.setup(harness.ctx);
+
+    const result = await harness.performAction<{ path: string }>("file-as-page", {
+      companyId: COMPANY_ID,
+      querySessionId: "33333333-3333-4333-8333-333333333333",
+      question: "Where should wiki code live?",
+      answer: "Short.",
+      path,
+      title: "Plugin Boundaries",
+    });
+
+    expect(result.path).toBe(path);
+    expect(files.get(path)).toContain("Short.");
+    expect(files.get(path)).not.toContain("Old filed answer content.");
   });
 
   it("files a streamed query answer as a page through a hidden file-as-page operation", async () => {

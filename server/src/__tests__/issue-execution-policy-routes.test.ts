@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_MAX_REVIEW_ROUNDS, normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.ts";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
@@ -338,6 +338,11 @@ const HANDOFF_AGENT_ROWS = [{
   // Also used for closing-run attribution by the real done-tier guard.
   startedAt: new Date("2026-11-04T09:00:00Z"),
   createdAt: new Date("2026-11-04T08:58:00Z"),
+}, {
+  // The live, marker-carrying canonical Wiki Maintainer the resolver requires.
+  id: "33333333-3333-4333-8333-333333333333",
+  status: "idle",
+  metadata: { pluginManagedAgent: { pluginKey: "paperclipai.plugin-llm-wiki", agentKey: "wiki-maintainer" } },
 }];
 
 // SUP-17410: ids that exercise the agent-reference guard. PHANTOM is the live
@@ -363,7 +368,17 @@ function dbChainNode(rows: unknown[]): Record<string, unknown> {
 }
 
 describe("issue execution policy routes", () => {
+  // Fixtures pin dates (monitor nextCheckAt 2026-12-01, startedAt 2026-11-04);
+  // freeze Date so "future"/"past" comparisons never depend on the wall clock.
+  // Only Date is faked: supertest and the route stack keep real timers.
+  const FIXTURE_NOW = new Date("2026-11-04T10:00:00.000Z");
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: FIXTURE_NOW });
     vi.resetModules();
     vi.doUnmock("../services/index.js");
     vi.doUnmock("../routes/issues.js");
@@ -404,8 +419,12 @@ describe("issue execution policy routes", () => {
     mockIssueApprovalService.listApprovalsForIssue.mockResolvedValue([]);
     mockDbSelect.mockImplementation(() => ({ from: mockDbSelectFrom }));
     mockDbSelectFrom.mockImplementation((table?: unknown) => ({
+      // These fixtures record no stage decisions (SUP-24233 reads them to
+      // decide whether a close rests on recorded approvals).
       where: (...args: unknown[]) =>
-        (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")] === "activity_log"
+        ["activity_log", "issue_execution_decisions"].includes(
+          (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")] as string,
+        )
           ? dbChainNode([])
           : (mockDbSelectWhere as (...a: unknown[]) => unknown)(...args),
       // See the hoisted default above: the fork's merge-arming done-transition
@@ -2602,6 +2621,21 @@ describe("issue execution policy routes", () => {
       };
     }
 
+    // Upstream private-task checks gate issue:read on PATCH before the assign
+    // gate. Grant every action except `tasks:assign` so these cases land on the
+    // gate they are about, as the child-create case does.
+    function grantEverythingButAssign() {
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => {
+        const allowed = input.action !== "tasks:assign";
+        return {
+          allowed,
+          action: input.action,
+          reason: allowed ? "allow_explicit_grant" : "deny_missing_grant",
+          explanation: allowed ? "Allowed by test grant." : `Missing permission: ${input.action ?? "action"}`,
+        };
+      });
+    }
+
     it("requires tasks:assign to create an issue with returnAssigneeAgentId in policy", async () => {
       const assigneeAgentId = randomUUID();
       const reviewerAgentId = randomUUID();
@@ -2677,6 +2711,7 @@ describe("issue execution policy routes", () => {
 
     it("requires tasks:assign to set returnAssigneeAgentId via issue update", async () => {
       const issueId = randomUUID();
+      grantEverythingButAssign();
       const returnAssigneeAgentId = randomUUID();
       const reviewerAgentId = randomUUID();
       const issue = {
@@ -2712,6 +2747,7 @@ describe("issue execution policy routes", () => {
 
     it("requires tasks:assign to change returnAssigneeAgentId via issue update", async () => {
       const issueId = randomUUID();
+      grantEverythingButAssign();
       const oldReturnAssigneeAgentId = randomUUID();
       const newReturnAssigneeAgentId = randomUUID();
       const reviewerAgentId = randomUUID();
@@ -2751,6 +2787,7 @@ describe("issue execution policy routes", () => {
 
     it("requires tasks:assign to clear returnAssigneeAgentId via issue update", async () => {
       const issueId = randomUUID();
+      grantEverythingButAssign();
       const returnAssigneeAgentId = randomUUID();
       const reviewerAgentId = randomUUID();
       const issue = {
@@ -5029,7 +5066,7 @@ describe("issue execution policy routes", () => {
             comment: "Final approval passed.",
             doneTier: {
               tier: "tier2",
-              probeEvidence: "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass the sweep consumption point served 42 fresh records",
+              probeEvidence: "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records",
             },
           });
 
@@ -5224,7 +5261,7 @@ describe("issue execution policy routes", () => {
           comment: "Final approval passed.",
           doneTier: {
             tier: "tier2",
-            probeEvidence: "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass the sweep consumption point served 42 fresh records",
+            probeEvidence: "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records",
           },
         });
 

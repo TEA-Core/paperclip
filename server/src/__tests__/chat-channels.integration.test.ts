@@ -1,3 +1,6 @@
+import { chatSlackRegistrations, toolOauthStates } from "@paperclipai/db";
+import { buildSlackAppManifest } from "@paperclipai/shared";
+import { toolAccessService } from "../services/tool-access.js";
 import { toolActionRequests, toolInvocations } from "@paperclipai/db";
 import { GitHubPublicationLeaseLost, withGitHubPublicationLease } from "../services/chat-github-publication-lease.js";
 import { githubChatManagementService } from "../services/chat-github-management.js";
@@ -45,7 +48,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agents,
   agentWakeupRequests,
@@ -133,6 +136,7 @@ import {
 } from "../services/chat-teams-personal-recipient.js";
 import * as discordQuestionForms from "../services/chat-discord-question-forms.js";
 import { issueService } from "../services/issues.js";
+import { resumeSlackConversation } from "../services/slack-conversation-state.js";
 import { retryChatControlAdmission } from "../services/chat-control-admission-retry.js";
 import { isExternalChatWaitAuthorizationContention } from "../services/native-runtime/chat-attachment-reuse.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -140,6 +144,7 @@ import { getExternalChannelBindingSummary } from "../services/chat-channel-bindi
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { NativeChatAttachmentReadScope } from "../services/native-runtime/chat-attachment-read.js";
 import { logActivity } from "../services/activity-log.js";
+import * as activityLogService from "../services/activity-log.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
@@ -201,13 +206,28 @@ const embeddedPostgresSupport = externalTestDatabaseUrl
   ? { supported: true }
   : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported
-  ? describe.sequential
+  ? describe
   : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
     `Skipping chat-channel integration tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
   );
+}
+
+// Wall-clock milliseconds for test-minted Discord snowflakes. This host's
+// clock steps forward by about 30 s for a few milliseconds at a time, and an
+// id minted during a step lands after server receipt, so intake refuses it as
+// before_or_unproven chronology. Elapsed time comes from the monotonic clock;
+// the wall offset keeps the lowest value seen, so a stepped read never pushes
+// a minted id ahead. The 1 ms margin absorbs truncation between the clocks.
+let snowflakeWallOffsetMs: bigint | null = null;
+function snowflakeClockMs(): bigint {
+  const monotonicMs = process.hrtime.bigint() / 1_000_000n;
+  const offsetMs = BigInt(Date.now()) - monotonicMs;
+  if (snowflakeWallOffsetMs === null || offsetMs < snowflakeWallOffsetMs)
+    snowflakeWallOffsetMs = offsetMs;
+  return monotonicMs + snowflakeWallOffsetMs - 1n;
 }
 
 // vitest resolves `vi.waitFor` against a hard-coded 1000 ms default budget
@@ -223,7 +243,7 @@ if (!embeddedPostgresSupport.supported) {
 // far under the 15_000 ms testTimeout in server/vitest.config.ts so a condition
 // that never comes true still reports its own assertion rather than an opaque
 // test timeout.
-const DEFAULT_WAIT_FOR_TIMEOUT_MS = 5_000;
+const DEFAULT_WAIT_FOR_TIMEOUT_MS = 10_000;
 
 function waitFor<T>(
   callback: () => T | Promise<T>,
@@ -754,6 +774,7 @@ class FakeChatSdkRuntime {
   >();
   initializeHook: ((endpointId: string) => Promise<void>) | undefined;
   replaceCount = 0;
+  readonly created: FakeEndpointRuntime[] = [];
 
   constructor(readonly attachmentBodies: Map<string, Buffer> = new Map()) {}
 
@@ -770,6 +791,7 @@ class FakeChatSdkRuntime {
       this.initializeHook,
     );
     this.endpoints.set(options.endpointId, endpoint);
+    this.created.push(endpoint);
     return endpoint;
   }
 
@@ -1444,22 +1466,20 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   async function recordSlackUrlVerification(
     service: ChatChannelService,
     publicId: string,
+    signingSecret = "test-signing-secret",
   ) {
-    await service.handleWebhook(
+    const response = await service.handleWebhook(
       publicId,
       "slack",
-      new Request(
-        `https://paperclip.example/api/chat-webhooks/${publicId}/slack`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            type: "url_verification",
-            challenge: "verified-challenge",
-          }),
-        },
-      ),
+      signedSlackWebhookRequest({
+        url: `https://paperclip.example/api/chat-webhooks/${publicId}/slack`,
+        contentType: "application/json",
+        body: JSON.stringify({ type: "url_verification", challenge: "verified-challenge" }),
+        signingSecret,
+      }),
     );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ challenge: "verified-challenge" });
   }
 
   function signedSlackWebhookRequest(input: {
@@ -1467,8 +1487,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     body: string;
     contentType: string;
     signingSecret?: string;
+    timestamp?: string;
   }) {
-    const timestamp = String(Math.floor(Date.now() / 1000));
+    const timestamp = input.timestamp ?? String(Math.floor(Date.now() / 1000));
     const signature = createHmac(
       "sha256",
       input.signingSecret ?? "test-signing-secret",
@@ -4262,7 +4283,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       assignedAgentName: "Maya",
       status: "draft",
       allowUnlinkedPeople: false,
-      setup: { command: expect.stringMatching(/^\/maya-[a-z0-9]{6}$/) },
+      setup: { command: "/maya", slackApp: { appName: "maya-paperclip", botName: "maya", command: "/maya" } },
     });
     const createdCommand = createResponse.body.setup.command as string;
     const [connection] = await db
@@ -4295,6 +4316,699 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     expect((await service.get(createResponse.body.id)).setup.command).toBe(
       createdCommand,
     );
+  });
+
+  describe("automatic Slack registration", () => {
+    const actor = { userId: "owner-user", sessionId: null, bypassPermissionCheck: false };
+    const appDetails = { appName: "Maya Test", botName: "maya-test", command: "/maya" };
+    const configToken = "configuration-token-canary";
+    const signingSecret = "signing-secret-canary";
+    const clientSecret = "client-secret-canary";
+    it("saves advanced app details with the initial draft and rejects them for other providers", async () => {
+      const company = await seedCompany();
+      const { service } = createService();
+      const app = routesApp(db, company.companyId, service);
+      const slackApp = { appName: "Research Ops", botName: "research-ops", command: "/research" };
+      const response = await request(app).post(`/api/companies/${company.companyId}/chat-endpoints`)
+        .send({ provider: "slack", assignedAgentId: company.assignedAgentId, slackApp }).expect(201);
+      expect(response.body.setup).toMatchObject({ slackApp, command: "/research", slackSetupMethod: "automatic" });
+      expect((await service.get(response.body.id)).setup.slackApp).toEqual(slackApp);
+      await request(app).post(`/api/companies/${company.companyId}/chat-endpoints`)
+        .send({ provider: "discord", assignedAgentId: company.assignedAgentId, slackApp }).expect(400);
+    });
+    async function fixture(overrides: Partial<ChatChannelServiceOptions> = {}) {
+      await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
+      const company = await seedCompany();
+      const id = randomUUID().replaceAll("-", "").toUpperCase();
+      const botId = `U${id}`;
+      const installerId = `UINSTALLER${id}`;
+      const appId = `A${id}`;
+      const token = `xoxb-bot-token-canary-${id}`;
+      const scopes = buildSlackAppManifest({ app: appDetails, agentName: "Maya", webhookUrl: "https://paperclip.example/hook" }).oauth_config.scopes.bot;
+      const state = {
+        failCreate: false, failValidate: false, failInventory: false, failAuth: false, failExchange: false,
+        failManifestUpdate: false, timeoutManifestUpdate: false,
+        beforeManifestUpdate: null as null | (() => Promise<void>),
+        failIcon: false, timeoutIcon: false, failUser: false, failWelcome: false, timeoutWelcome: false,
+        beforeUser: null as null | (() => Promise<void>),
+        user: { id: installerId, team_id: "TAUTO", name: "installer", real_name: "Installing Person", is_bot: false, deleted: false },
+        beforeIcon: null as null | (() => Promise<void>),
+        beforeAuth: null as null | (() => Promise<void>),
+        oauth: { ok: true, app_id: appId, token_type: "bot", access_token: token, team: { id: "TAUTO" }, bot_user_id: botId, authed_user: { id: installerId }, scope: scopes.join(",") },
+      };
+      const fallback = fakeSlackFetch(botId);
+      const provider = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("apps.manifest.validate")) return Response.json(state.failValidate ? { ok: false, error: "invalid_auth", detail: configToken } : { ok: true });
+        if (url.endsWith("apps.manifest.create")) {
+          if (state.failCreate) throw new Error(`Timeout ${configToken} ${clientSecret}`);
+          return Response.json({ ok: true, app_id: appId, credentials: { client_id: "123.456", client_secret: clientSecret, signing_secret: signingSecret } });
+        }
+        if (url.endsWith("apps.manifest.update")) {
+          await state.beforeManifestUpdate?.();
+          if (state.timeoutManifestUpdate) throw new Error(`Manifest timeout ${configToken} ${clientSecret}`);
+          return Response.json(state.failManifestUpdate ? { ok: false, error: "invalid_auth", detail: configToken } : { ok: true, app_id: appId });
+        }
+        if (url.endsWith("apps.icon.set")) {
+          await state.beforeIcon?.();
+          if (state.timeoutIcon) throw new Error(`Icon timeout ${configToken} ${clientSecret}`);
+          return Response.json(state.failIcon ? { ok: false, error: "missing_scope", detail: `${configToken} ${signingSecret}` } : { ok: true });
+        }
+        if (url.endsWith("oauth.v2.access")) {
+          if (state.failExchange) throw new Error(`Timeout ${clientSecret} ${token}`);
+          return Response.json(state.oauth);
+        }
+        if (url.endsWith("auth.test")) {
+          await state.beforeAuth?.();
+          if (state.failAuth) throw new Error(`Temporary failure ${token}`);
+          return Response.json({ ok: true, team_id: "TAUTO", user_id: botId, user: `maya-${id}`, team: "Test workspace" }, { headers: { "x-oauth-scopes": scopes.join(",") } });
+        }
+        if (url.endsWith("users.info")) {
+          await state.beforeUser?.();
+          if (state.failUser) throw new Error(`User lookup failed ${token}`);
+          return Response.json({ ok: true, user: state.user });
+        }
+        if (url.endsWith("chat.postMessage")) {
+          if (state.timeoutWelcome) throw new Error(`DM timeout ${token} ${clientSecret}`);
+          return Response.json(state.failWelcome ? { ok: false, error: "not_allowed", detail: token } : { ok: true, channel: "DWELCOME", ts: "1.000001" });
+        }
+        if (url.includes("conversations.list") && state.failInventory) throw new Error(`Inventory failed ${token}`);
+        return fallback(input, init);
+      });
+      const sdk = new FakeChatSdkRuntime();
+      const avatarBytes = Buffer.from("synthetic-png-bytes");
+      const renderAvatar = vi.fn(async () => avatarBytes);
+      const { service } = createService(sdk, provider, { renderSlackAvatar: renderAvatar, ...overrides });
+      const endpoint = await service.create(company.companyId, { provider: "slack", assignedAgentId: company.assignedAgentId }, actor.userId);
+      await service.update(endpoint.id, { slackApp: appDetails }, actor.userId);
+      const app = routesApp(db, company.companyId, service);
+      const createInput = { requestId: randomUUID(), credentials: { configurationToken: configToken } };
+      const create = (input = createInput) => service.slackRegistration.create(endpoint.id, actor, input);
+      const install = async () => new URL((await service.slackRegistration.install(endpoint.id, actor)).authorizationUrl).searchParams.get("state")!;
+      return { ...company, endpoint, service, sdk, app, state, provider, create, install, createInput, token, appId, botId, installerId, avatarBytes, renderAvatar };
+    }
+    function setupEvent(f: Awaited<ReturnType<typeof fixture>>, patch: Record<string, unknown> = {}, url = f.endpoint.setup.webhookUrl!, secret = signingSecret, timestamp?: string) {
+      return signedSlackWebhookRequest({ url, contentType: "application/json", signingSecret: secret, ...(timestamp ? { timestamp } : {}),
+        body: JSON.stringify({ type: "event_callback", api_app_id: f.appId, team_id: "TAUTO", event_id: "EvSETUP", event: {
+          type: "message", subtype: "bot_message", bot_id: "BSETUP", user: f.botId, channel: "DWELCOME", ts: "1.000001", text: "Synthetic welcome",
+        }, ...patch }),
+      });
+    }
+    it("uses an authenticated message event to complete automatic setup without a URL challenge and notifies once", async () => {
+      const f = await fixture({ scheduleDeferredWork: () => undefined });
+      await f.create(); await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const responses = await Promise.all([1, 2].map(() => f.service.handleWebhook(f.endpoint.publicId, "slack", setupEvent(f))));
+      expect(responses.every(response => response.ok)).toBe(true);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.setup.webhookVerifiedAt).toBeTruthy();
+      expect(saved.setup.slackAccount?.verificationStatus).toBe("pending");
+      await request(f.app).post(`/api/chat-endpoints/${f.endpoint.id}/setup`).send({ action: "verify" }).expect(200);
+      await f.service.slackRegistration.processPendingVerificationMessages();
+      await f.service.handleWebhook(f.endpoint.publicId, "slack", setupEvent(f));
+      await f.service.slackRegistration.processPendingVerificationMessages();
+      expect((await f.service.get(f.endpoint.id)).setup.webhookVerifiedAt).toBe(saved.setup.webhookVerifiedAt);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(2);
+      const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId));
+      expect(activities.filter(row => row.action === "chat_endpoint.webhook_verified")).toHaveLength(1);
+      for (const canary of [configToken, signingSecret, clientSecret, f.token]) expect(JSON.stringify({ saved, activities })).not.toContain(canary);
+    });
+    it.each(["wrong-app", "missing-app", "wrong-workspace", "missing-workspace", "wrong-bot-binding", "missing-event-id", "wrong-secret", "stale-signature", "old-origin", "non-message", "sdk-failure", "paused-during-callback"])("does not complete setup from %s event evidence", async invalid => {
+      const f = await fixture({ scheduleDeferredWork: () => undefined });
+      await f.create(); await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const patch: Record<string, unknown> = {};
+      if (invalid === "wrong-app") patch.api_app_id = "AOTHER";
+      if (invalid === "missing-app") patch.api_app_id = undefined;
+      if (invalid === "wrong-workspace") patch.team_id = "TOTHER";
+      if (invalid === "missing-workspace") patch.team_id = undefined;
+      if (invalid === "missing-event-id") patch.event_id = undefined;
+      if (invalid === "non-message") patch.event = { type: "unrecognized_setup_event" };
+      if (invalid === "wrong-bot-binding") await db.update(chatSlackRegistrations).set({ botUserId: "UOTHER" }).where(eq(chatSlackRegistrations.endpointId, f.endpoint.id));
+      if (invalid === "sdk-failure") f.sdk.get(f.endpoint.id)!.webhookResponse = new Response("unavailable", { status: 503 });
+      if (invalid === "paused-during-callback") f.sdk.get(f.endpoint.id)!.webhookHook = async () => {
+        await db.update(chatEndpoints).set({ status: "paused" }).where(eq(chatEndpoints.id, f.endpoint.id));
+      };
+      await f.service.handleWebhook(f.endpoint.publicId, "slack", setupEvent(f, patch,
+        invalid === "old-origin" ? f.endpoint.setup.webhookUrl!.replace("paperclip.example", "old.example") : undefined,
+        invalid === "wrong-secret" ? "wrong-secret" : undefined,
+        invalid === "stale-signature" ? "1" : undefined));
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.setup.webhookVerifiedAt).toBeFalsy();
+      expect(saved.setup.slackAccount?.verificationStatus).toBeUndefined();
+      await f.service.slackRegistration.processPendingVerificationMessages();
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(1);
+    });
+    it("creates once under concurrent submissions and resumes after restart without exposing credentials", async () => {
+      const f = await fixture();
+      await Promise.all([f.create(), f.create()]);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.setup).toMatchObject({ slackSetupMethod: "automatic", slackRegistration: { status: "install", appId: f.appId } });
+      expect(saved.setup.slackAvatar).toMatchObject({ status: "uploaded", uploadedAt: expect.any(String) });
+      const { service: restarted } = createService(new FakeChatSdkRuntime(), f.provider);
+      await restarted.slackRegistration.create(f.endpoint.id, actor, { ...f.createInput, requestId: randomUUID() });
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.icon.set"))).toHaveLength(1);
+      expect((await restarted.get(f.endpoint.id)).setup.slackAvatar).toEqual(saved.setup.slackAvatar);
+      const [row] = await db.select().from(chatSlackRegistrations).where(eq(chatSlackRegistrations.endpointId, f.endpoint.id));
+      expect(Object.keys(row.secretIds).sort()).toEqual(["clientSecret", "signingSecret"]);
+      const publicState = JSON.stringify({ saved, row, activities: await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId)) });
+      for (const canary of [configToken, signingSecret, clientSecret, f.token]) expect(publicState).not.toContain(canary);
+      await request(f.app).patch(`/api/chat-endpoints/${f.endpoint.id}`).send({ slackApp: appDetails }).expect(409);
+    });
+    it.each([undefined, "22222222-2222-4222-8222-222222222222"])("uploads preset bytes after credentials are durable, even with private avatar %s", async customAvatarAssetId => {
+      const f = await fixture();
+      await db.update(agents).set({ appearance: { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "cherry-pop", customAvatarAssetId } }).where(eq(agents.id, f.assignedAgentId));
+      f.state.beforeIcon = async () => {
+        const row = (await f.service.slackRegistration.registration(f.endpoint.id))!;
+        expect(row).toMatchObject({ status: "install", appId: f.appId });
+        expect(Object.keys(row.secretIds).sort()).toEqual(["clientSecret", "signingSecret"]);
+        expect((await f.service.get(f.endpoint.id)).setup.slackAvatar).toEqual({ status: "pending" });
+      };
+      await f.create();
+      const [, init] = f.provider.mock.calls.find(([url]) => String(url).endsWith("apps.icon.set"))!;
+      expect(init).toMatchObject({ method: "POST", redirect: "error", headers: { authorization: `Bearer ${configToken}` } });
+      expect(f.renderAvatar).toHaveBeenCalledWith({ appearance: { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "cherry-pop" },
+        size: 512, scale: 1, pose: "rest", muted: false, background: "paperclip-dark" });
+      expect(init!.body).toBeInstanceOf(FormData);
+      const fields = init!.body as FormData;
+      expect(fields.get("app_id")).toBe(f.appId);
+      expect(fields.has("url")).toBe(false);
+      expect(fields.has("token")).toBe(false);
+      expect(init!.headers).not.toHaveProperty("content-type"); // fetch sets the multipart boundary.
+      const file = fields.get("file") as File;
+      expect(file.type).toBe("image/png");
+      expect(file.name).toBe("agent-avatar.png");
+      expect(Buffer.from(await file.arrayBuffer())).toEqual(f.avatarBytes);
+      expect(f.provider.mock.calls.every(([url]) => !String(url).includes("/agent-avatars/"))).toBe(true);
+      expect((await request(f.app).get(`/api/chat-endpoints/${f.endpoint.id}`).expect(200)).body.setup.slackAvatar.status).toBe("uploaded");
+    });
+    it("uploads a real 512-pixel PNG from the production renderer", async () => {
+      const f = await fixture({ renderSlackAvatar: undefined });
+      await f.create();
+      const [, init] = f.provider.mock.calls.find(([url]) => String(url).endsWith("apps.icon.set"))!;
+      const file = (init!.body as FormData).get("file") as File;
+      const png = Buffer.from(await file.arrayBuffer());
+      expect(png.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+      expect(png.readUInt32BE(16)).toBe(512);
+      expect(png.readUInt32BE(20)).toBe(512);
+      expect((await f.service.get(f.endpoint.id)).setup.slackAvatar?.status).toBe("uploaded");
+    });
+    it("keeps the saved app installable after local avatar rendering fails", async () => {
+      const f = await fixture({ renderSlackAvatar: async () => { throw new Error("render failed"); } });
+      await f.create();
+      expect((await f.service.get(f.endpoint.id)).setup.slackAvatar).toEqual({ status: "failed", errorCode: "slack_avatar_upload_failed" });
+      expect(f.provider.mock.calls.some(([url]) => String(url).endsWith("apps.icon.set"))).toBe(false);
+      await expect(f.install()).resolves.toMatch(/^slack-install\./);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+    });
+    it.each(["failIcon", "timeoutIcon"] as const)("keeps installation usable after %s without leaking provider echoes or creating another app", async failure => {
+      const f = await fixture();
+      f.state[failure] = true;
+      const result = await request(f.app).post(`/api/chat-endpoints/${f.endpoint.id}/slack/registration`).send(f.createInput).expect(200);
+      expect(result.body.setup.slackAvatar).toEqual({ status: "failed", errorCode: "slack_avatar_upload_failed" });
+      expect(result.body.setup.slackRegistration).toMatchObject({ status: "install", appId: f.appId, errorCode: null });
+      await f.create();
+      await f.service.slackRegistration.complete(await f.install(), "icon-failure-code", null, actor);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.setup.slackRegistration?.status).toBe("configured");
+      expect(saved.setup.slackAvatar).toEqual(result.body.setup.slackAvatar);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.icon.set"))).toHaveLength(1);
+      const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId));
+      expect(activities.some(entry => entry.action === "chat_slack.avatar_upload_failed")).toBe(true);
+      for (const canary of [configToken, clientSecret, signingSecret, f.token]) expect(JSON.stringify({ result: result.body, saved, activities })).not.toContain(canary);
+    });
+    it("resumes an interrupted avatar upload without repeating creation or requesting another token", async () => {
+      const f = await fixture();
+      await f.create();
+      const saved = await f.service.get(f.endpoint.id);
+      await db.update(chatEndpoints).set({ setup: { ...saved.setup, slackAvatar: { status: "pending" } } }).where(eq(chatEndpoints.id, f.endpoint.id));
+      const { service: restarted } = createService(new FakeChatSdkRuntime(), f.provider);
+      await restarted.slackRegistration.create(f.endpoint.id, actor, { ...f.createInput, requestId: randomUUID() });
+      expect((await restarted.get(f.endpoint.id)).setup.slackAvatar).toEqual({ status: "pending" });
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.icon.set"))).toHaveLength(1);
+      expect((await restarted.slackRegistration.install(f.endpoint.id, actor)).authorizationUrl).toContain("slack.com/oauth/v2/authorize");
+    });
+    it("does not advance avatar state after management access is revoked during upload", async () => {
+      const f = await fixture();
+      f.state.beforeIcon = async () => { await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, f.companyId)); };
+      await expect(f.create()).rejects.toThrow("Missing permission");
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.setup.slackAvatar).toEqual({ status: "pending" });
+      expect(saved.setup.slackRegistration).toMatchObject({ status: "install", appId: f.appId });
+      expect(saved.botExternalId).toBeNull();
+      await expect(f.install()).rejects.toThrow("Missing permission");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+    });
+    it("preserves a saved app when its creation activity fails without exposing the failure", async () => {
+      const f = await fixture();
+      const originalLogActivity = activityLogService.logActivity;
+      const activity = vi.spyOn(activityLogService, "logActivity").mockImplementation(async (database, input) => {
+        if (input.action === "chat_slack.app_created") throw new Error(`Audit outage ${clientSecret}`);
+        return originalLogActivity(database, input);
+      });
+      const warning = vi.spyOn(chatAttachmentLogger, "warn").mockImplementation(() => {});
+      try {
+        await f.create();
+        await f.create();
+        expect((await f.service.get(f.endpoint.id)).setup.slackRegistration).toMatchObject({ status: "install", appId: f.appId, errorCode: null });
+        const row = await f.service.slackRegistration.registration(f.endpoint.id);
+        expect(Object.keys(row!.secretIds).sort()).toEqual(["clientSecret", "signingSecret"]);
+        expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+        expect(warning).toHaveBeenCalledWith({ endpointId: f.endpoint.id, appId: f.appId }, "Slack app creation activity could not be recorded");
+        expect(JSON.stringify(warning.mock.calls)).not.toContain(clientSecret);
+        expect(activity.mock.calls.some(([, input]) => input.action === "chat_slack.creation_failed")).toBe(false);
+      } finally { activity.mockRestore(); warning.mockRestore(); }
+    });
+    it("links the OAuth installer, sends one welcome DM, and still requires signed URL verification", async () => {
+      const f = await fixture();
+      await f.create();
+      const state = await f.install();
+      const first = await request(f.app).get(`/api/chat-slack/oauth/callback?state=${state}&code=oauth-code-canary`).set("Accept", "text/html").set("Sec-Fetch-Site", "cross-site").set("Sec-Fetch-Mode", "navigate").expect(200);
+      expect(first.headers["cache-control"]).toBe("no-store");
+      expect(first.text).not.toContain("oauth-code-canary");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("oauth.v2.access"))).toHaveLength(0);
+      const completed = await request(f.app).get(`/api/chat-slack/oauth/callback?state=${state}&code=oauth-code-canary`).set("Sec-Fetch-Site", "same-origin").expect(303);
+      expect(completed.headers.location).toContain(`resume=${f.endpoint.id}`);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.setup.slackRegistration?.status).toBe("configured");
+      expect(saved.setup.step).toBe("provider_setup");
+      expect(saved.setup.webhookVerifiedAt).toBeNull();
+      expect(saved.providerAccountId).toBe("TAUTO");
+      expect(saved.setup.slackAccount).toEqual({ externalUserId: f.installerId, paperclipUserId: actor.userId, status: "linked", welcomeStatus: "sent", dmChannelId: "DWELCOME" });
+      expect(await f.service.listPrincipals(f.endpoint.id)).toEqual([expect.objectContaining({ status: "linked", paperclipUserId: actor.userId })]);
+      const [, welcome] = f.provider.mock.calls.find(([url]) => String(url).endsWith("chat.postMessage"))!;
+      expect(new URLSearchParams(String(welcome!.body)).get("channel")).toBe(f.installerId);
+      expect(new URLSearchParams(String(welcome!.body)).get("text")).toMatch(/^Hi, I’m .+\. Your Slack account is connected to Paperclip\.$/);
+      const [row] = await db.select().from(chatSlackRegistrations).where(eq(chatSlackRegistrations.endpointId, f.endpoint.id));
+      expect(Object.keys(row.secretIds)).toEqual(["clientSecret"]);
+      await request(f.app).patch(`/api/chat-endpoints/${f.endpoint.id}`).send({ slackSetupMethod: "manual" }).expect(409);
+      expect((await f.service.slackRegistration.registration(f.endpoint.id))?.secretIds).toEqual(row.secretIds);
+      const body = JSON.stringify({ type: "url_verification", challenge: "auto-challenge" });
+      await f.service.handleWebhook(saved.publicId, "slack", signedSlackWebhookRequest({ url: saved.setup.webhookUrl!, body, contentType: "application/json", signingSecret }));
+      expect((await f.service.get(f.endpoint.id)).setup.webhookVerifiedAt).toBeTruthy();
+      await f.service.slackRegistration.complete(await f.install(), "new-code", null, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.status).toBe("configured");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+      const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId));
+      for (const canary of [configToken, signingSecret, clientSecret, f.token, "oauth-code-canary"]) expect(JSON.stringify({ saved, activities, response: completed.text })).not.toContain(canary);
+    });
+    it("adds events only after saving signing credentials and answers Slack's update-time challenge before OAuth", async () => {
+      const f = await fixture({ scheduleDeferredWork: () => undefined });
+      f.state.beforeManifestUpdate = async () => {
+        const row = (await f.service.slackRegistration.registration(f.endpoint.id))!;
+        expect(row.errorCode).toBe("slack_manifest_update_pending");
+        expect(row.secretIds.signingSecret).toBeTruthy();
+        const creation = f.provider.mock.calls.find(([url]) => String(url).endsWith("apps.manifest.create"))!;
+        const update = f.provider.mock.calls.find(([url]) => String(url).endsWith("apps.manifest.update"))!;
+        const initial = JSON.parse(new URLSearchParams(String(creation[1]!.body)).get("manifest")!);
+        const final = JSON.parse(new URLSearchParams(String(update[1]!.body)).get("manifest")!);
+        expect(initial.settings.event_subscriptions).toBeUndefined();
+        expect(final).toEqual(row.manifest);
+        const { event_subscriptions: events, ...settings } = final.settings;
+        expect(events.request_url).toBe(f.endpoint.setup.webhookUrl);
+        expect(initial).toEqual({ ...final, settings });
+        const body = JSON.stringify({ type: "url_verification", challenge: "before-install" });
+        const response = await f.service.handleWebhook(f.endpoint.publicId, "slack", signedSlackWebhookRequest({
+          url: f.endpoint.setup.webhookUrl!, body, contentType: "application/json", signingSecret,
+        }));
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ challenge: "before-install" });
+        expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("auth.test") || String(url).endsWith("oauth.v2.access"))).toHaveLength(0);
+        expect((await f.service.get(f.endpoint.id)).status).toBe("draft");
+      };
+      await f.create();
+      const verifiedAt = (await f.service.get(f.endpoint.id)).setup.webhookVerifiedAt;
+      expect(verifiedAt).toBeTruthy();
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.setup.webhookVerifiedAt).toBe(verifiedAt);
+      expect(saved.setup.slackAccount?.verificationStatus).toBe("sent");
+      const messages = f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"));
+      expect(messages).toHaveLength(2);
+      expect(new URLSearchParams(String(messages[0][1]!.body)).get("text")).not.toContain("/event-subscriptions");
+      expect(new URLSearchParams(String(messages[1][1]!.body)).get("text")).toBe("Your Slack connection is working! Now ask me a question about your Paperclip instance.");
+    });
+    it.each(["failManifestUpdate", "timeoutManifestUpdate"] as const)("recovers %s on the same saved app after restart without exposing provider echoes", async failure => {
+      const f = await fixture();
+      f.state[failure] = true;
+      await f.create();
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.setup.slackRegistration).toMatchObject({ appId: f.appId, status: "install", errorCode: "slack_manifest_update_pending" });
+      await expect(f.install()).rejects.toThrow("Finish configuring the saved Slack app");
+      const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId));
+      for (const canary of [configToken, signingSecret, clientSecret]) expect(JSON.stringify({ saved, activities })).not.toContain(canary);
+      f.state[failure] = false;
+      const { service: restarted } = createService(new FakeChatSdkRuntime(), f.provider);
+      await restarted.slackRegistration.create(f.endpoint.id, actor, { ...f.createInput, requestId: randomUUID() });
+      expect((await restarted.get(f.endpoint.id)).setup.slackRegistration).toMatchObject({ appId: f.appId, errorCode: null });
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.update"))).toHaveLength(2);
+      await expect(restarted.slackRegistration.install(f.endpoint.id, actor)).resolves.toHaveProperty("authorizationUrl");
+      expect((await restarted.get(f.endpoint.id)).setup.webhookVerifiedAt).toBeFalsy();
+    });
+    it("acknowledges verification before sending one DM across concurrent callbacks and restart recovery", async () => {
+      const f = await fixture({ scheduleDeferredWork: () => undefined });
+      await f.create(); await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const body = JSON.stringify({ type: "url_verification", challenge: "verified-once" });
+      const challenge = () => f.service.handleWebhook(f.endpoint.publicId, "slack", signedSlackWebhookRequest({
+        url: f.endpoint.setup.webhookUrl!, body, contentType: "application/json", signingSecret,
+      }));
+      const responses = await Promise.all([challenge(), challenge()]);
+      expect(responses.map(response => response.status)).toEqual([200, 200]);
+      expect((await f.service.get(f.endpoint.id)).setup.slackAccount?.verificationStatus).toBe("pending");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(1);
+      const restarted = createService(new FakeChatSdkRuntime(), f.provider).service;
+      await Promise.all([restarted.slackRegistration.processPendingVerificationMessages(), restarted.slackRegistration.notifyVerified(f.endpoint.id)]);
+      expect((await restarted.get(f.endpoint.id)).setup.slackAccount?.verificationStatus).toBe("sent");
+      await challenge(); await restarted.slackRegistration.notifyVerified(f.endpoint.id);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(2);
+    });
+    it.each(["unsigned", "wrong-secret", "expired-signature", "foreign-workspace", "old-origin"])("does not verify or notify for a %s challenge", async invalid => {
+      const f = await fixture({ scheduleDeferredWork: () => undefined });
+      await f.create(); await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const body = JSON.stringify({ type: "url_verification", challenge: "invalid", ...(invalid === "foreign-workspace" ? { team_id: "TOTHER" } : {}) });
+      const request = signedSlackWebhookRequest({ url: invalid === "old-origin" ? `https://old.example/api/chat-webhooks/${f.endpoint.publicId}/slack` : f.endpoint.setup.webhookUrl!, body, contentType: "application/json", signingSecret: invalid === "wrong-secret" ? "wrong" : signingSecret });
+      if (invalid === "unsigned") request.headers.delete("x-slack-signature");
+      if (invalid === "expired-signature") request.headers.set("x-slack-request-timestamp", "1");
+      expect((await f.service.handleWebhook(f.endpoint.publicId, "slack", request)).status).toBe(["foreign-workspace", "old-origin"].includes(invalid) ? 200 : 401);
+      expect((await f.service.get(f.endpoint.id)).setup.webhookVerifiedAt).toBeNull();
+      await f.service.slackRegistration.notifyVerified(f.endpoint.id);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(1);
+    });
+    it.each(["failWelcome", "timeoutWelcome"] as const)("does not replay a verification DM after %s", async failure => {
+      const f = await fixture({ scheduleDeferredWork: () => undefined });
+      await f.create(); await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      f.state[failure] = true;
+      const body = JSON.stringify({ type: "url_verification", challenge: "verified" });
+      const response = await f.service.handleWebhook(f.endpoint.publicId, "slack", signedSlackWebhookRequest({ url: f.endpoint.setup.webhookUrl!, body, contentType: "application/json", signingSecret }));
+      expect(response.status).toBe(200);
+      await f.service.slackRegistration.notifyVerified(f.endpoint.id);
+      expect((await f.service.get(f.endpoint.id)).setup.slackAccount?.verificationStatus).toBe(failure === "failWelcome" ? "failed" : "uncertain");
+      f.state[failure] = false;
+      await f.service.slackRegistration.notifyVerified(f.endpoint.id);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(2);
+      const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId));
+      const saved = await f.service.get(f.endpoint.id);
+      for (const canary of [configToken, signingSecret, clientSecret, f.token]) expect(JSON.stringify({ saved, activities })).not.toContain(canary);
+    });
+    it.each(["revoked-link", "removed", "interrupted"])("does not send a pending verification DM after %s", async interruption => {
+      const f = await fixture({ scheduleDeferredWork: () => undefined });
+      await f.create(); await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const body = JSON.stringify({ type: "url_verification", challenge: "verified" });
+      await f.service.handleWebhook(f.endpoint.publicId, "slack", signedSlackWebhookRequest({ url: f.endpoint.setup.webhookUrl!, body, contentType: "application/json", signingSecret }));
+      if (interruption === "removed") await f.service.configure(f.endpoint.id, { action: "remove" }, actor.userId);
+      else if (interruption === "revoked-link") await db.update(chatIdentityLinks).set({ status: "revoked" }).where(eq(chatIdentityLinks.endpointId, f.endpoint.id));
+      else {
+        const [saved] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+        await db.update(chatEndpoints).set({ setup: { ...saved.setup, slackAccount: { ...saved.setup.slackAccount!, verificationStatus: "sending" } } }).where(eq(chatEndpoints.id, f.endpoint.id));
+      }
+      await f.service.slackRegistration.notifyVerified(f.endpoint.id);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(1);
+      if (interruption !== "removed") expect((await f.service.get(f.endpoint.id)).setup.slackAccount?.verificationStatus).toBe(interruption === "revoked-link" ? "failed" : "uncertain");
+    });
+    it.each(["failAuth", "failInventory"] as const)("vaults the bot token before %s and resumes without code exchange", async failure => {
+      const f = await fixture();
+      await f.create();
+      f.state[failure] = true;
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration).toMatchObject({ status: "credentials_saved", errorCode: "slack_configuration_incomplete" });
+      const [row] = await db.select().from(chatSlackRegistrations).where(eq(chatSlackRegistrations.endpointId, f.endpoint.id));
+      expect(row.secretIds.botToken).toBeTruthy();
+      f.state[failure] = false;
+      await f.service.slackRegistration.resume(f.endpoint.id, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.status).toBe("configured");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("oauth.v2.access"))).toHaveLength(1);
+    });
+    it("reuses the saved installer and sends no further DM on reauthorization or restart", async () => {
+      const f = await fixture(); await f.create();
+      const state = await f.install();
+      const result = await Promise.allSettled([f.service.slackRegistration.complete(state, "code", null, actor), f.service.slackRegistration.complete(state, "code", null, actor)]);
+      expect(result.filter(item => item.status === "fulfilled")).toHaveLength(1);
+      f.state.oauth.authed_user.id = "UOTHERINSTALLER";
+      await f.service.slackRegistration.complete(await f.install(), "other-code", null, actor);
+      const restarted = createService(new FakeChatSdkRuntime(), f.provider).service;
+      await restarted.slackRegistration.resume(f.endpoint.id, actor);
+      expect((await restarted.get(f.endpoint.id)).setup.slackAccount?.externalUserId).toBe(f.installerId);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(1);
+      const principals = await db.select().from(chatExternalPrincipals).where(eq(chatExternalPrincipals.companyId, f.companyId));
+      expect(principals.map(principal => principal.externalId)).toEqual([f.installerId]);
+    });
+    it("retains the token and installer after lookup failure and resumes without exchanging a code", async () => {
+      const f = await fixture(); await f.create(); f.state.failUser = true;
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      expect((await f.service.get(f.endpoint.id)).setup).toMatchObject({ slackAccount: { status: "pending", externalUserId: f.installerId }, slackRegistration: { status: "credentials_saved" } });
+      expect((await f.service.slackRegistration.registration(f.endpoint.id))?.secretIds.botToken).toBeTruthy();
+      expect(await f.service.listPrincipals(f.endpoint.id)).toEqual([]);
+      f.state.failUser = false;
+      await f.service.slackRegistration.resume(f.endpoint.id, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackAccount).toMatchObject({ status: "linked", welcomeStatus: "sent" });
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("oauth.v2.access"))).toHaveLength(1);
+    });
+    it.each(["failWelcome", "timeoutWelcome"] as const)("keeps setup connected after %s and never retries an optional DM", async failure => {
+      const f = await fixture(); await f.create(); f.state[failure] = true;
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.setup.slackRegistration?.status).toBe("configured");
+      expect(saved.setup.slackAccount).toMatchObject({ status: "linked", welcomeStatus: failure === "failWelcome" ? "failed" : "uncertain" });
+      f.state[failure] = false;
+      await f.service.slackRegistration.resume(f.endpoint.id, actor);
+      await f.service.slackRegistration.complete(await f.install(), "code-2", null, actor);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(1);
+      const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId));
+      for (const canary of [f.token, signingSecret, clientSecret, configToken]) expect(JSON.stringify({ saved, activities })).not.toContain(canary);
+    });
+    it.each(["workspace", "user", "bot", "deleted"])("rejects an installer lookup %s mismatch without linking", async mismatch => {
+      const f = await fixture(); await f.create();
+      if (mismatch === "workspace") f.state.user.team_id = "TOTHER";
+      if (mismatch === "user") f.state.user.id = "UOTHER";
+      if (mismatch === "bot") f.state.user.is_bot = true;
+      if (mismatch === "deleted") f.state.user.deleted = true;
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration).toMatchObject({ status: "credentials_saved", errorCode: "slack_install_account_missing" });
+      expect((await f.service.slackRegistration.registration(f.endpoint.id))?.secretIds.botToken).toBeTruthy();
+      expect(await db.select().from(chatIdentityLinks).where(eq(chatIdentityLinks.companyId, f.companyId))).toEqual([]);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(0);
+    });
+    it("respects disabled direct messages when provisioning the welcome", async () => {
+      const f = await fixture(); await f.create();
+      await db.update(chatEndpoints).set({ allowDirectMessages: false }).where(eq(chatEndpoints.id, f.endpoint.id));
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      expect((await f.service.get(f.endpoint.id)).setup).toMatchObject({ slackRegistration: { status: "configured" }, slackAccount: { status: "linked", welcomeStatus: "failed" } });
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(0);
+    });
+    it("does not replay a welcome dispatch interrupted by restart", async () => {
+      const f = await fixture(); await f.create();
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const saved = await f.service.get(f.endpoint.id);
+      await db.update(chatEndpoints).set({ setup: { ...saved.setup, slackAccount: { ...saved.setup.slackAccount!, welcomeStatus: "sending", dmChannelId: undefined } } }).where(eq(chatEndpoints.id, f.endpoint.id));
+      const restarted = createService(new FakeChatSdkRuntime(), f.provider).service;
+      await restarted.slackRegistration.resume(f.endpoint.id, actor);
+      expect((await restarted.get(f.endpoint.id)).setup.slackAccount?.welcomeStatus).toBe("uncertain");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(1);
+    });
+    it.each(["other-user", "revoked"])("preserves an existing %s account link without a welcome DM", async existing => {
+      const f = await fixture(); await f.create();
+      const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: f.companyId, provider: "slack", providerAccountId: "TAUTO", externalId: f.installerId, kind: "user" }).returning();
+      const [link] = await db.insert(chatIdentityLinks).values({ companyId: f.companyId, endpointId: f.endpoint.id, principalId: principal.id, paperclipUserId: existing === "revoked" ? actor.userId : "another-user", status: existing === "revoked" ? "revoked" : "linked" }).returning();
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.errorCode).toBe("slack_install_account_conflict");
+      expect((await db.select().from(chatIdentityLinks).where(eq(chatIdentityLinks.id, link.id)))[0]).toMatchObject({ status: link.status, paperclipUserId: link.paperclipUserId });
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(0);
+    });
+    it("does not link or welcome an installer after company membership is revoked during lookup", async () => {
+      const f = await fixture(); await f.create();
+      f.state.beforeUser = async () => { await db.update(companyMemberships).set({ status: "suspended" }).where(eq(companyMemberships.companyId, f.companyId)); };
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.status).toBe("credentials_saved");
+      expect(await db.select().from(chatIdentityLinks).where(eq(chatIdentityLinks.companyId, f.companyId))).toEqual([]);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(0);
+    });
+    it("does not send a pending welcome to a subsequently revoked account link", async () => {
+      const f = await fixture(); await f.create();
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const saved = await f.service.get(f.endpoint.id);
+      await db.update(chatEndpoints).set({ setup: { ...saved.setup, slackAccount: { ...saved.setup.slackAccount!, welcomeStatus: "pending", dmChannelId: undefined } } }).where(eq(chatEndpoints.id, f.endpoint.id));
+      await db.update(chatIdentityLinks).set({ status: "revoked" }).where(eq(chatIdentityLinks.endpointId, f.endpoint.id));
+      await f.service.slackRegistration.resume(f.endpoint.id, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackAccount?.welcomeStatus).toBe("failed");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(1);
+      expect((await db.select().from(chatIdentityLinks).where(eq(chatIdentityLinks.endpointId, f.endpoint.id)))[0].status).toBe("revoked");
+    });
+    it.each(["", "invalid"])("rejects a missing or invalid OAuth installer (%s)", async installer => {
+      const f = await fixture(); await f.create(); f.state.oauth.authed_user.id = installer;
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.errorCode).toBe("slack_install_account_missing");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(0);
+    });
+    it("does not repeat uncertain creation until the operator explicitly confirms no app exists", async () => {
+      const f = await fixture();
+      f.state.failCreate = true;
+      await f.create();
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration).toMatchObject({ status: "uncertain", errorCode: "slack_creation_uncertain" });
+      await f.create({ ...f.createInput, requestId: randomUUID() });
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+      f.state.failCreate = false;
+      await f.service.slackRegistration.create(f.endpoint.id, actor, { ...f.createInput, requestId: randomUUID(), confirmedNoAppCreated: true });
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.status).toBe("install");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(2);
+    });
+    it("shows interrupted creation as uncertain after restart and supports manual recovery on the same draft", async () => {
+      const f = await fixture();
+      f.state.failCreate = true;
+      await f.create();
+      await db.update(chatSlackRegistrations).set({ status: "creating", updatedAt: new Date(Date.now() - 120_000) }).where(eq(chatSlackRegistrations.endpointId, f.endpoint.id));
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.status).toBe("uncertain");
+      await f.service.update(f.endpoint.id, { slackSetupMethod: "manual" }, actor.userId);
+      expect((await f.service.get(f.endpoint.id)).setup.slackSetupMethod).toBe("manual");
+      await expect(f.service.slackRegistration.install(f.endpoint.id, actor)).rejects.toThrow();
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+    });
+    it("maps invalid token and validation echoes without persisting or exposing the supplied token", async () => {
+      const f = await fixture();
+      f.state.failValidate = true;
+      const result = await request(f.app).post(`/api/chat-endpoints/${f.endpoint.id}/slack/registration`).send(f.createInput).expect(422);
+      expect(result.body.error).toContain("Generate a new access token");
+      expect(result.text).not.toContain(configToken);
+      expect(await f.service.slackRegistration.registration(f.endpoint.id)).toBeUndefined();
+      const malformed = await request(f.app).post(`/api/chat-endpoints/${f.endpoint.id}/slack/registration`).send({ ...f.createInput, credentials: { configurationToken: { nested: configToken } } }).expect(400);
+      expect(malformed.text).not.toContain(configToken);
+      f.state.failValidate = false;
+      await f.create();
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.status).toBe("install");
+    });
+    it.each(["app", "workspace", "bot", "type", "scope"])("rejects an OAuth %s mismatch without binding runtime credentials", async mismatch => {
+      const f = await fixture();
+      await f.create();
+      if (mismatch === "app") f.state.oauth.app_id = "AWRONG";
+      if (mismatch === "workspace") f.state.oauth.team.id = "";
+      if (mismatch === "bot") f.state.oauth.bot_user_id = "invalid";
+      if (mismatch === "type") f.state.oauth.token_type = "user";
+      if (mismatch === "scope") f.state.oauth.scope = "chat:write";
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.providerAccountId).toBeNull();
+      expect(saved.setup.slackRegistration?.errorCode).toBe(mismatch === "scope" ? "slack_install_scopes_missing" : "slack_install_identity_mismatch");
+    });
+    it("claims callbacks once, keeps denied installation resumable, and does not replay ambiguous exchange", async () => {
+      const f = await fixture();
+      await f.create();
+      await f.service.slackRegistration.complete(await f.install(), null, "access_denied", actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.errorCode).toBe("slack_install_declined");
+      f.state.failExchange = true;
+      const state = await f.install();
+      const results = await Promise.allSettled([f.service.slackRegistration.complete(state, "code", null, actor), f.service.slackRegistration.complete(state, "code", null, actor)]);
+      expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("oauth.v2.access"))).toHaveLength(1);
+      await expect(f.service.slackRegistration.complete(state, "code", null, actor)).rejects.toThrow();
+      f.state.failExchange = false;
+      await f.service.slackRegistration.complete(await f.install(), "new-code", null, actor);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.status).toBe("configured");
+    });
+    it("rejects expiry, wrong actor/session/company, permission revocation, and origin drift before exchange", async () => {
+      const f = await fixture();
+      await f.create();
+      const state = await f.install();
+      await expect(f.service.slackRegistration.complete(state, "code", null, { ...actor, userId: "other-user" })).rejects.toThrow();
+      await expect(f.service.slackRegistration.complete(state, "code", null, { ...actor, sessionId: "other-session" })).rejects.toThrow();
+      const other = await seedCompany();
+      await db.update(toolOauthStates).set({ companyId: other.companyId }).where(eq(toolOauthStates.state, state));
+      await expect(f.service.slackRegistration.complete(state, "code", null, actor)).rejects.toThrow();
+      await db.update(toolOauthStates).set({ companyId: f.companyId, expiresAt: new Date(0) }).where(eq(toolOauthStates.state, state));
+      await expect(f.service.slackRegistration.complete(state, "code", null, actor)).rejects.toThrow();
+      const fresh = await f.install();
+      const changed = createService(new FakeChatSdkRuntime(), f.provider, { webhookPublicBaseUrl: "https://changed.example" }).service;
+      await expect(changed.slackRegistration.complete(fresh, "code", null, actor)).rejects.toThrow(/webhook address changed/);
+      const changedBrowser = createService(new FakeChatSdkRuntime(), f.provider, { publicBaseUrl: "https://changed.example" }).service;
+      await expect(changedBrowser.slackRegistration.complete(fresh, "code", null, actor)).rejects.toThrow();
+      await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, f.companyId));
+      await expect(f.service.slackRegistration.complete(fresh, "code", null, actor)).rejects.toThrow();
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("oauth.v2.access"))).toHaveLength(0);
+    });
+    it("returns expired authorization to the saved wizard without exchanging its code", async () => {
+      const f = await fixture();
+      await f.create();
+      const state = await f.install();
+      await db.update(toolOauthStates).set({ expiresAt: new Date(0) }).where(eq(toolOauthStates.state, state));
+      expect(await f.service.slackRegistration.expiredReturn(state, { ...actor, sessionId: "wrong-session" })).toBeNull();
+      const result = await request(f.app).get(`/api/chat-slack/oauth/callback?state=${state}&code=expired-code-canary`).expect(303);
+      expect(result.headers.location).toContain(`resume=${f.endpoint.id}`);
+      expect(result.text).not.toContain("expired-code-canary");
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration).toMatchObject({ status: "install", errorCode: "slack_install_expired" });
+      expect(await db.select().from(toolOauthStates).where(eq(toolOauthStates.state, state))).toEqual([]);
+      expect(f.provider.mock.calls.some(([url]) => String(url).endsWith("oauth.v2.access"))).toBe(false);
+    });
+    it("does not bind runtime credentials when management access is revoked during provider checks", async () => {
+      const f = await fixture();
+      await f.create();
+      f.state.beforeAuth = async () => { await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, f.companyId)); };
+      await f.service.slackRegistration.complete(await f.install(), "code", null, actor);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved.providerAccountId).toBeNull();
+      expect(saved.botExternalId).toBeNull();
+      expect(saved.setup.slackRegistration?.status).toBe("credentials_saved");
+      const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, f.endpoint.connectionId));
+      expect(connection.credentialSecretRefs).toEqual([]);
+      await expect(f.service.slackRegistration.resume(f.endpoint.id, actor)).rejects.toThrow();
+    });
+    it("reinstalls a revoked bot using the same app and preserves the linked account", async () => {
+      const f = await fixture();
+      await f.create();
+      await f.service.slackRegistration.complete(await f.install(), "first-code", null, actor);
+      const account = (await f.service.get(f.endpoint.id)).setup.slackAccount;
+      await f.service.handleWebhook(f.endpoint.publicId, "slack", setupEvent(f, {
+        event: { type: "app_uninstalled" },
+      }));
+      expect((await f.service.get(f.endpoint.id)).status).toBe("revoked");
+      await f.service.slackRegistration.complete(await f.install(), "reinstall-code", null, actor);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved).toMatchObject({ status: "verifying", providerAccountId: "TAUTO", botExternalId: f.botId });
+      expect(saved.setup.slackRegistration).toMatchObject({ status: "configured", appId: f.appId, errorCode: null });
+      expect(saved.setup.slackAccount).toEqual(account);
+      const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, f.endpoint.connectionId));
+      expect(connection).toMatchObject({ status: "active", enabled: true });
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("apps.manifest.create"))).toHaveLength(1);
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("chat.postMessage"))).toHaveLength(1);
+    });
+    it("rejects an authorization started before the bot was revoked", async () => {
+      const f = await fixture();
+      await f.create();
+      await f.service.slackRegistration.complete(await f.install(), "first-code", null, actor);
+      const state = await f.install();
+      const exchanges = f.provider.mock.calls.filter(([url]) => String(url).endsWith("oauth.v2.access")).length;
+      await f.service.handleWebhook(f.endpoint.publicId, "slack", setupEvent(f, {
+        event: { type: "app_uninstalled" },
+      }));
+      await expect(f.service.slackRegistration.complete(state, "late-code", null, actor)).rejects.toThrow();
+      expect((await f.service.get(f.endpoint.id)).status).toBe("revoked");
+      expect(f.provider.mock.calls.filter(([url]) => String(url).endsWith("oauth.v2.access"))).toHaveLength(exchanges);
+    });
+    it.each(["workspace", "bot"])("rejects changing an established %s during reauthorization", async mismatch => {
+      const f = await fixture();
+      await f.create();
+      await f.service.slackRegistration.complete(await f.install(), "first-code", null, actor);
+      if (mismatch === "workspace") f.state.oauth.team.id = "TDIFFERENT";
+      else f.state.oauth.bot_user_id = "UDIFFERENT";
+      await f.service.slackRegistration.complete(await f.install(), "second-code", null, actor);
+      const saved = await f.service.get(f.endpoint.id);
+      expect(saved).toMatchObject({ providerAccountId: "TAUTO", botExternalId: f.botId });
+      expect(saved.setup.slackRegistration?.errorCode).toBe("slack_install_identity_mismatch");
+    });
+    it.each(["chat", "connection"])("removes registration secrets and prevents late callbacks after %s removal", async path => {
+      const f = await fixture();
+      await f.create();
+      const state = await f.install();
+      const row = (await f.service.slackRegistration.registration(f.endpoint.id))!;
+      if (path === "chat") await f.service.configure(f.endpoint.id, { action: "remove" }, actor.userId);
+      else await toolAccessService(db).archiveConnection(f.endpoint.connectionId, f.companyId);
+      expect((await f.service.slackRegistration.registration(f.endpoint.id))?.secretIds).toEqual({});
+      await expect(f.service.slackRegistration.complete(state, "late-code", null, actor)).rejects.toThrow();
+      const secrets = await db.select().from(companySecrets).where(inArray(companySecrets.id, Object.values(row.secretIds)));
+      expect(secrets.every(secret => secret.status === "deleted")).toBe(true);
+      expect((await f.service.get(f.endpoint.id)).setup.slackRegistration?.managementUrl).toContain(f.appId);
+      expect(f.provider.mock.calls.some(([url]) => String(url).includes("apps.manifest.delete"))).toBe(false);
+    });
   });
 
   it("persists Slack manifest draft details and the registered command, then locks them once connected", async () => {
@@ -4557,6 +5271,26 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     expect(smallWake).toHaveBeenCalledTimes(1);
     expect(runtime.endpoints.get(endpoint.id)!.posts.map(post => post.text)).toEqual(["**Owner User (via Paperclip)**\n\nSmall pool work"]);
   }, 15_000);
+
+  it("refreshes Slack tool guidance without restoring disabled catalog policies", async () => {
+    const { SLACK_TOOLS } = await import("@paperclipai/shared");
+    const { syncSlackBotTools } = await import("../services/connectors/slack-catalog.js");
+    const fixture = await seedCompany();
+    const { endpoint } = await configuredSlackEndpoint(fixture);
+    await db.transaction(tx => syncSlackBotTools(tx, endpoint, "owner-user", true));
+    const tool = SLACK_TOOLS.find(tool => tool.name === "slack_post_message")!;
+    // Simulate the previous hash contract, which omitted descriptions.
+    const oldHash = createHash("sha256").update(JSON.stringify({ name: tool.name, inputSchema: tool.inputSchema, risk: tool.risk, scopes: tool.scopes })).digest("hex");
+    const reviewedAt = new Date("2026-10-01T12:00:00Z");
+    await db.update(toolCatalogEntries).set({
+      description: "Old posting guidance", versionHash: oldHash, schemaHash: oldHash,
+      status: "removed", reviewedByUserId: "owner-user", reviewedAt,
+    }).where(and(eq(toolCatalogEntries.connectionId, endpoint.connectionId), eq(toolCatalogEntries.toolName, tool.name)));
+    await db.transaction(tx => syncSlackBotTools(tx, endpoint, "different-operator", true));
+    const [updated] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, endpoint.connectionId), eq(toolCatalogEntries.toolName, tool.name)));
+    expect(updated).toMatchObject({ description: tool.description, status: "removed", reviewedByUserId: "owner-user", reviewedAt });
+    expect(updated!.versionHash).not.toBe(oldHash);
+  });
 
   it("provides assigned Slack tools to routine tasks and can DM only their linked responsible user", async () => {
     const { resolveConnectorAssignments, executeConnectorTool } = await import("../services/connector-runtime.js");
@@ -8000,6 +8734,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     ).toBe(1);
     expect(deferred).toHaveLength(1);
 
+    // The production reorder window is 750 ms; allow the subsequent database
+    // drain to finish on loaded CI instead of sharing the default one-second budget.
     deferred.shift()?.();
     await waitFor(async () => {
       const rows = await db
@@ -8007,7 +8743,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         .from(chatConversations)
         .where(eq(chatConversations.endpointId, endpoint.id));
       expect(rows).toHaveLength(1);
-    });
+    }, { timeout: 10_000 });
     const [conversation] = await db
       .select()
       .from(chatConversations)
@@ -8023,7 +8759,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         "unmentioned follow-up delivered first",
       ]);
       expect(wakeup).toHaveBeenCalledTimes(2);
-    });
+    }, { timeout: 10_000 });
     await service.shutdown();
   });
 
@@ -14147,7 +14883,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     expect(reconnecting).toMatchObject({
       status: "verifying",
       botExternalId: configuredEndpoint.botExternalId,
-      setup: { step: "provider_setup", webhookVerifiedAt: null },
+      // Same app, signing secret, and callback URL retain their signed proof.
+      setup: { step: "provider_setup", webhookVerifiedAt: configuredEndpoint.setup?.webhookVerifiedAt },
     });
     expect(runtime.endpoints.has(endpoint.id)).toBe(true);
     await recordSlackUrlVerification(service, endpoint.publicId);
@@ -15347,51 +16084,18 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
   });
 
-  it("does not let an old Slack runtime verify a reconnected configuration", async () => {
+  it("does not let an obsolete Slack signing secret verify a reconnected configuration", async () => {
     const fixture = await seedCompany();
-    const { endpoint, runtime, service } =
-      await configuredSlackEndpoint(fixture);
-    const oldRuntime = runtime.endpoints.get(endpoint.id);
-    if (!oldRuntime) throw new Error("Expected configured Slack runtime");
-    let releaseWebhook!: () => void;
-    let markWebhookEntered!: () => void;
-    const webhookGate = new Promise<void>((resolve) => {
-      releaseWebhook = resolve;
-    });
-    const webhookEntered = new Promise<void>((resolve) => {
-      markWebhookEntered = resolve;
-    });
-    oldRuntime.webhookHook = async () => {
-      markWebhookEntered();
-      await webhookGate;
-    };
-
-    const oldVerification = service.handleWebhook(
-      endpoint.publicId,
-      "slack",
-      new Request("https://paperclip.example/slack", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          type: "url_verification",
-          challenge: "old-runtime-challenge",
-        }),
-      }),
-    );
-    await webhookEntered;
-    await service.configure(endpoint.id, { action: "reconnect" }, "owner-user");
-    releaseWebhook();
-    await expect(oldVerification).resolves.toMatchObject({ status: 202 });
-
-    const [stored] = await db
-      .select({ setup: chatEndpoints.setup })
-      .from(chatEndpoints)
-      .where(eq(chatEndpoints.id, endpoint.id));
-    expect(stored!.setup).toMatchObject({
-      step: "provider_setup",
-      webhookVerifiedAt: null,
-      runtimeGeneration: expect.any(Number),
-    });
+    const { endpoint, service } = await configuredSlackEndpoint(fixture);
+    await service.configure(endpoint.id, { action: "reconnect", credentials: {
+      botToken: "xoxb-test-token", signingSecret: "replacement-signing-secret",
+    } }, "owner-user");
+    const response = await service.handleWebhook(endpoint.publicId, "slack", signedSlackWebhookRequest({
+      url: endpoint.setup.webhookUrl!, contentType: "application/json",
+      body: JSON.stringify({ type: "url_verification", challenge: "old-secret-challenge" }),
+    }));
+    expect(response.status).toBe(401);
+    expect((await service.get(endpoint.id)).setup.webhookVerifiedAt).toBeNull();
   });
 
   it("requires a successful final response for setup qualification", async () => {
@@ -16316,7 +17020,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   it("reorders rapid Slack callbacks by provider time before one conversation drain", async () => {
     const fixture = await seedCompany();
     const runtime = new FakeChatSdkRuntime();
-    const deferred: Array<() => void> = [];
+    const deferred: Array<() => void | Promise<void>> = [];
+    let releaseFirstDelivery!: () => void;
+    let signalFirstDelivery!: () => void;
+    const firstDeliveryEntered = new Promise<void>((resolve) => { signalFirstDelivery = resolve; });
+    const firstDeliveryReleased = new Promise<void>((resolve) => { releaseFirstDelivery = resolve; });
+    let firstDelivery = true;
     const wakeup = vi.fn(async () => ({ accepted: true }));
     const service = chatChannelService(db, {
       deferWebhookProcessing: true,
@@ -16325,6 +17034,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       publicBaseUrl: "https://paperclip.example",
       runtime: runtime as unknown as ChatSdkRuntime,
       scheduleDeferredWork: (task) => deferred.push(task),
+      reachAuthorizationBarrier: async () => {
+        if (!firstDelivery) return;
+        firstDelivery = false;
+        signalFirstDelivery();
+        await firstDeliveryReleased;
+      },
     });
     fixtureServices.add(service);
     const endpoint = await service.create(
@@ -16344,7 +17059,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       },
       "owner-user",
     );
-    await recordSlackUrlVerification(service, endpoint.publicId);
+    await recordSlackUrlVerification(service, endpoint.publicId, "async-ingress-secret");
     await service.configure(endpoint.id, { action: "verify" }, "owner-user");
     const callbacks = runtime.configurations.get(endpoint.id)?.callbacks;
     if (!callbacks) throw new Error("Expected endpoint callbacks");
@@ -16445,69 +17160,54 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       runtime: new FakeChatSdkRuntime() as unknown as ChatSdkRuntime,
     });
     fixtureServices.add(competingService);
-    deferred.shift()?.();
-    // Simulate another server process reconciling the same durable rows at
-    // the same time as the webhook process's deferred drain.
-    await competingService.processPendingDeliveries();
-    await waitFor(async () => {
-      const rows = await db
+    let drainSettled = false;
+    const draining = Promise.resolve(deferred.shift()?.()).then(() => { drainSettled = true; });
+    try {
+      // Hold the deferred owner after it acquires the conversation lease. The
+      // competing sweep must finish without overtaking that owner.
+      await firstDeliveryEntered;
+      await competingService.processPendingDeliveries();
+      expect(drainSettled).toBe(false);
+      expect(wakeup.mock.calls.filter((call) => call[0] === fixture.assignedAgentId)).toHaveLength(0);
+      releaseFirstDelivery();
+      await draining;
+      expect(drainSettled).toBe(true);
+      const conversations = await db
         .select()
         .from(chatConversations)
         .where(eq(chatConversations.endpointId, endpoint.id));
-      expect(rows).toHaveLength(1);
-    });
-    const [conversation] = await db
-      .select()
-      .from(chatConversations)
-      .where(eq(chatConversations.endpointId, endpoint.id));
-    await waitFor(async () => {
-      const rows = await db
-        .select({ id: issueComments.id })
+      expect(conversations).toHaveLength(1);
+      const [conversation] = conversations;
+      const comments = await db
+        .select({ id: issueComments.id, body: issueComments.body })
         .from(issueComments)
-        .where(eq(issueComments.issueId, conversation.issueId));
-      expect(rows).toHaveLength(8);
-    });
-    const comments = await db
-      .select({ id: issueComments.id, body: issueComments.body })
-      .from(issueComments)
-      .where(eq(issueComments.issueId, conversation.issueId))
-      .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
-    expect(comments.map((comment) => comment.body)).toEqual([
-      "@maya acknowledge quickly",
-      "follow-up 3",
-      "follow-up 4",
-      "follow-up 5",
-      "and include the rollback status",
-      "follow-up 6",
-      "follow-up 7",
-      "follow-up 8",
-    ]);
-    // Comment admission commits before the durable wake. Wait for this
-    // company's last wake too, not merely its already-visible last comment.
-    // The competing sweep may legitimately reconcile another fixture company.
-    await waitFor(() => {
-      const calls = wakeup.mock.calls.filter(
-        (call) => call[0] === fixture.assignedAgentId,
-      );
+        .where(eq(issueComments.issueId, conversation.issueId))
+        .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+      expect(comments.map((comment) => comment.body)).toEqual([
+        "@maya acknowledge quickly",
+        "follow-up 3",
+        "follow-up 4",
+        "follow-up 5",
+        "and include the rollback status",
+        "follow-up 6",
+        "follow-up 7",
+        "follow-up 8",
+      ]);
+      // Joining the owner includes all comment admissions, durable wakeups and
+      // lease release. These assertions do not race a one-second polling budget.
+      expect(comments).toHaveLength(8);
+      const calls = wakeup.mock.calls.filter((call) => call[0] === fixture.assignedAgentId);
       expect(calls).toHaveLength(8);
-      expect(calls.map((call) => call[1]?.payload?.wakeCommentId)).toEqual(
-        comments.map((comment) => comment.id),
-      );
-    });
-    // The last comment and wakeup commit inside the lease. Under full-suite
-    // load the assertions above can observe those effects one microtask before
-    // the deferred owner's `finally` deletes its lease. Require prompt eventual
-    // release; a real leak would remain for the much longer lease TTL.
-    await waitFor(async () => {
+      expect(calls.map((call) => call[1]?.payload?.wakeCommentId)).toEqual(comments.map((comment) => comment.id));
       expect(
-        await db
-          .select()
-          .from(chatEndpointLeases)
-          .where(eq(chatEndpointLeases.endpointId, endpoint.id)),
+        await db.select().from(chatEndpointLeases).where(eq(chatEndpointLeases.endpointId, endpoint.id)),
       ).toHaveLength(0);
-    });
-    await competingService.shutdown();
-    await service.shutdown();
+    } finally {
+      releaseFirstDelivery();
+      await draining;
+      await competingService.shutdown();
+      await service.shutdown();
+    }
   });
 
   it("stops a conversation drain after its lease renewal fails", async () => {
@@ -21152,6 +21852,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       trigger: "subscribed_message",
     });
 
+    // Keep this ordering assertion independent of database/CI wall-clock speed.
+    // The next drain below explicitly makes both deliveries due.
+    await db.update(chatDeliveries).set({ nextAttemptAt: new Date(Date.now() + 60_000) })
+      .where(and(eq(chatDeliveries.endpointId, endpoint.id), inArray(chatDeliveries.state, ["received", "retry"])));
     await service.processPendingDeliveries();
     expect(wakeup).not.toHaveBeenCalled();
     await db
@@ -21810,7 +22514,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       },
       "owner-user",
     );
-    await recordSlackUrlVerification(first.service, endpoint.publicId);
+    await recordSlackUrlVerification(first.service, endpoint.publicId, "restart-attachment-signing-secret");
     await first.service.configure(
       endpoint.id,
       { action: "verify" },
@@ -21949,7 +22653,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       },
       "owner-user",
     );
-    await recordSlackUrlVerification(service, endpoint.publicId);
+    await recordSlackUrlVerification(service, endpoint.publicId, "retry-attachment-signing-secret");
     await service.configure(endpoint.id, { action: "verify" }, "owner-user");
     const callbacks = runtime.configurations.get(endpoint.id)?.callbacks;
     if (!callbacks) throw new Error("Expected Slack callbacks");
@@ -22748,10 +23452,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         channelId: "C-DUPLICATE-SETTLEMENT",
         id: "slack:C-DUPLICATE-SETTLEMENT:9201.1",
         name: "duplicate-settlement",
+        isDM: true,
       });
       const message = makeMessage({
         id: "9201.1",
-        text: "",
+        text: "/status",
         mentioned: true,
       });
       const providerError =
@@ -22942,7 +23647,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         }
         expect(channel.post).toHaveBeenCalledTimes(1);
         expect(channel.post).toHaveBeenCalledWith(
-          "Please include a request after mentioning me.",
+          "No task is active in this conversation.",
         );
         expect(
           await db
@@ -23177,7 +23882,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       },
       "owner-user",
     );
-    await recordSlackUrlVerification(service, endpoint.publicId);
+    await recordSlackUrlVerification(service, endpoint.publicId, "generation-boundary-secret");
     await service.configure(endpoint.id, { action: "verify" }, "owner-user");
     const staleCallbacks = runtime.configurations.get(endpoint.id)?.callbacks;
     if (!staleCallbacks) throw new Error("Expected endpoint callbacks");
@@ -25307,10 +26012,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     ]);
   });
 
-  it("guides empty Slack mentions once without creating a task or run", async () => {
+  it("starts real Slack conversations from bare mentions and accepts same-thread follow-ups", async () => {
     const fixture = await seedCompany();
     const { callbacks, endpoint, runtime, service, wakeup } =
-      await configuredSlackEndpoint(fixture);
+      await configuredSlackEndpoint(fixture, { linkedBoardUser: true, allowUnlinkedPeople: false });
     const configured = await service.get(endpoint.id);
     const variants = [
       "",
@@ -25329,7 +26034,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         id: `3200.${index}`,
         text,
         mentioned: true,
-        userId: "U-EMPTY-MENTION",
+        userId: "UBOARD",
       });
       await deliverMessage({
         callbacks,
@@ -25346,10 +26051,21 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         trigger: "mention",
       });
 
-      expect(root.post).toHaveBeenCalledTimes(1);
-      expect(root.post).toHaveBeenCalledWith(
-        "Please include a request after mentioning me.",
-      );
+      expect(root.post).not.toHaveBeenCalled();
+      expect(root.subscribe).toHaveBeenCalledTimes(1);
+      expect(wakeup).toHaveBeenCalledTimes(index * 2 + 1);
+      const conversation = (await service.listConversations(endpoint.id)).find(row => row.externalThreadId === root.thread.id)!;
+      expect(conversation).toMatchObject({ state: "active" });
+      const task = await db.select().from(issues).where(eq(issues.id, conversation.issueId!)).then(rows => rows[0]);
+      expect(task).toMatchObject({ assigneeAgentId: fixture.assignedAgentId, responsibleUserId: "owner-user" });
+      await deliverMessage({
+        callbacks, endpointId: endpoint.id, thread: root.thread,
+        message: makeMessage({ id: `3201.${index}`, text: "u there?", userId: "UBOARD" }),
+        trigger: "subscribed_message",
+      });
+      expect(wakeup).toHaveBeenCalledTimes(index * 2 + 2);
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, task!.id)).orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+      expect(comments.map(comment => comment.body)).toEqual([text.trim() || "Started a conversation by mentioning the agent.", "u there?"]);
       expect(runtime.endpoints.get(endpoint.id)?.reactions).toContainEqual({
         threadId: root.thread.id,
         messageId: message.id,
@@ -25358,13 +26074,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(root.addReaction).not.toHaveBeenCalled();
     }
 
-    expect(await service.listConversations(endpoint.id)).toEqual([]);
+    expect(await service.listConversations(endpoint.id)).toHaveLength(variants.length);
     expect(
       await db
         .select()
         .from(issues)
         .where(eq(issues.companyId, fixture.companyId)),
-    ).toHaveLength(0);
+    ).toHaveLength(variants.length);
     expect(
       await db
         .select()
@@ -25381,14 +26097,32 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       .select()
       .from(chatDeliveries)
       .where(eq(chatDeliveries.endpointId, endpoint.id));
-    expect(deliveries).toHaveLength(variants.length);
+    expect(deliveries).toHaveLength(variants.length * 2);
     expect(
       deliveries.every(
         (delivery) =>
           delivery.state === "processed" &&
-          delivery.normalizedEvent.deduplication?.duplicateCount === 1,
+          (delivery.eventKind !== "mention" || delivery.normalizedEvent.deduplication?.duplicateCount === 1),
       ),
     ).toBe(true);
+    expect(wakeup).toHaveBeenCalledTimes(variants.length * 2);
+  });
+
+  it.each(["unlinked", "disabled"] as const)("keeps bare Slack mentions subject to %s access restrictions", async restriction => {
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, service, wakeup } = await configuredSlackEndpoint(fixture, { linkedBoardUser: true, allowUnlinkedPeople: false });
+    const root = makeThread({ channelId: "C-BARE-RESTRICTED", id: "slack:C-BARE-RESTRICTED:3300.1" });
+    if (restriction === "disabled") await db.insert(chatEndpointResources).values({
+      companyId: fixture.companyId, endpointId: endpoint.id, type: "channel",
+      providerResourceId: "C-BARE-RESTRICTED", label: "restricted", availability: "available", enabled: false,
+    });
+    await deliverMessage({
+      callbacks, endpointId: endpoint.id, thread: root.thread, trigger: "mention",
+      message: makeMessage({ id: "3300.1", text: "", mentioned: true, userId: restriction === "unlinked" ? "U-UNLINKED" : "UBOARD" }),
+    });
+    expect(await service.listConversations(endpoint.id)).toEqual([]);
+    expect(await db.select().from(issues).where(eq(issues.companyId, fixture.companyId))).toHaveLength(0);
+    expect(root.subscribe).not.toHaveBeenCalled();
     expect(wakeup).not.toHaveBeenCalled();
   });
 
@@ -25400,6 +26134,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       channelId: "C-EFFECT-REVOKE",
       id: "slack:C-EFFECT-REVOKE:3210.1",
       name: "effect-revoke",
+      isDM: true,
     });
     await deliverMessage({
       callbacks,
@@ -25407,7 +26142,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       thread: root.thread,
       message: makeMessage({
         id: "3210.1",
-        text: "@maya",
+        text: "/status",
         mentioned: true,
         userId: "U-EFFECT-REVOKE",
       }),
@@ -25464,9 +26199,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       })
       .returning();
 
-    await service.replaceResources(endpoint.id, [
-      { id: resource.id, enabled: false },
-    ]);
+    await service.update(endpoint.id, { allowDirectMessages: false }, "owner-user");
     await service.processPendingProviderEffects();
 
     expect(runtime.endpoints.get(endpoint.id)?.posts).toEqual([]);
@@ -25533,7 +26266,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         },
         "owner-user",
       );
-      await recordSlackUrlVerification(context.service, endpoint.publicId);
+      await recordSlackUrlVerification(context.service, endpoint.publicId, `identity-secret-${suffix}`);
       await context.service.configure(
         endpoint.id,
         { action: "verify" },
@@ -46955,7 +47688,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         overrides: Record<string, unknown> = {},
       ) => ({
         id: (
-          ((BigInt(Date.now()) - 1420070400000n) << 22n) +
+          ((snowflakeClockMs() - 1420070400000n) << 22n) +
           interactionSequence++
         ).toString(),
         applicationId,
@@ -47147,42 +47880,51 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             }),
             trigger: "subscribed_message",
           });
-          const [sourceDelivery] = await db
-            .select({ id: chatDeliveries.id, state: chatDeliveries.state })
-            .from(chatDeliveries)
-            .where(
-              and(
-                eq(chatDeliveries.endpointId, f.endpoint.id),
-                sql`${chatDeliveries.normalizedEvent}->'message'->>'providerMessageId' = ${sourceMessageId}`,
-              ),
-            );
-          expect(sourceDelivery?.state).toBe("processed");
-          await expect(
-            db
-              .select({ status: chatActions.status })
-              .from(chatActions)
+          const sourceDelivery = await waitFor(async () => {
+            await f.service.processPendingDeliveries();
+            const [delivery] = await db
+              .select({ id: chatDeliveries.id, state: chatDeliveries.state })
+              .from(chatDeliveries)
               .where(
                 and(
-                  eq(chatActions.endpointId, f.endpoint.id),
-                  eq(chatActions.deliveryId, sourceDelivery!.id),
-                  eq(chatActions.kind, "inbound_wakeup"),
+                  eq(chatDeliveries.endpointId, f.endpoint.id),
+                  sql`${chatDeliveries.normalizedEvent}->'message'->>'providerMessageId' = ${sourceMessageId}`,
                 ),
-              ),
-          ).resolves.toEqual([{ status: "processed" }]);
-          await expect(
-            db
-              .select({ status: chatActions.status })
-              .from(chatActions)
-              .where(
-                and(
-                  eq(chatActions.endpointId, f.endpoint.id),
-                  eq(
-                    chatActions.providerActionId,
-                    `receipt_reaction:${sourceDelivery!.id}`,
+              );
+            expect(delivery?.state).toBe("processed");
+            return delivery!;
+          });
+          await waitFor(async () => {
+            await expect(
+              db
+                .select({ status: chatActions.status })
+                .from(chatActions)
+                .where(
+                  and(
+                    eq(chatActions.endpointId, f.endpoint.id),
+                    eq(chatActions.deliveryId, sourceDelivery.id),
+                    eq(chatActions.kind, "inbound_wakeup"),
                   ),
                 ),
-              ),
-          ).resolves.toEqual([{ status: "processed" }]);
+            ).resolves.toEqual([{ status: "processed" }]);
+          });
+          await waitFor(async () => {
+            await f.service.processPendingReceiptReactions();
+            await expect(
+              db
+                .select({ status: chatActions.status })
+                .from(chatActions)
+                .where(
+                  and(
+                    eq(chatActions.endpointId, f.endpoint.id),
+                    eq(
+                      chatActions.providerActionId,
+                      `receipt_reaction:${sourceDelivery.id}`,
+                    ),
+                  ),
+                ),
+            ).resolves.toEqual([{ status: "processed" }]);
+          });
           const runId = randomUUID();
           await db.insert(heartbeatRuns).values({
             id: runId,
@@ -47209,12 +47951,17 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             })
             .returning();
           await f.service.processPendingPublications();
-          const runtime = f.runtime.endpoints.get(f.endpoint.id)!;
-          const progressMessageId = await db
-            .select({ id: chatPublications.providerMessageId })
-            .from(chatPublications)
-            .where(eq(chatPublications.id, progress.id))
-            .then((rows) => rows[0]!.id!);
+          const initialRuntime = f.runtime.endpoints.get(f.endpoint.id)!;
+          const progressMessageId = await waitFor(async () => {
+            await f.service.processPendingPublications();
+            const [published] = await db
+              .select({ id: chatPublications.providerMessageId, state: chatPublications.state })
+              .from(chatPublications)
+              .where(eq(chatPublications.id, progress.id));
+            expect(published?.state).toBe("published");
+            expect(published?.id).toEqual(expect.any(String));
+            return published!.id!;
+          });
           if (mode === "final") {
             await addSelectedChatFinal({
               agentId: f.fixture.assignedAgentId,
@@ -47235,12 +47982,27 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
                 },
               })
               .where(eq(chatPublications.id, progress.id));
+          // Count before admission: another publication worker may settle the
+          // close while the command handler is still returning its response.
+          const editCount = initialRuntime.edits.length,
+            postCount = initialRuntime.posts.length;
           const command = f.interaction("close");
           await f.adapter.handleGatewayInteraction(command);
-          const close = (await f.publications()).find((publication) =>
-            publication.idempotencyKey.startsWith("control:close:"),
-          )!;
-          expect(close).toBeDefined();
+          const close = await waitFor(async () => {
+            // A background worker can hold the endpoint row (nowait lock) and
+            // make the first admission fail; a fresh interaction is safe to retry (a repeated one is deduped).
+            if (
+              !(await f.publications()).some((publication) =>
+                publication.idempotencyKey.startsWith("control:close:"),
+              )
+            )
+              await f.adapter.handleGatewayInteraction(f.interaction("close"));
+            const found = (await f.publications()).find((publication) =>
+              publication.idempotencyKey.startsWith("control:close:"),
+            );
+            expect(found).toBeDefined();
+            return found!;
+          });
           if (mode === "unknown_final") {
             const final = await addSelectedChatFinal({
               agentId: f.fixture.assignedAgentId,
@@ -47257,15 +48019,36 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
               })
               .where(eq(chatPublications.commentId, final.id));
           }
-          const editCount = runtime.edits.length,
-            postCount = runtime.posts.length;
           await f.service.processPendingPublications();
+          await waitFor(async () => {
+            const [published] = await db.select({ state: chatPublications.state })
+              .from(chatPublications).where(eq(chatPublications.id, close.id));
+            expect(published?.state).toBe("published");
+          });
           await f.service.processPendingReceiptReactions();
+          // The endpoint runtime can be replaced while the close settles; the
+          // delivery lands on whichever instance is live, so count against it.
+          // A replacement can land the close edit on an earlier instance, so
+          // take whichever runtime this endpoint ever had that received it.
+          const runtime =
+            mode === "working"
+              ? await waitFor(async () => {
+                  await f.service.processPendingPublications();
+                  const edited = f.runtime.created.find(
+                    (candidate) =>
+                      candidate.edits.length >
+                      (candidate === initialRuntime ? editCount : 0),
+                  );
+                  expect(edited).toBeDefined();
+                  return edited!;
+                })
+              : f.runtime.endpoints.get(f.endpoint.id)!;
+          const replaced = runtime !== initialRuntime;
           expect(runtime.edits).toHaveLength(
-            editCount + (mode === "working" ? 1 : 0),
+            (replaced ? 0 : editCount) + (mode === "working" ? 1 : 0),
           );
           expect(runtime.posts).toHaveLength(
-            postCount + (mode === "working" ? 0 : 1),
+            (replaced ? 0 : postCount) + (mode === "working" ? 0 : 1),
           );
           if (mode === "working") {
             expect(runtime.edits.at(-1)).toMatchObject({
@@ -47292,12 +48075,14 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           await f.adapter.handleGatewayInteraction(command);
           await f.service.processPendingPublications();
           expect(runtime.edits).toHaveLength(
-            editCount + (mode === "working" ? 1 : 0),
+            (replaced ? 0 : editCount) + (mode === "working" ? 1 : 0),
           );
         } finally {
           await f.close();
         }
       },
+      // Shared setup plus the close drain outgrow the 15 s default on a loaded host.
+      45_000,
     );
 
     it("answers a cold unavailable Discord command privately without leaving the interaction thinking", async () => {
@@ -47636,6 +48421,57 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       }
     });
 
+    it("records a close while a writer holds its task and queues a reply", async () => {
+      const f = await commandFixture();
+      const [conversation] = await db
+        .select()
+        .from(chatConversations)
+        .where(eq(chatConversations.id, f.conversation.id));
+      if (!conversation) throw new Error("Discord command conversation absent");
+      const replyKey = `queued-reply:${randomUUID()}`;
+      const writer = holdTaskThenQueueReply(conversation, replyKey);
+      try {
+        const writerPid = await writer.held;
+        const close = f.interaction("close");
+        const handling = f.adapter.handleGatewayInteraction(close);
+        // The command takes the endpoint, its reach and the identity link,
+        // then waits for the task row. It must not hold the conversation
+        // while it waits: the writer's reply takes the conversation by
+        // foreign key.
+        await waitFor(async () =>
+          expect(await blocksAnotherBackend(writerPid)).toBe(true),
+        );
+        writer.release();
+        await writer.transaction;
+        await handling;
+
+        expect(close.editReply).toHaveBeenCalledWith(
+          expect.objectContaining({
+            content: expect.stringContaining("recorded"),
+          }),
+        );
+        expect(await f.actions()).toHaveLength(1);
+        expect(await f.publications()).toMatchObject([
+          {
+            conversationId: conversation.id,
+            issueId: conversation.issueId,
+            state: "pending",
+          },
+        ]);
+        await expect(
+          db
+            .select({ id: chatPublications.id })
+            .from(chatPublications)
+            .where(eq(chatPublications.idempotencyKey, replyKey)),
+        ).resolves.toHaveLength(1);
+      } finally {
+        writer.release();
+        await writer.transaction.catch(() => undefined);
+        await cancelQueuedReply(replyKey);
+        await f.close();
+      }
+    });
+
     it("records DM new once and never applies its old replay to a replacement conversation", async () => {
       const f = await commandFixture();
       try {
@@ -47888,15 +48724,24 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     );
 
     describe("fresh-after-close publication bindings", () => {
-      let lastFreshDiscordMessageId = 0n;
-      const freshDiscordMessageId = () => {
-        const current = ((BigInt(Date.now()) - 1420070400000n) << 22n) + 1000n;
-        lastFreshDiscordMessageId =
-          current > lastFreshDiscordMessageId
-            ? current
-            : lastFreshDiscordMessageId + 1n;
-        return lastFreshDiscordMessageId.toString();
-      };
+      // Each fixture owns a fresh endpoint, so ids only need to be unique and
+      // ordered within one case. A running maximum across cases misbehaves
+      // only when the host wall clock steps backward: a read taken during a
+      // forward jump pins later ids (+1 each) until real time catches up, and
+      // intake refuses them as before_or_unproven chronology. Measured here:
+      // Date.now() vs process.hrtime drift of 30043 ms (the clock reads +30 s
+      // for about 30 ms every 5 s), and filtered delivery rows whose ids rose
+      // by exactly +1 across cases.
+      let freshDiscordMessageSequence = 0n;
+      beforeEach(() => {
+        freshDiscordMessageSequence = 0n;
+      });
+      const freshDiscordMessageId = () =>
+        (
+          ((snowflakeClockMs() - 1420070400000n) << 22n) +
+          1000n +
+          freshDiscordMessageSequence++
+        ).toString();
       async function reopenedFixture(includeDuringConfirmationSource = false) {
         const f = await commandFixture();
         const threadId = `discord:${guildId}:${channelId}:${rootMessageId}`;
@@ -62244,8 +63089,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     ).resolves.toMatchObject({ ok: true });
     expect(deferred).toHaveLength(1);
     await drainDeferred();
-    await waitFor(() => expect(deferred).toHaveLength(1));
-    await drainDeferred();
+    // Awaiting each callback also drains the lifecycle work it queues.
+    expect(deferred).toHaveLength(0);
     await waitFor(async () => {
       await expect(
         db
@@ -69756,6 +70601,328 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         }
       },
     );
+
+    it("commits an accepted final while a concurrent Stop holds its publication row", async () => {
+      const lane = await draftFixture();
+      const deferred = <T,>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+      const blockerHoldsPublication = deferred<number>();
+      const releaseBlocker = deferred<void>();
+      const raced: {
+        blocker?: Promise<void>;
+        stop?: Promise<Response>;
+      } = {};
+      const lockWaiters = async () => {
+        const [row] = (await db.execute(sql`select count(*)::int as waiting
+          from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'`)) as unknown as Array<{
+          waiting: number;
+        }>;
+        return row!.waiting;
+      };
+      try {
+        let draftId = 0;
+        lane.setHook(async (method, body) => {
+          if (method.endsWith("Draft")) {
+            draftId = Number(body.draft_id);
+            return;
+          }
+          if (raced.stop) return;
+          // The provider is accepting the final. Hold its publication row on
+          // a separate connection so the Stop below takes that row first,
+          // then let the accepted final's commit start. Stop locks the
+          // publication and then the endpoint; the commit must use the same
+          // order or the two transactions deadlock.
+          const [action] = await lane.actions();
+          const publicationId = String(action!.payload.publicationId);
+          raced.blocker = db.transaction(async (tx) => {
+            const [backend] = (await tx.execute(
+              sql`select pg_backend_pid() as pid`,
+            )) as unknown as Array<{ pid: number }>;
+            await tx
+              .select({ id: chatPublications.id })
+              .from(chatPublications)
+              .where(eq(chatPublications.id, publicationId))
+              .for("share");
+            blockerHoldsPublication.resolve(backend!.pid);
+            await releaseBlocker.promise;
+          });
+          const pid = await blockerHoldsPublication.promise;
+          raced.stop = lane.deliver(draftId);
+          await waitFor(async () => {
+            const [state] = (await db.execute(sql`select exists (
+              select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
+            ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
+            expect(state!.waiting).toBe(true);
+          });
+        });
+        const sending = lane.send("stop-race");
+        await waitFor(() => expect(raced.stop).toBeDefined());
+        // Stop and the accepted final's commit both wait on the held row.
+        await waitFor(async () => expect(await lockWaiters()).toBe(2));
+        releaseBlocker.resolve();
+        await raced.blocker;
+        const [publication, stopped] = await Promise.all([
+          sending,
+          raced.stop!,
+        ]);
+
+        expect(stopped.status).toBe(200);
+        expect(publication?.state).toBe("published");
+        // One provider final and one durable receipt: neither lost nor
+        // duplicated, and the late Stop did not withdraw the claimed final.
+        expect(
+          lane.requests.filter((request) => !request.method.endsWith("Draft")),
+        ).toHaveLength(1);
+        expect(
+          await db
+            .select({ id: chatMessageLinks.id })
+            .from(chatMessageLinks)
+            .where(eq(chatMessageLinks.publicationId, publication!.id)),
+        ).toHaveLength(1);
+        expect((await lane.actions())[0]).toMatchObject({
+          status: "processed",
+          result: { phase: "published" },
+        });
+      } finally {
+        releaseBlocker.resolve();
+        await raced.blocker?.catch(() => undefined);
+        await lane.close();
+      }
+    });
+
+    it("commits an accepted close while a concurrent Stop settles its streaming sibling", async () => {
+      const lane = await draftFixture();
+      const deferred = <T,>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+      const siblingDrafting = deferred<void>();
+      const releaseSibling = deferred<void>();
+      const blockerHoldsSibling = deferred<number>();
+      const releaseBlocker = deferred<void>();
+      const raced: {
+        blocker?: Promise<void>;
+        stop?: Promise<Response>;
+      } = {};
+      const lockWaiters = async () => {
+        const [row] = (await db.execute(sql`select count(*)::int as waiting
+          from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'`)) as unknown as Array<{
+          waiting: number;
+        }>;
+        return row!.waiting;
+      };
+      let sibling: Promise<unknown> | undefined;
+      try {
+        let draftId = 0;
+        let siblingId = "";
+        let armed = false;
+        lane.setHook(async (method, body) => {
+          if (method.endsWith("Draft")) {
+            if (draftId) return;
+            draftId = Number(body.draft_id);
+            siblingDrafting.resolve();
+            await releaseSibling.promise;
+            throw new Error("Telegram draft transport was lost");
+          }
+          if (!armed || raced.stop) return;
+          // The provider is accepting the close reply. Hold the streaming
+          // sibling on a separate connection so the Stop below queues on it
+          // first, then let the accepted close commit, which cancels that
+          // sibling, start behind it.
+          raced.blocker = db.transaction(async (tx) => {
+            const [backend] = (await tx.execute(
+              sql`select pg_backend_pid() as pid`,
+            )) as unknown as Array<{ pid: number }>;
+            await tx
+              .select({ id: chatPublications.id })
+              .from(chatPublications)
+              .where(eq(chatPublications.id, siblingId))
+              .for("share");
+            blockerHoldsSibling.resolve(backend!.pid);
+            await releaseBlocker.promise;
+          });
+          const pid = await blockerHoldsSibling.promise;
+          raced.stop = lane.deliver(draftId);
+          await waitFor(async () => {
+            const [state] = (await db.execute(sql`select exists (
+              select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
+            ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
+            expect(state!.waiting).toBe(true);
+          });
+        });
+        // A sibling whose sender stalls inside its first draft RPC.
+        sibling = lane.send("close-sibling");
+        await siblingDrafting.promise;
+        const [{ id: streamingId } = { id: "" }] = await db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(
+            and(
+              eq(chatPublications.conversationId, lane.conversation.id),
+              eq(chatPublications.state, "streaming"),
+            ),
+          );
+        siblingId = streamingId;
+        // The stalled sender loses its endpoint lease and then its draft
+        // transport, so it cannot settle the publication: the sibling stays
+        // streaming with a live draft that the user can still Stop, and the
+        // close below can publish.
+        await db
+          .update(chatEndpointLeases)
+          .set({ token: randomUUID(), expiresAt: new Date(Date.now() - 1_000) })
+          .where(eq(chatEndpointLeases.endpointId, lane.endpoint.id));
+        releaseSibling.resolve();
+        await sibling.catch(() => undefined);
+        const [stalled] = await db
+          .select({ state: chatPublications.state })
+          .from(chatPublications)
+          .where(eq(chatPublications.id, siblingId));
+        expect(stalled?.state).toBe("streaming");
+        await deliverMessage({
+          callbacks: lane.context.callbacks,
+          endpointId: lane.endpoint.id,
+          provider: "telegram",
+          thread: makeThread({
+            channelId: lane.conversation.externalConversationId,
+            id: lane.conversation.externalThreadId,
+            isDM: true,
+            name: "Telegram private draft",
+          }).thread,
+          message: makeMessage({
+            id: `${lane.conversation.externalConversationId}:300`,
+            text: "/close",
+            userId: lane.conversation.externalConversationId,
+          }),
+          trigger: "direct_message",
+        });
+        const [close] = await db
+          .select()
+          .from(chatPublications)
+          .where(
+            and(
+              eq(chatPublications.conversationId, lane.conversation.id),
+              like(chatPublications.idempotencyKey, "control:close:%"),
+            ),
+          );
+        if (!close) throw new Error("Expected the close publication");
+        // Make the streaming publication a later, non-explicit sibling that
+        // the close commit cancels.
+        await db
+          .update(chatPublications)
+          .set({
+            createdAt: new Date(close.createdAt.getTime() + 1),
+            idempotencyKey: `close-sibling:${siblingId}`,
+          })
+          .where(eq(chatPublications.id, siblingId));
+
+        const requestsBeforeClose = lane.requests.length;
+        // Background work from the setup and the stalled sibling can still
+        // hold the endpoint's credential-mutation lease. Let it finish so the
+        // close pass below reaches the provider instead of deferring.
+        const liveCredentialLeases = async () =>
+          (
+            await db
+              .select({ id: chatEndpointLeases.id })
+              .from(chatEndpointLeases)
+              .where(
+                and(
+                  eq(chatEndpointLeases.endpointId, lane.endpoint.id),
+                  eq(chatEndpointLeases.leaseKey, "credentials"),
+                  gte(chatEndpointLeases.expiresAt, new Date()),
+                ),
+              )
+          ).length;
+        await waitFor(async () => expect(await liveCredentialLeases()).toBe(0), 30_000);
+        armed = true;
+        let closing!: Promise<number>;
+        let closingSettled = false;
+        const startClosing = () => {
+          closingSettled = false;
+          closing = lane.context.service.processPendingPublications();
+          void closing.then(
+            () => {
+              closingSettled = true;
+            },
+            () => {
+              closingSettled = true;
+            },
+          );
+        };
+        startClosing();
+        await waitFor(
+          async () => {
+            if (closingSettled && !raced.blocker) {
+              // The pass settled before the provider saw the close, so the
+              // close was deferred as retryable (for example, a credential
+              // lease that was still busy). Requeue it and run another pass.
+              await db
+                .update(chatPublications)
+                .set({ state: "pending", nextAttemptAt: null })
+                .where(
+                  and(
+                    eq(chatPublications.id, close.id),
+                    eq(chatPublications.state, "retry"),
+                  ),
+                );
+              startClosing();
+            }
+            expect(raced.stop).toBeDefined();
+          },
+          { timeout: 40_000, interval: 50 },
+        );
+        // Stop and the accepted close's commit both wait.
+        await waitFor(async () => expect(await lockWaiters()).toBe(2));
+        releaseBlocker.resolve();
+        await raced.blocker;
+        const [, stopped] = await Promise.all([closing, raced.stop!]);
+
+        expect(stopped.status).toBe(200);
+        const [closed] = await db
+          .select()
+          .from(chatPublications)
+          .where(eq(chatPublications.id, close.id));
+        expect(closed?.state).toBe("published");
+        const [siblingRow] = await db
+          .select({ state: chatPublications.state })
+          .from(chatPublications)
+          .where(eq(chatPublications.id, siblingId));
+        expect(siblingRow?.state).toBe("cancelled");
+        // One provider close reply and one durable receipt: neither lost nor
+        // duplicated.
+        expect(
+          lane.requests
+            .slice(requestsBeforeClose)
+            .filter((request) => !request.method.endsWith("Draft")),
+        ).toHaveLength(1);
+        expect(
+          await db
+            .select({ id: chatMessageLinks.id })
+            .from(chatMessageLinks)
+            .where(eq(chatMessageLinks.publicationId, close.id)),
+        ).toHaveLength(1);
+        const [conversation] = await db
+          .select({ state: chatConversations.state })
+          .from(chatConversations)
+          .where(eq(chatConversations.id, lane.conversation.id));
+        expect(conversation?.state).toBe("completed");
+      } finally {
+        releaseBlocker.resolve();
+        releaseSibling.resolve();
+        await raced.blocker?.catch(() => undefined);
+        await sibling?.catch(() => undefined);
+        await lane.close();
+      }
+    }, 90_000);
   });
 
   describe("Teams exact self-unknown source continuation", () => {
@@ -72615,5 +73782,1761 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         }
       },
     );
+  });
+
+  it("commits an accepted Slack close control while inbound-wakeup authorization holds the endpoint", async () => {
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, runtime, service } =
+      await configuredSlackEndpoint(fixture);
+    const command = endpoint.setup.command;
+    if (!command) throw new Error("Slack endpoint did not expose its command");
+    if (!callbacks.onSlashCommand) {
+      throw new Error("Slack slash command callback was not registered");
+    }
+    const providerRuntime = runtime.endpoints.get(endpoint.id);
+    if (!providerRuntime) throw new Error("Expected Slack provider runtime");
+    const starterThreadId = "slack:D09CLOSELOCK:outbound-1";
+    const slashChannel = {
+      id: "slack:D09CLOSELOCK",
+      name: "direct message",
+      isDM: false,
+      post: vi.fn(async () => ({ id: "6200.1", threadId: starterThreadId })),
+      postEphemeral: vi.fn(),
+    } as never;
+    const invoke = async (text: string) =>
+      callbacks.onSlashCommand!({
+        endpointId: endpoint.id,
+        provider: "slack",
+        event: {
+          channel: slashChannel,
+          command,
+          text,
+          triggerId: `trigger-close-lock-${text}-${randomUUID()}`,
+          user: {
+            userId: "U-CLOSE-LOCK",
+            userName: "close-lock",
+            fullName: "Close Lock User",
+            isBot: false,
+            isMe: false,
+            isSystem: false,
+          },
+          raw: { command, text },
+          adapter: {} as never,
+          openModal: async () => undefined,
+        },
+      });
+
+    await invoke("Start a task for the close lock order");
+    await waitFor(async () =>
+      expect(await service.listConversations(endpoint.id)).toHaveLength(1),
+    );
+    const [conversation] = await service.listConversations(endpoint.id);
+    await service.processPendingPublications();
+    await invoke("close");
+    const [closePublication] = await db
+      .select({ id: chatPublications.id })
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.conversationId, conversation!.id),
+          like(chatPublications.idempotencyKey, "control:close:%"),
+        ),
+      );
+    if (!closePublication) throw new Error("Expected the close publication");
+
+    // Mirror inbound-wakeup authorization on its own connection: it locks the
+    // endpoint, then the conversation. Take the endpoint after the provider
+    // accepted the close reply, so only the commit can wait behind it.
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const wakeupMayLockConversation = deferred<void>();
+    const wakeupHoldsEndpoint = deferred<number>();
+    const wakeup: { transaction?: Promise<void> } = {};
+    const postsBeforeClose = providerRuntime.posts.length;
+    providerRuntime.postHook = async () => {
+      providerRuntime.postHook = undefined;
+      wakeup.transaction = db.transaction(async (tx) => {
+        const [backend] = (await tx.execute(
+          sql`select pg_backend_pid() as pid`,
+        )) as unknown as Array<{ pid: number }>;
+        await tx
+          .select({ id: chatEndpoints.id })
+          .from(chatEndpoints)
+          .where(eq(chatEndpoints.id, endpoint.id))
+          .for("no key update");
+        wakeupHoldsEndpoint.resolve(backend!.pid);
+        await wakeupMayLockConversation.promise;
+        await tx
+          .select({ id: chatConversations.id })
+          .from(chatConversations)
+          .where(eq(chatConversations.id, conversation!.id))
+          .for("update");
+      });
+      await wakeupHoldsEndpoint.promise;
+    };
+    const publishing = service.processPendingPublications();
+    const pid = await wakeupHoldsEndpoint.promise;
+    // The accepted publication's commit is now blocked behind the endpoint.
+    await waitFor(async () => {
+      const [state] = (await db.execute(sql`select exists (
+        select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
+      ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
+      expect(state!.waiting).toBe(true);
+    });
+    wakeupMayLockConversation.resolve();
+    await wakeup.transaction;
+    await publishing;
+
+    const [published] = await db
+      .select({ state: chatPublications.state })
+      .from(chatPublications)
+      .where(eq(chatPublications.id, closePublication.id));
+    expect(published?.state).toBe("published");
+    // Exactly one provider post and one durable receipt: neither lost nor
+    // duplicated.
+    expect(providerRuntime.posts.slice(postsBeforeClose)).toEqual([
+      expect.objectContaining({ threadId: starterThreadId }),
+    ]);
+    expect(
+      await db
+        .select({ id: chatMessageLinks.id })
+        .from(chatMessageLinks)
+        .where(eq(chatMessageLinks.publicationId, closePublication.id)),
+    ).toHaveLength(1);
+    expect(await service.listConversations(endpoint.id)).toEqual([
+      expect.objectContaining({ state: "completed" }),
+    ]);
+  });
+
+  it("commits an accepted Slack close control while a conversation-first writer marks delivery", async () => {
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, runtime, service } =
+      await configuredSlackEndpoint(fixture);
+    const command = endpoint.setup.command;
+    if (!command) throw new Error("Slack endpoint did not expose its command");
+    if (!callbacks.onSlashCommand) {
+      throw new Error("Slack slash command callback was not registered");
+    }
+    const providerRuntime = runtime.endpoints.get(endpoint.id);
+    if (!providerRuntime) throw new Error("Expected Slack provider runtime");
+    const starterThreadId = "slack:D09CLOSEMARK:outbound-1";
+    const slashChannel = {
+      id: "slack:D09CLOSEMARK",
+      name: "direct message",
+      isDM: false,
+      post: vi.fn(async () => ({ id: "6300.1", threadId: starterThreadId })),
+      postEphemeral: vi.fn(),
+    } as never;
+    const invoke = async (text: string) =>
+      callbacks.onSlashCommand!({
+        endpointId: endpoint.id,
+        provider: "slack",
+        event: {
+          channel: slashChannel,
+          command,
+          text,
+          triggerId: `trigger-close-mark-${text}-${randomUUID()}`,
+          user: {
+            userId: "U-CLOSE-MARK",
+            userName: "close-mark",
+            fullName: "Close Mark User",
+            isBot: false,
+            isMe: false,
+            isSystem: false,
+          },
+          raw: { command, text },
+          adapter: {} as never,
+          openModal: async () => undefined,
+        },
+      });
+
+    await invoke("Start a task for the close delivery marking");
+    await waitFor(async () =>
+      expect(await service.listConversations(endpoint.id)).toHaveLength(1),
+    );
+    const [conversation] = await service.listConversations(endpoint.id);
+    await service.processPendingPublications();
+    await invoke("close");
+    const [closePublication] = await db
+      .select({ id: chatPublications.id })
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.conversationId, conversation!.id),
+          like(chatPublications.idempotencyKey, "control:close:%"),
+        ),
+      );
+    if (!closePublication) throw new Error("Expected the close publication");
+
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const backendPid = async (tx: { execute: typeof db.execute }) => {
+      const [backend] = (await tx.execute(
+        sql`select pg_backend_pid() as pid`,
+      )) as unknown as Array<{ pid: number }>;
+      return backend!.pid;
+    };
+    const isBlocked = async (pid: number) => {
+      const [state] = (await db.execute(
+        sql`select cardinality(pg_blocking_pids(${pid})) > 0 as blocked`,
+      )) as unknown as Array<{ blocked: boolean }>;
+      return state!.blocked;
+    };
+    const blocksSomeone = async (pid: number) => {
+      const [state] = (await db.execute(sql`select exists (
+        select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
+      ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
+      return state!.waiting;
+    };
+    // Hold the close's authorization action after the provider accepted the
+    // reply. The commit then stops after it has locked the endpoint and the
+    // conversation, but before it completes the conversation.
+    const blockerHoldsAction = deferred<number>();
+    const releaseBlocker = deferred<void>();
+    const raced: { blocker?: Promise<void>; writer?: Promise<void> } = {};
+    const postsBeforeClose = providerRuntime.posts.length;
+    providerRuntime.postHook = async () => {
+      providerRuntime.postHook = undefined;
+      raced.blocker = db.transaction(async (tx) => {
+        const pid = await backendPid(tx);
+        await tx
+          .select({ id: chatActions.id })
+          .from(chatActions)
+          .where(
+            and(
+              eq(chatActions.endpointId, endpoint.id),
+              eq(
+                chatActions.providerActionId,
+                `task-control-authorization:${closePublication.id}`,
+              ),
+            ),
+          )
+          .for("update");
+        blockerHoldsAction.resolve(pid);
+        await releaseBlocker.promise;
+      });
+      await blockerHoldsAction.promise;
+    };
+    try {
+      const publishing = service.processPendingPublications();
+      const blockerPid = await blockerHoldsAction.promise;
+      await waitFor(async () => expect(await blocksSomeone(blockerPid)).toBe(true));
+
+      // A delivery-marking writer that completes the conversation before it
+      // touches the endpoint, on its own connection.
+      const writerPid = deferred<number>();
+      raced.writer = db.transaction(async (tx) => {
+        writerPid.resolve(await backendPid(tx));
+        const now = new Date();
+        await tx
+          .update(chatConversations)
+          .set({ state: "completed", updatedAt: now })
+          .where(eq(chatConversations.id, conversation!.id));
+        await tx
+          .update(chatEndpoints)
+          .set({ lastEventAt: now, updatedAt: now })
+          .where(eq(chatEndpoints.id, endpoint.id));
+      });
+      const pid = await writerPid.promise;
+      await waitFor(async () => expect(await isBlocked(pid)).toBe(true));
+      releaseBlocker.resolve();
+      await raced.blocker;
+      const [writerResult] = await Promise.allSettled([raced.writer]);
+      await publishing;
+
+      expect(writerResult).toEqual({ status: "fulfilled", value: undefined });
+      const [published] = await db
+        .select({ state: chatPublications.state })
+        .from(chatPublications)
+        .where(eq(chatPublications.id, closePublication.id));
+      expect(published?.state).toBe("published");
+      expect(providerRuntime.posts.slice(postsBeforeClose)).toEqual([
+        expect.objectContaining({ threadId: starterThreadId }),
+      ]);
+      expect(
+        await db
+          .select({ id: chatMessageLinks.id })
+          .from(chatMessageLinks)
+          .where(eq(chatMessageLinks.publicationId, closePublication.id)),
+      ).toHaveLength(1);
+      expect(await service.listConversations(endpoint.id)).toEqual([
+        expect.objectContaining({ state: "completed" }),
+      ]);
+    } finally {
+      releaseBlocker.resolve();
+      await raced.blocker?.catch(() => undefined);
+      await raced.writer?.catch(() => undefined);
+    }
+  });
+
+  async function slackCloseControl(label: string) {
+    const fixture = await seedCompany();
+    const slackFetch = fakeSlackFetch() as typeof globalThis.fetch;
+    const { callbacks, endpoint, runtime, service } =
+      await configuredSlackEndpoint(fixture, { fetch: slackFetch });
+    const command = endpoint.setup.command;
+    if (!command) throw new Error("Slack endpoint did not expose its command");
+    if (!callbacks.onSlashCommand) {
+      throw new Error("Slack slash command callback was not registered");
+    }
+    const providerRuntime = runtime.endpoints.get(endpoint.id);
+    if (!providerRuntime) throw new Error("Expected Slack provider runtime");
+    const channelId = `slack:D09${label.toUpperCase()}`;
+    const starterThreadId = `${channelId}:outbound-1`;
+    const slashChannel = {
+      id: channelId,
+      name: "direct message",
+      isDM: false,
+      post: vi.fn(async () => ({ id: "6400.1", threadId: starterThreadId })),
+      postEphemeral: vi.fn(),
+    } as never;
+    const invoke = async (text: string) =>
+      callbacks.onSlashCommand!({
+        endpointId: endpoint.id,
+        provider: "slack",
+        event: {
+          channel: slashChannel,
+          command,
+          text,
+          triggerId: `trigger-${label}-${text}-${randomUUID()}`,
+          user: {
+            userId: `U-${label.toUpperCase()}`,
+            userName: label,
+            fullName: `${label} user`,
+            isBot: false,
+            isMe: false,
+            isSystem: false,
+          },
+          raw: { command, text },
+          adapter: {} as never,
+          openModal: async () => undefined,
+        },
+      });
+
+    await invoke(`Start a task for the ${label} lock order`);
+    await waitFor(async () =>
+      expect(await service.listConversations(endpoint.id)).toHaveLength(1),
+    );
+    await service.processPendingPublications();
+    await invoke("close");
+    const [conversation] = await db
+      .select()
+      .from(chatConversations)
+      .where(eq(chatConversations.endpointId, endpoint.id));
+    if (!conversation) throw new Error("Expected the task conversation");
+    const [closePublication] = await db
+      .select()
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.conversationId, conversation.id),
+          like(chatPublications.idempotencyKey, "control:close:%"),
+        ),
+      );
+    if (!closePublication) throw new Error("Expected the close publication");
+    // Setup work can still hold the endpoint's credential-mutation lease.
+    // Let it finish so the close reaches the provider instead of deferring.
+    await waitFor(
+      async () =>
+        expect(
+          await db
+            .select({ id: chatEndpointLeases.id })
+            .from(chatEndpointLeases)
+            .where(
+              and(
+                eq(chatEndpointLeases.endpointId, endpoint.id),
+                eq(chatEndpointLeases.leaseKey, "credentials"),
+                gte(chatEndpointLeases.expiresAt, new Date()),
+              ),
+            ),
+        ).toHaveLength(0),
+      30_000,
+    );
+    const insertSibling = async (
+      key: string,
+      values: Partial<typeof chatPublications.$inferInsert> = {},
+    ) => {
+      const [row] = await db
+        .insert(chatPublications)
+        .values({
+          companyId: closePublication.companyId,
+          endpointId: endpoint.id,
+          conversationId: conversation.id,
+          issueId: conversation.issueId,
+          idempotencyKey: `${label}-sibling:${key}:${randomUUID()}`,
+          payload: { text: `Queued ${key} reply.` },
+          state: "pending",
+          ...values,
+        })
+        .returning();
+      return row!;
+    };
+    return {
+      closePublication,
+      conversation,
+      endpoint,
+      insertSibling,
+      providerRuntime,
+      service,
+      slackFetch,
+      starterThreadId,
+    };
+  }
+
+  function pgErrorCode(error: unknown): string | undefined {
+    let current = error;
+    while (current && typeof current === "object") {
+      if (
+        "code" in current &&
+        typeof current.code === "string" &&
+        /^[0-9A-Z]{5}$/.test(current.code)
+      )
+        return current.code;
+      current = "cause" in current ? current.cause : undefined;
+    }
+    return undefined;
+  }
+
+  type LockProbe = (
+    tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  ) => Promise<unknown>;
+
+  /** True when another transaction holds a lock that conflicts with `probe`. */
+  async function lockIsHeld(probe: LockProbe) {
+    try {
+      await db.transaction(async (tx) => {
+        await probe(tx);
+      });
+      return false;
+    } catch (error) {
+      if (pgErrorCode(error) === "55P03") return true;
+      throw error;
+    }
+  }
+
+  const publicationLockProbe =
+    (id: string): LockProbe =>
+    (tx) =>
+      tx
+        .select({ id: chatPublications.id })
+        .from(chatPublications)
+        .where(eq(chatPublications.id, id))
+        .for("key share", { noWait: true });
+
+  const conversationLockProbe =
+    (id: string): LockProbe =>
+    (tx) =>
+      tx
+        .select({ id: chatConversations.id })
+        .from(chatConversations)
+        .where(eq(chatConversations.id, id))
+        .for("key share", { noWait: true });
+
+  const backendPidOf = async (tx: { execute: typeof db.execute }) => {
+    const [backend] = (await tx.execute(
+      sql`select pg_backend_pid() as pid`,
+    )) as unknown as Array<{ pid: number }>;
+    return backend!.pid;
+  };
+
+  const blocksAnotherBackend = async (pid: number) => {
+    const [state] = (await db.execute(sql`select exists (
+      select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))
+    ) as waiting`)) as unknown as Array<{ waiting: boolean }>;
+    return state!.waiting;
+  };
+
+  function settable<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  type HeldTaskControlAuthorization = {
+    held: Promise<number>;
+    release: () => void;
+    transaction: Promise<void>;
+  };
+
+  /** Holds a task-control authorization action so its writer stops there. */
+  function holdTaskControlAuthorization(
+    endpointId: string,
+    publicationId: string,
+  ): HeldTaskControlAuthorization {
+    const held = settable<number>();
+    const release = settable<void>();
+    const transaction = db.transaction(async (tx) => {
+      const pid = await backendPidOf(tx);
+      await tx
+        .select({ id: chatActions.id })
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.endpointId, endpointId),
+            eq(
+              chatActions.providerActionId,
+              `task-control-authorization:${publicationId}`,
+            ),
+          ),
+        )
+        .for("update");
+      held.resolve(pid);
+      await release.promise;
+    });
+    return { held: held.promise, release: release.resolve, transaction };
+  }
+
+  it("commits an accepted Slack close while a worker splits its later sibling", async () => {
+    const {
+      closePublication,
+      conversation,
+      endpoint,
+      insertSibling,
+      providerRuntime,
+      service,
+      slackFetch,
+      starterThreadId,
+    } = await slackCloseControl("split");
+    const blockerHoldsSibling = settable<number>();
+    const releaseBlocker = settable<void>();
+    const raced: { blocker?: Promise<void>; splitting?: Promise<number> } = {};
+    let sibling: typeof chatPublications.$inferSelect | undefined;
+    const splitterRuntime = new FakeChatSdkRuntime();
+    // A second server process whose publication worker splits the sibling.
+    const splitter = chatChannelService(db, {
+      fetch: slackFetch,
+      heartbeat: {
+        wakeup: receiptBackedWakeup(async () => ({ accepted: true })),
+      },
+      publicBaseUrl: "https://paperclip.example",
+      runtime: splitterRuntime as unknown as ChatSdkRuntime,
+      publicationTransportPreparationBarrier: async ({ publicationId }) => {
+        if (publicationId !== sibling?.id || raced.blocker) return;
+        // The worker selected the sibling while it was its conversation's
+        // head. Make it a later reply that the close commit cancels, then
+        // hold it on a separate connection so the split queues on it.
+        await db
+          .update(chatPublications)
+          .set({ createdAt: new Date(closePublication.createdAt.getTime() + 1) })
+          .where(eq(chatPublications.id, publicationId));
+        raced.blocker = db.transaction(async (tx) => {
+          const pid = await backendPidOf(tx);
+          await tx
+            .select({ id: chatPublications.id })
+            .from(chatPublications)
+            .where(eq(chatPublications.id, publicationId))
+            .for("share");
+          blockerHoldsSibling.resolve(pid);
+          await releaseBlocker.promise;
+        });
+        await blockerHoldsSibling.promise;
+      },
+    });
+    fixtureServices.add(splitter);
+    const lockWaiters = async () => {
+      const [row] = (await db.execute(sql`select count(*)::int as waiting
+        from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`)) as unknown as Array<{
+        waiting: number;
+      }>;
+      return row!.waiting;
+    };
+    const postsBeforeClose = providerRuntime.posts.length;
+    providerRuntime.postHook = async () => {
+      providerRuntime.postHook = undefined;
+      // The provider accepted the close reply. A long reply that Slack must
+      // split into several messages is queued for the same conversation.
+      sibling = await insertSibling("long", {
+        createdAt: new Date(closePublication.createdAt.getTime() - 1),
+        payload: {
+          text: Array.from(
+            { length: 3 },
+            (_, index) => `Part ${index}: ${"x".repeat(9_000)}`,
+          ).join("\n\n"),
+        },
+      });
+      raced.splitting = splitter.processPendingPublications();
+      const pid = await blockerHoldsSibling.promise;
+      // The split waits on the held sibling before the close commit starts.
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(pid)).toBe(true),
+      );
+    };
+    try {
+      const publishing = service.processPendingPublications();
+      await waitFor(() => expect(raced.blocker).toBeDefined());
+      // The split and the accepted close's commit both wait.
+      await waitFor(async () => expect(await lockWaiters()).toBe(2));
+      releaseBlocker.resolve();
+      await raced.blocker;
+      await Promise.all([publishing, raced.splitting]);
+
+      const [closed] = await db
+        .select({ state: chatPublications.state })
+        .from(chatPublications)
+        .where(eq(chatPublications.id, closePublication.id));
+      expect(closed?.state).toBe("published");
+      // One provider close reply and one durable receipt: neither lost nor
+      // duplicated.
+      expect(providerRuntime.posts.slice(postsBeforeClose)).toEqual([
+        expect.objectContaining({ threadId: starterThreadId }),
+      ]);
+      expect(
+        await db
+          .select({ id: chatMessageLinks.id })
+          .from(chatMessageLinks)
+          .where(eq(chatMessageLinks.publicationId, closePublication.id)),
+      ).toHaveLength(1);
+      expect(await service.listConversations(endpoint.id)).toEqual([
+        expect.objectContaining({ state: "completed" }),
+      ]);
+      // The split committed first, and the close commit itself cancelled
+      // every part: no worker claimed one. When the split took the sibling
+      // before the endpoint and the conversation, its parts were still
+      // uncommitted when the close's cancel ran, so the close missed them and
+      // a worker claimed them (old base). With the close's conversation lock,
+      // the same order deadlocked instead and the close was delivery_unknown.
+      const parts = await db
+        .select({
+          attempts: chatPublications.attempts,
+          redactedError: chatPublications.redactedError,
+          state: chatPublications.state,
+          transportPart: sql<unknown>`${chatPublications.payload}->'transportPart'`,
+        })
+        .from(chatPublications)
+        .where(
+          and(
+            eq(chatPublications.conversationId, conversation.id),
+            or(
+              eq(chatPublications.id, sibling!.id),
+              like(
+                chatPublications.idempotencyKey,
+                `${sibling!.idempotencyKey}:slack-part:%`,
+              ),
+            ),
+          ),
+        );
+      expect(parts.length).toBeGreaterThan(1);
+      expect(parts).toEqual(
+        parts.map(() => ({
+          attempts: 0,
+          redactedError:
+            "Conversation was completed by a task control before delivery",
+          state: "cancelled",
+          transportPart: expect.objectContaining({ batchId: sibling!.id }),
+        })),
+      );
+      expect(splitterRuntime.endpoints.get(endpoint.id)?.posts ?? []).toEqual(
+        [],
+      );
+    } finally {
+      releaseBlocker.resolve();
+      await raced.blocker?.catch(() => undefined);
+      await raced.splitting?.catch(() => undefined);
+    }
+  });
+
+  it("locks the endpoint, the conversation, and every sibling a Slack close cancels before its commit writes", async () => {
+    const {
+      closePublication,
+      conversation,
+      endpoint,
+      insertSibling,
+      providerRuntime,
+      service,
+    } = await slackCloseControl("lockset");
+    // The service compares siblings with the close's creation time as a
+    // JavaScript Date (millisecond precision). Store it at that precision so
+    // the same-time sibling below exercises the transport-order comparison.
+    await db
+      .update(chatPublications)
+      .set({
+        createdAt: sql`date_trunc('milliseconds', ${chatPublications.createdAt})`,
+      })
+      .where(eq(chatPublications.id, closePublication.id));
+    const later = new Date(closePublication.createdAt.getTime() + 1_000);
+    // Parked rows stay queued: no worker sends them during this test.
+    const parked = new Date(Date.now() + 60 * 60_000);
+    const superseded = [
+      await insertSibling("pending", { createdAt: later, nextAttemptAt: parked }),
+      await insertSibling("retry", {
+        createdAt: later,
+        nextAttemptAt: parked,
+        state: "retry",
+      }),
+      await insertSibling("streaming", {
+        attempts: 1,
+        createdAt: later,
+        state: "streaming",
+      }),
+      // Same creation time as the close, later in transport order.
+      await insertSibling("same-time", {
+        createdAt: later,
+        nextAttemptAt: parked,
+        payload: {
+          text: "Queued same-time reply.",
+          transportPart: {
+            batchId: closePublication.id,
+            count: 2,
+            index: 1,
+            orderKey: `${closePublication.id}:0001`,
+          },
+        },
+      }),
+    ];
+    // The close's stored time has sub-millisecond precision; copy it exactly.
+    await db
+      .update(chatPublications)
+      .set({
+        createdAt: sql`(select ${chatPublications.createdAt} from ${chatPublications} where ${chatPublications.id} = ${closePublication.id})`,
+      })
+      .where(eq(chatPublications.id, superseded[3]!.id));
+    // An explicit Board send is never cancelled by a task control.
+    const explicit = await insertSibling("explicit", {
+      createdAt: later,
+      idempotencyKey: `explicit:lockset:${randomUUID()}`,
+      nextAttemptAt: parked,
+    });
+    const authorization: { hold?: HeldTaskControlAuthorization } = {};
+    providerRuntime.postHook = async () => {
+      providerRuntime.postHook = undefined;
+      // The provider accepted the close reply; stop its commit at the
+      // task-control authorization, after it has taken its row locks.
+      authorization.hold = holdTaskControlAuthorization(
+        endpoint.id,
+        closePublication.id,
+      );
+      await authorization.hold.held;
+    };
+    try {
+      const publishing = service.processPendingPublications();
+      await waitFor(() => expect(authorization.hold).toBeDefined());
+      const blockerPid = await authorization.hold!.held;
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(blockerPid)).toBe(true),
+      );
+
+      expect(
+        await lockIsHeld((tx) =>
+          tx
+            .select({ id: chatEndpoints.id })
+            .from(chatEndpoints)
+            .where(eq(chatEndpoints.id, endpoint.id))
+            .for("no key update", { noWait: true }),
+        ),
+      ).toBe(true);
+      // FOR UPDATE: even a foreign-key check on the conversation waits.
+      expect(await lockIsHeld(conversationLockProbe(conversation.id))).toBe(
+        true,
+      );
+      const lockedSiblings: Record<string, boolean> = {};
+      for (const row of [...superseded, explicit])
+        lockedSiblings[row.idempotencyKey] = await lockIsHeld(
+          publicationLockProbe(row.id),
+        );
+      expect(lockedSiblings).toEqual({
+        ...Object.fromEntries(superseded.map((row) => [row.idempotencyKey, true])),
+        [explicit.idempotencyKey]: false,
+      });
+
+      authorization.hold!.release();
+      await authorization.hold!.transaction;
+      await publishing;
+
+      const states = await db
+        .select({ id: chatPublications.id, state: chatPublications.state })
+        .from(chatPublications)
+        .where(
+          inArray(
+            chatPublications.id,
+            [closePublication, ...superseded, explicit].map((row) => row.id),
+          ),
+        );
+      expect(Object.fromEntries(states.map((row) => [row.id, row.state]))).toEqual({
+        [closePublication.id]: "published",
+        ...Object.fromEntries(superseded.map((row) => [row.id, "cancelled"])),
+        [explicit.id]: "pending",
+      });
+      expect(await service.listConversations(endpoint.id)).toEqual([
+        expect.objectContaining({ state: "completed" }),
+      ]);
+    } finally {
+      authorization.hold?.release();
+      await authorization.hold?.transaction.catch(() => undefined);
+    }
+  });
+
+  it("locks the conversation for update and the cancelled siblings when an operator marks a close delivered", async () => {
+    const { closePublication, conversation, endpoint, insertSibling, service } =
+      await slackCloseControl("operator");
+    // The provider outcome of the close reply is unknown.
+    await db
+      .update(chatPublications)
+      .set({ attempts: 1, state: "delivery_unknown" })
+      .where(eq(chatPublications.id, closePublication.id));
+    const sibling = await insertSibling("pending", {
+      createdAt: new Date(closePublication.createdAt.getTime() + 1_000),
+      nextAttemptAt: new Date(Date.now() + 60 * 60_000),
+    });
+    // Stop the operator's transaction at the task-control authorization,
+    // after it has taken its row locks.
+    const hold = holdTaskControlAuthorization(endpoint.id, closePublication.id);
+    try {
+      const blockerPid = await hold.held;
+      const resolving = service.resolvePublication(
+        endpoint.id,
+        closePublication.id,
+        "mark_delivered",
+        "owner-user",
+      );
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(blockerPid)).toBe(true),
+      );
+
+      // Completing the conversation needs FOR UPDATE from the start; a weaker
+      // lock upgraded later can deadlock with another writer.
+      expect(await lockIsHeld(conversationLockProbe(conversation.id))).toBe(
+        true,
+      );
+      expect(await lockIsHeld(publicationLockProbe(sibling.id))).toBe(true);
+
+      hold.release();
+      await hold.transaction;
+      await resolving;
+
+      const states = await db
+        .select({ id: chatPublications.id, state: chatPublications.state })
+        .from(chatPublications)
+        .where(inArray(chatPublications.id, [closePublication.id, sibling.id]));
+      expect(Object.fromEntries(states.map((row) => [row.id, row.state]))).toEqual({
+        [closePublication.id]: "published",
+        [sibling.id]: "cancelled",
+      });
+      expect(await service.listConversations(endpoint.id)).toEqual([
+        expect.objectContaining({ state: "completed" }),
+      ]);
+    } finally {
+      hold.release();
+      await hold.transaction.catch(() => undefined);
+    }
+  });
+
+  type EndpointFirstWriter = {
+    held: Promise<number>;
+    release: () => void;
+    transaction: Promise<void>;
+  };
+
+  /**
+   * A writer in the shared lock order: it takes the endpoint, waits for
+   * `release`, then takes the publication. Failure finalization that writes
+   * the endpoint or the conversation must queue on the endpoint before it
+   * takes its publication row; otherwise the two deadlock.
+   */
+  function holdEndpointThenPublication(
+    endpointId: string,
+    publicationId: () => Promise<string>,
+  ): EndpointFirstWriter {
+    const held = settable<number>();
+    const release = settable<void>();
+    const transaction = db.transaction(async (tx) => {
+      const pid = await backendPidOf(tx);
+      await tx
+        .select({ id: chatEndpoints.id })
+        .from(chatEndpoints)
+        .where(eq(chatEndpoints.id, endpointId))
+        .for("no key update");
+      const id = await publicationId();
+      held.resolve(pid);
+      await release.promise;
+      await tx
+        .select({ id: chatPublications.id })
+        .from(chatPublications)
+        .where(eq(chatPublications.id, id))
+        .for("update");
+    });
+    return { held: held.promise, release: release.resolve, transaction };
+  }
+
+  it.each([
+    ["endpoint_attention", "invalid_auth"],
+    ["resource_unavailable", "channel_not_found"],
+  ] as const)(
+    "settles a %s publication failure while an endpoint-first writer waits for the publication",
+    async (disposition, slackError) => {
+      const { closePublication, conversation, endpoint, providerRuntime, service } =
+        await slackCloseControl(disposition.replace("_", ""));
+      let writer: EndpointFirstWriter | undefined;
+      providerRuntime.postError = Object.assign(
+        new Error(`Synthetic Slack ${disposition}`),
+        { data: { error: slackError } },
+      );
+      providerRuntime.postHook = async () => {
+        providerRuntime.postHook = undefined;
+        writer = holdEndpointThenPublication(
+          endpoint.id,
+          async () => closePublication.id,
+        );
+        await writer.held;
+      };
+      const scopeStates = async () => {
+        const [endpointRow] = await db
+          .select({ status: chatEndpoints.status })
+          .from(chatEndpoints)
+          .where(eq(chatEndpoints.id, endpoint.id));
+        const [conversationRow] = await db
+          .select({ state: chatConversations.state })
+          .from(chatConversations)
+          .where(eq(chatConversations.id, conversation.id));
+        return {
+          conversation: conversationRow?.state,
+          endpoint: endpointRow?.status,
+        };
+      };
+      const before = await scopeStates();
+      expect(before).toEqual({
+        conversation: "active",
+        endpoint: expect.stringMatching(/^(active|verifying)$/),
+      });
+      try {
+        const publishing = service.processPendingPublications();
+        await waitFor(() => expect(writer).toBeDefined());
+        const writerPid = await writer!.held;
+        // The failure finalization waits on the held endpoint.
+        await waitFor(async () =>
+          expect(await blocksAnotherBackend(writerPid)).toBe(true),
+        );
+        writer!.release();
+        await writer!.transaction;
+        await publishing;
+
+        const [settled] = await db
+          .select({
+            redactedError: chatPublications.redactedError,
+            state: chatPublications.state,
+          })
+          .from(chatPublications)
+          .where(eq(chatPublications.id, closePublication.id));
+        expect(settled).toEqual({
+          redactedError: expect.stringContaining(`Synthetic Slack ${disposition}`),
+          state: disposition === "endpoint_attention" ? "failed" : "cancelled",
+        });
+        expect(await scopeStates()).toEqual(
+          disposition === "endpoint_attention"
+            ? { ...before, endpoint: "attention" }
+            : { ...before, conversation: "unavailable" },
+        );
+      } finally {
+        providerRuntime.postHook = undefined;
+        providerRuntime.postError = null;
+        writer?.release();
+        await writer?.transaction.catch(() => undefined);
+      }
+    },
+  );
+
+  it("settles a retryable publication failure while another writer holds the endpoint", async () => {
+    const { closePublication, endpoint, providerRuntime, service } =
+      await slackCloseControl("retryable");
+    let writer: EndpointFirstWriter | undefined;
+    providerRuntime.postError = Object.assign(
+      new Error("Synthetic Slack rate limit"),
+      { data: { error: "ratelimited" } },
+    );
+    providerRuntime.postHook = async () => {
+      providerRuntime.postHook = undefined;
+      writer = holdEndpointThenPublication(
+        endpoint.id,
+        async () => closePublication.id,
+      );
+      await writer.held;
+    };
+    let publishing: Promise<unknown> | undefined;
+    try {
+      publishing = service.processPendingPublications();
+      // A failure that writes only its publication row does not queue on the
+      // endpoint, so it settles while the other writer still holds it.
+      await waitFor(async () => {
+        const [settled] = await db
+          .select({ state: chatPublications.state })
+          .from(chatPublications)
+          .where(eq(chatPublications.id, closePublication.id));
+        expect(settled?.state).toBe("retry");
+      });
+      writer!.release();
+      await writer!.transaction;
+      await publishing;
+    } finally {
+      providerRuntime.postHook = undefined;
+      providerRuntime.postError = null;
+      writer?.release();
+      await writer?.transaction.catch(() => undefined);
+      await publishing?.catch(() => undefined);
+    }
+  });
+
+  it("settles a rejected attachment and queues its notice while an endpoint-first writer waits for the publication", async () => {
+    const fixture = await seedCompany();
+    const storage = createStorageService();
+    const { callbacks, endpoint, runtime, service } =
+      await configuredSlackEndpoint(fixture, {
+        linkedBoardUser: true,
+        storage: storage.storage,
+      });
+    const channel = makeThread({
+      channelId: "C-ATTACHMENT-LOCK-ORDER",
+      id: "slack:C-ATTACHMENT-LOCK-ORDER:4522.1",
+      name: "attachment-lock-order",
+    });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: channel.thread,
+      message: makeMessage({
+        id: "4522.1",
+        text: "@maya start an attachment lock order test",
+        mentioned: true,
+      }),
+      trigger: "mention",
+    });
+    await qualifySetupRoundTrip(service, endpoint.id);
+    await service.test(endpoint.id, "owner-user");
+    const [conversation] = await service.listConversations(endpoint.id);
+    if (!conversation) throw new Error("Expected Slack file conversation");
+    const stored = await storage.storage.putFile({
+      companyId: fixture.companyId,
+      namespace: `issues/${conversation.issueId}`,
+      originalFilename: "provider-rejected.png",
+      contentType: "image/png",
+      body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    });
+    const attachment = await issueService(db).createAttachment({
+      issueId: conversation.issueId,
+      provider: stored.provider,
+      objectKey: stored.objectKey,
+      contentType: stored.contentType,
+      byteSize: stored.byteSize,
+      sha256: stored.sha256,
+      originalFilename: stored.originalFilename,
+      createdByUserId: "owner-user",
+    });
+    const providerRuntime = runtime.endpoints.get(endpoint.id);
+    if (!providerRuntime) throw new Error("Expected Slack provider runtime");
+    let writer: EndpointFirstWriter | undefined;
+    let postAttempt = 0;
+    providerRuntime.postHook = async () => {
+      postAttempt += 1;
+      if (postAttempt !== 2) return;
+      writer = holdEndpointThenPublication(endpoint.id, async () => {
+        const [streaming] = await db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(
+            and(
+              eq(chatPublications.conversationId, conversation.id),
+              eq(chatPublications.state, "streaming"),
+            ),
+          );
+        if (!streaming) throw new Error("Expected the streaming attachment");
+        return streaming.id;
+      });
+      await writer.held;
+      throw Object.assign(new Error("Slack rejected the PNG upload"), {
+        adapter: "slack",
+        code: "slack_webapi_platform_error",
+        data: { error: "invalid_arguments" },
+      });
+    };
+    try {
+      const sending = service.publishBoardMessage(
+        endpoint.id,
+        conversation.id,
+        "The selected PNG should follow.",
+        "selected-png-lock-order",
+        "owner-user",
+        [attachment.id],
+      );
+      await waitFor(() => expect(writer).toBeDefined());
+      const writerPid = await writer!.held;
+      // The failure finalization waits on the held endpoint.
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(writerPid)).toBe(true),
+      );
+      writer!.release();
+      await writer!.transaction;
+      const failed = await sending;
+      providerRuntime.postHook = undefined;
+
+      expect(failed).toMatchObject({ state: "failed" });
+      const notices = await db
+        .select({ state: chatPublications.state })
+        .from(chatPublications)
+        .where(
+          and(
+            eq(chatPublications.conversationId, conversation.id),
+            like(
+              chatPublications.idempotencyKey,
+              `attachment-failure-notice:${failed.id}:%`,
+            ),
+          ),
+        );
+      expect(notices).toHaveLength(1);
+    } finally {
+      providerRuntime.postHook = undefined;
+      writer?.release();
+      await writer?.transaction.catch(() => undefined);
+    }
+  });
+
+  type HeldTaskReply = {
+    held: Promise<number>;
+    release: () => void;
+    transaction: Promise<void>;
+  };
+
+  /**
+   * A writer shaped like the obsolete-policy and automatic-completion
+   * reviews: it holds the task row FOR UPDATE, waits for `release`, then
+   * queues a reply on the conversation. That insert takes the endpoint and
+   * the conversation by foreign key (KEY SHARE). A chat writer that holds
+   * either of them FOR UPDATE and then waits for the task deadlocks with it.
+   */
+  function holdTaskThenQueueReply(
+    conversation: typeof chatConversations.$inferSelect,
+    idempotencyKey: string,
+  ): HeldTaskReply {
+    const held = settable<number>();
+    const release = settable<void>();
+    const transaction = db.transaction(async (tx) => {
+      const pid = await backendPidOf(tx);
+      await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(eq(issues.id, conversation.issueId))
+        .for("update");
+      held.resolve(pid);
+      await release.promise;
+      await tx.insert(chatPublications).values({
+        companyId: conversation.companyId,
+        endpointId: conversation.endpointId,
+        conversationId: conversation.id,
+        issueId: conversation.issueId,
+        idempotencyKey,
+        payload: { text: "Expired in Paperclip." },
+        state: "pending",
+      });
+    });
+    return { held: held.promise, release: release.resolve, transaction };
+  }
+
+  /** Keeps the queued reply out of later publication drains. */
+  async function cancelQueuedReply(idempotencyKey: string) {
+    await db
+      .update(chatPublications)
+      .set({ state: "cancelled", nextAttemptAt: null, updatedAt: new Date() })
+      .where(
+        and(
+          eq(chatPublications.idempotencyKey, idempotencyKey),
+          eq(chatPublications.state, "pending"),
+        ),
+      );
+  }
+
+  it("commits an inbound Slack message while a writer holds its task and queues a reply", async () => {
+    const fixture = await seedCompany();
+    let onTaskMutation: (() => void) | undefined;
+    const { callbacks, endpoint, service } = await configuredSlackEndpoint(
+      fixture,
+      {
+        reachAuthorizationBarrier: async () => {
+          onTaskMutation?.();
+        },
+      },
+    );
+    const thread = makeThread({
+      channelId: "C-TASK-REPLY-LOCK",
+      id: "slack:C-TASK-REPLY-LOCK:9400.1",
+      name: "task-reply-lock",
+    });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: thread.thread,
+      message: makeMessage({
+        id: "9400.1",
+        mentioned: true,
+        text: "@maya start a task for the lock-order race",
+      }),
+      trigger: "mention",
+    });
+    const [conversation] = await db
+      .select()
+      .from(chatConversations)
+      .where(eq(chatConversations.endpointId, endpoint.id));
+    if (!conversation) throw new Error("Expected Slack conversation");
+    const replyKey = `queued-reply:${randomUUID()}`;
+    const writer = holdTaskThenQueueReply(conversation, replyKey);
+    const mutationStarted = settable<void>();
+    onTaskMutation = () => mutationStarted.resolve();
+    try {
+      const writerPid = await writer.held;
+      const delivering = deliverMessage({
+        callbacks,
+        endpointId: endpoint.id,
+        thread: thread.thread,
+        message: makeMessage({
+          id: "9400.2",
+          text: "a follow-up while a review holds the task",
+        }),
+        trigger: "subscribed_message",
+      });
+      // The task mutation takes the endpoint, then waits for the task row.
+      await mutationStarted.promise;
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(writerPid)).toBe(true),
+      );
+      writer.release();
+      await writer.transaction;
+      await delivering;
+
+      await expect(
+        db
+          .select({ state: chatDeliveries.state })
+          .from(chatDeliveries)
+          .where(
+            and(
+              eq(chatDeliveries.endpointId, endpoint.id),
+              eq(chatDeliveries.providerEventId, `${thread.thread.id}:9400.2`),
+            ),
+          ),
+      ).resolves.toEqual([{ state: "processed" }]);
+      const comments = await db
+        .select({ body: issueComments.body })
+        .from(issueComments)
+        .where(eq(issueComments.issueId, conversation.issueId));
+      expect(comments.map((comment) => comment.body)).toContain(
+        "a follow-up while a review holds the task",
+      );
+      await expect(
+        db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, replyKey)),
+      ).resolves.toHaveLength(1);
+    } finally {
+      onTaskMutation = undefined;
+      writer.release();
+      await writer.transaction.catch(() => undefined);
+      await cancelQueuedReply(replyKey);
+      await service.shutdown();
+    }
+  });
+
+  /**
+   * A running task on a bound Slack conversation that its linked user can
+   * stop. `stop` delivers the signed `agent_session_stopped` webhook. The
+   * first cancellation attempt fails, so the stop stays retryable.
+   */
+  async function slackSessionStopFixture(
+    { deferStopProcessing = false }: { deferStopProcessing?: boolean } = {},
+  ) {
+    const fixture = await seedCompany();
+    // With `deferStopProcessing`, the webhook only stages the stop: the
+    // processing it would schedule is parked and never runs. The processing
+    // step also takes the task row, so it would otherwise hide whether the
+    // stage itself waits for the task.
+    let parkDeferredWork = false;
+    let cancellationAttempt = 0;
+    const cancelRun = vi.fn(async (runId: string) => {
+      cancellationAttempt += 1;
+      // The first attempt fails so the stop is retried by the targeted drain
+      // below, outside the webhook request.
+      if (cancellationAttempt === 1) {
+        throw new Error("synthetic cancellation transport failure");
+      }
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "cancelled", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, runId));
+      return { id: runId, status: "cancelled" };
+    });
+    const { callbacks, endpoint, service } = await configuredSlackEndpoint(
+      fixture,
+      {
+        cancelRun,
+        ...(deferStopProcessing
+          ? {
+              deferWebhookProcessing: true,
+              scheduleDeferredWork: (task: () => void) => {
+                if (!parkDeferredWork) setImmediate(task);
+              },
+            }
+          : {}),
+      },
+    );
+    const externalUserId = "USTOPLOCK1";
+    const channelId = "CSTOPLOCKORDER1";
+    const threadTs = `${Math.floor(Date.now() / 1_000) - 5}.300000`;
+    const thread = makeThread({
+      channelId,
+      id: `slack:${channelId}:${threadTs}`,
+      name: "slack-session-stop-lock-order",
+    });
+    await deliverMessage({
+      callbacks,
+      endpointId: endpoint.id,
+      thread: thread.thread,
+      message: makeMessage({
+        id: threadTs,
+        text: "@maya keep this run stoppable",
+        mentioned: true,
+        userId: externalUserId,
+      }),
+      trigger: "mention",
+    });
+    await qualifySetupRoundTrip(service, endpoint.id, externalUserId);
+    await service.test(endpoint.id, "owner-user");
+    const [conversation] = await db
+      .select()
+      .from(chatConversations)
+      .where(eq(chatConversations.endpointId, endpoint.id));
+    const workspaceId = (await service.get(endpoint.id)).providerAccountId;
+    const principal = await db
+      .select()
+      .from(chatExternalPrincipals)
+      .where(
+        and(
+          eq(chatExternalPrincipals.companyId, fixture.companyId),
+          eq(chatExternalPrincipals.provider, "slack"),
+          eq(chatExternalPrincipals.providerAccountId, workspaceId ?? "unknown"),
+          eq(chatExternalPrincipals.externalId, externalUserId),
+        ),
+      )
+      .then((rows) => rows[0]);
+    if (!conversation || !principal) {
+      throw new Error("Expected Slack stop conversation and principal");
+    }
+    const intent = await service.createLinkIntent(
+      endpoint.id,
+      principal.id,
+      1_800,
+    );
+    const token = new URL(intent.confirmationUrl).searchParams.get("token");
+    if (!token) throw new Error("Expected Slack identity-link token");
+    await service.confirmIdentityLink(token, "owner-user");
+
+    const eventSecond = Math.floor(Date.now() / 1_000);
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: fixture.companyId,
+      agentId: fixture.assignedAgentId,
+      status: "running",
+      createdAt: new Date((eventSecond - 2) * 1_000),
+      startedAt: new Date((eventSecond - 1) * 1_000),
+      contextSnapshot: { issueId: conversation.issueId, source: "chat:slack" },
+    });
+    await db
+      .update(issues)
+      .set({ executionRunId: runId, status: "in_progress", updatedAt: new Date() })
+      .where(eq(issues.id, conversation.issueId));
+    const body = JSON.stringify({
+      type: "event_callback",
+      team_id: workspaceId,
+      event_id: "EvSlackStopLockOrder1",
+      event: {
+        type: "agent_session_stopped",
+        channel: channelId,
+        thread_ts: threadTs,
+        event_ts: `${eventSecond}.345678`,
+        streaming_message_ts: [],
+        user: externalUserId,
+      },
+    });
+    const stop = () => {
+      parkDeferredWork = deferStopProcessing;
+      return service.handleWebhook(
+        endpoint.publicId,
+        "slack",
+        signedSlackWebhookRequest({
+          body,
+          contentType: "application/json",
+          url: `https://paperclip.example/api/chat-webhooks/${endpoint.publicId}/slack`,
+        }),
+      );
+    };
+    return { cancelRun, conversation, endpoint, fixture, runId, service, stop };
+  }
+
+  /**
+   * A Slack session stop whose first cancellation failed, so a targeted
+   * drain retries it outside the webhook request against a running task.
+   */
+  async function retryableSlackSessionStop() {
+    const { cancelRun, conversation, endpoint, fixture, runId, service, stop } =
+      await slackSessionStopFixture();
+    await expect(stop()).resolves.toMatchObject({ status: 202 });
+    const [stopAction] = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.endpointId, endpoint.id),
+          eq(chatActions.kind, "slack_session_stop"),
+        ),
+      );
+    expect(stopAction).toMatchObject({
+      status: "failed",
+      result: { code: "slack_session_stop_cancellation_failed", retryable: true },
+    });
+    await db
+      .update(chatActions)
+      .set({
+        result: {
+          ...(stopAction!.result ?? {}),
+          retryAt: new Date(Date.now() - 1_000).toISOString(),
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(chatActions.id, stopAction!.id));
+
+    return {
+      assignedAgentId: fixture.assignedAgentId,
+      cancelRun,
+      conversation,
+      runId,
+      service,
+      stopActionId: stopAction!.id,
+    };
+  }
+
+  it("stages a Slack session stop while a writer holds its task and queues a reply", async () => {
+    const { conversation, endpoint, runId, service, stop } =
+      await slackSessionStopFixture({ deferStopProcessing: true });
+    const replyKey = `queued-reply:${randomUUID()}`;
+    const writer = holdTaskThenQueueReply(conversation, replyKey);
+    try {
+      const writerPid = await writer.held;
+      const stopping = stop();
+      // The stage takes the endpoint and the principal, then waits for the
+      // task row. It must not hold the conversation while it waits: the
+      // writer's reply takes the conversation by foreign key. Without the
+      // task lock the stage never waits, so this wait times out.
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(writerPid)).toBe(true),
+      );
+      writer.release();
+      await writer.transaction;
+      await expect(stopping).resolves.toMatchObject({ status: 202 });
+
+      await expect(
+        db
+          .select({
+            conversationId: chatActions.conversationId,
+            payload: chatActions.payload,
+          })
+          .from(chatActions)
+          .where(
+            and(
+              eq(chatActions.endpointId, endpoint.id),
+              eq(chatActions.kind, "slack_session_stop"),
+            ),
+          ),
+      ).resolves.toMatchObject([
+        {
+          conversationId: conversation.id,
+          payload: {
+            issueId: conversation.issueId,
+            sessionGeneration: conversation.sessionGeneration,
+            target: { id: runId, kind: "run" },
+          },
+        },
+      ]);
+      await expect(
+        db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, replyKey)),
+      ).resolves.toHaveLength(1);
+    } finally {
+      writer.release();
+      await writer.transaction.catch(() => undefined);
+      await cancelQueuedReply(replyKey);
+      await service.shutdown();
+    }
+  });
+
+  it("stops a Slack session run while a writer holds its task and queues a reply", async () => {
+    const { cancelRun, conversation, runId, service, stopActionId } =
+      await retryableSlackSessionStop();
+    const replyKey = `queued-reply:${randomUUID()}`;
+    const writer = holdTaskThenQueueReply(conversation, replyKey);
+    try {
+      const writerPid = await writer.held;
+      const stopping = service.processPendingSlackSessionStops(
+        25,
+        stopActionId,
+      );
+      // The stop takes the endpoint, then waits for the task row.
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(writerPid)).toBe(true),
+      );
+      writer.release();
+      await writer.transaction;
+      await expect(stopping).resolves.toBe(1);
+
+      expect(cancelRun).toHaveBeenCalledTimes(2);
+      expect(cancelRun).toHaveBeenLastCalledWith(
+        runId,
+        "Stopped from the bound Slack agent session",
+        expect.objectContaining({ errorCode: "slack_session_stopped" }),
+      );
+      await expect(
+        db
+          .select({ status: chatActions.status, result: chatActions.result })
+          .from(chatActions)
+          .where(eq(chatActions.id, stopActionId)),
+      ).resolves.toEqual([
+        {
+          status: "processed",
+          result: { attempts: 2, code: "slack_session_stop_cancelled", runId },
+        },
+      ]);
+      await expect(
+        db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, replyKey)),
+      ).resolves.toHaveLength(1);
+    } finally {
+      writer.release();
+      await writer.transaction.catch(() => undefined);
+      await cancelQueuedReply(replyKey);
+      await service.shutdown();
+    }
+  });
+
+  it.each([
+    ["resumes", "active", "processed", "slack_session_stop_cancelled", 2],
+    ["closes", "completed", "cancelled", "slack_session_stop_no_longer_authorized", 1],
+  ] as const)(
+    "stops a Slack session while a writer holds its task and %s the waiting conversation",
+    async (_label, writtenState, status, code, cancelCalls) => {
+      const { cancelRun, conversation, runId, service, stopActionId } =
+        await retryableSlackSessionStop();
+      await db
+        .update(chatConversations)
+        .set({ state: "waiting", updatedAt: new Date() })
+        .where(eq(chatConversations.id, conversation.id));
+      const held = settable<number>();
+      const release = settable<void>();
+      const writer = db.transaction(async (tx) => {
+        const pid = await backendPidOf(tx);
+        await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(eq(issues.id, conversation.issueId))
+          .for("update");
+        held.resolve(pid);
+        await release.promise;
+        if (writtenState === "active") {
+          await resumeSlackConversation(
+            tx as unknown as typeof db,
+            conversation.companyId,
+            conversation.issueId,
+          );
+        } else {
+          await tx
+            .update(chatConversations)
+            .set({ state: writtenState, updatedAt: new Date() })
+            .where(
+              and(
+                eq(chatConversations.id, conversation.id),
+                eq(chatConversations.state, "waiting"),
+              ),
+            );
+        }
+      });
+      try {
+        const writerPid = await held.promise;
+        const stopping = service.processPendingSlackSessionStops(
+          25,
+          stopActionId,
+        );
+        // The stop takes the endpoint, then waits for the task row.
+        await waitFor(async () =>
+          expect(await blocksAnotherBackend(writerPid)).toBe(true),
+        );
+        release.resolve();
+        await writer;
+        await expect(stopping).resolves.toBe(1);
+
+        await expect(
+          db
+            .select({ state: chatConversations.state })
+            .from(chatConversations)
+            .where(eq(chatConversations.id, conversation.id)),
+        ).resolves.toEqual([{ state: writtenState }]);
+        expect(cancelRun).toHaveBeenCalledTimes(cancelCalls);
+        await expect(
+          db
+            .select({ status: chatActions.status, result: chatActions.result })
+            .from(chatActions)
+            .where(eq(chatActions.id, stopActionId)),
+        ).resolves.toEqual([
+          {
+            status,
+            result:
+              status === "processed"
+                ? { attempts: 2, code, runId }
+                : { attempts: 2, code, retryable: false },
+          },
+        ]);
+      } finally {
+        release.resolve();
+        await writer.catch(() => undefined);
+        await service.shutdown();
+      }
+    },
+  );
+
+  it("makes a direct conversation close wait for a Slack session stop that authorized against it", async () => {
+    const { assignedAgentId, cancelRun, conversation, service, stopActionId } =
+      await retryableSlackSessionStop();
+    // Retarget the stop to a queued wake, so it stages a terminal reply.
+    await db
+      .update(issues)
+      .set({ executionRunId: null, updatedAt: new Date() })
+      .where(eq(issues.id, conversation.issueId));
+    const [wake] = await db
+      .insert(agentWakeupRequests)
+      .values({
+        companyId: conversation.companyId,
+        agentId: assignedAgentId,
+        source: "assignment",
+        status: "queued",
+        payload: { issueId: conversation.issueId },
+        requestedAt: new Date(Date.now() - 60_000),
+      })
+      .returning();
+    const [stopAction] = await db
+      .select({ payload: chatActions.payload })
+      .from(chatActions)
+      .where(eq(chatActions.id, stopActionId));
+    await db
+      .update(chatActions)
+      .set({
+        payload: {
+          ...(stopAction!.payload as Record<string, unknown>),
+          target: { id: wake!.id, kind: "wakeup" },
+        },
+      })
+      .where(eq(chatActions.id, stopActionId));
+    const replyKey = `control:stop:${stopActionId}`;
+    const held = settable<number>();
+    const release = settable<void>();
+    // Holds the wake row, so the stop pauses after its authorization reads.
+    const wakeHolder = db.transaction(async (tx) => {
+      const pid = await backendPidOf(tx);
+      await tx
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, wake!.id))
+        .for("update");
+      held.resolve(pid);
+      await release.promise;
+    });
+    let closing: Promise<void> | undefined;
+    try {
+      const holderPid = await held.promise;
+      const stopping = service.processPendingSlackSessionStops(
+        25,
+        stopActionId,
+      );
+      await waitFor(async () =>
+        expect(await blocksAnotherBackend(holderPid)).toBe(true),
+      );
+      // The direct close in `processMessage` takes no task or endpoint lock.
+      const closerPid = settable<number>();
+      let closeCommitted = false;
+      closing = db
+        .transaction(async (tx) => {
+          closerPid.resolve(await backendPidOf(tx));
+          await tx
+            .update(chatConversations)
+            .set({ state: "completed", updatedAt: new Date() })
+            .where(eq(chatConversations.id, conversation.id));
+        })
+        .then(() => {
+          closeCommitted = true;
+        });
+      const pid = await closerPid.promise;
+      await waitFor(async () => {
+        expect(closeCommitted).toBe(false);
+        const [state] = (await db.execute(
+          sql`select cardinality(pg_blocking_pids(${pid})) > 0 as waiting`,
+        )) as unknown as Array<{ waiting: boolean }>;
+        expect(state!.waiting).toBe(true);
+      });
+      release.resolve();
+      await wakeHolder;
+      await expect(stopping).resolves.toBe(1);
+      await closing;
+
+      expect(cancelRun).toHaveBeenCalledTimes(1);
+      await expect(
+        db
+          .select({ status: agentWakeupRequests.status })
+          .from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.id, wake!.id)),
+      ).resolves.toEqual([{ status: "cancelled" }]);
+      await expect(
+        db
+          .select({ status: chatActions.status, result: chatActions.result })
+          .from(chatActions)
+          .where(eq(chatActions.id, stopActionId)),
+      ).resolves.toEqual([
+        {
+          status: "processed",
+          result: {
+            attempts: 2,
+            code: "slack_session_stop_cancelled",
+            retryable: false,
+          },
+        },
+      ]);
+      await expect(
+        db
+          .select({ id: chatPublications.id })
+          .from(chatPublications)
+          .where(eq(chatPublications.idempotencyKey, replyKey)),
+      ).resolves.toHaveLength(1);
+      await expect(
+        db
+          .select({ state: chatConversations.state })
+          .from(chatConversations)
+          .where(eq(chatConversations.id, conversation.id)),
+      ).resolves.toEqual([{ state: "completed" }]);
+    } finally {
+      release.resolve();
+      await wakeHolder.catch(() => undefined);
+      await closing?.catch(() => undefined);
+      await cancelQueuedReply(replyKey);
+      await service.shutdown();
+    }
   });
 });

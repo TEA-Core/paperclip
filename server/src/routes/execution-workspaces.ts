@@ -1,3 +1,5 @@
+import { canActorReadWorkspaceOperation } from "../services/heartbeat-run-privacy.js";
+import { canActorReadExecutionWorkspace, executionWorkspaceReadSqlCondition } from "../services/authorization.js";
 import { spawn } from "node:child_process";
 import { accessSync, constants as fsConstants, existsSync } from "node:fs";
 import path from "node:path";
@@ -69,6 +71,7 @@ import {
   workspaceLoginHandoffFailureStatus,
 } from "../services/workspace-login-handoff-issuer.js";
 import { conflict, unprocessable } from "../errors.js";
+import { checkoutBranchDriftAsHttpConflict } from "../services/checkout-branch-drift-conflict.js";
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 
@@ -104,6 +107,12 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     pluginWorkerManager: opts.pluginWorkerManager,
   });
 
+  async function assertWorkspacePrivacy(req: Request, res: Response, id: string) {
+    if (await canActorReadExecutionWorkspace(db, req.actor, id)) return true;
+    res.status(404).json({ error: "Execution workspace not found" });
+    return false;
+  }
+
   async function assertExecutionWorkspaceReadAllowed(req: Request, res: Response, companyId: string) {
     const decision = await access.decide({
       actor: req.actor,
@@ -131,6 +140,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     assertCompanyAccess(req, companyId);
     if (!(await assertExecutionWorkspaceReadAllowed(req, res, companyId))) return;
     const filters = {
+      readCondition: await executionWorkspaceReadSqlCondition(db, req.actor),
       projectId: req.query.projectId as string | undefined,
       projectWorkspaceId: req.query.projectWorkspaceId as string | undefined,
       issueId: req.query.issueId as string | undefined,
@@ -157,7 +167,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       return;
     }
 
-    const overview = await svc.listOverview(companyId, parsed.data);
+    const overview = await svc.listOverview(companyId, parsed.data, await executionWorkspaceReadSqlCondition(db, req.actor));
     res.json(overview);
   });
 
@@ -165,6 +175,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     const id = req.params.id as string;
     const workspace = await getAccessibleResource(req, res, svc.getById(id), "Execution workspace not found");
     if (!workspace) return;
+    if (!(await assertWorkspacePrivacy(req, res, workspace.id))) return;
     if (!(await assertExecutionWorkspaceReadAllowed(req, res, workspace.companyId))) return;
     res.json(workspace);
   });
@@ -173,6 +184,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     const id = req.params.id as string;
     const workspace = await getAccessibleResource(req, res, svc.getById(id), "Execution workspace not found");
     if (!workspace) return;
+    if (!(await assertWorkspacePrivacy(req, res, workspace.id))) return;
     if (!(await assertExecutionWorkspaceReadAllowed(req, res, workspace.companyId))) return;
     const readiness = await svc.getCloseReadiness(id);
     if (!readiness) {
@@ -195,6 +207,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     assertBoard(req);
     const workspace = await getAccessibleResource(req, res, svc.getById(id), "Execution workspace not found");
     if (!workspace) return;
+    if (!(await assertWorkspacePrivacy(req, res, workspace.id))) return;
     // Opening a workspace board is a runtime-control-grade action: it hands the
     // caller an authenticated session inside the cloned instance.
     if (!(await assertRuntimeManageAllowed(req, res, workspace.companyId))) return;
@@ -268,9 +281,14 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     const id = req.params.id as string;
     const workspace = await getAccessibleResource(req, res, svc.getById(id), "Execution workspace not found");
     if (!workspace) return;
+    if (!(await assertWorkspacePrivacy(req, res, workspace.id))) return;
     if (!(await assertExecutionWorkspaceReadAllowed(req, res, workspace.companyId))) return;
     const operations = await workspaceOperationsSvc.listForExecutionWorkspace(id);
-    res.json(operations);
+    const visibleOperations = [];
+    for (const operation of operations) {
+      if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);
+    }
+    res.json(visibleOperations);
   });
 
   async function handleExecutionWorkspaceRuntimeCommand(req: Request, res: Response) {
@@ -283,6 +301,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
 
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Execution workspace not found");
     if (!existing) return;
+    if (!(await assertWorkspacePrivacy(req, res, existing.id))) return;
     if (!(await assertRuntimeManageAllowed(req, res, existing.companyId))) return;
 
     const authorization = await assertCanManageExecutionWorkspaceRuntimeServices(db, req, {
@@ -540,8 +559,9 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         serviceIndex: selectedServiceIndex,
       },
       run: async (reportProgress) => {
-        const ensureWorkspaceAvailable = async () =>
+        const ensureWorkspaceAvailable = async (options: { preserveRecordedCheckoutBranch: boolean }) =>
           await ensurePersistedExecutionWorkspaceAvailable({
+            db,
             base: {
               baseCwd: projectWorkspace?.cwd ?? workspaceCwd,
               source: existing.mode === "shared_workspace" ? "project_primary" : "task_session",
@@ -551,6 +571,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               repoRef: existing.baseRef,
             },
             workspace: {
+              id: existing.id,
               mode: existing.mode,
               strategyType: existing.strategyType,
               cwd: existing.cwd,
@@ -582,13 +603,14 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               companyId: existing.companyId,
             },
             recorder,
+            preserveRecordedCheckoutBranch: options.preserveRecordedCheckoutBranch,
           });
 
         if (action === "run") {
           if (!workspaceCommand || workspaceCommand.kind !== "job") {
             throw new Error("Workspace job selection is required");
           }
-          const availableWorkspace = await ensureWorkspaceAvailable();
+          const availableWorkspace = await ensureWorkspaceAvailable({ preserveRecordedCheckoutBranch: false });
           if (!availableWorkspace) {
             throw new Error("Execution workspace needs a local path before Paperclip can run workspace commands");
           }
@@ -820,7 +842,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             await reportRepairPhase("managed_restart", "started");
             let startedServices: Awaited<ReturnType<typeof startRuntimeServicesForWorkspaceControl>> = [];
             if (repairRestartsRuntimeServices) {
-              const availableWorkspace = await ensureWorkspaceAvailable();
+              const availableWorkspace = await ensureWorkspaceAvailable({ preserveRecordedCheckoutBranch: true });
               if (!availableWorkspace) {
                 throw new Error("Execution workspace needs a local path before Paperclip can restart it.");
               }
@@ -834,7 +856,10 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                 issue: existing.sourceIssueId
                   ? { id: existing.sourceIssueId, identifier: null, title: existing.name }
                   : null,
-                workspace: availableWorkspace,
+                workspace: {
+                  ...availableWorkspace,
+                  branchName: existing.branchName ?? availableWorkspace.branchName,
+                },
                 executionWorkspaceId: existing.id,
                 config: {
                   workspaceRuntime: effectiveRuntimeConfig,
@@ -846,6 +871,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                 adapterEnv: {},
                 onLog,
                 recorder,
+                assertRecordedCheckoutBranch: true,
               });
             }
             runtimeServiceCount = startedServices.length;
@@ -876,7 +902,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         }
 
         if (action === "start" || action === "restart") {
-          const availableWorkspace = await ensureWorkspaceAvailable();
+          const availableWorkspace = await ensureWorkspaceAvailable({ preserveRecordedCheckoutBranch: true });
           if (!availableWorkspace) {
             throw new Error("Execution workspace needs a local path before Paperclip can manage local runtime services");
           }
@@ -896,7 +922,10 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
                     title: existing.name,
                   }
                 : null,
-              workspace: availableWorkspace,
+              workspace: {
+                ...availableWorkspace,
+                branchName: existing.branchName ?? availableWorkspace.branchName,
+              },
               executionWorkspaceId: existing.id,
               config: {
                 workspaceRuntime: effectiveRuntimeConfig,
@@ -910,6 +939,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               recorder,
               serviceIndex: selectedServiceIndex,
               runtimeServiceId: selectedRuntimeServiceId,
+              assertRecordedCheckoutBranch: true,
             });
           } catch (error) {
             // A failed start must leave the workspace stopped and retryable rather than
@@ -1013,7 +1043,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
           if (action === "start" || action === "restart" || action === "repair") {
             await reconcileFailedRuntimeStart(error);
           }
-          throw error;
+          throw checkoutBranchDriftAsHttpConflict(error);
         }
       },
     });
@@ -1065,6 +1095,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Execution workspace not found");
     if (!existing) return;
+    if (!(await assertWorkspacePrivacy(req, res, existing.id))) return;
     assertBoard(req);
     if (!(await assertRuntimeManageAllowed(req, res, existing.companyId))) return;
 
@@ -1155,6 +1186,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Execution workspace not found");
     if (!existing) return;
+    if (!(await assertWorkspacePrivacy(req, res, existing.id))) return;
     if (!(await assertRuntimeManageAllowed(req, res, existing.companyId))) return;
     assertNoAgentHostWorkspaceCommandMutation(
       req,

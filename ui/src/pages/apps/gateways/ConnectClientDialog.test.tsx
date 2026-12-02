@@ -78,7 +78,8 @@ function storedToken(): ToolMcpGatewayToken {
     clientLabel: "research-client",
     ownerNote: "",
     allowedActions: ["tools/list", "tools/call"],
-    expiresAt: "2026-12-01T00:00:00.000Z",
+    // Relative to now so the stored token never ages into an expired one.
+    expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
     expiryOverrideReason: null,
     expiryOverrideByUserId: null,
     expiryOverrideByAgentId: null,
@@ -143,6 +144,8 @@ describe("ConnectClientDialog", () => {
   let root: ReturnType<typeof createRoot>;
 
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-08-18T12:00:00.000Z"));
     vi.clearAllMocks();
     copyTextMock.mockResolvedValue(undefined);
     container = document.createElement("div");
@@ -153,6 +156,7 @@ describe("ConnectClientDialog", () => {
   afterEach(() => {
     flushSync(() => root.unmount());
     container.remove();
+    vi.useRealTimers();
   });
 
   it("copies a complete client snippet with the selected token and explains the gateway boundary", async () => {

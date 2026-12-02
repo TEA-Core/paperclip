@@ -79,7 +79,9 @@ case "$HOST" in
 esac
 [ "$PROTOCOL" = "https" ] || fail "credential helper answers only over https (requested protocol: '${PROTOCOL:-<unknown>}'.)"
 
-# Parse a git remote URL (https/ssh) into lowercase `owner/repo`, or empty.
+# Parse a git remote URL (https/ssh) into `owner/repo` with its case preserved, or empty.
+# The broker's assurance mint accepts only the registered canonical spelling, so the
+# owner/repo must reach it exactly as the remote/flag/env wrote it (never case-folded).
 parse_owner_repo() {
   url="$1"
   rest=""
@@ -97,7 +99,7 @@ parse_owner_repo() {
   [ -n "$rest" ] || return 0
   rest="${rest%.git}"
   case "$rest" in
-    */*) printf '%s\n' "$rest" | tr '[:upper:]' '[:lower:]' ;;
+    */*) printf '%s\n' "$rest" ;;
     *)   return 0 ;;
   esac
 }

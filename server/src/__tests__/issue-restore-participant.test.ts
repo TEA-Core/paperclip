@@ -19,7 +19,7 @@ import { recoveryService } from "../services/recovery/service.js";
 import { collectDispositionRepairSourceState } from "../services/recovery/disposition-repair.js";
 
 const support = await getEmbeddedPostgresTestSupport();
-const describeDb = support.supported ? describe.sequential : describe.skip;
+const describeDb = support.supported ? describe : describe.skip;
 const mockGetByName = vi.hoisted(() => vi.fn());
 const mockResolveSecretValue = vi.hoisted(() => vi.fn());
 vi.mock("../services/secrets.js", () => ({
@@ -190,6 +190,10 @@ describeDb("POST /api/issues/:id/restore-participant", () => {
       resourceId: agentId,
       defaultsJson: {},
     });
+    // A live managed reference is canonical only when the agent carries the plugin marker.
+    await db.update(agents).set({
+      metadata: { pluginManagedAgent: { pluginKey: "paperclipai.plugin-llm-wiki", agentKey: "wiki-maintainer" } },
+    }).where(eq(agents.id, agentId));
   }
   // The BEFORE UPDATE trigger pauses *after* restore's final live-run read while
   // its transaction still holds the issue row. Only the disposable test DB has it.
@@ -966,7 +970,10 @@ describeDb("POST /api/issues/:id/restore-participant", () => {
     const release = new Promise<void>((resolve) => { releaseIssue = resolve; });
     const blocker = db.transaction(async (tx) => {
       const [connection] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid()::int AS pid`);
-      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, ISSUE)).for("update");
+      // A writer's FOR NO KEY UPDATE still blocks the restore's FOR UPDATE, but
+      // admits the KEY SHARE check of upstream's heartbeat_runs.issue_id foreign
+      // key, so the test can insert the competing queued run while it holds the row.
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, ISSUE)).for("no key update");
       signalLocked(connection!.pid);
       await release;
     });

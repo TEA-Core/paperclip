@@ -931,6 +931,8 @@ describe("resolveDisplacedParticipantPendingState (SUP-24612)", () => {
   const approvalStage = policy.stages[1]!;
   const cto = { type: "user" as const, agentId: null, userId: ctoUserId };
   const qa = { type: "agent" as const, agentId: qaAgentId, userId: null };
+  // The deciding board user, distinct from the seated participants above.
+  const board = { type: "user" as const, agentId: null, userId: "board-user" };
 
   function state(overrides: Record<string, unknown>) {
     return parseIssueExecutionState({
@@ -952,7 +954,7 @@ describe("resolveDisplacedParticipantPendingState (SUP-24612)", () => {
   }
 
   it("returns the pending state of a participant still pending on the decided stage", () => {
-    expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, cto)).toEqual({
+    expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, cto, board)).toEqual({
       status: "pending",
       stageId: approvalStage.id,
       stageIndex: 1,
@@ -963,15 +965,51 @@ describe("resolveDisplacedParticipantPendingState (SUP-24612)", () => {
   });
 
   it("returns null when the participant already decided or the stage is not the pending one", () => {
-    expect(resolveDisplacedParticipantPendingState(state({ status: "changes_requested" }), approvalStage, cto)).toBeNull();
-    expect(resolveDisplacedParticipantPendingState(state({ status: "completed" }), approvalStage, cto)).toBeNull();
-    expect(resolveDisplacedParticipantPendingState(state({}), reviewStage, cto)).toBeNull();
-    expect(resolveDisplacedParticipantPendingState(null, approvalStage, cto)).toBeNull();
+    expect(resolveDisplacedParticipantPendingState(state({ status: "changes_requested" }), approvalStage, cto, board)).toBeNull();
+    expect(resolveDisplacedParticipantPendingState(state({ status: "completed" }), approvalStage, cto, board)).toBeNull();
+    expect(resolveDisplacedParticipantPendingState(state({}), reviewStage, cto, board)).toBeNull();
+    expect(resolveDisplacedParticipantPendingState(null, approvalStage, cto, board)).toBeNull();
   });
 
   it("returns null when the board displaces nobody or someone other than the pending participant", () => {
-    expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, null)).toBeNull();
-    expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, qa)).toBeNull();
-    expect(resolveDisplacedParticipantPendingState(state({ currentParticipant: null }), approvalStage, cto)).toBeNull();
+    expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, null, board)).toBeNull();
+    expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, qa, board)).toBeNull();
+    expect(resolveDisplacedParticipantPendingState(state({ currentParticipant: null }), approvalStage, cto, board)).toBeNull();
+  });
+
+  it("returns null when the deciding actor is the pending participant itself (its own verdict, SUP-25769)", () => {
+    expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, cto, { ...cto })).toBeNull();
+    expect(
+      resolveDisplacedParticipantPendingState(state({ currentParticipant: qa }), approvalStage, qa, { ...qa }),
+    ).toBeNull();
+  });
+
+  it("still returns the pending state when the actor only shares the participant's id under another type", () => {
+    const agentWithUserId = { type: "agent" as const, agentId: ctoUserId, userId: null };
+    expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, cto, agentWithUserId)?.participant).toEqual(
+      cto,
+    );
+    expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, cto, null)?.participant).toEqual(cto);
+  });
+
+  it("still returns the pending state when the actor is a lookalike of the pending participant (id differing in case or padding)", () => {
+    for (const userId of [ctoUserId.toUpperCase(), ` ${ctoUserId}`, `${ctoUserId} `, `${ctoUserId}-2`]) {
+      const lookalike = { type: "user" as const, agentId: null, userId };
+      expect(resolveDisplacedParticipantPendingState(state({}), approvalStage, cto, lookalike)?.participant).toEqual(cto);
+    }
+    const lookalikeAgent = { type: "agent" as const, agentId: `${qaAgentId} `, userId: null };
+    expect(
+      resolveDisplacedParticipantPendingState(state({ currentParticipant: qa }), approvalStage, qa, lookalikeAgent)
+        ?.participant,
+    ).toEqual(qa);
+  });
+
+  it("still returns the pending state when the seat was reassigned away from the deciding actor after the stage opened", () => {
+    // The stage opened with `cto` seated; the seat now belongs to `qa`. The decider (`cto`) is no
+    // longer the pending participant, so deciding displaces `qa`.
+    const reassigned = state({ currentParticipant: qa });
+    expect(resolveDisplacedParticipantPendingState(reassigned, approvalStage, qa, cto)?.participant).toEqual(qa);
+    // The current seat holder still deciding its own stage is not a displacement.
+    expect(resolveDisplacedParticipantPendingState(reassigned, approvalStage, qa, { ...qa })).toBeNull();
   });
 });

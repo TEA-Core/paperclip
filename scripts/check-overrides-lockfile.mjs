@@ -29,7 +29,7 @@ export const OVERRIDES_WITHOUT_LOCKFILE_MESSAGE = [
   "Fix: regenerate the lockfile and include it in this PR, then re-run CI:",
   "  pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile",
   "  git add pnpm-lock.yaml",
-  "(Commit the lockfile through a chore/refresh-lockfile or fold-sync branch — the flows",
+  "(Commit the lockfile through a chore/refresh-lockfile, fold-sync or land/fold- branch — the flows",
   "exempt from the manual-lockfile-edit guard.)",
 ].join("\n");
 

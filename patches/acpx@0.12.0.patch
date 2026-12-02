@@ -1,5 +1,5 @@
 diff --git a/dist/live-checkpoint-ClPCSdrW.js b/dist/live-checkpoint-ClPCSdrW.js
-index 243c9d1..a819e5a 100644
+index 243c9d1..c346ea0 100644
 --- a/dist/live-checkpoint-ClPCSdrW.js
 +++ b/dist/live-checkpoint-ClPCSdrW.js
 @@ -1532,7 +1532,7 @@ const ZED_TAG_KEYS = /* @__PURE__ */ new Set([
@@ -135,7 +135,17 @@ index 243c9d1..a819e5a 100644
  		try {
  			await waitForSpawn$1(spawnedChild);
  		} catch (error) {
-@@ -6070,6 +6103,27 @@ async function withConnectedSession(options) {
+@@ -4729,6 +4762,9 @@ var AcpClient = class {
+ 			return await this.filesystem.readTextFile(params);
+ 		} catch (error) {
+ 			this.recordPermissionError(params.sessionId, error);
++			// Keep ENOENT distinct from permission and other filesystem failures.
++			// The ACP peer must receive a resource error before it creates a file.
++			if (error && typeof error === "object" && error.code === "ENOENT") throw RequestError.resourceNotFound(params.path);
+ 			throw error;
+ 		}
+ 	}
+@@ -6070,6 +6106,27 @@ async function withConnectedSession(options) {
  //#region src/runtime/engine/prompt-turn.ts
  const SESSION_REPLY_IDLE_MS = 1e3;
  const SESSION_REPLY_DRAIN_TIMEOUT_MS = 5e3;
@@ -163,7 +173,7 @@ index 243c9d1..a819e5a 100644
  async function runPromptTurn(params) {
  	try {
  		const promptPromise = params.client.prompt(params.sessionId, params.prompt);
-@@ -6079,6 +6133,20 @@ async function runPromptTurn(params) {
+@@ -6079,6 +6136,20 @@ async function runPromptTurn(params) {
  			idleMs: SESSION_REPLY_IDLE_MS,
  			timeoutMs: SESSION_REPLY_DRAIN_TIMEOUT_MS
  		}).catch(() => {});

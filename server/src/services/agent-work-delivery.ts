@@ -1,5 +1,7 @@
-import type { agents } from "@paperclipai/db";
+import { agents } from "@paperclipai/db";
+import { sql, type SQL } from "drizzle-orm";
 import { asString, parseObject } from "../adapters/utils.js";
+import { forbidden } from "../errors.js";
 
 /**
  * How an agent's work reaches Paperclip.
@@ -44,4 +46,48 @@ export function parseAgentWorkDelivery(agent: AgentWorkDeliveryInput): AgentWork
 
 export function isExternalPullAgent(agent: AgentWorkDeliveryInput) {
   return parseAgentWorkDelivery(agent) === "external_pull";
+}
+
+/**
+ * The `lastHeartbeatAt` value for a run-side stamp (run finalization, timer
+ * skips) in an `UPDATE agents` statement. An `external_pull` agent keeps its
+ * current value: its `lastHeartbeatAt` is its own check-in
+ * (`POST /api/agents/me/check-in`), and a doorbell run must not make an absent
+ * pull agent look live. Mirrors `parseAgentWorkDelivery`.
+ */
+export function runStampedLastHeartbeatAt(at: Date): SQL<Date | null> {
+  const declared = sql`lower(btrim(coalesce(${agents.runtimeConfig} ->> ${sql.raw(`'${AGENT_WORK_DELIVERY_RUNTIME_CONFIG_KEY}'`)}, '')))`;
+  const spellings = sql.join([...EXTERNAL_PULL_SPELLINGS].map((spelling) => sql`${spelling}`), sql`, `);
+  return sql<Date | null>`case when ${declared} in (${spellings}) then ${agents.lastHeartbeatAt} else ${at.toISOString()}::timestamptz end`;
+}
+
+/**
+ * Fork (two-fleet routing): the `external_pull` declaration exempts an agent's
+ * parked cards from recovery sweeps, so only a board actor may set or clear
+ * it. Every write path that is reachable by an agent, a plugin or an import
+ * that the board did not allow refuses a change with this error.
+ */
+export const AGENT_WORK_DELIVERY_BOARD_ONLY_CODE = "agent_work_delivery_board_only";
+
+export function agentWorkDeliveryBoardOnlyError() {
+  return forbidden("Only the board can change an agent's work delivery mode.", {
+    code: AGENT_WORK_DELIVERY_BOARD_ONLY_CODE,
+  });
+}
+
+/** The runtime config declares `external_pull` work delivery. */
+export function declaresExternalPullWorkDelivery(runtimeConfig: unknown): boolean {
+  return parseAgentWorkDelivery({ runtimeConfig: parseObject(runtimeConfig) }) === "external_pull";
+}
+
+/**
+ * A hire approval payload declares `external_pull` either at the top level or
+ * under `requestedAgentConfig`, the two shapes activation copies onto the agent.
+ */
+export function hireApprovalPayloadDeclaresExternalPull(payload: unknown): boolean {
+  const record = parseObject(payload);
+  return (
+    declaresExternalPullWorkDelivery(record.runtimeConfig) ||
+    declaresExternalPullWorkDelivery(parseObject(record.requestedAgentConfig).runtimeConfig)
+  );
 }

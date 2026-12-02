@@ -21,6 +21,7 @@ import {
   issueExecutionDecisions,
   issueRecoveryActions,
   issueWorkProducts,
+  issueRelations,
   issues,
   projectWorkspaces,
   projects,
@@ -43,12 +44,16 @@ import * as githubFetch from "../services/github-fetch.js";
 import { DONE_TIER_STRUCTURED_FORMS, TIER1_FORM } from "../services/done-transition-guard.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { buildDiscoveryQuery, selectLandingCandidates } from "../services/done-close-landing-backstop.js";
+import { reapStrandedSummaryGenerationIssues, SUMMARIZER_AGENT_ID } from "../services/execution-control-reconciliation.js";
+import { createMergedOperatorMergeCardSweepService } from "../services/merged-operator-merge-cards.js";
+import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 
 const mockResolveSecretValue = vi.hoisted(() => vi.fn());
 const mockGetByName = vi.hoisted(() => vi.fn());
 const mockGhFetch = vi.hoisted(() => vi.fn());
 const mockAddComment = vi.hoisted(() => vi.fn());
 const realAddCommentRef = vi.hoisted(() => ({ current: null as ((...args: any[]) => any) | null }));
+const pauseNextIssueLock = vi.hoisted(() => ({ current: null as null | (() => Promise<void>) }));
 const mockEvaluateDoneTransitionGuard = vi.hoisted(() => vi.fn());
 const realEvaluateGuardRef = vi.hoisted(() => ({ current: null as ((...args: any[]) => any) | null }));
 
@@ -84,6 +89,14 @@ vi.mock("../services/issues.js", async (importOriginal) => {
       return {
         ...real,
         addComment: mockAddComment,
+        getByIdForUpdate: async (...args: Parameters<typeof real.getByIdForUpdate>) => {
+          const pause = pauseNextIssueLock.current;
+          if (pause) {
+            pauseNextIssueLock.current = null;
+            await pause();
+          }
+          return real.getByIdForUpdate(...args);
+        },
       };
     },
   };
@@ -100,7 +113,7 @@ vi.mock("../services/done-transition-guard.js", async (importOriginal) => {
 });
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -136,6 +149,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
   });
 
   beforeEach(() => {
+    pauseNextIssueLock.current = null;
     mockGhFetch.mockReset();
     mockGetByName.mockReset();
     mockResolveSecretValue.mockReset();
@@ -1148,6 +1162,25 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       return { companyId, agentId, reviewerAgentId, issueId, identifier };
     }
 
+    // SUP-24233: a durable approval binds to the delivery head it approved, and
+    // the card's delivery branch is read for that head at close. These fixtures
+    // record that head on every approval and serve it as the branch head.
+    const APPROVED_HEAD = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+
+    function deliveryBranchRefAnswer(url: string): Response | null {
+      return url.includes("/git/ref/heads/")
+        ? new Response(JSON.stringify({ object: { sha: APPROVED_HEAD } }), { status: 200 })
+        : null;
+    }
+
+    /** Answer the delivery-branch ref read with the approved head; every other GitHub read is 404. */
+    function serveApprovedDeliveryHead() {
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) =>
+        deliveryBranchRefAnswer(url) ?? new Response(JSON.stringify({}), { status: 404 }));
+    }
+
     async function recordApprovedDecision(
       companyId: string,
       issueId: string,
@@ -1164,6 +1197,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         actorUserId: null,
         outcome: "approved",
         body: `stage ${stageId} approved`,
+        deliveredHeadSha: APPROVED_HEAD,
       });
     }
 
@@ -1208,6 +1242,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       // Leg 2 — the ONLY change is a durable approved row for the re-armed rung.
       // The refusal now moves on to the next unsatisfied rung (stage3): the row,
       // not the projection, is what opens the re-armed gate.
+      serveApprovedDeliveryHead();
       await recordApprovedDecision(companyId, issueId, agentId, stage2Id, "review");
       const advanced = await request(app)
         .patch(`/api/issues/${identifier}`)
@@ -1226,6 +1261,8 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
       mockResolveSecretValue.mockResolvedValue("test-token");
       mockGhFetch.mockImplementation(async (url: string) => {
+        const ref = deliveryBranchRefAnswer(url);
+        if (ref) return ref;
         if (url.includes("/compare/")) {
           return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
         }
@@ -1294,6 +1331,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       // Leg 3 — the durable decision row is the ONLY change. The refusal now
       // advances to the terminal rung (stage3), proving the re-armed gate opened
       // only once the row existed.
+      serveApprovedDeliveryHead();
       await recordApprovedDecision(companyId, issueId, reviewerAgentId, stage2Id, "review");
       const advanced = await request(app)
         .patch(`/api/issues/${identifier}`)
@@ -1952,6 +1990,102 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(response.status, JSON.stringify(response.body)).toBe(200);
     }
 
+    async function rejectTerminalUpdate(issueId: string, mode: "throw" | "refuse" | "commit") {
+      // Sequence increments survive rollback, proving the failure happened
+      // AFTER a real discharge, not at an earlier guard refusal.
+      await db.execute(sql`create sequence test_debt_close_attempt`);
+      await db.execute(sql`create function test_refuse_terminal_update() returns trigger language plpgsql as $$
+        begin
+          if not exists (select 1 from activity_log where entity_id = NEW.id::text
+            and details->>'landingDebtDisposition' = 'discharged') then
+            raise exception 'close did not reach the discharge';
+          end if;
+          perform nextval('test_debt_close_attempt');
+          ${sql.raw(mode === "refuse" ? "return null;" : "raise exception 'injected terminal update failure';")}
+        end $$`);
+      const trigger = mode === "commit"
+        ? "create constraint trigger test_refuse_terminal_update after update on issues deferrable initially deferred"
+        : "create trigger test_refuse_terminal_update before update on issues";
+      await db.execute(sql`${sql.raw(trigger)}
+        for each row when (NEW.id = ${sql.raw(`'${issueId}'::uuid`)} and NEW.status = 'done')
+        execute function test_refuse_terminal_update()`);
+      return async () => {
+        await db.execute(sql`drop trigger test_refuse_terminal_update on issues`);
+        await db.execute(sql`drop function test_refuse_terminal_update()`);
+        await db.execute(sql`drop sequence test_debt_close_attempt`);
+      };
+    }
+
+    async function expectAttemptedDischargeRolledBack(issueId: string) {
+      expect(await db.execute(sql`select is_called from test_debt_close_attempt`)).toMatchObject([{ is_called: true }]);
+      const rows = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+      expect(rows.filter((row) => row.details?.landingDebtDisposition === "discharged")).toEqual([]);
+      expect((await debtRows(issueId))[0]?.details?.landingDebtDisposition).toBe("outstanding");
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).not.toBe("done");
+    }
+
+    it.each(["summary", "operator"] as const)(
+      "rolls landing debt back when the %s sweep terminal update throws or refuses",
+      async (door) => {
+        // The operator sweep constructs a transaction-scoped issue service.
+        // Restore this file's shared seam before later routes reuse it.
+        const poolAddComment = realAddCommentRef.current!;
+        onTestFinished(() => {
+          realAddCommentRef.current = poolAddComment;
+          mockAddComment.mockImplementation(poolAddComment);
+        });
+        const { issueId, companyId } = await seedIssue("SWEEPROLLBACK");
+        board();
+        await flip(issueId);
+        if (door === "summary") {
+          await db.insert(agents).values({
+            id: SUMMARIZER_AGENT_ID, companyId, name: "Summarizer", adapterType: "claude_local", status: "idle",
+          });
+          await db.update(issues).set({ assigneeAgentId: SUMMARIZER_AGENT_ID, status: "in_progress" })
+            .where(eq(issues.id, issueId));
+        } else {
+          await db.update(issues).set({
+            assigneeAgentId: null, assigneeUserId: "local-board",
+            description: "Merge-gate: TEA-Core/paperclip#404\n",
+          }).where(eq(issues.id, issueId));
+          const dependentId = randomUUID();
+          await db.insert(issues).values({
+            id: dependentId, companyId, title: "Waiting on operator merge",
+            status: "blocked", assigneeUserId: "local-board",
+          });
+          await db.insert(issueRelations).values({
+            companyId, issueId, relatedIssueId: dependentId, type: "blocks",
+          });
+        }
+        const sweep = door === "summary"
+          ? () => reapStrandedSummaryGenerationIssues(db).then((result) => result.terminalized)
+          : () => createMergedOperatorMergeCardSweepService(db, {
+            resolvePullRequest: async () => ({
+              state: "merged", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19",
+              mergedAt: "2026-08-29T00:11:06Z",
+            }),
+          }).sweepMergedOperatorMergeCards().then((result) => result.closed);
+        landing();
+        for (const mode of ["throw", "refuse"] as const) {
+          // The summary settle window reads both issue and audit timestamps.
+          const past = new Date(Date.now() - 20 * 60_000);
+          await db.update(issues).set({ updatedAt: past }).where(eq(issues.id, issueId));
+          await db.update(activityLog).set({ createdAt: past }).where(eq(activityLog.entityId, issueId));
+          await db.update(issueComments).set({ createdAt: past }).where(eq(issueComments.issueId, issueId));
+          const removeFailure = await rejectTerminalUpdate(issueId, mode);
+          try {
+            expect(await sweep()).toBe(0);
+            await expectAttemptedDischargeRolledBack(issueId);
+          } finally {
+            await removeFailure();
+          }
+        }
+        expect(await sweep()).toBe(1);
+        expect((await debtRows(issueId))[0]?.details?.landingDebtDisposition).toBe("discharged");
+        expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("done");
+      },
+    );
+
     it.each(["agentId", "runId"] as const)("preserves unassigned issue debt through the agent-delete route (%s linkage)", async (link) => {
       const { companyId, issueId, agentId } = await seedIssue("DELETE");
       board();
@@ -2117,6 +2251,17 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         expect(refused.status, JSON.stringify(refused.body)).toBe(409);
         expect(refused.body.code).toBe("done_transition_missing_delivery");
         expect((await debtRows(issueId))[0]?.details?.landingDebtDisposition).toBe("outstanding");
+        // These doors finalize after the status write. Refuse COMMIT after
+        // their discharge, proving that neither change survives independently.
+        landing();
+        const removeFailure = await rejectTerminalUpdate(issueId, "commit");
+        try {
+          const failed = await close();
+          expect(failed.status, JSON.stringify(failed.body)).toBe(500);
+          await expectAttemptedDischargeRolledBack(issueId);
+        } finally {
+          await removeFailure();
+        }
         const [stored] = await db.select().from(issues).where(eq(issues.id, issueId));
         expect(stored?.status).not.toBe("done");
         // The same door succeeds once real repository compare evidence exists.
@@ -2127,6 +2272,220 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("done");
       },
     );
+
+    describe("native completion review accept", () => {
+      async function seedNativeReview(prefix: string, debt: "legacy" | "explicit") {
+        const fixture = await seedIssue(prefix);
+        const { companyId, issueId } = fixture;
+        board();
+        await flip(issueId);
+        if (debt === "legacy") {
+          await db.delete(activityLog).where(and(
+            eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.repository_landing_debt"),
+          ));
+          await db.update(activityLog).set({
+            createdAt: new Date("2020-01-01"),
+            details: sql`${activityLog.details} - 'landingDebtDisposition'`,
+          }).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.delivery_requirement_reclassified")));
+        }
+        await db.update(issues).set({ status: "in_review", assigneeAgentId: null, assigneeUserId: "local-board" })
+          .where(eq(issues.id, issueId));
+        const interaction = await issueThreadInteractionService(db).create(
+          { id: issueId, companyId },
+          {
+            kind: "request_confirmation", title: "Completion review", resolverPolicy: "human_only",
+            continuationPolicy: "wake_assignee", idempotencyKey: `native-review:${issueId}`,
+            payload: {
+              version: 1, prompt: "Approve completion?", acceptLabel: "Approve", rejectLabel: "Reject",
+              target: { type: "custom", key: "native_completion_review", revisionId: "decision-1" },
+            },
+          },
+          { userId: "local-board" },
+        );
+        const accept = (body: object = {}) =>
+          request(app).post(`/api/issues/${issueId}/interactions/${interaction.id}/accept`).send(body);
+        const state = async () => ({
+          issue: (await db.select().from(issues).where(eq(issues.id, issueId)))[0],
+          interaction: (await issueThreadInteractionService(db).getById(interaction.id))?.status,
+          debt: (await debtRows(issueId))[0]?.details,
+        });
+        return { ...fixture, accept, state };
+      }
+
+      it("refuses a legacy-debt accept with neither landing proof nor a documented-close note", async () => {
+        const { accept, state } = await seedNativeReview("NATREFUSE", "legacy");
+        const refused = await accept();
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(refused.body.code).toBe("done_transition_missing_delivery");
+        expect(refused.body.error).toBe(
+          "Issue has unpaid landing debt; accept with landing proof or a documented-close note.",
+        );
+        const after = await state();
+        expect(after.issue?.status).toBe("in_review");
+        expect(after.interaction).toBe("pending");
+        expect(after.debt?.landingCheckOwed).toBe(true);
+        expect(after.debt?.landingDebtDisposition).toBeUndefined();
+
+        const followed = await accept({ landingDebtCloseNote: "Landing completed out of band." });
+        expect(followed.status, JSON.stringify(followed.body)).toBe(200);
+        const closed = await state();
+        expect(closed.issue?.status).toBe("done");
+        expect(closed.interaction).toBe("accepted");
+        expect(closed.debt).toMatchObject({
+          landingDebtDisposition: "discharged",
+          documentedClose: { note: "Landing completed out of band.", actorUserId: "local-board" },
+        });
+      });
+
+      it("accepts at the native door with server-verified landing proof and discharges debt atomically", async () => {
+        const { accept, state } = await seedNativeReview("NATPROOF", "legacy");
+        landing();
+        const accepted = await accept();
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        const after = await state();
+        expect(after.issue?.status).toBe("done");
+        expect(after.interaction).toBe("accepted");
+        expect(after.debt?.landingDebtDisposition).toBe("discharged");
+        expect(after.debt?.landingProof).toBeDefined();
+      });
+
+      it("accepts at the native door with a documented-close note and no landing proof, discharging only legacy debt", async () => {
+        const { accept, state } = await seedNativeReview("NATNOTE", "legacy");
+        const accepted = await accept({ landingDebtCloseNote: "  Landed out of band via release train 42.  " });
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        const after = await state();
+        expect(after.issue?.status).toBe("done");
+        expect(after.interaction).toBe("accepted");
+        expect(after.debt).toMatchObject({
+          landingDebtDisposition: "discharged",
+          documentedClose: { note: "Landed out of band via release train 42.", actorUserId: "local-board" },
+        });
+        expect(after.debt?.landingProof).toBeUndefined();
+      });
+
+      it("rejects a blank documented-close note", async () => {
+        const { accept, state } = await seedNativeReview("NATBLANK", "legacy");
+        expect((await accept({ landingDebtCloseNote: "   " })).status).toBe(400);
+        expect((await state()).interaction).toBe("pending");
+      });
+
+      it("keeps explicit disposition-bearing debt proof-only: a note does not waive it", async () => {
+        const { accept, state } = await seedNativeReview("NATEXPLICIT", "explicit");
+        const refused = await accept({ landingDebtCloseNote: "Landed out of band." });
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(refused.body.code).toBe("done_transition_missing_delivery");
+        expect(refused.body.error).toBe("Issue has unpaid landing debt; accept with landing proof.");
+        const after = await state();
+        expect(after.issue?.status).toBe("in_review");
+        expect(after.interaction).toBe("pending");
+        expect(after.debt?.landingDebtDisposition).toBe("outstanding");
+        expect(after.debt?.documentedClose).toBeUndefined();
+        landing();
+        const followed = await accept();
+        expect(followed.status, JSON.stringify(followed.body)).toBe(200);
+        const closed = await state();
+        expect(closed.issue?.status).toBe("done");
+        expect(closed.interaction).toBe("accepted");
+        expect(closed.debt?.landingDebtDisposition).toBe("discharged");
+        expect(closed.debt?.landingProof).toBeDefined();
+      });
+
+      it("leaves debt untouched on a non-closing accept and makes the closing follow-up pay", async () => {
+        const { companyId, issueId, accept, state } = await seedNativeReview("NATTWO", "legacy");
+        const second = await issueThreadInteractionService(db).create(
+          { id: issueId, companyId },
+          {
+            kind: "request_confirmation", title: "Second completion review", resolverPolicy: "human_only",
+            continuationPolicy: "wake_assignee", idempotencyKey: `native-review-2:${issueId}`,
+            payload: {
+              version: 1, prompt: "Approve completion?", acceptLabel: "Approve", rejectLabel: "Reject",
+              target: { type: "custom", key: "native_completion_review", revisionId: "decision-2" },
+            },
+          },
+          { userId: "local-board" },
+        );
+        const acceptSecond = (body: object = {}) =>
+          request(app).post(`/api/issues/${issueId}/interactions/${second.id}/accept`).send(body);
+        // Another reviewer is still pending: this accept does not close, so it owes nothing.
+        const first = await accept();
+        expect(first.status, JSON.stringify(first.body)).toBe(200);
+        const mid = await state();
+        expect(mid.issue?.status).toBe("in_review");
+        expect(mid.interaction).toBe("accepted");
+        expect(mid.debt?.landingDebtDisposition).toBeUndefined();
+        expect(mid.debt?.documentedClose).toBeUndefined();
+        // The closing accept is the one that pays.
+        const refused = await acceptSecond();
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(refused.body.code).toBe("done_transition_missing_delivery");
+        expect((await state()).issue?.status).toBe("in_review");
+        const closed = await acceptSecond({ landingDebtCloseNote: "Landed out of band." });
+        expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+        const after = await state();
+        expect(after.issue?.status).toBe("done");
+        expect(after.debt).toMatchObject({ landingDebtDisposition: "discharged", documentedClose: { actorUserId: "local-board" } });
+      });
+
+      it("discharges only the unpaid debt rows, not other activity on the card", async () => {
+        const { companyId, issueId, accept } = await seedNativeReview("NATSCOPE", "legacy");
+        await db.insert(activityLog).values({
+          companyId, actorType: "system", actorId: "test", action: "issue.unrelated_marker",
+          entityType: "issue", entityId: issueId, details: { keep: true },
+        });
+        const accepted = await accept({ landingDebtCloseNote: "Landed out of band." });
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        const touched = (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId)))
+          .filter((row) => row.details?.landingDebtDisposition !== undefined || row.details?.documentedClose !== undefined);
+        expect(touched.map((row) => row.action)).toEqual(["issue.delivery_requirement_reclassified"]);
+        const [marker] = await db.select().from(activityLog).where(and(
+          eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.unrelated_marker"),
+        ));
+        expect(marker?.details).toEqual({ keep: true });
+      });
+
+      it("refuses to discharge when the done write does not leave the card done", async () => {
+        const { issueId, accept, state } = await seedNativeReview("NATNOTDONE", "legacy");
+        await db.execute(sql`create function test_unfinish_done() returns trigger language plpgsql as $$
+          begin NEW.status := 'in_review'; return NEW; end $$`);
+        await db.execute(sql`${sql.raw(`create trigger test_unfinish_done before update on issues
+          for each row when (NEW.id = '${issueId}'::uuid and NEW.status = 'done')
+          execute function test_unfinish_done()`)}`);
+        try {
+          const refused = await accept({ landingDebtCloseNote: "Landed out of band." });
+          expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+          expect(refused.body.error).toBe("Issue did not close; landing debt left unpaid.");
+          const after = await state();
+          expect(after.issue?.status).toBe("in_review");
+          expect(after.interaction).toBe("pending");
+          expect(after.debt?.landingDebtDisposition).toBeUndefined();
+        } finally {
+          await db.execute(sql`drop trigger test_unfinish_done on issues`);
+          await db.execute(sql`drop function test_unfinish_done()`);
+        }
+      });
+
+      it.each(["proof", "note"] as const)(
+        "rolls the %s acceptance and discharge back together when the commit fails",
+        async (basis) => {
+          const { issueId, accept, state } = await seedNativeReview(`NATROLL${basis.toUpperCase()}`, "legacy");
+          const body = basis === "note" ? { landingDebtCloseNote: "Landed out of band." } : {};
+          if (basis === "proof") landing();
+          const removeFailure = await rejectTerminalUpdate(issueId, "commit");
+          try {
+            expect((await accept(body)).status).toBe(500);
+            expect(await db.execute(sql`select is_called from test_debt_close_attempt`)).toMatchObject([{ is_called: true }]);
+            const after = await state();
+            expect(after.issue?.status).toBe("in_review");
+            expect(after.interaction).toBe("pending");
+            expect(after.debt?.landingDebtDisposition).toBeUndefined();
+          } finally {
+            await removeFailure();
+          }
+          expect((await accept(body)).status).toBe(200);
+          expect((await state()).debt?.landingDebtDisposition).toBe("discharged");
+        },
+      );
+    });
 
     it.each(["flip-first", "close-first"] as const)("serializes %s on the issue row", async (order) => {
       const { issueId } = await seedIssue("RACE");
@@ -2403,7 +2762,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
     });
 
     it.each(["search", "detail", "compare"] as const)("refuses close when the carrier deadline expires during %s", async (stage) => {
-      const { issueId, executionWorkspaceId, defaultRef } = await seedIssue("CARRIERDEADLINE");
+      const { issueId, identifier, executionWorkspaceId, defaultRef } = await seedIssue("CARRIERDEADLINE");
       await db.update(executionWorkspaces).set({ branchName: "shared-carrier" })
         .where(eq(executionWorkspaces.id, executionWorkspaceId));
       board();
@@ -2428,9 +2787,10 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           });
         }
         return new Response(JSON.stringify(
-          search ? { total_count: 1, items: [{ number: 404 }] } :
+          search ? { total_count: 1, items: [{ number: 404, title: `Deliver ${identifier}` }] } :
             detail ? { merged: true, base: { ref: defaultRef }, head: { sha: carrierHead } } :
-              url.includes("/compare/") ? { ahead_by: compare ? 0 : 1 } : [],
+              /\/repos\/[^/]+\/[^/]+$/.test(url) ? { default_branch: defaultRef.replace(/^origin\//, "") } :
+                url.includes("/compare/") ? { ahead_by: compare ? 0 : 1 } : [],
         ), { status: 200 });
       });
       const closing = patch(issueId, { status: "done" }).then((value) => { response = value; });
@@ -2476,8 +2836,9 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         landing(1);
         mockGhFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
           url.includes("/compare/") ? { ahead_by: url.endsWith(`...${head}`) ? 0 : 1 } :
-            url.includes("/search/issues") ? { total_count: 1, items: [{ number: 404 }] } :
-              url.endsWith("/pulls/404") ? { merged: true, base: { ref: "main" }, head: { sha: head } } : [],
+            url.includes("/search/issues") ? { total_count: 1, items: [{ number: 404, title: `Deliver ${identifier}` }] } :
+              url.endsWith("/pulls/404") ? { merged: true, base: { ref: "main" }, head: { sha: head } } :
+                /\/repos\/[^/]+\/[^/]+$/.test(url) ? { default_branch: "main" } : [],
         ), { status: 200 }));
         mockEvaluateDoneTransitionGuard.mockImplementation(async (...args) => {
           const result = await realEvaluateGuardRef.current!(...args);
@@ -2589,8 +2950,9 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         landing(1);
         mockGhFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
           url.includes("/compare/") ? { ahead_by: url.endsWith(`...${head}`) && landed ? 0 : 1 } :
-            url.includes("/search/issues") ? { total_count: 1, items: [{ number: 404 }] } :
-              url.endsWith("/pulls/404") ? { merged: true, base: { ref: "main" }, head: { sha: landed ? head : base } } : [],
+            url.includes("/search/issues") ? { total_count: 1, items: [{ number: 404, title: `Deliver ${identifier}` }] } :
+              url.endsWith("/pulls/404") ? { merged: true, base: { ref: "main" }, head: { sha: landed ? head : base } } :
+                /\/repos\/[^/]+\/[^/]+$/.test(url) ? { default_branch: "main" } : [],
         ), { status: 200 }));
         expect((await patch(issueId, { status: "done" })).status).toBe(landed ? 200 : 409);
         expect((await debtRows(issueId))[0]?.details?.landingDebtDisposition).toBe(landed ? "discharged" : "outstanding");
@@ -2615,6 +2977,16 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(refused.body.code).toBe("done_transition_missing_delivery");
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("todo");
       expect((await debtRows(issueId))[0]?.details?.landingDebtDisposition).toBe("outstanding");
+      landing();
+      const accepted = await patch(issueId, { status: "done" });
+      expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+      expect((await debtRows(issueId))[0]?.details).toMatchObject({
+        landingDebtDisposition: "discharged",
+        landingProof: {
+          head: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19",
+          source: "remote",
+        },
+      });
     });
 
     it("names the exit when landing cannot be verified", async () => {
@@ -2693,6 +3065,548 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       ));
       expect(audit[0]?.details).toMatchObject({ landingCheckOwed: true });
       expect(audit[0]?.details?.landingDebtDisposition).not.toBe("discharged");
+    });
+  });
+
+  describe("same-request review auto-skip is a satisfied ladder (SUP-22800/SUP-23202)", () => {
+    const RECORD_ONLY_EVIDENCE =
+      "record-only probe `curl -fsS https://ops.example.com/api/sweep/healthz` target https://ops.example.com observed 2026-11-04T09:15:00Z result: pass exit 0 the sweep consumption point served 42 fresh records";
+
+    async function seedReopenedSelfReviewCard(prefix: string) {
+      const seeded = await seedIssue(prefix);
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [{
+          type: "review",
+          participants: [{ type: "agent", agentId: seeded.agentId }],
+        }],
+      });
+      if (!policy || policy.stages.length !== 1) {
+        throw new Error("expected a one-stage self-review policy");
+      }
+      await db.update(issues).set({
+        status: "in_progress",
+        deliveryRequirement: "record_only",
+        executionPolicy: policy as unknown as Record<string, unknown>,
+        executionState: null,
+      }).where(eq(issues.id, seeded.issueId));
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: seeded.companyId,
+        agentId: seeded.agentId,
+        status: "running",
+        startedAt: new Date("2026-11-04T09:00:00Z"),
+        contextSnapshot: { issueId: seeded.issueId },
+      });
+      return { ...seeded, runId, stageId: policy.stages[0]!.id };
+    }
+
+    it("accepts an agent done PATCH that auto-skips the assignee-only review stage", async () => {
+      const { companyId, agentId, issueId, identifier, runId, stageId } =
+        await seedReopenedSelfReviewCard("ASKIP");
+      currentActor = agentActor(companyId, agentId, runId);
+
+      const res = await request(app)
+        .patch(`/api/issues/${identifier}`)
+        .send({
+          status: "done",
+          comment: "Record-only close; the only review seat is the return assignee.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.code).not.toBe("done_transition_missing_delivery");
+
+      const rows = await db
+        .select({ status: issues.status, executionState: issues.executionState })
+        .from(issues)
+        .where(eq(issues.id, issueId));
+      expect(rows[0]?.status).toBe("done");
+      expect(rows[0]?.executionState).toMatchObject({
+        status: "completed",
+        completedStageIds: [stageId],
+        skippedStageIds: [stageId],
+      });
+
+      const decisions = await db
+        .select({ id: issueExecutionDecisions.id })
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, issueId));
+      expect(decisions).toHaveLength(0);
+    });
+
+    it("still refuses a done close when the same request did not skip the unsatisfied stage", async () => {
+      const seeded = await seedIssue("UNMET");
+      const reviewerId = randomUUID();
+      await db.insert(agents).values({
+        id: reviewerId,
+        companyId: seeded.companyId,
+        name: "OtherReviewer",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      });
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [{
+          type: "review",
+          participants: [{ type: "agent", agentId: reviewerId }],
+        }],
+      });
+      if (!policy || policy.stages.length !== 1) {
+        throw new Error("expected a one-stage review policy");
+      }
+      const stageId = policy.stages[0]!.id;
+      const uncoveredState = {
+        status: "completed",
+        currentStageId: null,
+        currentStageIndex: null,
+        currentStageType: null,
+        currentParticipant: null,
+        returnAssignee: null,
+        completedStageIds: [] as string[],
+        skippedStageIds: [] as string[],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      };
+      await db.update(issues).set({
+        status: "in_progress",
+        deliveryRequirement: "record_only",
+        executionPolicy: policy as unknown as Record<string, unknown>,
+        executionState: uncoveredState,
+      }).where(eq(issues.id, seeded.issueId));
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: seeded.companyId,
+        agentId: seeded.agentId,
+        status: "running",
+        startedAt: new Date("2026-11-04T09:00:00Z"),
+        contextSnapshot: { issueId: seeded.issueId },
+      });
+      currentActor = agentActor(seeded.companyId, seeded.agentId, runId);
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          comment: "Close without a recorded review decision.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("done_transition_missing_delivery");
+      expect(res.body.details.mechanism).toBe("C");
+      expect(res.body.details.decisionCarried).toBe(false);
+
+      const rows = await db
+        .select({ status: issues.status, executionState: issues.executionState })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(rows[0]?.status).toBe("in_progress");
+      expect(rows[0]?.executionState).toMatchObject({
+        status: "completed",
+        completedStageIds: [],
+        skippedStageIds: [],
+      });
+      expect(JSON.stringify(rows[0]?.executionState)).not.toContain(stageId);
+    });
+
+    async function insertAgent(companyId: string, name: string) {
+      const id = randomUUID();
+      await db.insert(agents).values({
+        id,
+        companyId,
+        name,
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      });
+      return id;
+    }
+
+    function localBoard(): Express.Request["actor"] {
+      return {
+        type: "board",
+        userId: "local-board",
+        userName: "Local Board",
+        userEmail: null,
+        isInstanceAdmin: true,
+        source: "local_implicit",
+      };
+    }
+
+    it("refuses an approval stage whose only participant is the assignee (M4)", async () => {
+      const seeded = await seedReopenedSelfReviewCard("APPR");
+      const [row] = await db
+        .select({ executionPolicy: issues.executionPolicy })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      const policy = row?.executionPolicy as { stages: Array<{ type: string }> };
+      policy.stages[0]!.type = "approval";
+      await db.update(issues).set({
+        executionPolicy: policy as unknown as Record<string, unknown>,
+      }).where(eq(issues.id, seeded.issueId));
+      currentActor = agentActor(seeded.companyId, seeded.agentId, seeded.runId);
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          comment: "Approval cannot auto-skip.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      const [stored] = await db
+        .select({ status: issues.status })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored?.status).toBe("in_progress");
+    });
+
+    it("refuses a stale done close after a board policy write seats a distinct reviewer", async () => {
+      const seeded = await seedReopenedSelfReviewCard("RACE");
+      // The re-arm must be valid under the seat rules: the reviewer differs
+      // from the issue's creator and its assignee.
+      const reviewerId = await insertAgent(seeded.companyId, "IndependentReviewer");
+      const [row] = await db
+        .select({ executionPolicy: issues.executionPolicy })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      const storedPolicy = row?.executionPolicy as { stages: Array<Record<string, unknown>> };
+      const policy = {
+        ...storedPolicy,
+        stages: storedPolicy.stages.map((stage) => ({
+          id: stage.id,
+          type: stage.type,
+          participants: [{ type: "agent", agentId: reviewerId }],
+        })),
+      };
+      let releaseLock: () => void = () => {};
+      const enteredLock = new Promise<void>((resolve) => {
+        pauseNextIssueLock.current = () => new Promise<void>((resume) => {
+          releaseLock = resume;
+          resolve();
+        });
+      });
+      currentActor = agentActor(seeded.companyId, seeded.agentId, seeded.runId);
+      const pendingClose = request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          comment: "Stale close.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+      const first = await Promise.race([
+        enteredLock.then(() => "entered" as const),
+        pendingClose.then((response) => response),
+      ]);
+      if (typeof first !== "string") {
+        throw new Error(`close returned before lock: ${first.status} ${JSON.stringify(first.body)}`);
+      }
+      // The board seats an independent reviewer on the stage while the close
+      // is in flight. The assignee and its run stay, so only the lock-time
+      // revalidation can refuse the stale same-request skip.
+      try {
+        currentActor = localBoard();
+        const armed = await request(app)
+          .patch(`/api/issues/${seeded.identifier}`)
+          .send({ executionPolicy: policy });
+        expect(armed.status, JSON.stringify(armed.body)).toBe(200);
+      } finally {
+        // An unexpected board response must not leave the close parked at the lock.
+        releaseLock();
+      }
+      const res = await pendingClose;
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("execution_skip_close_conflict");
+      const [stored] = await db
+        .select({
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+          executionPolicy: issues.executionPolicy,
+          executionState: issues.executionState,
+        })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored?.status).toBe("in_progress");
+      expect(stored?.assigneeAgentId).toBe(seeded.agentId);
+      expect(JSON.stringify(stored?.executionPolicy)).toContain(reviewerId);
+      expect(JSON.stringify(stored?.executionState ?? null)).not.toContain(seeded.stageId);
+      const decisions = await db
+        .select({ id: issueExecutionDecisions.id })
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, seeded.issueId));
+      expect(decisions).toHaveLength(0);
+    });
+
+    // A persisted ladder that is pending on no stage cannot say which stage
+    // still needs a decision. A done close that auto-skips a stage on it in the
+    // same request must be refused instead of closing.
+    it("refuses an agent done close that auto-skips a stage on a pending ladder with a null stage pointer", async () => {
+      const seeded = await seedReopenedSelfReviewCard("LADA");
+      await db.update(issues).set({
+        executionState: {
+          status: "pending",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: { type: "agent", agentId: seeded.agentId, userId: null },
+          completedStageIds: [],
+          skippedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      }).where(eq(issues.id, seeded.issueId));
+      currentActor = agentActor(seeded.companyId, seeded.agentId, seeded.runId);
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          comment: "Close on a ladder without a resolvable pending stage.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("execution_ladder_unresolvable");
+      const [stored] = await db
+        .select({ status: issues.status, executionState: issues.executionState })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored?.status).toBe("in_progress");
+      expect(stored?.executionState).toMatchObject({ status: "pending", currentStageId: null, skippedStageIds: [] });
+      const decisions = await db
+        .select({ id: issueExecutionDecisions.id })
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, seeded.issueId));
+      expect(decisions).toHaveLength(0);
+    });
+
+    it("refuses a board done close that auto-skips a stage on a pending ladder with a null stage pointer", async () => {
+      const seeded = await seedReopenedSelfReviewCard("LADN");
+      await db.update(issues).set({
+        executionState: {
+          status: "pending",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: { type: "agent", agentId: seeded.agentId, userId: null },
+          completedStageIds: [],
+          skippedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      }).where(eq(issues.id, seeded.issueId));
+      currentActor = localBoard();
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          comment: "Board close on a ladder without a resolvable pending stage.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("execution_ladder_unresolvable");
+      expect(res.body.error).toContain("/api/issues/:id/execution-stage/board-decision");
+      const [stored] = await db
+        .select({ status: issues.status, executionState: issues.executionState })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored?.status).toBe("in_progress");
+      expect(stored?.executionState).toMatchObject({ status: "pending", currentStageId: null, skippedStageIds: [] });
+      const decisions = await db
+        .select({ id: issueExecutionDecisions.id })
+        .from(issueExecutionDecisions)
+        .where(eq(issueExecutionDecisions.issueId, seeded.issueId));
+      expect(decisions).toHaveLength(0);
+    });
+
+    it("lets a board done that skips no stage on an unresolvable ladder close through the decision-row recovery", async () => {
+      const seeded = await seedReopenedSelfReviewCard("LADB");
+      const reviewerId = await insertAgent(seeded.companyId, "IndependentApprover");
+      const approvalId = randomUUID();
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [
+          { id: seeded.stageId, type: "review", participants: [{ type: "agent", agentId: seeded.agentId }] },
+          { id: approvalId, type: "approval", participants: [{ type: "agent", agentId: reviewerId }] },
+        ],
+      });
+      if (!policy || policy.stages.length !== 2) throw new Error("expected a two-stage policy");
+      await db.update(issues).set({
+        executionPolicy: policy as unknown as Record<string, unknown>,
+        executionState: {
+          status: "pending",
+          currentStageId: randomUUID(),
+          currentStageIndex: 0,
+          currentStageType: "review",
+          currentParticipant: null,
+          returnAssignee: { type: "agent", agentId: seeded.agentId, userId: null },
+          completedStageIds: [],
+          skippedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      }).where(eq(issues.id, seeded.issueId));
+      // SUP-24233: the card has review history, so its board close rests on
+      // approvals made on the live head of its recorded delivery branch.
+      const deliveredHeadSha = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+      for (const stage of policy.stages) {
+        await db.insert(issueExecutionDecisions).values({
+          companyId: seeded.companyId,
+          issueId: seeded.issueId,
+          stageId: stage.id,
+          stageType: stage.type,
+          actorAgentId: reviewerId,
+          actorUserId: null,
+          outcome: "approved",
+          body: `stage ${stage.id} approved`,
+          deliveredHeadSha,
+        });
+      }
+      mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+      mockResolveSecretValue.mockResolvedValue("test-token");
+      mockGhFetch.mockImplementation(async (url: string) =>
+        url.includes("/git/ref/heads/")
+          ? new Response(JSON.stringify({ object: { sha: deliveredHeadSha } }), { status: 200 })
+          : new Response(JSON.stringify({}), { status: 404 }));
+      currentActor = localBoard();
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          comment: "Board close on a drifted ladder whose stages hold approvals.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const [stored] = await db
+        .select({ status: issues.status })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored?.status).toBe("done");
+      const recovered = await db
+        .select({ id: activityLog.id })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.entityId, seeded.issueId),
+          eq(activityLog.action, "issue.done_transition_ladder_recovered_from_decisions"),
+        ));
+      expect(recovered).toHaveLength(1);
+    });
+
+    it("refuses a done close that rewrites the stored reviewer to the assignee and reassigns", async () => {
+      const seeded = await seedIssue("REWR");
+      const reviewerId = await insertAgent(seeded.companyId, "IndependentReviewer");
+      const strangerId = await insertAgent(seeded.companyId, "Stranger");
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [{
+          type: "review",
+          participants: [{ type: "agent", agentId: reviewerId }],
+        }],
+      })!;
+      await db.update(issues).set({
+        status: "in_progress",
+        deliveryRequirement: "record_only",
+        assigneeAgentId: seeded.agentId,
+        executionPolicy: policy as unknown as Record<string, unknown>,
+        executionState: null,
+      }).where(eq(issues.id, seeded.issueId));
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: seeded.companyId,
+        agentId: seeded.agentId,
+        status: "running",
+        startedAt: new Date("2026-11-04T09:00:00Z"),
+        contextSnapshot: { issueId: seeded.issueId },
+      });
+      currentActor = agentActor(seeded.companyId, seeded.agentId, runId);
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          assigneeAgentId: strangerId,
+          executionPolicy: {
+            stages: [{
+              id: policy.stages[0]!.id,
+              type: "review",
+              participants: [{ type: "agent", agentId: seeded.agentId }],
+            }],
+          },
+          comment: "Manufactured skip.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.code).toBe("done_transition_missing_delivery");
+      const [stored] = await db
+        .select({ status: issues.status, executionPolicy: issues.executionPolicy })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored?.status).toBe("in_progress");
+      expect(JSON.stringify(stored?.executionPolicy)).toContain(reviewerId);
+    });
+
+    it("refuses a done close that rewrites an approval stage to a self-review", async () => {
+      const seeded = await seedIssue("RTYP");
+      const approverId = await insertAgent(seeded.companyId, "Approver");
+      const strangerId = await insertAgent(seeded.companyId, "StrangerTwo");
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [{
+          type: "approval",
+          participants: [{ type: "agent", agentId: approverId }],
+        }],
+      })!;
+      await db.update(issues).set({
+        status: "in_progress",
+        deliveryRequirement: "record_only",
+        assigneeAgentId: seeded.agentId,
+        executionPolicy: policy as unknown as Record<string, unknown>,
+        executionState: null,
+      }).where(eq(issues.id, seeded.issueId));
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: seeded.companyId,
+        agentId: seeded.agentId,
+        status: "running",
+        startedAt: new Date("2026-11-04T09:00:00Z"),
+        contextSnapshot: { issueId: seeded.issueId },
+      });
+      currentActor = agentActor(seeded.companyId, seeded.agentId, runId);
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({
+          status: "done",
+          assigneeAgentId: strangerId,
+          executionPolicy: {
+            stages: [{
+              id: policy.stages[0]!.id,
+              type: "review",
+              participants: [{ type: "agent", agentId: seeded.agentId }],
+            }],
+          },
+          comment: "Approval rewritten to review.",
+          doneTier: { tier: "tier2", probeEvidence: RECORD_ONLY_EVIDENCE },
+        });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      const [stored] = await db
+        .select({ status: issues.status, executionPolicy: issues.executionPolicy })
+        .from(issues)
+        .where(eq(issues.id, seeded.issueId));
+      expect(stored?.status).toBe("in_progress");
+      expect(JSON.stringify(stored?.executionPolicy)).toContain('"type":"approval"');
     });
   });
 });

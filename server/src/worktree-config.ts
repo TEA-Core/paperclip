@@ -28,6 +28,7 @@ import {
   writeWorktreePortRegistry,
 } from "@paperclipai/shared/worktree-port-registry";
 import { rewriteUrlPort } from "./url-utils.js";
+import { applyEmptyWorktreeSigningSecrets } from "./dev-runner-worktree.js";
 
 function nonEmpty(value: string | null | undefined): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -697,6 +698,11 @@ export function maybeRepairLegacyWorktreeConfigAndEnvFiles(): {
   setBootDerivedEnv("PAPERCLIP_WORKTREE_NAME", effectiveContext.worktreeName);
 
 
+  // An empty worktree owns its saved signing keys. A refused env file is never
+  // read for them: the boot-env refusal above already isolated this context.
+  if (!refused) {
+    applyEmptyWorktreeSigningSecrets(path.resolve(path.dirname(effectiveContext.configPath), ".."));
+  }
 
   let repairedConfig = false;
   const undeclared = currentBootEnvPlan()?.undeclared === true;

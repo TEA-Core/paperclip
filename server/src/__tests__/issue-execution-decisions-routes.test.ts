@@ -133,7 +133,7 @@ async function seedCompany(db: Db, label = "Decisions") {
   const nonce = randomUUID().slice(0, 8);
   const [company] = await db.insert(companies).values({
     name: `${label} ${nonce}`,
-    issuePrefix: `DC${nonce.slice(0, 4).toUpperCase()}`,
+    issuePrefix: `DC${nonce.toUpperCase()}`,
     defaultResponsibleUserId: "board-user",
   }).returning();
   return company!;
@@ -221,6 +221,7 @@ async function seedDecision(db: Db, input: {
   outcome: string;
   body: string;
   createdAt: Date;
+  deliveredHeadSha?: string | null;
 }) {
   const [row] = await db.insert(issueExecutionDecisions).values({
     companyId: input.companyId,
@@ -233,6 +234,7 @@ async function seedDecision(db: Db, input: {
     body: input.body,
     createdByRunId: null,
     createdAt: input.createdAt,
+    deliveredHeadSha: input.deliveredHeadSha ?? null,
   }).returning();
   return row!;
 }
@@ -311,6 +313,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     atStage = 0,
     laterStages,
     projectionGap = false,
+    foreignMergedMention = false,
   }: {
     draft?: boolean;
     missing?: boolean;
@@ -339,6 +342,11 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     laterStages?: "completed" | "skipped" | "skipped-only";
     /** Drop the stage before `atStage` from `completedStageIds` while its approved decision row stays (a lost projection). */
     projectionGap?: boolean;
+    /**
+     * SUP-24825: mention a live-merged PR in another repository (the card cites a
+     * deliverable that landed elsewhere). It is the card's only merged mention.
+     */
+    foreignMergedMention?: boolean;
   } = {}) {
     const company = await seedCompany(db);
     if (mergeArmingEnabled) {
@@ -397,13 +405,15 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         lastDecisionId: null, lastDecisionOutcome: null,
       },
     }).where(eq(issues.id, issue.id));
-    // Completed stages carry their approved decision rows, as a real ladder does.
+    // Completed stages carry their approved decision rows, as a real ladder does,
+    // each made on the delivered head (the fixture PR head below).
     const decidedStageIds = [...stageIds.slice(0, atStage), ...(laterStages === "completed" ? laterStageIds : [])];
     for (const [index, decidedStageId] of decidedStageIds.entries()) {
       await seedDecision(db, {
         companyId: company.id, issueId: issue.id, stageId: decidedStageId,
         stageType: stages.find((stage) => stage.id === decidedStageId)!.type, actorUserId: "board-user",
         outcome: "approved", body: "Earlier stage approved.", createdAt: new Date(Date.now() - 120_000 + index * 1_000),
+        deliveredHeadSha: "a".repeat(40),
       });
     }
     // SUP-22346: mentionState models the out-of-band-merged carrier — the
@@ -467,6 +477,28 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         pullRequestNumber: pr.number, headSha: pr.head.sha,
       });
     }
+    // SUP-24825: the cited foreign PR is merged and its merge commit is on its own
+    // base branch; nothing about it is this card's delivery.
+    const foreignPr = {
+      number: 525, state: "closed", draft: false, merged: true, node_id: "foreign-pr", title: "Foreign deliverable",
+      head: { ref: "foreign-note", sha: "f".repeat(40), repo: { full_name: "TEA-Core/foreign-vault" } },
+      merge_commit_sha: "e".repeat(40), base: { ref: "main" },
+    };
+    const foreignCompareReads: string[] = [];
+    if (foreignMergedMention) {
+      const [object] = await db.insert(externalObjects).values({
+        companyId: company.id, providerKey: "github", objectType: "pull_request",
+        externalId: "TEA-Core/foreign-vault#pull/525", displayKey: "525", displayTitle: foreignPr.title,
+        sanitizedCanonicalUrl: "https://github.com/TEA-Core/foreign-vault/pull/525",
+        canonicalIdentityHash: randomUUID(), data: foreignPr,
+      }).returning();
+      await db.insert(externalObjectMentions).values({
+        companyId: company.id, sourceIssueId: issue.id, sourceKind: "description",
+        objectId: object!.id, providerKey: "github", detectorKey: "github_pr", objectType: "pull_request",
+        matchedTextRedacted: "evidence", sanitizedDisplayUrl: object!.sanitizedCanonicalUrl,
+        canonicalIdentityHash: randomUUID(), canonicalIdentity: {},
+      });
+    }
     const writes: Array<{ url: string; body: unknown }> = [];
     const armCalls: string[] = [];
     let moveAfterPreflight = false;
@@ -491,6 +523,11 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       if (init?.method === "POST") {
         writes.push({ url, body: JSON.parse(String(init.body)) });
         return Response.json({ id: 1 });
+      }
+      if (url.includes("/repos/TEA-Core/foreign-vault/pulls/525")) return Response.json(foreignPr);
+      if (url.includes("/repos/TEA-Core/foreign-vault/compare/")) {
+        foreignCompareReads.push(url);
+        return Response.json({ status: "behind", ahead_by: 0 });
       }
       if (url.includes("/pulls/43")) {
         return Response.json({ ...pr, number: 43 });
@@ -517,7 +554,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       throw new Error(`Unexpected sandbox request: ${url}`);
     });
     return {
-      company, issue, stageId, stageIds, writes, armCalls, pr,
+      company, issue, stageId, stageIds, writes, armCalls, pr, foreignCompareReads,
       pullReached, releasePull,
       moveHead: () => { moveAfterPreflight = true; },
       approve: (extra: Record<string, unknown> = {}) => request(createApp(db, boardActor(company))).patch(`/api/issues/${issue.id}`)
@@ -871,7 +908,12 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     const MERGE_SHA = "5248066639ab65daa2883012ae82d181a0b6430b";
     const OTHER_MERGE_SHA = "e".repeat(40);
     const HEAD_SHA = "d".repeat(40);
-    type Product = { number: number; status: string; isPrimary: boolean; metadata: Record<string, unknown>; externalId?: string };
+    type Product = {
+      number: number; status: string; isPrimary: boolean; metadata: Record<string, unknown>;
+      /** The recorded externalId; null records none, so only metadata names the pull request. */
+      externalId?: string | null;
+      title?: string;
+    };
     const REPO_ID = 4242;
     const MERGED_AT = "2026-11-27T16:16:00Z";
     // The control plane recorded the reviewed head before the merge.
@@ -945,7 +987,8 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       for (const product of products) {
         const [row] = await db.insert(issueWorkProducts).values({
           companyId: fixture.company.id, issueId: fixture.issue.id, type: "pull_request", provider: "github",
-          externalId: product.externalId ?? `TEA-Core/paperclip#${product.number}`, title: `PR #${product.number} TEA-Core/paperclip`,
+          externalId: product.externalId === undefined ? `TEA-Core/paperclip#${product.number}` : product.externalId,
+          title: product.title ?? `PR #${product.number} TEA-Core/paperclip`,
           url: `https://github.com/TEA-Core/paperclip/pull/${product.number}`, status: product.status,
           reviewState: "none", isPrimary: product.isPrimary, healthStatus: "unknown", metadata: product.metadata,
         }).returning();
@@ -1103,6 +1146,22 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       });
     });
 
+    // The board landing proof refuses the same heads (landing_proof_repo_identity_mismatch).
+    it.each([
+      ["from a fork", { full_name: "Someone/paperclip" }],
+      ["with no readable head repository (a deleted fork)", null],
+    ])("refuses when the primary pull request was merged %s", async (_label, headRepo) => {
+      const fixture = await pendingDelivery({ missing: true });
+      const live = livePull(4412, MERGE_SHA);
+      const review = await mergedFirstReview(fixture, [
+        merged(4412, true, { mergeCommitSha: MERGE_SHA }),
+      ], { pulls: { 4412: { ...live, head: { ...live.head, repo: headRepo } } } });
+
+      await expectRefused(fixture, await review.approve(MERGE_SHA), {
+        landingProofRefusal: { code: "merged_first_fork_head" },
+      });
+    });
+
     it("refuses a stale secondary record whose mergeCommitSha is not the live merge commit", async () => {
       const fixture = await pendingDelivery({ missing: true });
       const review = await mergedFirstReview(fixture, [
@@ -1230,9 +1289,53 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       });
 
       await expectRefused(fixture, await review.approve(MERGE_SHA), {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: /),
         landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded" },
         remedy: expect.stringContaining("approvalStatus.approvedHeadSha"),
       });
+    });
+
+    // A merge-first delivery whose PR merged before the review stage armed: the merged PR is linked,
+    // so the refusal names the merged-first gate and the board close, never a missing PR.
+    it("names the merged-first gate, not no-pr, when a linked PR is merged but no reviewed head was recorded", async () => {
+      const fixture = await pendingDelivery({ missing: true });
+      const review = await mergedFirstReview(fixture, [merged(4412, true, { mergeCommitSha: MERGE_SHA })], {
+        reviewedHeadSha: null,
+      });
+
+      const response = await review.approve(MERGE_SHA);
+
+      await expectRefused(fixture, response, {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: the linked pull request TEA-Core\/paperclip#4412 is MERGED/),
+        landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded", reason: expect.stringContaining("TEA-Core/paperclip#4412") },
+        deterministic: true,
+        remedy: expect.stringContaining(
+          "have a board user close the card with an accepted doneTransitionOverride (disposition merged-elsewhere)",
+        ),
+      });
+      expect(response.body.details.reason).not.toContain("no-pr");
+      expect(response.body.details.remedy).not.toContain("no-pr");
+    });
+
+    // The metadata form (repository + prNumber, no externalId) is a supported PR identity; the refusal names that
+    // canonical owner/repo#N, never the work product's free-text title.
+    it("names a metadata-only linked PR by its canonical identity, not the work-product title", async () => {
+      const fixture = await pendingDelivery({ missing: true });
+      const review = await mergedFirstReview(fixture, [{
+        ...merged(4412, true, { mergeCommitSha: MERGE_SHA, repository: "TEA-Core/paperclip", prNumber: 4412 }),
+        externalId: null,
+        title: "Delivery note",
+      }], { reviewedHeadSha: null });
+
+      const response = await review.approve(MERGE_SHA);
+
+      await expectRefused(fixture, response, {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: the linked pull request TEA-Core\/paperclip#4412 is MERGED/),
+        landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded", reason: expect.stringContaining("TEA-Core/paperclip#4412") },
+        deterministic: true,
+      });
+      expect(response.body.details.reason).not.toContain("Delivery note");
+      expect(response.body.details.landingProofRefusal.reason).not.toContain("Delivery note");
     });
 
     it("refuses when the reviewed head was recorded after the primary pull request merged", async () => {
@@ -1256,6 +1359,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       });
 
       await expectRefused(fixture, await review.approve(MERGE_SHA), {
+        reason: expect.stringMatching(/^merged_first_reviewed_head_unrecorded: /),
         landingProofRefusal: { code: "merged_first_reviewed_head_unrecorded", reason: expect.stringContaining("approvedAt") },
       });
     });
@@ -3055,6 +3159,102 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       }]);
     });
 
+    // SUP-24233 (captain decision, option C): after the merge the delivery branch
+    // is deleted (the ref read answers 404). The card's merged delivery is
+    // recorded in the database: the pr-delivery merge record of PR 42 and the
+    // board's consumed delivery receipt at the fixture head. That recorded head is the
+    // proof the post-merge ladder closes on; no GitHub read stands in for it.
+    async function recordMergeAndDeleteBranch(
+      fixture: Fixture,
+      metadataHeadSha?: string,
+      receiptState: "consumed" | "ready" = "consumed",
+    ) {
+      await db.update(issueDeliveryReceipts)
+        .set(receiptState === "consumed" ? { state: "consumed", consumedAt: new Date() } : { state: receiptState })
+        .where(eq(issueDeliveryReceipts.sourceIssueId, fixture.issue.id));
+      const [product] = await db.insert(issueWorkProducts).values({
+        companyId: fixture.company.id, issueId: fixture.issue.id, type: "pull_request", provider: "github",
+        externalId: "TEA-Core/paperclip#42", title: "PR #42 TEA-Core/paperclip",
+        url: "https://github.com/TEA-Core/paperclip/pull/42", status: "merged", reviewState: "none",
+        isPrimary: true, healthStatus: "unknown",
+        metadata: {
+          prNumber: 42, repository: "TEA-Core/paperclip", mergedAt: "2026-11-30T12:00:00Z",
+          ...(metadataHeadSha ? { headSha: metadataHeadSha } : {}),
+        },
+      }).returning();
+      for (const status of ["ready_for_review", "merged"]) {
+        await db.insert(activityLog).values({
+          companyId: fixture.company.id, actorType: "system", actorId: "pr-delivery",
+          action: status === "merged" ? "issue.work_product_updated" : "issue.work_product_created",
+          entityType: "issue", entityId: fixture.issue.id,
+          details: { workProductId: product!.id, type: "pull_request", status },
+        });
+      }
+      const served = github.getMockImplementation()!;
+      github.mockImplementation(async (input, init) =>
+        String(input).includes("/git/ref/") ? new Response("{}", { status: 404 }) : served(input, init));
+    }
+
+    it.each(["PATCH", "comment"] as const)("%s: closes a post-merge ladder on the recorded merge head when the delivery branch is deleted", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, atStage: 2, mentionState: "merged" });
+      await recordMergeAndDeleteBranch(fixture);
+      const response = await approveAtDoor(fixture, door);
+      expect(response.status, JSON.stringify(response.body)).toBe(accepted[door]);
+      const stored = await fixture.read();
+      expect(stored.status).toBe("done");
+      expect(stored.executionState).toMatchObject({ completedStageIds: fixture.stageIds, lastDecisionOutcome: "approved" });
+    });
+
+    it.each(["PATCH", "comment"] as const)("%s: refuses that close when one relied-on approval names another head", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, atStage: 2, mentionState: "merged" });
+      await recordMergeAndDeleteBranch(fixture);
+      await db.update(issueExecutionDecisions).set({ deliveredHeadSha: "b".repeat(40) })
+        .where(eq(issueExecutionDecisions.stageId, fixture.stageIds[1]!));
+      const before = await fixture.read();
+      const response = await approveAtDoor(fixture, door);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.details).toEqual({
+        code: "durable_approval_head_mismatch",
+        closingHeadSha: "a".repeat(40),
+        unboundStages: [{ stageId: fixture.stageIds[1], deliveredHeadSha: "b".repeat(40) }],
+      });
+      const stored = await fixture.read();
+      expect(stored.status).toBe(before.status);
+      expect(stored.executionState).toEqual(before.executionState);
+      expect((await decisionsOf(fixture)).filter((row) => row.stageId === fixture.stageIds[2])).toEqual([]);
+    });
+
+    // A ready receipt records the head the pull request was open at when the
+    // board recovered it; nothing ties it to the head that merged.
+    it.each(["PATCH", "comment"] as const)("%s: refuses that close when a ready receipt is the only recorded head", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, atStage: 2, mentionState: "merged" });
+      await recordMergeAndDeleteBranch(fixture, undefined, "ready");
+      const before = await fixture.read();
+      const response = await approveAtDoor(fixture, door);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.details).toMatchObject({ code: "durable_approval_head_unproven" });
+      const stored = await fixture.read();
+      expect(stored.status).toBe(before.status);
+      expect(stored.executionState).toEqual(before.executionState);
+      expect((await decisionsOf(fixture)).filter((row) => row.stageId === fixture.stageIds[2])).toEqual([]);
+    });
+
+    // The merged pull request's own metadata head is the head it was posted at,
+    // not the head it merged at, so it never proves the closing head.
+    it.each(["PATCH", "comment"] as const)("%s: refuses that close when the merge record's metadata head is the only recorded head", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, atStage: 2, mentionState: "merged" });
+      await recordMergeAndDeleteBranch(fixture, "a".repeat(40));
+      await db.update(issueDeliveryReceipts).set({ state: "invalidated", invalidatedAt: new Date() })
+        .where(eq(issueDeliveryReceipts.sourceIssueId, fixture.issue.id));
+      const before = await fixture.read();
+      const response = await approveAtDoor(fixture, door);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.details).toMatchObject({ code: "durable_approval_head_unproven" });
+      const stored = await fixture.read();
+      expect(stored.status).toBe(before.status);
+      expect((await decisionsOf(fixture)).filter((row) => row.stageId === fixture.stageIds[2])).toEqual([]);
+    });
+
     it("certifies the no-pr delivery branch head on a closing final-stage approve with an accepted override", async () => {
       const fixture = await pendingDelivery({ adr072: true, missing: true, atStage: 2 });
       const response = await fixture.approve({
@@ -3070,6 +3270,74 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         expect.objectContaining({ source: "no-pr-branch", headSha: fixture.pr.head.sha }),
       ]);
       expect(fixture.writes).toEqual([]);
+    });
+
+    // SUP-24825: a merged PR in another repository is a citation, not this card's
+    // delivery. It leaves the verdict `no-pr`, so a stage approval that does not
+    // complete the card is admitted uncertified, as if the citation were absent.
+    it.each(stageDoors)("%s: records a stage-1 approve over a card whose only merged mention is in another repository", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, missing: true, foreignMergedMention: true, mergeArmingEnabled: true });
+      const stored = await expectAdvanced(fixture, await approveAtDoor(fixture, door), door, 0);
+      const approvalStatus = approvalStatusOf(stored);
+      expect(approvalStatus.finalDelivery).toBeUndefined();
+      expect(approvalStatus.approvedHeadSha).toBeUndefined();
+      expect(approvalStatus.publishSkipped).toMatchObject({ reason: expect.stringContaining("head_uncertified"), headSha: null });
+      // The foreign PR gets no merge-containment probe and no status write.
+      expect(fixture.foreignCompareReads).toEqual([]);
+      expect(fixture.writes).toEqual([]);
+      expect(fixture.armCalls).toEqual([]);
+    });
+
+    it("records the same stage-1 PATCH approve without consulting a merged-elsewhere override", async () => {
+      const fixture = await pendingDelivery({ adr072: true, missing: true, foreignMergedMention: true });
+      const response = await fixture.approve({
+        doneTransitionOverride: { disposition: "merged-elsewhere", reason: "Deliverable merged in another repository." },
+      });
+      const stored = await expectAdvanced(fixture, response, "PATCH", 0);
+      expect(approvalStatusOf(stored).publishSkipped).toMatchObject({ reason: expect.stringContaining("head_uncertified") });
+      // A stage approval that leaves a later stage pending is not a close: the
+      // done-transition guard never runs, so no override is accepted or audited.
+      const actions = (await db.select({ action: activityLog.action }).from(activityLog)
+        .where(eq(activityLog.entityId, fixture.issue.id))).map((row) => row.action);
+      expect(actions).not.toContain("issue.done_transition_override");
+      expect(fixture.writes).toEqual([]);
+    });
+
+    it.each(stageDoors)("%s: still refuses the final-stage approve whose only merged mention is in another repository", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, missing: true, foreignMergedMention: true, atStage: 2 });
+      const before = await fixture.read();
+      await expectRefusedUnchanged(fixture, await approveAtDoor(fixture, door), before, "approval_final_delivery_preflight", "no-pr");
+    });
+
+    it("closes the final-stage approve over a foreign merged mention only with an accepted merged-elsewhere override", async () => {
+      const fixture = await pendingDelivery({ adr072: true, missing: true, foreignMergedMention: true, atStage: 2 });
+      const response = await fixture.approve({
+        doneTransitionOverride: { disposition: "merged-elsewhere", reason: "Deliverable merged in another repository." },
+      });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      const stored = await fixture.read();
+      expect(stored.status).toBe("done");
+      expect(stored.executionState).toMatchObject({ completedStageIds: fixture.stageIds, lastDecisionOutcome: "approved" });
+      expect(approvalStatusOf(stored).finalDelivery).toBeUndefined();
+      const actions = (await db.select({ action: activityLog.action }).from(activityLog)
+        .where(eq(activityLog.entityId, fixture.issue.id))).map((row) => row.action);
+      expect(actions).toContain("issue.done_transition_override");
+      expect(fixture.writes).toEqual([]);
+    });
+
+    // The citation rule is repository-scoped: a merged carrier in the card's own
+    // repository on another branch still fails ownership and refuses mid-ladder.
+    it("still refuses a stage-1 approve whose merged mention is in the card's repository on another branch", async () => {
+      const fixture = await pendingDelivery({ adr072: true, mentionState: "merged" });
+      const served = github.getMockImplementation()!;
+      github.mockImplementation(async (input, init) => {
+        if (/\/pulls\/42$/.test(String(input))) {
+          return Response.json({ ...fixture.pr, head: { ...fixture.pr.head, ref: "SUP-99-other-branch" } });
+        }
+        return served(input, init);
+      });
+      const before = await fixture.read();
+      await expectRefusedUnchanged(fixture, await fixture.approve(), before, "approval_final_delivery_preflight", "not_delivered");
     });
 
     it.each(["completed", "skipped"] as const)("still refuses a stage-1 approve that completes the card because later stages are %s", async (laterStages) => {

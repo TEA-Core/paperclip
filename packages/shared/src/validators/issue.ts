@@ -740,6 +740,9 @@ export const resolveIssueRecoveryActionSchema = z
   .strict()
   .superRefine((value, ctx) => {
     if (value.outcome === "restored") {
+      // A retained-source repair records evidence without changing task state.
+      // The route verifies the exact server-owned source and unchanged status.
+      if (value.executionReconciliation?.workspaceRepairEvidence) return;
       // `restored` is deliberately NOT widened to in_progress/backlog (SUP-15486):
       // the route's corrective machinery (safe hand-back gate + re-dispatch wakeup)
       // is wired only to todo/done/in_review, and there is no "restore a card to
@@ -875,6 +878,7 @@ const createIssueBaseSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
   projectWorkspaceId: z.string().guid().optional().nullable(),
   goalId: z.string().guid().optional().nullable(),
+  visibility: z.enum(["open", "private"]).optional().default("open"),
   parentId: z.string().guid().optional().nullable(),
   // ADR-103 M2: the parent edge's kind, written beside parent_id. Optional on the
   // wire so an omitted kind keeps the column's `decomposition` default (and, on a
@@ -2042,6 +2046,9 @@ export const requestConfirmationPayloadSchema = z.object({
   toolAction: requestConfirmationToolActionPayloadSchema.optional(),
   secretProposal: requestConfirmationSecretProposalPayloadSchema.optional(),
   adoptionCarrier: requestConfirmationAdoptionCarrierSchema.nullable().optional(),
+  // Explicit close authority: an eligible human acceptance also closes the
+  // issue. Never inferred from prompt, label, or title text.
+  closeIssueOnAccept: z.boolean().optional(),
 });
 
 export const requestCheckboxConfirmationOptionSchema = z.object({
@@ -2574,6 +2581,9 @@ export const acceptIssueThreadInteractionSchema = z
       .array(z.string().trim().min(1).max(120))
       .max(REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT)
       .optional(),
+    // Board-only documented basis for closing a native completion review past
+    // legacy (disposition-less) landing debt when no landing proof exists.
+    landingDebtCloseNote: z.string().trim().min(1).max(2000).optional(),
   })
   .superRefine((value, ctx) => {
     const seenClientKeys = new Set<string>();

@@ -32,6 +32,7 @@ import { recoveryObservabilityService } from "./recovery-observability.js";
 import {
   authorizationService,
   createAuthorizationMemoContext,
+  primeIssuePrivacyReads,
   type AuthorizationActor,
   type AuthorizationResource,
 } from "./authorization.js";
@@ -494,6 +495,9 @@ async function readableQueueItems(
   ]));
   const memoContext = createAuthorizationMemoContext();
   const authz = authorizationService(db, memoContext);
+  // Agents decide issue:read per issue; prime upstream's private-task check once
+  // for the whole candidate set so the listing keeps a flat query count.
+  if (actor.type === "agent") await primeIssuePrivacyReads(db, memoContext, actor, companyId, [...resources.keys()]);
   // Standard company visibility is uniform; actors without it still need
   // concrete issue/agent decisions (notably low-trust agent boundaries).
   // Policy-bearing issues also use the canonical per-resource evaluator.

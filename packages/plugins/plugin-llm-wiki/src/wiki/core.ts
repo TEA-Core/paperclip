@@ -374,6 +374,8 @@ type WritePageInput = {
   path: string;
   contents: string;
   expectedHash?: string | null;
+  /** Explicit opt-in for a full-page write that the destructive-shrink guard would refuse. */
+  allowShrink?: boolean;
   summary?: string | null;
   sourceRefs?: unknown;
   create?: boolean | null;
@@ -1690,6 +1692,13 @@ async function readCurrentWithHash(
   }
 }
 
+/** The host answers a missing file with this message prefix; RPC drops the HTTP 404 status. */
+const LOCAL_FOLDER_FILE_NOT_FOUND_MESSAGE = "Local folder file not found";
+
+function isLocalFileNotFound(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith(LOCAL_FOLDER_FILE_NOT_FOUND_MESSAGE);
+}
+
 async function filterReadableRows<T>(
   ctx: PluginContext,
   companyId: string,
@@ -1887,6 +1896,105 @@ function assertNoNewRedactionPlaceholders(incomingContents: string, currentConte
   }
 }
 
+/** Pages smaller than this are rewritten freely; the byte-ratio guard only protects pages worth recovering. */
+const WIKI_SHRINK_GUARD_MIN_CURRENT_BYTES = 4096;
+/** A full-page write must keep at least this fraction of the current page's bytes unless the caller opts in. */
+const WIKI_SHRINK_GUARD_MIN_RETAINED_RATIO = 0.5;
+/**
+ * Sequential shrinks must not each slip under the per-write ratio: a write is also measured against the largest
+ * page size recorded in this window (since the last allowShrink override or board UI edit).
+ */
+const WIKI_SHRINK_GUARD_WINDOW_HOURS = 24;
+const WIKI_LOG_ENTRY_PATTERN = /^## \[/gm;
+
+type WikiShrinkOverride = {
+  allowShrink: true;
+  previousBytes: number;
+  newBytes: number;
+  previousEntries: number;
+  newEntries: number;
+  windowBaselineBytes: number;
+};
+
+/**
+ * Largest recorded page size inside the guard window, not looking past the most recent deliberate shrink: an agent
+ * allowShrink override or a board UI (human) edit. Each revision contributes its own size and the page size it
+ * replaced, so the size at the start of the window counts even when its revision is older than the window; a
+ * deliberate shrink contributes only its own size. Automated plugin-internal writes never reset the window.
+ */
+export async function readShrinkWindowBaselineBytes(
+  ctx: PluginContext,
+  input: { companyId: string; wikiId: string; spaceId: string; path: string },
+): Promise<number> {
+  const rows = await ctx.db.query<{ baseline_bytes: number | string | null }>(
+    `SELECT MAX(GREATEST(
+              (r.metadata->>'contentBytes')::bigint,
+              CASE WHEN r.metadata->'shrinkOverride' IS NULL AND r.metadata->>'writer' IS DISTINCT FROM 'board_ui'
+                   THEN (r.metadata->>'previousContentBytes')::bigint END
+            )) AS baseline_bytes
+       FROM ${tableName(ctx.db.namespace, "wiki_page_revisions")} r
+      WHERE r.company_id = $1 AND r.wiki_id = $2 AND r.space_id = $3 AND r.path = $4
+        AND r.created_at > now() - ($5::int * interval '1 hour')
+        AND r.created_at >= COALESCE((
+          SELECT MAX(o.created_at)
+            FROM ${tableName(ctx.db.namespace, "wiki_page_revisions")} o
+           WHERE o.company_id = $1 AND o.wiki_id = $2 AND o.space_id = $3 AND o.path = $4
+             AND o.created_at > now() - ($5::int * interval '1 hour')
+             AND (o.metadata->'shrinkOverride' IS NOT NULL OR o.metadata->>'writer' = 'board_ui')
+        ), '-infinity'::timestamptz)`,
+    [input.companyId, input.wikiId, input.spaceId, input.path, WIKI_SHRINK_GUARD_WINDOW_HOURS],
+  );
+  return Number(rows[0]?.baseline_bytes ?? 0);
+}
+
+function countLogEntries(contents: string): number {
+  return contents.match(WIKI_LOG_ENTRY_PATTERN)?.length ?? 0;
+}
+
+/**
+ * Refuses a full-page write that would destroy most of an existing page, or drop `## [` entries from the
+ * append-only log (`wiki/log.md`, the page type inferPageType() reports as "log"). Returns the override
+ * record when the caller opted in to a write that the guard would otherwise have refused.
+ */
+function assertNoDestructiveShrink(
+  incomingContents: string,
+  currentContents: string | null,
+  path: string,
+  allowShrink: boolean,
+  windowMaxBytes: number,
+): WikiShrinkOverride | null {
+  if (currentContents == null) return null;
+  const previousBytes = Buffer.byteLength(currentContents, "utf8");
+  const newBytes = Buffer.byteLength(incomingContents, "utf8");
+  const isAppendOnlyLog = path === "wiki/log.md" || path === "log.md";
+  const previousEntries = isAppendOnlyLog ? countLogEntries(currentContents) : 0;
+  const newEntries = isAppendOnlyLog ? countLogEntries(incomingContents) : 0;
+  const droppedEntries = newEntries < previousEntries;
+  const windowBaselineBytes = newBytes < previousBytes ? Math.max(previousBytes, windowMaxBytes) : previousBytes;
+  const droppedBytes =
+    windowBaselineBytes >= WIKI_SHRINK_GUARD_MIN_CURRENT_BYTES &&
+    newBytes < windowBaselineBytes * WIKI_SHRINK_GUARD_MIN_RETAINED_RATIO;
+  if (!droppedEntries && !droppedBytes && !allowShrink) return null;
+  // Any explicit allowShrink write is recorded, even one the guard would have passed, so it resets the window.
+  if (allowShrink) return { allowShrink: true, previousBytes, newBytes, previousEntries, newEntries, windowBaselineBytes };
+
+  const signed = (value: number) => (value >= 0 ? `+${value}` : `${value}`);
+  const byteDelta = newBytes - previousBytes;
+  const percent = previousBytes > 0 ? Math.round((byteDelta / previousBytes) * 100) : 0;
+  const entryDelta = isAppendOnlyLog
+    ? `; \`## [\` entries ${previousEntries} to ${newEntries} (${signed(newEntries - previousEntries)})`
+    : "";
+  const windowNote = windowBaselineBytes > previousBytes
+    ? ` (the page was ${windowBaselineBytes} bytes within the last ${WIKI_SHRINK_GUARD_WINDOW_HOURS}h; repeated shrinks are measured cumulatively)`
+    : "";
+  throw new Error(
+    `Refusing to shrink ${path}: write would change it from ${previousBytes} to ${newBytes} bytes ` +
+    `(${signed(byteDelta)} bytes, ${signed(percent)}%)${entryDelta}${windowNote}. ` +
+    `wiki_write_page replaces the whole page; to append, send the full existing contents plus the new entry. ` +
+    `If this shrink is deliberate, repeat the write with allowShrink: true`,
+  );
+}
+
 async function upsertWikiInstance(ctx: PluginContext, input: { companyId: string; wikiId: string; rootPath?: string | null }) {
   await ctx.db.execute(
     `INSERT INTO ${tableName(ctx.db.namespace, "wiki_instances")} AS wiki_instances
@@ -1918,10 +2026,12 @@ async function upsertPageMetadata(ctx: PluginContext, input: {
   summary?: string | null;
   sourceRefs?: unknown;
   operationId?: string | null;
+  revisionMetadata?: Record<string, unknown>;
 }) {
   const pageId = randomUUID();
   const revisionId = randomUUID();
   const hash = contentHash(input.contents);
+  const revisionMetadata = { ...input.revisionMetadata, contentBytes: Buffer.byteLength(input.contents, "utf8") };
   const title = inferTitle(input.path, input.contents);
   const pageType = inferPageType(input.path);
   const backlinks = extractWikiLinks(input.contents);
@@ -1957,11 +2067,33 @@ async function upsertPageMetadata(ctx: PluginContext, input: {
   await ctx.db.execute(
     `INSERT INTO ${tableName(ctx.db.namespace, "wiki_page_revisions")}
        (id, company_id, wiki_id, space_id, page_id, operation_id, path, content_hash, summary, metadata)
-     VALUES ($1, $2, $3, $8, (SELECT id FROM ${tableName(ctx.db.namespace, "wiki_pages")} WHERE company_id = $2 AND wiki_id = $3 AND space_id = $8 AND path = $4), $7, $4, $5, $6, '{}'::jsonb)`,
-    [revisionId, input.companyId, input.wikiId, input.path, hash, input.summary ?? null, input.operationId ?? null, input.spaceId],
+     VALUES ($1, $2, $3, $8, (SELECT id FROM ${tableName(ctx.db.namespace, "wiki_pages")} WHERE company_id = $2 AND wiki_id = $3 AND space_id = $8 AND path = $4), $7, $4, $5, $6, $9::jsonb)`,
+    [revisionId, input.companyId, input.wikiId, input.path, hash, input.summary ?? null, input.operationId ?? null, input.spaceId, jsonParam(revisionMetadata)],
   );
 
   return { title, pageType, backlinks, hash, revisionId };
+}
+
+const pageWriteLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serializes the read-check-write sequence of one page inside this worker, so two writers that read the same old
+ * page cannot both pass the expectedHash check: the loser re-reads the winner's page and gets a hash conflict.
+ */
+async function withPageWriteLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = pageWriteLocks.get(key) ?? Promise.resolve();
+  const result = previous.then(run, run);
+  const tail = result.then(() => undefined, () => undefined);
+  pageWriteLocks.set(key, tail);
+  try {
+    return await result;
+  } finally {
+    if (pageWriteLocks.get(key) === tail) pageWriteLocks.delete(key);
+  }
+}
+
+function pageWriteLockKey(companyId: string, wikiId: string, spaceId: string, path: string): string {
+  return `${companyId}\u0000${wikiId}\u0000${spaceId}\u0000${path}`;
 }
 
 export async function writeWikiPage(ctx: PluginContext, input: WritePageInput) {
@@ -1969,27 +2101,47 @@ export async function writeWikiPage(ctx: PluginContext, input: WritePageInput) {
   const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
   const path = assertPagePath(input.path);
   assertPageWriteAllowed(path, input.writer);
-  const current = await readCurrentWithHash(ctx, input.companyId, path, space);
-  if (current.hash == null && input.create !== true) {
-    throw new Error(
-      `Refusing to create ${path}: the page does not exist in this wiki space. Re-read the space and confirm the path; pass create=true if creation is intended.`,
-    );
-  }
-  assertNoNewRedactionPlaceholders(input.contents, current.contents, path);
-  assertExpectedHash(input.expectedHash, current.hash, path);
-  await ctx.localFolders.writeTextAtomic(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path), input.contents);
-  const metadata = await upsertPageMetadata(ctx, {
-    companyId: input.companyId,
-    wikiId,
-    spaceId: space.id,
-    path,
-    contents: input.contents,
-    summary: input.summary,
-    sourceRefs: input.sourceRefs,
-    operationId: input.operationId,
+  return withPageWriteLock(pageWriteLockKey(input.companyId, wikiId, space.id, path), async () => {
+    const current = await readCurrentWithHash(ctx, input.companyId, path, space);
+    if (current.hash == null && input.create !== true) {
+      throw new Error(
+        `Refusing to create ${path}: the page does not exist in this wiki space. Re-read the space and confirm the path; pass create=true if creation is intended.`,
+      );
+    }
+    assertNoNewRedactionPlaceholders(input.contents, current.contents, path);
+    assertExpectedHash(input.expectedHash, current.hash, path);
+    // Only callers that explicitly identify as the agent tool take a caller-supplied full body that may be a stale or
+    // partial projection. Board UI saves are explicit human edits; plugin_internal and unspecified writers are not guarded.
+    const shrinkOverride = input.writer === "agent_tool"
+      ? assertNoDestructiveShrink(
+        input.contents,
+        current.contents,
+        path,
+        input.allowShrink === true,
+        current.contents == null
+          ? 0
+          : await readShrinkWindowBaselineBytes(ctx, { companyId: input.companyId, wikiId, spaceId: space.id, path }),
+      )
+      : null;
+    await ctx.localFolders.writeTextAtomic(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path), input.contents);
+    const metadata = await upsertPageMetadata(ctx, {
+      companyId: input.companyId,
+      wikiId,
+      spaceId: space.id,
+      path,
+      contents: input.contents,
+      summary: input.summary,
+      sourceRefs: input.sourceRefs,
+      operationId: input.operationId,
+      revisionMetadata: {
+        ...(shrinkOverride ? { shrinkOverride } : {}),
+        ...(input.writer ? { writer: input.writer } : {}),
+        ...(current.contents != null ? { previousContentBytes: Buffer.byteLength(current.contents, "utf8") } : {}),
+      },
+    });
+    await upsertWikiInstance(ctx, { companyId: input.companyId, wikiId });
+    return { status: "ok", wikiId, spaceSlug: space.slug, path, previousHash: current.hash, ...metadata };
   });
-  await upsertWikiInstance(ctx, { companyId: input.companyId, wikiId });
-  return { status: "ok", wikiId, spaceSlug: space.slug, path, previousHash: current.hash, ...metadata };
 }
 
 export async function captureWikiSource(ctx: PluginContext, input: CaptureSourceInput) {
@@ -3632,6 +3784,7 @@ export async function distillPaperclipProjectPage(ctx: PluginContext, input: Pap
       expectedHash: patch.currentHash,
       summary: `Paperclip distillation ${patch.operationType} from ${bundle.sourceHash}`,
       sourceRefs: patch.sourceRefs,
+      writer: "plugin_internal",
       create: patch.currentHash == null,
     });
     await upsertPageBinding(ctx, {
@@ -4148,6 +4301,7 @@ export async function fileQueryAnswerAsPage(ctx: PluginContext, input: FileQuery
     summary: `Filed query answer as ${path}`,
     sourceRefs: input.querySessionId ? [{ querySessionId: input.querySessionId }] : [],
     operationId: operation.operationId,
+    writer: "plugin_internal",
     create: true,
   });
   const affectedPage = {
@@ -4237,13 +4391,19 @@ export async function registerWikiTools(ctx: PluginContext) {
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const path = assertPagePath(requireString(input.path, "path"));
-    const contents = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
+    let contents: string;
+    try {
+      contents = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
+    } catch (error) {
+      if (!isLocalFileNotFound(error)) throw error;
+      return { error: `Wiki page not found: ${path}`, data: { companyId, wikiId, spaceSlug: space.slug, path, found: false } };
+    }
     return { content: contents, data: { companyId, wikiId, spaceSlug: space.slug, path, hash: contentHash(contents) } };
   });
 
   ctx.tools.register("wiki_write_page", {
     displayName: "Write Wiki Page",
-    description: "Atomically write a markdown wiki page after plugin path validation.",
+    description: "Atomically write a markdown wiki page after plugin path validation. Replaces the whole page; a write that destroys most of an existing page or drops wiki/log.md entries is refused unless allowShrink: true.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_write_page")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown): Promise<ToolResult> => {
     const input = params as ToolParams;
@@ -4251,7 +4411,7 @@ export async function registerWikiTools(ctx: PluginContext) {
     // "tags" field that writeWikiPage would ignore while the caller believes
     // it was persisted).
     const knownFields = new Set([
-      "companyId", "wikiId", "spaceSlug", "path", "contents", "expectedHash", "summary", "sourceRefs", "create",
+      "companyId", "wikiId", "spaceSlug", "path", "contents", "expectedHash", "allowShrink", "summary", "sourceRefs", "create",
     ]);
     for (const key of Object.keys(input)) {
       if (!knownFields.has(key)) {
@@ -4265,6 +4425,8 @@ export async function registerWikiTools(ctx: PluginContext) {
       path: requireString(input.path, "path"),
       contents: requireString(input.contents, "contents"),
       expectedHash: stringField(input.expectedHash),
+      allowShrink: input.allowShrink === true,
+      writer: "agent_tool",
       summary: stringField(input.summary),
       sourceRefs: input.sourceRefs,
       create: input.create === true,
@@ -4333,7 +4495,13 @@ export async function registerWikiTools(ctx: PluginContext) {
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const rawPath = assertRawPath(requireString(input.rawPath, "rawPath"));
-    const contents = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, rawPath));
+    let contents: string;
+    try {
+      contents = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, rawPath));
+    } catch (error) {
+      if (!isLocalFileNotFound(error)) throw error;
+      return { error: `Wiki source not found: ${rawPath}`, data: { companyId, wikiId, spaceSlug: space.slug, rawPath, found: false } };
+    }
     return { content: contents, data: { companyId, wikiId, spaceSlug: space.slug, rawPath, hash: contentHash(contents) } };
   });
 
@@ -4347,21 +4515,25 @@ export async function registerWikiTools(ctx: PluginContext) {
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const entry = requireString(input.entry, "entry");
-    let current = "";
-    try {
-      current = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, "wiki/log.md"));
-    } catch {
-      current = "# Log\n\nAppend-only chronological record of wiki operations.\n";
-    }
-    const next = `${current.trimEnd()}\n\n${entry}\n- logged: ${new Date().toISOString()}\n`;
-    await ctx.localFolders.writeTextAtomic(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, "wiki/log.md"), next);
-    await upsertPageMetadata(ctx, {
-      companyId,
-      wikiId,
-      spaceId: space.id,
-      path: "wiki/log.md",
-      contents: next,
-      summary: "Append log entry",
+    // Same lock as writeWikiPage: the read-modify-write below must not interleave with a full-page write of the log.
+    const next = await withPageWriteLock(pageWriteLockKey(companyId, wikiId, space.id, "wiki/log.md"), async () => {
+      let current = "";
+      try {
+        current = await ctx.localFolders.readText(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, "wiki/log.md"));
+      } catch {
+        current = "# Log\n\nAppend-only chronological record of wiki operations.\n";
+      }
+      const next = `${current.trimEnd()}\n\n${entry}\n- logged: ${new Date().toISOString()}\n`;
+      await ctx.localFolders.writeTextAtomic(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, "wiki/log.md"), next);
+      await upsertPageMetadata(ctx, {
+        companyId,
+        wikiId,
+        spaceId: space.id,
+        path: "wiki/log.md",
+        contents: next,
+        summary: "Append log entry",
+      });
+      return next;
     });
     return { content: "Appended log entry", data: { companyId, wikiId, spaceSlug: space.slug, hash: contentHash(next) } };
   });
@@ -4379,6 +4551,8 @@ export async function registerWikiTools(ctx: PluginContext) {
       path: "wiki/index.md",
       contents: requireString(input.contents, "contents"),
       expectedHash: stringField(input.expectedHash),
+      allowShrink: input.allowShrink === true,
+      writer: "agent_tool",
       summary: "Update index",
       create: true,
     });
@@ -4582,7 +4756,13 @@ export async function readWikiPage(ctx: PluginContext, input: { companyId: strin
   const wikiId = normalizeWikiId(input.wikiId);
   const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
   const path = assertWikiPath(input.path);
-  const contents = await ctx.localFolders.readText(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
+  let contents: string;
+  try {
+    contents = await ctx.localFolders.readText(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
+  } catch (error) {
+    if (!isLocalFileNotFound(error)) throw error;
+    return null;
+  }
   const meta = await ctx.db.query<{ title: string | null; page_type: string | null; backlinks: unknown; source_refs: unknown; updated_at: string }>(
     `SELECT title, page_type, backlinks, source_refs, updated_at::text AS updated_at
        FROM ${tableName(ctx.db.namespace, "wiki_pages")}

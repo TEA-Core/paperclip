@@ -110,6 +110,15 @@ type TransitionInput = {
    * counts as empty.
    */
   decidedStageIds?: readonly string[];
+  /**
+   * SUP-24233: the full 40-hex head this close delivers, set by the route only
+   * after it proved that the latest decision row of every stage in
+   * `decidedStageIds` names exactly this head (`durableApprovalHeadMismatches`);
+   * the route refuses the close otherwise. The all-approved close writes its
+   * completed projection only when this is set, so a completed ladder always
+   * rests on approvals of the head being closed.
+   */
+  decidedStagesHeadSha?: string | null;
 };
 
 export type ReviewEscalationSignal = {
@@ -638,7 +647,8 @@ export function normalizeIssueExecutionPolicy(
     !reviewPreset &&
     !authorizationPolicy &&
     !returnAssigneeAgentId &&
-    !baseRef
+    !baseRef &&
+    parsed.data.maxReviewRounds == null
   ) {
     // SUP-17459: an explicitly-provided policy with no stages is "no ladder",
     // distinct from a null policy (which inherits the project default at
@@ -1582,6 +1592,54 @@ function mergeSkippedStageIds(
 }
 
 /**
+ * A persisted ladder that is `pending` on no stage, or on a stage the policy
+ * does not have. Such a ladder cannot name the stage that still needs a
+ * decision, so a done transition must not run on it: a computed auto-skip
+ * could pass an unapproved stage. A state that does not parse is not covered.
+ */
+export function isPendingExecutionLadderUnresolvable(
+  policy: Pick<IssueExecutionPolicy, "stages"> | null,
+  executionState: unknown,
+): boolean {
+  const state = parseIssueExecutionState(executionState);
+  if (state?.status !== "pending") return false;
+  const pointer = state.currentStageId;
+  return !pointer || !(policy?.stages ?? []).some((stage) => stage.id === pointer);
+}
+
+/** String stage ids in a transition patch's `skippedStageIds`. Other shapes contribute none. */
+export function skippedStageIdsFromExecutionState(executionState: unknown): string[] {
+  if (executionState == null || typeof executionState !== "object" || Array.isArray(executionState)) {
+    return [];
+  }
+  if (!("skippedStageIds" in executionState)) return [];
+  const raw = executionState.skippedStageIds;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((id): id is string => typeof id === "string");
+}
+
+/**
+ * Guard view of a same-request auto-skip. Only skipped ids on the transition
+ * patch are merged. A stored live seat stays, so a later mechanism still names
+ * the pre-patch participant. A patch with no skipped ids does not borrow ids
+ * from the stored row.
+ */
+export function executionStateWithSameRequestSkips(
+  storedState: unknown,
+  patchState: unknown,
+): unknown {
+  const skipped = skippedStageIdsFromExecutionState(patchState);
+  if (skipped.length === 0) return storedState;
+  if (storedState == null || typeof storedState !== "object" || Array.isArray(storedState)) {
+    return patchState;
+  }
+  return {
+    ...(storedState as Record<string, unknown>),
+    skippedStageIds: Array.from(new Set([...skippedStageIdsFromExecutionState(storedState), ...skipped])),
+  };
+}
+
+/**
  * R20 review-stall bookkeeping carried onto a rebuilt state. The delivered head
  * survives a stage change (the next stage reviews the same delivery); the
  * bounced head and the arbiter hand-off belong to one stage-run and only carry
@@ -1615,11 +1673,11 @@ function recordCompletedStageRounds(
 
 function buildCompletedState(
   previous: IssueExecutionState | null,
-  currentStage: IssueExecutionStage,
+  currentStage: IssueExecutionStage | null,
   decidedStageIds: readonly string[] = [],
 ): IssueExecutionState {
   const completedStageIds = Array.from(
-    new Set([...(previous?.completedStageIds ?? []), ...decidedStageIds, currentStage.id]),
+    new Set([...(previous?.completedStageIds ?? []), ...decidedStageIds, ...(currentStage ? [currentStage.id] : [])]),
   );
   return {
     status: COMPLETED_STATUS,
@@ -2447,11 +2505,26 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // approved decision row, nothing is re-armed and the requested `done` reaches
   // the done-transition guard, which recovers the ladder from the same rows
   // (SUP-14912). A partial ladder re-arms from the start as before.
+  // SUP-24233: when those approvals are bound to the head being closed
+  // (`decidedStagesHeadSha`), the close also writes the completed projection,
+  // so the readers of `completedStageIds`/`lastDecisionOutcome` (head review,
+  // delivery-receipt recovery, merge arming) see a completed ladder. Its stages
+  // are exactly the policy's, each of which `decidedStageIds` (built by the
+  // route from the decision rows) has just shown to be durably approved; no
+  // earlier projection id is carried. Without a bound head no projection is
+  // written (fail closed); the route refuses such a close before it gets here.
+  // `approvalStatus` is carried, not rebuilt.
   if (
     requestedStatus === "done" &&
     input.policy.stages.length > 0 &&
     input.policy.stages.every((stage) => (input.decidedStageIds ?? []).includes(stage.id))
   ) {
+    if (input.decidedStagesHeadSha) {
+      patch.executionState = {
+        ...buildCompletedState(existingState, null),
+        completedStageIds: input.policy.stages.map((stage) => stage.id),
+      };
+    }
     return { patch };
   }
   let pendingStage =
@@ -2460,11 +2533,18 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       : nextPendingStage(input.policy, existingState);
   if (!pendingStage) return { patch };
 
+  // Participant exclusion and the auto-skip test use the resolved return
+  // assignee as-is, so a stale state never turns a sole-participant review
+  // into an auto-skip.
   const returnAssignee = resolveReturnAssignee({
     policy: input.policy,
     existingState,
     currentAssignee,
   });
+  // Arming from a non-pending state (idle, changes_requested, completed): a
+  // leftover state whose returnAssignee is null must not erase who the work
+  // returns to, so the stamped value falls back to the current assignee.
+  const stampedReturnAssignee = returnAssignee ?? currentAssignee;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   const newlySkippedStageIds: string[] = [];
   let participant = selectStageParticipant(pendingStage, {
@@ -2532,7 +2612,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     policy: input.policy,
     stage: pendingStage,
     participant,
-    returnAssignee,
+    returnAssignee: stampedReturnAssignee,
     reviewRequest: input.reviewRequest ?? null,
     deliveryAuthor: currentAssignee,
     seatedBy: actor,
@@ -2847,7 +2927,70 @@ export type DurableApprovalDecisionRow = {
   actorAgentId: string | null;
   actorUserId: string | null;
   createdAt: Date;
+  /** The delivered head the decision was made on (SUP-25518); null on a legacy row. */
+  deliveredHeadSha?: string | null;
 };
+
+export type HeadBoundDecisionRow = Pick<DurableApprovalDecisionRow, "id" | "stageId" | "createdAt" | "deliveredHeadSha">;
+
+/**
+ * SUP-24233: a full commit SHA, lowercased: exactly 40 hexadecimal characters.
+ * Anything else (null, empty, abbreviated, padded) is null, so it can never be
+ * equal to a head.
+ */
+function fullCommitSha(value: string | null | undefined): string | null {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : null;
+}
+
+/**
+ * SUP-24233 (release assurance B1): the listed stages whose approval is not
+ * bound to `headSha`. A stage is bound only when its LATEST decision row
+ * records exactly that full 40-hex head. A stage with no row, a latest row with
+ * no head (a legacy row), an abbreviated head or another head is unbound, and
+ * so is every stage when `headSha` is not a full SHA. An empty result means
+ * every listed stage was approved on `headSha`.
+ */
+export function durableApprovalHeadMismatches(
+  decisions: readonly HeadBoundDecisionRow[],
+  stageIds: readonly string[],
+  headSha: string | null,
+): Array<{ stageId: string; deliveredHeadSha: string | null }> {
+  const head = fullCommitSha(headSha);
+  const listed = new Set(stageIds);
+  const latest = latestDecisionPerStage(decisions.filter((decision) => listed.has(decision.stageId)));
+  return stageIds.flatMap((stageId) => {
+    const recorded = latest.get(stageId)?.deliveredHeadSha ?? null;
+    return head !== null && fullCommitSha(recorded) === head ? [] : [{ stageId, deliveredHeadSha: recorded }];
+  });
+}
+
+/**
+ * SUP-24233: the policy stages whose recorded approval a `done` that records
+ * no decision of its own closes on. A stage counts when it has a decision row,
+ * one of the execution states lists it as completed or its latest decision row
+ * is `approved`, and no state or same-request skip lists it as skipped. Every
+ * returned stage must be bound to the closing head
+ * (`durableApprovalHeadMismatches`), so a stage whose latest row records no
+ * head (a legacy row) is a mismatch.
+ */
+export function reliedApprovalStageIds(input: {
+  policy: { stages: ReadonlyArray<{ id: string }> } | null;
+  states: ReadonlyArray<IssueExecutionState | Record<string, unknown> | null | undefined>;
+  decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>;
+  skippedStageIds?: readonly string[];
+}): string[] {
+  const stageIds = (input.policy?.stages ?? []).map(({ id }) => id);
+  if (stageIds.length === 0) return [];
+  const listed = new Set(stageIds);
+  const parsed = input.states.map((state) => parseIssueExecutionState(state));
+  const completed = new Set(parsed.flatMap((state) => state?.completedStageIds ?? []));
+  const skipped = new Set([...parsed.flatMap((state) => state?.skippedStageIds ?? []), ...(input.skippedStageIds ?? [])]);
+  const latest = latestDecisionPerStage(input.decisions.filter((decision) => listed.has(decision.stageId)));
+  return stageIds.filter((id) => {
+    const row = latest.get(id);
+    return row !== undefined && (completed.has(id) || row.outcome === "approved") && !skipped.has(id);
+  });
+}
 
 /** SUP-24054: the issue fields the durable-approval check reads. */
 export type DurableApprovalIssue = AssigneeLike & {
@@ -3294,16 +3437,22 @@ export interface DisplacedParticipantPendingState {
  * it covers agent and user participants alike, and it costs no extra read.
  * Returns null when the board displaces nobody or a participant who already
  * decided (any non-pending state, or a pending state on another stage).
+ *
+ * SUP-25769: also null when the deciding `actor` IS the pending participant
+ * (same principal type and id): that decision is the participant's own verdict,
+ * not a displacement, so no reason is required and none is recorded.
  */
 export function resolveDisplacedParticipantPendingState(
   previous: IssueExecutionState | null,
   targetStage: IssueExecutionStage,
   displaced: IssueExecutionStagePrincipal | null,
+  actor: IssueExecutionStagePrincipal | null,
 ): DisplacedParticipantPendingState | null {
   if (!previous || previous.status !== PENDING_STATUS) return null;
   if (previous.currentStageId !== targetStage.id) return null;
   const participant = previous.currentParticipant;
   if (!participant || !principalsEqual(participant, displaced)) return null;
+  if (principalsEqual(participant, actor)) return null;
   return {
     status: "pending",
     stageId: targetStage.id,

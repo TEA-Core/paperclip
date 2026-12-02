@@ -1,22 +1,30 @@
+import { budgetServiceInTransaction, deliverBudgetEnforcement, type BudgetServiceHooks } from "./budgets.js";
+import { withAccountingTransaction } from "./accounting-transaction.js";
+import type { ActivityPublication } from "./activity-log.js";
 import { agentAppearanceSchema, randomAgentAppearance, resolveAgentAppearance, agentAvatarUrl } from "@paperclipai/shared";
 import { createHash, randomBytes } from "node:crypto";
-import { and, desc, eq, gte, inArray, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
+  assets,
   toolConnectionInstalls,
   agentConfigRevisions,
   agentApiKeys,
   agentRuntimeState,
   agentTaskSessions,
   costEvents,
+  budgetReservations,
   decisionQueueItems,
   decisionQueues,
   decisionRetention,
   decisionTriage,
   decisionTriageEvents,
+  dotAgentBindings,
+  dotRunnerAssignments,
   heartbeatRuns,
   issues,
+  mcpOauthGrants,
   principalPermissionGrants,
 } from "@paperclipai/db";
 import {
@@ -57,6 +65,9 @@ import {
   readBuiltInAgentMarker,
 } from "./built-in-agent-metadata.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+
+import { clearPrimaryAgent, initializePrimaryAgent } from "./primary-agent.js";
+import { agentIdentityService } from "./agent-identity.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -129,6 +140,9 @@ interface UpdateAgentOptions {
 }
 
 interface CreateAgentOptions {
+  createdByUserId?: string | null;
+  /** Board API key of the creating board user, for the primary-agent audit row. */
+  createdByBoardApiKeyId?: string | null;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
   allowBuiltInAgentMetadata?: boolean;
   claudeLogin?: ClaudeLoginContext;
@@ -344,7 +358,7 @@ export function deduplicateAgentName(
   return `${candidateName} ${Date.now()}`;
 }
 
-export function agentService(db: Db) {
+export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
   const secretsSvc = secretService(db);
 
   function currentUtcMonthWindow(now = new Date()) {
@@ -752,6 +766,15 @@ export function agentService(db: Db) {
       assertBuiltInAgentMetadataMutationAllowed(existing.metadata, data.metadata, options);
     }
 
+    if (data.appearance?.customAvatarAssetId) {
+      const [asset] = await db.select().from(assets).where(and(
+        eq(assets.id, data.appearance.customAvatarAssetId), eq(assets.companyId, existing.companyId),
+        eq(assets.createdByAgentId, id),
+      ));
+      if (!asset || asset.contentType !== "image/png" || !asset.objectKey.startsWith(`${existing.companyId}/agent-avatars/${id}/`)) {
+        throw unprocessable("Use the avatar upload endpoint to set this agent's image");
+      }
+    }
     const normalizedPatch = { ...data } as Partial<typeof agents.$inferInsert>;
     if (data.permissions !== undefined) {
       normalizedPatch.permissions = normalizeAgentPermissions(data.permissions);
@@ -794,7 +817,7 @@ export function agentService(db: Db) {
     const beforeConfig = shouldRecordRevision ? buildConfigSnapshot(existing) : null;
 
     type AgentUpdateResult = Awaited<ReturnType<typeof getById>>;
-    const applyUpdate = async (txDb: Db): Promise<AgentUpdateResult> => {
+    const applyUpdate = async (txDb: Db, publications: ActivityPublication[] = []): Promise<AgentUpdateResult> => {
       const current = await txDb.select().from(agents).where(eq(agents.id, id)).for("update").then(rows => rows[0] ?? null);
       if (!current) return null;
       if (current.status === "deleted") {
@@ -813,6 +836,9 @@ export function agentService(db: Db) {
         .returning()
         .then((rows) => rows[0] ?? null);
       if (!updated) return null;
+      if (updated.status === "terminated") {
+        await clearPrimaryAgent(txDb, updated.companyId, id);
+      }
       if (data.status !== undefined) {
         await recordAgentStatusEvent(txDb, updated.companyId, id, current.status, updated.status);
       }
@@ -847,6 +873,11 @@ export function agentService(db: Db) {
         );
       }
 
+      if (normalizedPatch.budgetMonthlyCents !== undefined) {
+        await budgetServiceInTransaction(txDb, publications).upsertPolicy(existing.companyId, {
+          scopeType: "agent", scopeId: id, amount: normalizedPatch.budgetMonthlyCents, isActive: normalizedPatch.budgetMonthlyCents > 0, windowKind: "calendar_month_utc",
+        }, options?.recordRevision?.createdByUserId ?? null);
+      }
       const normalizedUpdated = await agentService(txDb).getById(updated.id);
       if (!normalizedUpdated) {
         throw notFound("Agent not found");
@@ -873,6 +904,12 @@ export function agentService(db: Db) {
       return normalizedUpdated;
     };
 
+    if (normalizedPatch.budgetMonthlyCents !== undefined) {
+      const result = await withAccountingTransaction(db, existing.companyId, applyUpdate);
+      await deliverBudgetEnforcement(db, budgetHooks, existing.companyId);
+      return result;
+    }
+
     const transaction = (db as unknown as {
       transaction?: (callback: (tx: unknown) => Promise<AgentUpdateResult>) => Promise<AgentUpdateResult>;
     }).transaction;
@@ -897,6 +934,7 @@ export function agentService(db: Db) {
     getById,
 
     create: async (companyId: string, data: Omit<typeof agents.$inferInsert, "companyId">, options?: CreateAgentOptions) => {
+      if (data.appearance?.customAvatarAssetId) throw unprocessable("Create the agent before uploading its avatar");
       assertBuiltInAgentMetadataMutationAllowed(null, data.metadata, options);
       if (data.reportsTo) {
         await ensureManager(companyId, data.reportsTo);
@@ -951,6 +989,7 @@ export function agentService(db: Db) {
           })
           .returning()
           .then((rows) => rows[0]);
+        await agentIdentityService(txDb).ensureAgentIdentity(companyId, created.id);
         // New standard agents receive the standard direct grants at activation.
         // Low-trust and bundled agents keep their explicit, narrower grants.
         if (created.status !== "pending_approval" && !permissionsImplyLowTrust(normalizedPermissions) &&
@@ -975,6 +1014,9 @@ export function agentService(db: Db) {
           }))).onConflictDoNothing();
         }
         await syncAgentSecretBindings(created, txDb);
+        if (options?.createdByUserId && !readBuiltInAgentMarker(created.metadata)) {
+          await initializePrimaryAgent(txDb, companyId, options.createdByUserId, created.id, options.createdByBoardApiKeyId ?? null);
+        }
         if (created.status !== "pending_approval" && created.status !== "terminated") {
           await recordResourceCreationEvent(txDb, companyId, "agent", created.id);
         }
@@ -1081,7 +1123,14 @@ export function agentService(db: Db) {
         });
       }
 
-      return db.transaction(async (tx) => {
+      return withAccountingTransaction(db, existing.companyId, async (tx) => {
+        const [decisionHold] = await tx.select({ id: budgetReservations.id }).from(budgetReservations).where(and(
+          eq(budgetReservations.companyId, existing.companyId), eq(budgetReservations.agentId, id),
+          eq(budgetReservations.state, "held"), sql`${budgetReservations.decisionInvocationId} is not null`,
+        )).limit(1);
+        if (decisionHold) throw conflict("Wait for active decisions or resolve their unknown charges in Costs before deleting this agent", {
+          code: "agent_decision_accounting_pending",
+        });
         await tx
           .select({ id: agents.id })
           .from(agents)
@@ -1126,6 +1175,19 @@ export function agentService(db: Db) {
           eq(principalPermissionGrants.principalType, "agent"),
           eq(principalPermissionGrants.principalId, id),
         ));
+        // The fork keeps a tombstone row, so upstream's ON DELETE effects from
+        // agents never fire. Apply them here: clear personal primaries, revoke the
+        // agent's OAuth grants and Dot bindings, and fence its live Dot assignments.
+        await clearPrimaryAgent(tx as unknown as Db, existing.companyId, id);
+        const revokedAt = new Date();
+        await tx.update(mcpOauthGrants).set({ revokedAt })
+          .where(and(eq(mcpOauthGrants.agentId, id), isNull(mcpOauthGrants.revokedAt)));
+        await tx.update(dotAgentBindings).set({
+          status: "revoked", generation: sql`${dotAgentBindings.generation} + 1`, revokedAt,
+          pairingCodeHash: null, challengeHash: null, updatedAt: revokedAt,
+        }).where(and(eq(dotAgentBindings.agentId, id), isNull(dotAgentBindings.revokedAt)));
+        await tx.update(dotRunnerAssignments).set({ status: "fenced" })
+          .where(and(eq(dotRunnerAssignments.agentId, id), inArray(dotRunnerAssignments.status, ["offered", "accepted"])));
         const tombstone = await tx
           .update(agents)
           .set({

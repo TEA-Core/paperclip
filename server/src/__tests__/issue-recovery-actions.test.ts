@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
+  costEvents,
   agents,
   agentRuntimeState,
   authUsers,
@@ -43,6 +45,7 @@ import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive } from "../services/workspace-operations.js";
 import { issueRecoveryActionService, type UpsertIssueRecoveryActionInput } from "../services/issue-recovery-actions.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { attentionService } from "../services/attention.js";
 import { buildIssueBlockersResolvedWakeStateKey } from "../services/issue-dependency-wakeups.js";
 import { noticeMetadataReferencesRecoveryAction } from "../services/recovery/successful-run-handoff.js";
 
@@ -60,7 +63,9 @@ vi.mock("../services/github-fetch.js", async (importOriginal) => {
     ghFetch: (url: string, init?: RequestInit) =>
       tier2GuardMock.enabled && typeof url === "string" && /\/commits\//.test(url)
         ? Promise.resolve({ ok: true, status: 200, json: async () => ({ sha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" }) } as unknown as Response)
-        : actual.ghFetch(url, init),
+        : tier2GuardMock.enabled && typeof url === "string" && /\/git\/ref\/heads\//.test(url)
+          ? Promise.resolve(new Response(JSON.stringify({ object: { sha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" } }), { status: 200 }))
+          : actual.ghFetch(url, init),
   };
 });
 // Gate on the same flag via the secrets service (the credential module stays
@@ -208,6 +213,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(environmentLeases);
     await db.delete(activityLog);
     await db.delete(heartbeatRunEvents);
+    await db.delete(costEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(environments);
@@ -441,12 +447,16 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   it.each(["company", "issue", "legacy", "finished"])("rejects an apparently live run with the wrong %s authority", async (mismatch) => {
     const { companyId, sourceIssueId, runId, svc } = await seedNativeFinalizationRecovery("running");
     const other = await seedCompany();
-    await db.update(heartbeatRuns).set({
+    // Exercise service rejection of historical corruption behind the immutable binding trigger.
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`set local session_replication_role = replica`);
+      await tx.update(heartbeatRuns).set({
       ...(mismatch === "company" ? { companyId: other.companyId, agentId: other.coderId } : {}),
       ...(mismatch === "issue" ? { nativeIssueId: other.sourceIssueId } : {}),
       ...(mismatch === "legacy" ? { runtimeMode: "legacy" } : {}),
       ...(mismatch === "finished" ? { finishedAt: new Date() } : {}),
     }).where(eq(heartbeatRuns.id, runId));
+    });
     expect((await svc.getActiveForIssue(companyId, sourceIssueId))?.nativeRunActivity).toBeNull();
   });
 
@@ -2019,8 +2029,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         errorCode,
         contextSnapshot: { retryReason: "issue_continuation_needed" },
         livenessState: "needs_followup",
+        // A transient workspace validation reason keeps the owner wake; a
+        // structural one waits for a repair (see the non-retryable tests).
         resultJson: errorCode === "workspace_validation_failed"
-          ? { workspaceValidation: { reason: "missing_workspace", fingerprint: "workspace:test" } }
+          ? { workspaceValidation: { reason: "git_worktree_registry_unreadable", fingerprint: "workspace:test" } }
           : null,
       } as const;
 
@@ -3029,9 +3041,11 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         }),
       }),
       nextAction: expect.stringContaining("git worktree branch incoherence"),
+      // Branch incoherence is a property of the stored workspace: a recovery
+      // run recomputes the same refusal, so the action waits for a repair.
       wakePolicy: expect.objectContaining({
-        type: "wake_owner",
-        reason: "source_scoped_recovery_action",
+        type: "manual_repair_required",
+        reason: "workspace_validation_failed",
         ownerAgentId: expect.any(String),
       }),
     });
@@ -3046,20 +3060,226 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       tone: "danger",
       title: "Workspace validation failed",
     });
-    expect(enqueueWakeup).toHaveBeenCalledTimes(2);
-    expect(enqueueWakeup).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({
-        reason: "source_scoped_recovery_action",
-        payload: expect.objectContaining({ recoveryCause: "workspace_validation_failed" }),
-      }),
-    );
+    expect(enqueueWakeup).not.toHaveBeenCalled();
     expect(escalationComments).toHaveLength(1);
     expect(escalationComments[0]?.presentation).toMatchObject({
       kind: "system_notice",
       tone: "danger",
       title: "Workspace validation failed",
     });
+  });
+
+  // SUP-25828: the stale-action sweep re-fired a workspace_validation_failed
+  // action onto the same refused workspace until it exhausted its five attempts.
+  // A structural refusal is skipped without spending an attempt; a refusal a
+  // plain retry can cure is still re-fired. A missing reason is structural.
+  it.each([
+    ["git_worktree_not_reusable (branch_mismatch)", { reason: "git_worktree_not_reusable", reasonCode: "branch_mismatch" }, false],
+    ["git_worktree_branch_incoherence", { reason: "git_worktree_branch_incoherence" }, false],
+    ["git_worktree_recorded_branch_repointed", { reason: "git_worktree_recorded_branch_repointed" }, false],
+    [
+      "git_worktree_branch_mismatch (branch_mismatch)",
+      { reason: "git_worktree_branch_mismatch", managedGitWorktreeBranch: { reasonCode: "branch_mismatch" } },
+      false,
+    ],
+    ["an absent reason", {}, false],
+    ["git_worktree_registry_unreadable", { reason: "git_worktree_registry_unreadable" }, true],
+    ["git_worktree_base_materialization_failed", { reason: "git_worktree_base_materialization_failed" }, true],
+    ["git_worktree_live_contention", { reason: "git_worktree_live_contention" }, true],
+    ["git_worktree_recorded_branch_fetch_failed", { reason: "git_worktree_recorded_branch_fetch_failed" }, true],
+    ["git_worktree_recorded_branch_switch_failed", { reason: "git_worktree_recorded_branch_switch_failed" }, true],
+    ["git_worktree_repair_busy", { reason: "git_worktree_repair_busy" }, true],
+    ["existing_branch_attach_failed", { reason: "existing_branch_attach_failed" }, true],
+    [
+      "git_worktree_not_reusable (git_inspection_failed)",
+      { reason: "git_worktree_not_reusable", reasonCode: "git_inspection_failed" },
+      true,
+    ],
+    [
+      "existing_branch_worktree_not_reusable (git_inspection_failed)",
+      { reason: "existing_branch_worktree_not_reusable", reasonCode: "git_inspection_failed" },
+      true,
+    ],
+    [
+      "git_worktree_branch_mismatch (git_inspection_failed)",
+      { reason: "git_worktree_branch_mismatch", managedGitWorktreeBranch: { reasonCode: "git_inspection_failed" } },
+      true,
+    ],
+  ] as const)(
+    "the stale-action sweep re-fires a workspace validation action with %s only when a retry can cure it",
+    async (label, workspaceValidation, reFires) => {
+      const { companyId, managerId, sourceIssueId } = await seedCompany();
+      const actionId = randomUUID();
+      await db.insert(issueRecoveryActions).values({
+        id: actionId,
+        companyId,
+        sourceIssueId,
+        kind: "workspace_validation",
+        status: "active",
+        ownerType: "agent",
+        ownerAgentId: managerId,
+        cause: "workspace_validation_failed",
+        fingerprint: `workspace:${label}`,
+        evidence: { workspaceValidation },
+        nextAction: "Repair the source issue workspace.",
+        wakePolicy: { type: "wake_owner", reason: "source_scoped_recovery_action", ownerAgentId: managerId },
+        attemptCount: 1,
+        maxAttempts: null,
+        lastAttemptAt: new Date(Date.now() - 30 * 60 * 1000),
+      });
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+
+      const sweep = await recovery.reconcileStaleRecoveryActionWakes({ intervalMs: 5 * 60 * 1000 });
+
+      const [row] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId));
+      if (reFires) {
+        expect(sweep.reFired).toBe(1);
+        expect(row?.attemptCount).toBe(2);
+        expect(enqueueWakeup).toHaveBeenCalledWith(
+          managerId,
+          expect.objectContaining({ reason: "source_scoped_recovery_action" }),
+        );
+      } else {
+        expect(sweep.reFired).toBe(0);
+        expect(sweep.nonWakeableSkipped).toBe(1);
+        expect(row).toMatchObject({ status: "active", attemptCount: 1 });
+        expect(enqueueWakeup).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  // A refusal caused by another workspace's live run on the same worktree or
+  // branch clears when that run ends, so its owner is woken; a recorded branch
+  // re-pointed away from the worktree's branch waits for a manual repair.
+  it.each([
+    ["git_worktree_live_contention", true],
+    ["git_worktree_recorded_branch_fetch_failed", true],
+    ["git_worktree_recorded_branch_repointed", false],
+  ] as const)(
+    "wakes the owner of a workspace validation action with reason %s only when it is transient",
+    async (reason, wakesOwner) => {
+      const { companyId, managerId, coderId, sourceIssue, prefix } = await seedCompany();
+      await seedUnresolvedBlocker({ companyId, prefix, relatedIssueId: sourceIssue.id });
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+
+      await recovery.escalateStrandedAssignedIssue({
+        issue: sourceIssue,
+        previousStatus: "in_progress",
+        latestRun: {
+          id: randomUUID(),
+          agentId: coderId,
+          status: "failed",
+          error: "workspace not reusable",
+          errorCode: "workspace_validation_failed",
+          contextSnapshot: {},
+          livenessState: "failed",
+          resultJson: { workspaceValidation: { reason, fingerprint: `workspace:${reason}` } },
+        },
+        recoveryCause: "workspace_validation_failed",
+      });
+
+      const [action] = await db
+        .select()
+        .from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
+      if (reason === "git_worktree_recorded_branch_fetch_failed") {
+        expect(action?.nextAction).toContain("Recovery retries fetching the recorded branch from origin");
+      }
+      if (wakesOwner) {
+        expect(action?.wakePolicy).toMatchObject({ type: "wake_owner", ownerAgentId: managerId });
+        expect(enqueueWakeup).toHaveBeenCalledWith(
+          managerId,
+          expect.objectContaining({ reason: "source_scoped_recovery_action" }),
+        );
+      } else {
+        expect(action?.wakePolicy).toMatchObject({
+          type: "manual_repair_required",
+          reason: "workspace_validation_failed",
+        });
+        expect(action?.nextAction).toContain("Check out or merge the recorded branch");
+        expect(enqueueWakeup).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  // A parked workspace validation action wakes nobody and the sweep skips it,
+  // so the board attention feed is where an operator finds it. After the
+  // repair, resolving the action returns the card to `todo` and wakes its
+  // assignee, so the card resumes without a second manual step.
+  it("lists a parked workspace validation action in the board attention feed and resumes the card when it is resolved", async () => {
+    const { companyId, coderId, sourceIssue, prefix } = await seedCompany();
+    await seedUnresolvedBlocker({ companyId, prefix, relatedIssueId: sourceIssue.id });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+    await recovery.escalateStrandedAssignedIssue({
+      issue: sourceIssue,
+      previousStatus: "in_progress",
+      latestRun: {
+        id: randomUUID(),
+        agentId: coderId,
+        status: "failed",
+        error: "workspace not reusable",
+        errorCode: "workspace_validation_failed",
+        contextSnapshot: {},
+        livenessState: "failed",
+        resultJson: { workspaceValidation: { reason: "git_worktree_recorded_branch_repointed", fingerprint: "workspace:parked" } },
+      },
+      recoveryCause: "workspace_validation_failed",
+    });
+    const [action] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
+    expect(action).toMatchObject({ ownerType: "agent", wakePolicy: expect.objectContaining({ type: "manual_repair_required" }) });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const parkedItem = feed.items.find((item) => item.sourceKind === "recovery_action" && item.subject.id === action!.id);
+    expect(parkedItem?.whyNow).toContain("repair the workspace, then resolve this recovery action");
+
+    const recoveryActionEnqueueWakeup = vi.fn(async () => ({ id: randomUUID() } as never));
+    const app = createApp(undefined, { recoveryActionEnqueueWakeup });
+    const resolved = await request(app)
+      .post(`/api/issues/${sourceIssue.id}/recovery-actions/resolve`)
+      .send({ actionId: action!.id, outcome: "restored", sourceIssueStatus: "todo", resolutionNote: "Checked out the recorded branch." })
+      .expect(200);
+    expect(resolved.body.issue.status).toBe("todo");
+    expect(recoveryActionEnqueueWakeup).toHaveBeenCalledWith(
+      resolved.body.issue.assigneeAgentId,
+      expect.objectContaining({ reason: "issue_recovery_action_restored" }),
+    );
+    const feedAfter = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(feedAfter.items.some((item) => item.subject.id === action!.id)).toBe(false);
+  });
+
+  // A retryable workspace validation action keeps its owner wake, so it is not
+  // listed for the board until it escalates.
+  it("does not list a retryable workspace validation action in the board attention feed", async () => {
+    const { companyId, coderId, sourceIssue, prefix } = await seedCompany();
+    await seedUnresolvedBlocker({ companyId, prefix, relatedIssueId: sourceIssue.id });
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+    await recovery.escalateStrandedAssignedIssue({
+      issue: sourceIssue,
+      previousStatus: "in_progress",
+      latestRun: {
+        id: randomUUID(),
+        agentId: coderId,
+        status: "failed",
+        error: "workspace repair busy",
+        errorCode: "workspace_validation_failed",
+        contextSnapshot: {},
+        livenessState: "failed",
+        resultJson: { workspaceValidation: { reason: "git_worktree_repair_busy", fingerprint: "workspace:busy" } },
+      },
+      recoveryCause: "workspace_validation_failed",
+    });
+    const [action] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
+    expect(action?.wakePolicy).toMatchObject({ type: "wake_owner" });
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(feed.items.some((item) => item.subject.id === action!.id)).toBe(false);
   });
 
   // SUP-13090: SUP-12986/SUP-12996 minted a fresh workspace_validation action every ~8s for
@@ -3481,6 +3701,29 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
+  it.each(["resolved", "cancelled"])("omits %s recovery instructions when the original worker resumes", async (status) => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId, sourceIssueId, kind: "stranded_assigned_issue", ownerType: "board",
+      returnOwnerAgentId: coderId, cause: "stranded_assigned_issue", fingerprint: "finished-recovery",
+      evidence: { failureSummary: "Retry budget exhausted during cleanup." },
+      nextAction: "Repair the runtime, then retry the original owner.", wakePolicy: null,
+    });
+    await db.update(issueRecoveryActions).set({ status, outcome: "handed_back", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.id, action.id));
+    const payload = await buildPaperclipWakePayload({ db, companyId, contextSnapshot: {
+      issueId: sourceIssueId, wakeReason: "issue_recovery_action_restored",
+      recoveryActionId: action.id, recoveryCause: action.cause,
+    } });
+    expect(payload?.issue?.id).toBe(sourceIssueId);
+    expect(payload?.recovery).toBeNull();
+    const prompt = renderPaperclipWakePrompt(payload);
+    expect(prompt).toContain("Implement backend recovery");
+    expect(prompt).not.toContain("Recovery contract:");
+    expect(prompt).not.toContain(action.nextAction);
+    expect(prompt).not.toContain("Do not produce the deliverable");
+  });
+
   it("accepts new verified evidence after an automatic no-replay disposition without reopening on duplicate requests", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     const runId = randomUUID();
@@ -3612,6 +3855,36 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(receipt!.evidence).toMatchObject({
       continuationDelivery: "delivered",
       continuationRunId: wakes[0]!.runId,
+    });
+  });
+
+  it("pairs the reconciled continuation run's issueId with the recovery action's source issue", async () => {
+    const { action, heartbeat, companyId, sourceIssueId } =
+      await seedReconciledDelivery();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const [wake] = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(
+        eq(
+          agentWakeupRequests.idempotencyKey,
+          `execution-reconciliation:${action.id}`,
+        ),
+      );
+    expect(wake?.runId).toBeTruthy();
+    const [run] = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.id, wake!.runId!),
+        ),
+      );
+    // latestRecoveryActionRun filters on issueId = action.sourceIssueId.
+    expect(run?.contextSnapshot).toMatchObject({
+      issueId: sourceIssueId,
+      recoveryActionId: action.id,
     });
   });
 
@@ -4125,13 +4398,53 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       outcome: "approved",
       body: "Approved earlier; the run failed after approval.",
       createdAt: new Date(),
+      deliveredHeadSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19",
     });
+    // SUP-24233: the card has review history, so it records the delivery
+    // branch whose live head the approval was made on.
+    const deliveryProjectId = randomUUID();
+    const deliveryWorkspaceId = randomUUID();
+    const deliveryNow = new Date();
+    await db.insert(projects).values({
+      id: deliveryProjectId,
+      companyId,
+      name: "Delivery Fixture Project",
+      status: "active",
+      createdAt: deliveryNow,
+      updatedAt: deliveryNow,
+    });
+    await db.insert(executionWorkspaces).values({
+      id: deliveryWorkspaceId,
+      companyId,
+      projectId: deliveryProjectId,
+      projectWorkspaceId: null,
+      sourceIssueId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "delivery-fixture-ws",
+      status: "active",
+      cwd: "/tmp/test",
+      repoUrl: "https://github.com/TEA-Core/paperclip",
+      baseRef: "fold/tea-patches-v2026.722.0",
+      branchName: "delivery-fixture-ws",
+      providerType: "git_worktree",
+      providerRef: "/tmp/test",
+      lastUsedAt: deliveryNow,
+      openedAt: deliveryNow,
+      createdAt: deliveryNow,
+      updatedAt: deliveryNow,
+    });
+    await db
+      .update(issues)
+      .set({ projectId: deliveryProjectId, executionWorkspaceId: deliveryWorkspaceId })
+      .where(eq(issues.id, sourceIssueId));
     const executionStageWakeupEnqueue = vi.fn(async () => ({ id: randomUUID() } as never));
     const app = createApp(
       { type: "board", source: "local_implicit", userId: "board-user" },
       { executionStageWakeupEnqueue },
     );
 
+    tier2GuardMock.enabled = true;
     const resolved = await request(app)
       .post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`)
       .send({
@@ -4146,9 +4459,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
           disposition: "upstream-equivalent-fix-no-deliverable-head",
           reason: "Operator-confirmed completion with no deliverable head.",
         },
-      })
-      .expect(200);
+      });
+    tier2GuardMock.enabled = false;
 
+    expect(resolved.status, JSON.stringify(resolved.body)).toBe(200);
     expect(resolved.body.issue).toMatchObject({ id: sourceIssueId, status: "done" });
     expect(executionStageWakeupEnqueue).not.toHaveBeenCalled();
   });

@@ -28,6 +28,7 @@ import { logger } from "./logger.js";
 import { captureRunIdentity } from "../services/run-identity.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { beginIdleTrackedWork } from "../services/task-admission.js";
 
 export {
   isTransientDbConnectionError,
@@ -515,10 +516,25 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
   };
   // Express 4 ignores async rejections: a throw (e.g. a run cancelled mid-auth) must reach the error handler, not crash the process.
   return (req, res, next) => {
-    // Once a release request's clock has answered it, a failed lookup (the cancelled query) is not an error to report.
-    authenticate(req, res, next).catch((err) => {
-      if ((res.locals?.releaseClock as { expired?: boolean } | undefined)?.expired !== true) next(err);
-    });
+    // Health and task-drain requests bypass tenant admission, but resolving
+    // their actor can still write users, companies, memberships and key usage.
+    // Finish all authentication before entering the next handler: the report
+    // must count concurrent authentication, without counting its own auth.
+    const finish = beginIdleTrackedWork();
+    let continueRequest: (() => void) | undefined;
+    authenticate(req, res, (error?: unknown) => {
+      continueRequest = () => next(error);
+    }).then(
+      () => {
+        finish();
+        continueRequest?.();
+      },
+      (err) => {
+        finish();
+        // Once a release request's clock has answered it, a failed lookup (the cancelled query) is not an error to report.
+        if ((res.locals?.releaseClock as { expired?: boolean } | undefined)?.expired !== true) next(err);
+      },
+    );
   };
 }
 

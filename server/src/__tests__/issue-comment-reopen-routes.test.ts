@@ -1330,7 +1330,7 @@ describe("issue comment reopen routes", () => {
     });
     mockAccessService.decide.mockImplementation(
       async (input: { action?: string }) => {
-        const allowed = input.action === "issue:comment";
+        const allowed = input.action === "issue:read" || input.action === "issue:comment";
         return {
           allowed,
           action: input.action,
@@ -1378,7 +1378,7 @@ describe("issue comment reopen routes", () => {
       });
       mockAccessService.decide.mockImplementation(
         async (input: { action?: string }) => {
-          const allowed = input.action === "issue:comment";
+          const allowed = input.action === "issue:read" || input.action === "issue:comment";
           return {
             allowed,
             action: input.action,
@@ -5269,7 +5269,7 @@ describe("issue comment reopen routes", () => {
   // assignee to leave blocked, while the single-assignee invariant forbade an
   // agent from claiming the slot the human held. These tests pin the fix and
   // the scoping that keeps the single-assignee invariant intact.
-  describe.sequential("SUP-15298: agent pulls a human-assigned blocked issue back to a live state", () => {
+  describe("SUP-15298: agent pulls a human-assigned blocked issue back to a live state", () => {
     const emptyReadiness = {
       issueId: "11111111-1111-4111-8111-111111111111",
       blockerIssueIds: [],
@@ -5373,7 +5373,7 @@ describe("issue comment reopen routes", () => {
   // The load-bearing fact is that (1) fires FIRST and subsumes (2) on any card
   // the `blocked_without_blockers` sweep has already reached, which is why the
   // (2) tests above are only meaningful with no active recovery action present.
-  describe.sequential("SUP-15387: the ownerless-recovery-action resume door", () => {
+  describe("SUP-15387: the ownerless-recovery-action resume door", () => {
     const emptyReadiness = {
       issueId: "11111111-1111-4111-8111-111111111111",
       blockerIssueIds: [],

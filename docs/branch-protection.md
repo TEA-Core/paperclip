@@ -30,6 +30,11 @@ Because the merge queue is required, every landing commit is re-checked on
 guard is written to be *enforcing on `merge_group`* rather than only on
 `pull_request`.
 
+A second ruleset is active on this repository, `28410275`, which restricts
+fold-shaped branch *names* at creation. It does not target the fold branch, so
+it is not part of the merge gate above — see "Fold-shaped branch creation
+restriction (SUP-25784)".
+
 ## Which mechanism was chosen, and why
 
 A GitHub-native `required_pull_request_reviews` requirement is unsatisfiable by
@@ -544,6 +549,73 @@ a PR with no control-plane approval and no waiver is observed failing at the
 merge boundary and not landing (the probe evidence and failing log line are
 recorded on SUP-13629). **No admin bypass is retained.**
 
+## Fold-shaped branch creation restriction (SUP-25784)
+
+PR #1335 exempted owner-card fold stamp branches from the lockfile-edit block,
+so a fold-shaped head ref carries a guard exemption. Anyone who opened a pull
+request from a branch with one of those names could inherit it. Restricting
+*creation* of the names closes that path for actors without the configured
+bypass. The ruleset applies to matching refs, but its repository `admin`-role
+bypass allows any repository admin to create them; it is not limited to the
+identity that lands a fold.
+
+Applied 2026-11-30 on the captain's approval. Ruleset `28410275` "restrict
+fold-shaped branch creation" (re-measured live, `updated_at:
+2026-11-30T17:08:54Z`):
+
+| field | value |
+|---|---|
+| `target` | `branch` |
+| `enforcement` | `active` |
+| `rules` | `creation` only |
+| `conditions.ref_name.include` | `refs/heads/SUP-*-stamp-merge-fold-*`, `refs/heads/land/fold-*`, `refs/heads/fold-sync/**` |
+| `conditions.ref_name.exclude` | `[]` |
+| `bypass_actors` | one actor: `RepositoryRole` `5` (admin), `bypass_mode: always` |
+
+Scope: one rule, `creation`. Updating or deleting an existing fold branch is
+not evaluated, and no include pattern matches
+`refs/heads/fold/tea-patches-v2026.722.0`, so the merge gate above is
+unaffected — re-read after the change, `20756420` still reports
+`updated_at: 2026-11-30T06:25:57Z`.
+
+Why admin is the only bypass: every fold-shaped branch in this repository's
+history (`fold-sync/*`, `land/fold-*`, `SUP-*-stamp-merge-fold-*`) was created
+by the landing account, which holds the repository admin role; no bot or app
+ever created one. The same entry is the break-glass path.
+
+The bypass is the item to re-check after any change here, and the fleet seat
+cannot read it. The REST payload for a ruleset carries no `bypass_actors` key
+at all; only GraphQL reports the list, and it resolves the count but not a
+repository-role actor:
+
+```bash
+gh api graphql -f query='query($o:String!,$n:String!,$d:Int!){repository(owner:$o,name:$n){
+  ruleset(databaseId:$d){name enforcement
+    bypassActors(first:10){totalCount nodes{__typename}}}}}' \
+  -f o=TEA-Core -f n=paperclip -F d=28410275
+# 28410275 -> totalCount: 1, nodes: [null]  (actor type not resolvable here)
+# 20756420 -> totalCount: 0, nodes: []      (matches "bypass_actors: []" above)
+```
+
+`current_user_can_bypass` answers `never` for the fleet identity on both
+rulesets, so the seat that runs this repository's deliveries is not that bypass
+actor.
+
+Verification: rules evaluation, recorded on SUP-25784 and re-verified in review
+— `fold-sync/2026-12-01-probe`, `land/fold-probe` and
+`SUP-1-stamp-merge-fold-probe` evaluate to `creation@28410275`; an ordinary
+card branch (`SUP-25842-refused-vet-classifier`) matches no rule; the fold
+branch itself matches only `20756420`.
+
+Residual: the rule applies to matching refs, with a bypass for the repository
+`admin` role (`bypass_mode: always`); any repository admin can create those
+refs, not only the fold landing identity. The refusal for a non-admin is shown
+by rules evaluation, **not** by a live push. No test branch was created,
+because the only identity available to this fleet bypasses the rule, so a push
+from it would prove nothing about the rule. An independent non-admin creation
+refusal has never been observed. Re-read the two commands above after any edit
+to this ruleset, and record the result on the card that made the edit.
+
 ## Residual risk
 
 The `paperclip/approved` commit status is the approval signal, and any token
@@ -576,6 +648,7 @@ This repo is a vendor fold: upstream paperclip releases are folded in under
 `fold/tea-patches-v2026.722.0` by the fold process. The approval gate lives in
 repo files (`.github/workflows/paperclip-approved.yml`,
 `scripts/ci/check-paperclip-approved.sh`, this doc) so a future fold carries
-it forward; the ruleset itself is a settings object that the fold process does
-not touch. Any fold that rewrites `pr.yml` must keep this workflow and its
+it forward; the rulesets themselves (`20756420`, `28410275`) are settings
+objects that the fold process does not touch, which is why both are recorded
+here. Any fold that rewrites `pr.yml` must keep this workflow and its
 required context intact, or the fold merge queue deadlocks.

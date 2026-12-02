@@ -1,4 +1,9 @@
 import { runIsIssueAuthor } from "../services/issue-execution-lease.js";
+import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
+import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
+import type { IssuePrivacyConstraints } from "@paperclipai/shared";
+import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
+import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import {
   assertReviewEntryRequest,
@@ -51,14 +56,18 @@ import {
   notInArray,
   sql,
   or,
+  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import {
   BOARD_LANDING_PROOF_ACTION,
+  BOARD_LANDING_PROOF_SOURCE,
   BOARD_LANDING_PROOF_WORK_PRODUCT_SOURCE,
   boardLandingProofIneligibility,
+  isPendingFinalAgentReviewApproval,
   loadAttachedBoardLandingProof,
+  pendingFinalAgentReview,
   verifyBoardLandingProof,
 } from "../services/board-landing-proof.js";
 import {
@@ -69,6 +78,7 @@ import {
   agents,
   companies,
   approvals,
+  authUsers,
   chatConversations,
   chatEndpoints,
   chatPublications,
@@ -78,6 +88,7 @@ import {
   heartbeatRuns,
   createRequestScopedDb,
   issueApprovals,
+  issueAccessGrants,
   issueComments,
   issueDocuments,
   issueExecutionDecisions,
@@ -87,12 +98,15 @@ import {
   issueThreadInteractions,
   issues as issueRows,
   issueWorkProducts,
+  instanceUserRoles,
   pipelineCaseIssueLinks,
   pipelineCases,
   pipelineStages,
   pipelines,
   projectWorkspaces,
   summarySlots,
+  projectAccessMembers,
+  projects,
 } from "@paperclipai/db";
 import {
   addIssueCommentSchema,
@@ -173,6 +187,7 @@ import {
   type IssueWakeDiagnosticsResponse,
   type IssueRelationIssueSummary,
   type IssueDeliveryRequirement,
+  type IssueLockedStub,
   type IssueReviewPolicy,
   type IssueExecutionStagePrincipal,
   type IssueUnblockDescriptor,
@@ -272,6 +287,10 @@ import {
   shouldPublishApprovalStatus,
   ladderIncompleteStageIds,
   ladderIsTerminallyApproved,
+  readCardDeliveryHead,
+  readCardClosingHead,
+  cardRecordsDelivery,
+  type CardClosingHead,
   MERGE_ARMING_REFUSED_ON_CLOSE_ACTION,
   MERGE_ARMING_ACTOR_ID,
   type ArmingOutcome,
@@ -318,6 +337,7 @@ import {
   boardLandingProofCloseBlocker,
   evaluateDoneTransitionGuard,
   prepareLandingDebtClose,
+  type LandingDebtCloseRow,
   evaluateDoneTierDeclaration,
   resolveCitedCommits,
   DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS,
@@ -453,10 +473,13 @@ import {
 import {
   ALLOW_DEFAULT_OPEN_VISIBLE_ISSUE_WRITE,
   authorizationDeniedDetails,
+  issueReadSqlCondition,
+  projectReadSqlCondition,
 } from "../services/authorization.js";
 import { stalledReviewDecisionService, executionStateReturnAssigneeAgentId } from "../services/stalled-review-decisions.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -470,6 +493,9 @@ import {
 } from "../services/company-search-rate-limit.js";
 import {
   applyIssueExecutionPolicyTransition,
+  executionStateWithSameRequestSkips,
+  skippedStageIdsFromExecutionState,
+  isPendingExecutionLadderUnresolvable,
   applyBoardStageDecision,
   approvingCurrentStageCompletesLadder,
   assertNoStageInsertedBehindPointer,
@@ -481,6 +507,9 @@ import {
   executionDecisionBinding,
   executionDecisionBindingMatches,
   listCurrentPolicyApprovedStageIds,
+  durableApprovalHeadMismatches,
+  reliedApprovalStageIds,
+  type HeadBoundDecisionRow,
   type DurableApprovalIssue,
   isReviewChangesRequestedTransition,
   MISSING_APPROVAL_STAGE_ERROR_CODE,
@@ -502,7 +531,7 @@ import {
 import { resolveSummaryGenerationReturnAssignee } from "../services/summary-slots.js";
 import { applyReviewEscalationDecision } from "../services/issue-stage-decision.js";
 import { assertIssueUpdateSeatsLawful } from "../services/execution-policy-seat-rules.js";
-import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isWikiHandoffTitle } from "../services/issue-assignee-review-gate.js";
+import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isResolvedWikiMaintainerAgentId, isWikiHandoffTitle, resolveCanonicalWikiMaintainerAgentId } from "../services/issue-assignee-review-gate.js";
 import {
   type CallerSeat,
   type RefusalCaller,
@@ -543,7 +572,16 @@ import {
   type IssueThreadInteractionResolverAudienceDecision,
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
-import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import {
+  CLOSE_ON_ACCEPT_DECISION_BODY,
+  closeIssueOnAcceptIneligibleReason,
+  closeOnAcceptCardBindingIneligibleReason,
+  closeOnAcceptStageIneligibleReason,
+  isCloseOnAcceptReconciliationAllowlisted,
+  isNativeCompletionReview,
+  resolveSelectedSuggestedTasks,
+  type CloseOnAcceptResult,
+} from "../services/issue-thread-interactions.js";
 import { readBuiltInAgentMarker } from "../services/built-in-agent-metadata.js";
 import { isAgentInstructionsChangeTargetKey } from "../services/change-consent-gate.js";
 import {
@@ -599,6 +637,15 @@ const updateIssueRouteSchema = stripCreateOnlyIssueAttribution(updateIssueObject
   // INV-LADDER-1); opting in here — and only here — sanctions the rewrite and
   // re-seats both halves of the pointer from the written policy.
   rearmExecutionPolicy: z.boolean().optional(),
+  // SUP-24233 (captain decision, option B): the board-only override of the
+  // delivered-head proof a `done` on recorded approvals needs. The written
+  // reason is recorded on the card's activity log with the refusal it waived.
+  // It names the one card and the one head (null when none is proven) it is for.
+  durableApprovalCloseOverride: z.object({
+    reason: z.string().trim().min(10).max(2000),
+    issueId: z.string().uuid(),
+    headSha: z.string().regex(/^[0-9a-f]{40}$/).nullable(),
+  }).strict().optional(),
   // Request-level compare-and-set token, not an issue column. Stripped before
   // the column update. Absent leaves the write unconditional.
   expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
@@ -645,14 +692,15 @@ const refreshExternalObjectsSchema = z
 const inboxArchiveBodySchema = z
   .object({
     userId: z.string().trim().min(1).optional(),
-  })
-  .strict()
-  .default({});
-const externalObjectSummariesSchema = z
-  .object({
-    issueIds: z.array(z.string().guid()).max(1000),
-  })
-  .strict();
+}).strict().default({});
+const externalObjectSummariesSchema = z.object({
+  issueIds: z.array(z.string().uuid()).max(1000),
+}).strict();
+const revokeIssueAccessGrantSchema = z.object({}).strict().default({});
+const createIssueAccessGrantSchema = z.object({
+  subjectType: z.enum(["user", "agent"]),
+  subjectId: z.string().trim().min(1),
+}).strict();
 
 const promoteLowTrustOutputSchema = z.object({
   sourceArtifactKind: z.enum(["comment", "document", "work_product", "issue"]),
@@ -758,10 +806,12 @@ type CompanySearchService = {
   extract(
     companyId: string,
     query: CompanySearchExtractQuery,
+    options?: { issueReadCondition?: SQL<boolean> },
   ): Promise<CompanySearchExtractResponse>;
   search(
     companyId: string,
     query: CompanySearchQuery,
+    options?: { issueReadCondition?: SQL<boolean>; projectReadCondition?: SQL<boolean> },
   ): Promise<CompanySearchResponse>;
 };
 type ActivityIssueRelationSummary = {
@@ -2862,57 +2912,6 @@ function summarizeIssueReferenceActivityDetails(
   };
 }
 
-function monitorPoliciesEqual(
-  left: NormalizedExecutionPolicy | null,
-  right: NormalizedExecutionPolicy | null,
-) {
-  return (
-    JSON.stringify(left?.monitor ?? null) ===
-    JSON.stringify(right?.monitor ?? null)
-  );
-}
-
-function applyActorMonitorScheduledBy(
-  policy: NormalizedExecutionPolicy | null,
-  actorType: "agent" | "user",
-) {
-  return setIssueExecutionPolicyMonitorScheduledBy(
-    policy,
-    actorType === "user" ? "board" : "assignee",
-  );
-}
-
-async function assertCanManageIssueMonitor(
-  accessSvc: ReturnType<typeof accessService>,
-  req: Request,
-  companyId: string,
-  assigneeAgentId: string | null,
-  monitorChanged: boolean,
-) {
-  if (!monitorChanged) return;
-  if (req.actor.type === "board") return;
-  const runtimeDecision = await accessSvc.decide({
-    actor: req.actor,
-    action: "runtime:manage",
-    resource: { type: "company", companyId },
-  });
-  if (!runtimeDecision.allowed) {
-    throw forbidden(
-      runtimeDecision.explanation,
-      authorizationDeniedDetails(runtimeDecision),
-    );
-  }
-  if (
-    req.actor.type === "agent" &&
-    req.actor.agentId &&
-    req.actor.agentId === assigneeAgentId
-  )
-    return;
-  throw forbidden(
-    "Only the assignee agent or a board user can manage issue monitors",
-  );
-}
-
 /**
  * SUP-16525 §4: gate the one sanctioned path that may rewind a live execution
  * pointer. INV-LADDER-1 fails closed on every implicit prefix mutation; this is
@@ -2939,55 +2938,6 @@ async function assertCanReArmExecutionPolicy(
   }
   if (req.actor.type === "agent" && req.actor.agentId && req.actor.agentId === assigneeAgentId) return;
   throw forbidden("Only the assignee agent or a board user can re-arm an issue's execution-policy stage pointer");
-}
-
-function summarizeIssueMonitor(
-  issue: {
-    monitorNextCheckAt?: Date | null;
-    monitorLastTriggeredAt?: Date | null;
-    monitorAttemptCount?: number | null;
-    monitorNotes?: string | null;
-    monitorScheduledBy?: string | null;
-    executionState?: unknown;
-  },
-  policy: NormalizedExecutionPolicy | null,
-) {
-  const state = parseIssueExecutionState(issue.executionState);
-  return {
-    nextCheckAt:
-      issue.monitorNextCheckAt?.toISOString() ??
-      policy?.monitor?.nextCheckAt ??
-      null,
-    lastTriggeredAt:
-      issue.monitorLastTriggeredAt?.toISOString() ??
-      state?.monitor?.lastTriggeredAt ??
-      null,
-    attemptCount:
-      issue.monitorAttemptCount ?? state?.monitor?.attemptCount ?? 0,
-    notes:
-      policy?.monitor?.notes ??
-      issue.monitorNotes ??
-      state?.monitor?.notes ??
-      null,
-    scheduledBy:
-      issue.monitorScheduledBy ??
-      policy?.monitor?.scheduledBy ??
-      state?.monitor?.scheduledBy ??
-      null,
-    kind: policy?.monitor?.kind ?? state?.monitor?.kind ?? null,
-    serviceName:
-      policy?.monitor?.serviceName ?? state?.monitor?.serviceName ?? null,
-    externalRef: redactIssueMonitorExternalRef(
-      policy?.monitor?.externalRef ?? state?.monitor?.externalRef ?? null,
-    ),
-    timeoutAt: policy?.monitor?.timeoutAt ?? state?.monitor?.timeoutAt ?? null,
-    maxAttempts:
-      policy?.monitor?.maxAttempts ?? state?.monitor?.maxAttempts ?? null,
-    recoveryPolicy:
-      policy?.monitor?.recoveryPolicy ?? state?.monitor?.recoveryPolicy ?? null,
-    status: state?.monitor?.status ?? (policy?.monitor ? "scheduled" : null),
-    clearReason: state?.monitor?.clearReason ?? null,
-  };
 }
 
 function activityExecutionParticipantKey(
@@ -4036,6 +3986,8 @@ function toCompactIssue(issue: any): CompactIssue {
     projectWorkspaceId: issue.projectWorkspaceId,
     goalId: issue.goalId,
     parentId: issue.parentId,
+    visibility: issue.visibility,
+    privacyRootIssueId: issue.privacyRootIssueId,
     title: issue.title,
     description: issue.description,
     status: issue.status,
@@ -5147,10 +5099,16 @@ export function issueRoutes(
         };
         return;
       }
-      const disposition = finalDeliveryRefusalDisposition(verdict.reason, verdict.landingProofRefusal?.code);
-      const remedy = `Delivery owner ${deliveryOwnerIssueId}: ${verdict.remedy ?? "provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again."} ${verdict.reason}${disposition.text}`;
+      // A merged-first refusal for lack of a recorded reviewed head keeps the
+      // resolver's no-pr class (the admissions above), but a merged PR IS linked:
+      // the 409 names the gate that refused, not a missing PR.
+      const reason = verdict.reason.startsWith("no-pr:") && verdict.landingProofRefusal?.code === "merged_first_reviewed_head_unrecorded"
+        ? `merged_first_reviewed_head_unrecorded: ${verdict.landingProofRefusal.reason}`
+        : verdict.reason;
+      const disposition = finalDeliveryRefusalDisposition(reason, verdict.landingProofRefusal?.code);
+      const remedy = `Delivery owner ${deliveryOwnerIssueId}: ${verdict.remedy ?? "provide one OPEN, non-draft owned PR and a readable reviewed head, then submit the final verdict again."} ${reason}${disposition.text}`;
       throw conflict("Final repository delivery preflight refused; stage remains pending", {
-        code: "approval_final_delivery_preflight", reason: verdict.reason, deliveryOwnerIssueId, remedy,
+        code: "approval_final_delivery_preflight", reason, deliveryOwnerIssueId, remedy,
         deterministic: disposition.deterministic,
         ...(verdict.landingProofRefusal ? { landingProofRefusal: verdict.landingProofRefusal } : {}),
       });
@@ -5770,6 +5728,10 @@ export function issueRoutes(
         noRepositoryLanding?: boolean;
         zeroDeltaMeasurement?: ZeroDeltaCloseMeasurement;
         finalizeLandingDebt: (tx: Db, locked: IssueRowForLandingDebt) => Promise<void>;
+        // SUP-25193: the verified merged PR head of the board-attached proof a
+        // pending final review approval closes on. The door stamps it on that
+        // approval's decision row; the close re-checks it under the issue lock.
+        approvalStampHeadSha?: string;
         recordGuardSkipDisposition?: () => void;
         // SUP-23925: the tier1/tier2 close rows are returned, not written. The
         // door that lands the terminal write persists them on the SAME
@@ -5868,6 +5830,19 @@ export function issueRoutes(
     // whose request can change it. The guard's record-only skip then applies
     // only when this is record_only too.
     storedDeliveryRequirement?: IssueDeliveryRequirement | null;
+    // SUP-24788: a door that can still refuse after the guard allowed (the
+    // close-on-accept lock re-check) defers the board path's "transition
+    // allowed" rows; the guard returns them as recordGuardSkipDisposition for
+    // the caller to write once the close commits.
+    deferAllowedDisposition?: boolean;
+    // SUP-25193: set only by a door whose close is the independent agent
+    // reviewer's approval of the final pending review stage of a record_only card
+    // (isPendingFinalAgentReviewApproval). That close, like a board close, may
+    // present the board-attached merged-PR landing proof, re-verified here and
+    // again under the issue lock. The door then stamps the approval decision with
+    // the proof's verified merged PR head (approvalStampHeadSha). The reviewer
+    // cannot attach a proof itself.
+    pendingFinalAgentReviewApproval?: boolean;
   }): Promise<DoneTransitionGuardOutcome> {
     const {
       issue,
@@ -5879,6 +5854,7 @@ export function issueRoutes(
       caller,
       persistRefusalComment = true,
       storedDeliveryRequirement,
+      deferAllowedDisposition = false,
     } = input;
 
     // Fresh-create IDs cannot carry pre-existing debt.
@@ -5890,13 +5866,21 @@ export function issueRoutes(
       decisionCarried,
       storedDeliveryRequirement,
       debt.owed,
-      // SUP-25193: a board-attached landing proof counts only on a board close.
-      { acceptBoardLandingProof: boardActor },
+      // SUP-25193: a board-attached landing proof counts only on a board close,
+      // or on the independent reviewer's final approval of a card waiting on it.
+      { acceptBoardLandingProof: boardActor || input.pendingFinalAgentReviewApproval === true },
     );
     // `locked` is the row the terminal write just returned: that UPDATE holds the
     // issue row lock until commit, so the debt rows read here are serialized.
     const finalizeLandingDebt = (tx: Db, locked: IssueRowForLandingDebt) =>
       debt.finalize(tx, locked, guardResult);
+    const landing = {
+      finalizeLandingDebt,
+      approvalStampHeadSha: input.pendingFinalAgentReviewApproval === true && !boardActor &&
+        guardResult.landingProof?.source === BOARD_LANDING_PROOF_SOURCE
+        ? guardResult.landingProof.prHeadSha
+        : undefined,
+    };
     const overrideAccepted =
       !!override && guardResult.allowed && guardResult.reason === `Override accepted: ${override.disposition}`;
     // SUP-24298: `issue.done_transition_guard_skipped` is the guard's "transition
@@ -6028,13 +6012,19 @@ export function issueRoutes(
       // SUP-13939: board closes are exempt from the tier-evidence requirement, but the
       // bypass itself is recorded so board closes stay countable in the ghost-PASS
       // census (an unexplained "skip" would look exactly like the old silent gap).
-      recordGuardSkipDisposition();
-      void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
-        reason: "Board actor bypassed the done-tier close-evidence requirement",
-        skipReason: "board_actor_bypass",
-        decisionCarried,
-      });
-      return { ok: true, overrideAccepted, closeRowAudits: [], finalizeLandingDebt };
+      const recordBoardBypass = () => {
+        recordGuardSkipDisposition();
+        void writeAuditLog(db, issue, "issue.done_tier_declaration_skipped", {
+          reason: "Board actor bypassed the done-tier close-evidence requirement",
+          skipReason: "board_actor_bypass",
+          decisionCarried,
+        });
+      };
+      if (deferAllowedDisposition) {
+        return { ok: true, overrideAccepted, recordGuardSkipDisposition: recordBoardBypass, closeRowAudits: [], ...landing };
+      }
+      recordBoardBypass();
+      return { ok: true, overrideAccepted, closeRowAudits: [], ...landing };
     }
 
     const tierResult = await evaluateDoneTierDeclaration(
@@ -6249,15 +6239,134 @@ export function issueRoutes(
     // A no-repository close is still re-probed inside the write transaction, so
     // its skip row is handed to the caller to write once that close commits.
     if (tierResult.landing === "noRepositoryLanding") {
-      return { ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition, closeRowAudits, finalizeLandingDebt };
+      return { ok: true, overrideAccepted, noRepositoryLanding: true, recordGuardSkipDisposition, closeRowAudits, ...landing };
     }
     // A zero-delta close is likewise re-checked inside the write transaction,
     // so its measurement, close rows and skip row are handed to the caller the same way.
     if (tierResult.zeroDeltaMeasurement) {
-      return { ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, finalizeLandingDebt };
+      return { ok: true, overrideAccepted, zeroDeltaMeasurement: tierResult.zeroDeltaMeasurement, recordGuardSkipDisposition, closeRowAudits, ...landing };
     }
     recordGuardSkipDisposition();
-    return { ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, finalizeLandingDebt };
+    return { ok: true, overrideAccepted, noRepositoryLanding: false, closeRowAudits, ...landing };
+  }
+
+  // SUP-24788: the done-transition preflight for a close-on-accept confirmation
+  // and its allowlisted reconciliation. It runs the normal guard before any
+  // write, as the accepting human, with the refusal returned to the caller
+  // instead of posted to the thread so a refusal leaves the issue and the
+  // interaction unchanged. The guard's "transition allowed" rows come back as
+  // recordGuardSkipDisposition: the caller writes them only after the close
+  // commits, so a later refusal under the lock leaves no allowed-row behind.
+  async function preflightCloseOnAcceptDoneTransition(
+    issue: Parameters<typeof evaluateDoneTransitionGuards>[0]["issue"] & {
+      executionPolicy?: Record<string, unknown> | null;
+      executionState?: Record<string, unknown> | null;
+      deliveryRequirement: IssueDeliveryRequirement;
+      status: string;
+    },
+    userId: string,
+    boardActor: boolean,
+  ): Promise<DoneTransitionGuardOutcome> {
+    const projected = applyIssueExecutionPolicyTransition({
+      issue,
+      policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
+      requestedStatus: "done",
+      requestedAssigneePatch: {},
+      actor: { agentId: null, userId },
+      commentBody: CLOSE_ON_ACCEPT_DECISION_BODY,
+    });
+    return evaluateDoneTransitionGuards({
+      issue,
+      override: null,
+      commentBody: CLOSE_ON_ACCEPT_DECISION_BODY,
+      runId: null,
+      decisionCarried: !!projected.decision,
+      boardActor,
+      caller: { agentId: null, userId },
+      persistRefusalComment: false,
+      closingAgentId: null,
+      storedDeliveryRequirement: issue.deliveryRequirement,
+      deferAllowedDisposition: true,
+    });
+  }
+
+  // SUP-24788: a close-on-accept is a close, so it runs the post-commit effects
+  // PATCH done runs when an issue becomes terminal: reusable sandbox leases are
+  // destroyed, dependents blocked on the issue and a parent waiting on its
+  // children get the same wakes. Pending interactions are not expired here.
+  // It never runs the merge-arming hook: a publication accept is not a head
+  // approval, even when it records the final review stage decision.
+  // Post-commit and non-fatal, like the recovery-action close path.
+  async function runCloseOnAcceptTerminalEffects(
+    closeOnAccept: CloseOnAcceptResult | undefined,
+    actor: ReturnType<typeof getActorInfo>,
+  ) {
+    if (!closeOnAccept || closeOnAccept.issue.status !== "done") return;
+    const issue = closeOnAccept.issue;
+    await destroyReusableSandboxLeasesForTerminalIssue(issue);
+    try {
+      const dependents = await svc.listWakeableBlockedDependents(issue.id);
+      for (const dependent of dependents) {
+        const wakeup = await prepareIssueBlockersResolvedWakeup({
+          companyId: issue.companyId,
+          dependentIssueId: dependent.id,
+          resolvedBlockerIssueId: issue.id,
+          blockerIssueIds: dependent.blockerIssueIds,
+          blockedTransitionAt: dependent.blockedTransitionAt,
+          source: "issue.blockers_resolved",
+          mutation: "blocker_done",
+          actor,
+          dedupeContext: "close-on-accept wake",
+        });
+        if (!wakeup) continue;
+        const wakeRun = await heartbeat.wakeup(dependent.assigneeAgentId, wakeup);
+        await logIssueBlockersResolvedWakeEmitted({
+          companyId: issue.companyId,
+          emittedBy: "issue_close_on_accept",
+          agentId: dependent.assigneeAgentId,
+          actor,
+          wakeup,
+          wakeupRunId: wakeRun?.id ?? null,
+          fallbackDependentIssueId: dependent.id,
+          defaultSource: "issue.close_on_accept",
+        }).catch((err) =>
+          logger.warn({ err, issueId: dependent.id }, "failed to audit dependency wake after close-on-accept"),
+        );
+      }
+      if (issue.parentId) {
+        const parent = await svc.getWakeableParentAfterChildCompletion(issue.parentId);
+        if (parent) {
+          await heartbeat.wakeup(parent.assigneeAgentId, {
+            source: "automation",
+            triggerDetail: "system",
+            reason: "issue_children_completed",
+            payload: {
+              issueId: parent.id,
+              completedChildIssueId: issue.id,
+              childIssueIds: parent.childIssueIds,
+              childIssueSummaries: parent.childIssueSummaries,
+              onboardingCompletion: parent.onboardingCompletion,
+              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            },
+            requestedByActorType: actor.actorType,
+            requestedByActorId: actor.actorId,
+            contextSnapshot: {
+              issueId: parent.id,
+              taskId: parent.id,
+              wakeReason: "issue_children_completed",
+              source: "issue.children_completed",
+              completedChildIssueId: issue.id,
+              childIssueIds: parent.childIssueIds,
+              childIssueSummaries: parent.childIssueSummaries,
+              onboardingCompletion: parent.onboardingCompletion,
+              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            },
+          });
+        }
+      }
+    } catch (err) {
+      logger.warn({ err, issueId: issue.id }, "failed to wake dependents after close-on-accept");
+    }
   }
 
   // Every route that can resolve a blocker routes its dependent wake through these
@@ -6499,10 +6608,13 @@ export function issueRoutes(
   // and the done-transition guard already counts them (SUP-14912). The engine's
   // workflow start runs before the guard, so a `done` door passes it the stage
   // ids whose durable approval still holds under the current policy
-  // (`listCurrentPolicyApprovedStageIds`, release-assurance B1/B2). Only a `done`
+  // (`listCurrentPolicyApprovedStageIds`, release-assurance B1/B2), with the
+  // decision rows they were read from, so the door can bind them to the head it
+  // closes (`bindRecordedApprovalClose`, SUP-24233). Only a `done`
   // request with no active stage starts the workflow; a pending or completed
   // state never reads the set, so it pays no query.
-  const loadDurablyApprovedStageIdsForDone = async (
+  type DurableApprovalsForDone = { stageIds: string[]; decisions: HeadBoundDecisionRow[] };
+  const loadDurableApprovalsForDone = async (
     executor: Db,
     input: {
       issue: DurableApprovalIssue & { id: string; companyId: string };
@@ -6511,7 +6623,7 @@ export function issueRoutes(
       /** The actor requesting the `done`; its own approvals never count. */
       closer: { agentId: string | null; userId: string | null };
     },
-  ): Promise<string[] | undefined> => {
+  ): Promise<DurableApprovalsForDone | undefined> => {
     if (input.requestedStatus !== "done" || !input.policy || input.policy.stages.length === 0) {
       return undefined;
     }
@@ -6526,6 +6638,7 @@ export function issueRoutes(
         actorAgentId: issueExecutionDecisions.actorAgentId,
         actorUserId: issueExecutionDecisions.actorUserId,
         createdAt: issueExecutionDecisions.createdAt,
+        deliveredHeadSha: issueExecutionDecisions.deliveredHeadSha,
       })
       .from(issueExecutionDecisions)
       .where(
@@ -6574,7 +6687,7 @@ export function issueRoutes(
         );
       }
     }
-    return listCurrentPolicyApprovedStageIds({
+    const stageIds = listCurrentPolicyApprovedStageIds({
       issue: input.issue,
       policy: input.policy,
       decisions,
@@ -6585,6 +6698,203 @@ export function issueRoutes(
           ? { type: "user", userId: input.closer.userId, agentId: null }
           : null,
     });
+    return { stageIds, decisions };
+  };
+  /** SUP-24054: whether durable approvals hold for every policy stage, so the `done` closes on them. */
+  const durableApprovalsCoverPolicy = (
+    approvals: DurableApprovalsForDone | undefined,
+    policy: NormalizedExecutionPolicy | null,
+  ): approvals is DurableApprovalsForDone =>
+    Boolean(approvals && policy && policy.stages.length > 0 && policy.stages.every((stage) => approvals.stageIds.includes(stage.id)));
+  const loadCloseDecisionRows = (executor: Db, issue: { id: string; companyId: string }) =>
+    executor
+      .select({
+        id: issueExecutionDecisions.id,
+        stageId: issueExecutionDecisions.stageId,
+        outcome: issueExecutionDecisions.outcome,
+        createdAt: issueExecutionDecisions.createdAt,
+        deliveredHeadSha: issueExecutionDecisions.deliveredHeadSha,
+      })
+      .from(issueExecutionDecisions)
+      .where(and(
+        eq(issueExecutionDecisions.companyId, issue.companyId),
+        eq(issueExecutionDecisions.issueId, issue.id),
+      ));
+  type DeliveryHeadIssue = {
+    id: string;
+    companyId: string;
+    projectId: string | null;
+    projectWorkspaceId: string | null;
+    executionWorkspaceId: string | null;
+  };
+  /**
+   * A `done` that rests on approvals already recorded, and the stages it rests
+   * on. A close that records a decision of its own (a final-stage approval)
+   * names that stage in `decidedStageId`: its approval is the new decision, so
+   * the close rests only on the recorded approvals of the other stages.
+   */
+  type RecordedApprovalClose = {
+    policy: NormalizedExecutionPolicy | null;
+    /** The execution states the close reads its completed and skipped stages from. */
+    states: ReadonlyArray<unknown>;
+    skippedStageIds: readonly string[];
+    /** Every policy stage holds a durable approval, so the close rests on all of them. */
+    coversPolicy: boolean;
+    decidedStageId?: string | null;
+  };
+  /** The board's written override of the head proof, bound to one card and the one head it was refused on. */
+  type DurableApprovalCloseOverride = { reason: string; headSha: string | null };
+  /**
+   * How a `done` on recorded approvals was admitted on a card with review
+   * history: on a proven delivered head, or by the board's written override
+   * of that proof (with the head and the refusal it waived).
+   */
+  type RecordedApprovalCloseBinding =
+    | { proof: CardClosingHead }
+    | { override: DurableApprovalCloseOverride & { refusal: Record<string, unknown> } };
+  const recordedCloseStageIds = (close: RecordedApprovalClose, decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>) =>
+    (close.coversPolicy
+      ? (close.policy?.stages ?? []).map((stage) => stage.id)
+      : reliedApprovalStageIds({
+          policy: close.policy,
+          states: close.states as Parameters<typeof reliedApprovalStageIds>[0]["states"],
+          decisions,
+          skippedStageIds: close.skippedStageIds,
+        })
+    ).filter((stageId) => stageId !== close.decidedStageId);
+  /**
+   * Whether the close must prove its head: the card has a decision row and
+   * records a delivery (`cardRecordsDelivery`: a delivery branch, a recorded
+   * delivery identity in `executionState.delivery`, a pull request or a
+   * delivery receipt). A `done` that records no decision of its own needs the
+   * proof even when it rests on no approved stage; only a final-stage approval
+   * that rests on no other stage's recorded approval is exempt. A review
+   * ladder with no delivery record of any kind closes as before.
+   */
+  const closeNeedsHeadProof = async (
+    executor: Db,
+    issue: DeliveryHeadIssue,
+    close: RecordedApprovalClose,
+    decisions: ReadonlyArray<HeadBoundDecisionRow & { outcome: string }>,
+  ) => {
+    if (decisions.length === 0) return false;
+    if (close.decidedStageId && recordedCloseStageIds(close, decisions).length === 0) return false;
+    return cardRecordsDelivery(executor, issue);
+  };
+  /**
+   * SUP-24233 (release assurance B1; captain decision, option B: refuse unless
+   * proven). A `done` that rests on approvals already recorded: a close on
+   * durable approvals after a reopen, a board close of a pending or completed
+   * ladder (including the stalled-review fallback approve), the assignee's
+   * close of a completed one, or a final-stage approval that completes the
+   * ladder on other stages' recorded approvals. On a card with review history
+   * that records a delivery (`closeNeedsHeadProof`) it is admitted only when
+   * the delivered head is proven from what the card records
+   * (`readCardClosingHead`: the live head
+   * of its recorded delivery branch, else, when it records none or the branch
+   * is gone, the one head its merged delivery records in the database) and the
+   * latest decision row of every stage the close rests on records exactly that
+   * full 40-hex head. Anything unknown refuses with 409:
+   * `durable_approval_head_unproven` (no recorded delivery branch and no
+   * recorded merge head, a branch head that cannot be read, or two different
+   * recorded merge heads)
+   * or `durable_approval_head_mismatch` (an approval on another, abbreviated or
+   * no head). Only a board `override` admits such a close, and only for the
+   * head the close was refused on (null when no head is proven); the door
+   * records it. A close that needs no proof (`closeNeedsHeadProof`) returns
+   * undefined and closes as before. `known` is a binding this request already
+   * made. The door re-checks the binding under the issue row lock
+   * (`assertRecordedApprovalCloseStillBound`).
+   */
+  const bindRecordedApprovalClose = async (
+    issue: DeliveryHeadIssue,
+    close: RecordedApprovalClose,
+    override: DurableApprovalCloseOverride | null,
+    known?: RecordedApprovalCloseBinding,
+  ): Promise<RecordedApprovalCloseBinding | undefined> => {
+    if (known && "override" in known) return known;
+    const decisions = await loadCloseDecisionRows(db, issue);
+    if (!(await closeNeedsHeadProof(db, issue, close, decisions))) return undefined;
+    const head = known?.proof ?? await readCardClosingHead(db, issue);
+    let refusal: { message: string; details: Record<string, unknown> };
+    if (!head.ok) {
+      refusal = {
+        message: head.reason === "no_recorded_delivery_branch"
+          ? "The card has review history but records no delivery branch and no merged delivery head, so no delivered head is proven for the approvals to cover; the card was not closed. Restore the delivery branch, or have a board user close it with durableApprovalCloseOverride and a written reason."
+          : head.reason === "recorded_merge_heads_conflict"
+            ? "The card's merged delivery records more than one head, so no delivered head is proven for the approvals to cover; the card was not closed. Have a board user close it with durableApprovalCloseOverride and a written reason."
+            : "The head of the card's delivery branch cannot be read, so no delivered head is proven for the approvals to cover (only a deleted branch is replaced by the one merged delivery head the card records); the card was not closed. Retry, or have a board user close it with durableApprovalCloseOverride and a written reason.",
+        details: { code: "durable_approval_head_unproven", reason: head.reason },
+      };
+    } else {
+      const unboundStages = durableApprovalHeadMismatches(decisions, recordedCloseStageIds(close, decisions), head.headSha);
+      if (unboundStages.length === 0) return { proof: head };
+      refusal = {
+        message: "The stage approvals were not all made on the head this done closes; the card was not closed. Request a review of the current head (status in_review) before closing.",
+        details: { code: "durable_approval_head_mismatch", closingHeadSha: head.headSha, unboundStages },
+      };
+    }
+    if (override === null) throw conflict(refusal.message, refusal.details);
+    const closingHeadSha = head.ok ? head.headSha : null;
+    if (override.headSha !== closingHeadSha) {
+      throw conflict(
+        "The override names another head than the one this close was refused on; the card was not closed. Send the override with the refused head (headSha null when no head is proven).",
+        { code: "durable_approval_close_override_head_mismatch", overrideHeadSha: override.headSha, closingHeadSha, refusal: refusal.details },
+      );
+    }
+    return { override: { ...override, refusal: refusal.details } };
+  };
+  /**
+   * Under the issue row lock: what admitted the close must still hold. A close
+   * that needed no proof must still need none. A proof must still be the live
+   * head of the same recorded delivery branch (read again here, so a push
+   * between the first read and the locked write refuses the close), and every
+   * approval the close rests on must still name it. Otherwise the close is
+   * refused with 409 `durable_approval_close_conflict`. A board override is
+   * single use: its reason must not be on any earlier
+   * `issue.durable_approval_close_override` row of the company (409
+   * `durable_approval_close_override_consumed`; an advisory lock serializes
+   * concurrent uses), and the head it names must still be the card's head.
+   */
+  const assertRecordedApprovalCloseStillBound = async (
+    tx: Db,
+    lockedIssue: DeliveryHeadIssue,
+    close: RecordedApprovalClose,
+    binding: RecordedApprovalCloseBinding | undefined,
+  ): Promise<void> => {
+    const changed = () => conflict(
+      "The card's stage decisions, its recorded delivery branch or that branch's head changed while this close was in flight; the card was not closed. Re-read the issue before closing it.",
+      { code: "durable_approval_close_conflict", issueId: lockedIssue.id },
+    );
+    if (binding && "override" in binding) {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`durable-approval-close-override:${lockedIssue.companyId}`}))`);
+      const [used] = await tx
+        .select({ id: activityLog.id })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.companyId, lockedIssue.companyId),
+          eq(activityLog.action, "issue.durable_approval_close_override"),
+          sql`${activityLog.details} ->> 'reason' = ${binding.override.reason}`,
+        ))
+        .limit(1);
+      if (used) {
+        throw conflict(
+          "This override reason was already used to close a card; an override is single use. Write a new reason for this card.",
+          { code: "durable_approval_close_override_consumed", issueId: lockedIssue.id },
+        );
+      }
+      const live = await readCardClosingHead(tx, lockedIssue);
+      if ((live.ok ? live.headSha : null) !== binding.override.headSha) throw changed();
+      return;
+    }
+    const decisions = await loadCloseDecisionRows(tx, lockedIssue);
+    if (binding === undefined && !(await closeNeedsHeadProof(tx, lockedIssue, close, decisions))) return;
+    if (
+      binding &&
+      isDeepStrictEqual(await readCardClosingHead(tx, lockedIssue), binding.proof) &&
+      durableApprovalHeadMismatches(decisions, recordedCloseStageIds(close, decisions), binding.proof.headSha).length === 0
+    ) return;
+    throw changed();
   };
   const projectsSvc = projectService(db);
   const goalsSvc = goalService(db);
@@ -7356,6 +7666,13 @@ export function issueRoutes(
         .from(agents)
         .where(eq(agents.id, issue.assigneeAgentId));
       if (assignee && DIRECT_NON_INVOKABLE_STATUSES.has(assignee.status)) {
+        return null;
+      }
+      if (
+        input.trigger === "read_projection" &&
+        input.activeRecoveryAction?.kind === "no_live_path_owner_unavailable" &&
+        input.activeRecoveryAction.evidence?.externalPullExemptionLapsed === "active_card"
+      ) {
         return null;
       }
       return `Recovery action became stale because the source issue is ${issue.status} with an agent owner.`;
@@ -8215,6 +8532,87 @@ export function issueRoutes(
     });
   }
 
+  async function canUseIssueBreakGlass(req: Request, issue: { companyId: string }) {
+    if (req.actor.type !== "board" || !req.actor.userId) return false;
+    return db
+      .select({ role: companyMemberships.membershipRole })
+      .from(companyMemberships)
+      .where(and(
+        eq(companyMemberships.companyId, issue.companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, req.actor.userId),
+        eq(companyMemberships.status, "active"),
+        inArray(companyMemberships.membershipRole, ["owner", "admin"]),
+      ))
+      .limit(1)
+      .then((rows) => rows.length > 0);
+  }
+
+  async function recordIssueBreakGlassRead(
+    req: Request,
+    issue: Parameters<typeof decideIssueAccess>[1] & { identifier?: string | null },
+  ) {
+    const actor = getActorInfo(req);
+    const occurredAt = new Date().toISOString();
+    await db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      await issueService(txDb).addComment(
+        issue.id,
+        `A company administrator used audited break-glass access to read this private task at ${occurredAt}.`,
+        {},
+        {
+          authorType: "system",
+          presentation: {
+            kind: "system_notice",
+            tone: "warning",
+            title: "Break-glass access used",
+            detailsDefaultOpen: false,
+            density: "compact",
+          },
+        },
+      );
+      await logActivityInTransaction(txDb, {
+        companyId: issue.companyId,
+        actorType: "user",
+        actorId: actor.actorId,
+        agentId: null,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        boardApiKeyId: actor.boardApiKeyId,
+        action: "issue.break_glass_read",
+        entityType: "issue",
+        entityId: issue.id,
+        issueId: issue.id,
+        details: {
+          issueId: issue.id,
+          occurredAt,
+          acknowledgement: "breakGlass=true",
+        },
+      });
+    });
+  }
+
+  async function assertIssueReadAllowed(
+    req: Request,
+    res: Response,
+    issue: Parameters<typeof decideIssueAccess>[1] & { identifier?: string | null },
+    options: { allowBreakGlass?: boolean } = {},
+  ) {
+    const decision = await decideIssueAccess(req, issue, "issue:read");
+    if (decision.allowed) return true;
+    if (
+      options.allowBreakGlass === true
+      && req.query.breakGlass === "true"
+      && decision.reason === "deny_issue_private"
+      && await canUseIssueBreakGlass(req, issue)
+    ) {
+      await recordIssueBreakGlassRead(req, issue);
+      return true;
+    }
+    res.status(404).json({ error: "Issue not found" });
+    return false;
+  }
+
   /**
    * Map an authorization denial onto the issue-write copy contract (plan §6).
    *
@@ -8300,21 +8698,311 @@ export function issueRoutes(
     return false as const;
   }
 
-  async function assertIssueReadAllowed(
+  async function canActorReadProject(req: Request, project: { id: string; companyId: string }) {
+    return access.decide({
+      actor: req.actor,
+      action: "project:read",
+      resource: { type: "project", companyId: project.companyId, projectId: project.id },
+    }).then((decision) => decision.allowed);
+  }
+
+  async function visibleIssueProject<T extends { id: string; companyId: string }>(
+    req: Request,
+    project: T | null,
+  ): Promise<T | null> {
+    if (!project) return null;
+    return (await canActorReadProject(req, project)) ? project : null;
+  }
+
+  async function assertCanManageIssuePrivacy(
     req: Request,
     res: Response,
-    issue: Parameters<typeof decideIssueAccess>[1],
+    issue: { companyId: string; responsibleUserId: string | null; createdByUserId: string | null; assigneeUserId: string | null },
   ) {
-    const key = `${issue.id}:${issue.companyId}:${issue.projectId ?? ""}:${issue.parentId ?? ""}:${issue.assigneeAgentId ?? ""}:${issue.assigneeUserId ?? ""}:${issue.status}`;
-    const value = memoizeIssueReadDecision(req, key, () =>
-      decideIssueAccess(req, issue, "issue:read"),
-    );
-    const decision = await value;
-    if (decision.allowed) return true;
-    res
-      .status(403)
-      .json({ error: "Issue is outside this actor's authorization boundary" });
+    if (req.actor.type !== "board" || !req.actor.userId) {
+      res.status(403).json({ error: "Only a responsible user, issue owner, or administrator can manage issue privacy" });
     return false;
+    }
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+    const instanceAdmin = req.actor.source !== "cloud_tenant"
+      ? await db
+          .select({ id: instanceUserRoles.id })
+          .from(instanceUserRoles)
+          .where(and(
+            eq(instanceUserRoles.userId, req.actor.userId),
+            eq(instanceUserRoles.role, "instance_admin"),
+          ))
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : null;
+    if (instanceAdmin) return true;
+    if (
+      issue.responsibleUserId === req.actor.userId
+      || issue.createdByUserId === req.actor.userId
+      || issue.assigneeUserId === req.actor.userId
+    ) return true;
+    const membership = await db
+      .select({ role: companyMemberships.membershipRole })
+      .from(companyMemberships)
+      .where(and(
+        eq(companyMemberships.companyId, issue.companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, req.actor.userId),
+        eq(companyMemberships.status, "active"),
+      ))
+      .then((rows) => rows[0] ?? null);
+    if (membership && (membership.role === "owner" || membership.role === "admin")) return true;
+    res.status(403).json({ error: "Only a responsible user, issue owner, or administrator can manage issue privacy" });
+    return false;
+  }
+
+  async function resolveManagedIssueForPrivacy(
+    req: Request,
+    res: Response,
+    issue: Parameters<typeof decideIssueAccess>[1] & {
+      privacyRootIssueId: string | null;
+      responsibleUserId: string | null;
+      createdByUserId: string | null;
+    },
+  ) {
+    if (!(await assertIssueReadAllowed(req, res, issue))) return null;
+    if (!(await assertCanManageIssuePrivacy(req, res, issue))) return null;
+    // Management is scoped to this exact task; an ancestor privacy root is
+    // inheritance provenance, never authority to mutate its grants.
+    return issue;
+  }
+
+  function subjectInitials(displayName: string | null) {
+    if (!displayName) return null;
+    const parts = displayName.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return null;
+    return parts.slice(0, 2).map((part) => part[0]!.toUpperCase()).join("");
+  }
+
+  function issueGrantAgentVisibility(permissions: unknown): "discoverable" | "private" | null {
+    if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) return null;
+    const authorizationPolicy = (permissions as Record<string, unknown>).authorizationPolicy;
+    if (!authorizationPolicy || typeof authorizationPolicy !== "object" || Array.isArray(authorizationPolicy)) return null;
+    const agentVisibility = (authorizationPolicy as Record<string, unknown>).agentVisibility;
+    if (!agentVisibility || typeof agentVisibility !== "object" || Array.isArray(agentVisibility)) return null;
+    const mode = (agentVisibility as Record<string, unknown>).mode;
+    return mode === "private" || mode === "discoverable" ? mode : null;
+  }
+
+  async function ensureActiveIssueAccessGrant(
+    dbOrTx: any,
+    input: {
+      issueId: string;
+      subjectType: "user" | "agent";
+      subjectId: string;
+      source: "explicit" | "assignment";
+      grantedByUserId: string | null;
+      grantedByAgentId: string | null;
+    },
+  ) {
+    // No partial unique constraint is required for rollout compatibility. The
+    // transaction-scoped lock serializes the active-row check for this tuple,
+    // including the first insert where SELECT FOR UPDATE cannot lock a row.
+    const lockKey = `issue-access-grant:${input.issueId}:${input.subjectType}:${input.subjectId}`;
+    await dbOrTx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+    const active = await dbOrTx
+      .select()
+      .from(issueAccessGrants)
+      .where(and(
+        eq(issueAccessGrants.issueId, input.issueId),
+        eq(issueAccessGrants.subjectType, input.subjectType),
+        eq(issueAccessGrants.subjectId, input.subjectId),
+        isNull(issueAccessGrants.revokedAt),
+      ))
+      .orderBy(desc(issueAccessGrants.createdAt), desc(issueAccessGrants.id))
+      .limit(1)
+      .then((rows: Array<typeof issueAccessGrants.$inferSelect>) => rows[0] ?? null);
+    if (active) return { grant: active, created: false as const };
+
+    const grant = await dbOrTx
+      .insert(issueAccessGrants)
+      .values(input)
+      .returning()
+      .then((rows: Array<typeof issueAccessGrants.$inferSelect>) => rows[0]!);
+    return { grant, created: true as const };
+  }
+
+  async function enrichIssueAccessGrants(
+    companyId: string,
+    grants: Array<typeof issueAccessGrants.$inferSelect>,
+  ) {
+    const agentIds = [...new Set(grants.filter((grant) => grant.subjectType === "agent").map((grant) => grant.subjectId))];
+    const userIds = [...new Set(grants.filter((grant) => grant.subjectType === "user").map((grant) => grant.subjectId))];
+    const [agentRows, userRows] = await Promise.all([
+      agentIds.length === 0
+        ? Promise.resolve([])
+        : db.select({
+            id: agents.id,
+            name: agents.name,
+            permissions: agents.permissions,
+          }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))),
+      userIds.length === 0
+        ? Promise.resolve([])
+        : db.select({ id: authUsers.id, name: authUsers.name, image: authUsers.image })
+            .from(authUsers)
+            .where(inArray(authUsers.id, userIds)),
+    ]);
+    const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
+    const usersById = new Map(userRows.map((user) => [user.id, user]));
+
+    return grants.map((grant) => {
+      const agent = grant.subjectType === "agent" ? agentsById.get(grant.subjectId) : null;
+      const user = grant.subjectType === "user" ? usersById.get(grant.subjectId) : null;
+      const subjectDisplayName = agent?.name ?? user?.name ?? null;
+      return {
+        ...grant,
+        subjectDisplayName,
+        subjectAvatarUrl: user?.image ?? null,
+        subjectInitials: subjectInitials(subjectDisplayName),
+        agentVisibility: agent ? issueGrantAgentVisibility(agent.permissions) : null,
+      };
+    });
+  }
+
+  async function assertIssueGrantSubjectExists(
+    companyId: string,
+    subjectType: "user" | "agent",
+    subjectId: string,
+  ) {
+    if (subjectType === "agent") {
+      const agent = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, subjectId)))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (!agent) throw unprocessable("Grant subject must be an agent in the issue company");
+      return;
+    }
+    const member = await db
+      .select({ id: companyMemberships.id })
+      .from(companyMemberships)
+      .where(and(
+        eq(companyMemberships.companyId, companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, subjectId),
+        eq(companyMemberships.status, "active"),
+      ))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!member) throw unprocessable("Grant subject must be an active user in the issue company");
+  }
+
+  type IssueEdgeReference = IssueRelationIssueSummary | IssueLockedStub;
+
+  async function readableIssueEdgeIds(req: Request, companyId: string, ids: string[]) {
+    const uniqueIds = [...new Set(ids)];
+    if (uniqueIds.length === 0) return new Set<string>();
+    const rows = await db
+      .select({
+        id: issueRows.id,
+        companyId: issueRows.companyId,
+        projectId: issueRows.projectId,
+        parentId: issueRows.parentId,
+        assigneeAgentId: issueRows.assigneeAgentId,
+        assigneeUserId: issueRows.assigneeUserId,
+        status: issueRows.status,
+        createdByAgentId: issueRows.createdByAgentId,
+      })
+      .from(issueRows)
+      .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, uniqueIds)));
+    const decisions = await Promise.all(rows.map(async (row) => ({
+      id: row.id,
+      allowed: (await decideIssueAccess(req, row, "issue:read")).allowed,
+    })));
+    return new Set(decisions.filter((decision) => decision.allowed).map((decision) => decision.id));
+  }
+
+  function lockedIssueStub(issue: Pick<IssueRelationIssueSummary, "id" | "identifier">): IssueLockedStub {
+    return { id: issue.id, identifier: issue.identifier, locked: true };
+  }
+
+  async function redactIssueRelationEdges(
+    req: Request,
+    companyId: string,
+    relations: { blockedBy: IssueRelationIssueSummary[]; blocks: IssueRelationIssueSummary[] },
+  ): Promise<{ blockedBy: IssueEdgeReference[]; blocks: IssueEdgeReference[] }> {
+    const all = [...relations.blockedBy, ...relations.blocks];
+    const edgeIds = new Set<string>();
+    const pending = [...all];
+    while (pending.length > 0) {
+      const issue = pending.pop()!;
+      if (edgeIds.has(issue.id)) continue;
+      edgeIds.add(issue.id);
+      pending.push(...(issue.terminalBlockers ?? []));
+    }
+    const readableIds = await readableIssueEdgeIds(req, companyId, [...edgeIds]);
+    const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
+      if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
+      const { terminalBlockers, ...visibleFields } = issue;
+      if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
+      const nextAncestors = new Set(ancestors).add(issue.id);
+      return {
+        ...visibleFields,
+        ...(terminalBlockers
+          ? { terminalBlockers: terminalBlockers.map((child) => redact(child, nextAncestors)) as IssueRelationIssueSummary[] }
+          : {}),
+      };
+    };
+    return {
+      blockedBy: relations.blockedBy.map((issue) => redact(issue)),
+      blocks: relations.blocks.map((issue) => redact(issue)),
+    };
+  }
+
+  async function redactIssueReferenceEdges<T extends {
+    outbound: Array<{ issue: IssueRelationIssueSummary }>;
+    inbound: Array<{ issue: IssueRelationIssueSummary }>;
+  }>(req: Request, companyId: string, summary: T) {
+    const items = [...summary.outbound, ...summary.inbound];
+    const readableIds = await readableIssueEdgeIds(req, companyId, items.map((item) => item.issue.id));
+    const redactItems = <I extends { issue: IssueRelationIssueSummary }>(rows: I[]) => rows.map((item) => ({
+      ...item,
+      issue: readableIds.has(item.issue.id) ? item.issue : lockedIssueStub(item.issue),
+    }));
+    return {
+      outbound: redactItems(summary.outbound),
+      inbound: redactItems(summary.inbound),
+    };
+  }
+
+  async function redactIssueRelationEdgesOnRows<T extends {
+    id: string;
+    blockedBy?: IssueRelationIssueSummary[];
+    blocks?: IssueRelationIssueSummary[];
+  }>(req: Request, companyId: string, rows: T[]): Promise<T[]> {
+    const related = rows.flatMap((row) => [...(row.blockedBy ?? []), ...(row.blocks ?? [])]);
+    const edgeIds = new Set<string>();
+    const pending = [...related];
+    while (pending.length > 0) {
+      const issue = pending.pop()!;
+      if (edgeIds.has(issue.id)) continue;
+      edgeIds.add(issue.id);
+      pending.push(...(issue.terminalBlockers ?? []));
+    }
+    const readableIds = await readableIssueEdgeIds(req, companyId, [...edgeIds]);
+    const redact = (issue: IssueRelationIssueSummary, ancestors = new Set<string>()): IssueEdgeReference => {
+      if (!readableIds.has(issue.id)) return lockedIssueStub(issue);
+      const { terminalBlockers, ...visibleFields } = issue;
+      if (ancestors.has(issue.id)) return visibleFields as IssueRelationIssueSummary;
+      const nextAncestors = new Set(ancestors).add(issue.id);
+      return {
+        ...visibleFields,
+        ...(terminalBlockers
+          ? { terminalBlockers: terminalBlockers.map((child) => redact(child, nextAncestors)) as IssueRelationIssueSummary[] }
+          : {}),
+      };
+    };
+    return rows.map((row) => ({
+      ...row,
+      ...(row.blockedBy ? { blockedBy: row.blockedBy.map((issue) => redact(issue)) } : {}),
+      ...(row.blocks ? { blocks: row.blocks.map((issue) => redact(issue)) } : {}),
+    })) as T[];
   }
 
   // Upstream threads `allowVisibleIssueWrite: true` through each channel that
@@ -8362,6 +9050,7 @@ export function issueRoutes(
       identifier?: string | null;
     },
   ) {
+    if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
     const actorAgentId = req.actor.agentId;
     if (!actorAgentId) {
@@ -8604,6 +9293,7 @@ export function issueRoutes(
       noCheckoutAdoption?: boolean;
     } = {},
   ) {
+    if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
     const actorAgentId = req.actor.agentId;
     if (!actorAgentId) {
@@ -11361,6 +12051,8 @@ export function issueRoutes(
       goals: project.goals,
       name: project.name,
       description: project.description,
+      visibility: project.visibility,
+      personalOwnerUserId: project.personalOwnerUserId,
       status: project.status,
       leadAgentId: project.leadAgentId,
       targetDate: project.targetDate,
@@ -11531,10 +12223,9 @@ export function issueRoutes(
       });
       return;
     }
-    const result = await getSearchService().extract(
-      companyId,
-      parsedQuery.data,
-    );
+    const result = await getSearchService().extract(companyId, parsedQuery.data, {
+      issueReadCondition: await issueReadSqlCondition(db, req.actor),
+    });
     res.json(result);
   });
 
@@ -11582,7 +12273,10 @@ export function issueRoutes(
       });
       return;
     }
-    const result = await getSearchService().search(companyId, query);
+    const result = await getSearchService().search(companyId, query, {
+      issueReadCondition: await issueReadSqlCondition(db, req.actor),
+      projectReadCondition: await projectReadSqlCondition(db, req.actor),
+    });
     res.json(result);
   });
 
@@ -12005,6 +12699,7 @@ export function issueRoutes(
     const offset = parsedOffset ?? 0;
 
     const listFilters: IssueFilters = {
+      readCondition: await issueReadSqlCondition(db, req.actor),
       attention: attention === "blocked" ? "blocked" : undefined,
       status: req.query.status as string | string[] | undefined,
       assigneeAgentId,
@@ -12060,11 +12755,15 @@ export function issueRoutes(
       completedAfter: rawCompletedAfter,
       completedBefore: rawCompletedBefore,
     };
+    // readCondition is a Drizzle SQL object with cyclic internal references;
+    // actor identity already scopes the coordinator key, so only serializable
+    // request filters belong in its normalized query.
+    const { readCondition: _readCondition, ...requestKeyFilters } = listFilters;
     const requestKey = issueListRequestKey({
       req,
       companyId,
       normalizedQuery: {
-        ...listFilters,
+        ...requestKeyFilters,
         view: compactView ? "compact" : undefined,
       },
     });
@@ -12078,9 +12777,10 @@ export function issueRoutes(
         const rawResult: Array<
           (Awaited<ReturnType<typeof svc.list>>)[number]
         > = await svc.list(companyId, listFilters);
-        const result = (await actorCanReadCompanyScope(req, companyId))
+        const visibleRows = await actorCanReadCompanyScope(req, companyId)
           ? rawResult
           : await filterIssuesForActor(req, rawResult);
+        const result = await redactIssueRelationEdgesOnRows(req, companyId, visibleRows);
         const issueIds = result.map((issue) => issue.id);
         if (compactView) {
           const [handoffStates, recoveryActionByIssue] = await Promise.all([
@@ -12264,6 +12964,7 @@ export function issueRoutes(
     }
 
     const blockedCountFilters = {
+      readCondition: await issueReadSqlCondition(db, req.actor),
       attention: "blocked",
       status: req.query.status as string | string[] | undefined,
       assigneeAgentId: req.query.assigneeAgentId as string | undefined,
@@ -12467,7 +13168,48 @@ export function issueRoutes(
     } catch (error) {
       throw badRequest(error instanceof Error ? error.message : "Invalid delivery receipt recovery request");
     }
+    // SUP-24233 (release assurance B1): a receipt authorizes publication on one
+    // head, so it must name the head the approvals were made on. Each decision
+    // row records its delivered head (SUP-25518). The latest row of EVERY
+    // completed stage must name exactly the requested full 40-hex head (the
+    // stage-integrity gate above already refused a skipped stage, a stage not
+    // in the policy and a stage with no row); a row with no head (legacy), an
+    // abbreviated head or another head refuses the receipt. It is checked
+    // before any GitHub read, and again under the issue row lock after those
+    // reads (release assurance round 2), so a stage decision on another head
+    // that commits during the reads refuses the receipt instead of being
+    // outrun by it.
+    const assertReceiptHeadApproved = async (executor: Db, completedStageIds: readonly string[]) => {
+      const unboundStages = durableApprovalHeadMismatches(
+        await loadCloseDecisionRows(executor, issue),
+        completedStageIds,
+        recovery.headSha,
+      );
+      if (unboundStages.length > 0) {
+        throw conflict(
+          "The requested head is not the head every stage approval was made on; a delivery receipt can only authorize an approved head. Review the requested head before publishing it.",
+          { code: "approval_head_mismatch", requestedHeadSha: recovery.headSha, unboundStages },
+        );
+      }
+    };
+    await assertReceiptHeadApproved(db, ladderState.completedStageIds ?? []);
     const context = await resolveIssueRepoContext(db, issue);
+    // SUP-24233 (captain decision, option B): the receipt's head is proven only
+    // on the card's recorded delivery branch, so a card that records none (for
+    // example after workspace cleanup cleared its pointer) is refused before
+    // any GitHub read, and again if the branch or its live head changes during
+    // those reads.
+    const unprovenDeliveryBranch = (
+      reason: "no_recorded_delivery_branch" | "delivery_branch_changed" | "delivery_head_unreadable" | "delivery_head_changed",
+    ) =>
+      conflict(
+        reason === "no_recorded_delivery_branch"
+          ? "The card records no delivery branch, so the receipt head cannot be proven to be the card's delivery; no receipt was created."
+          : "The card's recorded delivery branch or its head changed, or could not be read again, while the receipt was being verified; no receipt was created. Re-read the issue before recovering a receipt.",
+        { code: "receipt_delivery_head_unproven", reason },
+      );
+    const deliveryBranch = context?.branch;
+    if (!deliveryBranch) throw unprovenDeliveryBranch("no_recorded_delivery_branch");
     const projectRepo = context?.repoUrl ? parseRepoUrl(context.repoUrl) : null;
     if (!projectRepo) {
       res.status(409).json({ error: "Project repository is not resolvable" });
@@ -12481,8 +13223,32 @@ export function issueRoutes(
       sourceRunId: actor.runId,
       actor,
       recovery,
-      deliveryBranch: context?.branch ?? null,
+      deliveryBranch,
       projectRepo,
+      revalidate: async (tx) => {
+        const locked = await svc.getByIdForUpdate(issue.id, tx);
+        const lockedState = (locked?.executionState ?? {}) as { completedStageIds?: string[]; lastDecisionOutcome?: string | null };
+        if (
+          !locked ||
+          locked.status === "cancelled" ||
+          lockedState.lastDecisionOutcome !== "approved" ||
+          !ladderIsTerminallyApproved(locked.executionPolicy as typeof ladderPolicy, lockedState)
+        ) {
+          throw conflict(
+            "The card's approved ladder changed while the receipt was being verified; no receipt was created. Re-read the issue before recovering a receipt.",
+            { code: "receipt_approval_changed", issueId: issue.id },
+          );
+        }
+        const lockedBranch = (await resolveIssueRepoContext(tx, locked))?.branch;
+        if (lockedBranch !== deliveryBranch) {
+          throw unprovenDeliveryBranch(lockedBranch ? "delivery_branch_changed" : "no_recorded_delivery_branch");
+        }
+        await assertReceiptHeadApproved(tx, lockedState.completedStageIds ?? []);
+        const lockedHead = await readCardDeliveryHead(tx, locked);
+        if (!lockedHead.ok || lockedHead.headSha !== recovery.headSha) {
+          throw unprovenDeliveryBranch(lockedHead.ok ? "delivery_head_changed" : lockedHead.reason);
+        }
+      },
     });
     res.status(result.replayed ? 200 : 201).json({
       receipt: result.receipt,
@@ -13404,12 +14170,14 @@ export function issueRoutes(
         // makes that participant's verdict inert (it arrives after the stage
         // closed). The board must say why. Refused before any write. A reconciled
         // stage displaces nobody: its participant already approved it on this round.
+        // SUP-25769: neither does the seated user participant deciding its own stage.
         const displacedPendingState = result.reconciledDecisionId
           ? null
           : resolveDisplacedParticipantPendingState(
               previousState,
               result.targetStage,
               result.displacedParticipant,
+              { type: "user", agentId: null, userId: boardUserId },
             );
         if (displacedPendingState && !displacementReason) {
           throw new BoardDecisionRejection(
@@ -13454,6 +14222,29 @@ export function issueRoutes(
         if (unassignedWikiHandoffNoopAssigneeWrite) {
           delete stagePatch.assigneeAgentId;
           delete stagePatch.assigneeUserId;
+        } else if (
+          // An approved decision writes null/null assignees only on the final-stage
+          // hand-back with no return-to (a next stage seats its participant).
+          result.decision.outcome === "approved" &&
+          isWikiHandoffTitle(lockedIssue.title) &&
+          result.patch.assigneeAgentId === null &&
+          result.patch.assigneeUserId === null
+        ) {
+          // A held Wiki handoff (user or agent assignee) whose review was armed
+          // with no return-to would be handed back to nobody, which the Wiki
+          // handoff guard refuses. Hand it to the live canonical Maintainer
+          // instead; the assignee change wakes it below. With no live canonical
+          // Maintainer the patch is left alone and the guard still refuses it.
+          const canonicalMaintainerAgentId = await resolveCanonicalWikiMaintainerAgentId(
+            tx as unknown as Db,
+            lockedIssue.companyId,
+            lockedIssue,
+          );
+          if (isResolvedWikiMaintainerAgentId(canonicalMaintainerAgentId)) {
+            stagePatch.assigneeAgentId = canonicalMaintainerAgentId;
+            stagePatch.assigneeUserId = null;
+            stagePatch.status = "in_progress";
+          }
         }
 
         const updated = await svc.update(
@@ -13704,6 +14495,7 @@ export function issueRoutes(
       currentExecutionWorkspacePromise,
       recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id),
     ]);
+    const visibleProject = await visibleIssueProject(req, project);
     const recoveryActionsByRelationIssue = await relationRecoveryActionMap(
       recoveryActionsSvc,
       issue.companyId,
@@ -13713,8 +14505,8 @@ export function issueRoutes(
       relations,
       recoveryActionsByRelationIssue,
     );
-    const revalidatedActiveRecoveryAction =
-      await revalidateActiveSourceRecoveryForRead({
+    const visibleRelations = await redactIssueRelationEdges(req, issue.companyId, relationsWithRecoveryActions);
+    const revalidatedActiveRecoveryAction = await revalidateActiveSourceRecoveryForRead({
         issue,
         trigger: "read_projection",
         actor: getActorInfo(req),
@@ -13765,8 +14557,8 @@ export function issueRoutes(
         projectId: issue.projectId,
         goalId: goal?.id ?? issue.goalId,
         parentId: issue.parentId,
-        blockedBy: relationsWithRecoveryActions.blockedBy,
-        blocks: relationsWithRecoveryActions.blocks,
+        blockedBy: visibleRelations.blockedBy,
+        blocks: visibleRelations.blocks,
         assigneeAgentId: issue.assigneeAgentId,
         assigneeUserId: issue.assigneeUserId,
         originKind: issue.originKind,
@@ -13780,12 +14572,12 @@ export function issueRoutes(
         status: ancestor.status,
         priority: ancestor.priority,
       })),
-      project: project
+      project: visibleProject
         ? {
-            id: project.id,
-            name: project.name,
-            status: project.status,
-            targetDate: project.targetDate,
+            id: visibleProject.id,
+            name: visibleProject.name,
+            status: visibleProject.status,
+            targetDate: visibleProject.targetDate,
           }
         : null,
       goal: goal
@@ -13820,6 +14612,11 @@ export function issueRoutes(
         : null,
       planReviewContext,
       documentReviewContext,
+      taskQuestionContext: await readTaskQuestionContext(db, {
+        companyId: issue.companyId, issueId: issue.id,
+        runId: req.actor.type === "agent" ? req.actor.runId : undefined,
+        conversationMode: isConversation(issue),
+      }),
       currentExecutionWorkspace: compactIssueExecutionWorkspace(
         currentExecutionWorkspace,
       ),
@@ -14110,7 +14907,7 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!issue) return;
-    if (!(await timing.time("authorization", () => assertIssueReadAllowed(req, res, issue)))) return;
+    if (!(await timing.time("authorization", () => assertIssueReadAllowed(req, res, issue, { allowBreakGlass: true })))) return;
     const inboxArchiveFieldsPromise =
       req.actor.type === "board" && req.actor.userId
         ? timing.time("inbox", () => svc.getActiveInboxArchiveFields(issue, req.actor.userId!))
@@ -14171,6 +14968,13 @@ export function issueRoutes(
     const relationsWithRecoveryActions = withRecoveryActionsOnRelationSummaries(
       relations, recoveryActionsByRelationIssue,
     );
+    const [visibleRelations, visibleReferenceSummary, visibleProject, mentionedProjectVisibility] = await Promise.all([
+      redactIssueRelationEdges(req, issue.companyId, relationsWithRecoveryActions),
+      redactIssueReferenceEdges(req, issue.companyId, referenceSummary),
+      visibleIssueProject(req, project),
+      Promise.all(mentionedProjects.map((mentionedProject) => canActorReadProject(req, mentionedProject))),
+    ]);
+    const visibleMentionedProjects = mentionedProjects.filter((_, index) => mentionedProjectVisibility[index]);
     // Recovery revalidation may change the blocker; read it afterwards.
     const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
     res.setHeader("Server-Timing", timing.header());
@@ -14185,19 +14989,15 @@ export function issueRoutes(
       executionBlocker,
       scheduledRetry,
       activeRecoveryAction: revalidatedActiveRecoveryAction,
-      blockedBy: relationsWithRecoveryActions.blockedBy,
-      blocks: relationsWithRecoveryActions.blocks,
-      relatedWork: referenceSummary,
-      referencedIssueIdentifiers: referenceSummary.outbound.map(
-        (item) => item.issue.identifier ?? item.issue.id,
-      ),
+      blockedBy: visibleRelations.blockedBy,
+      blocks: visibleRelations.blocks,
+      relatedWork: visibleReferenceSummary,
+      referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
       ...documentPayload,
-      project: compactIssueProject(project),
+      project: compactIssueProject(visibleProject),
       goal: goal ?? null,
-      mentionedProjects,
-      currentExecutionWorkspace: compactIssueExecutionWorkspace(
-        currentExecutionWorkspace,
-      ),
+      mentionedProjects: visibleMentionedProjects,
+      currentExecutionWorkspace: compactIssueExecutionWorkspace(currentExecutionWorkspace),
       workProducts,
       linkedCases,
       externalChannelBinding,
@@ -14651,7 +15451,11 @@ export function issueRoutes(
       return;
     }
     const landingDebtOwed = (await prepareLandingDebtClose(db, existing)).owed;
-    const cannotClose = await boardLandingProofCloseBlocker(db, existing, landingDebtOwed);
+    // A card waiting on its final independent agent review closes through that
+    // reviewer's decision-carrying approval, so measure the close that way.
+    const cannotClose = await boardLandingProofCloseBlocker(db, existing, landingDebtOwed, {
+      decisionCarried: pendingFinalAgentReview(existing) !== null,
+    });
     if (cannotClose) {
       res.status(409).json({
         error: `Landing proof refused: ${cannotClose}`,
@@ -14795,7 +15599,9 @@ export function issueRoutes(
       proof,
       landingDebtOwed,
       landingDebtDischarged: false,
-      next: "Close the card with a board PATCH {\"status\":\"done\"}; the close re-verifies this proof and discharges any landing debt atomically.",
+      next: pendingFinalAgentReview(existing)
+        ? "The card's final review stage is still pending: its agent reviewer approves the stage; that approval re-verifies this proof and discharges any landing debt atomically."
+        : "Close the card with a board PATCH {\"status\":\"done\"}; the close re-verifies this proof and discharges any landing debt atomically.",
     });
   });
 
@@ -14929,7 +15735,7 @@ export function issueRoutes(
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
-          allowBoardOverride: req.actor.type === "board",
+          allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
           commentBody: resolutionNote ?? null,
         });
         Object.assign(updateFields, transition.patch);
@@ -14975,6 +15781,10 @@ export function issueRoutes(
       let recoveryOverrideAccepted = false;
       let pendingRecoveryCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
       let finalizeRecoveryLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
+      // SUP-24233: how a close on recorded approvals was admitted (a proven
+      // delivered head). It is read and checked here, before the guard and its
+      // audit rows, and re-checked under the issue row lock below.
+      let recoveryCloseBinding: RecordedApprovalCloseBinding | undefined;
       if (sourceIssueStatus === "done" && existing.status !== "done") {
         const preTxsRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
           existing.companyId,
@@ -15007,6 +15817,15 @@ export function issueRoutes(
         const recoveryDonePolicy = normalizeIssueExecutionPolicy(
           existing.executionPolicy ?? null,
         );
+        const recoveryDurableApprovals = await loadDurableApprovalsForDone(db, {
+          issue: existing,
+          policy: recoveryDonePolicy,
+          requestedStatus: "done",
+          closer: {
+            agentId: actor.agentId ?? null,
+            userId: actor.actorType === "user" ? actor.actorId : null,
+          },
+        });
         const doneCarryTransition = applyIssueExecutionPolicyTransition({
           issue: existing,
           policy: recoveryDonePolicy,
@@ -15017,9 +15836,29 @@ export function issueRoutes(
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
-          allowBoardOverride: req.actor.type === "board",
+          allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
           commentBody: doneTierResolutionNote,
+          decidedStageIds: recoveryDurableApprovals?.stageIds,
         });
+        // This door has no board override: an unproven close is refused. A
+        // close that records a decision rests on the other stages' approvals.
+        if (
+          existing.status !== "done" &&
+          (doneCarryTransition.patch.status ?? "done") === "done" &&
+          recoveryDonePolicy?.stages.length
+        ) {
+          recoveryCloseBinding = await bindRecordedApprovalClose(
+            existing,
+            {
+              policy: recoveryDonePolicy,
+              states: [existing.executionState, doneCarryTransition.patch.executionState],
+              skippedStageIds: [],
+              coversPolicy: durableApprovalsCoverPolicy(recoveryDurableApprovals, recoveryDonePolicy),
+              decidedStageId: doneCarryTransition.decision?.stageId ?? null,
+            },
+            null,
+          );
+        }
         const recoveryDoneOutcome = await evaluateDoneTransitionGuards({
           issue: existing,
           override:
@@ -15078,6 +15917,37 @@ export function issueRoutes(
           outcome: string;
           body: string;
         } | null = null;
+        // Retained files are a source-scoped obligation, independent of the
+        // current task owner/generation and any newer active recovery incident.
+        // Repair records evidence only: it must not reopen or replay old work.
+        const [workspaceRepairAction] = await tx.select().from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, lockedIssue.companyId),
+          eq(issueRecoveryActions.sourceIssueId, lockedIssue.id),
+          actionId ? eq(issueRecoveryActions.id, actionId) : inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        )).limit(1).for("update");
+        if (workspaceRepairAction && hasRequiredWorkspaceRecovery(workspaceRepairAction.evidence)) {
+          assertBoard(req);
+          await requireRecoveryActionAuthority(req, lockedIssue, issueRecoveryActionReadModel(workspaceRepairAction),
+            { source: "recovery_action_resolution" });
+          if (outcome !== "restored" || sourceIssueStatus !== lockedIssue.status) {
+            throw conflict("Record workspace repair without changing the current task status or requesting a retry.");
+          }
+          await validateExecutionReconciliation({ db: tx as unknown as Db,
+            companyId: lockedIssue.companyId, issueId: lockedIssue.id, agentId: lockedIssue.assigneeAgentId,
+            sourceRunId: workspaceRepairAction.evidence.runId, decision: executionReconciliation,
+            workspaceRepairOnly: true,
+          });
+          if (workspaceRepairAction.evidence.executionReconciliation) {
+            return { issue: lockedIssue, recoveryAction: workspaceRepairAction, replayed: true, workspaceRepairOnly: true };
+          }
+          await markExecutionReconciliation(tx as unknown as Db, workspaceRepairAction,
+            executionReconciliation!, actor.actorId, undefined, { workspaceRepairOnly: true });
+          const [recoveryAction] = await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored",
+            resolutionNote: resolutionNote ?? null, resolvedAt: new Date(), updatedAt: new Date(),
+          }).where(eq(issueRecoveryActions.id, workspaceRepairAction.id)).returning();
+          return { issue: lockedIssue, recoveryAction, chatRetry: null, workspaceRepairOnly: true };
+        }
+
         let activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
           lockedIssue.companyId,
           lockedIssue.id,
@@ -15211,6 +16081,7 @@ export function issueRoutes(
               eq(issueThreadInteractions.companyId, lockedIssue.companyId),
               eq(issueThreadInteractions.issueId, lockedIssue.id),
               eq(issueThreadInteractions.status, "pending"),
+              activeIssueInteractionCondition(),
             ))
             .limit(1);
           if (pendingInteraction) {
@@ -15381,6 +16252,15 @@ export function issueRoutes(
             const executionPolicy = normalizeIssueExecutionPolicy(
               lockedIssue.executionPolicy ?? null,
             );
+            const durableApprovals = await loadDurableApprovalsForDone(tx as unknown as Db, {
+              issue: lockedIssue,
+              policy: executionPolicy,
+              requestedStatus: sourceIssueStatus,
+              closer: {
+                agentId: actor.agentId ?? null,
+                userId: actor.actorType === "user" ? actor.actorId : null,
+              },
+            });
             const transition = applyIssueExecutionPolicyTransition({
               issue: lockedIssue,
               policy: executionPolicy,
@@ -15391,7 +16271,7 @@ export function issueRoutes(
                 agentId: actor.agentId ?? null,
                 userId: actor.actorType === "user" ? actor.actorId : null,
               },
-              allowBoardOverride: req.actor.type === "board",
+              allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: doneTierResolutionNote,
               stallArbiterAvailable: await resolveStallArbiterAvailable({
                 companyId: lockedIssue.companyId,
@@ -15399,16 +16279,30 @@ export function issueRoutes(
                 executionState: lockedIssue.executionState,
                 requestedStatus: sourceIssueStatus,
               }),
-              decidedStageIds: await loadDurablyApprovedStageIdsForDone(tx as unknown as Db, {
-                issue: lockedIssue,
-                policy: executionPolicy,
-                requestedStatus: sourceIssueStatus,
-                closer: {
-                  agentId: actor.agentId ?? null,
-                  userId: actor.actorType === "user" ? actor.actorId : null,
-                },
-              }),
+              decidedStageIds: durableApprovals?.stageIds,
+              decidedStagesHeadSha: recoveryCloseBinding && "proof" in recoveryCloseBinding ? recoveryCloseBinding.proof.headSha : undefined,
             });
+            // SUP-24233: a close on recorded approvals re-checks, under the
+            // issue row lock, what admitted it before the lock.
+            if (
+              sourceIssueStatus === "done" &&
+              lockedIssue.status !== "done" &&
+              Boolean(executionPolicy?.stages.length) &&
+              (transition.patch.status ?? sourceIssueStatus) === "done"
+            ) {
+              await assertRecordedApprovalCloseStillBound(
+                tx as unknown as Db,
+                lockedIssue,
+                {
+                  policy: executionPolicy,
+                  states: [lockedIssue.executionState, transition.patch.executionState],
+                  skippedStageIds: [],
+                  coversPolicy: durableApprovalsCoverPolicy(durableApprovals, executionPolicy),
+                  decidedStageId: transition.decision?.stageId ?? null,
+                },
+                recoveryCloseBinding,
+              );
+            }
             const recoveryDecisionId = transition.decision ? randomUUID() : null;
             if (recoveryDecisionId) {
               const transitionState = transition.patch.executionState;
@@ -15592,7 +16486,9 @@ export function issueRoutes(
       });
       if (result.replayed) {
         res.json({
-          issue: result.issue,
+          issue: "workspaceRepairOnly" in result
+            ? { ...result.issue, activeRecoveryAction: await recoveryActionsSvc.getActiveForIssue(result.issue.companyId, result.issue.id) }
+            : result.issue,
           recoveryAction: result.recoveryAction,
         });
         return;
@@ -15826,7 +16722,9 @@ export function issueRoutes(
       res.json({
         issue: {
           ...result.issue,
-          activeRecoveryAction: null,
+          activeRecoveryAction: "workspaceRepairOnly" in result
+            ? await recoveryActionsSvc.getActiveForIssue(result.issue.companyId, result.issue.id)
+            : null,
         },
         recoveryAction: result.recoveryAction,
         // The execution decision this resolution recorded, or null when it
@@ -16017,7 +16915,14 @@ export function issueRoutes(
       keyParsed.data,
     );
     if (!doc) {
-      res.status(404).json({ error: "Document not found" });
+      // Name the issue the reference resolved to, so a caller that read the
+      // wrong card can see it instead of reporting a false absence.
+      res.status(404).json({
+        error: "Document not found",
+        issueId: issue.id,
+        issueIdentifier: issue.identifier ?? null,
+        key: keyParsed.data,
+      });
       return;
     }
     if (!shouldIncludeDocumentAnnotations(req)) {
@@ -18187,6 +19092,37 @@ export function issueRoutes(
             }
           : {}),
       };
+    if (createBody.parentId) {
+      const parent = await svc.getById(createBody.parentId);
+      if (!parent || parent.companyId !== companyId || !(await assertIssueReadAllowed(req, res, parent))) {
+        if (!res.headersSent) res.status(404).json({ error: "Parent issue not found" });
+        return;
+      }
+    }
+    if (createBody.originRunId) {
+      const [originRun] = await db.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, createBody.originRunId), eq(heartbeatRuns.companyId, companyId)));
+      if (!originRun || !(await canActorReadHeartbeatRun(db, access, req.actor, originRun))) {
+        res.status(404).json({ error: "Origin run not found" });
+        return;
+      }
+    }
+    if (createBody.projectId) {
+      const selectedProject = await projectsSvc.getById(createBody.projectId);
+      if (!selectedProject || selectedProject.companyId !== companyId) {
+        res.status(404).json({ error: "Project not found" });
+        return;
+      }
+      const projectDecision = await access.decide({
+        actor: req.actor,
+        action: "project:read",
+        resource: { type: "project", companyId, projectId: selectedProject.id },
+      });
+      if (!projectDecision.allowed) {
+        res.status(404).json({ error: "Project not found" });
+        return;
+      }
+    }
       const createAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId }),
         parentIssueId: createBody.parentId ?? null,
@@ -18346,6 +19282,7 @@ export function issueRoutes(
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
         actorRunId: actor.runId,
         actorResponsibleUserId: authenticatedActorResponsibleUserId(req),
+        actorBoardApiKeyId: actor.boardApiKeyId,
         trustExplicitResponsibleUserId: actor.actorType === "user",
         trustExplicitExecutionPolicy:
           res.locals.createIssueExecutionPolicyStagesExplicit === true,
@@ -18379,16 +19316,14 @@ export function issueRoutes(
         }
       }
       if (deduplicationReason) {
-        const referenceSummary =
-          await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceSummary = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
         res.status(200).json({
           ...issue,
           deduplicated: true,
           deduplicationReason,
-          relatedWork: referenceSummary,
-          referencedIssueIdentifiers: referenceSummary.outbound.map(
-            (item) => item.issue.identifier ?? item.issue.id,
-          ),
+        relatedWork: visibleReferenceSummary,
+        referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
         });
         return;
       }
@@ -18641,12 +19576,11 @@ export function issueRoutes(
         }
       }
 
+    const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
       res.status(201).json({
         ...issue,
-        relatedWork: referenceSummary,
-        referencedIssueIdentifiers: referenceSummary.outbound.map(
-          (item) => item.issue.identifier ?? item.issue.id,
-        ),
+      relatedWork: visibleReferenceSummary,
+      referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
       });
     },
   );
@@ -19210,6 +20144,7 @@ export function issueRoutes(
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
         actorRunId: actor.runId,
         actorResponsibleUserId: authenticatedActorResponsibleUserId(req),
+        actorBoardApiKeyId: actor.boardApiKeyId,
         trustExplicitResponsibleUserId: actor.actorType === "user",
         actorAgentId: actor.agentId,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
@@ -19477,6 +20412,7 @@ export function issueRoutes(
           createdByUserId: actor.actorType === "user" ? actor.actorId : null,
           actorRunId: actor.runId,
           actorResponsibleUserId: authenticatedActorResponsibleUserId(req),
+          actorBoardApiKeyId: actor.boardApiKeyId,
           trustExplicitResponsibleUserId: actor.actorType === "user",
           actorAgentId: actor.agentId,
           actorUserId: actor.actorType === "user" ? actor.actorId : null,
@@ -19723,6 +20659,148 @@ export function issueRoutes(
     res.json(result);
   });
 
+  router.get("/issues/:id/privacy-constraints", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await resolveManagedIssueForPrivacy(req, res, issue))) return;
+    // A task owner need not be able to read its surrounding private scope.
+    // Read policy internally and return only action hints, never scope identity.
+    const [project] = issue.projectId ? await db.select({ visibility: projects.visibility, personalOwnerUserId: projects.personalOwnerUserId })
+      .from(projects).where(and(eq(projects.id, issue.projectId), eq(projects.companyId, issue.companyId))) : [];
+    const [parent] = issue.privacyParentIssueId ? await db.select({ visibility: issueRows.visibility, projectId: issueRows.projectId })
+      .from(issueRows).where(and(eq(issueRows.id, issue.privacyParentIssueId), eq(issueRows.companyId, issue.companyId))) : [];
+    const [parentProject] = parent?.projectId ? await db.select({ visibility: projects.visibility })
+      .from(projects).where(and(eq(projects.id, parent.projectId), eq(projects.companyId, issue.companyId))) : [];
+    res.json({
+      publicBlockedBy: project?.visibility === "private" && !project.personalOwnerUserId ? "project"
+        : parent?.visibility === "private" || parentProject?.visibility === "private" ? "parent" : null,
+      leavesPersonalProject: project?.visibility === "private" && Boolean(project.personalOwnerUserId),
+    } satisfies IssuePrivacyConstraints);
+    // Visibility writes still recheck these rules under the privacy-tree lock.
+  });
+
+  router.get("/issues/:id/access-grants", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const managedIssue = await resolveManagedIssueForPrivacy(req, res, issue);
+    if (!managedIssue) return;
+    const ancestry = await db.select().from(issueRows).where(inArray(issueRows.id, sql`(
+      with recursive ancestry as (
+        select id, company_id, privacy_parent_issue_id from issues where id = ${issue.id} and company_id = ${issue.companyId}
+        union
+        select p.id, p.company_id, p.privacy_parent_issue_id from issues p join ancestry c
+          on p.id = c.privacy_parent_issue_id and p.company_id = c.company_id
+          where p.visibility = 'private' or exists (select 1 from projects pp where pp.id = p.project_id and pp.visibility = 'private')
+      ) select id from ancestry)`));
+    const grants = await db.select().from(issueAccessGrants)
+      .where(inArray(issueAccessGrants.issueId, ancestry.map(task => task.id)))
+      .orderBy(desc(issueAccessGrants.createdAt), desc(issueAccessGrants.id));
+    const effective: Array<typeof issueAccessGrants.$inferSelect & { inherited: boolean }> =
+      grants.map(grant => ({ ...grant, inherited: grant.issueId !== issue.id }));
+    const privateProjectIds = ancestry.flatMap(task => task.projectId ? [task.projectId] : []);
+    const members = privateProjectIds.length ? await db.select({ member: projectAccessMembers }).from(projectAccessMembers)
+      .innerJoin(projects, and(eq(projects.id, projectAccessMembers.projectId), eq(projects.companyId, issue.companyId), eq(projects.visibility, "private")))
+      .where(inArray(projectAccessMembers.projectId, privateProjectIds)) : [];
+    for (const { member } of members) effective.push({
+      id: `project:${member.id}`, issueId: issue.id, subjectType: member.subjectType, subjectId: member.subjectId,
+      source: "project", grantedByUserId: null, grantedByAgentId: null, createdAt: member.createdAt, revokedAt: null, inherited: true,
+    });
+    for (const task of ancestry) {
+      for (const subjectId of new Set([task.responsibleUserId, task.createdByUserId].filter((id): id is string => Boolean(id)))) {
+        effective.push({ id: `owner:${task.id}:${subjectId}`, issueId: task.id, subjectType: "user", subjectId,
+          source: "owner", grantedByUserId: null, grantedByAgentId: null, createdAt: task.createdAt, revokedAt: null, inherited: task.id !== issue.id });
+      }
+    }
+    res.json(await enrichIssueAccessGrants(issue.companyId, effective));
+  });
+
+  router.post(
+    "/issues/:id/access-grants",
+    validate(createIssueAccessGrantSchema),
+    async (req, res) => {
+      const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+      if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+      const managedIssue = await resolveManagedIssueForPrivacy(req, res, issue);
+      if (!managedIssue) return;
+      if (managedIssue.privacyRootIssueId === null) {
+        res.status(409).json({ error: "Open issues do not require access grants" });
+        return;
+      }
+      const subjectType = req.body.subjectType as "user" | "agent";
+      const subjectId = req.body.subjectId as string;
+      await assertIssueGrantSubjectExists(issue.companyId, subjectType, subjectId);
+      const actor = getActorInfo(req);
+      const result = await db.transaction((tx) => ensureActiveIssueAccessGrant(tx, {
+        issueId: managedIssue.id,
+        subjectType,
+        subjectId,
+        source: "explicit",
+        grantedByUserId: actor.actorType === "user" ? actor.actorId : null,
+        grantedByAgentId: actor.agentId,
+      }));
+      if (result.created) {
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          boardApiKeyId: actor.boardApiKeyId,
+          action: "issue_access_grant.created",
+          entityType: "issue_access_grant",
+          entityId: result.grant.id,
+          details: {
+            issueId: result.grant.issueId,
+            subjectType: result.grant.subjectType,
+            subjectId: result.grant.subjectId,
+            source: result.grant.source,
+          },
+        });
+      }
+      const [enriched] = await enrichIssueAccessGrants(issue.companyId, [result.grant]);
+      res.status(result.created ? 201 : 200).json(enriched);
+    },
+  );
+
+  router.post(
+    "/issues/:id/access-grants/:grantId/revoke",
+    validate(revokeIssueAccessGrantSchema),
+    async (req, res) => {
+      const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+      if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+      const managedIssue = await resolveManagedIssueForPrivacy(req, res, issue);
+      if (!managedIssue) return;
+      const [grant] = await db
+        .update(issueAccessGrants)
+        .set({ revokedAt: new Date() })
+        .where(and(
+          eq(issueAccessGrants.id, req.params.grantId as string),
+          eq(issueAccessGrants.issueId, managedIssue.id),
+          isNull(issueAccessGrants.revokedAt),
+        ))
+        .returning();
+      if (!grant) {
+        res.status(404).json({ error: "Issue access grant not found" });
+        return;
+      }
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId: issue.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        boardApiKeyId: actor.boardApiKeyId,
+        action: "issue_access_grant.revoked",
+        entityType: "issue_access_grant",
+        entityId: grant.id,
+        details: { issueId: grant.issueId, subjectType: grant.subjectType, subjectId: grant.subjectId },
+      });
+      res.json(grant);
+    },
+  );
+
   router.post(
     "/issues/:id/stalled-review-decision",
     validate(stalledReviewDecisionSchema),
@@ -19762,6 +20840,25 @@ export function issueRoutes(
       }
 
       const actor = getActorInfo(req);
+      // SUP-24233: an approve that the acting user cannot record as the pending
+      // stage's decision takes the service's fallback: a `done` with no decision
+      // of its own, resting on the approvals already recorded. It is held to the
+      // same head rule as a board PATCH done, before the write and again under
+      // the issue row lock.
+      const stalledPolicy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
+      const stalledClose: RecordedApprovalClose | null =
+        req.body.action === "approve" && stalledPolicy?.stages.length
+          ? { policy: stalledPolicy, states: [issue.executionState], skippedStageIds: [], coversPolicy: false }
+          : null;
+      let stalledCloseBinding: RecordedApprovalCloseBinding | undefined;
+      if (stalledClose) {
+        const stalledState = parseIssueExecutionState(issue.executionState);
+        const recordsStageDecision =
+          stalledState?.status === "pending" &&
+          stalledState.currentParticipant?.type === "user" &&
+          stalledState.currentParticipant.userId === actor.actorId;
+        if (!recordsStageDecision) stalledCloseBinding = await bindRecordedApprovalClose(issue, stalledClose, null);
+      }
       const result = await stalledReviewDecisionService(db).decide({
         issueId: issue.id,
         companyId: issue.companyId,
@@ -19772,6 +20869,15 @@ export function issueRoutes(
           runId: actor.runId,
           boardApiKeyId: actor.boardApiKeyId,
         },
+        ...(stalledClose ? {
+          assertFallbackDoneAllowed: (tx: Db, lockedIssue: typeof issueRows.$inferSelect) =>
+            assertRecordedApprovalCloseStillBound(
+              tx,
+              lockedIssue,
+              { ...stalledClose, states: [lockedIssue.executionState] },
+              stalledCloseBinding,
+            ),
+        } : {}),
       });
 
       // The decision transaction has already committed the status change. The
@@ -19897,6 +21003,17 @@ export function issueRoutes(
     await externalObjectsSvc.syncIssueSafely(existing.id);
     res.json(result);
   });
+
+  async function assertMcpTaskParticipation(query: IssueQueueDb, issue: { id: string; companyId: string; checkoutRunId?: string | null; executionRunId?: string | null; status: string; executionState?: { status?: string } | null }) {
+    if (issue.status === "in_review" || issue.executionState?.status === "pending") {
+      throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
+    }
+    const [active] = await query.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+      sql`(${heartbeatRuns.id} = ${issue.checkoutRunId ?? null}::uuid or ${heartbeatRuns.id} = ${issue.executionRunId ?? null}::uuid or ${heartbeatRuns.nativeIssueId} = ${issue.id}::uuid or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id})`,
+    )).limit(1);
+    if (active) throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
+  }
 
   router.patch(
     "/issues/:id",
@@ -20054,6 +21171,22 @@ export function issueRoutes(
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
     if (!existing) return;
+    if (!(await assertIssueReadAllowed(req, res, existing))) return;
+    if (req.body.parentId) {
+      const parent = await svc.getById(req.body.parentId);
+      if (!parent || parent.companyId !== existing.companyId || !(await assertIssueReadAllowed(req, res, parent))) {
+        if (!res.headersSent) res.status(404).json({ error: "Parent issue not found" });
+        return;
+      }
+    }
+    // An authorized agent may restrict a task; widening access remains an owner/admin action.
+    if (req.body.visibility !== undefined && !(req.actor.type === "agent" && req.body.visibility === "private")
+      && !(await resolveManagedIssueForPrivacy(req, res, existing))) return;
+    // MCP task changes cannot stop a run or implicitly decide a pending review.
+    const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
+      ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
+    if (mcpParticipationChange) await assertMcpTaskParticipation(db, existing);
+
     if (req.body.reviewEntryPrecondition !== undefined) assertReviewEntryRequest(req.body);
     assertNoAgentHostWorkspaceCommandMutation(req, collectIssueWorkspaceCommandPaths(req.body));
     if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {
@@ -20252,8 +21385,59 @@ export function issueRoutes(
       // column — keep it out of `updateFields`; it is translated into the
       // canonical partial policy write after `previousExecutionPolicy` loads.
       monitor: monitorAliasRaw,
+      // SUP-24233: request-level board override, not an issue column.
+      durableApprovalCloseOverride,
       ...updateFields
     } = req.body;
+    if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
+      const responsibleUserId = existing.responsibleUserId ?? (req.actor.type === "board"
+        ? req.actor.userId ?? null
+        : req.actor.onBehalfOfUserId ?? null);
+      if (!responsibleUserId) {
+        res.status(422).json({ error: "Private tasks require a responsible user" });
+        return;
+      }
+      const personalProject = await db.transaction((tx) =>
+        ensurePersonalPrivateProject(tx, existing.companyId, responsibleUserId));
+      updateFields.projectId = personalProject.id;
+    }
+    if (updateFields.projectId) {
+      const selectedProject = await projectsSvc.getById(updateFields.projectId as string);
+      if (!selectedProject || selectedProject.companyId !== existing.companyId) {
+        res.status(404).json({ error: "Project not found" });
+        return;
+      }
+      const projectDecision = await access.decide({
+        actor: req.actor,
+        action: "project:read",
+        resource: { type: "project", companyId: existing.companyId, projectId: selectedProject.id },
+      });
+      if (!projectDecision.allowed) {
+        res.status(404).json({ error: "Project not found" });
+        return;
+      }
+    }
+    // SUP-24233 (captain decision, option B): the board's one explicit way to
+    // close a card with review history whose delivered head is not proven. It is
+    // never reachable by an agent or through a board MCP session.
+    if (durableApprovalCloseOverride !== undefined && (req.actor.type !== "board" || req.actor.source === "mcp_oauth")) {
+      throw forbidden(
+        "Only a board user can close a card without a proven delivered head (durableApprovalCloseOverride).",
+        { code: "durable_approval_close_override_board_only" },
+      );
+    }
+    // The override is for one card, and it cannot be replayed on a closed card.
+    if (durableApprovalCloseOverride !== undefined && (durableApprovalCloseOverride.issueId !== existing.id || existing.status === "done")) {
+      throw conflict(
+        durableApprovalCloseOverride.issueId !== existing.id
+          ? "The override names another card; an override closes only the card it names."
+          : "The card is already closed; an override applies only to a close that the head rule refuses.",
+        { code: "durable_approval_close_override_not_applicable", issueId: existing.id },
+      );
+    }
+    const durableCloseOverride: DurableApprovalCloseOverride | null = durableApprovalCloseOverride
+      ? { reason: durableApprovalCloseOverride.reason, headSha: durableApprovalCloseOverride.headSha }
+      : null;
     if (
       expectedUpdatedAtRaw !== undefined &&
       existing.updatedAt.getTime() !== new Date(expectedUpdatedAtRaw).getTime()
@@ -20295,8 +21479,9 @@ export function issueRoutes(
     const reviewVerdictRequested =
       existing.status === "in_review"
       && (updateFields.status === "done" || updateFields.status === "cancelled");
+    const mcpReviewSensitiveMutation = mcpParticipationChange;
     const reviewPolicySensitiveMutationRequested =
-      req.body.reviewPolicy !== undefined
+      mcpReviewSensitiveMutation || req.body.reviewPolicy !== undefined
       || updateFields.status === "done"
       || updateFields.status === "cancelled";
     if (
@@ -20311,7 +21496,7 @@ export function issueRoutes(
       });
     }
     const shouldCancelActiveRunForCancelledStatus =
-      existing.status !== "cancelled" && updateFields.status === "cancelled";
+      req.actor.source !== "mcp_oauth" && existing.status !== "cancelled" && updateFields.status === "cancelled";
     if (resumeRequested === true && !commentBody) {
       res.status(400).json({ error: "Follow-up intent requires a comment" });
       return;
@@ -20431,24 +21616,6 @@ export function issueRoutes(
     }
     let interruptedRunId: string | null = null;
     let pendingReassignmentStopRunId: string | null = null;
-    // A pre-commit reassignment cancel is suppressed only because the update
-    // is expected to commit. If the update fails first, the card is unchanged
-    // and the participant must be re-woken through the unsuppressed release,
-    // exactly as the unsuppressed cancel did on the base.
-    let suppressedReassignmentCancelledRun: Awaited<ReturnType<typeof heartbeat.cancelRun>> | null = null;
-    const rewakeSuppressedReassignmentRun = async () => {
-      const run = suppressedReassignmentCancelledRun;
-      if (!run) return;
-      suppressedReassignmentCancelledRun = null;
-      try {
-        await heartbeat.releaseIssueExecutionAndPromote(run);
-      } catch (err) {
-        logger.warn(
-          { err, issueId: existing.id, runId: run.id },
-          "failed to re-wake participant after failed reassignment update",
-        );
-      }
-    };
     // SUP-23801: a run-link change is only unexpected when a DIFFERENT run
     // takes ownership of the card between admission and persistence. The
     // request's own effects are expected: releasing the outgoing run clears
@@ -20958,12 +22125,21 @@ export function issueRoutes(
       agentId: actor.agentId ?? null,
       userId: actor.actorType === "user" ? actor.actorId : null,
     };
-    const durablyApprovedStageIds = await loadDurablyApprovedStageIdsForDone(db, {
+    const durableApprovals = await loadDurableApprovalsForDone(db, {
       issue: existing,
       policy: nextExecutionPolicy,
       requestedStatus: requestedTransitionStatus,
       closer: doneCloser,
     });
+    // SUP-24233: a close on durable approvals is bound to the proven delivered
+    // head before the engine writes its completed projection for that head.
+    const durableApprovalBinding = existing.status !== "done" && durableApprovalsCoverPolicy(durableApprovals, nextExecutionPolicy)
+      ? await bindRecordedApprovalClose(
+          existing,
+          { policy: nextExecutionPolicy, states: [], skippedStageIds: [], coversPolicy: true },
+          durableCloseOverride,
+        )
+      : undefined;
     const reviewEntryActor = {
       agentId: actor.agentId ?? null,
       userId: actor.actorType === "user" ? actor.actorId : null,
@@ -20986,7 +22162,7 @@ export function issueRoutes(
         agentId: actor.agentId ?? null,
         userId: actor.actorType === "user" ? actor.actorId : null,
       },
-      allowBoardOverride: req.actor.type === "board",
+      allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
       actorViaAncestorHatch: writeViaAncestorHatch,
       commentBody: transitionCommentBody,
       reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
@@ -21001,7 +22177,8 @@ export function issueRoutes(
         executionState: existing.executionState,
         requestedStatus: requestedTransitionStatus,
       }),
-      decidedStageIds: durablyApprovedStageIds,
+      decidedStageIds: durableApprovals?.stageIds,
+      decidedStagesHeadSha: durableApprovalBinding && "proof" in durableApprovalBinding ? durableApprovalBinding.proof.headSha : undefined,
     });
     const decisionId = transition.decision ? randomUUID() : null;
     if (decisionId) {
@@ -21015,6 +22192,31 @@ export function issueRoutes(
       };
     }
     Object.assign(updateFields, transition.patch);
+    // A reviewer's final-stage `done` approval of a Wiki handoff keeps the
+    // reviewer as assignee, which the Wiki handoff guard refuses. Close the
+    // card on the live canonical Maintainer instead (a closed card is not
+    // woken). With no live canonical Maintainer the guard still refuses it.
+    // The gate reads the STORED title and description only, so a done PATCH
+    // cannot rename a plain card into a Wiki handoff to trigger the reassign.
+    if (
+      transition.decision?.outcome === "approved" &&
+      updateFields.status === "done" &&
+      updateFields.assigneeAgentId === undefined &&
+      updateFields.assigneeUserId === undefined &&
+      isWikiHandoffTitle(existing.title)
+    ) {
+      const canonicalMaintainerAgentId = await resolveCanonicalWikiMaintainerAgentId(db, existing.companyId, {
+        title: existing.title,
+        description: existing.description,
+      });
+      if (
+        isResolvedWikiMaintainerAgentId(canonicalMaintainerAgentId) &&
+        existing.assigneeAgentId !== canonicalMaintainerAgentId
+      ) {
+        updateFields.assigneeAgentId = canonicalMaintainerAgentId;
+        updateFields.assigneeUserId = null;
+      }
+    }
     // Reject a precondition that would otherwise degrade to close, auto-skip or
     // a reviewer decision before any goal/run side effect can occur.
     if (preparedReviewEntry && (transition.patch.status !== "in_review" || transition.decision)) {
@@ -21034,13 +22236,42 @@ export function issueRoutes(
       updateFields.executionState !== undefined
         ? updateFields.executionState
         : existing.executionState;
+    const requestedMaintainerId =
+      typeof normalizedAssigneeAgentId === "string" && normalizedAssigneeAgentId.length > 0
+        ? normalizedAssigneeAgentId
+        : null;
+    const handoffTitle = updateFields.title !== undefined ? updateFields.title : existing.title;
+    let guardedExecutionState = resultingExecutionState;
+    let wikiReviewKeepsRequestedAssignee = false;
+    if (
+      transition.workflowControlledAssignment === true &&
+      isWikiHandoffTitle(handoffTitle) &&
+      requestedMaintainerId &&
+      resultingAssigneeAgentId === null &&
+      guardedExecutionState &&
+      typeof guardedExecutionState === "object" &&
+      requestedMaintainerId === await resolveCanonicalWikiMaintainerAgentId(db, existing.companyId, {
+        title: handoffTitle,
+        description:
+          updateFields.description !== undefined
+            ? updateFields.description
+            : existing.description,
+      })
+    ) {
+      guardedExecutionState = {
+        ...guardedExecutionState,
+        returnAssignee: { type: "agent", agentId: requestedMaintainerId, userId: null },
+      };
+      updateFields.executionState = guardedExecutionState;
+      wikiReviewKeepsRequestedAssignee = true;
+    }
     if (
       typeof normalizedAssigneeAgentId === "string" &&
       normalizedAssigneeAgentId.length > 0
     ) {
       assertAssigneeWriteDoesNotSelfSatisfyReviewStage({
         executionPolicy: nextExecutionPolicy,
-        executionState: resultingExecutionState,
+        executionState: guardedExecutionState,
         incomingAssigneeAgentId: resultingAssigneeAgentId,
         refusalContext:
           req.actor.type === "board"
@@ -21063,27 +22294,28 @@ export function issueRoutes(
         db,
         companyId: existing.companyId,
         issue: {
-          title:
-            updateFields.title !== undefined ? updateFields.title : existing.title,
+          title: handoffTitle,
           description:
             updateFields.description !== undefined
               ? updateFields.description
               : existing.description,
           executionPolicy: nextExecutionPolicy,
-          executionState: resultingExecutionState,
+          executionState: guardedExecutionState,
         },
         incomingAssigneeAgentId: resultingAssigneeAgentId,
         actorAgentId: actor.agentId ?? null,
         currentAssigneeAgentId: existing.assigneeAgentId,
         checkReviewStage: false,
         workflowControlledAssignment:
-          transition.workflowControlledAssignment === true &&
-          (normalizedAssigneeAgentId === undefined || (
-            resultingAssigneeAgentId === null &&
-            typeof normalizedAssigneeAgentId === "string" &&
-            normalizedAssigneeAgentId === actor.agentId &&
-            normalizedAssigneeAgentId === existing.assigneeAgentId
-          )),
+          wikiReviewKeepsRequestedAssignee || (
+            transition.workflowControlledAssignment === true &&
+            (normalizedAssigneeAgentId === undefined || (
+              resultingAssigneeAgentId === null &&
+              typeof normalizedAssigneeAgentId === "string" &&
+              normalizedAssigneeAgentId === actor.agentId &&
+              normalizedAssigneeAgentId === existing.assigneeAgentId
+            ))
+          ),
         cancellation: {
           requestedStatus: updateFields.status,
           // updateFields carries the request's assignee keys plus any assignee
@@ -21676,6 +22908,7 @@ export function issueRoutes(
           eq(issueThreadInteractions.companyId, existing.companyId),
           eq(issueThreadInteractions.issueId, existing.id),
           eq(issueThreadInteractions.status, "pending"),
+          activeIssueInteractionCondition(),
         )).limit(1).then((rows) => rows[0] ?? null),
         db.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id)).where(and(
           eq(issueApprovals.companyId, existing.companyId),
@@ -21863,7 +23096,7 @@ export function issueRoutes(
     const durableApprovalClose =
       isDoneRequest &&
       Boolean(nextExecutionPolicy?.stages.length) &&
-      nextExecutionPolicy!.stages.every((stage) => durablyApprovedStageIds?.includes(stage.id));
+      nextExecutionPolicy!.stages.every((stage) => durableApprovals?.stageIds.includes(stage.id));
     // SUP-15878: a card with open children and no approval stage in its
     // executionPolicy can never reach a recorded approval decision. Diagnose the
     // gap once, up front: a `done` request is refused with a typed 409 inside the
@@ -21938,6 +23171,7 @@ export function issueRoutes(
     // same transaction as the terminal write below.
     let pendingCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
     let finalizePatchLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
+    let patchApprovalStampHeadSha: string | undefined;
     // SUP-22570: the closer of an accepted record_only no-repository close; the
     // same checks re-run inside the update transaction below.
     let noRepositoryLandingCloser: DoneTierClosingActor | null = null;
@@ -22019,6 +23253,44 @@ export function issueRoutes(
       await recordRecordOnlyCloseFlipRefusal(existing.deliveryRequirement, "request");
       throw recordOnlyCloseFlipRefusal(existing.deliveryRequirement, "request");
     }
+    // Skips this close actually merged into the guard. The write-transaction
+    // lock revalidates them against the locked row.
+    let trustedSameRequestSkippedIds: string[] = [];
+    // SUP-24233: set when this close rests on recorded approvals (no decision of
+    // its own); the write-transaction lock re-checks how it was admitted.
+    let recordedApprovalClose: RecordedApprovalClose | null = null;
+    let recordedApprovalCloseBinding: RecordedApprovalCloseBinding | undefined;
+    const recomputedSkippedStageIds = (
+      issue: typeof existing,
+      policy: NormalizedExecutionPolicy | null,
+    ) => {
+      try {
+        const recomputed = applyIssueExecutionPolicyTransition({
+          issue,
+          policy,
+          previousPolicy: policy,
+          requestedStatus: "done",
+          requestedAssigneePatch: {},
+          actor: {
+            agentId: actor.agentId ?? null,
+            userId: actor.actorType === "user" ? actor.actorId : null,
+          },
+          allowBoardOverride: false,
+          commentBody: transitionCommentBody,
+        });
+        return skippedStageIdsFromExecutionState(recomputed.patch.executionState);
+      } catch {
+        return [];
+      }
+    };
+    // A pending ladder with a null or unknown stage pointer cannot name the
+    // stage that still needs a decision, so a close that auto-skips a stage on
+    // it is refused on the read row and again on the locked row.
+    const unresolvableLadderConflict = () =>
+      conflict(
+        "The issue's execution state is pending on no stage of its execution policy, so this close cannot auto-skip a stage. Re-arm the execution policy, or have the board decide the stage through POST /api/issues/:id/execution-stage/board-decision, before closing the issue.",
+        { code: "execution_ladder_unresolvable", issueId: existing.id },
+      );
     if (isDoneRequest && !missingApprovalStageGap) {
       const override: DoneTransitionOverride | null =
         req.body.doneTransitionOverride && typeof req.body.doneTransitionOverride === "object"
@@ -22031,8 +23303,64 @@ export function issueRoutes(
         agentId: actor.agentId ?? null,
         userId: actor.actorType === "user" ? actor.actorId : null,
       };
+      // SUP-22800/SUP-23202: a same-request auto-skip records skippedStageIds on
+      // the transition patch and persists them only after this guard returns.
+      // Mechanism C must treat those stages as skipped. Only ids the stored
+      // policy and stored assignee would skip are trusted, so a same-request
+      // participant or stage-type rewrite cannot manufacture a skip. An omitted
+      // executionState keeps the pre-patch row.
+      const transitionSkips = skippedStageIdsFromExecutionState(transition.patch.executionState);
+      const requestRewritesPolicy = req.body.executionPolicy !== undefined;
+      const storedPolicySkips = requestRewritesPolicy
+        ? recomputedSkippedStageIds(existing, previousExecutionPolicy)
+        : transitionSkips;
+      trustedSameRequestSkippedIds = transitionSkips.filter((id) => storedPolicySkips.includes(id));
+      if (
+        trustedSameRequestSkippedIds.length > 0 &&
+        isPendingExecutionLadderUnresolvable(previousExecutionPolicy, existing.executionState)
+      ) {
+        throw unresolvableLadderConflict();
+      }
+      // SUP-24233: a close on a card with review stages rests on approvals
+      // already recorded: all of them when it records no decision of its own,
+      // the other stages' when it is a final-stage approval. On a card with
+      // review history it needs a proven delivered head that each of them
+      // names, checked before the write (a decision-less close before the
+      // guard; a final-stage approval after the guard and the final delivery
+      // preflight, which keep their refusals) and again under the row lock.
+      if (nextExecutionPolicy?.stages.length || previousExecutionPolicy?.stages.length) {
+        recordedApprovalClose = {
+          policy: nextExecutionPolicy,
+          states: [existing.executionState, transition.patch.executionState],
+          skippedStageIds: trustedSameRequestSkippedIds,
+          coversPolicy: durableApprovalClose,
+          decidedStageId: transition.decision?.stageId ?? null,
+        };
+        if (!transition.decision) {
+          recordedApprovalCloseBinding = await bindRecordedApprovalClose(
+            existing,
+            recordedApprovalClose,
+            durableCloseOverride,
+            durableApprovalBinding,
+          );
+        }
+      }
+      const patchState = transition.patch.executionState;
+      const guardedPatch = requestRewritesPolicy
+        && patchState != null
+        && typeof patchState === "object"
+        && !Array.isArray(patchState)
+        ? { ...patchState, skippedStageIds: trustedSameRequestSkippedIds }
+        : patchState;
+      const guardDeliveryIssue = {
+        ...finalDeliveryIssue,
+        executionState: executionStateWithSameRequestSkips(
+          finalDeliveryIssue.executionState,
+          guardedPatch,
+        ),
+      };
       const outcome = await evaluateDoneTransitionGuards({
-        issue: finalDeliveryIssue,
+        issue: guardDeliveryIssue,
         override,
         commentBody: commentBody ?? null,
         runId: actor.runId?.trim()
@@ -22048,6 +23376,15 @@ export function issueRoutes(
         noRepositoryLandingCloser: closingActor,
         zeroDeltaRecheckedAtWrite: true,
         storedDeliveryRequirement: existing.deliveryRequirement,
+        pendingFinalAgentReviewApproval:
+          req.actor.type === "agent" &&
+          !requestRewritesPolicy &&
+          effectiveDeliveryRequirement === existing.deliveryRequirement &&
+          isPendingFinalAgentReviewApproval(existing, {
+            actorAgentId: actor.agentId ?? null,
+            decision: transition.decision,
+            nextExecutionState: transition.patch.executionState,
+          }),
       });
       if (!outcome.ok) {
         res.status(outcome.status).json(outcome.body);
@@ -22056,6 +23393,7 @@ export function issueRoutes(
       doneOverrideAccepted = outcome.overrideAccepted === true;
       pendingCloseRowAudits = outcome.closeRowAudits;
       finalizePatchLandingDebt = outcome.finalizeLandingDebt;
+      patchApprovalStampHeadSha = outcome.approvalStampHeadSha;
       if (outcome.noRepositoryLanding === true) {
         noRepositoryLandingCloser = closingActor;
         recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
@@ -22078,6 +23416,9 @@ export function issueRoutes(
           prefetched: finalDeliveryPrefetch,
         });
       }
+      if (recordedApprovalClose && transition.decision) {
+        recordedApprovalCloseBinding = await bindRecordedApprovalClose(existing, recordedApprovalClose, durableCloseOverride);
+      }
     } else if (transition.decision) {
       if (terminalApprovalNeedsPreflight) {
         deferFinalDeliveryPrefetch = Boolean(existing.assigneeAgentId && (assigneeWillChange || terminalizingIssue));
@@ -22093,6 +23434,13 @@ export function issueRoutes(
         });
       }
     }
+    // The override is explicit: one that admits no refused close is refused, not ignored.
+    if (durableCloseOverride && !(recordedApprovalCloseBinding && "override" in recordedApprovalCloseBinding)) {
+      throw conflict(
+        "The head rule does not refuse this request, so the override does not apply; send it only with a close that is refused for an unproven or mismatched head.",
+        { code: "durable_approval_close_override_not_applicable", issueId: existing.id },
+      );
+    }
 
     // An execution decision was computed from the unlocked read. Compare it
     // under the issue row lock before any runner stop, and again inside the
@@ -22104,6 +23452,7 @@ export function issueRoutes(
     // that already-authorized stop is not rolled back.
     const assertPatchExecutionDecisionLock = async (
       tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+      { afterNoRepositoryLanding = false }: { afterNoRepositoryLanding?: boolean } = {},
     ) => {
       const readState = parseIssueExecutionState(existing.executionState);
       const recordsDecision = Boolean(transition.decision);
@@ -22115,8 +23464,44 @@ export function issueRoutes(
             nextExecutionPolicy?.stallEscalation ||
             readState?.stallHandoff,
           ));
-      if (!stallLockRequired && !recordsDecision && !durableApprovalClose) return;
+      // SUP-24240: a close to `done` that records no decision (every stage holds
+      // a durable approval, or the card has no review ladder) still writes from
+      // the unlocked read, so it takes the same snapshot compare as a decided
+      // close.
+      const doneSnapshotDeferred = noRepositoryLandingCloser !== null && !afterNoRepositoryLanding;
+      const snapshotCompareRequired = recordsDecision || (isDoneRequest && !doneSnapshotDeferred);
+      const computedSkipClose = trustedSameRequestSkippedIds.length > 0;
+      if (!stallLockRequired && !snapshotCompareRequired && !durableApprovalClose && !computedSkipClose && !recordedApprovalClose) return;
       const locked = await svc.getByIdForUpdate(id, tx);
+      if (
+        computedSkipClose &&
+        locked &&
+        isPendingExecutionLadderUnresolvable(
+          normalizeIssueExecutionPolicy(locked.executionPolicy ?? null),
+          locked.executionState,
+        )
+      ) {
+        throw unresolvableLadderConflict();
+      }
+      if (computedSkipClose && locked) {
+        const rowMoved =
+          !isDeepStrictEqual(locked.executionPolicy ?? null, existing.executionPolicy ?? null) ||
+          locked.assigneeAgentId !== existing.assigneeAgentId ||
+          locked.assigneeUserId !== existing.assigneeUserId ||
+          !isDeepStrictEqual(locked.executionState ?? null, existing.executionState ?? null);
+        if (rowMoved) {
+          const recomputedSkipped = recomputedSkippedStageIds(
+            locked,
+            normalizeIssueExecutionPolicy(locked.executionPolicy ?? null),
+          );
+          if (trustedSameRequestSkippedIds.some((id) => !recomputedSkipped.includes(id))) {
+            throw conflict(
+              "The execution policy or execution state changed while this close was in flight; a review stage this request auto-skipped is no longer skipped. Re-read the issue before closing it.",
+              { code: "execution_skip_close_conflict", issueId: existing.id },
+            );
+          }
+        }
+      }
       // SUP-24054 (release-assurance B3): the durable approvals were read
       // without the row lock. Re-read the policy, the execution state and the
       // decision rows under it, so a board re-arm, a reviewer's changes_requested
@@ -22124,8 +23509,8 @@ export function issueRoutes(
       // being overwritten by it. A `done` PATCH always takes the transactional
       // write path (`reviewPolicySensitiveMutationRequested`), which runs this.
       if (durableApprovalClose) {
-        const lockedApprovedStageIds = locked
-          ? await loadDurablyApprovedStageIdsForDone(tx as unknown as Db, {
+        const lockedApprovals = locked
+          ? await loadDurableApprovalsForDone(tx as unknown as Db, {
               issue: locked,
               policy: nextExecutionPolicy,
               requestedStatus: "done",
@@ -22134,7 +23519,7 @@ export function issueRoutes(
           : undefined;
         if (
           !isDeepStrictEqual(locked?.executionPolicy ?? null, existing.executionPolicy ?? null) ||
-          !nextExecutionPolicy!.stages.every((stage) => lockedApprovedStageIds?.includes(stage.id))
+          !nextExecutionPolicy!.stages.every((stage) => lockedApprovals?.stageIds.includes(stage.id))
         ) {
           throw conflict(
             "The execution policy, the execution state or the stage decisions changed while this close was in flight; the card was not closed. Re-read the issue before closing it.",
@@ -22142,7 +23527,15 @@ export function issueRoutes(
           );
         }
       }
-      if (!stallLockRequired && !recordsDecision) return;
+      if (recordedApprovalClose && locked) {
+        await assertRecordedApprovalCloseStillBound(
+          tx as unknown as Db,
+          locked,
+          { ...recordedApprovalClose, states: [locked.executionState, transition.patch.executionState] },
+          recordedApprovalCloseBinding,
+        );
+      }
+      if (!stallLockRequired && !snapshotCompareRequired) return;
       const lockedState = parseIssueExecutionState(locked?.executionState ?? null);
       if (
         stallLockRequired && (
@@ -22166,6 +23559,18 @@ export function issueRoutes(
         existing.id,
         existing.status,
       );
+      // SUP-24233 (release assurance B2): the status compare above cannot see a
+      // status that moved away and back (a concurrent close, then a reopen to
+      // the same status with the same null projection). Every status write
+      // advances `statusVersion` (database trigger), so a close whose read is
+      // older than any status write under the lock refuses instead of landing
+      // after that reopen.
+      if (isDoneRequest && !doneSnapshotDeferred && (locked?.statusVersion ?? null) !== (existing.statusVersion ?? null)) {
+        throw conflict(
+          "The issue status changed while this close was in flight (for example a reopen); the card was not closed. Re-read the issue before closing it.",
+          { code: "done_close_status_conflict", issueId: existing.id },
+        );
+      }
     };
     if (
       transition.decision &&
@@ -22178,9 +23583,9 @@ export function issueRoutes(
     }
 
     // Only this request may finish a mutation that intentionally stops its
-    // own run (for example handing work to a signoff reviewer).
+    // own run (the terminalization stop below).
     const issueMutationStopId = randomUUID();
-    if (assigneeWillChange && existing.assigneeAgentId) {
+    if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
       rejectExpectedUpdatedAtBeforeSideEffect();
       if (!preparedReviewEntry) {
         await stopRunnerGoalForOwnershipChange({
@@ -22236,7 +23641,7 @@ export function issueRoutes(
     }
 
     if (
-      !assigneeWillChange &&
+      req.actor.source !== "mcp_oauth" && !assigneeWillChange &&
       terminalizingIssue &&
       existing.assigneeAgentId
     ) {
@@ -22276,58 +23681,53 @@ export function issueRoutes(
       }
     }
     if (deferFinalDeliveryPrefetch) {
-      try {
-        const afterStop = await svc.getById(existing.id);
-        const withoutRunRelease = (row: object) => {
-          const { updatedAt: _u, executionRunId: _r, executionAgentNameKey: _k, executionLockedAt: _l, checkoutRunId: _c, ...rest } = row as Record<string, unknown>;
-          return rest;
-        };
-        // Agent mutation authorization can atomically adopt a stale checkout into
-        // this request's live run before the first external certificate is taken.
-        // That write changes only run links and stamps both times identically;
-        // any later timestamp write still makes this pre-certificate check stale.
-        const adoptedOwnCheckout = afterStop !== null &&
-          req.actor.type === "agent" &&
-          actor.runId !== null &&
-          existing.status === "in_progress" &&
-          existing.assigneeAgentId === req.actor.agentId &&
-          existing.checkoutRunId !== actor.runId &&
-          afterStop.checkoutRunId === actor.runId &&
-          afterStop.executionRunId === actor.runId &&
-          afterStop.executionLockedAt !== null &&
-          afterStop.executionLockedAt.getTime() === afterStop.updatedAt.getTime();
-        if (
-          !afterStop ||
-          !isDeepStrictEqual(issueRowWithFoldedDecisionAgentIds(withoutRunRelease(afterStop)), issueRowWithFoldedDecisionAgentIds(withoutRunRelease(existing))) ||
-          (!adoptedOwnCheckout && !isDeepStrictEqual(issueRowWithFoldedDecisionAgentIds(afterStop), issueRowWithFoldedDecisionAgentIds(existing))) ||
-          hasUnexpectedRunLink(afterStop) ||
-          (await readFinalDeliveryBinding(db, afterStop)) !== originalDeliveryBinding
-        ) {
-          throw conflict("Card or delivery binding changed before the final delivery preflight; retry the final verdict", {
-            code: "approval_final_delivery_preflight_stale",
-            reason: "head_moved: card or delivery binding changed before final delivery preflight",
-          });
-        }
-        if (effectiveDeliveryRequirement !== "record_only") {
-          finalDeliveryPrefetch = await prefetchFinalDelivery(
-            effectiveDeliveryRequirement === afterStop.deliveryRequirement
-              ? afterStop
-              : { ...afterStop, deliveryRequirement: effectiveDeliveryRequirement },
-          );
-        }
-        await preflightTerminalApproval(
+      const afterStop = await svc.getById(existing.id);
+      const withoutRunRelease = (row: object) => {
+        const { updatedAt: _u, executionRunId: _r, executionAgentNameKey: _k, executionLockedAt: _l, checkoutRunId: _c, ...rest } = row as Record<string, unknown>;
+        return rest;
+      };
+      // Agent mutation authorization can atomically adopt a stale checkout into
+      // this request's live run before the first external certificate is taken.
+      // That write changes only run links and stamps both times identically;
+      // any later timestamp write still makes this pre-certificate check stale.
+      const adoptedOwnCheckout = afterStop !== null &&
+        req.actor.type === "agent" &&
+        actor.runId !== null &&
+        existing.status === "in_progress" &&
+        existing.assigneeAgentId === req.actor.agentId &&
+        existing.checkoutRunId !== actor.runId &&
+        afterStop.checkoutRunId === actor.runId &&
+        afterStop.executionRunId === actor.runId &&
+        afterStop.executionLockedAt !== null &&
+        afterStop.executionLockedAt.getTime() === afterStop.updatedAt.getTime();
+      if (
+        !afterStop ||
+        !isDeepStrictEqual(issueRowWithFoldedDecisionAgentIds(withoutRunRelease(afterStop)), issueRowWithFoldedDecisionAgentIds(withoutRunRelease(existing))) ||
+        (!adoptedOwnCheckout && !isDeepStrictEqual(issueRowWithFoldedDecisionAgentIds(afterStop), issueRowWithFoldedDecisionAgentIds(existing))) ||
+        hasUnexpectedRunLink(afterStop) ||
+        (await readFinalDeliveryBinding(db, afterStop)) !== originalDeliveryBinding
+      ) {
+        throw conflict("Card or delivery binding changed before the final delivery preflight; retry the final verdict", {
+          code: "approval_final_delivery_preflight_stale",
+          reason: "head_moved: card or delivery binding changed before final delivery preflight",
+        });
+      }
+      if (effectiveDeliveryRequirement !== "record_only") {
+        finalDeliveryPrefetch = await prefetchFinalDelivery(
           effectiveDeliveryRequirement === afterStop.deliveryRequirement
             ? afterStop
             : { ...afterStop, deliveryRequirement: effectiveDeliveryRequirement },
-          updateFields,
-          transition.decision,
-          nextExecutionPolicy,
-          { overrideAccepted: doneOverrideAccepted, zeroDeltaProven: zeroDeltaCloseMeasurement !== null, prefetched: finalDeliveryPrefetch },
         );
-      } catch (err) {
-        await rewakeSuppressedReassignmentRun();
-        throw err;
       }
+      await preflightTerminalApproval(
+        effectiveDeliveryRequirement === afterStop.deliveryRequirement
+          ? afterStop
+          : { ...afterStop, deliveryRequirement: effectiveDeliveryRequirement },
+        updateFields,
+        transition.decision,
+        nextExecutionPolicy,
+        { overrideAccepted: doneOverrideAccepted, zeroDeltaProven: zeroDeltaCloseMeasurement !== null, prefetched: finalDeliveryPrefetch },
+      );
     }
     const nextParentId = updateFields.parentId === undefined
       ? existing.parentId
@@ -22351,28 +23751,22 @@ export function issueRoutes(
         ? updateFields.parentLinkKind
         : existing.parentLinkKind;
 
-    let shouldRelayStop = false;
-    try {
-      shouldRelayStop =
-        Boolean(nextParentId) &&
-        existing.status !== updateFields.status &&
-        (updateFields.status === "blocked" || updateFields.status === "cancelled") &&
-        await directParentReportDisabledForIssue({
-          companyId: existing.companyId,
-          projectId: updateFields.projectId === undefined
-            ? existing.projectId
-            : updateFields.projectId as string | null,
-          executionPolicy: updateFields.executionPolicy === undefined
-            ? existing.executionPolicy
-            : updateFields.executionPolicy,
-          assigneeAgentId: nextAssigneeAgentId,
-          checkoutRunId: existing.checkoutRunId,
-          executionRunId: existing.executionRunId,
-        });
-    } catch (err) {
-      await rewakeSuppressedReassignmentRun();
-      throw err;
-    }
+    const shouldRelayStop =
+      Boolean(nextParentId) &&
+      existing.status !== updateFields.status &&
+      (updateFields.status === "blocked" || updateFields.status === "cancelled") &&
+      await directParentReportDisabledForIssue({
+        companyId: existing.companyId,
+        projectId: updateFields.projectId === undefined
+          ? existing.projectId
+          : updateFields.projectId as string | null,
+        executionPolicy: updateFields.executionPolicy === undefined
+          ? existing.executionPolicy
+          : updateFields.executionPolicy,
+        assigneeAgentId: nextAssigneeAgentId,
+        checkoutRunId: existing.checkoutRunId,
+        executionRunId: existing.executionRunId,
+      });
     const stopRelayResult: {
       value: Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>;
     } = { value: null };
@@ -22418,6 +23812,7 @@ export function issueRoutes(
     ) => {
       const lockedExisting = await svc.getByIdForUpdate(id, tx);
       if (!lockedExisting) return false;
+      if (mcpReviewSensitiveMutation) await assertMcpTaskParticipation(tx ?? db, lockedExisting);
       const lockedPolicyChangeRequested =
         req.body.reviewPolicy !== undefined
         && req.body.reviewPolicy !== lockedExisting.reviewPolicy;
@@ -22478,20 +23873,13 @@ export function issueRoutes(
     let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
     let reopenedGeneration: number | null = null;
     if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate)) {
-      let reopenOutcome;
-      try {
-        reopenOutcome = await reopenClosedIssueExecutionWorkspaceOrRespond(
-          req,
-          res,
-          existing,
-          closedExecutionWorkspace,
-        );
-      } catch (err) {
-        await rewakeSuppressedReassignmentRun();
-        throw err;
-      }
+      const reopenOutcome = await reopenClosedIssueExecutionWorkspaceOrRespond(
+        req,
+        res,
+        existing,
+        closedExecutionWorkspace,
+      );
       if (reopenOutcome === null) {
-        await rewakeSuppressedReassignmentRun();
         return;
       }
       // Install the guard only when this request set the reopen-pending flag. A
@@ -22532,15 +23920,9 @@ export function issueRoutes(
     let deduplicatedFromCommentId: string | null = null;
     let commentHandledInTransaction = false;
     let reviewEntryReceiptId: string | undefined;
-    let attachmentCommentSourceTrust;
-    try {
-      attachmentCommentSourceTrust = commentAttachmentIds?.length
-        ? await sourceTrustForActorWrite(existing, actor)
-        : undefined;
-    } catch (err) {
-      await rewakeSuppressedReassignmentRun();
-      throw err;
-    }
+    const attachmentCommentSourceTrust = commentAttachmentIds?.length
+      ? await sourceTrustForActorWrite(existing, actor)
+      : undefined;
     // The in-scope `done` refusal below must run inside the update transaction,
     // under the same update lock that serializes concurrent mutations. Force the
     // transactional path when the gap is present so the guarantee is self-contained
@@ -23018,6 +24400,11 @@ export function issueRoutes(
               issueId: existing.id,
               details: noRepositoryLandingAuditDetails(verdict.measurement),
             });
+            // The measured no-repository close refuses a racing close with its
+            // own typed outcome above, so its snapshot compare runs after it.
+            if (!transition.decision) {
+              await assertPatchExecutionDecisionLock(tx, { afterNoRepositoryLanding: true });
+            }
           }
 
           // SUP-24402: compare-and-set against the zero-delta measurement
@@ -23065,10 +24452,24 @@ export function issueRoutes(
               boardApiKeyId: actor.boardApiKeyId,
               agentId: actor.agentId, runId: actor.runId,
               action: "issue.review_entry_accepted", entityType: "issue", entityId: updated.id, issueId: updated.id,
-              details: { receiptId: reviewEntryReceiptId, stageId: entryProof.evidence.stageId },
+              details: {
+                receiptId: reviewEntryReceiptId, stageId: entryProof.evidence.stageId,
+                kind: reviewEntryPrecondition.kind, baseSha: entryProof.evidence.baseSha, headSha: entryProof.evidence.headSha,
+              },
             }, postCommitActivityPublications);
           }
           if (updated.status === "done") await finalizePatchLandingDebt?.(tx as unknown as Db, updated);
+          // SUP-24233: the board override of the delivered-head proof commits
+          // with the close it admitted, so the reason is on the card for audit.
+          if (updated.status === "done" && recordedApprovalCloseBinding && "override" in recordedApprovalCloseBinding) {
+            await logActivityInTransaction(tx as unknown as Db, {
+              companyId: updated.companyId, actorType: actor.actorType, actorId: actor.actorId,
+              boardApiKeyId: actor.boardApiKeyId,
+              agentId: actor.agentId, runId: actor.runId,
+              action: "issue.durable_approval_close_override", entityType: "issue", entityId: updated.id, issueId: updated.id,
+              details: recordedApprovalCloseBinding.override,
+            }, postCommitActivityPublications);
+          }
           // SUP-23925: the tier1/tier2 close rows commit on THIS transaction,
           // only after the terminal write landed, so a refused or raced close
           // cannot leave an orphan close row behind.
@@ -23164,6 +24565,7 @@ export function issueRoutes(
               body: decision.body,
               createdByRunId: actor.runId ?? null,
               ...certifiedExecutionDecisionBinding(existing.executionState, updated.executionState, decisionId),
+              ...(patchApprovalStampHeadSha && updated.status === "done" ? { deliveredHeadSha: patchApprovalStampHeadSha } : {}),
             });
             // R20: the hand-off to the stall arbiter commits with the
             // reviewer's decision that triggered it, never without it.
@@ -23314,7 +24716,6 @@ export function issueRoutes(
         issue = await updateIssue();
       }
     } catch (err) {
-      await rewakeSuppressedReassignmentRun();
       const databaseError = err as { code?: string; cause?: { code?: string } };
       if (preparedReviewEntry && ["55P03", "40P01", "57014"].includes(databaseError.cause?.code ?? databaseError.code ?? "")) {
         throw conflict("Review-entry authority is busy or changed; read the issue and receipts before submitting again.", {
@@ -23461,13 +24862,9 @@ export function issueRoutes(
       throw err;
     }
     if (!issue) {
-      await rewakeSuppressedReassignmentRun();
       res.status(404).json({ error: "Issue not found" });
       return;
     }
-    // The reassignment has committed; the suppressed cancel stands and the
-    // compensation scope above is disarmed.
-    suppressedReassignmentCancelledRun = null;
     recordDeferredGuardSkipDisposition?.();
     if (preparedReviewEntry && existing.assigneeAgentId) {
       await stopRunnerGoalForOwnershipChange({
@@ -23685,18 +25082,19 @@ export function issueRoutes(
       blockedBy?: unknown;
       blocks?: unknown;
       activeRecoveryAction?: unknown;
-      relatedWork?: Awaited<ReturnType<typeof issueReferencesSvc.listIssueReferenceSummary>>;
+      relatedWork?: unknown;
       referencedIssueIdentifiers?: string[];
     } = issue;
     let updatedRelations: Awaited<ReturnType<typeof svc.getRelationSummaries>> | null = null;
     if (issue && Array.isArray(req.body.blockedByIssueIds)) {
       updatedRelations = await svc.getRelationSummaries(issue.id);
+      const visibleUpdatedRelations = await redactIssueRelationEdges(req, issue.companyId, updatedRelations);
       issueResponse = {
         ...issue,
         blockedByIssueIds:
           issue.blockedByIssueIds ?? [...new Set(req.body.blockedByIssueIds as string[])].sort(),
-        blockedBy: updatedRelations.blockedBy,
-        blocks: updatedRelations.blocks,
+        blockedBy: visibleUpdatedRelations.blockedBy,
+        blocks: visibleUpdatedRelations.blocks,
       };
     }
 
@@ -24169,10 +25567,15 @@ export function issueRoutes(
           commentReferenceSummaryBefore ?? await issueReferencesSvc.listIssueReferenceSummary(issue.id),
           commentReferenceSummaryAfter,
         );
+        const visibleCommentReferenceSummary = await redactIssueReferenceEdges(
+          req,
+          issue.companyId,
+          commentReferenceSummaryAfter,
+        );
         issueResponse = {
           ...issueResponse,
-          relatedWork: commentReferenceSummaryAfter,
-          referencedIssueIdentifiers: commentReferenceSummaryAfter.outbound.map(
+          relatedWork: visibleCommentReferenceSummary,
+          referencedIssueIdentifiers: visibleCommentReferenceSummary.outbound.map(
             (item) => item.issue.identifier ?? item.issue.id,
           ),
         };
@@ -24317,10 +25720,15 @@ export function issueRoutes(
         commentReferenceSummaryBefore,
         commentReferenceSummaryAfter,
       );
+      const visibleCommentReferenceSummary = await redactIssueReferenceEdges(
+        req,
+        issue.companyId,
+        commentReferenceSummaryAfter,
+      );
       issueResponse = {
         ...issueResponse,
-        relatedWork: commentReferenceSummaryAfter,
-        referencedIssueIdentifiers: commentReferenceSummaryAfter.outbound.map(
+        relatedWork: visibleCommentReferenceSummary,
+        referencedIssueIdentifiers: visibleCommentReferenceSummary.outbound.map(
           (item) => item.issue.identifier ?? item.issue.id,
         ),
       };
@@ -24392,10 +25800,11 @@ export function issueRoutes(
       }
 
     } else if (updateReferenceSummaryAfter) {
+      const visibleUpdateReferenceSummary = await redactIssueReferenceEdges(req, issue.companyId, updateReferenceSummaryAfter);
       issueResponse = {
         ...issueResponse,
-        relatedWork: updateReferenceSummaryAfter,
-        referencedIssueIdentifiers: updateReferenceSummaryAfter.outbound.map(
+        relatedWork: visibleUpdateReferenceSummary,
+        referencedIssueIdentifiers: visibleUpdateReferenceSummary.outbound.map(
           (item) => item.issue.identifier ?? item.issue.id,
         ),
       };
@@ -26137,7 +27546,18 @@ export function issueRoutes(
         decision: MergeArmingDecision | null | undefined;
       } | null = null;
       let escalationCertifiedDelivery: Record<string, unknown> | null = null;
+      // SUP-24233: a final-stage escalation approval rests on the other stages'
+      // recorded approvals, like a final-stage approval on the other doors.
+      let escalationRecordedClose: RecordedApprovalClose | null = null;
+      let escalationCloseBinding: RecordedApprovalCloseBinding | undefined;
       if (reviewEscalationCompletesLadder) {
+        escalationRecordedClose = {
+          policy: normalizeIssueExecutionPolicy(issue.executionPolicy ?? null),
+          states: [issue.executionState],
+          skippedStageIds: [],
+          coversPolicy: false,
+          decidedStageId: parseIssueExecutionState(issue.executionState)?.currentStageId ?? null,
+        };
         const closeOutcome = await evaluateDoneTransitionGuards({
           issue,
           override: null,
@@ -26185,6 +27605,7 @@ export function issueRoutes(
         await preflightTerminalApproval(issue, projected.patch, projected.decision, issue.executionPolicy, {
           prefetched: escalationApproval?.prefetch,
         });
+        escalationCloseBinding = await bindRecordedApprovalClose(issue, escalationRecordedClose, null);
         const projectedState = projected.patch.executionState as Record<string, unknown> | undefined;
         if (projected.decision && projectedState) {
           const { finalDelivery, ...projectedApprovalStatus } =
@@ -26195,6 +27616,48 @@ export function issueRoutes(
             ...issue.executionState,
             approvalStatus: projectedState.approvalStatus === undefined ? undefined : projectedApprovalStatus,
           };
+        }
+      }
+      // SUP-24788: an explicitly flagged weekly-report publication confirmation
+      // closes its record_only issue when the addressed human accepts it. Every
+      // condition is read from the stored issue and interaction, never from the
+      // request; the service re-checks them under the row locks. The normal
+      // done-transition guard runs before the accept, so a refusal leaves the
+      // issue and the interaction pending. Ineligible shapes keep the ordinary
+      // accept.
+      let closeIssueOnAccept =
+        !reviewEscalationAccept &&
+        current.kind === "request_confirmation" &&
+        req.actor.type === "board" &&
+        closeIssueOnAcceptIneligibleReason({
+          issue,
+          interaction: current,
+          acceptingUserId: req.actor.userId ?? null,
+        }) === null &&
+        (await closeOnAcceptCardBindingIneligibleReason(db, issue, current)) === null;
+      let closeOnAcceptGuardSnapshot: string | undefined;
+      let recordCloseOnAcceptGuardDisposition: (() => void) | undefined;
+      let closeOnAcceptFinalizeLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
+      if (closeIssueOnAccept) {
+        // Snapshot first, then let the guard read a fresh row: any change after
+        // the snapshot refuses under the lock instead of being baked into it.
+        closeOnAcceptGuardSnapshot = await interactionSvc.readCloseOnAcceptGuardSnapshot(issue);
+        const [guardIssue = null] = await db.select().from(issueRows)
+          .where(and(eq(issueRows.companyId, issue.companyId), eq(issueRows.id, issue.id)));
+        if (!guardIssue) throw notFound("Issue not found");
+        const acceptingUserId = req.actor.type === "board" ? (req.actor.userId ?? "") : "";
+        // A stage that close-on-accept may not decide (or a done that would start
+        // one) keeps the confirmation an ordinary accept instead of refusing it.
+        if ((await closeOnAcceptStageIneligibleReason(db, guardIssue, current, acceptingUserId)) !== null) {
+          closeIssueOnAccept = false;
+        } else {
+          const closeOutcome = await preflightCloseOnAcceptDoneTransition(guardIssue, acceptingUserId, true);
+          if (!closeOutcome.ok) {
+            res.status(closeOutcome.status).json(closeOutcome.body);
+            return;
+          }
+          recordCloseOnAcceptGuardDisposition = closeOutcome.recordGuardSkipDisposition;
+          closeOnAcceptFinalizeLandingDebt = closeOutcome.finalizeLandingDebt;
         }
       }
       const acceptActor = {
@@ -26227,11 +27690,37 @@ export function issueRoutes(
         certifiedFinalDelivery: escalationCertifiedDelivery,
       });
       const acceptedEscalationDecision: { value: Awaited<ReturnType<typeof applyEscalationApproval>> } = { value: null };
-      const { interaction, createdIssues, continuationIssue } = reviewEscalationAccept
+      // Native completion review: prepare landing proof outside any lock; the
+      // service finalizes it, or applies a board note, under the issue lock.
+      let finalizeLandingProof: ((tx: Db, locked: LandingDebtCloseRow) => Promise<void>) | undefined;
+      if (req.actor.type === "board" && isNativeCompletionReview(current) && issue.status === "in_review") {
+        const debt = await prepareLandingDebtClose(db, issue);
+        if (debt.owed) {
+          const measured = await evaluateDoneTransitionGuard(
+            db, issue, null, true, undefined, true,
+            // Same board proof the PATCH close accepts (SUP-25193).
+            { acceptBoardLandingProof: true },
+          );
+          if (measured.allowed && measured.landingVerified) {
+            finalizeLandingProof = (tx, locked) => debt.finalize(tx, locked, measured);
+          }
+        }
+      }
+      const { interaction, createdIssues, continuationIssue, closeOnAccept } = reviewEscalationAccept
         ? await interactionSvc.acceptInteraction(...acceptArgs, {
             // The decision commits in the interaction's transaction, under the issue
             // lock taken by the revalidation, so a stale verdict leaves both pending.
             afterResolveInTransaction: async (tx) => {
+              if (escalationRecordedClose) {
+                const lockedIssue = await svc.getByIdForUpdate(issue.id, tx as unknown as Db);
+                if (!lockedIssue) throw notFound("Issue not found");
+                await assertRecordedApprovalCloseStillBound(
+                  tx as unknown as Db,
+                  lockedIssue,
+                  { ...escalationRecordedClose, states: [lockedIssue.executionState] },
+                  escalationCloseBinding,
+                );
+              }
               acceptedEscalationDecision.value = await applyEscalationApproval(tx as unknown as Db);
               if (acceptedEscalationDecision.value?.issue.status === "done") {
                 await finalizeInteractionLandingDebt?.(tx as unknown as Db, acceptedEscalationDecision.value.issue);
@@ -26278,9 +27767,18 @@ export function issueRoutes(
               },
             } : {}),
           })
-        : await interactionSvc.acceptInteraction(...acceptArgs);
+        : closeIssueOnAccept
+          ? await interactionSvc.acceptInteraction(...acceptArgs, {
+              closeIssueOnAccept: true,
+              closeOnAcceptGuardSnapshot,
+              // The close runs the same landing-debt finalize as every other done door.
+              closeOnAcceptFinalizeLandingDebt,
+            })
+          : await interactionSvc.acceptInteraction(...acceptArgs, ...(finalizeLandingProof ? [{ finalizeLandingProof }] as const : []));
       for (const publication of deferredPostCommit.activityPublications) publishActivity(publication);
       await flushIssuePostCommitActions(deferredPostCommit.postCommitActions);
+      if (closeOnAccept) recordCloseOnAcceptGuardDisposition?.();
+      await runCloseOnAcceptTerminalEffects(closeOnAccept, actor);
       let resolvedContinuationIssue = continuationIssue;
       // SUP-14919: accepting a review round-cap escalation resolves the stage as
       // a decision instead of vanishing. The interaction's own resolution leaves
@@ -26588,6 +28086,67 @@ export function issueRoutes(
       });
 
       res.json(continuationInteraction);
+    },
+  );
+
+  // SUP-24788: operator-invoked reconciliation for the one allowlisted
+  // acceptance that predates close-on-accept. It is never run automatically.
+  // Only the human who accepted the confirmation may invoke it; it re-runs the
+  // normal done-transition preflight and the shared close transition, and a
+  // repeat call is a verified no-op. Every other issue/interaction pair is 404.
+  router.post(
+    "/issues/:id/interactions/:interactionId/reconcile-close-on-accept",
+    async (req, res) => {
+      assertBoard(req);
+      const id = req.params.id as string;
+      const interactionId = req.params.interactionId as string;
+      const issue = await getAccessibleResource(
+        req,
+        res,
+        svc.getById(id),
+        "Issue not found",
+      );
+      if (!issue) return;
+      if (!isCloseOnAcceptReconciliationAllowlisted(issue.id, interactionId)) {
+        throw notFound("Interaction not found");
+      }
+      const userId = req.actor.type === "board" ? (req.actor.userId ?? null) : null;
+      if (!userId) {
+        throw forbidden("Close-on-accept reconciliation requires an authenticated human user");
+      }
+      const interactionSvc = issueThreadInteractionService(db);
+      if (await interactionSvc.hasAppliedCloseOnAcceptReconciliation(issue, interactionId)) {
+        res.json({ outcome: "already_applied", issueId: issue.id, interactionId });
+        return;
+      }
+      const guardSnapshot = await interactionSvc.readCloseOnAcceptGuardSnapshot(issue);
+      const [guardIssue = null] = await db.select().from(issueRows)
+        .where(and(eq(issueRows.companyId, issue.companyId), eq(issueRows.id, issue.id)));
+      if (!guardIssue) throw notFound("Issue not found");
+      const closeOutcome = await preflightCloseOnAcceptDoneTransition(guardIssue, userId, true);
+      if (!closeOutcome.ok) {
+        res.status(closeOutcome.status).json(closeOutcome.body);
+        return;
+      }
+      const reconciled = await interactionSvc.reconcileAcceptedConfirmationClose(
+        issue,
+        interactionId,
+        { userId, boardApiKeyId: getActorInfo(req).boardApiKeyId },
+        guardSnapshot,
+        closeOutcome.finalizeLandingDebt,
+      );
+      if (reconciled.outcome === "applied") {
+        closeOutcome.recordGuardSkipDisposition?.();
+        await runCloseOnAcceptTerminalEffects(reconciled.closeOnAccept, getActorInfo(req));
+      }
+      res.json({
+        outcome: reconciled.outcome,
+        issueId: issue.id,
+        interactionId,
+        ...(reconciled.outcome === "applied"
+          ? { status: reconciled.closeOnAccept.issue.status }
+          : {}),
+      });
     },
   );
 
@@ -28056,6 +29615,12 @@ export function issueRoutes(
     const currentExecutionPolicy = normalizeIssueExecutionPolicy(currentIssue.executionPolicy ?? null);
     let pendingAutoApproveCloseRowAudits: Array<Parameters<typeof logActivity>[1]> = [];
     let finalizeAutoApproveLandingDebt: ((tx: Db, locked: IssueRowForLandingDebt) => Promise<void>) | undefined;
+    let autoApproveApprovalStampHeadSha: string | undefined;
+    // SUP-24233: a final-stage approval comment that closes the card rests on
+    // the other stages' recorded approvals; on a card with review history they
+    // must all name the proven delivered head (re-checked under the row lock).
+    let autoApproveRecordedClose: RecordedApprovalClose | null = null;
+    let autoApproveCloseBinding: RecordedApprovalCloseBinding | undefined;
     const shouldAutoApproveReviewComment =
       currentIssue.status === "in_review" &&
       currentExecutionState?.status === "pending" &&
@@ -28078,7 +29643,7 @@ export function issueRoutes(
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
         commentBody,
-        decidedStageIds: await loadDurablyApprovedStageIdsForDone(db, {
+        decidedStageIds: (await loadDurableApprovalsForDone(db, {
           issue: currentIssue,
           policy: currentExecutionPolicy,
           requestedStatus: "done",
@@ -28086,7 +29651,7 @@ export function issueRoutes(
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
-        }),
+        }))?.stageIds,
       });
 
       // This route is a second door onto `done` and used to run neither done-guard, so
@@ -28110,6 +29675,15 @@ export function issueRoutes(
         if (transition.decision) transition.decision.body = commentBody;
       }
       if (autoApproveEffectiveStatus === "done" && currentIssue.status !== "done") {
+        if (transition.decision && currentExecutionPolicy?.stages.length) {
+          autoApproveRecordedClose = {
+            policy: currentExecutionPolicy,
+            states: [currentIssue.executionState, transition.patch.executionState],
+            skippedStageIds: [],
+            coversPolicy: false,
+            decidedStageId: transition.decision.stageId,
+          };
+        }
         const outcome = await evaluateDoneTransitionGuards({
           issue: currentIssue,
           override: null,
@@ -28127,6 +29701,13 @@ export function issueRoutes(
             agentId: actor.agentId ?? null,
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
+          pendingFinalAgentReviewApproval:
+            req.actor.type === "agent" &&
+            isPendingFinalAgentReviewApproval(currentIssue, {
+              actorAgentId: actor.agentId ?? null,
+              decision: transition.decision,
+              nextExecutionState: transition.patch.executionState,
+            }),
         });
         if (!outcome.ok) {
           res.status(outcome.status).json(outcome.body);
@@ -28136,6 +29717,7 @@ export function issueRoutes(
         // the auto-approval transaction below, only after the terminal write.
         pendingAutoApproveCloseRowAudits = outcome.closeRowAudits;
         finalizeAutoApproveLandingDebt = outcome.finalizeLandingDebt;
+        autoApproveApprovalStampHeadSha = outcome.approvalStampHeadSha;
       }
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
@@ -28162,6 +29744,9 @@ export function issueRoutes(
       await preflightTerminalApproval(currentIssue, transition.patch, transition.decision, currentExecutionPolicy, {
         prefetched: finalDeliveryPrefetch,
       });
+      if (autoApproveRecordedClose) {
+        autoApproveCloseBinding = await bindRecordedApprovalClose(currentIssue, autoApproveRecordedClose, null);
+      }
 
       issueBeforeCommentDecision = currentIssue;
       const updatePatch = {
@@ -28206,6 +29791,14 @@ export function issueRoutes(
               currentIssue.id,
               currentIssue.status,
             );
+            if (autoApproveRecordedClose) {
+              await assertRecordedApprovalCloseStillBound(
+                tx as unknown as Db,
+                lockedIssue,
+                { ...autoApproveRecordedClose, states: [lockedIssue.executionState, transition.patch.executionState] },
+                autoApproveCloseBinding,
+              );
+            }
           }
           if (
             lockedIssue &&
@@ -28265,6 +29858,9 @@ export function issueRoutes(
               body: transition.decision.body,
               createdByRunId: actor.runId ?? null,
               ...certifiedExecutionDecisionBinding(currentExecutionState, updated.executionState, decisionId),
+              ...(autoApproveApprovalStampHeadSha && updated.status === "done"
+                ? { deliveredHeadSha: autoApproveApprovalStampHeadSha }
+                : {}),
             });
           }
 

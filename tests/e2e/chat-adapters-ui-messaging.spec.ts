@@ -1438,6 +1438,14 @@ test.describe("Exact failed chat run retry", () => {
             ? `/${seed.prefix}/agents/${seed.agentId}/runs/${failedRunId}`
             : `/${seed.prefix}/inbox/all`;
         await page.goto(startPath);
+        if (surface === "agent run") {
+          // The agent route canonicalizes the UUID to the agent URL key, which
+          // reloads the agent and remounts the run view. Clicking before that
+          // redirect lets the remount discard the retry mutation's feedback.
+          await expect(page).toHaveURL(
+            new RegExp(`/${seed.prefix}/agents/maya/runs/${failedRunId}$`),
+          );
+        }
         const retry = page
           .getByRole("button", { name: "Retry", exact: true })
           .filter({ visible: true });
@@ -1467,12 +1475,11 @@ test.describe("Exact failed chat run retry", () => {
             await expect(toast).toHaveCSS("opacity", "1");
             await expect(toast).toBeInViewport();
           }
-          // Agent routes canonicalize the UUID to its human-readable URL key.
-          // The selected failed run must remain unchanged across that redirect.
+          // The selected failed run must remain unchanged after the denial.
           await expect(page).toHaveURL(
             surface === "agent run"
               ? new RegExp(
-                  `/${seed.prefix}/agents/(${seed.agentId}|maya)/runs/${failedRunId}$`,
+                  `/${seed.prefix}/agents/maya/runs/${failedRunId}$`,
                 )
               : new RegExp(`${startPath}$`),
           );

@@ -78,6 +78,24 @@ Entering `blocked` requires a routable waiting path. An issue may transition int
 
 When a structured unblock descriptor is the waiting path, Paperclip immediately notifies the named owner: an agent owner gets a wake, a user or board owner gets an inbox notification. Prose-only blocked — free-text that names an owner or action in a comment without any of the paths above — routes to nobody. It is rejected at the API or auto-classified as `needs_attention` with a board notification, never silently accepted as a healthy waiting state.
 
+Ordinary task questions are current input waits only while they still belong to
+the current human direction. A newer non-deleted human message on the same task
+makes an earlier ordinary question historical, without answering, cancelling,
+or accepting it. Agent-authored, run-attributed, derived-agent, and untrusted
+comments do not establish that direction. The server uses the same question
+classification in task context, completion feedback, governed waits, and native
+status finalization. Browser dismissal remains a local presentation preference.
+
+A historical question stays in the feed and remains answerable after completion.
+A later authorized human answer updates history without reopening or resuming
+work. Cancellation still expires the question. Its pending
+state alone does not block completion or require another reminder. Agents must
+continue authorized work that does not need the missing information, withdraw
+obsolete questions when evidence satisfies them, and name any input that still
+prevents the current work. New current questions still define a waiting path.
+Approvals, governed tool/credential/connection requests, and configured review
+stages retain their gates; a later message does not grant approval.
+
 A permission denial is not, by itself, a blocker. If an instructed step is denied at an authorization boundary but the issue's own deliverable is complete, the right disposition is `done`, not `blocked` (see the review-delegation rules in §6).
 
 This requirement is prospective-only on rollout: it applies to transitions into `blocked` made after the feature ships, gated on the blocked-transition timestamp against the rollout marker, not on issue `createdAt`. Issues already blocked at upgrade time are untouched — no backfilled notifications, no retroactive validation, no `needs_attention` storm on deploy. Triage of pre-existing prose-blocked issues is a one-time opt-in digest, not a default.
@@ -280,7 +298,11 @@ the run to the card. Held wakes on open cards are promoted when the run finishes
 including wakes on cards whose lock a status write cleared while the run was
 live, and when the silent-run hard-stop, stale-lock sweep, checkout self-heal,
 issue release, or admin force-release clears the lock. A promotion-only visit
-does not reopen a `done` or `cancelled` card. The stale-lock sweep also visits
+does not reopen a `done` or `cancelled` card. When the releasing run failed
+workspace validation, held wakes on a `done` or `cancelled` card are marked
+`skipped` with reason `issue_closed_workspace_validation_failed` instead of
+promoted, and held wakes on an open card stay deferred once the card's
+consecutive pre-adapter setup failures reach their bound. The stale-lock sweep also visits
 already-unlocked open cards with held wakes and promotes eligible work once no
 live holder remains. The stale-lock sweep
 also lapses a stamped hold whose issue-less author has produced no output for
@@ -330,14 +352,14 @@ assigns.
 
 A non-final workflow handoff may change the assignee while its issuing run is
 still running. Only an issuer whose run context names this issue is exempt from
-its own handoff PATCH's cancellation. For any other issuer, the handoff is saved
-first and cancellation is then attempted only for a run the route's existing
-lookup finds: the execution-lock holder or the assignee's issue-scoped active
-run. The route does not cancel an issuer that this lookup cannot find.
-A cancellation attempt can throw or leave the run running. The handoff stays
-saved; the route logs a warning and a `heartbeat.cancel_failed` activity. A
-terminal approval keeps the confirmed stop before the write: an unconfirmed stop
-returns `409 runner_goal_reassignment_stop_unconfirmed` and saves nothing.
+its own handoff PATCH's cancellation. For any other issuer, and for the issuer
+of a terminal approval, the update is saved first. Cancellation is then
+attempted only for the run that holds the issue's execution lock, is still
+running, and belongs to the outgoing assignee. The route does not cancel a run
+that does not meet these conditions. A cancellation attempt can throw or leave
+the run running. The update stays saved; the route logs a warning and a
+`heartbeat.cancel_failed` activity. For a terminal approval, an unconfirmed
+stop leaves the approval committed.
 
 Under the issue row lock, a non-terminal assignee change retains a running
 holder identified by the issue's existing execution or checkout binding. It
@@ -385,6 +407,22 @@ Repeated automatic signals for an unchanged gate share one durable skipped-wake 
 New comments received during an execution hold retain their individual deferred receipts and ordered comment ids. Release cannot drain those receipts while replay remains blocked; the next eligible wake can adopt them. Authorized external-chat requests also remain deferred with their exact durable receipt. They must use normal promotion and current authorization; a generic wake cannot adopt only their comment ids and discard their actor or session contract. A wait does not authorize replay, reset an incident retry budget, or bypass an interaction's delivery rules.
 
 The conversation groups repeated empty pre-start reconciliation cancellations into a neutral waiting notice. Started runs, actual startup failures, and run history remain inspectable. No historical run records are deleted.
+
+An unstarted legacy conversation retry waits on its existing `scheduled_retry`
+row while a previous execution still owns a process or environment lease. Each
+sweep moves the next check forward without creating another run or incrementing
+retry accounting. The wait survives a controller restart. A queued retry that
+encounters the same ownership hold returns to that scheduled state. Once
+ownership is released, normal promotion and dispatch gates still apply,
+including reassignment, cancellation, budget limits, and no-replay holds.
+The **Retry now** action returns `waiting` with the saved retry schedule while
+cleanup holds ownership. Its controls show the wait without claiming that a run
+started, and another click can check the gate again.
+
+Recovery instructions in a wake describe only an active or escalated recovery
+action. Resolving or cancelling that action removes its repair instructions from
+subsequent wakes, so the original worker can resume the task. This prompt change
+does not clear any persisted execution reconciliation hold.
 
 Workspace contention (`workspace_busy`) displays **Waiting for workspace** and
 continues automatically when the workspace is available. Internal scheduling
@@ -457,6 +495,13 @@ that names the blocker, and an execution state that is still `pending` with a
 `currentStageId`. The stage holder parks this way on purpose, and a wake would
 only make it exit as a no-op. A descriptor with no pending stage, or a pending
 stage with no descriptor, is not this park and still heals.
+
+The zero-blocker heal also does not wake a self-owned descriptor park: a
+`blocked` card with no blocker edge and a usable `unblockDescriptor` whose
+explicit agent owner (`{ agentId }`) is the card's current assignee. The
+assignee parked the card on itself on purpose, so a wake would re-dispatch it
+into the same park. A descriptor owned by a user, the board, or another agent
+still heals.
 
 If a parent is truly waiting on a child, model that with blockers. Do not rely on the parent/child relationship alone.
 
@@ -589,6 +634,20 @@ Before a heartbeat finalizes, its issue disposition must therefore be evaluated 
 
 If useful deliverable work can continue without the external result, the agent should continue that work or delegate it rather than parking the issue. Use `blocked` only for a real dependency that prevents productive progress. Use a monitor when the assignee owns a bounded future check, and use delegated child work when another owner can make progress independently.
 
+Saved pull-request work products remain linked in task properties even when
+external-object detection or provider access is unavailable. Live updates read
+saved rows independently of GitHub refreshes. A delayed provider response only
+enriches matching PR versions; it cannot replace the saved work-product list.
+During a scheduled
+GitHub monitor wait, an outstanding `needs_board_review` PR also appears beside
+the composer with its link and the next check time. **Check status** invokes the
+existing bounded monitor check; it does not merge the PR or attest that it merged.
+Merged, closed, and archived PRs do not request review even when their saved review
+flag is stale. This display is not an approval gate or a new execution path.
+When work actually needs a human answer, the agent must still create the existing
+durable interaction and leave the task `in_review` rather than relying on a PR
+review flag or a monitor comment to request that answer.
+
 Recovery from an invalid external wait is bounded and idempotent:
 
 1. Record bounded evidence that the completed heartbeat left no durable action path, including the terminal run and any reported local watcher metadata without treating that metadata as liveness.
@@ -662,9 +721,9 @@ For sandbox-backed local adapters, Paperclip may satisfy that contract with a ru
 
 The state `projectWorkspaceId` plus `executionWorkspaceId` without `projectId` is invalid for project-scoped execution. Paperclip may treat it as recoverable only when it can derive exactly one owning project from the execution workspace, project workspace, or source issue in the same company and then repair the persisted state before delivery. If the owning project is missing, ambiguous, or cross-company, the queued adapter run must not be counted as a live path.
 
-Workspace incoherence feeds into the same non-terminal liveness and stranded assigned-work model as a disappeared run. The recovery path should first fail or reject the incoherent wake, then either repair and requeue one bounded continuation for the same assignee or surface an explicit recovery action. It must not leave an agent-owned `in_progress` issue healthy solely because a wake record exists that would invoke the adapter in the wrong cwd, a non-git directory where git is required, an unrelated project workspace, or an unrecoverable missing worktree.
+Workspace incoherence feeds into the same non-terminal liveness and stranded assigned-work model as a disappeared run. The recovery path should first fail or reject the incoherent wake, then either repair and requeue one bounded continuation for the same assignee or surface an explicit recovery action. It must not leave an agent-owned `in_progress` issue healthy solely because a wake record exists that would invoke the adapter in the wrong cwd, a non-git directory where git is required, an unrelated project workspace, or an unrecoverable missing worktree. A `workspace_validation_failed` recovery action whose cause a retry cannot clear does not wake its owner and is not re-fired by the stale recovery-action sweep, so it spends no attempts: a recovery run would land on the same workspace and fail the same way. It waits for a repair (`wakePolicy` `manual_repair_required`), and the board attention feed lists it so an operator sees it. After the repair, resolving the recovery action back to `todo` wakes the assignee, and a board comment reopens the issue. A missing or unknown reason counts as structural. These reasons keep the owner wake and the bounded re-fire, because a plain retry can cure them: `git_worktree_base_materialization_failed` (the base repository clone failed), `git_worktree_registry_unreadable` (the git worktree list could not be read), `git_worktree_recorded_branch_fetch_failed` (the recorded branch could not be fetched from `origin`), `git_worktree_recorded_branch_switch_failed` (a git command of the clean switch to the recorded branch failed, for example on a held `index.lock`), `git_worktree_live_contention` (another workspace's live run on the same worktree or branch was the only blocker of the branch repair or switch), `git_worktree_repair_busy` (a held git index lock, or runtime services on the workspace that are still starting or stopping, was the only blocker of the branch repair; a running or failed service stays a structural `git_worktree_branch_incoherence` refusal), and `existing_branch_attach_failed` (`git worktree add` for an exact existing branch failed). `git_worktree_not_reusable`, `existing_branch_worktree_not_reusable` and `git_worktree_branch_mismatch` are also retried when their `reasonCode` is `git_inspection_failed` (git could not run or read the worktree, for example EIO, EMFILE, ENOMEM, a nonzero exit, or an unreadable gitdir).
 
-For runtime-created `git_worktree` execution workspaces, branch coherence is part of workspace coherence. The persisted execution workspace branch is the recorded branch for future dispatch. Reusing that workspace must verify that the worktree is still registered and that `HEAD` is on the recorded branch. Successful run finalization must perform the same check before recording `workspace_finalize=succeeded`. If the run switched to a publishing/PR branch without updating the execution workspace record, finalization may auto-restore the recorded branch only when the worktree is clean, still registered, and the recorded branch points at the current `HEAD`; the repair is recorded as a workspace operation before the successful finalize row. If that safe repair cannot be proven, finalization records a failed workspace finalize and the run fails with bounded evidence for the expected and actual branch. A branch change is sanctioned when a control-plane path updates the execution workspace record before finalization, when publishing work happens in a separate worktree and the managed issue worktree remains on its recorded branch, or when the finalizer performs this clean same-commit restoration.
+For runtime-created `git_worktree` execution workspaces, branch coherence is part of workspace coherence. The persisted execution workspace branch is the recorded branch for future dispatch. Reusing that workspace must verify that the worktree is still registered and that `HEAD` is on the recorded branch. When the recorded branch was changed after the worktree was created (for example, aligned to a pull request's branch), reuse switches `HEAD` to the recorded branch instead of refusing, but only when the worktree is clean, has no Git operation in progress, its `HEAD` commit equals or is an ancestor of the recorded branch's tip, and no other workspace has a live run on that worktree; the switch never moves a branch tip (see `switchCleanPersistedWorktreeToRecordedBranch` in `server/src/services/workspace-runtime.ts`). When `HEAD` is on another local branch and the only blocker of the switch is another workspace's live run on that worktree or branch, reuse fails with `git_worktree_live_contention`; when fetching the recorded branch from `origin` fails for any reason other than `origin` reporting that the branch does not exist, it fails with `git_worktree_recorded_branch_fetch_failed`; when a git command of the switch fails (for example `git checkout` on a held `index.lock`, or a `git status` read), it fails with `git_worktree_recorded_branch_switch_failed`. Recovery retries all three. When the switch is proven unsafe (the worktree's own commits are not on the recorded branch, the worktree has uncommitted changes, a Git operation is in progress, the recorded branch exists neither locally nor on `origin`, or the recorded branch is checked out in another worktree), reuse fails once with `git_worktree_recorded_branch_repointed`: the message names both branches and the reason, says this happens when the recorded branch was re-pointed after the worktree was created, and names the manual remedy, which is to check out or merge the recorded branch in that worktree or reset the issue to a new execution workspace. Reuse never rewrites the recorded branch. Successful run finalization must perform the same check before recording `workspace_finalize=succeeded`. If the run switched to a publishing/PR branch without updating the execution workspace record, finalization may auto-restore the recorded branch only when the worktree is clean, still registered, and the recorded branch points at the current `HEAD`; the repair is recorded as a workspace operation before the successful finalize row. If that safe repair cannot be proven, finalization records a failed workspace finalize and the run fails with bounded evidence for the expected and actual branch. A branch change is sanctioned when a control-plane path updates the execution workspace record before finalization, when publishing work happens in a separate worktree and the managed issue worktree remains on its recorded branch, or when the finalizer performs this clean same-commit restoration.
 
 Sandbox Git restore uses the host branch and commit captured before staging.
 If that identity is unchanged, a rebased or amended sandbox history with shared
@@ -682,6 +741,24 @@ the recorded host has not advanced; it must not replace concurrent host work.
 Warm sandbox reuse must match the current host Git tip and branch as well as the
 file snapshot and saved stamp, including managed nested repositories. A history
 or branch mismatch restages the host before the next run begins.
+
+### Remote Codex model compatibility
+
+Fresh remote Codex Runner runs check the selected image CLI before saving the
+native execution input. If the CLI is in the supported app-server version window
+but below the selected model's verified minimum, preparation chooses the newest
+compatible older model of the same class (`sol`, `luna`, `astra`, or `terra`),
+then the stable Runner default. Each candidate is considered once; this selection
+does not replay a provider turn or consume a failure-retry attempt.
+
+The effective model is saved in the execution input before checkpoint selection,
+so launch, recovery, and usage accounting share that identity. The requested
+agent and task settings stay unchanged. A task warning and `runner.model_fallback`
+run-log event name both models and the image CLI version. An explicit remote
+Codex artifact or npm install pin retains precedence. Persisted executions are
+not rewritten, and unknown models, invalid CLI builds, and artifact failures keep
+their existing verification and recovery rules. Capacity and authentication
+failures do not trigger this startup substitution.
 
 ### Native provider model capacity
 
@@ -988,6 +1065,21 @@ An issue monitor is a one-shot deferred action path for agent-owned issues in `i
 
 Use a monitor when the current assignee owns a future check against an async system or external service. Examples include Greptile review loops, GitHub checks, Vercel deployments, or provider jobs where the agent should come back later and decide what happens next.
 
+Native runners in standard execution use `set_task_monitor({ taskId?, idempotencyKey, monitor })`. Omit `taskId` for the current task. An explicit target must be accessible, in the same company, assigned to the caller with no human assignee, and `in_progress` or `in_review`. Runtime-management permission still applies. Ask, planning, and review-only runs cannot use this tool. Generic `call_api` lifecycle restrictions remain in force.
+
+To wait for a check:
+
+1. Set a future `monitor.nextCheckAt` and short `monitor.notes` describing the check, with optional service context and bounds.
+2. Confirm the receipt's persisted task ID, monitor state, next-check time, and bounds.
+3. Call `paperclip_finish` with `reportedWorkDisposition: "yielded"` and `continuation: { kind: "monitor", summary, idempotencyKey }`. Report outstanding work honestly; the scheduled check may still block completion.
+4. End the run. Paperclip keeps the task active, releases execution ownership, and the one-shot scheduler later wakes it with `issue_monitor_due`. This does not enqueue an immediate continuation. On resume, `get_task_context.activeTask.monitor` includes the consumed monitor’s notes and attempt count.
+
+Only a valid persisted monitor on the current task authorizes that finish; scheduling another owned task does not. Authority is checked again under the final disposition lock. A timer that becomes due during an active native execution remains scheduled until execution releases it. Dispatch checks the current schedule, claim, status, and assignee so an older dispatch cannot clear a replacement monitor.
+
+The service name `AI provider quota` is reserved for server-owned recovery of legacy runs. Native task monitors reject it; use ordinary service context and notes when scheduling a provider-usage check.
+
+Use a new idempotency key to replace the schedule or clear it with `monitor: null`. Retrying the original call returns current monitor state without re-arming a consumed, replaced, or cleared timer. Monitor changes, audit activity, and mutation receipts are committed together, and unrelated execution/review policy is preserved. Legacy agents continue to use the issue API.
+
 Monitor policy lives under `executionPolicy.monitor` and includes:
 
 - `nextCheckAt`: when Paperclip should wake the assignee
@@ -1084,7 +1176,15 @@ blocker bookkeeping. `assigneeUserId` is guarded, the same as
 allow-list: `status`, `blockedByIssueIds`, `lastStatusDecisionId`,
 `unblockDescriptor`, `companyGuard`. A status-only or blocker-only park still
 passes, and so does the native policy-review cleanup, which writes `status`,
-`lastStatusDecisionId` and `unblockDescriptor` together. Any other key,
+`lastStatusDecisionId` and `unblockDescriptor` together. The platform's own
+workspace binding, which run provisioning writes with the internal
+`systemWorkspaceBinding` flag, also adds `executionWorkspaceId`,
+`projectWorkspaceId`, `executionWorkspacePreference`,
+`executionWorkspaceSettings` and `systemWorkspaceBinding` to the allow-list,
+but only when it carries no `assigneeAgentId` and no `assigneeUserId`. Thus a
+review run on a Wiki handoff whose seated agent reviewer is not the canonical
+Maintainer can bind its workspace. A binding write with an assignee key, and a
+write of those keys without the flag, still runs the guard. Any other key,
 including `priority`, `labelIds`, `hiddenAt`, `parentId`, `billingCode`,
 `requestDepth`, `statusVersion`, and the monitor columns, runs the guard. The
 monitor re-arm paths always send `executionPolicy` with the monitor columns, and
@@ -1126,6 +1226,37 @@ when its value is `undefined`, because the update normalizes that value to
 and clears the stored policy, as the paragraph above states. That behavior
 predates the field-less skip, and the field-less skip does not change it.
 
+The canonical Wiki Maintainer must be a live company agent whose metadata
+marks both `pluginKey` `paperclipai.plugin-llm-wiki` and agent key
+`wiki-maintainer`. Among marked agents, the `plugin_managed_resources` row's
+`resourceId` takes precedence, then the
+`managed:agent:<companyId>:wiki-maintainer` plugin entity binding. A live but
+unmarked resource target is not canonical. When a reference resolves to a
+live agent but none of the live referenced agents is marked, the guard fails
+closed and refuses; it never falls back to another agent that only carries the
+metadata marker. Only when no reference exists or every reference is missing
+or terminated does the guard use a unique marked live agent in the company.
+A paused canonical target is not replaced by another agent. More than one
+fallback match is ambiguous and refuses writes, including when no resource
+reference exists. A terminated agent is not live.
+
+A field write that names no assignee does not choose one. A `PATCH
+/api/issues/:id` that repairs `description`, `projectId`, `executionPolicy`, or
+`deliveryRequirement` on an unassigned Wiki handoff, with no assignee and no
+status, is refused with 422 `wiki_handoff_unassigned` and the card stays
+unassigned, whether the caller is the board or the creating Reporter agent.
+The emitter must assign the canonical Maintainer first. Historical exception:
+if there is no resource or entity reference and no marked agent, the Wiki
+guard is inactive; such a field write can return 200 and leave the card
+unassigned.
+
+When a Wiki handoff enters human review in the same write that names the
+canonical Wiki Maintainer, and the workflow seats the user reviewer, that
+Maintainer becomes the execution state's `returnAssignee`, replacing a user
+return assignee and a calling or stored non-Maintainer agent alike. The
+resulting agent assignee may be null. A write that names a different agent
+does not receive that return assignee.
+
 The board stage decision (`POST /issues/:id/execution-stage/board-decision`)
 can close the final stage of an unassigned Wiki handoff card. That hand-back
 has no return-to, so the route drops the no-op `assigneeAgentId: null` and
@@ -1138,6 +1269,34 @@ the patch fields the plugin SDK declares for `issues.update`
 (`PluginIssueUpdatePatch`). It drops every other key, including the issue
 service's internal flags (`boardStageDecision`, `workflowControlledAssignment`,
 `companyGuard`, `expectedUpdatedAt`).
+
+When that route approves the final stage of a Wiki handoff that has an agent or
+user assignee but no return-to, the hand-back would leave the card with no
+assignee, which the guard refuses. If a live canonical Wiki Maintainer
+resolves, the route instead hands the card to that Maintainer
+(`assigneeUserId` null) `in_progress`, and the assignee change wakes it. The
+write goes through the guard unchanged. If the canonical Maintainer is
+ambiguous or unresolved, the route does not reassign the card and the guard
+still refuses the decision with 422 `wiki_handoff_unassigned`.
+The board self-approval refusal runs first and is unchanged.
+
+When a review participant approves the final stage of a Wiki handoff with
+`PATCH {status: "done"}` and sends no assignee, the close would keep the reviewer as assignee, which
+the guard refuses. If a live canonical Wiki Maintainer resolves, the close
+instead lands on that Maintainer (`assigneeUserId` null). A closed card is not
+woken. With no live canonical Maintainer the guard still refuses the close.
+The reroute reads the card's stored title, so a `done` PATCH that renames a
+plain card to a Wiki handoff title is not rerouted.
+
+A review that is armed from an execution state that is not pending (`idle`,
+`changes_requested`, or `completed`) stamps a `returnAssignee` of the policy's
+`returnAssigneeAgentId`, else the state's stored return assignee, else the
+current assignee. A leftover `idle` state with a null `returnAssignee` thus no
+longer erases who the work returns to. A Maintainer `done` on such a card
+records the Maintainer as the return assignee. The fallback applies only to
+the stamped value. Participant selection and the review auto-skip still use
+the stored return assignee, so a stale state never excludes the card's
+assignee from a stage it alone can review, and never auto-skips that stage.
 
 The boundary is the write path. Per-card isolation is required for every
 startup sweep that writes issue rows through the guarded issue service
@@ -1948,6 +2107,23 @@ execution finalizer cannot suspend or signal the durable runner: the next
 controller must recover it through the authenticated ownership checks. This
 preserves active work and queued messages without treating a server restart as
 user cancellation.
+
+When a native turn creates a governed approval wait, its checkpoint retains the
+exact committed triggering event and yielded disposition before interrupting the
+provider. Shutdown gives these turns a shared, bounded 20-second window to finish
+settling their usage and terminal evidence before detaching. Recovery verifies
+the trigger against the retained event ledger and settles that same turn, even
+if the user has already answered the interaction. It replays retained accounting
+through the ordinary control-plane observers without starting another model turn.
+When a later heartbeat run reuses the provider session, it clears that prior
+run's wait marker along with its terminal, result and pending-request authority.
+Already-numbered cancellation acknowledgements and cancelled/expired runtime requests
+are retained during shutdown so recovery can replay a contiguous journal. They
+carry no permission to start work. Stream closure, stream failure or drain timeout
+after complete usage leaves the saved wait unfinalized until a provider terminal
+is retained; complete token counters alone cannot certify a stopped provider.
+A timeout, missing accounting, or an unproven provider terminal remains a failure;
+the saved wait does not certify successful provider execution.
 
 Before either shutdown path exits, idle warm sessions close through their
 normal suspend-and-checkpoint path. Remote sessions therefore leave verified

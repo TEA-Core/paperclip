@@ -25,7 +25,7 @@ import { HttpError } from "../errors.js";
 import { companyService } from "../services/companies.js";
 import { issueService } from "../services/issues.js";
 import { releaseDecisionRoutes } from "../routes/release-decisions.js";
-import { appTokenCache } from "../services/github-credential.js";
+import { appTokenCache, appTokenCacheKey } from "../services/github-credential.js";
 import { releaseAssuranceDeps, type LivePullRequest } from "../services/release-assurance.js";
 
 const mockGhFetch = vi.hoisted(() => vi.fn());
@@ -41,7 +41,7 @@ vi.mock("../services/secrets.js", () => ({
 }));
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 const USER_ID = "board-user-1";
 const HEAD_A = "a".repeat(40);
@@ -484,7 +484,7 @@ describeEmbeddedPostgres("release-assurance control plane (shadow mode)", () => 
     });
 
     it("reads the PR with an already-warm cached App token only, using one GET", async () => {
-      appTokenCache.set(`${companyId}:4595159:tea-core:paperclip:`, { token: "warm-token", installationId: "1", expiresAt: Date.now() + 60 * 60 * 1000 });
+      appTokenCache.set(appTokenCacheKey(companyId, "4595159", "tea-core", "paperclip"), { token: "warm-token", installationId: "1", expiresAt: Date.now() + 60 * 60 * 1000 });
       mockGhFetch.mockResolvedValue(new Response(JSON.stringify({ state: "open", merged: false, head: { sha: HEAD_A.toUpperCase(), ref: PR.branch, repo: { full_name: "TEA-Core/paperclip" } } }), { status: 200 }));
       const live = await releaseAssuranceDeps(db).readLivePullRequest(companyId, target);
       expect(live).toEqual(livePr());
@@ -499,7 +499,7 @@ describeEmbeddedPostgres("release-assurance control plane (shadow mode)", () => 
     });
 
     it("never reuses an expired cached token", async () => {
-      appTokenCache.set(`${companyId}:4595159:tea-core:paperclip:`, { token: "old", installationId: "1", expiresAt: Date.now() + 60_000 });
+      appTokenCache.set(appTokenCacheKey(companyId, "4595159", "tea-core", "paperclip"), { token: "old", installationId: "1", expiresAt: Date.now() + 60_000 });
       expect(await releaseAssuranceDeps(db).readLivePullRequest(companyId, target)).toMatchObject({ ok: false });
       expect(mockGhFetch).not.toHaveBeenCalled();
     });
@@ -618,7 +618,7 @@ describeEmbeddedPostgres("release-assurance control plane (shadow mode)", () => 
       const target = { owner: "TEA-Core", repo: "paperclip", number: 4242 };
       expect(await releaseAssuranceDeps(db).readLivePullRequest(companyId, target)).toMatchObject({ ok: false });
       expect(mockGhFetch).not.toHaveBeenCalled();
-      appTokenCache.set(`${companyId}:4595159:tea-core:paperclip:`, { token: "warm", installationId: "1", expiresAt: Date.now() + 3_600_000 });
+      appTokenCache.set(appTokenCacheKey(companyId, "4595159", "tea-core", "paperclip"), { token: "warm", installationId: "1", expiresAt: Date.now() + 3_600_000 });
       mockGhFetch.mockResolvedValue(new Response(JSON.stringify({ state: "open", merged: false, draft: true, head: { sha: HEAD_A, ref: PR.branch, repo: { full_name: "TEA-Core/paperclip" } } }), { status: 200 }));
       expect(await releaseAssuranceDeps(db).readLivePullRequest(companyId, target)).toEqual(livePr({ draft: true }));
       mockGhFetch.mockResolvedValue(new Response(JSON.stringify({ state: "open", merged: false, head: { sha: HEAD_A, repo: null } }), { status: 200 }));

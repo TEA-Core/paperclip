@@ -189,8 +189,8 @@ export async function verifyBoardLandingProof(
     }
     const mergeCommitSha = normalizeSha(pr.mergeCommitSha);
     const headSha = normalizeSha(pr.headSha);
-    if (!mergeCommitSha || !headSha) {
-      return refuse("landing_proof_unverifiable", "the merged pull request has no readable merge commit or head commit");
+    if (!mergeCommitSha || !headSha || !/^[0-9a-f]{40}$/.test(mergeCommitSha) || !/^[0-9a-f]{40}$/.test(headSha)) {
+      return refuse("landing_proof_unverifiable", "the merged pull request has no readable full merge commit or head commit");
     }
     if ((suppliedMerge && suppliedMerge !== mergeCommitSha) || (suppliedHead && suppliedHead !== headSha)) {
       return refuse(
@@ -528,12 +528,98 @@ type EligibilityIssue = {
 
 type ParticipantRef = { type?: unknown; agentId?: unknown };
 
+export interface PendingFinalAgentReview {
+  stageId: string;
+  reviewerAgentId: string;
+}
+
 /**
- * The stuck shape this proof exists for. The workflow is completed, no
- * deliveryIdentity is recorded, and the card is not closed. Either at least one
- * completed review stage names only users, or the card is `record_only`, every
- * stage is completed or skipped, and an agent-reviewed completed review stage
- * carries a durable independent approval ({@link judgeAgentReviewedStages}).
+ * A record_only card whose review workflow waits only on its final agent review
+ * stage. No deliveryIdentity is recorded and the card is not closed. The workflow
+ * is pending on a review stage; every other policy stage is completed or skipped,
+ * so an approval of this stage completes the workflow. The current participant is
+ * an agent participant of that stage, and it is not the card's executor (the
+ * self-approval principals: return assignee, delivery author, creating agent).
+ * Returns that stage and reviewer, else null.
+ *
+ * The board may attach a landing proof to such a card while the stage is pending,
+ * and only that reviewer's approval of that stage may then close the card on the
+ * board-attached proof. The proof stays board-only; the reviewer supplies none.
+ */
+export function pendingFinalAgentReview(issue: EligibilityIssue): PendingFinalAgentReview | null {
+  if (issue.status === "done" || issue.status === "cancelled") return null;
+  if (issue.deliveryRequirement !== "record_only") return null;
+  const rawState = issue.executionState && typeof issue.executionState === "object"
+    ? (issue.executionState as Record<string, unknown>)
+    : null;
+  if (!rawState || rawState.delivery) return null;
+  const state = parseIssueExecutionState(issue.executionState);
+  if (state?.status !== "pending" || state.currentStageType !== "review" || !state.currentStageId) return null;
+  const reviewerAgentId = state.currentParticipant?.type === "agent" ? state.currentParticipant.agentId : null;
+  if (!reviewerAgentId) return null;
+  const policy = issue.executionPolicy && typeof issue.executionPolicy === "object"
+    ? (issue.executionPolicy as { stages?: unknown })
+    : null;
+  const stages = Array.isArray(policy?.stages) ? policy.stages : [];
+  const settled = new Set([...(state.completedStageIds ?? []), ...(state.skippedStageIds ?? [])]);
+  let current: { participants?: unknown } | null = null;
+  for (const stage of stages) {
+    if (!stage || typeof stage !== "object") return null;
+    const { id, type, participants } = stage as { id?: unknown; type?: unknown; participants?: unknown };
+    if (typeof id !== "string") return null;
+    if (id === state.currentStageId) {
+      if (type !== "review") return null;
+      current = { participants };
+    } else if (!settled.has(id)) {
+      return null;
+    }
+  }
+  const seated = current !== null && Array.isArray(current.participants) &&
+    current.participants.some((participant) =>
+      !!participant && typeof participant === "object" &&
+      (participant as ParticipantRef).type === "agent" && (participant as ParticipantRef).agentId === reviewerAgentId);
+  if (!seated) return null;
+  const executors = resolveSelfApprovalPrincipals(
+    (policy ?? {}) as Record<string, unknown>,
+    rawState,
+    issue.createdByAgentId ?? null,
+  ).agentIds;
+  if (executors.has(reviewerAgentId)) return null;
+  return { stageId: state.currentStageId, reviewerAgentId };
+}
+
+/**
+ * True when this close is the {@link pendingFinalAgentReview} reviewer approving
+ * that stage, and the approval completes the workflow. Only such a close accepts a
+ * board-attached landing proof on a non-board door. The server then stamps the
+ * approval decision with the head of that verified proof, and the close re-checks
+ * the stamp against the attached proof under the issue lock. `issue` is the stored
+ * row before the transition; `nextExecutionState` is the state the transition writes.
+ */
+export function isPendingFinalAgentReviewApproval(
+  issue: EligibilityIssue,
+  approval: {
+    actorAgentId: string | null;
+    decision: { stageId: string; outcome: string } | null | undefined;
+    nextExecutionState: unknown;
+  },
+): boolean {
+  const pending = pendingFinalAgentReview(issue);
+  return !!pending &&
+    approval.actorAgentId === pending.reviewerAgentId &&
+    approval.decision?.outcome === "approved" &&
+    approval.decision.stageId === pending.stageId &&
+    parseIssueExecutionState(approval.nextExecutionState)?.status === "completed";
+}
+
+/**
+ * The stuck shape this proof exists for. No deliveryIdentity is recorded and the
+ * card is not closed. Either the card waits only on its final independent agent
+ * review ({@link pendingFinalAgentReview}), or the workflow is completed and
+ * either at least one completed review stage names only users, or the card is
+ * `record_only`, every stage is completed or skipped, and an agent-reviewed
+ * completed review stage carries a durable independent approval
+ * ({@link judgeAgentReviewedStages}).
  * With `mergedHeadSha` (the live-verified PR head) the approval must also be
  * bound to that head; the caller passes it once the PR is verified. Returns null
  * when eligible, else the refusal reason.
@@ -554,7 +640,9 @@ export async function boardLandingProofIneligibility(
   }
   const state = parseIssueExecutionState(issue.executionState);
   if (state?.status !== "completed") {
-    return "the card's execution workflow is not completed; it still has a live review path";
+    if (pendingFinalAgentReview(issue)) return null;
+    return "the card's execution workflow is not completed, and it is not a record_only card that waits only on " +
+      "its final review stage by an agent reviewer other than the card's executor";
   }
   const completed = new Set(state.completedStageIds ?? []);
   const skipped = new Set(state.skippedStageIds ?? []);

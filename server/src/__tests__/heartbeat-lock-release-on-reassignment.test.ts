@@ -5,6 +5,7 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  costEvents,
   agents,
   agentWakeupRequests,
   companies,
@@ -1423,6 +1424,48 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
         await db.execute(sql`DROP FUNCTION IF EXISTS test_capture_cancelled_stamp()`);
         await db.execute(sql`DROP TABLE IF EXISTS test_cancelled_claims`);
         await rm(executionDir, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    it("keeps upstream's issue-first terminalization when cancelling a started legacy run", async () => {
+      // The fork seam covers only a queued run that never started. A started run
+      // still terminalizes through terminalizeLegacyExecution, which locks the
+      // issue row before it writes the run.
+      const { issueId, holderRunId } = await seedCrossAgentScenario({ holderStatus: "running" });
+      await db.update(heartbeatRuns).set({ startedAt: new Date(), runtimeMode: "legacy" })
+        .where(eq(heartbeatRuns.id, holderRunId));
+      const barrier = new EventEmitter();
+      const locked = once(barrier, "locked");
+      const release = once(barrier, "release");
+      let barrierPid = 0;
+      const holder = db.transaction(async (tx) => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+        const [backend] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+        barrierPid = Number(backend!.pid);
+        barrier.emit("locked");
+        await release;
+      });
+      let cancel: Promise<unknown> | undefined;
+      try {
+        await locked;
+        cancel = heartbeat.cancelRun(holderRunId, "Cancelled while the issue row is busy");
+        // terminalizeLegacyExecution sets a 1 s lock timeout; observe the wait well inside it.
+        await vi.waitFor(async () => {
+          const waiters = await db.execute(sql`
+            SELECT pid FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock'
+              AND ${barrierPid} = ANY(pg_blocking_pids(pid))
+          `);
+          expect(Array.from(waiters), "the started run's cancellation waits on the issue row").toHaveLength(1);
+        }, { timeout: 800, interval: 10 });
+        expect((await heartbeat.getRun(holderRunId))?.status).toBe("running");
+        barrier.emit("release");
+        await holder;
+        await cancel;
+        expect((await heartbeat.getRun(holderRunId))?.status).toBe("cancelled");
+      } finally {
+        barrier.emit("release");
+        await Promise.allSettled([holder, cancel]);
       }
     }, 30_000);
 

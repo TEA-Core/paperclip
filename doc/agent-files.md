@@ -88,6 +88,23 @@ assignment is denied, the run falls back to a fresh copy behind a `0700` run
 directory and its receipt does not claim group staging. Without an assignable
 group the run also stays private. Both private paths keep only owner permission
 bits on all staged entries; no canonical group/world permission bits are copied.
+Remote SSH and sandbox restores use the same rule: the run directory closes
+before the transport writes any bytes, then the permission walk removes remote
+group/world write bits before the run directory opens again. Restore-created
+directories have the staged directory mode, never a published `02775`.
+Legacy private copies staged before formula versioning kept canonical modes;
+their restore stays behind the `0700` run directory without a mode-changing walk.
+Warm remote checkpoints download into an owner-only `0700` scratch directory
+inside the run directory, and the permission walk removes every group and world
+bit from the downloaded entries before validation and save.
+The permission walk refuses links and special files with the named
+`422` refusal, so a link restored from a remote or sandbox run is not retried.
+It rejects changed inode identities, opens entries without following symlinks,
+and changes modes and groups through file handles. On Linux it also pins parent
+directories through `/proc/self/fd`. Other POSIX hosts, such as macOS, compare
+each opened handle's device, inode, and link count with its `lstat` result and
+rely on the private `0700` run directory for ancestor stability. Windows has no
+POSIX modes, so it skips group staging and the run stays owner-only.
 Staging never changes canonical files: a file still at its staged mode is saved
 with its canonical mode; only a mode the run itself set is saved. Receipts record
 the staging formula version, so copies staged by the earlier group build (`0640`
@@ -110,6 +127,12 @@ The fork runs every adapter as one shared principal in the agents group, so any
 adapter process can read the live copies of other agents and other companies
 while their runs are live. This visibility is an accepted policy of the
 shared-principal model; there is no per-agent or per-company group.
+
+Claude CLI runs keep the working-copy location in each run's prompt, separate
+from the cached system instructions. A new copy path alone does not reset the
+task session. Each turn names the current copy for relative file references;
+instruction or enabled skill content changes still invalidate the prompt bundle.
+Sessions saved with the older path-bearing bundle start fresh once after upgrade.
 
 Regular files (including binary bytes) and directories are supported, up to
 100,000 entries (files and folders), 256 MiB per file and 2 GiB total. Symlinks,

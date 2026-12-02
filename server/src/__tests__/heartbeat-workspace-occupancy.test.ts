@@ -14,6 +14,7 @@ import {
   agents,
   companies,
   companySkills,
+  costEvents,
   createDb,
   documentRevisions,
   documents,
@@ -177,6 +178,7 @@ async function resetDatabase(db: Db) {
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 20; attempt += 1) {
     try {
+      await db.delete(costEvents);
       await db.delete(issuePlanDecompositions);
       await db.delete(issueDocuments);
       await db.delete(documentRevisions);

@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, heartbeatRuns, issues } from "@paperclipai/db";
 import type { RunLivenessState } from "@paperclipai/shared";
@@ -7,6 +7,15 @@ import { RECOVERY_REASON_KINDS } from "./origins.js";
 
 export const RUN_LIVENESS_CONTINUATION_REASON = RECOVERY_REASON_KINDS.runLivenessContinuation;
 export const DEFAULT_MAX_LIVENESS_CONTINUATION_ATTEMPTS = 2;
+// `continuationAttempt` counts one chain only: any later wake starts a fresh
+// chain at attempt 0. A card that keeps ending `plan_only` therefore re-armed
+// its assignee once per chain without bound (198 runs on one card in 150
+// minutes). This bound counts continuation wakes per issue and agent instead.
+export const LIVENESS_CONTINUATION_ISSUE_WINDOW_MS = 60 * 60 * 1000;
+export const MAX_LIVENESS_CONTINUATIONS_PER_ISSUE_WINDOW = DEFAULT_MAX_LIVENESS_CONTINUATION_ATTEMPTS;
+export const RUN_LIVENESS_CONTINUATION_EXHAUSTED_REASON = "liveness_continuation_exhausted";
+export const RUN_LIVENESS_CONTINUATION_ISSUE_WINDOW_EXHAUSTED_REASON =
+  "liveness_continuation_issue_window_exhausted";
 
 const ACTIONABLE_LIVENESS_STATES = new Set<RunLivenessState>(["plan_only", "empty_response"]);
 const CONTINUATION_ACTIVE_ISSUE_STATUSES = new Set(["todo", "in_progress"]);
@@ -34,6 +43,7 @@ export type RunContinuationDecision =
       kind: "exhausted";
       attempt: number;
       maxAttempts: number;
+      terminalReason: string;
       comment: string;
     }
   | {
@@ -82,6 +92,31 @@ export async function findExistingRunLivenessContinuationWake(
     .then((rows) => rows[0] ?? null);
 }
 
+/** Continuation wakes already requested for this issue and agent since `since`. */
+export async function countRecentRunLivenessContinuationWakes(
+  db: Db,
+  input: {
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    since: Date;
+  },
+) {
+  return db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(agentWakeupRequests)
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.agentId, input.agentId),
+        eq(agentWakeupRequests.reason, RUN_LIVENESS_CONTINUATION_REASON),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+        gte(agentWakeupRequests.requestedAt, input.since),
+      ),
+    )
+    .then((rows) => Number(rows[0]?.count ?? 0));
+}
+
 export function decideRunLivenessContinuation(input: {
   run: HeartbeatRunRow;
   issue: IssueRow | null;
@@ -91,6 +126,8 @@ export function decideRunLivenessContinuation(input: {
   nextAction: string | null;
   budgetBlocked: boolean;
   idempotentWakeExists: boolean;
+  /** Continuation wakes for this issue and agent inside the issue window. */
+  recentIssueContinuationCount?: number;
   maxAttempts?: number;
 }): RunContinuationDecision {
   const {
@@ -129,18 +166,24 @@ export function decideRunLivenessContinuation(input: {
     return { kind: "skip", reason: "budget hard stop blocks continuation" };
   }
   const currentAttempt = readContinuationAttempt(run.continuationAttempt);
-  if (currentAttempt >= maxAttempts) {
+  const recentIssueContinuationCount = input.recentIssueContinuationCount ?? 0;
+  const issueWindowSpent = recentIssueContinuationCount >= MAX_LIVENESS_CONTINUATIONS_PER_ISSUE_WINDOW;
+  if (currentAttempt >= maxAttempts || issueWindowSpent) {
     return {
       kind: "exhausted",
       attempt: currentAttempt,
       maxAttempts,
+      terminalReason: currentAttempt >= maxAttempts
+        ? RUN_LIVENESS_CONTINUATION_EXHAUSTED_REASON
+        : RUN_LIVENESS_CONTINUATION_ISSUE_WINDOW_EXHAUSTED_REASON,
       comment: [
         "Bounded liveness continuation exhausted",
         "",
         `- Last liveness state: \`${livenessState}\``,
         `- Attempts used: ${currentAttempt}/${maxAttempts}`,
+        `- Continuations on this issue in the last hour: ${recentIssueContinuationCount}/${MAX_LIVENESS_CONTINUATIONS_PER_ISSUE_WINDOW}`,
         `- Reason: ${livenessReason ?? "Run ended without concrete progress"}`,
-        "- Next action: a human or manager should inspect the run and either clarify the task, mark it blocked, or assign a concrete follow-up.",
+        "- Next action: the issue is moved to `blocked` and the board owns the unblock. Inspect the run, then clarify the task, reassign it, or record a concrete follow-up.",
       ].join("\n"),
     };
   }

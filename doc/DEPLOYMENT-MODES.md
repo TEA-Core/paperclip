@@ -222,3 +222,7 @@ future public-hosted setup design explicitly changes this policy.
 - V1 contract: `doc/SPEC-implementation.md`
 - operator workflows: `doc/DEVELOPING.md` and `doc/CLI.md`
 - invite/join state map: `doc/spec/invite-flow.md`
+
+## 12. LLM Wiki plugin: single-replica write lock
+
+The LLM Wiki plugin serializes writes to one page (read, `expectedHash` check, shrink guard, write) with an in-process lock inside the plugin worker. The lock does not span processes. Run one Paperclip server instance per wiki storage location. If multiple replicas share wiki storage (the same local folder or database), two replicas can both pass the stale-hash and destructive-shrink checks against the same old page, and the later write silently replaces the earlier one. Moving the lock to a database advisory lock is required before supporting that topology.

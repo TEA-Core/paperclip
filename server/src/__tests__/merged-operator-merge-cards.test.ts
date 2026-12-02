@@ -267,7 +267,7 @@ function mergeGateMarker(numbers: number[]): string {
   return `Merge-gate: ${numbers.map((number) => `TEA-Core/paperclip#${number}`).join(", ")}\n`;
 }
 
-describeEmbeddedPostgres.sequential("merged operator merge-card sweep", () => {
+describeEmbeddedPostgres("merged operator merge-card sweep", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 

@@ -1020,7 +1020,7 @@ describe("agent skill routes", () => {
           }),
         }),
       }),
-      { claudeLogin: { storedSessionId: null, ownerUserId: "local-board", applyExistingWithoutClaim: false } },
+      { createdByUserId: "local-board", createdByBoardApiKeyId: null, claudeLogin: { storedSessionId: null, ownerUserId: "local-board", applyExistingWithoutClaim: false } },
     );
     expect(mockTrackAgentCreated).toHaveBeenCalledWith(
       expect.anything(),
@@ -1070,7 +1070,7 @@ describe("agent skill routes", () => {
       expect.objectContaining({
         role: "security",
       }),
-      { claudeLogin: { storedSessionId: null, ownerUserId: "local-board", applyExistingWithoutClaim: false } },
+      { createdByUserId: "local-board", createdByBoardApiKeyId: null, claudeLogin: { storedSessionId: null, ownerUserId: "local-board", applyExistingWithoutClaim: false } },
     );
     expect(mockTrackAgentCreated).toHaveBeenCalledWith(
       expect.anything(),
@@ -1506,6 +1506,8 @@ describe("agent skill routes", () => {
         }),
       }),
       {
+        createdByUserId: "local-board",
+        createdByBoardApiKeyId: null,
         claudeLogin: {
           storedSessionId: null,
           ownerUserId: "local-board",

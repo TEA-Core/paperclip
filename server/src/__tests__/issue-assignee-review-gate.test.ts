@@ -638,6 +638,77 @@ describe("wiki handoff write integrity (SUP-21752, pure helpers)", () => {
     ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
   });
 
+  describe("canonical return-assignee exemption boundary", () => {
+    function stampedHumanReview(overrides: Record<string, unknown> = {}) {
+      const workflow = humanReviewWorkflow();
+      return {
+        ...workflow,
+        executionState: incompleteState({
+          currentStageId: STAGE_ID,
+          currentParticipant: { type: "user", userId: USER_ID },
+          returnAssignee: { type: "agent", agentId: CANONICAL, userId: null },
+          ...overrides,
+        }),
+      };
+    }
+
+    it("admits a workflow-controlled human review whose return assignee is the canonical Maintainer", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview(),
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: null,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toBeNull();
+    });
+
+    it("refuses when the return assignee is not the canonical Maintainer", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview({ returnAssignee: { type: "agent", agentId: INTRUDER_AGENT, userId: null } }),
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: null,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
+    });
+
+    it("refuses when the write is not a workflow-controlled assignment", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview(),
+          workflowControlledAssignment: false,
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: null,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
+    });
+
+    it("refuses when the current review participant is an agent", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview({ currentParticipant: { type: "agent", agentId: INTRUDER_AGENT, userId: null } }),
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: null,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
+    });
+
+    it("refuses when the write names a non-canonical agent assignee", () => {
+      expect(
+        wikiHandoffWriteWouldViolate({
+          ...stampedHumanReview(),
+          canonicalMaintainerAgentId: CANONICAL,
+          incomingAssigneeAgentId: INTRUDER_AGENT,
+          actorAgentId: INTRUDER_AGENT,
+        }),
+      ).toEqual({ reason: "wiki_handoff_non_canonical_assignee" });
+    });
+  });
+
   it("is a no-op when there is no canonical binding", () => {
     expect(
       wikiHandoffWriteWouldViolate({
@@ -801,6 +872,12 @@ describeEmbeddedPostgres("wiki handoff canonical resolution (SUP-21752)", () => 
         adapterConfig: {},
         runtimeConfig: {},
         permissions: {},
+        metadata: {
+          pluginManagedAgent: {
+            pluginKey: "paperclipai.plugin-llm-wiki",
+            agentKey: "wiki-maintainer",
+          },
+        },
       },
       {
         id: intruderId,
@@ -1032,5 +1109,55 @@ describeEmbeddedPostgres("wiki handoff canonical resolution (SUP-21752)", () => 
       expect.stringContaining("Wiki handoff"),
     );
     warnSpy.mockRestore();
+  });
+
+  it("refuses a foreign marked candidate behind a company-local resource pointer", async () => {
+    const { companyId, maintainerId } = await seedHandoffCompany();
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, maintainerId));
+    const foreignCompanyId = randomUUID();
+    const foreignAgentId = randomUUID();
+    await db.insert(companies).values({
+      id: foreignCompanyId,
+      name: "Foreign Wiki company",
+      issuePrefix: `FW${foreignCompanyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: foreignAgentId,
+      companyId: foreignCompanyId,
+      name: "Foreign Wiki Maintainer",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      metadata: {
+        pluginManagedAgent: {
+          pluginKey: "paperclipai.plugin-llm-wiki",
+          agentKey: "wiki-maintainer",
+        },
+      },
+    });
+    await db.update(pluginManagedResources)
+      .set({ resourceId: foreignAgentId })
+      .where(eq(pluginManagedResources.companyId, companyId));
+
+    // Call the guard directly so route-level foreign-assignee authorization
+    // cannot mask a resolver that incorrectly accepts the foreign candidate.
+    await expect(assertWikiHandoffWriteIntegrity({
+      db,
+      companyId,
+      issue: {
+        title: "[PPC ER] Weekly Report - handoff to Wiki Maintainer",
+        description: null,
+        executionPolicy: null,
+        executionState: null,
+      },
+      incomingAssigneeAgentId: foreignAgentId,
+    })).rejects.toMatchObject({
+      status: 422,
+      details: {
+        reason: "wiki_handoff_non_canonical_assignee",
+        canonicalMaintainerAgentId: maintainerId,
+        assigneeAgentId: foreignAgentId,
+      },
+    });
   });
 });

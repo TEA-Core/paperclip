@@ -8,6 +8,7 @@ import {
   activityLog,
   companies,
   companySkills,
+  costEvents,
   createDb,
   environmentLeases,
   executionWorkspaces,
@@ -86,6 +87,7 @@ describeEmbeddedPostgres("heartbeat agent error clears on successful run", () =>
   }
 
   afterEach(async () => {
+    await db.delete(costEvents);
     await db.delete(activityLog);
     await db.delete(environmentLeases);
     await db.delete(issueRelations);

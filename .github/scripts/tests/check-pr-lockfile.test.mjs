@@ -53,6 +53,31 @@ test('passes when a fold sync carries the folded lockfile', () => {
   assert.deepEqual(result.failures, []);
 });
 
+test('passes for an owner-card fold stamp branch but not other SUP- branches', () => {
+  const files = makeFiles(['pnpm-lock.yaml']);
+  const fold = 'SUP-25754-stamp-merge-fold-upstream-through-03cf6a6e-nightly-v2026-1007-0-1315';
+  assert.equal(checkLockfile(files, 'someuser', fold).passed, true);
+  assert.equal(checkLockfile(files, 'someuser', 'SUP-1-fix-thing').passed, false);
+  assert.equal(checkLockfile(files, 'someuser', 'x-stamp-merge-fold-y').passed, false);
+});
+
+// The delivery guard refuses `fold-sync/*` as a stamp-card branch, so a stamped
+// fold lands from `land/fold-*` and needs the same exemption.
+test('passes when a stamp-able land/fold- branch carries the folded lockfile', () => {
+  const result = checkLockfile(
+    makeFiles(['pnpm-lock.yaml', 'package.json']),
+    'someuser',
+    'land/fold-s3c-2026-11-28',
+  );
+  assert.equal(result.passed, true);
+  assert.deepEqual(result.failures, []);
+});
+
+test('fails when lockfile changed on a land/ branch that is not a fold', () => {
+  const result = checkLockfile(makeFiles(['pnpm-lock.yaml']), 'someuser', 'land/feature-x');
+  assert.equal(result.passed, false);
+});
+
 test('fails when lockfile changed by regular user', () => {
   const result = checkLockfile(makeFiles(['pnpm-lock.yaml']), 'someuser', 'fix/bug');
   assert.equal(result.passed, false);

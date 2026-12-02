@@ -1,6 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
+import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
@@ -190,7 +191,14 @@ import {
   type SuccessfulRunHandoffNotice,
 } from "./successful-run-handoff.js";
 import { hydrateSuccessfulRunHandoffLiveness, SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES } from "../successful-run-handoff-state.js";
-import { isExternalPullAgent } from "../agent-work-delivery.js";
+import { isExternalPullAgent, runStampedLastHeartbeatAt } from "../agent-work-delivery.js";
+import {
+  decideExternalPullRecoveryExemption,
+  EXTERNAL_PULL_RECOVERY_EXEMPTION_CLEARED_ACTION,
+  EXTERNAL_PULL_RECOVERY_NOTICE_REASONS,
+  type ExternalPullRecoveryBoardOnlyReason,
+  type ExternalPullRecoveryExemption,
+} from "./external-pull-exemption.js";
 import {
   SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON,
   sandboxProviderPluginRemedy,
@@ -601,6 +609,62 @@ function readWorkspaceValidationFingerprint(
 ): string | null {
   const payload = readWorkspaceValidationPayload(latestRun);
   return readNonEmptyString(payload?.fingerprint);
+}
+
+// Workspace validation reasons that can clear without a repair:
+// - an external read that can fail once and succeed unchanged on the next
+//   attempt: cloning the base repository, listing the git worktree registry,
+//   fetching the recorded branch from origin;
+// - a git command that failed during the clean switch to the recorded branch,
+//   or while attaching an existing branch (for example a held index.lock);
+// - a blocker that ends on its own: another workspace's live run on the same
+//   worktree or branch, a held git index lock, or a runtime service that has
+//   not stopped yet during the safe repair.
+// Every other workspace validation failure is a property of the stored
+// workspace, branch, or configuration, so a recovery run recomputes the same
+// refusal on the same workspace. Recovery waits for a repair instead of
+// spending its attempts on those, and the board attention feed lists the
+// parked action (see attention.ts).
+const TRANSIENT_WORKSPACE_VALIDATION_REASONS = new Set<string>([
+  "git_worktree_base_materialization_failed",
+  "git_worktree_registry_unreadable",
+  "git_worktree_live_contention",
+  "git_worktree_recorded_branch_fetch_failed",
+  "git_worktree_recorded_branch_switch_failed",
+  "git_worktree_repair_busy",
+  "existing_branch_attach_failed",
+]);
+
+// Reasons that wrap a git worktree inspection. Their `reasonCode`
+// `git_inspection_failed` means git could not run or read the worktree (EIO,
+// EMFILE, ENOMEM, a nonzero exit, an unreadable gitdir), which a retry can cure.
+const INSPECTION_WRAPPING_WORKSPACE_VALIDATION_REASONS = new Set<string>([
+  "git_worktree_not_reusable",
+  "existing_branch_worktree_not_reusable",
+  "git_worktree_branch_mismatch",
+]);
+const TRANSIENT_WORKSPACE_INSPECTION_REASON_CODE = "git_inspection_failed";
+
+// A missing or unknown reason is non-retryable: only a reason known to clear
+// on its own spends recovery attempts.
+function isNonRetryableWorkspaceValidation(payload: unknown): boolean {
+  const validation = parseObject(payload);
+  const reason = validation.reason;
+  if (typeof reason !== "string") return true;
+  if (TRANSIENT_WORKSPACE_VALIDATION_REASONS.has(reason)) return false;
+  if (INSPECTION_WRAPPING_WORKSPACE_VALIDATION_REASONS.has(reason)) {
+    const reasonCode = validation.reasonCode ?? parseObject(validation.managedGitWorktreeBranch).reasonCode;
+    if (reasonCode === TRANSIENT_WORKSPACE_INSPECTION_REASON_CODE) return false;
+  }
+  return true;
+}
+
+function isNonRetryableWorkspaceValidationAction(action: {
+  cause: string;
+  evidence: unknown;
+}): boolean {
+  return action.cause === "workspace_validation_failed"
+    && isNonRetryableWorkspaceValidation(parseObject(action.evidence).workspaceValidation);
 }
 
 function readConfigurationIncompletePayload(
@@ -1172,6 +1236,22 @@ export function isDescriptorOnlyStagePark(input: {
   return state != null && state.status === "pending" && Boolean(state.currentStageId);
 }
 
+// fork-specific — a card its own assignee agent deliberately parked: usable
+// unblockDescriptor whose explicit `{ agentId }` owner is the card's current
+// assignee. The firstmate_external facade parks cards this way (blocked, zero
+// blockers, descriptor naming itself); a zero-blocker heal would wake the same
+// agent seconds later and re-dispatch it into the park. Owner is matched on the
+// explicit agent owner field only: a user, "board", or another agent still heals.
+export function isSelfOwnedDescriptorPark(input: {
+  assigneeAgentId: string | null | undefined;
+  unblockDescriptor: IssueUnblockDescriptor | null | undefined;
+}): boolean {
+  const { assigneeAgentId, unblockDescriptor } = input;
+  if (!assigneeAgentId || !hasUsableUnblockDescriptor(unblockDescriptor)) return false;
+  const owner = unblockDescriptor!.owner;
+  return typeof owner === "object" && owner !== null && "agentId" in owner && owner.agentId === assigneeAgentId;
+}
+
 // ---------------------------------------------------------------------------
 // SUP-17884 — the orphan / stranded sweep may only hand a card to an agent that
 // can actually START a run. Configuration-invokability (`isAgentInvokable`)
@@ -1623,6 +1703,7 @@ export function recoveryService(
   const runLogStore = getRunLogStore();
   let resolvedDependencyWakeBackstopCandidateCursor: string | null = null;
   let undispatchableAssignedScanCursor: string | null = null;
+  let stillbornAssignedBacklogScanCursor: string | null = null;
   // Two-cycle confirmation counter (SUP-14565): issueId -> number of sweep
   // cycles the card has been observed with the undispatchable-assigned
   // condition true. Per service instance, so a control-plane restart counts
@@ -1646,6 +1727,182 @@ export function recoveryService(
       .from(agents)
       .where(eq(agents.id, agentId))
       .then((rows) => rows[0] ?? null);
+  }
+
+  // Fork (two-fleet routing): see external-pull-exemption.ts for the rule. The
+  // owner is keyed on the agent's own declaration (agent-work-delivery.ts), not
+  // on agent ids, and an agent cannot set that declaration itself.
+  async function getExternalPullAgent(
+    companyId: string,
+    agentId: string | null | undefined,
+    runner: Db = db,
+  ) {
+    if (!agentId) return null;
+    const agent = await getAgent(agentId, runner);
+    return agent && agent.companyId === companyId && isExternalPullAgent(agent) ? agent : null;
+  }
+
+  async function isExternalPullRecoveryExemptionBoardCleared(
+    companyId: string,
+    issueId: string,
+    runner: Db = db,
+  ) {
+    const rows = await runner
+      .select({ id: activityLog.id })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, issueId),
+          eq(activityLog.action, EXTERNAL_PULL_RECOVERY_EXEMPTION_CLEARED_ACTION),
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
+  }
+
+  // The exemption clock starts at the card's creation and moves only on
+  // activity by someone other than the owner: a board user, a plugin or
+  // another agent. The owner's own writes (comments, status flips) and
+  // system rows written by recovery itself do not move it, so an owner
+  // cannot keep a parked card exempt by touching it.
+  async function externalPullExemptionClockAt(
+    issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "createdAt">,
+    ownerAgentId: string,
+    runner: Db = db,
+  ): Promise<Date> {
+    const [row] = await runner
+      .select({ at: sql<Date | string | null>`max(${activityLog.createdAt})` })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, issue.companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, issue.id),
+          sql`${activityLog.actorType} <> 'system'`,
+          sql`not (${activityLog.actorType} = 'agent' and ${activityLog.agentId} is not distinct from ${ownerAgentId})`,
+        ),
+      );
+    const latest = row?.at ? new Date(row.at) : null;
+    return latest && latest.getTime() > issue.createdAt.getTime() ? latest : issue.createdAt;
+  }
+
+  async function evaluateExternalPullRecoveryExemption(
+    issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "createdAt">,
+    ownerAgentId: string | null | undefined,
+    now: Date = new Date(),
+    runner: Db = db,
+  ): Promise<ExternalPullRecoveryExemption> {
+    const owner = await getExternalPullAgent(issue.companyId, ownerAgentId, runner);
+    if (!owner) return { kind: "none" };
+    return decideExternalPullRecoveryExemption({
+      ownerIsExternalPull: true,
+      ownerStatusInvokable: isAgentStatusInvokable(owner.status),
+      ownerLastCheckInAt: owner.lastHeartbeatAt,
+      issueStatus: issue.status,
+      lastActivityAt: await externalPullExemptionClockAt(issue, owner.id, runner),
+      boardCleared: await isExternalPullRecoveryExemptionBoardCleared(issue.companyId, issue.id, runner),
+      now,
+    });
+  }
+
+  async function resolveExternalPullOwnerLiveHold(issue: Pick<typeof issues.$inferSelect, "id" | "companyId">) {
+    const existingHold = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
+    if (existingHold?.kind !== "no_live_path_owner_unavailable") return false;
+    const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+      companyId: issue.companyId,
+      sourceIssueId: issue.id,
+      actionId: existingHold.id,
+      status: "resolved",
+      outcome: "restored",
+      resolutionNote:
+        "The external_pull owner checked in within the liveness window, so it is a live path for this card; " +
+        "no_live_path_owner_unavailable hold cleared.",
+    });
+    return Boolean(resolved);
+  }
+
+  // Called by the owner's check-in: resolves the owner-unavailable holds on
+  // its cards that its liveness now exempts. Returns how many it resolved.
+  async function resolveExternalPullOwnerLiveHolds(companyId: string, agentId: string, now: Date = new Date()) {
+    const heldIssues = await db
+      .selectDistinct({
+        id: issues.id,
+        companyId: issues.companyId,
+        status: issues.status,
+        createdAt: issues.createdAt,
+      })
+      .from(issues)
+      .innerJoin(
+        issueRecoveryActions,
+        and(
+          eq(issueRecoveryActions.companyId, issues.companyId),
+          eq(issueRecoveryActions.sourceIssueId, issues.id),
+          eq(issueRecoveryActions.kind, "no_live_path_owner_unavailable"),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        ),
+      )
+      .where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId)));
+    let resolved = 0;
+    for (const issue of heldIssues) {
+      const exemption = await evaluateExternalPullRecoveryExemption(issue, agentId, now);
+      if (exemption.kind !== "exempt" || exemption.reason !== "owner_live") continue;
+      if (await resolveExternalPullOwnerLiveHold(issue)) resolved += 1;
+    }
+    return resolved;
+  }
+
+  async function postExternalPullRecoveryNotice(
+    input: {
+      issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId">;
+      assignee: Pick<typeof agents.$inferSelect, "id" | "name">;
+      reason: ExternalPullRecoveryBoardOnlyReason | "recovery_exhausted";
+      episodeId: string;
+    },
+    runner: Db = db,
+  ) {
+    const reasonPrefix = `external_pull_recovery_notice:${input.reason}:`;
+    const episodePrefix = `${reasonPrefix}${input.issue.status}:${input.issue.assigneeAgentId ?? "none"}:`;
+    const [latestNotice] = await runner
+      .select({ body: issueComments.body, createdAt: issueComments.createdAt })
+      .from(issueComments)
+      .where(and(
+        eq(issueComments.companyId, input.issue.companyId),
+        eq(issueComments.issueId, input.issue.id),
+        eq(issueComments.authorType, "system"),
+        sql`strpos(${issueComments.body}, ${reasonPrefix}) > 0`,
+      ))
+      .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+      .limit(1);
+    if (latestNotice?.body.includes(episodePrefix)) {
+      const [transitionSinceNotice] = await runner
+        .select({ id: activityLog.id })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.companyId, input.issue.companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, input.issue.id),
+          gt(activityLog.createdAt, latestNotice.createdAt),
+          sql`(
+            ${activityLog.details}->'_previous'->'status' is not null or
+            ${activityLog.details}->'_previous'->'assigneeAgentId' is not null or
+            ${activityLog.details}->'_previous'->'assigneeUserId' is not null
+          )`,
+        ))
+        .limit(1);
+      if (!transitionSinceNotice) return;
+    }
+    const marker = `${episodePrefix}${input.episodeId}`;
+    await issueService(runner).addComment(
+      input.issue.id,
+      `Recovery notice for ${input.assignee.name}: ${EXTERNAL_PULL_RECOVERY_NOTICE_REASONS[input.reason]} ` +
+        `The card stays assigned to ${input.assignee.name}; no other agent was assigned or woken, and the board owns ` +
+        `the recovery decision. (\`${marker}\`)`,
+      {},
+      { authorType: "system" },
+      runner,
+    );
   }
 
   async function getAgentInvokability(agent: typeof agents.$inferSelect | null | undefined, runner: Db = db): Promise<AgentInvokability> {
@@ -2009,6 +2266,7 @@ export function recoveryService(
       runId: latestRun.id,
       agentId: latestRun.agentId,
     };
+    if (await hasCommittedNativePlanWait(db, binding)) return true;
     const [receipt] = await db
       .select({
         run: heartbeatRuns,
@@ -2207,6 +2465,8 @@ export function recoveryService(
     latestRun: LatestIssueRun,
   ) {
     if (hasFutureMonitorCheck(issue.monitorNextCheckAt)) return true;
+    if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId &&
+      await hasCommittedNativePlanWait(db, { companyId: issue.companyId, issueId: issue.id, runId: latestRun.id, agentId: latestRun.agentId })) return true;
     if (
       issue.status === "in_progress" &&
       latestRun?.status === "succeeded" &&
@@ -3402,7 +3662,7 @@ export function recoveryService(
       .update(agents)
       .set({
         status: nextStatus,
-        lastHeartbeatAt: new Date(),
+        lastHeartbeatAt: runStampedLastHeartbeatAt(new Date()),
         updatedAt: new Date(),
       })
       .where(and(eq(agents.id, run.agentId), notInArray(agents.status, ["paused", "terminated", "deleted"])));
@@ -4196,9 +4456,21 @@ export function recoveryService(
         : recoveryCause === "workspace_validation_failed"
           ? readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_branch_incoherence"
             ? "Repair the source issue git worktree branch incoherence, or choose a new execution workspace, before resuming adapter execution."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_live_contention"
+              ? "Wait for the other workspace's live run on this git worktree or branch to finish; recovery retries the original assignee afterwards."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_fetch_failed"
+              ? "Recovery retries fetching the recorded branch from origin; if it keeps failing, check that origin is reachable and its credentials are valid."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_switch_failed"
+              ? "Recovery retries switching the persisted git worktree to its recorded branch after a git command failed (for example a held index.lock); if it keeps failing, check the worktree's git state."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_repair_busy"
+              ? "Recovery retries the workspace repair after the git index lock is released and the workspace's runtime services stop; if it keeps failing, stop them or remove a stale index.lock."
+            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_repointed"
+              ? "Check out or merge the recorded branch in the persisted git worktree, or reset the issue to a new execution workspace, then resolve this recovery action or comment on the issue to resume."
             : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_base_materialization_failed"
               ? "Repair the project workspace repository URL or clone access, or configure a local checkout cwd, before resuming adapter execution."
-              : "Repair the source issue workspace link, project workspace cwd, or git checkout before resuming adapter execution."
+            : !isNonRetryableWorkspaceValidation(readWorkspaceValidationPayload(input.latestRun))
+              ? "Recovery retries this workspace check because a git command could not run or read the worktree; if it keeps failing, repair the source issue git checkout."
+              : "Repair the source issue workspace link, project workspace cwd, or git checkout, then resolve this recovery action or comment on the issue to resume."
         : recoveryCause === "configuration_incomplete"
           // Upstream #12957 also reports a not-ready sandbox-provider plugin as
           // `configuration_incomplete`. Binding a secret cannot clear that, so name the
@@ -4225,7 +4497,9 @@ export function recoveryService(
           type: "monitor_only",
           reason: recoveryCause,
         }
-        : recoveryCause === "configuration_incomplete"
+        : recoveryCause === "configuration_incomplete" ||
+          (recoveryCause === "workspace_validation_failed" &&
+            isNonRetryableWorkspaceValidation(readWorkspaceValidationPayload(input.latestRun)))
         ? {
           type: "manual_repair_required",
           reason: recoveryCause,
@@ -4292,6 +4566,7 @@ export function recoveryService(
   }): Promise<boolean> {
     if (input.recoveryCause === "provider_quota" && !input.action.ownerAgentId) return false;
     if (input.recoveryCause === "configuration_incomplete") return false;
+    if (isNonRetryableWorkspaceValidationAction(input.action)) return false;
     if (!input.action.ownerAgentId) return false;
     if (
       ownerWakeWouldRedispatchRefusedAgent({
@@ -4418,6 +4693,8 @@ export function recoveryService(
         .values({
           companyId: input.issue.companyId,
           agentId: input.agentId,
+          scopeKind: "issue",
+          issueId: input.issue.id,
           invocationSource: "automation",
           triggerDetail: "system",
           status: "scheduled_retry",
@@ -5267,6 +5544,10 @@ export function recoveryService(
     return scheduledRun;
   }
 
+  // Every producer of a recovery-action run writes `issueId` equal to the
+  // action's source issue. The `issueId` predicate lets the planner use the
+  // (company, ctx issueId, created_at) index. Without it, the scan reads every
+  // company run and detoasts each `context_snapshot` to test recoveryActionId.
   async function latestRecoveryActionRun(
     action: typeof issueRecoveryActions.$inferSelect,
   ) {
@@ -5276,6 +5557,7 @@ export function recoveryService(
       .where(
         and(
           eq(heartbeatRuns.companyId, action.companyId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${action.sourceIssueId}`,
           sql`${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' = ${action.id}`,
         ),
       )
@@ -5758,6 +6040,39 @@ export function recoveryService(
     return reconcileDispositionRepair(issue, run, { legacyEpisode: legacyDispositionEpisode(run) });
   }
 
+  // Bounded liveness continuation (native and external-pull finalization) that
+  // is exhausted ends on the card the way the legacy disposition repair does:
+  // a board-owned action and `blocked`. A comment alone left the card
+  // `in_progress`, so the next wake on it started a fresh chain at attempt 0
+  // and the same card re-armed its assignee every few minutes.
+  async function escalateExhaustedRunLivenessContinuation(input: {
+    runId: string;
+    attemptCount: number;
+    maxAttempts: number;
+    terminalReason: string;
+  }) {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).limit(1);
+    if (!run) return null;
+    const context = parseObject(run.contextSnapshot);
+    const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
+    if (!issueId) return null;
+    const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).limit(1);
+    if (
+      !issue ||
+      !["todo", "in_progress"].includes(issue.status) ||
+      issue.assigneeAgentId !== run.agentId ||
+      issue.assigneeUserId
+    ) return null;
+    return escalateDispositionRepair({
+      issue,
+      latestRun: run,
+      fingerprint: `run_liveness_continuation_exhausted:${issue.companyId}:${issue.id}:${run.id}`,
+      attemptCount: input.attemptCount,
+      terminalReason: input.terminalReason,
+      legacyEpisode: { id: run.id, attempt: input.attemptCount, maxAttempts: input.maxAttempts },
+    });
+  }
+
   async function reconcileDispositionRepair(
     issue: typeof issues.$inferSelect,
     latestRun: LatestIssueRun,
@@ -5821,6 +6136,12 @@ export function recoveryService(
       current.companyId,
       current.id,
     );
+    // Budget admission may wait behind another recovery worker. Read the
+    // execution paths after the persisted counter so a newly reserved
+    // successor cannot be mistaken for permission to schedule the next one.
+    const currentState = await collectDispositionRepairSourceState(db, { issue: current });
+    if (currentState.hasActiveExecutionPath || currentState.hasDurableWaitingPath) return "skipped";
+    if (!episode && currentState.fingerprint !== state.fingerprint) return "skipped";
     const runAttempt =
       previousAttempt?.fingerprint === state.fingerprint
         ? previousAttempt.attempt
@@ -6275,16 +6596,22 @@ export function recoveryService(
       classification,
     );
 
-    await db
+    const classificationMetadata = withAdapterFailureRecoveryClassification(
+      { ...latestRun, resultJson: {} }, classification,
+    ).resultJson;
+    const [updated] = await db
       .update(heartbeatRuns)
       .set({
         errorCode: classifiedRun.errorCode,
-        resultJson: parseObject(classifiedRun.resultJson),
+        // Classification owns retry metadata, not workspace repair receipts
+        // that may have committed after this run was selected.
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(classificationMetadata)}::jsonb`,
         updatedAt: new Date(),
       })
-      .where(eq(heartbeatRuns.id, latestRun.id));
+      .where(eq(heartbeatRuns.id, latestRun.id))
+      .returning({ resultJson: heartbeatRuns.resultJson, errorCode: heartbeatRuns.errorCode });
 
-    return classifiedRun;
+    return updated ? { ...classifiedRun, ...updated } : classifiedRun;
   }
 
   function withAdapterFailureRecoveryClassification(
@@ -6487,6 +6814,7 @@ export function recoveryService(
       noLivePathOwnerUnavailable: 0,
       executionHoldSurfaced: 0,
       staleReplayHoldsCleared: 0,
+      externalPullOwnerLiveHoldsCleared: 0,
       issueIds: [] as string[],
     };
 
@@ -6877,6 +7205,24 @@ export function recoveryService(
         return;
       }
 
+      // Fork (two-fleet routing): a parked card of a live `external_pull` owner
+      // is not stranded. Any other card of such an owner reaches only the
+      // board-owned hold below, never the manager ladder. A dead owner, the age
+      // bound and a board override divert at once; a live owner's active card
+      // first passes the normal live-path guards.
+      const externalPullExemption = await evaluateExternalPullRecoveryExemption(issue, agentId, now);
+      if (externalPullExemption.kind === "exempt") {
+        // A hold filed while the owner was silent clears once it checks in.
+        if (externalPullExemption.reason === "owner_live" && (await resolveExternalPullOwnerLiveHold(issue))) {
+          result.externalPullOwnerLiveHoldsCleared += 1;
+        }
+        result.skipped += 1;
+        return;
+      }
+      const externalPullBoardOnly = externalPullExemption.kind === "board_only";
+      const externalPullActiveCard =
+        externalPullExemption.kind === "board_only" && externalPullExemption.reason === "active_card";
+
       let latestRun = await getLatestIssueRun(issue.companyId, issue.id);
       // A native chat can finish between the earlier settlement read and this
       // fresh run read, before its response is materialized. Its trusted
@@ -6964,6 +7310,7 @@ export function recoveryService(
       // at all -- stays on SUP-11085's arm below, grace window and no-status-write
       // guarantee intact.
       if (
+        !externalPullBoardOnly &&
         issue.status !== "in_review" &&
         !agentInvokable &&
         (await hasNativePassiveWaitReceipt(issue, latestRun))
@@ -7000,7 +7347,7 @@ export function recoveryService(
         return;
       }
 
-      if (issue.status !== "in_review" && !agentInvokable) {
+      const openOwnerUnavailableHold = async () => {
         const msSinceUpdate = now.getTime() - issue.updatedAt.getTime();
         if (msSinceUpdate < NO_LIVE_PATH_GRACE_THRESHOLD_MS) {
           result.skipped += 1;
@@ -7025,10 +7372,15 @@ export function recoveryService(
             agentId,
             msSinceUpdate,
             agentInvokable: agentInvokable,
-            agentInvokabilityReason: agentInvokability.reason,
-            agentInvokabilityMessage: agentInvokability.message,
+            agentInvokabilityReason: agentInvokability.invokable ? null : agentInvokability.reason,
+            agentInvokabilityMessage: agentInvokability.invokable ? null : agentInvokability.message,
+            ...(externalPullExemption.kind === "board_only"
+              ? { externalPullExemptionLapsed: externalPullExemption.reason }
+              : {}),
           },
-          nextAction: "Restore a live execution path, reactivate or replace the assignee, or record an intentional manual resolution.",
+          nextAction: externalPullActiveCard
+            ? "The external-pull assignee still owns this card. Confirm its progress with the assignee, or record an intentional manual resolution."
+            : "Restore a live execution path, reactivate or replace the assignee, or record an intentional manual resolution.",
           wakePolicy: null,
           monitorPolicy: null,
           maxAttempts: null,
@@ -7053,6 +7405,18 @@ export function recoveryService(
             fingerprint: `no_live_path_owner_unavailable:${issue.companyId}:${issue.id}`,
           },
         });
+        if (externalPullExemption.kind === "board_only" && agent) {
+          await postExternalPullRecoveryNotice({
+            issue,
+            assignee: agent,
+            reason: externalPullExemption.reason,
+            episodeId: upserted.id,
+          });
+        }
+      };
+
+      if ((issue.status !== "in_review" && !agentInvokable) || (externalPullBoardOnly && !externalPullActiveCard)) {
+        await openOwnerUnavailableHold();
         return;
       }
 
@@ -7189,6 +7553,11 @@ export function recoveryService(
         )
       ) {
         result.skipped += 1;
+        return;
+      }
+
+      if (externalPullActiveCard) {
+        await openOwnerUnavailableHold();
         return;
       }
 
@@ -8473,6 +8842,14 @@ export function recoveryService(
         // the zero-blocker heal: a stage-parked card whose real blockers have
         // all resolved still takes the normal blockers-resolved wake.
         if (zeroBlockerHeal && isDescriptorOnlyStagePark(candidate)) {
+          result.livePathSkipped += 1;
+          continue;
+        }
+
+        // fork-specific: a self-owned descriptor park (usable descriptor naming
+        // the card's own assignee agent, zero blockers) is a deliberate park by
+        // that agent; do not wake it back into the park. Zero-blocker heal only.
+        if (zeroBlockerHeal && isSelfOwnedDescriptorPark(candidate)) {
           result.livePathSkipped += 1;
           continue;
         }
@@ -10368,6 +10745,20 @@ export function recoveryService(
       return { kind: "carrier", issueId: reusableRecoveryIssue.id };
     }
 
+    // Fork (two-fleet routing): never mint a ladder-owned recovery card for a
+    // source owned by an `external_pull` agent, whatever its status, age, owner
+    // status or board override; the board action stays the decision item and
+    // the card stays with its owner.
+    const externalPullAssignee = await getExternalPullAgent(input.issue.companyId, input.issue.assigneeAgentId, db);
+    if (externalPullAssignee) {
+      await postExternalPullRecoveryNotice({
+        issue: input.issue,
+        assignee: externalPullAssignee,
+        reason: "recovery_exhausted",
+        episodeId: input.recoveryActionId,
+      }, db);
+      return EXHAUSTED_RECOVERY_UNAVAILABLE;
+    }
     const ownerAgentId = await resolveStrandedIssueRecoveryOwnerAgentId(input.issue, undefined, db);
     if (!ownerAgentId) return EXHAUSTED_RECOVERY_UNAVAILABLE;
 
@@ -12144,6 +12535,10 @@ export function recoveryService(
         result.nonWakeableSkipped += 1;
         return;
       }
+      if (isNonRetryableWorkspaceValidationAction(candidate)) {
+        result.nonWakeableSkipped += 1;
+        return;
+      }
       if (candidate.cause === "provider_quota" && !candidate.ownerAgentId) {
         result.nonWakeableSkipped += 1;
         return;
@@ -12194,10 +12589,19 @@ export function recoveryService(
       // instead of the action waiting on a human indefinitely.
       let rerouteOwnerAgentId: string | null = null;
       if (wakePolicyType === "board_escalation") {
-        rerouteOwnerAgentId = await resolveStrandedIssueRecoveryOwnerAgentId(
-          sourceIssue,
-          candidate.previousOwnerAgentId,
+        // Fork (two-fleet routing): an external-pull assignee's card is never
+        // re-homed onto another Paperclip agent, so its board escalation stays
+        // with the board and only walks toward its ceiling.
+        const externalPullAssignee = await getExternalPullAgent(
+          sourceIssue.companyId,
+          sourceIssue.assigneeAgentId,
         );
+        rerouteOwnerAgentId = externalPullAssignee
+          ? null
+          : await resolveStrandedIssueRecoveryOwnerAgentId(
+            sourceIssue,
+            candidate.previousOwnerAgentId,
+          );
         if (!rerouteOwnerAgentId) {
           // Still no invokable owner: burn the attempt so the action walks
           // toward its ceiling instead of re-resolving on every sweep.
@@ -12986,23 +13390,41 @@ export function recoveryService(
     // does not fire against cards still being filed (create → assign → promote).
     const graceCutoff = new Date(Date.now() - STILLBORN_ASSIGNED_BACKLOG_GRACE_MS);
 
-    const candidates = await db
-      .select()
-      .from(issues)
-      .where(
-        and(
-          eq(issues.status, "backlog"),
-          sql`${issues.assigneeAgentId} is not null`,
-          visibleIssueCondition(),
-          opts?.issueCreatedAtGte ? gte(issues.createdAt, opts.issueCreatedAtGte) : undefined,
-          lt(issues.createdAt, graceCutoff),
-        ),
-      )
-      .orderBy(asc(issues.id))
-      .limit(STILLBORN_ASSIGNED_BACKLOG_CANDIDATE_LIMIT);
+    const queryCandidates = (afterIssueId: string | null) =>
+      db
+        .select()
+        .from(issues)
+        .where(
+          and(
+            eq(issues.status, "backlog"),
+            sql`${issues.assigneeAgentId} is not null`,
+            visibleIssueCondition(),
+            opts?.issueCreatedAtGte ? gte(issues.createdAt, opts.issueCreatedAtGte) : undefined,
+            lt(issues.createdAt, graceCutoff),
+            afterIssueId ? gt(issues.id, afterIssueId) : undefined,
+          ),
+        )
+        .orderBy(asc(issues.id))
+        .limit(STILLBORN_ASSIGNED_BACKLOG_CANDIDATE_LIMIT);
+
+    let candidates = await queryCandidates(stillbornAssignedBacklogScanCursor);
+    if (candidates.length === 0 && stillbornAssignedBacklogScanCursor) {
+      stillbornAssignedBacklogScanCursor = null;
+      candidates = await queryCandidates(null);
+    }
+    stillbornAssignedBacklogScanCursor =
+      candidates.length === STILLBORN_ASSIGNED_BACKLOG_CANDIDATE_LIMIT
+        ? candidates[candidates.length - 1]!.id
+        : null;
 
     for (const candidate of candidates) {
       const completed = await runRecoverySweepIssue(candidate, "recovery.reconcile_stillborn_assigned_backlog", async () => {
+      const externalPullExemption = await evaluateExternalPullRecoveryExemption(candidate, candidate.assigneeAgentId);
+      if (externalPullExemption.kind === "exempt") {
+        result.skipped += 1;
+        return;
+      }
+
       if (await hasActiveExecutionPath(candidate.companyId, candidate.id, candidate.assigneeAgentId)) {
         result.skipped += 1;
         return;
@@ -13023,6 +13445,7 @@ export function recoveryService(
         previousStatus: "backlog",
         latestRun: null,
         recoveryCause: "stillborn_assigned_backlog",
+        boardEscalation: externalPullExemption.kind === "board_only",
         comment:
           "Paperclip found this issue parked in `backlog` with an assignee but no live execution path, no pending " +
           "wake interaction, and no recorded recovery. Moving it to `blocked` so a human or the assignee rules on it " +
@@ -13376,7 +13799,9 @@ export function recoveryService(
     scanSilentActiveRuns,
     scanTerminableSilentActiveRuns,
     reconcileStrandedAssignedIssues,
+    resolveExternalPullOwnerLiveHolds,
     reconcileLegacyContinuation,
+    escalateExhaustedRunLivenessContinuation,
     legacyRepairDispatchBlock,
     sweepStaleIssueLocks,
     reconcileBlockedWithoutBlockers,

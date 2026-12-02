@@ -19,6 +19,7 @@ import {
   type IssuePostCommitAction,
 } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
+import { runStampedLastHeartbeatAt } from "../../../services/agent-work-delivery.js";
 import { RECOVERY_ORIGIN_KINDS } from "../../../services/recovery/origins.js";
 import { isTerminalIssueStatus } from "../domain/policy.js";
 import type { WatchdogRunReader, WatchdogWriter } from "../application/ports.js";
@@ -452,7 +453,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       const nextAgentStatus = runningCount > 0 ? "running" : "idle";
       await tx
         .update(agents)
-        .set({ status: nextAgentStatus, lastHeartbeatAt: new Date(), updatedAt: new Date() })
+        .set({ status: nextAgentStatus, lastHeartbeatAt: runStampedLastHeartbeatAt(new Date()), updatedAt: new Date() })
         .where(and(
           eq(agents.id, input.run.agentId),
           eq(agents.companyId, companyId),

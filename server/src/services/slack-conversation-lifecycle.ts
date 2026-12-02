@@ -8,7 +8,10 @@ export async function settleSlackConversation(db: Db, companyId: string, issueId
   let activity: ActivityPublication | null = null;
   const settled = await db.transaction(async (tx) => {
     // Match chat admission's endpoint -> task lock order. A closed/revoked
-    // connection must not be resurrected by a late finalizer.
+    // connection must not be resurrected by a late finalizer. FOR NO KEY
+    // UPDATE still serializes with endpoint status writes, but not with the
+    // foreign-key KEY SHARE of a writer that holds the task and inserts a row
+    // for this endpoint; FOR UPDATE deadlocks with that writer.
     const [binding] = await tx.select({ conversation: chatConversations, endpoint: chatEndpoints })
       .from(chatConversations)
       .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId), eq(chatEndpoints.companyId, chatConversations.companyId)))
@@ -16,7 +19,7 @@ export async function settleSlackConversation(db: Db, companyId: string, issueId
         eq(chatEndpoints.provider, "slack"), inArray(chatConversations.state, ["active", "waiting"]),
         inArray(chatEndpoints.status, ["active", "verifying"])))
       .orderBy(desc(chatConversations.createdAt)).limit(1)
-      .for("update", { of: chatEndpoints });
+      .for("no key update", { of: chatEndpoints });
     if (!binding) return false;
     const [issue] = await tx.select().from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");

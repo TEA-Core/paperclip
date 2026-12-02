@@ -9,7 +9,7 @@ import type {
   PluginLocalFolderProblem,
   PluginLocalFolderStatus,
 } from "@paperclipai/plugin-sdk";
-import { badRequest, forbidden, notFound } from "../errors.js";
+import { HttpError, badRequest, forbidden, notFound, unprocessable } from "../errors.js";
 
 export interface StoredPluginLocalFolderConfig {
   path: string;
@@ -405,13 +405,24 @@ export async function resolvePluginLocalFolderPath(
   }
 }
 
+/** Message prefix of the 404 raised for a missing file; plugin workers match on it because RPC drops the HTTP status. */
+export const LOCAL_FOLDER_FILE_NOT_FOUND_MESSAGE = "Local folder file not found";
+
 export async function readPluginLocalFolderText(rootPath: string, relativePath: string) {
-  const resolved = await resolvePluginLocalFolderPath(rootPath, relativePath, { mustExist: true });
-  const stat = await fs.stat(resolved.realPath);
-  if (!stat.isFile()) {
-    throw badRequest("Local folder read target must be a file");
+  try {
+    const resolved = await resolvePluginLocalFolderPath(rootPath, relativePath, { mustExist: true });
+    const stat = await fs.stat(resolved.realPath);
+    if (!stat.isFile()) {
+      throw badRequest("Local folder read target must be a file");
+    }
+    return await fs.readFile(resolved.realPath, "utf8");
+  } catch (error) {
+    const code = typeof error === "object" && error && "code" in error ? String((error as { code?: unknown }).code) : "";
+    if (code === "ENOENT") throw notFound(`${LOCAL_FOLDER_FILE_NOT_FOUND_MESSAGE}: ${relativePath}`);
+    // A path that traverses or symlink-escapes the root is an invalid request, not a permission failure.
+    if (error instanceof HttpError && error.status === 403) throw unprocessable(error.message);
+    throw error;
   }
-  return fs.readFile(resolved.realPath, "utf8");
 }
 
 export async function listPluginLocalFolderEntries(

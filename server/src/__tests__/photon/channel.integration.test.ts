@@ -754,6 +754,72 @@ describe("iMessage Photon channel control plane", () => {
         ),
     ).toHaveLength(1);
   }, 30_000);
+  it("tells the chat user a completion review with unpaid landing debt awaits a board review", async () => {
+    const t = await setup();
+    const conversation = await t.start();
+    await t.qualify();
+    await db
+      .update(issues)
+      .set({ status: "in_review" })
+      .where(eq(issues.id, conversation.issueId));
+    await db.insert(activityLog).values({
+      companyId: t.companyId,
+      actorType: "system",
+      actorId: "test",
+      action: "issue.delivery_requirement_reclassified",
+      entityType: "issue",
+      entityId: conversation.issueId,
+      details: { landingCheckOwed: true },
+    });
+    const interaction = await issueThreadInteractionService(db).create(
+      { id: conversation.issueId, companyId: t.companyId },
+      {
+        kind: "request_confirmation",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          version: 1,
+          prompt: "Approve completion?",
+          target: {
+            type: "custom",
+            key: "native_completion_review",
+            revisionId: "decision-1",
+          },
+        },
+      },
+      { agentId: t.agentId },
+    );
+    await t.service.processPendingPublications();
+    const [binding] = await db
+      .select()
+      .from(chatActions)
+      .where(
+        and(
+          eq(chatActions.endpointId, t.endpoint.id),
+          eq(chatActions.kind, "photon_interaction"),
+          eq(
+            sql<string>`${chatActions.payload}->>'interactionId'`,
+            interaction.id,
+          ),
+        ),
+      );
+    await t.deliver(
+      photonEvent(3, t.f.chat, `/answer ${binding.payload.reference} Accept`),
+    );
+    await t.service.processPendingPublications();
+    expect(
+      (
+        await issueThreadInteractionService(db).listForIssue(
+          conversation.issueId,
+        )
+      )[0].status,
+    ).toBe("pending");
+    const notices = t.f.client.messages.sendText.mock.calls.map((call) => call[1]);
+    expect(notices).toContain(
+      "This completion review can't be accepted from chat because it needs landing proof. " +
+        "A board user must accept the completion review from the issue's review card in the board UI.",
+    );
+    expect(notices.some((text) => text.includes("unpaid landing debt"))).toBe(false);
+  }, 30_000);
   it("retries a delayed HEIC after restart without another comment or a premature wake", async () => {
     const t = await setup();
     const conversation = await t.start();

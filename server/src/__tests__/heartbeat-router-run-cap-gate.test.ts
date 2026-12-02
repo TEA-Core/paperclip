@@ -14,6 +14,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { instanceSettingsService } from "../services/instance-settings.ts";
+import { invalidateLiveRunCapSettingCache } from "../services/live-run-cap.ts";
 import {
   countRouterRunCapGatedRunning,
   createRouterRunCapGate,
@@ -87,7 +89,7 @@ describeEmbeddedPostgres("heartbeat router run cap start gate", () => {
     return companyId;
   }
 
-  async function insertAgent(companyId: string, adapterConfig: Record<string, unknown>) {
+  async function insertAgent(companyId: string, adapterConfig: Record<string, unknown>, maxConcurrentRuns = 1) {
     const agentId = randomUUID();
     await db.insert(agents).values({
       id: agentId,
@@ -98,7 +100,7 @@ describeEmbeddedPostgres("heartbeat router run cap start gate", () => {
       adapterType: "codex_local",
       adapterConfig,
       runtimeConfig: {
-        heartbeat: { enabled: true, intervalSec: 60, wakeOnDemand: true, maxConcurrentRuns: 1 },
+        heartbeat: { enabled: true, intervalSec: 60, wakeOnDemand: true, maxConcurrentRuns },
       },
       permissions: {},
     });
@@ -145,6 +147,54 @@ describeEmbeddedPostgres("heartbeat router run cap start gate", () => {
       triggerDetail: "manual",
       status: "queued",
       wakeupRequestId,
+    });
+    return runId;
+  }
+
+  // An issue-backed assignment wake; a `user` actor makes it human/board work, `system` general work.
+  async function insertIssueRun(
+    companyId: string,
+    agentId: string,
+    requestedByActorType: "user" | "system",
+    createdAt: Date,
+  ) {
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: `${requestedByActorType} work`,
+      status: "todo",
+      assigneeAgentId: agentId,
+      originKind: "manual",
+    });
+    const wakeupRequestId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupRequestId,
+      companyId,
+      agentId,
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId },
+      status: "queued",
+      runId,
+      requestedByActorType,
+      requestedByActorId: requestedByActorType === "user" ? "board-user" : null,
+      createdAt,
+      requestedAt: createdAt,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId,
+      contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      createdAt,
+      updatedAt: createdAt,
     });
     return runId;
   }
@@ -241,5 +291,48 @@ describeEmbeddedPostgres("heartbeat router run cap start gate", () => {
     await heartbeat.drainActiveRunExecutions();
 
     expect(await runStatus(gatedRunId)).not.toBe("queued");
+  });
+
+  it("enforce with one slot left starts the reserved-priority run ahead of older general work", async () => {
+    const companyId = await insertCompany();
+    // A system wake resolves its dispatch identity from the company's responsible user.
+    await db.update(companies).set({ defaultResponsibleUserId: "responsible-user" }).where(eq(companies.id, companyId));
+    const busyAgentId = await insertAgent(companyId, { routerRunCap: true });
+    const agentId = await insertAgent(companyId, { routerRunCap: true }, 2);
+    await insertRun(companyId, busyAgentId, "running");
+    const generalRunId = await insertIssueRun(companyId, agentId, "system", new Date(Date.now() - 10 * 60_000));
+    const humanRunId = await insertIssueRun(companyId, agentId, "user", new Date(Date.now() - 5 * 60_000));
+    // The live-run cap puts human/board work first; the router gate leaves room for one start.
+    await instanceSettingsService(db).updateGeneral({ liveRunCap: 10 });
+    invalidateLiveRunCapSettingCache();
+    // Hold the started run in the adapter, so it cannot finish and redrive the general run first.
+    let releaseStartedRun!: () => void;
+    // Executor form: the server tsconfig lib predates Promise.withResolvers.
+    const startedRunHeld = new Promise<void>((resolve) => {
+      releaseStartedRun = resolve;
+    });
+    mockAdapterExecute.mockImplementationOnce(async () => {
+      await startedRunHeld;
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        errorMessage: null,
+        summary: "Router run cap gate test run.",
+        provider: "test",
+        model: "test-model",
+      };
+    });
+    try {
+      heartbeat = heartbeatService(db, { routerRunCapGate: await gateWithCap("enforce", 2) });
+      await heartbeat.resumeQueuedRuns();
+
+      expect(await runStatus(humanRunId)).toBe("running");
+      expect(await runStatus(generalRunId)).toBe("queued");
+    } finally {
+      releaseStartedRun();
+      await instanceSettingsService(db).updateGeneral({ liveRunCap: null });
+      invalidateLiveRunCapSettingCache();
+    }
   });
 });

@@ -27,4 +27,38 @@ describe("heartbeat agent start lock", () => {
     await expect(secondStartResult).resolves.toBe("started");
     expect(secondStart).toHaveBeenCalledTimes(1);
   });
+
+  it("runs a nested start for the same agent inside the held lock without waiting on itself", async () => {
+    vi.useFakeTimers();
+
+    const agentId = randomUUID();
+    const nestedStart = vi.fn(async () => "nested");
+    const outer = withAgentStartLock(agentId, async () => withAgentStartLock(agentId, nestedStart));
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(nestedStart).toHaveBeenCalledTimes(1);
+    await expect(outer).resolves.toBe("nested");
+  });
+
+  it("serializes work that inherited a released hold behind the next holder", async () => {
+    vi.useFakeTimers();
+
+    const agentId = randomUUID();
+    let inherited: (() => Promise<string>) | null = null;
+    await withAgentStartLock(agentId, async () => {
+      inherited = () => withAgentStartLock(agentId, async () => "inherited");
+    });
+
+    let releaseNext!: () => void;
+    const next = withAgentStartLock(agentId, () => new Promise<void>((resolve) => { releaseNext = resolve; }));
+    await vi.advanceTimersByTimeAsync(0);
+    let settled = false;
+    const late = inherited!().then((value) => { settled = true; return value; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+
+    releaseNext();
+    await next;
+    await expect(late).resolves.toBe("inherited");
+  });
 });

@@ -52,6 +52,8 @@ vi.mock("../services/index.js", () => ({
   accessService: () => ({
     canUser: vi.fn(),
     hasPermission: vi.fn(),
+    // Upstream private-task checks decide issue:read before the PATCH handler runs.
+    decide: vi.fn(async () => ({ allowed: true, reason: "allow" })),
   }),
   agentService: () => ({
     getById: vi.fn(),
@@ -138,7 +140,7 @@ async function closeServer(server: Server | null) {
   });
 }
 
-describe.sequential("issue PATCH agent_default / projectWorkspaceId pair guard", () => {
+describe("issue PATCH agent_default / projectWorkspaceId pair guard", () => {
   afterAll(async () => {
     await closeServer(issueServer);
     issueServer = null;

@@ -71,7 +71,7 @@ vi.mock("../services/github-fetch.js", () => ({
 }));
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -112,6 +112,11 @@ const USER_ID = "cloud-user-1";
 
 function createMockResponse(body: unknown, ok = true, status = 200): Response {
   return { ok, status, json: async () => body } as unknown as Response;
+}
+
+/** SUP-24233: receipt recovery reads the delivery-branch head again under the issue row lock; it answers the approved head. */
+function branchHeadResponse(): Response {
+  return createMockResponse({ object: { sha: HEAD_SHA } });
 }
 
 describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", () => {
@@ -442,6 +447,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
           actorUserId: null,
           outcome: "approved",
           body: "Approved",
+          // SUP-24233: approved on the head a receipt recovery names.
+          deliveredHeadSha: HEAD_SHA,
           createdAt: now,
           updatedAt: now,
         })),
@@ -900,7 +907,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         idempotencyKey: "recover-wrong-repo",
       });
 
-    expect(res.status).toBe(500);
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toEqual({ code: "receipt_repository_mismatch" });
     expect(mockGhFetch).not.toHaveBeenCalled();
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
@@ -919,6 +927,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         repo: { name: REPO, owner: { login: OWNER } },
       },
     }));
+    mockGhFetch.mockResolvedValueOnce(branchHeadResponse());
     const body = {
       owner: OWNER,
       repo: REPO,
@@ -933,7 +942,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     expect(first.body.replayed).toBe(false);
     expect(first.body.receipt.state).toBe("ready");
     expect(first.body.receipt.headSha).toBe(HEAD_SHA);
-    expect(mockGhFetch).toHaveBeenCalledTimes(1);
+    expect(mockGhFetch).toHaveBeenCalledTimes(2);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(1);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(1);
 
@@ -941,11 +950,31 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     expect(second.status).toBe(200);
     expect(second.body.replayed).toBe(true);
     expect(second.body.receipt.id).toBe(first.body.receipt.id);
-    expect(mockGhFetch).toHaveBeenCalledTimes(1);
+    expect(mockGhFetch).toHaveBeenCalledTimes(2);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(1);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(1);
     const receiptRows = await db.select().from(issueDeliveryReceipts);
     expect(receiptRows[0]?.state).toBe("ready");
+  });
+
+  it.each([404, 503])("answers a typed 502 receipt_pr_read_failed when the GitHub PR read returns %s", async (upstreamStatus) => {
+    const { companyId, issueId } = await seedIssue();
+    currentActor = boardActor(companyId);
+    mockGhFetch.mockResolvedValue(createMockResponse({ message: "Not Found" }, false, upstreamStatus));
+
+    const res = await request(app).post(`/api/issues/${issueId}/delivery-receipt-recovery`).send({
+      owner: OWNER,
+      repo: REPO,
+      pullRequestNumber: 579,
+      headSha: HEAD_SHA,
+      reason: "restore approved publication",
+      idempotencyKey: `recover-pr-read-${upstreamStatus}`,
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(502);
+    expect(res.body.details).toMatchObject({ code: "receipt_pr_read_failed", upstreamStatus });
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+    expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
   });
 
   it("recovers a receipt for a done card with an approved ladder and an open exact-head PR", async () => {
@@ -962,6 +991,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         repo: { name: REPO, owner: { login: OWNER } },
       },
     }));
+    mockGhFetch.mockResolvedValueOnce(branchHeadResponse());
 
     const res = await request(app).post(`/api/issues/${issueId}/delivery-receipt-recovery`).send({
       owner: OWNER,
@@ -974,7 +1004,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
 
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.receipt.headSha).toBe(HEAD_SHA);
-    expect(mockGhFetch).toHaveBeenCalledTimes(1);
+    expect(mockGhFetch).toHaveBeenCalledTimes(2);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(1);
   });
 
@@ -1035,6 +1065,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
           repo: { name: REPO, owner: { login: OWNER } },
         },
       }))
+      .mockResolvedValueOnce(branchHeadResponse())
       .mockResolvedValueOnce(createMockResponse({ head: { sha: HEAD_SHA }, html_url: `https://github.com/${OWNER}/${REPO}/pull/579` }))
       .mockResolvedValueOnce(createMockResponse({ head: { sha: HEAD_SHA } }))
       .mockImplementationOnce(async () => {
@@ -1077,7 +1108,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     const replay = await request(app).post(`/api/issues/${issueId}/merge-arming/republish`);
     expect(replay.status).toBe(200);
     expect(replay.body.outcome).toBe("already_published");
-    expect(mockGhFetch).toHaveBeenCalledTimes(4);
+    expect(mockGhFetch).toHaveBeenCalledTimes(5);
     const [replayedReceipt] = await db.select().from(issueDeliveryReceipts);
     expect(replayedReceipt?.state).toBe("consumed");
   });
@@ -1172,6 +1203,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         repo: { name: REPO, owner: { login: OWNER } },
       },
     }));
+    mockGhFetch.mockResolvedValueOnce(branchHeadResponse());
 
     const recovered = await request(app)
       .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
@@ -1235,7 +1267,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         idempotencyKey: `recover-${_label}`,
       });
 
-    expect(res.status).toBe(500);
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code: "receipt_pr_not_open" });
     expect(mockGhFetch).toHaveBeenCalledTimes(1);
     expect(mockGhFetch.mock.calls.some(([url]) => typeof url === "string" && url.includes("/statuses/"))).toBe(false);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
@@ -1243,9 +1276,9 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
   });
 
   it.each([
-    ["head repository", { owner: "other-owner", repo: REPO, ref: DELIVERY_BRANCH }],
-    ["delivery branch", { owner: OWNER, repo: REPO, ref: FOREIGN_BRANCH }],
-  ])("refuses a recovery with a mismatched %s without persistence", async (_label, mismatch) => {
+    ["head repository", { owner: "other-owner", repo: REPO, ref: DELIVERY_BRANCH }, "receipt_head_repository_mismatch"],
+    ["delivery branch", { owner: OWNER, repo: REPO, ref: FOREIGN_BRANCH }, "receipt_delivery_branch_mismatch"],
+  ])("refuses a recovery with a mismatched %s without persistence", async (_label, mismatch, code) => {
     const { companyId, issueId } = await seedIssue();
     currentActor = boardActor(companyId);
     mockGhFetch.mockResolvedValueOnce(createMockResponse({
@@ -1270,7 +1303,8 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         idempotencyKey: `recover-mismatch-${_label}`,
       });
 
-    expect(res.status).toBe(500);
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code });
     expect(mockGhFetch).toHaveBeenCalledTimes(1);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
@@ -1301,9 +1335,207 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         idempotencyKey: "recover-moved-head",
       });
 
-    expect(res.status).toBe(500);
+    // SUP-24233: a typed 409 naming both heads, not the generic 500 the plain
+    // service Error used to reach.
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code: "receipt_head_mismatch", requestedHeadSha: HEAD_SHA, liveHeadSha: OTHER_HEAD_SHA });
     expect(mockGhFetch).toHaveBeenCalledTimes(1);
     expect(mockGhFetch.mock.calls.some(([url]) => typeof url === "string" && url.includes("/statuses/"))).toBe(false);
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+    expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
+  });
+
+  it.each([
+    ["another head", OTHER_HEAD_SHA],
+    // RA round 2: a legacy row that records no head is not a match.
+    ["no head", null],
+    // RA round 2: an abbreviated head is not the requested full head.
+    ["an abbreviated head", HEAD_SHA.slice(0, 12)],
+  ])("refuses a recovery head when the stage approval records %s, before any GitHub read (SUP-24233)", async (_label, recordedHead) => {
+    const { companyId, issueId } = await seedIssue();
+    await db.update(issueExecutionDecisions).set({ deliveredHeadSha: recordedHead }).where(eq(issueExecutionDecisions.issueId, issueId));
+    currentActor = boardActor(companyId);
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-unapproved-head",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({
+      code: "approval_head_mismatch",
+      requestedHeadSha: HEAD_SHA,
+      unboundStages: [{ stageId: STAGE_ID, deliveredHeadSha: recordedHead }],
+    });
+    expect(mockGhFetch).not.toHaveBeenCalled();
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+  });
+
+  // Captain decision, option B: the receipt names a head on the card's recorded
+  // delivery branch. A card whose workspace pointer was cleared records none.
+  it("refuses a recovery when the card records no delivery branch, before any GitHub read (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, issueId));
+    currentActor = boardActor(companyId);
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-no-branch",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code: "receipt_delivery_head_unproven", reason: "no_recorded_delivery_branch" });
+    expect(mockGhFetch).not.toHaveBeenCalled();
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+  });
+
+  it("refuses the receipt when the workspace pointer is cleared during the GitHub reads (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    currentActor = boardActor(companyId);
+    mockGhFetch.mockImplementationOnce(async () => {
+      await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, issueId));
+      return createMockResponse({
+        state: "open",
+        merged: false,
+        draft: false,
+        head: { sha: HEAD_SHA, ref: DELIVERY_BRANCH, repo: { name: REPO, owner: { login: OWNER } } },
+      });
+    });
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-branch-cleared",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code: "receipt_delivery_head_unproven", reason: "no_recorded_delivery_branch" });
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+    expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
+  });
+
+  it("recovers a receipt for the head the stage approvals were made on (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    await db.update(issueExecutionDecisions).set({ deliveredHeadSha: HEAD_SHA }).where(eq(issueExecutionDecisions.issueId, issueId));
+    currentActor = boardActor(companyId);
+    mockGhFetch.mockResolvedValueOnce(createMockResponse({
+      state: "open",
+      merged: false,
+      draft: false,
+      head: {
+        sha: HEAD_SHA,
+        ref: DELIVERY_BRANCH,
+        repo: { name: REPO, owner: { login: OWNER } },
+      },
+    }));
+    mockGhFetch.mockResolvedValueOnce(branchHeadResponse());
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-approved-head",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body.receipt.headSha).toBe(HEAD_SHA);
+  });
+
+  it("refuses the receipt when the delivery-branch head moves off the requested head during the GitHub reads (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    await db.update(issueExecutionDecisions).set({ deliveredHeadSha: HEAD_SHA }).where(eq(issueExecutionDecisions.issueId, issueId));
+    currentActor = boardActor(companyId);
+    // Release assurance round 5: the PR still names the approved head, but the
+    // branch was pushed to another head before the receipt is written.
+    mockGhFetch.mockImplementation(async (url: string) => url.includes("/git/ref/heads/")
+      ? createMockResponse({ object: { sha: OTHER_HEAD_SHA } })
+      : createMockResponse({
+        state: "open",
+        merged: false,
+        draft: false,
+        head: { sha: HEAD_SHA, ref: DELIVERY_BRANCH, repo: { name: REPO, owner: { login: OWNER } } },
+      }));
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-branch-moved",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({ code: "receipt_delivery_head_unproven", reason: "delivery_head_changed" });
+    expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
+  });
+
+  it("refuses the receipt when a stage decision on another head is recorded during the GitHub reads (SUP-24233)", async () => {
+    const { companyId, issueId } = await seedIssue();
+    currentActor = boardActor(companyId);
+    // Release assurance round 2: the head check ran before the PR read. A
+    // re-review on another head commits while that read is in flight.
+    mockGhFetch.mockImplementationOnce(async () => {
+      await db.insert(issueExecutionDecisions).values({
+        companyId,
+        issueId,
+        stageId: STAGE_ID,
+        stageType: "approval",
+        actorUserId: USER_ID,
+        outcome: "approved",
+        body: "Approved on a later head",
+        deliveredHeadSha: OTHER_HEAD_SHA,
+        createdAt: new Date(Date.now() + 1000),
+      });
+      return createMockResponse({
+        state: "open",
+        merged: false,
+        draft: false,
+        head: { sha: HEAD_SHA, ref: DELIVERY_BRANCH, repo: { name: REPO, owner: { login: OWNER } } },
+      });
+    });
+
+    const res = await request(app)
+      .post(`/api/issues/${issueId}/delivery-receipt-recovery`)
+      .send({
+        owner: OWNER,
+        repo: REPO,
+        pullRequestNumber: 579,
+        headSha: HEAD_SHA,
+        reason: "restore approved publication",
+        idempotencyKey: "recover-raced-head",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.details).toEqual({
+      code: "approval_head_mismatch",
+      requestedHeadSha: HEAD_SHA,
+      unboundStages: [{ stageId: STAGE_ID, deliveredHeadSha: OTHER_HEAD_SHA }],
+    });
+    expect(mockGhFetch).toHaveBeenCalledTimes(1);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(0);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(0);
   });
@@ -1322,6 +1554,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         repo: { name: REPO, owner: { login: OWNER } },
       },
     }));
+    mockGhFetch.mockResolvedValueOnce(branchHeadResponse());
 
     try {
       const res = await request(app)
@@ -1360,6 +1593,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         repo: { name: REPO, owner: { login: OWNER } },
       },
     }));
+    mockGhFetch.mockResolvedValueOnce(branchHeadResponse());
 
     try {
       const res = await request(app)
@@ -1397,6 +1631,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         repo: { name: REPO, owner: { login: OWNER } },
       },
     }));
+    mockGhFetch.mockResolvedValueOnce(branchHeadResponse());
     const idempotencyKey = "recover-conflict";
     const first = await request(app).post(`/api/issues/${issueId}/delivery-receipt-recovery`).send({
       owner: OWNER,
@@ -1416,8 +1651,9 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       reason: "different recovery",
       idempotencyKey,
     });
-    expect(second.status).toBe(500);
-    expect(mockGhFetch).toHaveBeenCalledTimes(1);
+    expect(second.status, JSON.stringify(second.body)).toBe(409);
+    expect(second.body.details).toEqual({ code: "receipt_idempotency_conflict" });
+    expect(mockGhFetch).toHaveBeenCalledTimes(2);
     expect(await db.select().from(issueDeliveryReceipts)).toHaveLength(1);
     expect(await db.select().from(issueDeliveryReceiptLinks)).toHaveLength(1);
   });

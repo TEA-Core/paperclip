@@ -30,6 +30,7 @@ import {
   type TeamsFilePrivateContext,
   type TeamsFileUploadCapability,
 } from "./chat-teams-file-consent.js";
+import { lockPublicationScope } from "./chat-publication-lock-order.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Row = typeof chatTeamsFileTransfers.$inferSelect;
@@ -238,10 +239,15 @@ export function teamsFileTransferService(
     id: string,
     nonblocking = false,
   ) {
-    // Match normal publication claims and issue(): publication -> transfer ->
-    // policy/source locks. The unlocked lookup selects a candidate, not authority.
+    // Match the shared publication lock order: endpoint -> conversation ->
+    // publication, then transfer -> policy/source locks. The unlocked lookup
+    // selects a candidate, not authority.
     const candidate = await tx
-      .select({ publicationId: chatTeamsFileTransfers.publicationId })
+      .select({
+        publicationId: chatTeamsFileTransfers.publicationId,
+        endpointId: chatTeamsFileTransfers.endpointId,
+        conversationId: chatTeamsFileTransfers.conversationId,
+      })
       .from(chatTeamsFileTransfers)
       .where(
         and(
@@ -251,6 +257,13 @@ export function teamsFileTransferService(
       )
       .then((rows) => rows[0]);
     if (!candidate) fail();
+    await lockPublicationScope(
+      tx,
+      candidate,
+      "update",
+      eq(chatPublications.id, candidate.publicationId),
+      { noWait: nonblocking },
+    );
     const publication = await tx
       .select({ id: chatPublications.id })
       .from(chatPublications)
@@ -467,7 +480,14 @@ export function teamsFileTransferService(
   async function issue(input: TeamsFileTransferAuthority, expiresAt: Date) {
     const a = authoritySchema.parse(input);
     return db.transaction(async (tx) => {
-      // Publication row serializes two issuers before generating a token.
+      // Shared publication lock order; the publication row then serializes
+      // two issuers before generating a token.
+      await lockPublicationScope(
+        tx,
+        a,
+        "update",
+        eq(chatPublications.id, a.publicationId),
+      );
       await tx
         .select({ id: chatPublications.id })
         .from(chatPublications)

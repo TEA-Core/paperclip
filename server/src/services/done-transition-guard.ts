@@ -32,7 +32,11 @@ import { conflict } from "../errors.js";
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { readBuildCommit } from "../build-commit.js";
 import {
-  LEGACY_WORKTREE_GIT_OPTIONS,
+  HardenedGitError,
+  isLegacyProbeUnverified,
+  type LegacyProbeResult,
+  type LegacyProbeUnverified,
+  legacyWorktreeIsDirty,
   normalizeBaseBranch,
   otherCardIdentifiers,
   probeNoRepositoryWorktree,
@@ -40,6 +44,7 @@ import {
   localRefOutsideRemoteBaseRefusal,
   recheckRecordedWorktree,
   runHardenedGit,
+  runLegacyWorktreeProbe,
 } from "./hardened-git-probe.js";
 import { ghFetch, gitHubApiBase } from "./github-fetch.js";
 import { detectEvidence } from "./card-evidence.js";
@@ -160,8 +165,8 @@ export const TIER2_FORM =
 // message (SUP-15787 invariant). Accepted ONLY on record_only cards; a
 // repository_delivery card keeps the merge-head form above unchanged.
 export const TIER2_RECORD_ONLY_FORM =
-  '"Closed at Tier 2 (live): record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp>-<UTC ISO-8601 timestamp> result: pass <pass predicate and observed result>"' +
-  ' or, for a single instant, "Closed at Tier 2 (live): record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp> result: pass <pass predicate and observed result>"';
+  '"Closed at Tier 2 (live): record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp>-<UTC ISO-8601 timestamp> result: pass exit <exit code> <pass predicate and observed result>"' +
+  ' or, for a single instant, "Closed at Tier 2 (live): record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp> result: pass exit <exit code> <pass predicate and observed result>"';
 export const TIER1_FORM =
   '"Closed at Tier 1 (landed, not liveness-probed): landed-at-tip <sha> — <why Tier 2 was not probed>. Liveness unverified."' +
   ' or "Closed at Tier 1 (landed, not liveness-probed): landing-delegated PR #<N>; ' +
@@ -189,11 +194,11 @@ export const DONE_TIER_STRUCTURED_FORMS =
 // set by noRepositoryStructuredFormSuffix, never listed in it, so a
 // repository_delivery remedy stays byte-identical.
 export const DONE_TIER_TIER2_RECORD_ONLY_JSON =
-  '"doneTier": { "tier": "tier2", "probeEvidence": "record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp>-<UTC ISO-8601 timestamp> result: pass <pass predicate and observed result>" }';
+  '"doneTier": { "tier": "tier2", "probeEvidence": "record-only probe `<probe command>` target <observed target> observed <UTC ISO-8601 timestamp>-<UTC ISO-8601 timestamp> result: pass exit <exit code> <pass predicate and observed result>" }';
 // Structured probeEvidence carries the grammar WITHOUT the Tier 2 prefix: the guard
 // composes the prefix itself (SUP-24079).
 export const DONE_TIER_RECORD_ONLY_PROBE_EVIDENCE_NOTE =
-  'probeEvidence excludes the "Closed at Tier 2 (live): " prefix because the guard composes that prefix; for a single instant, write "observed <UTC ISO-8601 timestamp>" in place of the range';
+  'probeEvidence excludes the "Closed at Tier 2 (live): " prefix because the guard composes that prefix; for a single instant, write "observed <UTC ISO-8601 timestamp>" in place of the range; include at least one probe-run counter: exit <exit code>, scanned=<count>, failed=<count>, or unevaluated=<count> (overrides and armed are decision counters, not probe-run counters)';
 export const DONE_TIER_RECORD_ONLY_STRUCTURED_FORMS =
   `${DONE_TIER_TIER2_RECORD_ONLY_JSON} (${DONE_TIER_RECORD_ONLY_PROBE_EVIDENCE_NOTE}); ${DONE_TIER_TIER1_LANDED_JSON}; ${DONE_TIER_TIER1_DELEGATED_JSON}`;
 // SUP-22570: the record_only close form. Advertised only on record_only issues,
@@ -501,6 +506,11 @@ type LandingHeadProof =
     head: string;
     source: typeof BOARD_LANDING_PROOF_SOURCE;
     proofActivityId: string;
+    /**
+     * The verified merged PR head. A pending final review approval closing on
+     * this proof is stamped with it, and the close boundary re-checks it.
+     */
+    prHeadSha: string;
     pullRequestNumber: number;
     repoUrl: string;
     baseRef: string;
@@ -581,7 +591,7 @@ export function unpaidLandingDebt() {
   );
 }
 
-type LandingDebtCloseRow = Pick<typeof issues.$inferSelect,
+export type LandingDebtCloseRow = Pick<typeof issues.$inferSelect,
   "executionWorkspaceId" | "projectWorkspaceId" | "projectId" | "statusVersion"> & { deliveryRequirement: string };
 
 /** Bound close-boundary I/O. A timeout rejects, and the caller treats that as unverified. */
@@ -634,6 +644,7 @@ export async function prepareLandingDebtClose(
           });
         }
         let verifiedHead: string | null = null;
+        let verifiedPrHead: string | null = null;
         try {
           const attached = await withLandingDeadline(loadAttachedBoardLandingProof(tx, issue));
           if (attached?.activityId === proof.proofActivityId) {
@@ -643,10 +654,11 @@ export async function prepareLandingDebtClose(
             }, attached.evidence));
             if (verified.ok && verified.proof.repoUrl === proof.repoUrl && verified.proof.baseRef === proof.baseRef) {
               verifiedHead = verified.proof.mergeCommitSha;
+              verifiedPrHead = verified.proof.headSha;
             }
           }
         } catch { verifiedHead = null; /* Failed and timed-out rechecks cannot discharge debt. */ }
-        if (verifiedHead !== proof.head) throw conflict("Board landing proof changed or could not be re-verified; retry the close.", {
+        if (verifiedHead !== proof.head || verifiedPrHead !== proof.prHeadSha) throw conflict("Board landing proof changed or could not be re-verified; retry the close.", {
           code: "done_transition_missing_delivery", issueId: issue.id,
         });
         await tx.update(activityLog).set({
@@ -765,7 +777,9 @@ export interface DoneTierDeclarationResult {
   // Set when the refusal carries its own route error code. A door that maps every
   // refused declaration to done_transition_missing_tier_declaration uses this one
   // instead when it is set.
-  code?: typeof DONE_TRANSITION_TIER_CONFLICT_CODE | "done_transition_record_only_probe_contradiction";
+  code?: typeof DONE_TRANSITION_TIER_CONFLICT_CODE
+    | "done_transition_record_only_probe_contradiction"
+    | "done_transition_record_only_probe_missing_counter";
 }
 
 interface DoneTierDeclarationOptions {
@@ -924,46 +938,124 @@ async function resolveGitHubRefHeadSha(
   return sha.toLowerCase();
 }
 
-// SUP-22880: the local-worktree probes below read an agent-writable workspace.
-// They keep the server's own git environment and configuration, so
-// safe.directory and global config still apply and an unmeasured probe is no
-// likelier than before, and lose only the GIT_DIR, GIT_WORK_TREE and
-// GIT_INDEX_FILE variables that would redirect which repository they read.
-// fsmonitor and hooks are forced off, and the process cwd is "/", never the
-// probed workspace. As before, no timeout applies: a slow status must finish
-// and block, not time out into a fail-open. Callers fail open on an unmeasured
-// result, except the foreign-branch block, which treats an unreadable status as
-// dirty when its attribution or merged-PR probe is also unmeasured.
-function runGit(args: string[], cwd: string): Promise<string> {
-  return runHardenedGit(["-C", cwd, ...args], LEGACY_WORKTREE_GIT_OPTIONS);
+// SUP-22880 / SUP-23163: the local-worktree probes below read an
+// agent-writable workspace, so they run under the hardened runner
+// (hardened-git-probe.ts `runLegacyWorktreeProbe`): a root-owned git, a
+// from-scratch environment carrying only the server's safe.directory list, no
+// transport or lazy fetch, a snapshot git dir for the status, and a timeout
+// that kills the process group. Callers fail open on null (git ran and could
+// not answer), except the foreign-branch block, which treats an unreadable
+// status as dirty when its attribution or merged-PR probe is also unmeasured.
+// Every caller fails closed on an unverified result (the probe could not run
+// safely or to completion).
+
+const ISSUE_IDENTIFIER_FORM = /^([A-Za-z][A-Za-z0-9]*)-([0-9]+)$/;
+
+const BARE_ISSUE_NUMBER_MIN_DIGITS = 4;
+
+/**
+ * SUP-25717: card-id attribution normalizes the identifier form. For `SUP-25491`
+ * the forms `SUP-25491`, `sup-25491`, `sup25491`, `sup_25491` and, when the
+ * number has at least four digits, the bare `25491` name the card. No form may
+ * be followed by a letter or digit (`SUP-254910`, `SUP-25491x`).
+ *
+ * Text (PR titles and bodies, commit messages) names the card only as free
+ * text or through the card URL, never inside another token, URL query or
+ * fragment:
+ * - free text: the id starts a whitespace-separated token, optionally behind up
+ *   to two opening marks (`(`, `[`, `"`, `'`, a backtick, `*`), or follows an
+ *   opening bracket in a token holding no `?`, `#`, `&`, `=` or `/`, so
+ *   `SUP-25491`, `(SUP-25491)`, `[SUP-25491]` and `fix(SUP-25491):` match while
+ *   `TSP-SUP-25491`, `x#SUP-25491`, `x.SUP-25491`, `?return=SUP-25491` and
+ *   `?return=(SUP-25491)` do not;
+ * - a plain-text hash mention: the prefixed id right behind a `#` that itself
+ *   starts a whitespace-separated token (`see #SUP-25491`);
+ * - the card URL: `SUP-25491` as the whole final path segment of
+ *   `.../SUP/issues/SUP-25491` in a token with no `?` or `#` before it, followed
+ *   by the end, whitespace, `)`, `]`, `>`, `,` or a closing `.`.
+ *
+ * A branch name keeps its own boundaries: `-` separates slug words and `/` path
+ * segments, so `fm/paperclip-sup25491-x` and `tsp/SUP-25491-x` name the card,
+ * while the bare number still needs no letter, digit, `#`, `.`, `/`, `-` or `_`
+ * before it (`fm/tsp-25491-x`, `fm/2026-25491-x`). An identifier outside the
+ * PREFIX-NUMBER shape keeps the case-insensitive substring match.
+ */
+export function textReferencesIssueIdentifier(
+  text: string,
+  identifier: string,
+  source: "text" | "branch" = "text",
+): boolean {
+  const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
+  if (!form) return text.toLowerCase().includes(identifier.toLowerCase());
+  const [, prefix, number] = form as unknown as [string, string, string];
+  const prefixed = `${prefix}[-_]?${number}`;
+  const barePermitted = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS;
+  if (source === "branch") {
+    const bare = barePermitted ? `|(?<![a-z0-9#./_-])${number}` : "";
+    return new RegExp(`(?:(?<![a-z0-9_])${prefixed}${bare})(?![a-z0-9])`, "i").test(text);
+  }
+  const freeText =
+    String.raw`^(?:#${prefixed}|(?:[^?#&=/]*[(\[])?[(\["'` + "`" + String.raw`*]{0,2}` +
+    `(?:${prefixed}${barePermitted ? `|${number}` : ""}))(?![a-z0-9])`;
+  const cardUrl = String.raw`^[^?#]*/${prefix}/issues/${prefix}-${number}(?:$|[)\]>,]|\.$)`;
+  const tokenPattern = new RegExp(`${freeText}|${cardUrl}`, "i");
+  return text.split(/\s+/).some((token) => tokenPattern.test(token));
+}
+
+/** The text-mode `textReferencesIssueIdentifier` forms as `git rev-list` commit-message grep arguments. */
+function issueIdentifierCommitGrepArgs(identifier: string): string[] {
+  const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
+  if (!form) return ["--fixed-strings", "--grep", identifier];
+  const [, prefix, number] = form as unknown as [string, string, string];
+  const prefixed = `${prefix}[-_]?${number}`;
+  const forms = number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS ? `${prefixed}|${number}` : prefixed;
+  const freeText = `(^|[[:space:]])(#(${prefixed})|([^[:space:]?#&=/]*[([])?[(["'\`*]{0,2}(${forms}))([^A-Za-z0-9]|$)`;
+  const cardUrl = `(^|[[:space:]])[^[:space:]?#]*/${prefix}/issues/${prefix}-${number}([]),>[:space:]]|\\.([[:space:]]|$)|$)`;
+  return ["--extended-regexp", "--regexp-ignore-case", "--grep", `${freeText}|${cardUrl}`];
+}
+
+/**
+ * GitHub search terms covering the normalized identifier forms; the first is the
+ * exact identifier. GitHub tokenizes every term, so callers must re-check each
+ * hit's own title and body with `textReferencesIssueIdentifier`.
+ */
+function issueIdentifierSearchTerms(identifier: string): string[] {
+  const form = ISSUE_IDENTIFIER_FORM.exec(identifier);
+  const exact = `"${identifier}"`;
+  if (!form) return [exact];
+  const [, prefix, number] = form as unknown as [string, string, string];
+  const terms = [exact, `${prefix}${number}`.toLowerCase()];
+  if (number.length >= BARE_ISSUE_NUMBER_MIN_DIGITS) terms.push(number);
+  return terms;
 }
 
 /**
  * Count commits ahead of the remote base ref that are attributable to the given
- * issue identifier (subject or trailer match). Returns null when the probe is
- * unreachable (missing worktree, git failure, unresolvable base ref) so callers
- * can fail open instead of blocking on a signal they could not measure.
+ * issue identifier (subject, body or trailer match in any normalized id form).
+ * Returns null when git could not answer (missing worktree, git failure,
+ * unresolvable base ref) so callers can fail open, and an unverified result, on
+ * which callers fail closed, when the probe could not run safely or to completion.
  */
 export async function countIssueAttributableCommits(
   worktreePath: string,
   defaultRef: string,
   identifier: string | null,
-): Promise<{ aheadCount: number; attributableCount: number } | null> {
+): Promise<LegacyProbeResult<{ aheadCount: number; attributableCount: number }>> {
   if (!identifier) return null;
-  try {
+  return runLegacyWorktreeProbe(async (options) => {
     const range = `${defaultRef}..HEAD`;
-    const aheadRaw = await runGit(["rev-list", "--count", range], worktreePath);
-    const attributableRaw = await runGit(
-      ["rev-list", "--fixed-strings", "--count", "--grep", identifier, range],
-      worktreePath,
+    const aheadRaw = await runHardenedGit(["-C", worktreePath, "rev-list", "--count", range], options);
+    const attributableRaw = await runHardenedGit(
+      ["-C", worktreePath, "rev-list", ...issueIdentifierCommitGrepArgs(identifier), "--count", range],
+      options,
     );
     const aheadCount = Number.parseInt(aheadRaw.trim(), 10);
     const attributableCount = Number.parseInt(attributableRaw.trim(), 10);
-    if (Number.isNaN(aheadCount) || Number.isNaN(attributableCount)) return null;
+    if (Number.isNaN(aheadCount) || Number.isNaN(attributableCount)) {
+      throw new HardenedGitError("failed", "unparseable commit count");
+    }
     return { aheadCount, attributableCount };
-  } catch {
-    return null;
-  }
+  });
 }
 
 /**
@@ -972,46 +1064,157 @@ export async function countIssueAttributableCommits(
  * discriminator for the foreign-branch block: a clean worktree with zero
  * attributable commits and no merged PR owes no observable repo content — the
  * no-repo-deliverable shape (design/spec cards whose acceptance is a recorded
- * decision, SUP-13873). Returns null when the probe is unreachable (path
- * missing, git failure). Callers fail open on null, except when the
- * foreign-branch block's attribution or merged-PR probe is also unmeasured:
- * there null counts as dirty and the close is refused.
+ * decision, SUP-13873). Returns null when git could not answer (path missing,
+ * git failure). Callers fail open on null, except when the foreign-branch
+ * block's attribution or merged-PR probe is also unmeasured: there null counts
+ * as dirty and the close is refused. Returns an unverified result, on which
+ * callers fail closed, when the probe could not run safely or to completion.
  */
-export async function worktreeHasUncommittedContent(worktreePath: string): Promise<boolean | null> {
-  try {
-    const out = await runGit(["status", "--porcelain"], worktreePath);
-    return out.split(/\r?\n/).some((line) => line.trim().length > 0);
-  } catch {
-    return null;
-  }
+export async function worktreeHasUncommittedContent(worktreePath: string): Promise<LegacyProbeResult<boolean>> {
+  return runLegacyWorktreeProbe((options) => legacyWorktreeIsDirty(worktreePath, options));
 }
 
 /**
- * Count merged PRs in the repo whose title or body references the issue identifier.
+ * The repository_delivery refusal for a legacy worktree probe that could not
+ * run safely or to completion (SUP-23163): the close is refused, never allowed
+ * on a signal the probe could not verify.
+ */
+function legacyProbeUnverifiedRefusal(
+  db: Db,
+  issue: { id: string; companyId: string; identifier: string | null },
+  probe: "attribution" | "worktree status",
+  unverified: LegacyProbeUnverified,
+  at: { aheadBy: number | null; branch: string; defaultRef: string; owner: string; repo: string; skipReason: string | null },
+): DoneTransitionGuardResult {
+  const token = `legacy_worktree_probe_unverified:${probe === "attribution" ? "attribution" : "status"}`;
+  void writeAuditLog(db, issue, "issue.done_transition_guard_skipped", {
+    reason: token,
+    skipReason: appendSkipReason(at.skipReason, token),
+    probeReason: unverified.reason,
+    branch: at.branch,
+    defaultRef: at.defaultRef,
+    owner: at.owner,
+    repo: at.repo,
+    aheadBy: at.aheadBy,
+  });
+  return {
+    allowed: false,
+    reason:
+      `The ${probe} probe of the issue's worktree for branch ${at.branch} could not be verified ` +
+      `(${unverified.reason}), so the transition is refused rather than allowed on an unverified signal. ` +
+      "Resolve the cause named above, or set doneTransitionOverride to a sanctioned " +
+      "no-deliverable-head disposition.",
+    aheadBy: at.aheadBy,
+    branch: at.branch,
+    defaultRef: at.defaultRef,
+    owner: at.owner,
+    repo: at.repo,
+    mechanism: "delivery",
+    skipped: false,
+    skipReason: appendSkipReason(at.skipReason, token),
+  };
+}
+
+/**
+ * SUP-25791: the merged-PR route's refusal when the card's PR links could not be
+ * read. A merged PR naming the card from a branch that does not name it counts
+ * only through those links, so the close is refused rather than allowed without
+ * the card's own branch.
+ */
+function cardLinksUnreadableRefusal(
+  db: Db,
+  issue: { id: string; companyId: string; identifier: string | null },
+  identifier: string,
+  at: { aheadBy: number | null; branch: string; defaultRef: string; owner: string; repo: string; skipReason: string | null },
+): DoneTransitionGuardResult {
+  const token = "merged_pr_probe_failed:card_links";
+  void writeAuditLog(db, issue, "issue.done_transition_guard_skipped", {
+    reason: token,
+    skipReason: appendSkipReason(at.skipReason, token),
+    branch: at.branch,
+    defaultRef: at.defaultRef,
+    owner: at.owner,
+    repo: at.repo,
+    aheadBy: at.aheadBy,
+  });
+  return {
+    ...at,
+    allowed: false,
+    reason:
+      `A merged PR references ${identifier} from a branch that does not name it, and the card's PR links could not be read, ` +
+      `so the merged-PR probe for ${identifier} could not be measured. The transition is refused rather than allowed on an unmeasured signal. ` +
+      "Retry the close once the card's links can be read.",
+    mechanism: "delivery",
+    skipped: false,
+    skipReason: appendSkipReason(at.skipReason, token),
+  };
+}
+
+/** How a merged PR naming the card is attributed to it (SUP-25777). */
+type MergedPrAttribution = {
+  pullRequestNumber: number;
+  via: "own_branch" | "linked";
+};
+
+/**
+ * The merged-PR probe result. `cardLinksUnreadable` marks a probe left
+ * unmeasured because the card's PR links could not be read (SUP-25791): a
+ * merged PR from a branch that does not name the card then cannot be
+ * attributed either way, and the merged-PR route refuses rather than failing
+ * open as it does for a GitHub probe that could not answer.
+ */
+type AttributedMergedPrProbe =
+  | { count: 0 | 1; pr: MergedPrAttribution | null; cardLinksUnreadable?: undefined }
+  | { count: null; pr: null; cardLinksUnreadable: true };
+
+function mergedPrAttributionNote(
+  repository: { owner: string; repo: string },
+  identifier: string,
+  pr: MergedPrAttribution,
+): { text: string; token: string } {
+  const name = `${repository.owner}/${repository.repo}#${pr.pullRequestNumber}`;
+  return {
+    text: pr.via === "own_branch" ? `PR ${name} is from a branch naming ${identifier}` : `PR ${name} is linked to ${identifier}`,
+    token: `merged_pr_attribution:${pr.via}:${name}`,
+  };
+}
+
+/**
+ * The first merged PR in the repo that references the issue identifier in any
+ * normalized id form (SUP-25717), merged into the repository's live default
+ * branch, and is attributable to the card (SUP-25777): its head branch names the
+ * card (the branch-name matcher) or it is explicitly linked to the card (a PR
+ * work product or a PR mention link). It stops at the first such PR, so a card
+ * named in many PRs costs one detail fetch, not one per PR. Count 0 means none.
  *
  * This is the carrier-delivery discriminator: work is routinely landed on a shared
  * carrier branch (or a differently-named head) while the issue's own execution
  * branch is never pushed, so the compare call 404s even though the deliverable is
- * merged and live. A merged PR naming the identifier is positive evidence the work
- * landed, and must not be blocked.
+ * merged and live. A merged, attributable PR naming the identifier is positive
+ * evidence the work landed, and must not be blocked. A PR that only names the
+ * card in its title or body, from a head branch that does not name it and with
+ * no link to the card, is somebody else's delivery and never counts. A PR merged
+ * only into another branch (a release or stacked branch, or a stored base that is
+ * no longer the default branch) did not land and never counts.
  *
  * Returns null when the probe could not be measured (non-OK response, malformed
- * body, transport failure) so callers fail open rather than blocking on an
- * unmeasured signal.
+ * body, transport failure, or a hit whose live default branch cannot be read) so
+ * no PR is counted on an unmeasured signal; callers decide how to fail. A hit
+ * whose card links cannot be read is skipped, and the `cardLinksUnreadable`
+ * result is returned only when no other hit is attributed to the card.
  */
-async function githubMergedPrCountForIdentifier(
+async function githubAttributedMergedPrForIdentifier(
   hostname: string,
   owner: string,
   repo: string,
   identifier: string,
   token: string,
-  expectedHead?: string | null,
-  defaultRef?: string | null,
-): Promise<number | null> {
-  if (expectedHead !== undefined && (!expectedHead || !defaultRef)) return null;
+  expectedHead: string | null | undefined,
+  liveDefaultBranch: () => Promise<string | null>,
+  cardLinkedPrs: (forgeHost: string) => Promise<Set<string> | null>,
+): Promise<AttributedMergedPrProbe | null> {
+  if (expectedHead !== undefined && !expectedHead) return null;
   const apiBase = gitHubApiBase(hostname);
-  const query = `repo:${owner}/${repo} is:pr is:merged in:title,body "${identifier}"`;
-  const url = `${apiBase}/search/issues?q=${encodeURIComponent(query)}&per_page=${expectedHead === undefined ? 1 : 100}`;
   const headers: Record<string, string> = {
     accept: "application/vnd.github+json",
     "user-agent": "paperclip-done-transition-guard",
@@ -1019,28 +1222,52 @@ async function githubMergedPrCountForIdentifier(
     authorization: `Bearer ${token}`,
   };
   const signal = AbortSignal.timeout(GITHUB_BASE_COMPARE_TIMEOUT_MS);
+  const checkedPrNumbers = new Set<number>();
+  let cardLinksUnreadable = false;
   try {
-    const response = await ghFetch(url, { headers, signal });
-    if (!response.ok) return null;
-    const body = await response.json().catch(() => null);
-    signal.throwIfAborted();
-    const total = (body as Record<string, unknown> | null)?.total_count;
-    if (expectedHead === undefined) return typeof total === "number" ? total : null;
-    if (!Array.isArray(body?.items)) return null;
-    for (const item of body.items) {
-      if (!Number.isSafeInteger(item?.number)) continue;
-      const response = await ghFetch(`${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${item.number}`, { headers, signal });
+    for (const term of issueIdentifierSearchTerms(identifier)) {
+      const query = `repo:${owner}/${repo} is:pr is:merged in:title,body ${term}`;
+      const url = `${apiBase}/search/issues?q=${encodeURIComponent(query)}&per_page=100`;
+      const response = await ghFetch(url, { headers, signal });
       if (!response.ok) return null;
-      const pr = await response.json();
+      const body = await response.json().catch(() => null);
       signal.throwIfAborted();
-      if (!pr?.merged || !pr.head?.sha || pr.base?.ref !== defaultRef?.replace(/^origin\//, "")) continue;
-      // The carrier may have a different branch and may have been squash-merged.
-      // Its pre-merge head must contain the checked delivery, not just its identifier.
-      const ahead = await githubCompareAheadBy(hostname, owner, repo, pr.head.sha, expectedHead!, token, signal);
-      signal.throwIfAborted();
-      if (ahead === 0) return 1;
+      if (!Array.isArray(body?.items)) return null;
+      // A search hit counts only when its own title or body names the card
+      // between identifier boundaries, whichever term found it.
+      const items: Array<Record<string, unknown> | null> = body.items.filter((item: Record<string, unknown> | null) =>
+        textReferencesIssueIdentifier(`${item?.title ?? ""}\n${item?.body ?? ""}`, identifier));
+      for (const item of items) {
+        if (!Number.isSafeInteger(item?.number) || checkedPrNumbers.has(item!.number as number)) continue;
+        checkedPrNumbers.add(item!.number as number);
+        const response = await ghFetch(`${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${item!.number}`, { headers, signal });
+        if (!response.ok) return null;
+        const pr = await response.json();
+        signal.throwIfAborted();
+        const defaultBranch = await liveDefaultBranch();
+        if (!defaultBranch) return null;
+        if (!pr?.merged || pr.base?.ref !== defaultBranch) continue;
+        const prNumber = item!.number as number;
+        let via: MergedPrAttribution["via"] = "own_branch";
+        if (typeof pr.head?.ref !== "string" || !textReferencesIssueIdentifier(pr.head.ref, identifier, "branch")) {
+          const links = await cardLinkedPrs(hostname);
+          if (links === null) {
+            cardLinksUnreadable = true;
+            continue;
+          }
+          if (!links.has(pullRequestKey(owner, repo, prNumber))) continue;
+          via = "linked";
+        }
+        if (expectedHead === undefined) return { count: 1, pr: { pullRequestNumber: prNumber, via } };
+        if (!pr.head?.sha) continue;
+        // The carrier may have a different branch and may have been squash-merged.
+        // Its pre-merge head must contain the checked delivery, not just its identifier.
+        const ahead = await githubCompareAheadBy(hostname, owner, repo, pr.head.sha, expectedHead!, token, signal);
+        signal.throwIfAborted();
+        if (ahead === 0) return { count: 1, pr: { pullRequestNumber: prNumber, via } };
+      }
     }
-    return 0;
+    return cardLinksUnreadable ? { count: null, pr: null, cardLinksUnreadable: true } : { count: 0, pr: null };
   } catch {
     return null;
   }
@@ -1118,8 +1345,10 @@ export interface BranchMergedPrProbe {
 /**
  * Probes a branch for a merged pull request on GitHub and, when one is found,
  * yields its number and owning `owner/repo`. Strictly keys on the branch
- * (`head=${owner}:${branch}`), never on an issue identifier. Throws on auth
- * (401/403) and any other non-2xx so callers can fail open (auth) or retry.
+ * (`head=${owner}:${branch}`), never on an issue identifier. With `defaultRef`
+ * only a PR merged into that branch counts; with `expectedHead` only a PR whose
+ * head is that sha counts. Throws on auth (401/403) and any other non-2xx so
+ * callers can fail open (auth) or retry.
  */
 export async function githubBranchHasMergedPr(
   hostname: string,
@@ -1153,10 +1382,8 @@ export async function githubBranchHasMergedPr(
     const record = pr as Record<string, unknown>;
     const merged = record.merged === true || typeof record.merged_at === "string";
     if (!merged) continue;
-    if (expectedHead !== undefined && (
-      (record.head as { sha?: string } | null)?.sha !== expectedHead ||
-      (record.base as { ref?: string } | null)?.ref !== defaultRef?.replace(/^origin\//, "")
-    )) continue;
+    if (defaultRef !== undefined && (record.base as { ref?: string } | null)?.ref !== defaultRef.replace(/^origin\//, "")) continue;
+    if (expectedHead !== undefined && (record.head as { sha?: string } | null)?.sha !== expectedHead) continue;
     hasMergedPr = true;
     if (mergedPrNumber === null && typeof record.number === "number") {
       mergedPrNumber = record.number;
@@ -1267,7 +1494,8 @@ export async function writeDoneTransitionRefusedAuditLog(
         code:
           | "done_transition_missing_tier_declaration"
           | typeof DONE_TRANSITION_TIER_CONFLICT_CODE
-          | "done_transition_record_only_probe_contradiction";
+          | "done_transition_record_only_probe_contradiction"
+          | "done_transition_record_only_probe_missing_counter";
         httpStatus: 422;
         reason: string;
         decisionCarried: boolean;
@@ -1529,6 +1757,9 @@ interface LandingCarrierHealth {
 // ACTION_REQUIRED awaits manual approval and is not terminal-failed.
 const FAILED_CHECK_RUN_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE"]);
 const FAILED_STATUS_STATES = new Set(["FAILURE", "ERROR"]);
+// SUP-25177: the carrier's own pre-approval status is self-referential: it must
+// not gate the trusted approval that makes it pass. Unrelated checks still gate.
+const SELF_REFERENTIAL_APPROVAL_STATE_CHECK = "paperclip/approval-state";
 // A hung carrier read must not hold the close; an aborted read fails open.
 const LANDING_CARRIER_PROBE_TIMEOUT_MS = 10_000;
 // The refusal names at most this many failed checks, each cut to a bounded length.
@@ -1600,7 +1831,7 @@ async function fetchLandingCarrierHealth(
         name = ctx.context;
         if (typeof ctx.state === "string" && FAILED_STATUS_STATES.has(ctx.state)) failed = ctx.state;
       }
-      if (name === null) continue;
+      if (name === null || name === SELF_REFERENTIAL_APPROVAL_STATE_CHECK) continue;
       const key = `${ctx.__typename}\u0000${name}`;
       const entry = byCheck.get(key) ?? { name, failed: null, open: false };
       if (failed) entry.failed = failed;
@@ -1953,11 +2184,24 @@ type PullRequestWorkProductLink = {
   pr: LinkedPullRequest | null;
 };
 
-async function readPullRequestWorkProductLinks(
+/**
+ * SUP-23348: the card identifier a branch head ref is anchored to — "sup-23348-fix"
+ * yields "sup-23348" — the parse-side counterpart of the `isAnchoredCardPullRequest`
+ * prefix predicate in merge-arming. Null when the ref carries no leading card
+ * anchor ("fm/fleet-fix", "feature/x").
+ */
+export function cardIdentifierAnchoredToBranch(branchName: string | null): string | null {
+  if (branchName === null || branchName.length === 0) return null;
+  const match = /^([a-z][a-z0-9]*)-(\d+)(?:-|$)/.exec(branchName.toLowerCase());
+  return match ? `${match[1]!}-${match[2]!}` : null;
+}
+
+export async function readPullRequestWorkProductLinks(
   db: Db,
   issue: {
     id: string;
     companyId: string;
+    identifier: string | null;
     projectId?: string | null;
     projectWorkspaceId?: string | null;
     executionWorkspaceId?: string | null;
@@ -1984,11 +2228,54 @@ async function readPullRequestWorkProductLinks(
   const parsed = parseRepoUrl(context?.repoUrl ?? null);
   const deliveryRepo = parsed?.hostname === "github.com" ? `${parsed.owner}/${parsed.repo}`.toLowerCase() : null;
   const ownership = await resolveCardDeliveryBranchOwnership(db, issue.companyId, issue.id);
+  const ownIdentifier = issue.identifier !== null && issue.identifier.length > 0 ? issue.identifier.toLowerCase() : null;
+  // SUP-23348: an anchor only names another card when it resolves to a real
+  // company-scoped issue that is demonstrably not this one. A typo, stale
+  // branch, or fabricated prefix resolves to nothing and stays fail-closed
+  // (the anchor is then never counted foreign).
+  const foreignAnchors = new Set<string>();
+  for (const product of products) {
+    const metadata = product.metadata ?? {};
+    const headRef = typeof metadata.headRef === "string" && metadata.headRef.length > 0 ? metadata.headRef : null;
+    const headRefAnchor = cardIdentifierAnchoredToBranch(headRef);
+    if (headRefAnchor !== null && ownIdentifier !== null && headRefAnchor !== ownIdentifier) foreignAnchors.add(headRefAnchor);
+  }
+  const resolvedAnchorOwners = new Map<string, string>();
+  if (foreignAnchors.size > 0) {
+    try {
+      const anchorRows = await db
+        .select({ id: issues.id, identifier: issues.identifier })
+        .from(issues)
+        .where(and(eq(issues.companyId, issue.companyId), inArray(sql`lower(${issues.identifier})`, [...foreignAnchors])));
+      for (const row of anchorRows) {
+        if (typeof row.identifier === "string" && row.identifier.length > 0) {
+          resolvedAnchorOwners.set(row.identifier.toLowerCase(), row.id);
+        }
+      }
+    } catch {
+      // An unresolvable lookup is not proof of another card; every anchor it
+      // would have resolved stays fail-closed below.
+    }
+  }
   return products.map((product) => {
     const metadata = product.metadata ?? {};
     const headRef = typeof metadata.headRef === "string" && metadata.headRef.length > 0 ? metadata.headRef : null;
     const branchIsKnown = headRef !== null && ownership.legitimate && ownership.branch !== null;
     const branchMatches = branchIsKnown && ownership.branch === headRef;
+    // SUP-23348: a head ref anchored to another card's identifier names another
+    // card's work no matter whether this card can resolve a delivery branch of
+    // its own (a reused unrelated workspace, a branchless workspace, no
+    // workspace at all) — but only once that anchor is proven to belong to a
+    // real, different issue in this company. A ref anchored to this card, or
+    // carrying no card anchor, still needs the proven branch/repo identity above.
+    const headRefAnchor = cardIdentifierAnchoredToBranch(headRef);
+    const anchorOwner = headRefAnchor !== null ? resolvedAnchorOwners.get(headRefAnchor) : undefined;
+    const anchoredToAnotherCard =
+      headRefAnchor !== null &&
+      ownIdentifier !== null &&
+      headRefAnchor !== ownIdentifier &&
+      anchorOwner !== undefined &&
+      anchorOwner !== issue.id;
     const repository = typeof metadata.repository === "string"
       ? /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(metadata.repository)
       : null;
@@ -2017,15 +2304,137 @@ async function readPullRequestWorkProductLinks(
         headRepoFullName: `${owner}/${repo}`,
       };
     }
-    const kind = !branchIsKnown
-      ? "unknown"
-      : own
-        ? "own"
-        : !branchMatches || (deliveryRepo !== null && repositoryName !== null)
-          ? "foreign"
-          : "unknown";
+    const kind = own
+      ? "own"
+      : anchoredToAnotherCard
+        ? "foreign"
+        : !branchIsKnown
+          ? "unknown"
+          : !branchMatches || (deliveryRepo !== null && repositoryName !== null)
+            ? "foreign"
+            : "unknown";
     return { kind, pr };
   });
+}
+
+const NON_DELIVERING_WORK_PRODUCT_STATUSES = new Set(["closed", "failed", "archived"]);
+
+/**
+ * SUP-25717: the card's registered pull-request work products that still name a
+ * delivery (any status but closed, failed or archived). Null when the read fails.
+ */
+async function countDeliveringPullRequestWorkProducts(
+  db: Db,
+  issue: { id: string; companyId: string },
+): Promise<number | null> {
+  try {
+    const rows = await db
+      .select({ status: issueWorkProducts.status })
+      .from(issueWorkProducts)
+      .where(
+        and(
+          eq(issueWorkProducts.companyId, issue.companyId),
+          eq(issueWorkProducts.issueId, issue.id),
+          eq(issueWorkProducts.type, "pull_request"),
+        ),
+      );
+    return rows.filter((row) => !NON_DELIVERING_WORK_PRODUCT_STATUSES.has(row.status)).length;
+  } catch {
+    return null;
+  }
+}
+
+function pullRequestKey(owner: string, repo: string, number: number): string {
+  return `${owner}/${repo}#${number}`.toLowerCase();
+}
+
+const WORK_PRODUCT_EXTERNAL_ID_PR = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9][0-9]*)$/;
+const WORK_PRODUCT_URL_PR = /^https?:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)\/*$/i;
+const WORK_PRODUCT_REPOSITORY = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
+
+type WorkProductLinkRow = {
+  provider: string;
+  status: string;
+  externalId: string | null;
+  url: string | null;
+  metadata: Record<string, unknown> | null;
+};
+
+/**
+ * SUP-25777: one read per guard evaluation of the pull requests explicitly linked
+ * to the card, as `pullRequestKey` values: its PR mention links and its
+ * delivering PR work products (any status but closed, failed or archived), by
+ * external id, URL, or repository and PR number. The reader yields null when the
+ * work-product read fails.
+ *
+ * SUP-25791: a work product links a PR on the repository's forge host only. A
+ * work product from another provider, or whose URL points at another host (or
+ * cannot be parsed), links nothing, whatever its external id or repository
+ * metadata says.
+ */
+function cardLinkedPullRequestReader(
+  db: Db,
+  issue: { id: string; companyId: string },
+  mentionLinkedPrs: readonly LinkedPullRequest[],
+): (forgeHost: string) => Promise<Set<string> | null> {
+  const readRows = async (): Promise<WorkProductLinkRow[] | null> => {
+    try {
+      return await db
+        .select({
+          provider: issueWorkProducts.provider,
+          status: issueWorkProducts.status,
+          externalId: issueWorkProducts.externalId,
+          url: issueWorkProducts.url,
+          metadata: issueWorkProducts.metadata,
+        })
+        .from(issueWorkProducts)
+        .where(
+          and(
+            eq(issueWorkProducts.companyId, issue.companyId),
+            eq(issueWorkProducts.issueId, issue.id),
+            eq(issueWorkProducts.type, "pull_request"),
+          ),
+        );
+    } catch {
+      return null;
+    }
+  };
+  let read: Promise<WorkProductLinkRow[] | null> | undefined;
+  return async (forgeHost) => {
+    const rows = await (read ??= readRows());
+    if (rows === null) return null;
+    const host = forgeHostKey(forgeHost);
+    const keys = new Set(mentionLinkedPrs.map((pr) => pullRequestKey(pr.owner, pr.repo, pr.number)));
+    for (const row of rows) {
+      if (NON_DELIVERING_WORK_PRODUCT_STATUSES.has(row.status)) continue;
+      if (row.provider.toLowerCase() !== "github") continue;
+      if (row.url && workProductUrlHost(row.url) !== host) continue;
+      const metadata = row.metadata ?? {};
+      const repository = typeof metadata.repository === "string" ? WORK_PRODUCT_REPOSITORY.exec(metadata.repository) : null;
+      const prNumber = metadata.prNumber;
+      if (repository && typeof prNumber === "number" && Number.isSafeInteger(prNumber) && prNumber > 0) {
+        keys.add(pullRequestKey(repository[1]!, repository[2]!, prNumber));
+      }
+      for (const match of [WORK_PRODUCT_EXTERNAL_ID_PR.exec(row.externalId ?? ""), WORK_PRODUCT_URL_PR.exec(row.url ?? "")]) {
+        if (match) keys.add(pullRequestKey(match[1]!, match[2]!, Number(match[3])));
+      }
+    }
+    return keys;
+  };
+}
+
+/** A forge host as WHATWG URL parsing lowercases it, with www.github.com as github.com. */
+function forgeHostKey(host: string): string {
+  return host === "www.github.com" ? "github.com" : host;
+}
+
+/** The forge host key of a work product's URL, or null when the URL cannot be parsed. */
+function workProductUrlHost(url: string): string | null {
+  try {
+    return forgeHostKey(new URL(url).hostname);
+  } catch {
+    return null;
+  }
 }
 
 async function proveLandingDelegated(
@@ -2583,9 +2992,11 @@ const TIER2_RECORD_ONLY_PROBE_SHAPE_RE = new RegExp(
 // predicate/result only. This is a bounded denylist, NOT natural-language verdict
 // inference: command/target text and unrelated comment prose are not evidence.
 // Numeric markers capture one COMPLETE signed decimal token (integer, fraction,
-// or exponent form) and judge its numeric value, so `scanned=0.5` is not zero and
-// `failed=0.0` / `exit -0` are zero. Keep these eight names and forms synchronized
-// with the done-close documentation.
+// or exponent form) and judge its numeric value, so `exit 0.0` / `exit -0` are zero.
+// scanned=/failed=/unevaluated= values must also be non-negative integers (an
+// optional sentence-ending period is allowed); checkRecordOnlyProbeCounters refuses
+// negative or fractional counts before these markers run. Keep these eight names
+// and forms synchronized with the done-close documentation.
 const DECIMAL = String.raw`([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(?![\w]|\.\d)`;
 // Exact decimal zero test on the token text (no Number() coercion, which underflows
 // `1e-400` to 0): zero iff the mantissa has no nonzero digit, whatever the exponent.
@@ -2616,9 +3027,107 @@ const RECORD_ONLY_PASS_CONTRADICTIONS = [
   phraseMarker("non_clean", /\bnon-clean\b/i),
   // Literal scan-failure contexts only; bare expected-negative "failed closed" stays valid.
   phraseMarker("failed_closed", /\b(?:failed[ \t]+closed\.[ \t]+All|scan[ \t]+failed[ \t]+closed[ \t]+on[ \t]+all[ \t]+4[ \t]+repos)\b/i),
+  // Judged on the whole predicate except a trailing run of `--vet` hand-vet entries
+  // that follows a clean primary scan (see recordOnlyRefusedScope).
   phraseMarker("refused", /\bREFUSED\b/),
   phraseMarker("partial_failure", /\bpartial[ \t]+failure\b/i),
 ] as const;
+
+// The primary evidence is the counters asserted in this declaration's predicate,
+// never the command, target, other comment lines, or historical invocations.
+// Retain the bounded marker list above unchanged as a secondary check.
+const RECORD_ONLY_PROBE_RUN_COUNTER_RE = new RegExp(
+  String.raw`\b(exit[ \t]+|(?:scanned|failed|unevaluated)=)${DECIMAL}`,
+  "gi",
+);
+const RECORD_ONLY_PROBE_COUNTERS_REQUIRED_ENV = "PAPERCLIP_RECORD_ONLY_PROBE_COUNTERS_REQUIRED";
+
+// A `--vet=N --repo=OWNER/REPO` hand-vet prints REFUSED for a missing approval
+// status, which is expected evidence and not a failed scan. Only that exact entry
+// shape, as the trailing run of the predicate after the primary scan's counters, is
+// exempt from the REFUSED marker. Entries are separated by `;` or `,`.
+const HAND_VET_ENTRY =
+  String.raw`--vet=\d+ --repo=[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:: | - | )REFUSED(?: missing [\w/. -]+)?`;
+const HAND_VET_TAIL_RE = new RegExp(String.raw`^${HAND_VET_ENTRY}(?:[;,] ${HAND_VET_ENTRY})*$`);
+const RECORD_ONLY_HAND_VET_FORM =
+  "REFUSED is accepted only in hand-vet entries of the exact form " +
+  "`--vet=<digits> --repo=<owner>/<repo> REFUSED missing <text>`, separated by `; `, " +
+  "forming the whole tail of the predicate after a primary scan asserting `exit 0` and `armed=0`; " +
+  "keep each vet's nonzero exit code outside the predicate.";
+
+// The text the REFUSED marker is judged on. REFUSED is exempt only in the hand-vet
+// tail, and only when the primary scan portion before it asserts an explicit
+// `exit 0` and `armed=0` (every armed= counter zero) and holds no `--vet` or
+// REFUSED text itself. Anything else is judged whole, so a REFUSED primary probe,
+// unrelated REFUSED text, or a lookalike vet line in the middle stays fatal.
+function recordOnlyRefusedScope(predicate: string): string {
+  const tailStart = predicate.indexOf("--vet=");
+  if (tailStart < 0) return predicate;
+  const primary = predicate.slice(0, tailStart);
+  if (!HAND_VET_TAIL_RE.test(predicate.slice(tailStart).trim().replace(/\.$/, ""))) return predicate;
+  const counters = [...primary.matchAll(RECORD_ONLY_PROBE_RUN_COUNTER_RE)];
+  const explicitExitZero = counters.some((m) => m[1]!.trim().toLowerCase() === "exit" && isZeroDecimal(m[2]!));
+  const armed = [...primary.matchAll(new RegExp(String.raw`\barmed=${DECIMAL}`, "gi"))];
+  const armedZero = armed.length > 0 && armed.every((m) => isZeroDecimal(m[1]!));
+  return explicitExitZero && armedZero ? primary : predicate;
+}
+
+const NON_NEGATIVE_INTEGER_RE = /^\+?\d+\.?$/;
+
+function checkRecordOnlyProbeCounters(predicateResult: string): DoneTierDeclarationResult | null {
+  let hasProbeRunCounter = false;
+  for (const match of predicateResult.matchAll(RECORD_ONLY_PROBE_RUN_COUNTER_RE)) {
+    hasProbeRunCounter = true;
+    const counter = match[1]!.trim().replace(/=$/, "").toLowerCase();
+    const value = match[2]!;
+    // scanned/failed/unevaluated are counts: a negative or fractional value is not a count.
+    const invalidCount = counter !== "exit" && !NON_NEGATIVE_INTEGER_RE.test(value);
+    const contradicts = invalidCount || (counter === "exit"
+      ? !isZeroDecimal(value)
+      : counter === "scanned"
+        ? isZeroDecimal(value)
+        : isPositiveDecimal(value));
+    if (contradicts) {
+      const marker = invalidCount ? `${counter}_invalid_count`
+        : counter === "exit" ? "exit_nonzero"
+        : counter === "scanned" ? "scanned_zero" : `${counter}_positive`;
+      const remedy =
+        "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
+        `predicate genuinely passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+      return {
+        ...refuseTier2(
+          `record-only close Tier 2 result: pass contradicts probe-run counter ${counter}=${value} (${marker}); ` +
+          remedy,
+        ),
+        code: "done_transition_record_only_probe_contradiction",
+        remedy,
+      };
+    }
+  }
+  if (hasProbeRunCounter) return null;
+
+  const remedy =
+    "Add at least one observed probe-run counter to the declaration's result: pass predicate: " +
+    "exit <exit code>, scanned=<count>, failed=<count>, or unevaluated=<count>. " +
+    "Use the actual probe result; overrides=0 and armed=0 do not show that the probe ran. " +
+    `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+  const reason = "record-only close Tier 2 result: pass is undetermined: no probe-run counter " +
+    `(exit, scanned, failed, unevaluated) was asserted. ${remedy}`;
+  // Fork kill-switch convention: unset/empty defaults ON; an explicit false
+  // value disables only the new missing-counter refusal, never contradictions.
+  if (/^(0|false|off|no)$/i.test(process.env[RECORD_ONLY_PROBE_COUNTERS_REQUIRED_ENV]?.trim() ?? "")) {
+    logger.warn(
+      { code: "done_transition_record_only_probe_missing_counter", mode: "log_only", remedy },
+      reason,
+    );
+    return null;
+  }
+  return {
+    ...refuseTier2(reason),
+    code: "done_transition_record_only_probe_missing_counter",
+    remedy,
+  };
+}
 
 function refuseTier2(reason: string): DoneTierDeclarationResult {
   return {
@@ -2749,7 +3258,7 @@ function utcInstantSortKey(observedAt: string): string {
   return `${second}.${fraction.padEnd(6, "0")}`;
 }
 
-// SUP-22801: record-only Tier 2 live proof. Pure and fail-closed — a
+// SUP-22801: record-only Tier 2 live proof. Locally verified and fail-closed — a
 // record_only card has no repository landing to resolve, so nothing here touches
 // GitHub or the database; every component of the accepted form is checked
 // locally: the shape, non-blank command/target/predicate, real UTC instants,
@@ -2799,11 +3308,20 @@ function proveTier2RecordOnlyLive(evidence: string, sameRun: boolean): DoneTierD
         `Accepted form: ${TIER2_RECORD_ONLY_FORM}`,
     );
   }
+  // Collapse whitespace runs (tabs, double spaces, and non-breaking spaces or form
+  // feeds, which the `[ \t]+` counter separators do not match) so `exit<NBSP>0` is
+  // judged like `exit 0` instead of drawing a false missing-counter refusal.
+  const normalizedPredicate = predicateResult!.replace(/\s+/g, " ");
+  const counterRefusal = checkRecordOnlyProbeCounters(normalizedPredicate);
+  if (counterRefusal) return counterRefusal;
+  const refusedScope = recordOnlyRefusedScope(normalizedPredicate);
   for (const marker of RECORD_ONLY_PASS_CONTRADICTIONS) {
-    if (marker.matches(predicateResult!)) {
+    if (marker.matches(marker.name === "refused" ? refusedScope : normalizedPredicate)) {
       const remedy =
         "Report the non-clean cycle and do not close. Re-probe and claim Tier 2 only when the " +
-        `predicate genuinely passes. Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
+        "predicate genuinely passes. " +
+        (marker.name === "refused" ? `${RECORD_ONLY_HAND_VET_FORM} ` : "") +
+        `Accepted form: ${TIER2_RECORD_ONLY_FORM}`;
       return {
         ...refuseTier2(
           `record-only close Tier 2 result: pass contradicts failed probe evidence (${marker.name}); ` +
@@ -4551,6 +5069,21 @@ async function readGitHubDefaultBranch(
   } catch {
     return null;
   }
+}
+
+/**
+ * SUP-25717: one live default-branch read per guard evaluation, shared by every
+ * merged-PR count. A merged PR counts only against the branch GitHub reports
+ * now, never against the workspace's stored base ref, which can be stale.
+ */
+function liveDefaultBranchReader(
+  hostname: string,
+  owner: string,
+  repo: string,
+  token: string,
+): () => Promise<string | null> {
+  let read: Promise<string | null> | undefined;
+  return () => (read ??= readGitHubDefaultBranch(hostname, owner, repo, token));
 }
 
 /** The full proof: the database record, then the hardened probe against the remote base. */
@@ -7174,6 +7707,10 @@ async function evaluateDoneTransitionGuardCore(
   let resolvedPrs = await resolveLinkedPullRequestsWithState(
     db, issue.companyId, issue.id, { includeDrafts: true },
   );
+  // SUP-25777: only these mention links (not the live-discovered PRs added
+  // below, which merely carry the identifier) and the card's PR work products
+  // link a merged PR to the card.
+  const cardLinkedPrs = cardLinkedPullRequestReader(db, issue, resolvedPrs);
 
   // SUP-13831: zero cached mention rows is a false negative when the PR was
   // never posted with its full URL. Live-discover open PRs carrying the issue
@@ -7411,6 +7948,7 @@ async function evaluateDoneTransitionGuardCore(
       "token_missing",
     );
   }
+  const liveDefaultBranch = liveDefaultBranchReader(parsed.hostname, parsed.owner, parsed.repo, token);
 
   let aheadBy: number | null;
   try {
@@ -7494,46 +8032,90 @@ async function evaluateDoneTransitionGuardCore(
       }
       // probe.outcome === "absent": the dedicated ref probe confirms the branch
       // is genuinely absent from the remote. Existing attribution logic below.
-      const attribution = ctx.worktreePath
+      const attributionResult = ctx.worktreePath
         ? await countIssueAttributableCommits(ctx.worktreePath, ctx.defaultRef, issue.identifier)
         : null;
-      if (attribution && attribution.attributableCount > 0) {
+      const attributionUnverified = isLegacyProbeUnverified(attributionResult) ? attributionResult : null;
+      const attribution = isLegacyProbeUnverified(attributionResult) ? null : attributionResult;
+      if (attributionUnverified || (attribution && attribution.attributableCount > 0)) {
         // Carrier delivery: the deliverable is routinely merged from a shared
         // carrier branch or a differently-named head while this issue's own
         // execution branch is never pushed. The local worktree still carries the
         // pre-merge, issue-attributable commits, so attribution alone would block
-        // work that is already merged and live. A merged PR naming the identifier
-        // is positive evidence of landing — fail open on it. An unmeasurable probe
-        // also fails open: never block on a signal we could not measure (SUP-13199).
+        // work that is already merged and live. A merged PR naming the identifier,
+        // from a branch naming the card or linked to it (SUP-25777), is positive
+        // evidence of landing — fail open on it. A null attribution or
+        // merged-PR result (git or GitHub ran and could not answer) still fails open
+        // (SUP-13199); an unverified attribution fails closed, but only after the
+        // merged-PR check finds no such PR (SUP-23163). Unreadable card links
+        // fail closed too (SUP-25791).
         const deliveryHead = landingDebtOwed && issue.identifier ? await carrierDeliveryHead(ctx, parsed, token) : undefined;
-        const mergedPrCount = issue.identifier
-          ? await githubMergedPrCountForIdentifier(
+        const mergedPr = issue.identifier
+          ? await githubAttributedMergedPrForIdentifier(
               parsed.hostname,
               parsed.owner,
               parsed.repo,
               issue.identifier,
               token,
               landingDebtOwed ? deliveryHead?.head ?? null : undefined,
-              ctx.defaultRef,
+              liveDefaultBranch,
+              cardLinkedPrs,
             )
           : null;
+        const mergedPrCount = mergedPr?.count ?? null;
+        if (mergedPr?.pr) {
+          const attribution = mergedPrAttributionNote(parsed, issue.identifier!, mergedPr.pr);
+          return {
+            ...fallback(
+              `Branch ${branch} is absent from the remote, but 1 merged PR references ${issue.identifier} (carrier delivery; ${attribution.text}); transition allowed`,
+              true,
+              appendSkipReason(`branch_absent_landed_via_merged_pr:${issue.identifier}:1`, attribution.token),
+            ),
+            landingVerified: true,
+            landingProof: deliveryHead ?? undefined,
+          };
+        }
+        // SUP-23163: an attribution probe that could not run safely or to
+        // completion may hide attributable commits, so with no merged PR naming
+        // the issue it refuses (fail closed) instead of failing open. A
+        // decision-carrying transition keeps its exemption.
+        if (attributionUnverified && !decisionCarried) {
+          return legacyProbeUnverifiedRefusal(db, issue, "attribution", attributionUnverified, {
+            aheadBy: null,
+            branch,
+            defaultRef: ctx.defaultRef,
+            owner: parsed.owner,
+            repo: parsed.repo,
+            skipReason: prSkipReason,
+          });
+        }
+        // SUP-25791: a merged PR from a branch that does not name the card counts
+        // only through the card's links, so unreadable links refuse instead of
+        // closing without the card's own branch. A decision-carrying transition
+        // keeps its exemption.
+        if (mergedPr?.cardLinksUnreadable && !decisionCarried) {
+          return cardLinksUnreadableRefusal(db, issue, issue.identifier!, {
+            aheadBy: null,
+            branch,
+            defaultRef: ctx.defaultRef,
+            owner: parsed.owner,
+            repo: parsed.repo,
+            skipReason: prSkipReason,
+          });
+        }
+        if (!attribution) {
+          return fallback(
+            `Branch ${branch} is absent from the remote; transition allowed`,
+            true,
+            `branch_absent_on_remote:${branch}`,
+          );
+        }
         if (mergedPrCount === null) {
           return fallback(
             `Branch ${branch} is absent from the remote and the merged-PR probe for ${issue.identifier ?? "the issue"} could not be measured; transition allowed`,
             true,
             `branch_absent_merged_pr_probe_failed:${branch}`,
           );
-        }
-        if (mergedPrCount > 0) {
-          return {
-            ...fallback(
-              `Branch ${branch} is absent from the remote, but ${mergedPrCount} merged PR${mergedPrCount === 1 ? "" : "s"} reference ${issue.identifier} (carrier delivery); transition allowed`,
-              true,
-              `branch_absent_landed_via_merged_pr:${issue.identifier}:${mergedPrCount}`,
-            ),
-            landingVerified: true,
-            landingProof: deliveryHead ?? undefined,
-          };
         }
         if (decisionCarried) {
           // Defense-in-depth (SUP-13691): a 404 here means the branch was not
@@ -7650,8 +8232,10 @@ async function evaluateDoneTransitionGuardCore(
   }
 
   const identifier = issue.identifier;
+  // SUP-25717: the branch name matches the identifier in any normalized form
+  // (`fm/paperclip-sup25491-...` names SUP-25491); `/` separates path segments.
   const branchReferencesIdentifier =
-    identifier !== null && branch.toLowerCase().includes(identifier.toLowerCase());
+    identifier !== null && textReferencesIssueIdentifier(branch, identifier, "branch");
 
   // SUP-13337: when the workspace branch does not reference the issue identifier, it
   // may belong to a different issue (shared/inherited worktrees, merge-X cards,
@@ -7662,9 +8246,11 @@ async function evaluateDoneTransitionGuardCore(
   // `foreign_workspace_branch:<branch>:<identifier>` in skipReason so it is countable.
   if (identifier !== null && !branchReferencesIdentifier) {
     const foreignToken = `foreign_workspace_branch:${branch}:${identifier}`;
-    const attribution = ctx.worktreePath
+    const attributionResult = ctx.worktreePath
       ? await countIssueAttributableCommits(ctx.worktreePath, ctx.defaultRef, identifier)
       : null;
+    const attributionUnverified = isLegacyProbeUnverified(attributionResult) ? attributionResult : null;
+    const attribution = isLegacyProbeUnverified(attributionResult) ? null : attributionResult;
     const attributableCount = attribution?.attributableCount ?? 0;
 
     if (attributableCount > 0 && !landingDebtOwed) {
@@ -7715,31 +8301,34 @@ async function evaluateDoneTransitionGuardCore(
     }
 
     const deliveryHead = landingDebtOwed ? await carrierDeliveryHead(ctx, parsed, token) : undefined;
-    const mergedPrCount = await githubMergedPrCountForIdentifier(
+    const mergedPr = await githubAttributedMergedPrForIdentifier(
       parsed.hostname,
       parsed.owner,
       parsed.repo,
       identifier,
       token,
       landingDebtOwed ? deliveryHead?.head ?? null : undefined,
-      ctx.defaultRef,
+      liveDefaultBranch,
+      cardLinkedPrs,
     );
+    const mergedPrCount = mergedPr?.count ?? null;
 
-    if (mergedPrCount !== null && mergedPrCount > 0) {
+    if (mergedPr?.pr) {
+      const attribution = mergedPrAttributionNote(parsed, identifier, mergedPr.pr);
       return {
         allowed: true,
         landingVerified: true,
         landingProof: deliveryHead ?? undefined,
         reason:
           `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch), ` +
-          `but ${mergedPrCount} merged PR${mergedPrCount === 1 ? "" : "s"} reference${mergedPrCount === 1 ? "s" : ""} ${identifier} (carrier delivery); transition allowed`,
+          `but 1 merged PR references ${identifier} (carrier delivery; ${attribution.text}); transition allowed`,
         aheadBy,
         branch,
         defaultRef: ctx.defaultRef,
         owner: parsed.owner,
         repo: parsed.repo,
         skipped: false,
-        skipReason: appendSkipReason(prSkipReason, foreignToken),
+        skipReason: appendSkipReason(appendSkipReason(prSkipReason, foreignToken), attribution.token),
       };
     }
 
@@ -7754,6 +8343,32 @@ async function evaluateDoneTransitionGuardCore(
       () => (deliveryHead !== undefined ? Promise.resolve(deliveryHead) : carrierDeliveryHead(ctx, parsed, token)),
     );
 
+    // SUP-23163: with no live delivery proof, refuse where an unmeasured
+    // attribution would have failed open.
+    if (attributionUnverified && linkedMergedPr === null) {
+      return legacyProbeUnverifiedRefusal(db, issue, "attribution", attributionUnverified, {
+        aheadBy,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        skipReason: appendSkipReason(prSkipReason, foreignToken),
+      });
+    }
+
+    // SUP-25791: with no live delivery proof, unreadable card links refuse
+    // instead of failing open as an unmeasured merged-PR probe.
+    if (mergedPr?.cardLinksUnreadable && linkedMergedPr === null) {
+      return cardLinksUnreadableRefusal(db, issue, identifier, {
+        aheadBy,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        skipReason: appendSkipReason(prSkipReason, foreignToken),
+      });
+    }
+
     if (linkedMergedPr === null && (attribution === null || mergedPrCount === null)) {
       const unmeasured = attribution === null ? "attribution" : "merged_pr";
       const probeFailedToken = `foreign_workspace_branch_probe_failed:${unmeasured}`;
@@ -7767,7 +8382,20 @@ async function evaluateDoneTransitionGuardCore(
       }
       // An unreadable worktree status is not evidence of a clean worktree: with no
       // live delivery proof it is treated as dirty and the close is refused.
-      const dirty = ctx.worktreePath ? (await worktreeHasUncommittedContent(ctx.worktreePath)) ?? true : false;
+      // SUP-23163: a status probe that could not run safely or to completion
+      // refuses with its own reason.
+      const status = ctx.worktreePath ? await worktreeHasUncommittedContent(ctx.worktreePath) : false;
+      if (isLegacyProbeUnverified(status)) {
+        return legacyProbeUnverifiedRefusal(db, issue, "worktree status", status, {
+          aheadBy,
+          branch,
+          defaultRef: ctx.defaultRef,
+          owner: parsed.owner,
+          repo: parsed.repo,
+          skipReason: appendSkipReason(prSkipReason, probeFailedToken),
+        });
+      }
+      const dirty = status ?? true;
       if (!dirty) {
         return fallback(
           `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
@@ -7810,6 +8438,18 @@ async function evaluateDoneTransitionGuardCore(
     const uncommitted = ctx.worktreePath
       ? await worktreeHasUncommittedContent(ctx.worktreePath)
       : null;
+    // SUP-23163: a status probe that could not run safely or to completion
+    // refuses; only a git that ran and could not answer still fails open.
+    if (isLegacyProbeUnverified(uncommitted)) {
+      return legacyProbeUnverifiedRefusal(db, issue, "worktree status", uncommitted, {
+        aheadBy,
+        branch,
+        defaultRef: ctx.defaultRef,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        skipReason: appendSkipReason(prSkipReason, foreignToken),
+      });
+    }
     if (linkedMergedPr !== null && uncommitted === false) {
       return {
         allowed: true,
@@ -7837,14 +8477,90 @@ async function evaluateDoneTransitionGuardCore(
       );
     }
     if (!uncommitted) {
+      // SUP-25717: the text probes above miss a PR that names no card id, and
+      // its work-product row is often registered only after the close. Before
+      // concluding that nothing is owed, consult the registered work products,
+      // the linked merged PRs and the merged PRs from this branch, and name
+      // every source in the note. A PR counts only when it merged into the
+      // live default branch; when that cannot be read, neither PR source is
+      // measured and the close never reaches the no-repo-deliverable case.
+      const defaultBranch = await liveDefaultBranch();
+      const linkedMergedPrs = defaultBranch === null
+        ? null
+        : resolvedPrs.filter((pr) => pr.merged === true && pr.baseRefName === defaultBranch).length;
+      const workProducts = await countDeliveringPullRequestWorkProducts(db, issue);
+      let branchProbe: BranchMergedPrProbe | null = null;
+      if (defaultBranch !== null) {
+        try {
+          branchProbe = await githubBranchHasMergedPr(parsed.hostname, parsed.owner, parsed.repo, branch, token, undefined, defaultBranch);
+        } catch { /* An unmeasured probe is not evidence that nothing merged. */ }
+      }
+      const sourcesToken =
+        `attribution_sources:branch_name=0,commit_messages=${attributableCount},merged_pr_text=${mergedPrCount},` +
+        `linked_merged_prs=${linkedMergedPrs ?? "unmeasured"},pr_work_products=${workProducts ?? "unmeasured"},` +
+        `branch_merged_pr=${branchProbe === null ? "unmeasured" : branchProbe.hasMergedPr ? 1 : 0}`;
+      const sourcesText =
+        "Attribution sources consulted: branch name, commit messages and merged-PR titles/bodies " +
+        "(normalized card id), linked PR mentions, registered PR work products, and merged PRs from the branch.";
+      const branchPr = branchProbe?.hasMergedPr
+        ? `${parsed.owner}/${parsed.repo}${branchProbe.mergedPrNumber !== null ? `#${branchProbe.mergedPrNumber}` : ""}`
+        : null;
+      const pendingTokens: string[] = [];
+      const pendingText: string[] = [];
+      if (branchPr !== null) {
+        pendingTokens.push(`branch_merged_pr:${branchPr}`);
+        pendingText.push(`merged PR ${branchPr} from branch ${branch}`);
+      }
+      if (linkedMergedPrs !== null && linkedMergedPrs > 0) {
+        pendingTokens.push(`linked_merged_prs:${linkedMergedPrs}`);
+        pendingText.push(`${linkedMergedPrs} linked merged PR${linkedMergedPrs === 1 ? "" : "s"}`);
+      }
+      if (workProducts !== null && workProducts > 0) {
+        pendingTokens.push(`pr_work_products:${workProducts}`);
+        pendingText.push(`${workProducts} registered PR work product${workProducts === 1 ? "" : "s"}`);
+      }
+      if (pendingTokens.length > 0) {
+        return {
+          allowed: true,
+          reason:
+            `Branch ${branch} does not reference ${identifier} and no commit or merged-PR text names it, ` +
+            `but a repository deliverable that may belong to ${identifier} exists: ${pendingText.join("; ")}. ` +
+            "Its attribution or work-product registration may still be pending, so this close is not " +
+            `treated as the no-repo-deliverable case. ${sourcesText}`,
+          aheadBy,
+          branch,
+          defaultRef: ctx.defaultRef,
+          owner: parsed.owner,
+          repo: parsed.repo,
+          skipped: false,
+          skipReason: appendSkipReason(
+            appendSkipReason(foreignToken, `attribution_pending:${pendingTokens.join(",")}`),
+            sourcesToken,
+          ),
+        };
+      }
+      if (defaultBranch === null || branchProbe === null || workProducts === null) {
+        const unmeasured = defaultBranch === null
+          ? "default_branch"
+          : branchProbe === null ? "branch_merged_pr" : "pr_work_products";
+        return fallback(
+          `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch) ` +
+            `and the ${unmeasured} attribution probe could not be measured; transition allowed. ${sourcesText}`,
+          true,
+          appendSkipReason(
+            appendSkipReason(foreignToken, `foreign_workspace_branch_probe_failed:${unmeasured}`),
+            sourcesToken,
+          ),
+        );
+      }
       return {
         allowed: true,
         reason:
           `Branch ${branch} does not reference ${identifier} (foreign/workspace-shared branch); ` +
           `no commit on it is attributable to ${identifier}, no merged PR references ${identifier}, ` +
-          "and the issue's worktree is clean — no repo deliverable is owed. " +
+          "no merged or registered PR is linked to it, and the issue's worktree is clean — no repo deliverable is owed. " +
           "This is the sanctioned no-repo-deliverable close; the done-tier disposition " +
-          "records the outcome.",
+          `records the outcome. ${sourcesText}`,
         aheadBy,
         branch,
         defaultRef: ctx.defaultRef,
@@ -7852,8 +8568,8 @@ async function evaluateDoneTransitionGuardCore(
         repo: parsed.repo,
         skipped: false,
         skipReason: appendSkipReason(
-          foreignToken,
-          `no_repo_deliverable_clean_worktree:${identifier}`,
+          appendSkipReason(foreignToken, `no_repo_deliverable_clean_worktree:${identifier}`),
+          sourcesToken,
         ),
       };
     }
@@ -7896,8 +8612,11 @@ async function evaluateDoneTransitionGuardCore(
     deliveryHead = landingDebtOwed
       ? await resolveGitHubRefHeadSha(parsed.hostname, parsed.owner, parsed.repo, branch, token)
       : undefined;
+    // Without landing debt (no delivery head) the own-branch probe keeps its
+    // pre-SUP-25717 contract: any merged PR from the branch.
     hasMergedPr = deliveryHead !== null && (await githubBranchHasMergedPr(
-      parsed.hostname, parsed.owner, parsed.repo, branch, token, deliveryHead, ctx.defaultRef,
+      parsed.hostname, parsed.owner, parsed.repo, branch, token, deliveryHead,
+      deliveryHead === undefined ? undefined : ctx.defaultRef,
     )).hasMergedPr;
   } catch (err) {
     if (err instanceof GitHubAuthError) {
@@ -7976,16 +8695,22 @@ async function evaluateDoneTransitionGuardCore(
  * close outcome, or null when it could. The proof only answers outstanding
  * landing debt; it never overrides a core guard refusal such as a measured
  * ahead-of-base or foreign execution branch. Writes no audit rows.
+ * `decisionCarried` measures the close as the pending final review approval that
+ * will close the card (pendingFinalAgentReview), so the stage that approval
+ * decides does not count as missing.
  */
 export async function boardLandingProofCloseBlocker(
   db: Db,
   issue: Parameters<typeof evaluateDoneTransitionGuardCore>[1],
   landingDebtOwed: boolean,
+  options: { decisionCarried?: boolean } = {},
 ): Promise<string | null> {
   if (!landingDebtOwed) {
     return "the card owes no repository landing debt, so a landing proof cannot change its close";
   }
-  const core = await evaluateDoneTransitionGuardCore(db, issue, null, false, { quiet: true }, undefined, true);
+  const core = await evaluateDoneTransitionGuardCore(
+    db, issue, null, options.decisionCarried ?? false, { quiet: true }, undefined, true,
+  );
   if (!core.allowed) {
     return `the done guard refuses this close for a reason a landing proof does not answer: ${core.reason}`;
   }
@@ -8012,8 +8737,10 @@ export async function evaluateDoneTransitionGuard(
   storedDeliveryRequirement?: IssueDeliveryRequirement | null,
   landingDebtOwed = false,
   // SUP-25193: only a board close may present a board-attached merged-PR landing
-  // proof. Every other door (agent closes, the landing backstop) leaves it off, so
-  // no agent close path accepts more evidence than it did before.
+  // proof, plus the final approval by the independent agent reviewer of a card
+  // waiting only on that review (pendingFinalAgentReview). Every other door
+  // (other agent closes, the landing backstop) leaves it off, so no other agent
+  // close path accepts more evidence than it did before.
   options: { acceptBoardLandingProof?: boolean } = {},
 ): Promise<DoneTransitionGuardResult> {
   const observer: { census?: DoneTransitionCensus; landingContext?: IssueRepoContext } = {};
@@ -8042,6 +8769,7 @@ export async function evaluateDoneTransitionGuard(
             head: verified.proof.mergeCommitSha,
             source: BOARD_LANDING_PROOF_SOURCE,
             proofActivityId: attached.activityId,
+            prHeadSha: verified.proof.headSha,
             pullRequestNumber: verified.proof.pullRequestNumber,
             repoUrl: verified.proof.repoUrl,
             baseRef: verified.proof.baseRef,
@@ -8049,8 +8777,9 @@ export async function evaluateDoneTransitionGuard(
           reason: `${result.reason}; landing verified by the board-attached merged PR ` +
             `${verified.proof.owner}/${verified.proof.repo}#${verified.proof.pullRequestNumber}`,
         };
+      } else {
+        boardProofRefusal = `The board-attached landing proof failed re-verification (${verified.code}: ${verified.reason}).`;
       }
-      boardProofRefusal = `The board-attached landing proof failed re-verification (${verified.code}: ${verified.reason}).`;
     }
   }
   if (landingDebtOwed && result.allowed && !result.landingVerified) {

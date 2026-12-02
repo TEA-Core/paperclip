@@ -236,7 +236,7 @@ describe("agent instructions bundle routes", () => {
     await vi.importActual("../routes/agents.js");
     await vi.importActual("../middleware/index.js");
   });
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.resetModules();
     vi.doUnmock("../routes/agents.js");
     vi.doUnmock("../routes/authz.js");
@@ -313,7 +313,11 @@ describe("agent instructions bundle routes", () => {
         instructionsFilePath: "/tmp/agent-1/AGENTS.md",
       },
     });
-  });
+    // Cold route compilation belongs to fixture setup. Timing it as a request
+    // let a timed-out import resume under the next case's reset mocks.
+    await vi.importActual("../routes/agents.js");
+    await vi.importActual("../middleware/index.js");
+  }, 60_000);
 
   it("returns bundle metadata", async () => {
     const res = await requestApp(

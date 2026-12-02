@@ -1,3 +1,9 @@
+import { chatCredentialMutationLease, CREDENTIAL_MUTATION_LEASE_TTL_MS, type CredentialMutationLeaseGuard } from "./chat-credential-mutation-lease.js";
+import type { AgentAvatarRequest } from "./agent-avatars.js";
+import { slackChatRegistrationService, slackRegistrationProjection } from "./chat-slack-registration.js";
+import { chatSlackRegistrations } from "@paperclipai/db";
+import { SLACK_CHAT_BOT_SCOPES } from "@paperclipai/shared";
+import { authorizationService, canActorReadIssuePrivacy, canPublishIssueToChatAudience } from "./authorization.js";
 import { withSlackBoardLease } from "./slack-board-lease.js";
 import { isTransactionHandle } from "./db-handle.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
@@ -38,6 +44,7 @@ import { PhotonCloudClient, PhotonError, photonFailure, photonSharedIdentity, ph
 import { PhotonChatAdapter, photonThreadId, photonReplyReference } from "./photon/adapter.js";
 import { photonChannelConfigurationSchema, type PhotonChannelConfiguration } from "@paperclipai/shared";
 import type { LiveEvent as PhotonEvent } from "@photon-ai/advanced-imessage";
+import { defaultSlackAppConfiguration } from "@paperclipai/shared";
 import {
   createHash,
   createHmac,
@@ -163,6 +170,10 @@ import {
   type TeamsFileTransferOptions,
 } from "./chat-teams-file-transfers.js";
 import { projectTeamsFilePublication } from "./chat-teams-file-publication.js";
+import {
+  lockPublicationScope,
+  lockPublicationScopes,
+} from "./chat-publication-lock-order.js";
 import type { TeamsFileConsentEvent } from "./chat-teams-file-consent.js";
 import {
   chatFileTransferResolutionActions,
@@ -769,25 +780,7 @@ const REQUIRED_CREDENTIALS: Record<
   telegram: ["botToken"],
 };
 
-const REQUIRED_SLACK_BOT_SCOPES = [
-  "app_mentions:read",
-  "assistant:write",
-  "channels:history",
-  "channels:read",
-  "chat:write",
-  "commands",
-  "files:read",
-  "files:write",
-  "groups:history",
-  "groups:read",
-  "im:history",
-  "im:read",
-  "mpim:history",
-  "mpim:read",
-  "reactions:read",
-  "reactions:write",
-  "users:read",
-] as const;
+const REQUIRED_SLACK_BOT_SCOPES = SLACK_CHAT_BOT_SCOPES;
 
 const REQUIRED_GITHUB_EVENTS = [
   "issue_comment",
@@ -832,6 +825,11 @@ const SUPPLIED_CREDENTIAL_KEYS: Record<ChatProvider, readonly string[]> = {
 
 const MAX_INBOUND_TEXT = 100_000;
 const MAX_ERROR_TEXT = 2_000;
+// Fixed, reviewed copy for a done_transition_missing_delivery refusal on a chat
+// accept; never derive chat text from the server error message.
+const PHOTON_ACCEPT_LANDING_PROOF_NOTICE =
+  "This completion review can't be accepted from chat because it needs landing proof. " +
+  "A board user must accept the completion review from the issue's review card in the board UI.";
 const DELIVERY_PROCESSING_STALE_MS = 60_000;
 // Reactions can beat the transaction that persists a just-sent provider
 // message link. Keep that narrow gap durable, but never retain an unbound
@@ -856,10 +854,7 @@ const SLACK_FILE_RECEIPT_MAX_ATTEMPTS = 12;
 const SLACK_FILE_RECEIPT_STALE_MS = 60_000;
 const ORPHAN_FOLLOW_UP_GRACE_MS = 5_000;
 const ORPHAN_FOLLOW_UP_MAX_ATTEMPTS = 12;
-const CREDENTIAL_MUTATION_LEASE_TTL_MS = 90_000;
 const PUBLICATION_ENDPOINT_CONCURRENCY = 4;
-const CREDENTIAL_MUTATION_LEASE_WAIT_MS = 10_000;
-const CREDENTIAL_MUTATION_LEASE_POLL_MS = 25;
 const DISCORD_GATEWAY_LEASE_KEY = "discord_gateway_runtime";
 function leasedChatProvider(provider: string): boolean { return provider === "discord" || provider === "imessage-photon"; }
 const DISCORD_GATEWAY_LEASE_TTL_MS = 15_000;
@@ -898,6 +893,8 @@ type SlackCallbackObservation = { url: string; observedAt: string };
 type InternalSetupState = ChatEndpointSetupState & {
   photonIntakeAfter?: string;
   runtimeGeneration?: number;
+  /** Binds pre-install URL verification to the signing secret later configured. */
+  slackVerificationSigningFingerprint?: string;
   slackCallbackSurfaces?: Partial<
     Record<SlackCallbackSurface, SlackCallbackObservation>
   >;
@@ -1473,8 +1470,8 @@ export interface ChatChannelServiceOptions {
   /** Optional verified ingress origin; never used for board or identity links. */
   webhookPublicBaseUrl?: string | null;
   runtime?: ChatSdkRuntime;
-  /** Testable scheduler hook; production defaults to the next event-loop turn. */
-  scheduleDeferredWork?: (task: () => void) => void;
+  /** Testable scheduler hook; its callback settles after the tracked work finishes. */
+  scheduleDeferredWork?: (task: () => void | Promise<void>) => void;
   /** Test boundary after selecting due Slack status work and before claiming. */
   slackSessionSyncSelectionBarrier?: () => Promise<void>;
   /** Narrow fault-injection boundary for the one-time setup-secret audit. */
@@ -1545,19 +1542,8 @@ export interface ChatChannelServiceOptions {
     actionId: string;
     claimId: string;
   }) => Promise<void>;
+  renderSlackAvatar?: (request: AgentAvatarRequest) => Promise<Buffer>;
   storage?: StorageService;
-}
-
-interface CredentialMutationLeaseGuard {
-  assertOwned(database?: DbOrTransaction): Promise<void>;
-}
-
-interface CredentialMutationLeaseCompletion<T> {
-  beforeFinalOwnershipCheck?: () => Promise<void>;
-  recoverCommittedResultAfterLeaseLoss?: (
-    result: T,
-    error: Error,
-  ) => Promise<boolean>;
 }
 
 type DiscordGatewayOwnership = {
@@ -1782,13 +1768,6 @@ function safeTitle(text: string, fallback: string): string {
     .trim()
     .split(/\r?\n/)[0];
   return (line || fallback).slice(0, 160);
-}
-
-function hasMeaningfulSlackMentionRequest(text: string): boolean {
-  const withoutMentions = text
-    .replace(/<@[^>|\s]+(?:\|[^>]+)?>/gi, " ")
-    .replace(/(^|\s)@[A-Z0-9._-]+(?=\s|$)/gi, " ");
-  return withoutMentions.replace(/[\s\p{P}\p{S}\p{Cf}]/gu, "").length > 0;
 }
 
 type SlackSlashTaskRecoveryPayload = {
@@ -2713,6 +2692,9 @@ function providerSetupState(
           (surface) => surface.status === "stale",
         ),
         slackApp: endpoint.setup.slackApp,
+        slackSetupMethod: endpoint.setup.slackSetupMethod,
+        slackAvatar: endpoint.setup.slackAvatar,
+        slackAccount: endpoint.setup.slackAccount,
         // Slack registers the slash command in the provider configuration.
         // Keep that identity immutable when the assigned agent is renamed;
         // deriving it remains only a compatibility path for older rows.
@@ -3447,6 +3429,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       });
       backgroundMessageTasks.add(pending);
       void pending.finally(() => backgroundMessageTasks.delete(pending));
+      return pending;
     });
   }
 
@@ -5940,7 +5923,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   async function get(endpointId: string) {
-    return serializeEndpoint(await endpointRecord(endpointId));
+    const result = serializeEndpoint(await endpointRecord(endpointId));
+    if (result.provider === "slack") {
+      const [registration] = await db.select().from(chatSlackRegistrations).where(eq(chatSlackRegistrations.endpointId, endpointId));
+      result.setup.slackRegistration = registration ? slackRegistrationProjection(registration) : undefined;
+      const publicOrigin = getPublicBaseUrl();
+      result.setup.slackOAuthCallbackUri = publicOrigin ? `${publicOrigin}/api/chat-slack/oauth/callback` : null;
+    }
+    return result;
   }
 
   async function create(
@@ -5950,6 +5940,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     boardApiKeyId?: string | null,
   ) {
     if ((input.provider as string) === "agentmail") throw badRequest("Use the email inbox setup API for AgentMail");
+    if (input.slackApp && input.provider !== "slack") throw unprocessable("Slack app details only apply to Slack connections");
     const agent = await db
       .select({ id: agents.id, name: agents.name, status: agents.status })
       .from(agents)
@@ -6059,7 +6050,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         setup: {
           step: "provider_setup",
           ...(input.provider === "slack"
-            ? { command: slackCommandForAgent(agent.name, publicId) }
+            ? { slackApp: input.slackApp ?? defaultSlackAppConfiguration(agent.name),
+                command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: "automatic" }
             : {}),
         },
       });
@@ -6107,6 +6099,20 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           }
           values.communicationInstructions = input.communicationInstructions;
         }
+        if (input.slackSetupMethod && (existing.endpoint.provider !== "slack" || existing.endpoint.botExternalId || existing.endpoint.status !== "draft")) {
+          throw conflict("Setup method can only change before connecting the app");
+        }
+        if (input.slackApp || input.slackSetupMethod) {
+          const [registration] = await db.select().from(chatSlackRegistrations).where(eq(chatSlackRegistrations.endpointId, endpointId));
+          if (registration && registration.status !== "failed") {
+            if (input.slackApp || input.slackSetupMethod === "automatic") throw conflict("Slack app details are locked after creation starts");
+            // Manual recovery fences pending authorization under the same credential lease.
+            await slackRegistration.cleanup(endpointId, credentialLease);
+          }
+        }
+        if (input.slackSetupMethod) {
+          values.setup = { ...existing.endpoint.setup, slackSetupMethod: input.slackSetupMethod };
+        }
         if (input.slackApp) {
           if (existing.endpoint.provider !== "slack") {
             throw unprocessable("Slack app details only apply to Slack connections");
@@ -6115,7 +6121,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             throw conflict("Slack app details can only be edited before connecting the app");
           }
           values.setup = {
-            ...existing.endpoint.setup,
+            ...(values.setup ?? existing.endpoint.setup),
             slackApp: input.slackApp,
             command: input.slackApp.command,
           };
@@ -6771,174 +6777,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     return values;
   }
 
-  async function acquireCredentialMutationLease(endpoint: EndpointRow) {
-    const token = randomUUID();
-    const leaseKey = "credentials";
-    const deadline = Date.now() + CREDENTIAL_MUTATION_LEASE_WAIT_MS;
-    while (true) {
-      const now = new Date();
-      const expiresAt = new Date(
-        now.getTime() + CREDENTIAL_MUTATION_LEASE_TTL_MS,
-      );
-      const inserted = await db
-        .insert(chatEndpointLeases)
-        .values({
-          companyId: endpoint.companyId,
-          endpointId: endpoint.id,
-          leaseKey,
-          token,
-          expiresAt,
-        })
-        .onConflictDoNothing()
-        .returning({ id: chatEndpointLeases.id });
-      if (inserted.length > 0) return { leaseKey, token };
-      const reclaimed = await db
-        .update(chatEndpointLeases)
-        .set({ token, expiresAt, updatedAt: now })
-        .where(
-          and(
-            eq(chatEndpointLeases.companyId, endpoint.companyId),
-            eq(chatEndpointLeases.endpointId, endpoint.id),
-            eq(chatEndpointLeases.leaseKey, leaseKey),
-            lte(chatEndpointLeases.expiresAt, now),
-          ),
-        )
-        .returning({ id: chatEndpointLeases.id });
-      if (reclaimed.length > 0) return { leaseKey, token };
-      if (Date.now() >= deadline) {
-        throw conflict(
-          "Another credential update is still in progress; try again",
-          {
-            code: "chat_endpoint_credentials_busy",
-          },
-        );
-      }
-      await new Promise((resolve) =>
-        setTimeout(resolve, CREDENTIAL_MUTATION_LEASE_POLL_MS),
-      );
-    }
-  }
-
-  async function withCredentialMutationLease<T>(
-    endpoint: EndpointRow,
-    mutation: (lease: CredentialMutationLeaseGuard) => Promise<T>,
-    completion?: CredentialMutationLeaseCompletion<T>,
-  ): Promise<T> {
-    const lease = await acquireCredentialMutationLease(endpoint);
-    let leaseLoss: Error | null = null;
-    const lostLeaseError = (cause?: unknown) =>
-      Object.assign(
-        new Error(
-          "Chat credential mutation lease ownership was lost before the operation completed",
-          cause === undefined ? undefined : { cause },
-        ),
-        { code: "CHAT_CREDENTIAL_LEASE_LOST" },
-      );
-    const assertOwned: CredentialMutationLeaseGuard["assertOwned"] = async (
-      database = db,
-    ) => {
-      if (leaseLoss) throw leaseLoss;
-      const now = new Date();
-      const expiresAt = new Date(
-        now.getTime() + CREDENTIAL_MUTATION_LEASE_TTL_MS,
-      );
-      try {
-        const owned = options.renewCredentialMutationLease
-          ? await options.renewCredentialMutationLease({
-              companyId: endpoint.companyId,
-              endpointId: endpoint.id,
-              expiresAt,
-              leaseKey: lease.leaseKey,
-              token: lease.token,
-            })
-          : (
-              await database
-                .update(chatEndpointLeases)
-                .set({ expiresAt, updatedAt: now })
-                .where(
-                  and(
-                    eq(chatEndpointLeases.companyId, endpoint.companyId),
-                    eq(chatEndpointLeases.endpointId, endpoint.id),
-                    eq(chatEndpointLeases.leaseKey, lease.leaseKey),
-                    eq(chatEndpointLeases.token, lease.token),
-                  ),
-                )
-                .returning({ id: chatEndpointLeases.id })
-            ).length > 0;
-        if (!owned) {
-          leaseLoss = lostLeaseError();
-          throw leaseLoss;
-        }
-      } catch (error) {
-        if (leaseLoss) throw leaseLoss;
-        leaseLoss = lostLeaseError(error);
-        throw leaseLoss;
-      }
-    };
-    const guard: CredentialMutationLeaseGuard = { assertOwned };
-    let renewal: Promise<void> | null = null;
-    const renewTimer = setInterval(
-      () => {
-        if (renewal) return;
-        renewal = assertOwned()
-          .catch((error) => {
-            logger.warn(
-              { endpointId: endpoint.id, error: redactError(error) },
-              "lost chat credential mutation lease ownership",
-            );
-          })
-          .finally(() => {
-            renewal = null;
-          });
-      },
-      options.credentialMutationLeaseRenewalIntervalMs ??
-        CREDENTIAL_MUTATION_LEASE_TTL_MS / 3,
-    );
-    renewTimer.unref?.();
-    try {
-      const result = await mutation(guard);
-      await completion?.beforeFinalOwnershipCheck?.();
-      try {
-        await assertOwned();
-      } catch (error) {
-        const recovered = completion?.recoverCommittedResultAfterLeaseLoss
-          ? await completion
-              .recoverCommittedResultAfterLeaseLoss(result, error as Error)
-              .catch((recoveryError) => {
-                logger.warn(
-                  {
-                    endpointId: endpoint.id,
-                    error: redactError(recoveryError),
-                  },
-                  "could not verify a committed chat credential mutation after lease loss",
-                );
-                return false;
-              })
-          : false;
-        if (!recovered) throw error;
-      }
-      return result;
-    } finally {
-      clearInterval(renewTimer);
-      await renewal;
-      await db
-        .delete(chatEndpointLeases)
-        .where(
-          and(
-            eq(chatEndpointLeases.companyId, endpoint.companyId),
-            eq(chatEndpointLeases.endpointId, endpoint.id),
-            eq(chatEndpointLeases.leaseKey, lease.leaseKey),
-            eq(chatEndpointLeases.token, lease.token),
-          ),
-        )
-        .catch((error) => {
-          logger.warn(
-            { endpointId: endpoint.id, error: redactError(error) },
-            "could not release chat credential mutation lease",
-          );
-        });
-    }
-  }
+  const withCredentialMutationLease = chatCredentialMutationLease(db, options);
 
   async function generateSetupSecret(
     endpointId: string,
@@ -7404,6 +7243,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (!item) return;
     await db.transaction(async (tx) => {
       await credentialLease.assertOwned(tx);
+      // The resource upsert takes the endpoint (foreign key) after this
+      // reopens conversations; take the endpoint first, in the shared order.
+      await lockPublicationScope(
+        tx,
+        { endpointId: endpoint.id, conversationId: null },
+        "key share",
+      );
       const resource = await upsertProviderResourceRow(tx, endpoint, item);
       if (!resource) return;
       // A correctly signed repository callback is current provider proof. Keep
@@ -7438,6 +7284,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       endpoint.provider === "github" ? "removed" : "unavailable";
     await db.transaction(async (tx) => {
       await credentialLease.assertOwned(tx);
+      await lockPublicationScope(
+        tx,
+        { endpointId: endpoint.id, conversationId: null },
+        "key share",
+      );
       for (const item of inventory.resources) {
         const resource = await upsertProviderResourceRow(tx, endpoint, item);
         if (resource) {
@@ -8826,6 +8677,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           .then((rows) => rows[0]);
         if (!issue) return true;
         const mutation = {
+          landingProofUnavailable: true as const,
           beforeResolveInTransaction: async (tx: DbTransaction) => {
             await requireCurrentExternalActionAuthorization(tx, {
               conversationId: conversation.id,
@@ -8916,6 +8768,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     } catch (error) {
       if (error instanceof PhotonError) throw error;
       if (isExternalActionAuthorizationChange(error)) return true;
+      if (
+        error instanceof HttpError &&
+        error.status === 409 &&
+        (error.details as { code?: unknown } | undefined)?.code ===
+          "done_transition_missing_delivery"
+      ) {
+        // The chat accept cannot attach landing proof; tell the user the card
+        // awaits a board review instead of dropping the refusal silently.
+        await notice(PHOTON_ACCEPT_LANDING_PROOF_NOTICE);
+        return true;
+      }
       if (error instanceof HttpError && [403, 404, 409].includes(error.status))
         return true;
       // Only validator errors become correction copy. Infrastructure errors
@@ -9445,6 +9308,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     }
     if (input.action === "remove") {
       if (endpoint.status === "archived") {
+        if (endpoint.provider === "slack") await slackRegistration.cleanup(endpoint.id, credentialLease);
         // Archival is the durable ingress fence and intentionally commits
         // before secret-store cleanup. If that cleanup failed, a repeated
         // remove is the recovery operation; once refs are empty, retain the
@@ -9530,6 +9394,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         await credentialLease.assertOwned(tx);
       });
+      if (endpoint.provider === "slack") await slackRegistration.cleanup(endpoint.id, credentialLease);
       await invalidateRuntime(endpoint.id).catch(() => undefined);
       if (endpoint.provider === "telegram") {
         await credentialLease.assertOwned();
@@ -9585,7 +9450,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         );
       }
       if (!endpoint.setup.webhookVerifiedAt) {
-        throw conflict("Slack has not verified the Paperclip Request URL yet", {
+        throw conflict("Paperclip has not received a verified Slack callback yet", {
           code: "chat_webhook_not_verified",
         });
       }
@@ -9782,6 +9647,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           .for("update")
           .then((rows) => rows[0] ?? null);
         if (!current) throw notFound("Chat endpoint not found");
+        const observedSlackUrl = (current.setup as InternalSetupState).slackCallbackSurfaces?.events?.url;
+        const preserveSlackVerification = current.setup.slackSetupMethod === "automatic"
+          && (current.setup as InternalSetupState).slackVerificationSigningFingerprint === createHash("sha256").update(credentials.signingSecret ?? "").digest("hex")
+          && Boolean(observedSlackUrl && slackCallbackMatchesPublicUrl(observedSlackUrl, `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${endpoint.publicId}/slack`));
         await tx
           .update(chatEndpoints)
           .set({
@@ -9807,7 +9676,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 ? null
                 : updatedAt.toISOString(),
               webhookVerifiedAt: waitingForSlackConfiguration
-                ? null
+                ? preserveSlackVerification ? (current.setup.webhookVerifiedAt ?? null) : null
                 : (current.setup.webhookVerifiedAt ?? null),
               runtimeGeneration: runtimeGeneration(current.setup) + 1,
             } as InternalSetupState,
@@ -11791,6 +11660,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       if (!admission?.allowed) throw deny();
       authorization.userId = admission.responsibleUserId ?? null;
     }
+    if (!(await canActorReadIssuePrivacy(tx, authorization.userId
+      ? { type: "board", userId: authorization.userId }
+      : { type: "none" }, issue))) throw deny();
     const expectedUserId =
       payload.requestedByActorType === "user"
         ? payload.requestedByActorId
@@ -13676,6 +13548,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     tx: DbOrTransaction,
     publication: typeof chatPublications.$inferSelect,
   ): Promise<boolean> {
+    if (!(await canPublishIssueToChatAudience(tx, publication))) return false;
     const notice = parseInboundWakePublicationKey(publication.idempotencyKey);
     let runId = runIdFromMilestonePublication(publication);
     if (!runId && publication.commentId && !notice) {
@@ -15810,52 +15683,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
       }
 
-      const emptySlackMention =
-        endpoint.provider === "slack" &&
-        (trigger === "mention" || message.isMention === true) &&
-        message.attachments.length === 0 &&
-        !hasMeaningfulSlackMentionRequest(message.text);
-      if (emptySlackMention) {
-        const effectContext =
-          runtimeContext ??
-          runtimeContextForRecord(
-            (await endpointRecord(endpoint.id)) ??
-              (() => {
-                throw new Error("Chat endpoint is unavailable");
-              })(),
-          );
-        const effect = await db.transaction((tx) =>
-          stageProviderEffect(tx, {
-            endpoint,
-            deliveryId: activeDelivery.id,
-            principalId: principalResolution.principal.id,
-            providerActionId: `provider_effect:delivery:${activeDelivery.id}`,
-            payload: {
-              version: 1,
-              effect: "thread_message",
-              threadId: thread.id,
-              text: "Please include a request after mentioning me.",
-              settleDelivery: true,
-              resourceId: resource.id,
-            },
-            runtimeContext: effectContext,
-          }),
-        );
-        if (!effect) throw new Error("Provider effect was not persisted");
-        if ((await processProviderEffect(effect.id, thread)) !== "processed")
-          return;
-        if (receiptReactionSupported) {
-          await addReceiptReaction({
-            deliveryId: activeDelivery.id,
-            endpoint,
-            message,
-            runtimeContext,
-            thread,
-          });
-        }
-        return;
-      }
-
       if (guidanceCommand) {
         const assignedAgentName =
           guidanceCommand === "start"
@@ -16223,7 +16050,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               nativeInboundAttachments.length === 0
               ? `Shared ${message.attachments.length} Microsoft Teams file reference${message.attachments.length === 1 ? "" : "s"}.${providerUrl ? ` Open in Microsoft Teams: ${providerUrl}` : ""}`
               : `Shared ${message.attachments.length} file${message.attachments.length === 1 ? "" : "s"}.`
-            : "Sent an empty message.");
+            : taskEndpoint.provider === "slack" && (trigger === "mention" || message.isMention === true)
+              ? "Started a conversation by mentioning the agent."
+              : "Sent an empty message.");
         let comment!: Awaited<ReturnType<typeof issuesSvc.addComment>>;
         await taskTx
           .update(chatEndpoints)
@@ -16406,11 +16235,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         // event is redacted, or this task/comment commits first and the
         // revocation waits. There is no stale-snapshot middle.
         await options.reachAuthorizationBarrier?.();
+        // The task mutation below writes the issue after this endpoint lock.
+        // Take the endpoint at the shared strength (FOR NO KEY UPDATE): it
+        // still serializes with endpoint status writes, but not with the
+        // foreign-key KEY SHARE of a writer that holds the task and queues a
+        // reply for this endpoint. FOR UPDATE deadlocks with that writer. The
+        // conversation stays unlocked here: it is written after the issue.
+        await lockPublicationScope(
+          tx,
+          { endpointId: endpoint.id, conversationId: null },
+          "no key update",
+        );
         const currentEndpoint = await tx
           .select()
           .from(chatEndpoints)
           .where(eq(chatEndpoints.id, endpoint.id))
-          .for("update")
           .then((rows) => rows[0] ?? null);
         if (!currentEndpoint) throw notFound("Chat endpoint not found");
         const currentResource = thread.isDM
@@ -19283,6 +19122,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     let invalidateEndpointRuntime = false;
     try {
       effect = await db.transaction(async (tx) => {
+        // The delivery insert takes the conversation (foreign key) and the
+        // attention branch then locks the endpoint; take it first.
+        await lockPublicationScope(
+          tx,
+          {
+            endpointId: endpoint.id,
+            conversationId: safelyKnown.conversationId ?? null,
+          },
+          "key share",
+        );
         const [inserted] = await tx
           .insert(chatDeliveries)
           .values({
@@ -20445,6 +20294,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       return deny(safelyKnown);
     if (!originalPublication.providerMessageId) {
       const reconciledPublication = await db.transaction(async (tx) => {
+        // The link insert below takes foreign-key share locks on the
+        // endpoint and conversation; take them in the publication lock order.
+        await lockPublicationScope(
+          tx,
+          { endpointId: record.endpoint.id, conversationId: conversation.id },
+          "key share",
+          eq(chatPublications.id, originalPublicationId),
+        );
         const current = await tx
           .select()
           .from(chatPublications)
@@ -20737,6 +20594,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             {},
             { userId: principal.userId },
             {
+              landingProofUnavailable: true,
               beforeResolveInTransaction: async (tx) => {
                 await requireCurrentExternalActionAuthorization(tx, {
                   conversationId: conversation.id,
@@ -23074,9 +22932,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 runtimeContext.credentialFingerprint)
           )
             return denied;
+          // Lock order: endpoint, issue, conversation
+          // (chat-publication-lock-order.ts). A writer that holds the task and
+          // then queues a reply on the conversation deadlocks with a
+          // conversation lock taken before the task. Read the conversation
+          // without a lock to find its task; lock and re-read it after the
+          // task, and authorize against the locked row.
           // A replay selects only its original target, including a completed
           // generation. Never reinterpret an old close as a new task's command.
-          const conversation = receipt
+          const candidate = receipt
             ? receipt.target
               ? await tx
                   .select()
@@ -23088,7 +22952,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                       eq(chatConversations.id, receipt.target.conversationId),
                     ),
                   )
-                  .for("update")
                   .then((rows) => rows[0] ?? null)
               : null
             : invocation.sourceKind !== "guild_channel"
@@ -23111,25 +22974,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   )
                   .orderBy(desc(chatConversations.sessionGeneration))
                   .limit(1)
-                  .for("update")
                   .then((rows) => rows[0] ?? null)
               : null;
-          if (
-            (receipt?.target && !conversation) ||
-            (conversation &&
-              (conversation.externalConversationId !== invocation.channelId ||
-                conversation.externalThreadId !== invocation.threadId ||
-                conversation.isDirectMessage !==
-                  (invocation.sourceKind === "direct_message") ||
-                !["active", "waiting", "completed"].includes(
-                  conversation.state,
-                ) ||
-                (receipt?.target &&
-                  (conversation.issueId !== receipt.target.issueId ||
-                    conversation.sessionGeneration !==
-                      receipt.target.sessionGeneration))))
-          )
-            return denied;
           const resource =
             invocation.sourceKind === "direct_message"
               ? null
@@ -23151,8 +22997,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           if (
             invocation.sourceKind === "direct_message"
               ? !endpoint.allowDirectMessages
-              : !nonDirectDestinationAllowed(endpoint, resource) ||
-                (conversation && conversation.resourceId !== resource?.id)
+              : !nonDirectDestinationAllowed(endpoint, resource)
           )
             return denied;
           const authorization = await lockCurrentPrincipalAuthorization(
@@ -23165,20 +23010,52 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             authorization.userId !== principal.userId
           )
             return denied;
-          const issue = conversation
+          const issue = candidate
             ? await tx
                 .select()
                 .from(issues)
                 .where(
                   and(
                     eq(issues.companyId, scope.companyId),
-                    eq(issues.id, conversation.issueId),
+                    eq(issues.id, candidate.issueId),
                   ),
                 )
                 .for("share")
                 .then((rows) => rows[0] ?? null)
             : null;
-          if (conversation && !issue) return denied;
+          if (candidate)
+            await lockPublicationScopes(
+              tx,
+              { endpointIds: [], conversationIds: [candidate.id] },
+              "update",
+            );
+          const conversation = candidate
+            ? await tx
+                .select()
+                .from(chatConversations)
+                .where(eq(chatConversations.id, candidate.id))
+                .then((rows) => rows[0] ?? null)
+            : null;
+          if (
+            (receipt?.target && !conversation) ||
+            (candidate &&
+              (!conversation || !issue || conversation.issueId !== issue.id)) ||
+            (conversation &&
+              (conversation.externalConversationId !== invocation.channelId ||
+                conversation.externalThreadId !== invocation.threadId ||
+                conversation.isDirectMessage !==
+                  (invocation.sourceKind === "direct_message") ||
+                !["active", "waiting", "completed"].includes(
+                  conversation.state,
+                ) ||
+                (invocation.sourceKind !== "direct_message" &&
+                  conversation.resourceId !== resource?.id) ||
+                (receipt?.target &&
+                  (conversation.issueId !== receipt.target.issueId ||
+                    conversation.sessionGeneration !==
+                      receipt.target.sessionGeneration))))
+          )
+            return denied;
           const ownership = discordGatewayOwnerships.get(scope.endpointId);
           if (
             !ownership ||
@@ -26135,20 +26012,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       );
       if (!currentEndpoint || currentEndpoint.provider !== "slack") return null;
 
-      const conversation = await tx
+      // Lock order: endpoint, issue, conversation (chat-publication-lock-order.ts).
+      // A writer that holds the task and then resumes the conversation or
+      // queues a reply on it deadlocks with a conversation lock taken before
+      // the task. Read the conversation without a lock to find its task, lock
+      // the task, then lock and re-read the conversation.
+      const currentConversation = and(
+        eq(chatConversations.companyId, currentEndpoint.companyId),
+        eq(chatConversations.endpointId, currentEndpoint.id),
+        eq(chatConversations.externalThreadId, event.threadId),
+        inArray(chatConversations.state, ["active", "waiting"]),
+      );
+      const candidate = await tx
         .select()
         .from(chatConversations)
-        .where(
-          and(
-            eq(chatConversations.companyId, currentEndpoint.companyId),
-            eq(chatConversations.endpointId, currentEndpoint.id),
-            eq(chatConversations.externalThreadId, event.threadId),
-            inArray(chatConversations.state, ["active", "waiting"]),
-          ),
-        )
+        .where(currentConversation)
         .orderBy(desc(chatConversations.sessionGeneration))
         .limit(1)
-        .for("update")
         .then((rows) => rows[0] ?? null);
       const principal = await tx
         .select()
@@ -26168,20 +26048,40 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         )
         .for("update")
         .then((rows) => rows[0] ?? null);
-      const issue = conversation
+      const candidateIssue = candidate
         ? await tx
             .select()
             .from(issues)
             .where(
               and(
                 eq(issues.companyId, currentEndpoint.companyId),
-                eq(issues.id, conversation.issueId),
+                eq(issues.id, candidate.issueId),
                 eq(issues.assigneeAgentId, currentEndpoint.assignedAgentId),
               ),
             )
             .for("update")
             .then((rows) => rows[0] ?? null)
         : null;
+      if (candidate)
+        await lockPublicationScopes(
+          tx,
+          { endpointIds: [], conversationIds: [candidate.id] },
+          "update",
+        );
+      const conversation = candidate
+        ? await tx
+            .select()
+            .from(chatConversations)
+            .where(
+              and(
+                currentConversation,
+                eq(chatConversations.id, candidate.id),
+                eq(chatConversations.issueId, candidate.issueId),
+              ),
+            )
+            .then((rows) => rows[0] ?? null)
+        : null;
+      const issue = conversation ? candidateIssue : null;
 
       // Slack carries fractional event timestamps. Treat that exact instant as
       // the cancellation boundary so a run admitted even milliseconds after
@@ -26424,6 +26324,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       ) {
         return settle("slack_session_stop_no_current_work", null, "none");
       }
+      // This transaction locks the issue after the endpoint. Take the
+      // endpoint at the shared strength (FOR NO KEY UPDATE): FOR UPDATE blocks
+      // the foreign-key KEY SHARE of a writer that holds the task and queues a
+      // reply, and the two deadlock. The conversation is not locked before the
+      // task: writers that hold the task and then resume the conversation
+      // would invert the order. It is re-read and locked after the task.
+      await lockPublicationScope(
+        tx,
+        { endpointId: current.endpointId, conversationId: null },
+        "no key update",
+      );
       const endpoint = await tx
         .select()
         .from(chatEndpoints)
@@ -26436,28 +26347,27 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             eq(chatEndpoints.assignedAgentId, payload.assignedAgentId),
           ),
         )
-        .for("update")
         .then((rows) => rows[0] ?? null);
+      const conversationId = current.conversationId;
+      const issueId = payload.issueId;
+      const sessionGeneration = payload.sessionGeneration;
+      const conversationQuery = () =>
+        tx
+          .select()
+          .from(chatConversations)
+          .where(
+            and(
+              eq(chatConversations.id, conversationId),
+              eq(chatConversations.companyId, current.companyId),
+              eq(chatConversations.endpointId, current.endpointId),
+              eq(chatConversations.issueId, issueId),
+              eq(chatConversations.externalThreadId, payload.threadId),
+              eq(chatConversations.sessionGeneration, sessionGeneration),
+              inArray(chatConversations.state, ["active", "waiting"]),
+            ),
+          );
       const conversation = endpoint
-        ? await tx
-            .select()
-            .from(chatConversations)
-            .where(
-              and(
-                eq(chatConversations.id, current.conversationId),
-                eq(chatConversations.companyId, current.companyId),
-                eq(chatConversations.endpointId, current.endpointId),
-                eq(chatConversations.issueId, payload.issueId),
-                eq(chatConversations.externalThreadId, payload.threadId),
-                eq(
-                  chatConversations.sessionGeneration,
-                  payload.sessionGeneration,
-                ),
-                inArray(chatConversations.state, ["active", "waiting"]),
-              ),
-            )
-            .for("update")
-            .then((rows) => rows[0] ?? null)
+        ? await conversationQuery().then((rows) => rows[0] ?? null)
         : null;
       const resource =
         endpoint && conversation?.resourceId
@@ -26520,9 +26430,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               .for("update")
               .then((rows) => rows[0] ?? null)
           : null;
+      // FOR SHARE holds the authorizing state until commit: a conversation
+      // close that skips the task and endpoint locks (the direct `completed`
+      // update in `processMessage`) waits for this stop, or this re-read sees
+      // it closed. The lock comes after the task, the order of the
+      // task-then-conversation writers, and does not block foreign-key
+      // KEY SHARE inserts.
+      const lockedConversation = issue
+        ? await conversationQuery()
+            .for("share")
+            .then((rows) => rows[0] ?? null)
+        : null;
       if (
         !endpoint ||
         !conversation ||
+        !lockedConversation ||
         !principal ||
         !authorization?.allowed ||
         !authorization.userId ||
@@ -26853,6 +26775,55 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     return actions.length;
   }
 
+  async function verifySlackRequestUrl(endpoint: EndpointRow, request: Request): Promise<Response | null> {
+    const callback = await inspectSlackCallback(request.clone());
+    if (!callback?.isUrlVerification) return null;
+    const body = await request.clone().text();
+    let notifyAccount = false;
+    // URL verification needs only the signing secret. Do not initialize the
+    // SDK (which calls Slack auth.test), wait for OAuth, or acquire the creation
+    // lease: Slack can deliver this check while app setup still owns that lease.
+    const response = await db.transaction(async tx => {
+      const [current] = await tx.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpoint.id)).for("no key update");
+      if (!current || ["archived", "paused", "revoked"].includes(current.status)) return new Response("ignored", { status: 200 });
+      const [connection] = await tx.select({ status: toolConnections.status, refs: toolConnections.credentialSecretRefs }).from(toolConnections)
+        .where(and(eq(toolConnections.id, current.connectionId), eq(toolConnections.companyId, current.companyId)));
+      if (!connection || connection.status === "archived") return new Response("ignored", { status: 200 });
+      let secret = (await resolveCredentialRefs(current, connection.refs.filter(ref => ref.configPath.replace(/^credentials\./, "") === "signingSecret"), tx)).signingSecret;
+      if (!secret && current.setup.slackSetupMethod === "automatic") {
+        const [registration] = await tx.select().from(chatSlackRegistrations)
+          .where(and(eq(chatSlackRegistrations.endpointId, current.id), eq(chatSlackRegistrations.companyId, current.companyId)));
+        if (registration?.status !== "removed" && registration?.secretIds.signingSecret) {
+          secret = await secretService(tx as unknown as Db).resolveSecretValue(current.companyId, registration.secretIds.signingSecret, "latest", {
+            accessContext: { consumerType: "system", consumerId: `slack-registration:${current.id}`, configPath: "slack_registration.signingSecret", actorType: "system" },
+          });
+        }
+      }
+      if (!secret) return new Response("Slack signing secret is not ready yet", { status: 503 });
+      if (!slackRequestSignatureIsValid(request, body, secret)) return new Response("Invalid signature", { status: 401 });
+      const workspaceId = slackRequestWorkspaceId(body, request.headers.get("content-type") ?? "");
+      if (workspaceId && current.providerAccountId && workspaceId !== current.providerAccountId) return new Response("ignored", { status: 200 });
+      const observedAt = new Date();
+      const setup = current.setup as InternalSetupState;
+      const matchesCurrentUrl = slackCallbackMatchesPublicUrl(callback.url, `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${current.publicId}/slack`);
+      await tx.update(chatEndpoints).set({ setup: {
+        ...setup,
+        ...(matchesCurrentUrl ? { webhookVerifiedAt: setup.webhookVerifiedAt ?? observedAt.toISOString(),
+          slackVerificationSigningFingerprint: createHash("sha256").update(secret).digest("hex") } : {}),
+        slackCallbackSurfaces: { ...setup.slackCallbackSurfaces, events: { url: callback.url, observedAt: observedAt.toISOString() } },
+        ...(matchesCurrentUrl && setup.slackAccount?.status === "linked" && !setup.slackAccount.verificationStatus
+          ? { slackAccount: { ...setup.slackAccount, verificationStatus: "pending" as const } } : {}),
+      } as InternalSetupState, ...(matchesCurrentUrl ? { healthMessage: "Slack Events Request URL verified" } : {}), updatedAt: observedAt }).where(eq(chatEndpoints.id, current.id));
+      if (matchesCurrentUrl && !setup.webhookVerifiedAt) await logActivityInTransaction(tx as unknown as Db, { companyId: current.companyId, actorType: "system", actorId: "slack-webhook",
+        action: "chat_endpoint.webhook_verified", entityType: "tool_connection", entityId: current.connectionId,
+        details: { endpointId: current.id, provider: "slack" } });
+      notifyAccount = matchesCurrentUrl && setup.slackAccount?.status === "linked" && !setup.slackAccount.verificationStatus;
+      return Response.json({ challenge: (JSON.parse(body) as { challenge: string }).challenge });
+    });
+    if (notifyAccount) scheduleMessageProcessing(() => slackRegistration.notifyVerified(endpoint.id));
+    return response;
+  }
+
   async function handleWebhook(
     publicId: string,
     provider: ChatSdkProvider,
@@ -26946,6 +26917,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (endpoint.status === "paused") {
       if (replayingDurableGitHubIngress) return ignoreSupersededIngress();
       return new Response("ignored", { status: 200 });
+    }
+    if (provider === "slack") {
+      const verification = await verifySlackRequestUrl(endpoint, request);
+      if (verification) return verification;
     }
     if (provider === "github" && !replayingDurableGitHubIngress) {
       await options.githubWebhookAuthenticationBarrier?.();
@@ -27346,8 +27321,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       await applyProviderLifecycleEffects(endpoint, effects, runtimeContext);
     }
     if (slackCallbackInspection && response.ok) {
+      const eventBody = await slackCallbackInspection.clone().text();
       const callback = await inspectSlackCallback(slackCallbackInspection);
       if (callback) {
+        let connectionProved = false;
         await db.transaction(async (tx) => {
           const current = await runtimeCallbackEndpoint(
             tx,
@@ -27358,13 +27335,39 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           if (!current) return;
           const observedAt = new Date();
           const currentSetup = current.setup as InternalSetupState;
+          // A real message delivered to the configured URL proves ingress even
+          // when Slack's separate Request URL verification flag remains unset.
+          // Recheck the signature under the current credential/runtime fence;
+          // an SDK acknowledgement alone is not authentication evidence.
+          let signingFingerprint: string | null = null;
+          if (!currentSetup.webhookVerifiedAt && currentSetup.slackSetupMethod === "automatic"
+            && callback.surface === "events" && !callback.isUrlVerification
+            && slackCallbackMatchesPublicUrl(callback.url, `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${current.publicId}/slack`)) {
+            const payload = JSON.parse(eventBody) as { type?: string; team_id?: string; api_app_id?: string; event_id?: string; event?: { type?: string } };
+            const [registration] = await tx.select().from(chatSlackRegistrations)
+              .where(and(eq(chatSlackRegistrations.endpointId, current.id), eq(chatSlackRegistrations.companyId, current.companyId)));
+            const [connection] = await tx.select({ status: toolConnections.status, enabled: toolConnections.enabled }).from(toolConnections)
+              .where(and(eq(toolConnections.id, current.connectionId), eq(toolConnections.companyId, current.companyId)));
+            if (connection?.status === "active" && connection.enabled && registration?.status === "configured"
+              && registration.workspaceId === current.providerAccountId && registration.botUserId === current.botExternalId
+              && payload.type === "event_callback" && typeof payload.event_id === "string" && payload.event_id.length > 0
+              && payload.api_app_id === registration.appId && payload.team_id === current.providerAccountId
+              && ["message", "app_mention"].includes(payload.event?.type ?? "")) {
+              const credentials = await resolveCredentials(current, tx);
+              if (slackRequestSignatureIsValid(request, eventBody, credentials.signingSecret))
+                signingFingerprint = createHash("sha256").update(credentials.signingSecret).digest("hex");
+            }
+          }
+          connectionProved = signingFingerprint !== null;
           await tx
             .update(chatEndpoints)
             .set({
               setup: {
                 ...currentSetup,
-                ...(callback.isUrlVerification
-                  ? { webhookVerifiedAt: observedAt.toISOString() }
+                ...(connectionProved
+                  ? { webhookVerifiedAt: observedAt.toISOString(), slackVerificationSigningFingerprint: signingFingerprint!,
+                    ...(currentSetup.slackAccount?.status === "linked" && !currentSetup.slackAccount.verificationStatus
+                      ? { slackAccount: { ...currentSetup.slackAccount, verificationStatus: "pending" as const } } : {}) }
                   : {}),
                 slackCallbackSurfaces: {
                   ...currentSetup.slackCallbackSurfaces,
@@ -27374,13 +27377,19 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   },
                 },
               } as InternalSetupState,
-              ...(callback.isUrlVerification
-                ? { healthMessage: "Slack Events Request URL verified" }
+              ...(connectionProved
+                ? { healthMessage: "Slack connection confirmed by an authenticated event" }
                 : {}),
               updatedAt: observedAt,
             })
             .where(eq(chatEndpoints.id, endpoint.id));
+          if (connectionProved) await logActivityInTransaction(tx as unknown as Db, {
+            companyId: current.companyId, actorType: "system", actorId: "slack-webhook",
+            action: "chat_endpoint.webhook_verified", entityType: "tool_connection", entityId: current.connectionId,
+            details: { endpointId: current.id, provider: "slack", evidence: "authenticated_event" },
+          });
         });
+        if (connectionProved) scheduleMessageProcessing(() => slackRegistration.notifyVerified(endpoint.id));
       }
     }
     if (githubInspection && response.ok) {
@@ -27780,6 +27789,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         const commentId = String(action.payload.commentId);
         async function cancelWork(message: string) {
           await lease.commit(async (tx) => {
+            const cancelled = and(
+              eq(chatPublications.companyId, action.companyId),
+              eq(chatPublications.commentId, commentId),
+              inArray(chatPublications.state, ["pending", "retry"]),
+            );
+            // A split response has several parts for one comment.
+            await lockPublicationScope(
+              tx,
+              {
+                endpointId: action.endpointId,
+                conversationId: action.conversationId!,
+              },
+              "key share",
+              cancelled,
+            );
             await tx.update(chatActions).set({ status: "cancelled", result: { code: "slack_board_work_not_authorized", message }, updatedAt: new Date() }).where(eq(chatActions.id, action.id));
             await tx.update(chatPublications).set({ state: "cancelled", redactedError: message, nextAttemptAt: null, updatedAt: new Date() }).where(and(
               eq(chatPublications.companyId, action.companyId), eq(chatPublications.endpointId, action.endpointId),
@@ -27851,6 +27875,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           processPendingSlackBoardMessages(limit),
           processPendingGitHubWebhookIngress(limit),
           processPendingProviderEffects(limit),
+          slackRegistration.processPendingVerificationMessages(limit),
           processPendingReceiptReactions(limit),
           processPendingSlackSessionStops(limit),
           processPendingTelegramMaintenance(limit),
@@ -29237,6 +29262,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       }
     }
     const claimed = await db.transaction(async (tx) => {
+      await lockPublicationScope(
+        tx,
+        publication,
+        "key share",
+        eq(chatPublications.id, publication.id),
+      );
       const current = await tx
         .select()
         .from(chatPublications)
@@ -29317,6 +29348,27 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       (credentialLease) =>
         db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
+          const target = await tx
+            .select()
+            .from(chatPublications)
+            .where(
+              and(
+                eq(chatPublications.endpointId, endpointId),
+                eq(chatPublications.id, publicationId),
+              ),
+            )
+            .then((rows) => rows[0] ?? null);
+          if (!target) throw notFound("Publication not found");
+          // Every branch below may write the endpoint or the conversation
+          // (task-control completion, file-transfer projection).
+          await lockPublicationScope(
+            tx,
+            target,
+            "update",
+            action === "mark_delivered"
+              ? publicationCommitLockTargets(target)
+              : eq(chatPublications.id, target.id),
+          );
           const publication = await tx
             .select()
             .from(chatPublications)
@@ -29910,6 +29962,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               );
           }
           if (resolution === "mark_delivered") {
+            await tx
+              .update(chatEndpoints)
+              .set({ lastEventAt: now, updatedAt: now })
+              .where(eq(chatEndpoints.id, endpointId));
             if (payload.completeConversationId) {
               await tx
                 .update(chatConversations)
@@ -29921,10 +29977,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   ),
                 );
             }
-            await tx
-              .update(chatEndpoints)
-              .set({ lastEventAt: now, updatedAt: now })
-              .where(eq(chatEndpoints.id, endpointId));
           }
           // Fold 2c / SUP-9856: in-transaction audit shares the mutation's fate.
           await logActivityInTransaction(tx as unknown as Db, {
@@ -30658,6 +30710,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       }
     }
     const publication = await db.transaction(async (tx) => {
+      // The Teams file scope below locks the endpoint after this conversation.
+      await lockPublicationScope(tx, { endpointId, conversationId }, "update");
       const conversation = await tx
         .select()
         .from(chatConversations)
@@ -30948,6 +31002,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     supplied: typeof chatPublications.$inferSelect,
     fence?: LifecycleRuntimeFence,
   ) {
+    // Every lock below is NOWAIT, so this order cannot wait in a cycle; it
+    // still takes the shared order first so callers re-lock, not invert.
+    await lockPublicationScope(
+      tx,
+      supplied,
+      "update",
+      eq(chatPublications.id, supplied.id),
+      { noWait: true },
+    );
     const [endpoint] = await tx
       .select()
       .from(chatEndpoints)
@@ -32094,6 +32157,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           if (!transferId) {
             const authority = await db.transaction(async (tx) => {
               await credentialLease.assertOwned(tx);
+              // The Teams file scope below locks the endpoint and the
+              // conversation; take them before this publication.
+              await lockPublicationScope(
+                tx,
+                selected,
+                "update",
+                eq(chatPublications.id, selected.id),
+              );
               const [current] = await tx
                 .select()
                 .from(chatPublications)
@@ -32379,6 +32450,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     const recordedAt = new Date();
     return db.transaction(async (tx) => {
       await input.credentialLease.assertOwned(tx);
+      await lockPublicationScope(
+        tx,
+        input.publication,
+        "no key update",
+        eq(chatPublications.id, input.publication.id),
+      );
       const publication = await tx
         .select({ id: chatPublications.id })
         .from(chatPublications)
@@ -32899,7 +32976,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     await db.transaction(async (tx) => {
       // The sender holds a renewable credential lease during draft HTTP. Do
       // not acquire that lease here: a Stop can arrive inside the first RPC.
-      // Both Stop and final-send use the publication→endpoint→draft lock order.
+      // Stop, final-send, and the publication commit all take the endpoint,
+      // conversation, publication, then draft rows in that order.
+      await lockPublicationScope(
+        tx,
+        {
+          endpointId: callback.endpointId,
+          conversationId: binding.conversationId,
+        },
+        "update",
+        eq(chatPublications.id, binding.publicationId),
+      );
       const publication = await tx
         .select()
         .from(chatPublications)
@@ -33077,6 +33164,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     };
     const reserved = await db.transaction(async (tx) => {
       await input.credentialLease.assertOwned(tx);
+      // The action insert takes the endpoint and the conversation (foreign
+      // keys); take them before this publication, in the shared order.
+      await lockPublicationScope(
+        tx,
+        input.publication,
+        "key share",
+        eq(chatPublications.id, input.publication.id),
+      );
       const publication = await tx
         .select()
         .from(chatPublications)
@@ -33137,6 +33232,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     const before = (final: boolean): Promise<boolean> =>
       db.transaction(async (tx) => {
         await input.credentialLease.assertOwned(tx);
+        await lockPublicationScope(
+          tx,
+          {
+            endpointId: input.endpoint.id,
+            conversationId: input.conversation.id,
+          },
+          "update",
+          eq(chatPublications.id, input.publication.id),
+        );
         const publication = await tx
           .select()
           .from(chatPublications)
@@ -33891,6 +33995,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   } | null> {
     return db.transaction(async (tx) => {
       await input.credentialLease.assertOwned(tx);
+      await lockPublicationScope(
+        tx,
+        input.publication,
+        "update",
+        eq(chatPublications.id, input.publication.id),
+      );
       const currentPublication = await tx
         .select({ id: chatPublications.id })
         .from(chatPublications)
@@ -35327,18 +35437,53 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       .then((rows) => rows.length > 0);
   }
 
+  type TaskControlPublication = Pick<
+    typeof chatPublications.$inferSelect,
+    | "companyId"
+    | "conversationId"
+    | "createdAt"
+    | "endpointId"
+    | "id"
+    | "idempotencyKey"
+    | "payload"
+  >;
+
+  /** Later queued publications that a committed /new or /close cancels. */
+  function taskControlSupersededPublications(
+    publication: TaskControlPublication,
+  ) {
+    return and(
+      eq(chatPublications.companyId, publication.companyId),
+      eq(chatPublications.endpointId, publication.endpointId),
+      eq(chatPublications.conversationId, publication.conversationId),
+      or(
+        gt(chatPublications.createdAt, publication.createdAt),
+        and(
+          eq(chatPublications.createdAt, publication.createdAt),
+          gt(
+            publicationTransportOrderKey(chatPublications),
+            publication.payload.transportPart?.orderKey ?? publication.id,
+          ),
+        ),
+      ),
+      inArray(chatPublications.state, ["pending", "retry", "streaming"]),
+      sql`not (${chatPublications.idempotencyKey} like 'explicit:%' or ${chatPublications.idempotencyKey} like 'explicit-board:%')`,
+    );
+  }
+
+  /** The publications that committing `publication` delivered writes. */
+  function publicationCommitLockTargets(publication: TaskControlPublication) {
+    return taskControlCompletesConversation(publication)
+      ? or(
+          eq(chatPublications.id, publication.id),
+          taskControlSupersededPublications(publication),
+        )
+      : eq(chatPublications.id, publication.id);
+  }
+
   async function commitTaskControlCompletion(
     tx: Db,
-    publication: Pick<
-      typeof chatPublications.$inferSelect,
-      | "companyId"
-      | "conversationId"
-      | "createdAt"
-      | "endpointId"
-      | "id"
-      | "idempotencyKey"
-      | "payload"
-    >,
+    publication: TaskControlPublication,
     committedAt: Date,
   ): Promise<void> {
     if (!taskControlCompletesConversation(publication)) return;
@@ -35366,25 +35511,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           "Conversation was completed by a task control before delivery",
         updatedAt: committedAt,
       })
-      .where(
-        and(
-          eq(chatPublications.companyId, publication.companyId),
-          eq(chatPublications.endpointId, publication.endpointId),
-          eq(chatPublications.conversationId, publication.conversationId),
-          or(
-            gt(chatPublications.createdAt, publication.createdAt),
-            and(
-              eq(chatPublications.createdAt, publication.createdAt),
-              gt(
-                publicationTransportOrderKey(chatPublications),
-                publication.payload.transportPart?.orderKey ?? publication.id,
-              ),
-            ),
-          ),
-          inArray(chatPublications.state, ["pending", "retry", "streaming"]),
-          sql`not (${chatPublications.idempotencyKey} like 'explicit:%' or ${chatPublications.idempotencyKey} like 'explicit-board:%')`,
-        ),
-      );
+      .where(taskControlSupersededPublications(publication));
   }
 
   async function finalizePublicationFailure(
@@ -35446,8 +35573,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         ? runtimeContext
         : null;
     let invalidateCurrentRuntime = false;
+    const writesEndpointOrConversation =
+      Boolean(
+        runtimeContext &&
+          (disposition.kind === "endpoint_attention" ||
+            disposition.kind === "resource_unavailable"),
+      ) || Boolean(attachmentFailureRuntimeContext);
     const finalized = await db.transaction(async (tx) => {
       await credentialLease?.assertOwned(tx);
+      if (writesEndpointOrConversation)
+        await lockPublicationScope(
+          tx,
+          publication,
+          "no key update",
+          eq(chatPublications.id, publication.id),
+        );
       const state =
         disposition.kind === "retry" && !terminalRetry
           ? "retry"
@@ -35700,6 +35840,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const parts = splitNativePublicationText(provider, persisted.text);
       if (parts.length === 1) return publication;
       return db.transaction(async (tx) => {
+        // Inserting the parts takes the endpoint and the conversation (foreign
+        // keys); take them before this publication, in the shared order.
+        await lockPublicationScope(
+          tx,
+          publication,
+          "key share",
+          eq(chatPublications.id, publication.id),
+        );
         const current = await tx
           .select()
           .from(chatPublications)
@@ -35783,6 +35931,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         await runPublicationToReplace(publication, persisted),
       );
       return db.transaction(async (tx) => {
+        await lockPublicationScope(
+          tx,
+          publication,
+          "key share",
+          eq(chatPublications.id, publication.id),
+        );
         const current = await tx
           .select()
           .from(chatPublications)
@@ -35879,6 +36033,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         await runPublicationToReplace(publication, persisted),
       );
       return db.transaction(async (tx) => {
+        await lockPublicationScope(
+          tx,
+          publication,
+          "key share",
+          eq(chatPublications.id, publication.id),
+        );
         const current = await tx
           .select()
           .from(chatPublications)
@@ -35958,6 +36118,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (parts.length === 1) return publication;
 
     return db.transaction(async (tx) => {
+      await lockPublicationScope(
+        tx,
+        publication,
+        "key share",
+        eq(chatPublications.id, publication.id),
+      );
       const current = await tx
         .select()
         .from(chatPublications)
@@ -36038,6 +36204,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         ? classified.retryAfterMs
         : Math.min(60_000, 2 ** Math.max(0, attempts) * 1_000);
     const result = await db.transaction(async (tx) => {
+      await lockPublicationScope(
+        tx,
+        publication,
+        "key share",
+        eq(chatPublications.id, publication.id),
+      );
       const [settled] = await tx
         .update(chatPublications)
         .set({
@@ -36114,6 +36286,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     | { action: typeof chatActions.$inferSelect; mode: "defer" | "settled" }
     | null
   > {
+    // The caller may stage the publication's success, which updates the
+    // endpoint and inserts a message link; take the shared lock order first.
+    const scope = await tx
+      .select({
+        endpointId: chatPublications.endpointId,
+        conversationId: chatPublications.conversationId,
+      })
+      .from(chatPublications)
+      .where(eq(chatPublications.id, input.payload.publicationId))
+      .then((rows) => rows[0] ?? null);
+    if (!scope) return null;
+    await lockPublicationScope(
+      tx,
+      scope,
+      "no key update",
+      eq(chatPublications.id, input.payload.publicationId),
+    );
     const publication = await tx
       .select()
       .from(chatPublications)
@@ -37104,8 +37293,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       eq(chatEndpointLeases.token, token),
     );
     const claimed = await db.transaction(async (tx) => {
+      // The lease insert below takes the endpoint (foreign key); take it and
+      // the conversation before this publication, in the shared order.
       // Transfer issuance locks this same publication. Check after acquiring
       // that lock, not through a pre-lock snapshot that could miss a new lane.
+      await lockPublicationScope(
+        tx,
+        publication,
+        "key share",
+        eq(chatPublications.id, publication.id),
+      );
       const current = await tx
         .select({ id: chatPublications.id })
         .from(chatPublications)
@@ -37557,6 +37754,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               if (!authorizationClaim) {
                 await db.transaction(async (tx) => {
                   await credentialLease.assertOwned(tx);
+                  await lockPublicationScope(
+                    tx,
+                    publication,
+                    "key share",
+                    eq(chatPublications.id, publication.id),
+                  );
                   await tx
                     .update(chatPublications)
                     .set({
@@ -37703,6 +37906,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               const receiptRemovalActionIds: string[] = [];
               await db.transaction(async (tx) => {
                 await credentialLease.assertOwned(tx);
+                // Take the endpoint, the conversation, and every publication
+                // this commit writes (including siblings that /new or /close
+                // cancels) in the shared lock order before any of them.
+                await lockPublicationScope(
+                  tx,
+                  publication,
+                  taskControlCompletesConversation(publication)
+                    ? "update"
+                    : "key share",
+                  publicationCommitLockTargets(publication),
+                );
                 const committedAt = new Date();
                 const [completedPublication] = await tx
                   .update(chatPublications)
@@ -37937,55 +38151,59 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     // Paperclip persisted its message id leaves an ambiguous delivery. Never
     // resend it automatically; an operator can explicitly replay after
     // checking the provider conversation.
-    const quarantinedPublications = await db
-      .update(chatPublications)
-      .set({
-        state: "delivery_unknown",
-        nextAttemptAt: null,
-        redactedError:
-          "Provider delivery could not be confirmed after the worker stopped. Check the external conversation before replaying.",
-        updatedAt: now,
-      })
-      .where(
-        and(
-          sql`not exists (select 1 from chat_endpoints e where e.id = ${chatPublications.endpointId} and e.publication_mode = 'explicit')`,
-          eq(chatPublications.state, "streaming"),
-          lte(chatPublications.updatedAt, staleBefore),
-          // Teams owns separate staged I/O intents and a longer attempt lease.
-          // Only that protocol may recover/quarantine its in-flight stages.
-          notExists(
-            db
-              .select({ id: chatTeamsFileTransfers.id })
-              .from(chatTeamsFileTransfers)
-              .where(
-                and(
-                  eq(
-                    chatTeamsFileTransfers.companyId,
-                    chatPublications.companyId,
-                  ),
-                  eq(chatTeamsFileTransfers.publicationId, chatPublications.id),
-                ),
-              ),
+    const stale = and(
+      sql`not exists (select 1 from chat_endpoints e where e.id = ${chatPublications.endpointId} and e.publication_mode = 'explicit')`,
+      eq(chatPublications.state, "streaming"),
+      lte(chatPublications.updatedAt, staleBefore),
+      // Teams owns separate staged I/O intents and a longer attempt lease.
+      // Only that protocol may recover/quarantine its in-flight stages.
+      notExists(
+        db
+          .select({ id: chatTeamsFileTransfers.id })
+          .from(chatTeamsFileTransfers)
+          .where(
+            and(
+              eq(chatTeamsFileTransfers.companyId, chatPublications.companyId),
+              eq(chatTeamsFileTransfers.publicationId, chatPublications.id),
+            ),
           ),
-          notExists(
-            db
-              .select({ id: chatEndpointLeases.id })
-              .from(chatEndpointLeases)
-              .where(
-                and(
-                  eq(chatEndpointLeases.companyId, chatPublications.companyId),
-                  eq(
-                    chatEndpointLeases.endpointId,
-                    chatPublications.endpointId,
-                  ),
-                  sql`${chatEndpointLeases.leaseKey} = 'publication:' || ${chatPublications.id}::text || ':' || ${chatPublications.attempts}::text`,
-                  gt(chatEndpointLeases.expiresAt, now),
-                ),
-              ),
+      ),
+      notExists(
+        db
+          .select({ id: chatEndpointLeases.id })
+          .from(chatEndpointLeases)
+          .where(
+            and(
+              eq(chatEndpointLeases.companyId, chatPublications.companyId),
+              eq(chatEndpointLeases.endpointId, chatPublications.endpointId),
+              sql`${chatEndpointLeases.leaseKey} = 'publication:' || ${chatPublications.id}::text || ':' || ${chatPublications.attempts}::text`,
+              gt(chatEndpointLeases.expiresAt, now),
+            ),
           ),
-        ),
-      )
-      .returning({ id: chatPublications.id });
+      ),
+    )!;
+    // The sweep spans conversations and takes no endpoint or conversation
+    // lock; lock its rows in id order, the order every scoped writer uses.
+    const quarantinedPublications = await db.transaction(async (tx) => {
+      const ids = await lockPublicationScopes(
+        tx,
+        { endpointIds: [], conversationIds: [] },
+        "key share",
+        stale,
+      );
+      if (ids.length === 0) return [];
+      return tx
+        .update(chatPublications)
+        .set({
+          state: "delivery_unknown",
+          nextAttemptAt: null,
+          redactedError:
+            "Provider delivery could not be confirmed after the worker stopped. Check the external conversation before replaying.",
+          updatedAt: now,
+        })
+        .where(and(inArray(chatPublications.id, ids), stale))
+        .returning({ id: chatPublications.id });
+    });
     if (quarantinedPublications.length > 0) {
       await db
         .update(chatActions)
@@ -38342,6 +38560,67 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     return get(endpointId);
   }
 
+  const slackRegistration = slackChatRegistrationService(db, {
+    publicOrigin: getPublicBaseUrl, webhookOrigin: getWebhookPublicBaseUrl, fetch: fetchImpl, renderAvatar: options.renderSlackAvatar,
+    withLock: async (endpointId, work) => {
+      const record = await endpointRecord(endpointId);
+      if (!record) throw notFound("Chat endpoint not found");
+      return withCredentialMutationLease(record.endpoint, work);
+    },
+    runtimeSigningSecret: async endpointId => {
+      const record = await endpointRecord(endpointId);
+      if (!record) throw notFound("Chat endpoint not found");
+      return (await resolveCredentials(record.endpoint)).signingSecret;
+    },
+    runtimeBotToken: async endpointId => {
+      const record = await endpointRecord(endpointId);
+      if (!record) throw notFound("Chat endpoint not found");
+      return (await resolveCredentials(record.endpoint)).botToken;
+    },
+    canWelcome: async (endpointId, account) => {
+      const record = await endpointRecord(endpointId);
+      if (!record || !["verifying", "active"].includes(record.endpoint.status) || !record.endpoint.allowDirectMessages) return false;
+      const [connection] = await db.select({ status: toolConnections.status, enabled: toolConnections.enabled }).from(toolConnections)
+        .where(and(eq(toolConnections.id, record.endpoint.connectionId), eq(toolConnections.companyId, record.endpoint.companyId)));
+      if (!connection || connection.status !== "active" || !connection.enabled) return false;
+      const [link] = await db.select({ id: chatIdentityLinks.id }).from(chatIdentityLinks)
+        .innerJoin(chatExternalPrincipals, and(eq(chatExternalPrincipals.id, chatIdentityLinks.principalId), eq(chatExternalPrincipals.companyId, chatIdentityLinks.companyId)))
+        .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, chatIdentityLinks.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, account.paperclipUserId), eq(companyMemberships.status, "active"), ne(companyMemberships.membershipRole, "viewer")))
+        .where(and(eq(chatIdentityLinks.companyId, record.endpoint.companyId), eq(chatIdentityLinks.endpointId, endpointId), eq(chatIdentityLinks.status, "linked"), eq(chatIdentityLinks.paperclipUserId, account.paperclipUserId), eq(chatExternalPrincipals.externalId, account.externalUserId), eq(chatExternalPrincipals.providerAccountId, record.endpoint.providerAccountId!)));
+      return Boolean(link);
+    },
+    linkInstaller: async (endpointId, user, actor, lease) => {
+      const record = await endpointRecord(endpointId);
+      if (!record || record.endpoint.provider !== "slack" || record.endpoint.providerAccountId !== user.team_id) throw conflict("Slack setup changed");
+      const { principal } = await ensurePrincipal(record.endpoint, {
+        userId: String(user.id), userName: typeof user.name === "string" ? user.name : String(user.id),
+        fullName: typeof user.real_name === "string" ? user.real_name : String(user.id), isBot: false, isMe: false,
+      });
+      await db.transaction(async tx => {
+        await lease.assertOwned(tx);
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`chat-identity:${record.endpoint.companyId}:${principal.id}`}, 0))`);
+        const membership = (await tx.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, record.endpoint.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, actor.userId))).for("update"))[0];
+        if (membership?.status !== "active" || membership.membershipRole === "viewer") throw forbidden("The signed-in Paperclip account cannot use this connection");
+        const links = await tx.select().from(chatIdentityLinks).where(and(eq(chatIdentityLinks.companyId, record.endpoint.companyId), eq(chatIdentityLinks.principalId, principal.id))).for("update");
+        if (links.some(link => link.status === "linked" && link.paperclipUserId !== actor.userId) || links.some(link => link.endpointId === endpointId && link.status === "revoked")) throw conflict("This Slack account has an existing link", { code: "chat_identity_link_conflict" });
+        if (links.some(link => link.endpointId === endpointId && link.status === "linked")) return;
+        await tx.insert(chatIdentityLinks).values({ companyId: record.endpoint.companyId, endpointId, principalId: principal.id,
+          paperclipUserId: actor.userId, status: "linked", confirmedAt: new Date() })
+          .onConflictDoUpdate({ target: [chatIdentityLinks.endpointId, chatIdentityLinks.principalId], set: {
+            paperclipUserId: actor.userId, status: "linked", confirmationTokenHash: null, expiresAt: null, confirmedAt: new Date(), revokedAt: null, updatedAt: new Date(),
+          } });
+        await lease.assertOwned(tx);
+      });
+    },
+    configure: async (endpointId, credentials, actor, lease) => {
+      const record = await endpointRecord(endpointId);
+      if (!record) throw notFound("Chat endpoint not found");
+      return configureWithCredentialLease(endpointId, {
+        action: record.endpoint.botExternalId ? "reconnect" : "configure", credentials,
+      }, lease, actor.userId);
+    },
+  });
+
   const githubRegistration = githubChatRegistrationService(db, {
     publicOrigin: () => getPublicBaseUrl(), webhookOrigin: () => getWebhookPublicBaseUrl(), fetch: fetchImpl,
     storeApp: async (endpointId, userId, app) => { await storeGitHubApp(endpointId, userId, { appId: app.appId, privateKey: app.privateKey, webhookSecret: app.webhookSecret }); },
@@ -38466,6 +38745,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
 
   return {
+    slackRegistration,
     saveGitHubSetupProgress: async (endpointId: string, stage: NonNullable<ChatEndpointSetupState["github"]>["stage"]) => {
       const record = await endpointRecord(endpointId);
       if (!record || record.endpoint.provider !== "github") throw notFound("GitHub bot not found");
@@ -38551,6 +38831,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       // Stop every provider runtime before releasing leader rows. This gives a
       // standby an immediate takeover path without overlapping Gateway sockets.
       await runtime.shutdown();
+      await slackRegistration.close();
       await Promise.all(
         ownedDiscordGateways.map((ownership) =>
           releaseDiscordGatewayLeaseRow(ownership),

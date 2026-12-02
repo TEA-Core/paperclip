@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  costEvents,
   activityLog,
   agentRuntimeState,
   agentWakeupRequests,
@@ -92,6 +93,7 @@ describeEmbeddedPostgres("heartbeat issue rewake throttle", () => {
         await db.delete(issues);
         await db.delete(heartbeatRunEvents);
         await db.delete(activityLog);
+        await db.delete(costEvents);
         await db.delete(heartbeatRuns);
         await db.delete(agentWakeupRequests);
         await db.delete(agentRuntimeState);
@@ -884,6 +886,125 @@ describeEmbeddedPostgres("heartbeat issue rewake throttle", () => {
       expect(wake?.reason).toBe("issue_execution_promoted");
       expect(["queued", "claimed", "processing"]).toContain(wake?.status);
       expect(await runsForWakeup(companyId, wakeId)).toHaveLength(1);
+    });
+
+    // A card whose execution workspace fails validation fails every run that
+    // lands on it. Promoting the next deferred wake on that failure re-dispatches
+    // onto the same workspace; on a closed card it also reopens the card.
+    describe("after a workspace validation failure", () => {
+      async function seedReviewerAgent(companyId: string) {
+        const reviewerId = randomUUID();
+        await db.insert(agents).values({
+          id: reviewerId,
+          companyId,
+          name: "CodeReviewer",
+          role: "engineer",
+          status: "active",
+          adapterType: "codex_local",
+          adapterConfig: {},
+          runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+          permissions: {},
+        });
+        return reviewerId;
+      }
+
+      async function seedValidationFailedRun(input: {
+        companyId: string;
+        agentId: string;
+        issueId: string;
+        finishedSecondsAgo: number;
+      }) {
+        const runId = await seedTerminalRun({ ...input, status: "failed" });
+        await db
+          .update(heartbeatRuns)
+          .set({
+            errorCode: "workspace_validation_failed",
+            error: "Persisted git worktree is not reusable (worktree HEAD is on \"card-branch\" instead of \"fm/pr-branch\")",
+          })
+          .where(eq(heartbeatRuns.id, runId));
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        return run;
+      }
+
+      async function seedBoardCommentWake(companyId: string, agentId: string, issueId: string) {
+        const [comment] = await db
+          .insert(issueComments)
+          .values({ companyId, issueId, authorUserId: "board-user", body: "Follow-up on this card" })
+          .returning();
+        return seedDeferredWake({
+          companyId,
+          agentId,
+          issueId,
+          requestedByActorType: "user",
+          wakeContext: { issueId, wakeReason: "issue_commented", wakeCommentIds: [comment.id] },
+        });
+      }
+
+      async function issueStatus(issueId: string) {
+        const [row] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+        return row?.status ?? null;
+      }
+
+      it.each(["done", "cancelled"] as const)(
+        "does not re-wake a %s card: the deferred wake is skipped with a reason and the card stays closed",
+        async (closedStatus) => {
+          const { companyId, agentId, issueId } = await seedCompanyAgentIssue();
+          await db.update(issues).set({ status: closedStatus }).where(eq(issues.id, issueId));
+          const reviewerId = await seedReviewerAgent(companyId);
+          const endingRun = await seedValidationFailedRun({
+            companyId,
+            agentId: reviewerId,
+            issueId,
+            finishedSecondsAgo: 0,
+          });
+          const wakeId = await seedBoardCommentWake(companyId, agentId, issueId);
+
+          await heartbeat.releaseIssueExecutionAndPromote(endingRun);
+
+          expect(await fetchWakeRow(wakeId)).toMatchObject({
+            status: "skipped",
+            reason: "issue_closed_workspace_validation_failed",
+          });
+          expect(await runsForWakeup(companyId, wakeId)).toEqual([]);
+          expect(await issueStatus(issueId)).toBe(closedStatus);
+        },
+      );
+
+      it("stops re-waking an open card once its consecutive pre-adapter setup failures reach the bound", async () => {
+        const { companyId, agentId, issueId } = await seedCompanyAgentIssue();
+        const reviewerId = await seedReviewerAgent(companyId);
+        await seedValidationFailedRun({ companyId, agentId: reviewerId, issueId, finishedSecondsAgo: 60 });
+        await seedValidationFailedRun({ companyId, agentId: reviewerId, issueId, finishedSecondsAgo: 30 });
+        const endingRun = await seedValidationFailedRun({
+          companyId,
+          agentId: reviewerId,
+          issueId,
+          finishedSecondsAgo: 0,
+        });
+        const wakeId = await seedBoardCommentWake(companyId, agentId, issueId);
+
+        await heartbeat.releaseIssueExecutionAndPromote(endingRun);
+
+        expect((await fetchWakeRow(wakeId))?.status).toBe("deferred_issue_execution");
+        expect(await runsForWakeup(companyId, wakeId)).toEqual([]);
+      });
+
+      it("still promotes on an open card below the bound", async () => {
+        const { companyId, agentId, issueId } = await seedCompanyAgentIssue();
+        const reviewerId = await seedReviewerAgent(companyId);
+        const endingRun = await seedValidationFailedRun({
+          companyId,
+          agentId: reviewerId,
+          issueId,
+          finishedSecondsAgo: 0,
+        });
+        const wakeId = await seedBoardCommentWake(companyId, agentId, issueId);
+
+        await heartbeat.releaseIssueExecutionAndPromote(endingRun);
+
+        expect((await fetchWakeRow(wakeId))?.status).not.toBe("deferred_issue_execution");
+        expect(await runsForWakeup(companyId, wakeId)).toHaveLength(1);
+      });
     });
   });
 });

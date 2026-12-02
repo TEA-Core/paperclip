@@ -201,6 +201,13 @@ test("a failure reading the reviews cannot fail the build", () => {
   });
 });
 
+test("a land/fold- head is a fold head and gets the same advisory note", () => {
+  withFixture({ headRef: "land/fold-s3c-2026-11-28", reviews: [] }, ({ code, out, err }) => {
+    assert.equal(code, 0, `${out}${err}`);
+    assert.match(`${out}${err}`, /NOT countersigned \(advisory\)/);
+  });
+});
+
 test("a non-fold head still keeps the unmodified waiver", () => {
   withFixture({ headRef: "docs/sync", reviews: [] }, ({ code, out, err }) => {
     assert.equal(code, 0, `${out}${err}`);

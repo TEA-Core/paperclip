@@ -1,5 +1,5 @@
 import { Router } from "express";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 import {
   issues as issueRows,
   type Db,
@@ -8,6 +8,7 @@ import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { conflict } from "../errors.js";
 import { recoveryCarrierParkService } from "../services/recovery-carrier-park.js";
+import { EXTERNAL_PULL_RECOVERY_EXEMPTION_CLEARED_ACTION } from "../services/recovery/external-pull-exemption.js";
 import {
   createIssueTreeHoldSchema,
   isUuidLike,
@@ -18,6 +19,7 @@ import {
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import {
+  accessService,
   heartbeatService,
   issueService,
   issueTreeControlService,
@@ -58,12 +60,69 @@ export function issueTreeControlRoutes(
   const heartbeat = heartbeatService(db, {
     pluginWorkerManager: options.pluginWorkerManager,
   });
+  const access = accessService(db);
+
+  async function assertIssueReadAllowed(req: Request, res: Response, issue: {
+    id: string;
+    companyId: string;
+    projectId?: string | null;
+    parentId?: string | null;
+    assigneeAgentId?: string | null;
+    assigneeUserId?: string | null;
+    status?: string;
+  }) {
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "issue:read",
+      resource: {
+        type: "issue",
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId ?? null,
+        parentIssueId: issue.parentId ?? null,
+        assigneeAgentId: issue.assigneeAgentId ?? null,
+        assigneeUserId: issue.assigneeUserId ?? null,
+        status: issue.status ?? "backlog",
+      },
+    });
+    if (decision.allowed) return true;
+    res.status(404).json({ error: "Root issue not found" });
+    return false;
+  }
 
   async function resolveRootIssue(req: Request) {
     const rootIssueId = req.params.id as string;
     const root = await issuesSvc.getById(rootIssueId);
     return root;
   }
+
+  // Fork (two-fleet routing): a board override that clears the external-pull
+  // recovery exemption for one card. The recovery sweeps then surface that
+  // card to the board; they still never re-home it onto another agent. The
+  // activity row is the durable record the sweeps read.
+  router.post("/issues/:id/recovery/external-pull-exemption/clear", async (req, res) => {
+    assertBoard(req);
+    const issue = await getAccessibleResource(req, res, resolveRootIssue(req), "Issue not found");
+    if (!issue) return;
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: actor.actorType,
+      boardApiKeyId: actor.boardApiKeyId,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: EXTERNAL_PULL_RECOVERY_EXEMPTION_CLEARED_ACTION,
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        identifier: issue.identifier,
+        assigneeAgentId: issue.assigneeAgentId,
+      },
+    });
+    res.status(201).json({ issueId: issue.id, exemptionCleared: true });
+  });
 
   router.get("/issues/:id/recovery-carrier-park/candidate", async (req, res) => {
     assertBoard(req);
@@ -93,6 +152,7 @@ export function issueTreeControlRoutes(
     assertBoard(req);
     const root = await getAccessibleResource(req, res, resolveRootIssue(req), "Root issue not found");
     if (!root) return;
+    if (!(await assertIssueReadAllowed(req, res, root))) return;
 
     const preview = await treeControlSvc.preview(root.companyId, root.id, req.body);
     const actor = getActorInfo(req);
@@ -121,6 +181,7 @@ export function issueTreeControlRoutes(
     assertBoard(req);
     const root = await getAccessibleResource(req, res, resolveRootIssue(req), "Root issue not found");
     if (!root) return;
+    if (!(await assertIssueReadAllowed(req, res, root))) return;
 
     const actor = getActorInfo(req);
     const actorInput = {
@@ -369,6 +430,7 @@ export function issueTreeControlRoutes(
     const issueId = req.params.id as string;
     const issue = await getAccessibleResource(req, res, issuesSvc.getById(issueId), "Issue not found");
     if (!issue) return;
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const activePauseHold = await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
     res.json({ activePauseHold });
   });
@@ -377,6 +439,7 @@ export function issueTreeControlRoutes(
     assertBoard(req);
     const root = await getAccessibleResource(req, res, resolveRootIssue(req), "Root issue not found");
     if (!root) return;
+    if (!(await assertIssueReadAllowed(req, res, root))) return;
     const statusParam = typeof req.query.status === "string" ? req.query.status : null;
     const modeParam = typeof req.query.mode === "string" ? req.query.mode : null;
     const includeMembers = req.query.includeMembers === "true";
@@ -395,6 +458,7 @@ export function issueTreeControlRoutes(
     assertBoard(req);
     const root = await getAccessibleResource(req, res, resolveRootIssue(req), "Root issue not found");
     if (!root) return;
+    if (!(await assertIssueReadAllowed(req, res, root))) return;
 
     const holdId = req.params.holdId as string;
     if (!isUuidLike(holdId)) {
@@ -422,6 +486,7 @@ export function issueTreeControlRoutes(
         "Root issue not found",
       );
       if (!root) return;
+      if (!(await assertIssueReadAllowed(req, res, root))) return;
 
       const holdId = req.params.holdId as string;
       if (!isUuidLike(holdId)) {

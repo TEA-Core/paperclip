@@ -1242,6 +1242,74 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
     expect(stageOnlyResult.zeroBlockerHealed).toBe(1);
   });
 
+  // fork-specific: self-owned unblockDescriptor park (firstmate_external facade).
+  it("skips a zero-blocker heal for a self-owned descriptor park", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await db
+      .update(issues)
+      .set({ unblockDescriptor: { owner: { agentId }, action: "Resume once the external reply lands" } })
+      .where(eq(issues.id, blockedIssueId));
+
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }));
+    const result = await recoveryServiceWithMocks({ enqueueWakeup }).reconcileResolvedDependencyWakeBackstop({
+      companyId,
+    });
+
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect(result.zeroBlockerObserved).toBe(1);
+    expect(result.livePathSkipped).toBe(1);
+    expect(result.zeroBlockerHealed).toBe(0);
+    expect(result.issueIds).toEqual([]);
+  });
+
+  it("still heals a zero-blocker park whose descriptor is owned by a different agent", async () => {
+    const { companyId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await db
+      .update(issues)
+      .set({ unblockDescriptor: { owner: { agentId: randomUUID() }, action: "Peer agent must act" } })
+      .where(eq(issues.id, blockedIssueId));
+
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }));
+    const result = await recoveryServiceWithMocks({ enqueueWakeup }).reconcileResolvedDependencyWakeBackstop({
+      companyId,
+    });
+
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(result.zeroBlockerHealed).toBe(1);
+  });
+
+  it("still heals a zero-blocker park that has no descriptor", async () => {
+    const { companyId } = await seedZeroBlockerBackstopFixture();
+
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }));
+    const result = await recoveryServiceWithMocks({ enqueueWakeup }).reconcileResolvedDependencyWakeBackstop({
+      companyId,
+    });
+
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(result.zeroBlockerHealed).toBe(1);
+  });
+
+  it("still wakes a self-owned descriptor card whose real blocker resolved", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedResolvedDependencyBackstopFixture({
+      workspaceState: "none",
+    });
+    await db
+      .update(issues)
+      .set({ unblockDescriptor: { owner: { agentId }, action: "Resume once the dependency lands" } })
+      .where(eq(issues.id, blockedIssueId));
+
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }));
+    const result = await recoveryServiceWithMocks({ enqueueWakeup }).reconcileResolvedDependencyWakeBackstop({
+      companyId,
+    });
+
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(result.healed).toBe(1);
+    expect(result.zeroBlockerHealed).toBe(0);
+    expect(result.issueIds).toEqual([blockedIssueId]);
+  });
+
   it("skips re-arm cap escalation while a future monitor owns the next execution check", async () => {
     const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
     const now = new Date();

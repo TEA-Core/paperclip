@@ -1,4 +1,5 @@
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
+import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -63,6 +64,7 @@ import {
   resolveLegacyPaperclipDesiredSkillNames,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  createOpenCodeJsonlParser,
   describeIncompleteOpenCodeStream,
   isOpenCodeTerminalBillingError,
   isOpenCodeTransientStatementError,
@@ -70,6 +72,7 @@ import {
   parseOpenCodeJsonl,
 } from "./parse.js";
 import {
+  addOpenCodeRunUsage,
   reconcileOpenCodeRunUsage,
   type OpenCodeRunUsageReconciliation,
 } from "./session-usage.js";
@@ -354,7 +357,7 @@ function parseModelProvider(model: string | null): string | null {
 }
 
 function resolveOpenCodeBiller(env: Record<string, string>, provider: string | null): string {
-  return inferOpenAiCompatibleBiller(env, null) ?? provider ?? "unknown";
+  return provider === "openai" ? inferOpenAiCompatibleBiller(env, "openai") ?? "unknown" : provider ?? "unknown";
 }
 
 const REMOTE_OPENCODE_MODELS_PROBE_DEFAULT_TIMEOUT_SEC = 20;
@@ -865,7 +868,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const envConfig = parseObject(config.env);
   const env: Record<string, string> = {
-    ...buildPaperclipEnv(agent),
+    ...buildPaperclipEnv(agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
   };
   env.PAPERCLIP_RUN_ID = runId;
@@ -1524,13 +1527,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       let terminalBillingErrorDetected: string | null = null;
+      const consumeAccounting = createOpenCodeJsonlParser();
+      let hasAccounting = false;
+      const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage ?? (async () => {}), stdout => {
+        hasAccounting = true;
+        const parsed = consumeAccounting(stdout);
+        const provider = parseModelProvider(model || null);
+        return { usage: parsed.usageReported ? parsed.usage : undefined, costUsd: parsed.costUsd,
+          costStatus: parsed.usageComplete || parsed.costUsd != null ? undefined : "unpriced",
+          usageBasis: "per_run", provider, biller: resolveOpenCodeBiller(runtimeEnv, provider), billingType: "unknown", model, complete: false };
+      });
       // Assigned just below; the log interceptor closes over it so the guard
       // learns which opencode session this run writes to as soon as the first
       // JSONL line lands, which is what lets it tell its own growth from a
       // sibling run's on the same per-agent database (SUP-11280).
       let databaseGuard: OpenCodeDatabaseGrowthGuard | null = null;
       const earlyAbortOnLog: typeof onLog = async (stream, chunk) => {
-        await onLog(stream, chunk);
+        await accountingLog(stream, chunk);
         if (stream === "stdout" && databaseGuard) {
           databaseGuard.noteSessionId(readOpenCodeSessionIdFromChunk(chunk));
         }
@@ -1612,24 +1625,39 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               runLogTail: paperclipBridge?.runLogTail,
               settleRunDisposition: paperclipBridge?.settleRunDisposition,
             });
+        // Parse any unterminated final record before deciding whether its usage
+        // is complete. A clean exit alone cannot turn absent counters into zero.
+        await accountingLog.flush();
+        const retainedAccounting = consumeAccounting("");
+        await accountingLog.flush({ complete: proc.exitCode === 0 && !proc.timedOut && !proc.signal
+          && (retainedAccounting.usageComplete || retainedAccounting.costUsd != null) });
+        // Display output is capped by the process transport. Keep accounting
+        // from the full stream, including when no checkpoint callback is installed.
         const parsed = parseOpenCodeJsonl(proc.stdout);
+        if (hasAccounting) {
+          const retained = consumeAccounting("");
+          parsed.usage = retained.usage;
+          parsed.usageReported = retained.usageReported;
+          parsed.usageComplete = retained.usageComplete;
+          parsed.missingUsage = retained.missingUsage;
+          parsed.missingCost = retained.missingCost;
+          parsed.costUsd = retained.costUsd;
+        }
         return {
           proc,
           rawStderr: proc.stderr,
           parsed,
-          // Only the serve transport carries the durable session usage records;
-          // the CLI paths keep the legacy step-sum reporting (no usageBasis).
+          // Only the serve transport carries the durable usage records; the
+          // CLI paths keep the step-sum reporting.
           usageReconciliation: useServeTransport
             ? reconcileOpenCodeRunUsage({
                 sessionUsage: parsed.sessionUsage,
                 sessionUsageComplete: parsed.sessionUsageComplete,
                 sessionUsageFinal: parsed.sessionUsageFinal,
                 resumedSession: Boolean(resumeSessionId),
-                // Validated step sums with cache writes counted as input; the
-                // legacy parsed.usage stays the V1 CLI contract.
-                stepUsage: parsed.stepUsage,
-                stepCostUsd: parsed.stepCostUsd,
-                stepUsageIssues: parsed.stepUsageIssues,
+                // This run's own usage records; parsed.usage stays the CLI
+                // paths' step sums.
+                runUsage: parsed.runUsage,
               })
             : null,
         };
@@ -1669,7 +1697,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         rawStderr: string;
         parsed: ReturnType<typeof parseOpenCodeJsonl>;
         // Serve-transport runs reconcile per-run usage from the session's
-        // cumulative records; null keeps the legacy step-sum reporting.
+        // records; null keeps the legacy step-sum reporting.
         usageReconciliation: OpenCodeRunUsageReconciliation | null;
       },
       clearSessionOnMissingSession = false,
@@ -1680,9 +1708,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     ): Promise<AdapterExecutionResult> => {
       // Reconciled usage wins when the serve transport produced it: it is
       // scoped to this run (session totals for a run that started the session,
-      // its own validated step sums for a resumed one) and is
+      // its own usage records for a resumed one) and is
       // reported with `usageBasis: "per_run"` so the server passes it through.
-      // Otherwise the step sums stand, exactly as before (no usageBasis).
+      // Otherwise the step sums stand.
       const reconciled = attempt.usageReconciliation;
       const usage = reconciled
         ? {
@@ -1690,12 +1718,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             outputTokens: reconciled.usage.outputTokens,
             cachedInputTokens: reconciled.usage.cachedInputTokens,
           }
-        : {
-            inputTokens: attempt.parsed.usage.inputTokens,
-            outputTokens: attempt.parsed.usage.outputTokens,
-            cachedInputTokens: attempt.parsed.usage.cachedInputTokens,
-          };
+        : attempt.parsed.usageReported ? attempt.parsed.usage : undefined;
       const costUsd = reconciled ? reconciled.costUsd : attempt.parsed.costUsd;
+      const costStatus = attempt.parsed.usageComplete || costUsd != null ? undefined : "unpriced" as const;
       // Record how the usage was derived and whether a final record backs it,
       // so an incomplete or refused reading is visible on the run.
       const usageResultFields = reconciled
@@ -1717,8 +1742,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           timedOut: false,
           finishReason: attempt.parsed.finalStepReason,
           errorMessage: `Terminal provider billing/usage error: ${terminalBillingError}`,
+          usageComplete: false,
           usage,
-          ...(reconciled ? { usageBasis: "per_run" as const } : {}),
+          usageBasis: "per_run",
           sessionId: attempt.parsed.sessionId ?? runtimeSessionId ?? runtime.sessionId ?? null,
           sessionParams: null,
           sessionDisplayId: attempt.parsed.sessionId ?? runtimeSessionId ?? runtime.sessionId ?? null,
@@ -1727,6 +1753,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           model: billingModelId,
           billingType: "unknown",
           costUsd,
+          costStatus,
           resultJson: {
             stdout: attempt.proc.stdout,
             stderr: attempt.proc.stderr,
@@ -1780,12 +1807,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               : {}),
           },
           finishReason: attempt.parsed.finalStepReason,
+          usageComplete: false,
           usage,
-          ...(reconciled ? { usageBasis: "per_run" as const } : {}),
+          usageBasis: "per_run",
           sessionId: resolvedSessionId,
           sessionParams: resolvedSessionParams,
           sessionDisplayId: resolvedSessionId,
+          provider: parseModelProvider(model || null),
+          biller: resolveOpenCodeBiller(runtimeEnv, parseModelProvider(model || null)),
+          model,
+          billingType: "unknown",
           costUsd,
+          costStatus,
           clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),
         };
         await emitAdapterFailureLog(result);
@@ -1837,13 +1870,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         signal: attempt.proc.signal,
         timedOut: false,
         finishReason: attempt.parsed.finalStepReason,
+        usageComplete: attempt.proc.exitCode === 0 && !attempt.proc.signal
+          && (attempt.parsed.usageComplete || costUsd != null),
+        usageBasis: "per_run",
         errorMessage:
           errorMessageOverride ??
           ((synthesizedExitCode ?? 0) === 0 ? null : stripAnsi(fallbackErrorMessage)),
         errorCode: errorCode ?? classifiedErrorCode ?? attempt.proc.errorCode ?? null,
         errorMeta: Object.keys(errorMeta).length > 0 ? errorMeta : undefined,
         usage,
-        ...(reconciled ? { usageBasis: "per_run" as const } : {}),
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
@@ -1852,6 +1887,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         model: modelId,
         billingType: "unknown",
         costUsd,
+        costStatus,
         resultJson: {
           stdout: attempt.proc.stdout,
           stderr: attempt.proc.stderr,
@@ -1884,6 +1920,43 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         "opencode_db_growth_limit",
         describeOpenCodeDatabaseGrowthTrip(databaseGuardTrip),
       );
+    };
+
+    // A transient retry replaces an attempt that may already have spent model
+    // calls. Each attempt is charged only its own calls, so carrying the
+    // earlier attempts' usage into the attempt that reports the run bills
+    // every call exactly once. The step sums combine as one parse of both
+    // attempts' streams would: a refused step leaves the usage incomplete and
+    // a missing cost leaves it unpriced (null); an attempt without steps adds
+    // nothing. Everything else is the later attempt's.
+    type OpenCodeAttempt = Awaited<ReturnType<typeof runAttempt>>;
+    const withEarlierAttemptUsage = (earlier: OpenCodeAttempt, later: OpenCodeAttempt): OpenCodeAttempt => {
+      const usageReported = earlier.parsed.usageReported || later.parsed.usageReported;
+      const missingUsage = earlier.parsed.missingUsage || later.parsed.missingUsage;
+      const missingCost = earlier.parsed.missingCost || later.parsed.missingCost;
+      const reportedCost = earlier.parsed.costUsd === null && later.parsed.costUsd === null
+        ? null
+        : (earlier.parsed.costUsd ?? 0) + (later.parsed.costUsd ?? 0);
+      return {
+        ...later,
+        parsed: {
+          ...later.parsed,
+          usage: {
+            inputTokens: earlier.parsed.usage.inputTokens + later.parsed.usage.inputTokens,
+            cachedInputTokens: earlier.parsed.usage.cachedInputTokens + later.parsed.usage.cachedInputTokens,
+            outputTokens: earlier.parsed.usage.outputTokens + later.parsed.usage.outputTokens,
+          },
+          usageReported,
+          usageComplete: usageReported && !missingUsage,
+          missingUsage,
+          missingCost,
+          costUsd: missingCost ? null : reportedCost,
+        },
+        usageReconciliation:
+          earlier.usageReconciliation && later.usageReconciliation
+            ? addOpenCodeRunUsage(earlier.usageReconciliation, later.usageReconciliation)
+            : later.usageReconciliation,
+      };
     };
 
     try {
@@ -1921,7 +1994,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             "stdout",
             `[paperclip] transient opencode statement error, retry ${attemptIndex + 1}/2 after ${delay}ms: ${firstNonEmptyLine(attempt.rawStderr)}\n`,
           );
-          const retry = await runAttempt(sessionId);
+          const retry = withEarlierAttemptUsage(attempt, await runAttempt(sessionId));
           const retryGuardResult = await databaseGuardResult(retry);
           if (retryGuardResult) return retryGuardResult;
           const retryFailed =

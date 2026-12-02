@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { IssueExecutionStage } from "@paperclipai/shared";
 import { and, eq, ilike, inArray, sql, type SQL } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   authUsers,
   companyMemberships,
@@ -3903,6 +3904,11 @@ const finalDeliveryLiveSchema = z.object({
  * the same verification. Every other resolution path (approval publication, merge arming, reconciliation) stays
  * open-PR-only.
  *
+ * SUP-24825: a merged carrier whose PR URL names a repository other than the
+ * card's project repository is a citation, not this card's delivery (ADR-091
+ * D5), so the original no-pr verdict stands and that PR gets no live check.
+ * The comparison uses the PR's URL repository, never its head repository.
+ *
  * SUP-25478: when the mention fallback finds no merged carrier, a card whose
  * pull_request work products are all MERGED and whose primary passes the live
  * board landing proof returns the no-pr refusal tagged
@@ -3927,6 +3933,11 @@ export async function preflightFinalDelivery(
   if (resolved.reason.startsWith("no-pr:")) {
     const carrier = await resolveSingleMergedMentionCarrier(db, companyId, issueId);
     if (carrier.kind === "resolved") {
+      const { repo } = await resolveDeliveryIdentity(db, companyId, issueId);
+      if (repo && (repo.owner.toLowerCase() !== carrier.pr.owner.toLowerCase() ||
+          repo.repo.toLowerCase() !== carrier.pr.repo.toLowerCase())) {
+        return resolved;
+      }
       const verified = await verifyLiveFinalDeliveryHead(db, companyId, issueId, carrier);
       if (verified.kind === "unresolvable" && verified.reason === NOT_DELIVERED_LIVE_REASON) {
         return mergedFirstOverNotDelivered(db, companyId, issueId, resolved, verified, carrier.pr);
@@ -4095,14 +4106,14 @@ async function resolveMergedBeforeVerdictLanding(
       ...refusal,
       landingProofRefusal: {
         code: "merged_first_reviewed_head_unrecorded",
-        reason: "the control plane recorded no reviewed head with its approval time (executionState.approvalStatus.approvedHeadSha and approvedAt) for this card",
+        reason: `the linked pull request ${primaryPr.owner}/${primaryPr.repo}#${primaryPr.pullRequestNumber} is MERGED, but the control plane recorded no reviewed head with its approval time (executionState.approvalStatus.approvedHeadSha and approvedAt) for this card`,
       },
       remedy:
         "every linked pull_request work product is MERGED, but the control plane recorded no reviewed head for this " +
         "card: executionState.approvalStatus.approvedHeadSha or its approvedAt is missing. It is written only when a " +
         "review stage is approved over a live, certified PR head; work-product metadata.headSha is agent-writable and " +
-        "is not used. This path cannot admit the verdict; close the card with an accepted doneTransitionOverride " +
-        "(disposition merged-elsewhere) instead. Do not open a replacement PR.",
+        "is not used. This path cannot admit the verdict; have a board user close the card with an accepted " +
+        "doneTransitionOverride (disposition merged-elsewhere) instead. Do not open a replacement PR.",
     };
   }
   const reviewedHeadSha = reviewed.sha;
@@ -4622,7 +4633,7 @@ async function certifyNoPrDeliveryBranchHead(
   if (identity.binding) return null;
   if (identity.branch === null || identity.repo === null) return null;
   if (!identity.branchIsOwn) return null;
-  const headSha = await fetchBranchHeadShaAcrossCandidates(
+  const read = await readBranchHeadAcrossCandidates(
     db,
     companyId,
     identity.repo.owner,
@@ -4633,7 +4644,7 @@ async function certifyNoPrDeliveryBranchHead(
     owner: identity.repo.owner,
     repo: identity.repo.repo,
     branch: identity.branch,
-    headSha,
+    headSha: read.ok ? read.headSha : null,
     certifiedAt: new Date().toISOString(),
     source: "no-pr-branch",
   };
@@ -4641,27 +4652,219 @@ async function certifyNoPrDeliveryBranchHead(
 
 /**
  * SUP-15016: resolve a delivery-branch ref's live head SHA across a list of token
- * candidates (401/403 advances to the next candidate), or null when none could
- * fetch it. Fail-open-to-null, matching the ambiguous-class convention: an
- * unreadable ref is anchored to null (the reconciler fails closed on it) rather
- * than dropped.
+ * candidates (401/403 advances to the next candidate). When none could fetch
+ * it, the status of the last attempt (0: no candidate). The no-pr anchor is
+ * fail-open-to-null, matching the ambiguous-class convention: an unreadable
+ * ref is anchored to null (the reconciler fails closed on it) rather than
+ * dropped.
  */
-async function fetchBranchHeadShaAcrossCandidates(
+async function readBranchHeadAcrossCandidates(
   db: Db,
   companyId: string,
   owner: string,
   repo: string,
   branch: string,
-): Promise<string | null> {
+): Promise<{ ok: true; headSha: string } | { ok: false; status: number }> {
   const candidates = await resolveGitHubTokenCandidatesForRepo(db, companyId, owner, repo);
-  if (candidates.length === 0) return null;
   for (let i = 0; i < candidates.length; i++) {
     const result = await fetchBranchHeadSha(candidates[i]!.token, owner, repo, branch);
-    if (result.ok) return result.headSha;
+    if (result.ok) return result;
     if ((result.status === 401 || result.status === 403) && i < candidates.length - 1) continue;
-    return null;
+    return { ok: false, status: result.status };
   }
-  return null;
+  return { ok: false, status: 0 };
+}
+
+/** SUP-24233: the card's recorded delivery branch on its github.com project repository. */
+export type CardDeliveryBranch = { owner: string; repo: string; branch: string };
+/** SUP-24233: the proven delivered head: the live full head of the card's recorded delivery branch. */
+export type CardDeliveryHead = CardDeliveryBranch & { ok: true; headSha: string };
+
+/**
+ * SUP-24233: the delivery branch the card records: its execution workspace
+ * branch on its github.com project repository. Reads only the database. Null
+ * when the card records none (it never branched, or workspace cleanup cleared
+ * the issue's execution-workspace pointer).
+ */
+export async function readCardDeliveryBranch(
+  db: Db,
+  issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+): Promise<CardDeliveryBranch | null> {
+  const ctx = await resolveIssueRepoContext(db, issue);
+  const repo = ctx?.branch && ctx.repoUrl ? parseRepoUrl(ctx.repoUrl) : null;
+  return ctx?.branch && repo && repo.hostname.toLowerCase() === "github.com"
+    ? { owner: repo.owner, repo: repo.repo, branch: ctx.branch }
+    : null;
+}
+
+/**
+ * SUP-24233: whether the card records a delivery of any kind: a recorded
+ * delivery branch, a recorded delivery identity (`executionState.delivery`,
+ * present even when the workspace pointer is gone), a `pull_request` work
+ * product, or a delivery receipt. Reads only the database. A card that records
+ * none (a doc, plan or record_only review ladder) has no delivered head to
+ * prove. The recorded identity only classifies the card; it never proves a
+ * head.
+ */
+export async function cardRecordsDelivery(
+  db: Db,
+  issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+): Promise<boolean> {
+  const [row] = await db
+    .select({ executionState: issues.executionState })
+    .from(issues)
+    .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)))
+    .limit(1);
+  const recordedIdentity = (row?.executionState as Record<string, unknown> | null | undefined)?.delivery;
+  if (recordedIdentity !== undefined && recordedIdentity !== null) return true;
+  if (await readCardDeliveryBranch(db, issue)) return true;
+  const [product] = await db
+    .select({ id: issueWorkProducts.id })
+    .from(issueWorkProducts)
+    .where(and(
+      eq(issueWorkProducts.companyId, issue.companyId),
+      eq(issueWorkProducts.issueId, issue.id),
+      eq(issueWorkProducts.type, "pull_request"),
+    ))
+    .limit(1);
+  if (product) return true;
+  const [receipt] = await db
+    .select({ id: issueDeliveryReceipts.id })
+    .from(issueDeliveryReceipts)
+    .where(and(
+      eq(issueDeliveryReceipts.companyId, issue.companyId),
+      eq(issueDeliveryReceipts.sourceIssueId, issue.id),
+    ))
+    .limit(1);
+  return Boolean(receipt);
+}
+
+/**
+ * SUP-24233 (captain decision, option B): the delivered head a `done` closes,
+ * proven from what the card records: the live full head of its recorded
+ * delivery branch, read across the resolvable token candidates. Nothing else
+ * proves it; no pull request or other GitHub record stands in for the branch.
+ * A card that records no branch, or a branch whose head cannot be read (a
+ * deleted branch, a refused credential, a server error), has no proven head,
+ * and the caller refuses the close.
+ */
+export async function readCardDeliveryHead(
+  db: Db,
+  issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+): Promise<CardDeliveryHead | { ok: false; reason: "no_recorded_delivery_branch" | "delivery_head_unreadable" }> {
+  const read = await readRecordedBranchHead(db, issue);
+  if (!read.branch) return { ok: false, reason: "no_recorded_delivery_branch" };
+  return read.headSha ? { ok: true, headSha: read.headSha, ...read.branch } : { ok: false, reason: "delivery_head_unreadable" };
+}
+
+async function readRecordedBranchHead(
+  db: Db,
+  issue: { companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+): Promise<{ branch: CardDeliveryBranch | null; headSha: string | null; branchMissing: boolean }> {
+  const branch = await readCardDeliveryBranch(db, issue);
+  if (!branch) return { branch: null, headSha: null, branchMissing: false };
+  const read = await readBranchHeadAcrossCandidates(db, issue.companyId, branch.owner, branch.repo, branch.branch)
+    .catch(() => ({ ok: false as const, status: 0 }));
+  return { branch, headSha: read.ok ? readFullSha(read.headSha) : null, branchMissing: !read.ok && read.status === 404 };
+}
+
+/** SUP-24233 (captain decision, option C): the head the card's merged delivery records in the database. */
+export type CardRecordedMergeHead = { ok: true; source: "recorded_merge"; headSha: string };
+/** The head a `done` on recorded approvals closes: the live recorded-branch head, else the recorded merge head. */
+export type CardClosingHead = CardDeliveryHead | CardRecordedMergeHead;
+export type CardClosingHeadRefusalReason =
+  | "no_recorded_delivery_branch"
+  | "delivery_head_unreadable"
+  | "recorded_merge_heads_conflict";
+
+/**
+ * SUP-24233 (captain decision, option C): the full heads the card's merged
+ * delivery records, read only from the database (no GitHub read). A merge
+ * record is a `pull_request` work product of the card whose merge the
+ * pr-delivery merge sweep recorded (status `merged` and an
+ * `issue.work_product_updated` activity row of the `pr-delivery` system actor
+ * with status `merged`) and that no other actor wrote or edited. Its own
+ * metadata head is the head the pull request was opened or posted at, not the
+ * head it merged at, so it proves nothing; only the head of each consumed
+ * delivery receipt of the card (a board-authorized row whose approval status
+ * was published on exactly that head) for that merged pull request counts. A
+ * `ready` or `claimed` receipt records an open-time head and counts for
+ * nothing.
+ */
+async function readCardRecordedMergeHeads(db: Db, issue: { id: string; companyId: string }): Promise<string[]> {
+  const products = await db
+    .select({ id: issueWorkProducts.id, metadata: issueWorkProducts.metadata })
+    .from(issueWorkProducts)
+    .where(and(
+      eq(issueWorkProducts.companyId, issue.companyId),
+      eq(issueWorkProducts.issueId, issue.id),
+      eq(issueWorkProducts.type, "pull_request"),
+      eq(issueWorkProducts.status, "merged"),
+    ));
+  if (products.length === 0) return [];
+  const writes = await db
+    .select({ actorType: activityLog.actorType, actorId: activityLog.actorId, details: activityLog.details })
+    .from(activityLog)
+    .where(and(
+      eq(activityLog.companyId, issue.companyId),
+      eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, issue.id),
+      inArray(activityLog.action, ["issue.work_product_created", "issue.work_product_updated"]),
+    ));
+  const receipts = await db
+    .select({
+      owner: issueDeliveryReceipts.owner,
+      repo: issueDeliveryReceipts.repo,
+      pullRequestNumber: issueDeliveryReceipts.pullRequestNumber,
+      headSha: issueDeliveryReceipts.headSha,
+    })
+    .from(issueDeliveryReceipts)
+    .where(and(
+      eq(issueDeliveryReceipts.companyId, issue.companyId),
+      eq(issueDeliveryReceipts.sourceIssueId, issue.id),
+      eq(issueDeliveryReceipts.state, "consumed"),
+    ));
+  const heads = new Set<string>();
+  for (const product of products) {
+    const own = writes.filter((write) => write.details?.workProductId === product.id);
+    if (
+      !own.every((write) => write.actorType === "system" && write.actorId === "pr-delivery") ||
+      !own.some((write) => write.details?.status === "merged")
+    ) continue;
+    const metadata = (product.metadata ?? {}) as Record<string, unknown>;
+    const repository = typeof metadata.repository === "string" ? metadata.repository.toLowerCase() : null;
+    for (const receipt of receipts) {
+      const receiptHead = readFullSha(receipt.headSha);
+      if (
+        receiptHead &&
+        repository === `${receipt.owner}/${receipt.repo}`.toLowerCase() &&
+        metadata.prNumber === receipt.pullRequestNumber
+      ) heads.add(receiptHead);
+    }
+  }
+  return [...heads];
+}
+
+/**
+ * SUP-24233 (captain decision, option C): the delivered head a `done` on
+ * recorded approvals closes. The live full head of the card's recorded
+ * delivery branch when it can be read. When the card records no delivery
+ * branch, or GitHub answers 404 for it (deleted after the merge), the one head
+ * the card's merged delivery records (`readCardRecordedMergeHeads`). Any other
+ * read failure, no recorded merge head, or two different recorded heads proves
+ * no head, and the caller refuses the close.
+ */
+export async function readCardClosingHead(
+  db: Db,
+  issue: { id: string; companyId: string; projectId: string | null; projectWorkspaceId: string | null; executionWorkspaceId: string | null },
+): Promise<CardClosingHead | { ok: false; reason: CardClosingHeadRefusalReason }> {
+  const read = await readRecordedBranchHead(db, issue);
+  if (read.branch && read.headSha) return { ok: true, headSha: read.headSha, ...read.branch };
+  if (read.branch && !read.branchMissing) return { ok: false, reason: "delivery_head_unreadable" };
+  const heads = await readCardRecordedMergeHeads(db, issue);
+  if (heads.length === 1) return { ok: true, source: "recorded_merge", headSha: heads[0]! };
+  if (heads.length > 1) return { ok: false, reason: "recorded_merge_heads_conflict" };
+  return { ok: false, reason: read.branch ? "delivery_head_unreadable" : "no_recorded_delivery_branch" };
 }
 
 /**

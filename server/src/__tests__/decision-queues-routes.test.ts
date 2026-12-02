@@ -426,10 +426,14 @@ describeEmbeddedPostgres("decision queue routes", () => {
     // Live breach: the week containing 2026-07-06 (a Monday) carries 3 recovery
     // actions against 10 heartbeat runs (30% > 2% threshold). The report window
     // (current week + 7 prior weeks) is anchored at `now`, not at the fixture
-    // date, so seed it dynamically relative to the most recent completed week:
-    // 21 days ago is always inside the trailing 8-week window and in a week
-    // that has fully elapsed.
-    const breachDate = new Date(Date.now() - 21 * 24 * 60 * 60 * 1000);
+    // date, so seed it dynamically: Wednesday noon UTC of the week three weeks
+    // before the current one is always inside the trailing 8-week window, in a
+    // week that has fully elapsed, and far from a week boundary, so the seeded
+    // runs and actions never straddle two weeks.
+    const currentWeekStart = new Date();
+    currentWeekStart.setUTCHours(0, 0, 0, 0);
+    currentWeekStart.setUTCDate(currentWeekStart.getUTCDate() - ((currentWeekStart.getUTCDay() + 6) % 7));
+    const breachDate = new Date(currentWeekStart.getTime() - 21 * 24 * 60 * 60 * 1000 + 2.5 * 24 * 60 * 60 * 1000);
     const breachRuns = await Promise.all(
       Array.from({ length: 10 }, async (_, index) =>
         db.insert(heartbeatRuns).values({
