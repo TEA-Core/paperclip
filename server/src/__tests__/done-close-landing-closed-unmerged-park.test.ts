@@ -293,6 +293,20 @@ describeEmbeddedPostgres("SUP-26042 closed-unmerged park races (real database)",
     expect(await actions(issue.id, "issue.done_close_landing_confirmed")).toHaveLength(0);
   });
 
+  it("discovery rediscovers an escalation park past the lookback window", async () => {
+    const issue = await seedDoneCard();
+    await db.update(activityLog).set({ createdAt: new Date(Date.now() - 30 * DAY_MS) });
+    await db.update(issues)
+      .set({
+        status: "blocked",
+        unblockDescriptor: { owner: "board", action: `Manually merge ${PR_KEY} [done-close landing escalation]` },
+      })
+      .where(eq(issues.id, issue.id));
+    mockResolve.mockResolvedValue(snapshot("open"));
+
+    expect((await sweep()).candidates).toBe(1);
+  });
+
   it("a rediscovered park the board changed after discovery is not cleared by the stale sweep", async () => {
     const issue = await seedDoneCard();
     mockResolve.mockResolvedValue(snapshot("closed"));

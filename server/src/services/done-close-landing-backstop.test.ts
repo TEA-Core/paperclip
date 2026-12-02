@@ -4893,4 +4893,77 @@ describe("SUP-26042: a closed-unmerged carrier with no merged sibling parks the 
   });
 });
 
+describe("SUP-26042: escalation parks stay in the sweep and retry their notification", () => {
+  const escalated = linkedPr({ number: 900, id: "eo-900", displayName: "paperclipai/paperclip#900" });
+  const draft = linkedPr({ draft: true, headRefName: "SUP-13326-branch" });
+  const resolveEscalatedAndDraft = () => mockResolver(async (input: unknown) =>
+    (input as { object: { externalId: string } }).object.externalId.endsWith("pull/900")
+      ? openSnapshot
+      : draftOpenSnapshot);
+  const parkAction = (call: unknown[]) =>
+    (call[1] as { unblockDescriptor: { action: string } }).unblockDescriptor.action;
+  const escalatedRows = () => mockLogActivity.mock.calls.filter(
+    (call) => (call[1] as { action: string }).action === "issue.done_close_landing_escalated",
+  );
 
+  it("writes the own draft's park over an escalation from the same sweep", async () => {
+    const { service } = makeService({
+      candidates: [candidateRow()], existingLandingRows: [], companyMergeArmingEnabled: false, ...ownDraftContext,
+    });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([escalated, draft]);
+    resolveEscalatedAndDraft();
+
+    const result = await service.sweep();
+
+    expect(result).toMatchObject({ escalated: 1, draftStranded: 1 });
+    expect(mockUpdate).toHaveBeenCalledTimes(2);
+    expect(parkAction(mockUpdate.mock.calls[0]!)).toContain("paperclipai/paperclip#900");
+    expect(parkAction(mockUpdate.mock.calls[0]!)).toContain("[done-close landing escalation]");
+    expect(parkAction(mockUpdate.mock.calls[1]!)).toContain("Run gh pr ready 3158");
+  });
+
+  it("negative control: an escalation after the own draft's park leaves that park in place", async () => {
+    const { service } = makeService({
+      candidates: [candidateRow()], existingLandingRows: [], companyMergeArmingEnabled: false, ...ownDraftContext,
+    });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([draft, escalated]);
+    resolveEscalatedAndDraft();
+
+    const result = await service.sweep();
+
+    expect(result).toMatchObject({ escalated: 1, draftStranded: 1 });
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    expect(parkAction(mockUpdate.mock.calls[0]!)).toContain("Run gh pr ready 3158");
+  });
+
+  it.each(["comment", "wake"])("retries an escalation from its park when the %s throws", async (failing) => {
+    const wakeup = vi.fn().mockResolvedValue({ id: "wake" });
+    const state: DbState = { candidates: [candidateRow()], existingLandingRows: [], companyMergeArmingEnabled: false };
+    const { service } = makeService(state, { wakeup });
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    mockResolver(async () => openSnapshot);
+    (failing === "comment" ? mockAddComment : wakeup).mockRejectedValueOnce(new Error("notify failed"));
+
+    await service.sweep();
+    expect(escalatedRows()).toHaveLength(0);
+
+    const parked = candidateRow({ status: "blocked", createdAt: "2026-08-01T00:00:00Z" });
+    Object.assign(parked.issue, {
+      unblockDescriptor: (mockUpdate.mock.calls[0]![1] as { unblockDescriptor: unknown }).unblockDescriptor,
+    });
+    state.candidates = [parked];
+    const result = await service.sweep();
+
+    expect(result).toMatchObject({ candidates: 1, escalated: 1 });
+    expect(escalatedRows()).toHaveLength(1);
+    expect(wakeup).toHaveBeenCalledTimes(failing === "comment" ? 1 : 2);
+  });
+
+  it("negative control: a blocked card with an unmarked board action is not rediscovered", () => {
+    const unrelated = candidateRow({ status: "blocked" });
+    Object.assign(unrelated.issue, {
+      unblockDescriptor: { owner: "board", action: "Manually merge or re-enqueue PR paperclipai/paperclip#3158" },
+    });
+    expect(selectLandingCandidates([unrelated], new Date("2026-08-12T00:00:00Z"), new Date("2026-08-18T00:00:00Z"))).toHaveLength(0);
+  });
+});
