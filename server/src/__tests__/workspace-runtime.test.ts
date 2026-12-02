@@ -11179,7 +11179,12 @@ describeEmbeddedPostgres("workspace runtime service control persistence", () => 
       workspaceModes: ["isolated_workspace", "isolated_workspace"],
     });
     const cleanupRuntimeHome = await createRuntimeHome();
-    const basePort = await findFreePort();
+    // Ephemeral-range theft guard (see the slow-readiness test below): a stolen
+    // probe port shifts the fixed-port allocation and breaks the exact
+    // first-port assertion under load.
+    const baseReservation = await reserveContiguousPorts(1);
+    await closeNetServer(baseReservation.servers[0]!);
+    const basePort = baseReservation.basePort;
     const config = fixedPortRuntimeConfig(basePort);
     const startedWorkspaceIds: string[] = [];
 
@@ -11249,7 +11254,14 @@ describeEmbeddedPostgres("workspace runtime service control persistence", () => 
     const fixture = await createRuntimeFixture();
     const cleanupRuntimeHome = await createRuntimeHome();
     const workspace = fixture.workspaces[0]!;
-    const basePort = await findFreePort();
+    // Reserve the fixed base port out of the ephemeral range and hold it until
+    // just before the start. findFreePort() draws from the ephemeral range,
+    // where an outbound connection can steal the port between the probe and the
+    // child's bind; the start then lands on basePort + 1 and fails the
+    // exact-port assertions (seen once in 10 loaded full-file runs).
+    const baseReservation = await reserveContiguousPorts(1);
+    await closeNetServer(baseReservation.servers[0]!);
+    const basePort = baseReservation.basePort;
     const spawnedMarkerPath = path.join(workspace.cwd, "slow-readiness-spawned.marker");
     const releaseMarkerPath = path.join(workspace.cwd, "slow-readiness-release.marker");
     const serverScript = [
@@ -11386,7 +11398,12 @@ describeEmbeddedPostgres("workspace runtime service control persistence", () => 
     const fixture = await createRuntimeFixture();
     const cleanupRuntimeHome = await createRuntimeHome();
     const workspace = fixture.workspaces[0]!;
-    const basePort = await findFreePort();
+    // Same ephemeral-range theft guard as the slow-readiness test: the blocker
+    // must still own the base port when the first child binds. A stolen probe
+    // port makes the blocker's listen fail and the ready marker never appears.
+    const baseReservation = await reserveContiguousPorts(1);
+    await closeNetServer(baseReservation.servers[0]!);
+    const basePort = baseReservation.basePort;
     const markerPath = path.join(workspace.cwd, "bind-race.marker");
     const blockerPidPath = path.join(workspace.cwd, "bind-race.pid");
     const blockerReadyPath = path.join(workspace.cwd, "bind-race.ready");
@@ -11608,8 +11625,11 @@ describeEmbeddedPostgres("workspace runtime service control persistence", () => 
     const fixture = await createRuntimeFixture({ workspaceModes: ["shared_workspace"] });
     const cleanupRuntimeHome = await createRuntimeHome();
     const workspace = fixture.workspaces[0]!;
-    const occupiedPort = await findFreePort();
-    const occupant = await listenOnPort(occupiedPort);
+    // Reserve the occupant port out of the ephemeral range: a stolen probe port
+    // makes the occupant's own listen fail before the start under test runs.
+    const occupantReservation = await reserveContiguousPorts(1);
+    const occupiedPort = occupantReservation.basePort;
+    const occupant = occupantReservation.servers[0]!;
     const config = fixedPortRuntimeConfig(occupiedPort);
 
     try {
