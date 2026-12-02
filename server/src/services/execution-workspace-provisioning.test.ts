@@ -22,7 +22,11 @@ import {
 } from "../__tests__/helpers/embedded-postgres.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { issueService } from "./issues.js";
-import { provisionIssueExecutionWorkspace } from "./execution-workspace-provisioning.js";
+import {
+  provisionIssueExecutionWorkspace,
+  type ProvisionIssueExecutionWorkspaceResult,
+} from "./execution-workspace-provisioning.js";
+import { narrowToDelivered } from "./merge-arming.js";
 import type { Environment, ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 import type {
@@ -437,6 +441,13 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
     expect(issueRows[0]!.executionWorkspaceId).toBe(result.persistedExecutionWorkspace!.id);
   });
 
+  interface PriorExecutionWorkspaceRow {
+    owner: "self" | "unrelated";
+    branchName: string;
+    repoUrl?: string;
+    status?: string;
+  }
+
   async function provisionWithRecordedDeliveryBranch(
     recordedBranchFor: (issueIdentifier: string, ancestorIdentifier: string) => string,
     opts: {
@@ -445,6 +456,16 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       reuseOwnBranchlessRow?: boolean;
       reuseAncestorBranchlessRow?: boolean;
       issueStatus?: string;
+      /** Omit executionState.delivery: the branch is recorded only on workspace rows. */
+      withoutRecordedDelivery?: boolean;
+      /** Repo URL the project workspace resolves to (the fresh row's repo_url). */
+      repoUrl?: string;
+      projectDefaultRef?: string;
+      /**
+       * Earlier execution-workspace rows, newest first. `self` rows are owned by
+       * the card under test; `unrelated` rows by another card in the same company.
+       */
+      priorRows?: PriorExecutionWorkspaceRow[];
     } = {},
   ) {
     const companyId = randomUUID();
@@ -502,6 +523,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       name: "Primary",
       cwd: tempRoot,
       isPrimary: true,
+      ...(opts.projectDefaultRef ? { defaultRef: opts.projectDefaultRef } : {}),
       createdAt: now,
       updatedAt: now,
     });
@@ -654,17 +676,58 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       executionWorkspaceSettings: {
         mode: "isolated_workspace",
       },
-      executionState: {
-        delivery: {
-          repo: { owner: "TEA-Core", repo: "paperclip" },
-          branch: RECORDED_BRANCH,
-          headSha: "approved00000000000000000000000000000000001",
-        },
-      },
+      ...(opts.withoutRecordedDelivery
+        ? {}
+        : {
+            executionState: {
+              delivery: {
+                repo: { owner: "TEA-Core", repo: "paperclip" },
+                branch: RECORDED_BRANCH,
+                headSha: "approved00000000000000000000000000000000001",
+              },
+            },
+          }),
       startedAt: now,
       createdAt: now,
       updatedAt: now,
     });
+
+    const unrelatedIssueId = randomUUID();
+    if (opts.priorRows?.some((row) => row.owner === "unrelated")) {
+      await db.insert(issues).values({
+        id: unrelatedIssueId,
+        companyId,
+        projectId,
+        projectWorkspaceId,
+        title: "Unrelated card",
+        status: "in_review",
+        priority: "medium",
+        issueNumber: 3,
+        identifier: `${issuePrefix}-3`,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    for (const [index, row] of (opts.priorRows ?? []).entries()) {
+      const createdAt = new Date(now.getTime() - (index + 1) * 60_000);
+      await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId,
+        projectWorkspaceId,
+        sourceIssueId: row.owner === "self" ? issueId : unrelatedIssueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        name: row.branchName,
+        status: row.status ?? "active",
+        cwd: tempRoot,
+        repoUrl: row.repoUrl ?? opts.repoUrl ?? null,
+        baseRef: "main",
+        branchName: row.branchName,
+        providerType: "local_fs",
+        createdAt,
+        updatedAt: createdAt,
+      });
+    }
 
     const localEnvironment: Environment = {
       id: "local-env",
@@ -748,7 +811,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
           source: "project_primary",
           projectId,
           workspaceId: projectWorkspaceId,
-          repoUrl: null,
+          repoUrl: opts.repoUrl ?? null,
           repoRef: null,
         }),
       resolveSessionConfig: async (_input) => ({
@@ -771,7 +834,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       },
     });
 
-    return { result, recordedBranch: RECORDED_BRANCH, carrierWorkspaceId, issueId };
+    return { result, recordedBranch: RECORDED_BRANCH, carrierWorkspaceId, issueId, companyId };
   }
 
   it("carries the recorded delivery branch onto a fresh project_primary workspace", async () => {
@@ -944,6 +1007,116 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       .from(executionWorkspaces)
       .where(eq(executionWorkspaces.sourceIssueId, issueId));
     expect(childWorkspaceRows.every((row) => row.branchName !== recordedBranch)).toBe(true);
+  });
+
+  describe("SUP-26032: carry the delivery branch recorded on the card's own earlier row", () => {
+    const AGENT_TOOLS_REPO_URL = "https://github.com/TEA-Core/paperclip-agent-tools";
+    const DELIVERY_BRANCH = "fm/registry-grokbot-qae";
+
+    function provisionAfterPriorRows(
+      priorRows: PriorExecutionWorkspaceRow[],
+      opts: { issueStatus?: string; projectDefaultRef?: string } = {},
+    ) {
+      return provisionWithRecordedDeliveryBranch(() => "unused", {
+        ...opts,
+        withoutRecordedDelivery: true,
+        repoUrl: AGENT_TOOLS_REPO_URL,
+        priorRows,
+      });
+    }
+
+    function pr727(headRefName: string) {
+      return {
+        number: 727,
+        owner: "TEA-Core",
+        repo: "paperclip-agent-tools",
+        headRefName,
+        displayName: "TEA-Core/paperclip-agent-tools#727",
+      };
+    }
+
+    async function persistedBranch(result: ProvisionIssueExecutionWorkspaceResult) {
+      expect(result.kind).toBe("provisioned");
+      if (result.kind !== "provisioned") throw new Error("not provisioned");
+      const [row] = await db
+        .select({ branchName: executionWorkspaces.branchName })
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, result.persistedExecutionWorkspace!.id));
+      return row!.branchName;
+    }
+
+    it("carries the branch from the card's newest own row onto the fresh row, so final-approve narrowing resolves the PR", async () => {
+      const { result, issueId, companyId } = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH },
+        { owner: "self", branchName: "fm/older-attempt" },
+      ]);
+
+      expect(await persistedBranch(result)).toBe(DELIVERY_BRANCH);
+
+      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
+      expect(narrowed.outcome).toBe("narrowed");
+    });
+
+    it("still refuses delivery_identity_unresolved when no own row recorded a branch", async () => {
+      const { result, issueId, companyId } = await provisionAfterPriorRows([]);
+
+      expect(await persistedBranch(result)).toBeNull();
+      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
+      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
+    });
+
+    it("does not carry a branch recorded on another card's row", async () => {
+      const { result, issueId, companyId } = await provisionAfterPriorRows([
+        { owner: "unrelated", branchName: DELIVERY_BRANCH },
+      ]);
+
+      expect(await persistedBranch(result)).toBeNull();
+      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
+      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
+    });
+
+    it("does not carry a branch the card recorded for a different repository", async () => {
+      const { result } = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH, repoUrl: "https://github.com/TEA-Core/paperclip" },
+      ]);
+
+      expect(await persistedBranch(result)).toBeNull();
+    });
+
+    it.each([
+      ["a fold-sync branch", "fold-sync/2026.11", undefined],
+      ["the project's default branch", "develop", "develop"],
+    ])("does not carry %s from the card's own row", async (_label, branchName, projectDefaultRef) => {
+      const { result } = await provisionAfterPriorRows([{ owner: "self", branchName }], { projectDefaultRef });
+
+      expect(await persistedBranch(result)).toBeNull();
+    });
+
+    it("does not carry from an archived own row", async () => {
+      const { result } = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH, status: "archived" },
+      ]);
+
+      expect(await persistedBranch(result)).toBeNull();
+    });
+
+    it("does not carry once the card left in_review", async () => {
+      const { result } = await provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }], {
+        issueStatus: "in_progress",
+      });
+
+      expect(await persistedBranch(result)).toBeNull();
+    });
+
+    it("keeps refusing a PR whose head is not the carried branch", async () => {
+      const { result, issueId, companyId } = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH },
+      ]);
+
+      expect(await persistedBranch(result)).toBe(DELIVERY_BRANCH);
+      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727("fm/someone-else")]);
+      expect(narrowed).toMatchObject({ outcome: "not-delivered", deliveryBranch: DELIVERY_BRANCH });
+    });
   });
 
   it("returns a deferred result when the workspace is occupied by another run", async () => {

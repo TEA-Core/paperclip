@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, executionWorkspaces, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
 import type {
   Environment,
   ExecutionWorkspace,
@@ -49,6 +49,7 @@ import {
 } from "./execution-workspaces.js";
 import {
   inheritedExecutionWorkspaceBranchDeclined,
+  isProtectedDeliveryBranch,
   issueExecutionWorkspaceModeForPersistedWorkspace,
   resolveEffectiveWorkspaceStrategyType,
   type ParsedExecutionWorkspaceMode,
@@ -275,6 +276,60 @@ async function resolveIssueIdentifierAndDepth(
     typeof row.identifier === "string" && row.identifier.trim().length > 0 ? row.identifier : null;
   const depth = Number(row.depth ?? 0);
   return { identifier, depth: Number.isFinite(depth) ? depth : 0 };
+}
+
+/**
+ * SUP-26032: the delivery branch on this card's most recent own, non-archived
+ * execution-workspace row for the same repository, or null. Only the newest
+ * such row is read: a protected or git-invalid branch there refuses the carry
+ * instead of falling back to an older row.
+ */
+async function resolvePriorOwnRowDeliveryBranch(
+  db: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    projectId: string | null;
+    repoUrl: string | null;
+    baseRef: string | null;
+    workspaceMode: string;
+    excludeExecutionWorkspaceId: string | null;
+  },
+): Promise<string | null> {
+  if (!input.repoUrl) return null;
+  const [prior] = await db
+    .select({ branchName: executionWorkspaces.branchName, baseRef: executionWorkspaces.baseRef })
+    .from(executionWorkspaces)
+    .where(
+      and(
+        eq(executionWorkspaces.companyId, input.companyId),
+        eq(executionWorkspaces.sourceIssueId, input.issueId),
+        eq(executionWorkspaces.repoUrl, input.repoUrl),
+        isNotNull(executionWorkspaces.branchName),
+        ne(executionWorkspaces.status, "archived"),
+        ...(input.excludeExecutionWorkspaceId ? [ne(executionWorkspaces.id, input.excludeExecutionWorkspaceId)] : []),
+      ),
+    )
+    .orderBy(desc(executionWorkspaces.createdAt))
+    .limit(1);
+  const branch = prior?.branchName ?? null;
+  if (!branch || !isValidGitBranchName(branch)) return null;
+  const projectRefs = input.projectId
+    ? await db
+        .select({ defaultRef: projectWorkspaces.defaultRef, repoRef: projectWorkspaces.repoRef })
+        .from(projectWorkspaces)
+        .where(and(eq(projectWorkspaces.companyId, input.companyId), eq(projectWorkspaces.projectId, input.projectId)))
+    : [];
+  if (
+    isProtectedDeliveryBranch({
+      branch,
+      defaultRefs: [prior!.baseRef, input.baseRef, ...projectRefs.flatMap((ref) => [ref.defaultRef, ref.repoRef])],
+      workspaceMode: input.workspaceMode,
+    })
+  ) {
+    return null;
+  }
+  return branch;
 }
 
 export interface ProvisionIssueExecutionWorkspaceOptions {
@@ -944,10 +999,47 @@ export async function provisionIssueExecutionWorkspace(
     reusableExistingExecutionWorkspace.sourceIssueId != null &&
     reusableExistingExecutionWorkspace.sourceIssueId !== "" &&
     reusableExistingExecutionWorkspace.sourceIssueId !== issueId;
-  const branchNameForInitialPersistence =
+  const freshExecutionWorkspaceMode =
+    input.effectiveExecutionWorkspaceMode === "isolated_workspace"
+      ? "isolated_workspace"
+      : input.effectiveExecutionWorkspaceMode === "operator_branch"
+        ? "operator_branch"
+        : input.effectiveExecutionWorkspaceMode === "agent_default"
+          ? "adapter_managed"
+          : "shared_workspace";
+  const restoringExistingRow =
+    resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace && reusableExistingExecutionWorkspace != null;
+  const realizedOrRecordedBranch =
     pendingForwardBranchReconcile?.recordedBranchName ??
     executionWorkspace.branchName ??
     (restoringOntoForeignRow ? null : recordedDeliveryBranch);
+  // SUP-26032: a card whose delivery branch is recorded only on one of its OWN
+  // earlier execution-workspace rows (a board PATCH of branch_name, or a branch
+  // realized for this card) lost it on every wake that minted a fresh
+  // branchless row, and final review refused delivery_identity_unresolved.
+  // Carry the most recent such branch forward under the same bound as the
+  // recorded-identity carry (in_review only, never onto a foreign row), and
+  // only from a row this card owns (same company, source_issue_id = this card,
+  // not archived) for the same repository. The approval-time resolver already
+  // accepted that row's branch as this card's own delivery branch while the
+  // card was bound to it, so the carry restores that verdict and widens
+  // nothing; a protected branch is refused exactly as the branch PATCH refuses it.
+  const priorOwnRowDeliveryBranch =
+    realizedOrRecordedBranch === null &&
+    !restoringOntoForeignRow &&
+    issueId &&
+    recordedDeliveryRow?.status === "in_review"
+      ? await resolvePriorOwnRowDeliveryBranch(db, {
+          companyId: agent.companyId,
+          issueId,
+          projectId: resolvedProjectId,
+          repoUrl: readNonEmptyString(executionWorkspace.repoUrl),
+          baseRef: executionWorkspace.repoRef,
+          workspaceMode: restoringExistingRow ? reusableExistingExecutionWorkspace!.mode : freshExecutionWorkspaceMode,
+          excludeExecutionWorkspaceId: restoringExistingRow ? reusableExistingExecutionWorkspace!.id : null,
+        })
+      : null;
+  const branchNameForInitialPersistence = realizedOrRecordedBranch ?? priorOwnRowDeliveryBranch;
   try {
     persistedExecutionWorkspace =
       resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace && reusableExistingExecutionWorkspace
@@ -972,14 +1064,7 @@ export async function provisionIssueExecutionWorkspace(
               projectId: resolvedProjectId,
               projectWorkspaceId: resolvedProjectWorkspaceId,
               sourceIssueId: issueRef?.id ?? null,
-              mode:
-                input.effectiveExecutionWorkspaceMode === "isolated_workspace"
-                  ? "isolated_workspace"
-                  : input.effectiveExecutionWorkspaceMode === "operator_branch"
-                    ? "operator_branch"
-                    : input.effectiveExecutionWorkspaceMode === "agent_default"
-                      ? "adapter_managed"
-                      : "shared_workspace",
+              mode: freshExecutionWorkspaceMode,
               strategyType:
                 executionWorkspace.strategy === "git_worktree" ? "git_worktree" : "project_primary",
               name: branchNameForInitialPersistence ?? issueRef?.identifier ?? `workspace-${agent.id.slice(0, 8)}`,

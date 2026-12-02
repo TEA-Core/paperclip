@@ -280,6 +280,19 @@ on a restored row another issue owns (for example an ancestor-owned
 branch is never read back as a legitimate carrier branch. Fresh rows and rows
 the card owns are carried normally.
 
+A card's delivery branch can also be recorded only on one of its own earlier
+workspace rows (for example by a board `PATCH` of the row's `branchName`). While
+the card is `in_review`, and when neither the realized workspace nor the recorded
+identity supplies a branch, provisioning carries that branch onto the fresh or
+restored branchless row. A re-provisioned reviewer wake then keeps it, and the
+final verdict is not refused with `delivery_identity_unresolved`.
+The carry reads only the newest non-archived row whose source issue is this
+card, in the same company and with the same repository URL. It skips a protected
+branch (`main`, `master`, `release/*`, `releases/*`, `hotfix/*`, `fold/*`,
+`fold-sync/*`, or a base or default ref of the row or project) and a name git
+would refuse. It never reads a row another issue owns, and it never lands on a
+restored row another issue owns. A card with no such row still refuses.
+
 On both paths `branch` must also be a name git itself would accept as a branch
 (`git check-ref-format --branch` rules: no empty name, lone `@`, leading dash or
 the exact name `HEAD`; no control character or NUL, space, `~^:?*[\`, `..`,
