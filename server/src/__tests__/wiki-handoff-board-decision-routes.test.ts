@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agentWakeupRequests,
@@ -534,6 +534,16 @@ describeEmbeddedPostgres("Wiki handoff board stage decision on an unassigned car
       currentParticipant: { type: "agent", agentId: reviewer.id },
       returnAssignee: { type: "agent", agentId: maintainer.id, userId: null },
     });
+    // The route enqueues the reviewer's assignment wake after it responds.
+    // Wait for that row so afterEach does not race its insert (a late row
+    // blocks the agents delete with a foreign-key violation).
+    await vi.waitFor(async () => {
+      const wakes = await db
+        .select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.agentId, reviewer.id));
+      expect(wakes).toHaveLength(1);
+    }, { timeout: 10_000 });
   });
 
   async function reviewerDone(input: {
