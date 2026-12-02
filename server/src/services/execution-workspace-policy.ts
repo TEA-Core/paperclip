@@ -741,6 +741,40 @@ export function defaultIssueExecutionWorkspaceSettingsForProject(
   };
 }
 
+/**
+ * SUP-26008: a record_only card enters its first review stage only from its
+ * own isolated git worktree (`readBinding` in review-entry-precondition.ts
+ * refuses a shared_workspace row, whose clean proof could be stale at commit).
+ * Once a run is live the assignee cannot switch the workspace, so the choice
+ * is made at create time: a record_only card that names no workspace of its
+ * own gets an isolated `git_worktree` instead of the project default.
+ *
+ * Returns null, keeping the project default, unless all of these hold:
+ * - the project policy is enabled (and so is the isolated-workspaces
+ *   experiment, which gates the policy before it reaches here);
+ * - the policy lets an issue override its default;
+ * - the default is not already isolated;
+ * - the policy names no strategy, or names `git_worktree`;
+ * - the project workspace is a Git repository (`git_repo`, or a `local_path`
+ *   that records its repository URL). A plain local path, a non-Git path, or
+ *   a remote-managed workspace cannot supply a worktree.
+ */
+export function defaultRecordOnlyIssueExecutionWorkspaceSettings(input: {
+  deliveryRequirement: string | null | undefined;
+  projectPolicy: ProjectExecutionWorkspacePolicy | null;
+  projectWorkspace: { sourceType: string; repoUrl: string | null } | null;
+}): IssueExecutionWorkspaceSettings | null {
+  const { projectPolicy: policy, projectWorkspace: workspace } = input;
+  if (input.deliveryRequirement !== "record_only") return null;
+  if (!policy?.enabled || policy.allowIssueOverride === false) return null;
+  if (policy.defaultMode === "isolated_workspace") return null;
+  if (policy.workspaceStrategy && policy.workspaceStrategy.type !== "git_worktree") return null;
+  const gitBacked = workspace?.sourceType === "git_repo" ||
+    (workspace?.sourceType === "local_path" && Boolean(workspace.repoUrl?.trim()));
+  if (!gitBacked) return null;
+  return { mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree" } };
+}
+
 export function issueExecutionWorkspaceModeForPersistedWorkspace(
   mode: string | null | undefined,
 ): IssueExecutionWorkspaceSettings["mode"] {

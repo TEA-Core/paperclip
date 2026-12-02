@@ -517,6 +517,12 @@ ancestors at or above the managed projects root constrain their own company only
 so another company's `/` configuration is not an invisible instance-wide blocker.
 `review_entry_workspace_not_isolated` names the remedy: provision an isolated
 worktree for this card. A `project_primary` directory cannot qualify, even clean.
+A `record_only` card created with no workspace mode, selection or inherited
+workspace is provisioned into its own isolated `git_worktree` at create time
+(SUP-26008), because the assignee cannot reprovision during a live run. This
+applies only when the project policy is enabled, allows issue override, does
+not already default to isolation, names no strategy other than `git_worktree`,
+and the project workspace is Git-backed; otherwise the project default stands.
 Provision summary-routine cards with their own fresh isolated-worktree workspace
 after deployment. Provisioning records the canonical Git admin-directory pathname
 and device/inode in workspace metadata; reuse retains that baseline, never learns

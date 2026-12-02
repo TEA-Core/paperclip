@@ -70,6 +70,13 @@ import type {
 import { companyService } from "../services/companies.js";
 import { documentService } from "../services/documents.js";
 import { issueService } from "../services/issues.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { provisionIssueExecutionWorkspace } from "../services/execution-workspace-provisioning.js";
+import {
+  parseIssueExecutionWorkspaceSettings,
+  parseProjectExecutionWorkspacePolicy,
+  resolveExecutionWorkspaceMode,
+} from "../services/execution-workspace-policy.js";
 import type { StorageService } from "../storage/types.js";
 import { PROVISIONED_GIT_ADMIN_IDENTITY_KEY, readGitAdminDirectoryIdentity } from "../services/worktree-git-admin-identity.js";
 
@@ -673,6 +680,172 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       expect([403, 404]).toContain(denied.status);
       expect(denied.body).not.toHaveProperty("evidence");
     });
+
+    // SUP-26008: a record_only card created with no workspace of its own, in a
+    // Git project whose policy defaults to shared_workspace, is provisioned into
+    // its own isolated worktree and can then enter its first review stage.
+    it("admits first entry for a record_only card created without a workspace in a shared-default project", async () => {
+      seedSequence += 1;
+      const prefix = `NRL${seedSequence}`;
+      const companyId = await insertCompany(prefix);
+      const closerAgentId = await insertAgent(companyId, "Closer");
+      const rulerAgentId = await insertAgent(companyId, "Ruler");
+      const projectId = randomUUID();
+      const projectWorkspaceId = randomUUID();
+      const repoRoot = resolveManagedProjectWorkspaceDir({ companyId, projectId, repoName: "paperclip" });
+      const origin = path.join(home, "origins", `${prefix}.git`);
+      mkdirSync(path.dirname(origin), { recursive: true });
+      git(home, "init", "-q", "--bare", "-b", "main", origin);
+      const seedRepo = path.join(home, "seeds", prefix);
+      mkdirSync(seedRepo, { recursive: true });
+      git(seedRepo, "init", "-q", "-b", "main");
+      writeFileSync(path.join(seedRepo, "README.md"), "seed\n");
+      git(seedRepo, "add", "README.md");
+      git(seedRepo, "commit", "-qm", "seed");
+      git(seedRepo, "push", "-q", origin, "main");
+      mkdirSync(path.dirname(repoRoot), { recursive: true });
+      git(home, "clone", "-q", origin, repoRoot);
+      currentOrigin = origin;
+      const executionWorkspacePolicy = {
+        enabled: true, defaultMode: "shared_workspace", allowIssueOverride: true, workspaceStrategy: { type: "git_worktree" },
+      };
+      await db.insert(projects).values({ id: projectId, companyId, name: "Records", status: "active", executionWorkspacePolicy });
+      await db.insert(projectWorkspaces).values({
+        id: projectWorkspaceId, companyId, projectId, name: "Primary", sourceType: "git_repo", cwd: repoRoot,
+        repoUrl: "https://github.com/TEA-Core/records", repoRef: "main", defaultRef: "main", isPrimary: true,
+      });
+      const settings = instanceSettingsService(db);
+      const previousIsolation = (await settings.getExperimental()).enableIsolatedWorkspaces;
+      await settings.updateExperimental({ enableIsolatedWorkspaces: true });
+      try {
+        const board = JSON.stringify({ type: "board", source: "session", userId: "cloud-user-1", companyIds: [companyId] });
+        const create = (body: Record<string, unknown>) =>
+          request(app).post(`/api/companies/${companyId}/issues`).set("x-test-actor", board).send({ projectId, ...body });
+
+        // Cards that chose a mode, and cards that are not record_only, keep the project default.
+        const explicit = await create({
+          title: "Explicitly shared record", deliveryRequirement: "record_only",
+          executionWorkspaceSettings: { mode: "shared_workspace" },
+        });
+        expect(explicit.status, JSON.stringify(explicit.body)).toBe(201);
+        expect(explicit.body.executionWorkspaceSettings).toEqual({ mode: "shared_workspace" });
+        const repositoryCard = await create({ title: "Ship a repository change" });
+        expect(repositoryCard.status, JSON.stringify(repositoryCard.body)).toBe(201);
+        expect(repositoryCard.body.executionWorkspaceSettings).toEqual({ mode: "shared_workspace" });
+
+        const created = await create({
+          title: "Record the entry ruling", deliveryRequirement: "record_only", assigneeAgentId: closerAgentId,
+        });
+        expect(created.status, JSON.stringify(created.body)).toBe(201);
+        expect(created.body).toMatchObject({
+          deliveryRequirement: "record_only", projectWorkspaceId, executionWorkspacePreference: null,
+          executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree" } },
+        });
+        const issueId = created.body.id as string;
+        const identifier = created.body.identifier as string;
+
+        // Provision the card's first run the way the heartbeat does.
+        const runId = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id: runId, companyId, agentId: closerAgentId, status: "running", contextSnapshot: { issueId },
+        });
+        await db.update(issues).set({ status: "in_progress", executionRunId: runId, checkoutRunId: runId })
+          .where(eq(issues.id, issueId));
+        const [issueRow] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const projectPolicy = parseProjectExecutionWorkspacePolicy(executionWorkspacePolicy);
+        const issueSettings = parseIssueExecutionWorkspaceSettings(issueRow!.executionWorkspaceSettings);
+        const mode = resolveExecutionWorkspaceMode({ projectPolicy, issueSettings, legacyUseProjectWorkspace: null });
+        expect(mode).toBe("isolated_workspace");
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const [agent] = await db.select().from(agents).where(eq(agents.id, closerAgentId));
+        const context: Record<string, unknown> = { issueId };
+        const provisioned = await provisionIssueExecutionWorkspace({
+          db, run: run!, agent: agent!, issueId, runId, previousSessionParams: null,
+          issueRef: {
+            id: issueId, identifier, title: issueRow!.title, status: issueRow!.status, priority: issueRow!.priority,
+            workMode: issueRow!.workMode, description: null, projectId, projectWorkspaceId,
+            executionWorkspaceId: null, executionWorkspacePreference: null,
+          },
+          effectiveExecutionWorkspaceMode: mode,
+          trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+          isolatedWorkspacesEnabled: true,
+          selectedEnvironmentId: null,
+          selectedEnvironmentForConfig: null,
+          localEnvironment: {
+            id: "local-env", name: "Local", description: null, driver: "local", status: "active", config: {},
+            envVars: {}, metadata: null, createdAt: new Date(), updatedAt: new Date(),
+          },
+          environmentSelectionSource: "local",
+          configSnapshot: null,
+          secretManifest: [],
+          projectExecutionWorkspacePolicy: projectPolicy,
+          issueExecutionWorkspaceSettings: issueRow!.executionWorkspaceSettings as Record<string, unknown>,
+          executionProjectId: projectId,
+          resolvedInstanceSettings: {
+            experimental: { enableWorkspaceBranchReconcileForward: false, enableWorkspaceDirtyQuarantineRepair: false },
+          },
+          mergedConfig: {},
+          executionPolicy: { executionMode: "standard" },
+          context,
+          resolveWorkspace: async () => ({
+            cwd: repoRoot, source: "project_primary", projectId, workspaceId: projectWorkspaceId,
+            repoUrl: "https://github.com/TEA-Core/records", repoRef: "main", workspaceHints: [], warnings: [],
+            baseCwdFallback: false, materializationFailures: [], additionalWorkspaces: [], referencedProjectFailures: [],
+          }),
+          // Session metadata is passed through unread; this test never starts an adapter session.
+          resolveSessionConfig: async () => ({
+            previousSessionParams: null, resetTaskSession: true, sessionResetReason: null,
+            sessionConfigFreshness: { reset: true, reasons: ["initial"], changedCategories: [], nextFingerprint: null, storedFingerprint: null },
+            sessionConfigMetadata: null as never,
+          }),
+          runLifecycle: {
+            onExecutionWorkspaceOccupied: async () => { throw new Error("a fresh card has no occupied workspace"); },
+          },
+        });
+        expect(provisioned.kind).toBe("provisioned");
+        if (provisioned.kind !== "provisioned") return;
+        const workspace = provisioned.persistedExecutionWorkspace!;
+        expect(workspace).toMatchObject({
+          mode: "isolated_workspace", strategyType: "git_worktree", providerType: "git_worktree",
+          sourceIssueId: issueId, projectWorkspaceId, status: "active",
+        });
+        const [bound] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(bound!.executionWorkspaceId).toBe(workspace.id);
+
+        // The card's assignee now sends the existing precondition, and the server admits it.
+        const policy = {
+          mode: "normal", commentRequired: true, stages: [{
+            id: randomUUID(), type: "review", participants: [{ type: "agent", agentId: rulerAgentId, userId: null }],
+          }],
+        };
+        await db.update(issues).set({ executionPolicy: policy }).where(eq(issues.id, issueId));
+        await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, executionWorkspaceId: workspace.id } })
+          .where(eq(heartbeatRuns.id, runId));
+        const rulingId = await insertRuling({ companyId, issueId, authorAgentId: rulerAgentId });
+        const artifactId = await insertRuling({
+          companyId, issueId, authorAgentId: closerAgentId, key: "summary",
+          body: "Recorded summary: the work is the attached document, not a repository change.",
+        });
+        const [ruling] = await db.select().from(documentRevisions).where(eq(documentRevisions.documentId, rulingId));
+        const [artifact] = await db.select().from(documentRevisions).where(eq(documentRevisions.documentId, artifactId));
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        currentActor = { type: "agent", agentId: closerAgentId, companyId, source: "agent_key", runId };
+        const response = await request(app).patch(`/api/issues/${identifier}`).send({
+          status: "done", comment: "Submit the recorded summary for independent review.",
+          reviewEntryPrecondition: {
+            kind: "noRepositoryDelivery", expectedStatusVersion: issue!.statusVersion,
+            expectedExecutionWorkspaceId: workspace.id,
+            expectedExecutionPolicy: issue!.executionPolicy, expectedExecutionState: issue!.executionState,
+            entryRulingRevisionId: ruling!.id, artifact: { documentKey: "summary", revisionId: artifact!.id },
+          },
+        });
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+        expect(response.body).toMatchObject({ status: "in_review", assigneeAgentId: rulerAgentId, completedAt: null });
+        expect(await activityCount(issueId, "issue.review_entry_accepted")).toBe(1);
+      } finally {
+        await settings.updateExperimental({ enableIsolatedWorkspaces: previousIsolation });
+      }
+    }, 60_000);
 
     it.each(["run", "run at worktree parent", "runtime service", "workspace operation", "project_primary", "project workspace"])(
       "refuses an ancestor writer: %s", async (kind) => {

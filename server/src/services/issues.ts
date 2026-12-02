@@ -123,6 +123,7 @@ import {
 } from "./successful-run-handoff-state.js";
 import {
   defaultIssueExecutionWorkspaceSettingsForProject,
+  defaultRecordOnlyIssueExecutionWorkspaceSettings,
   executionWorkspaceBranchNamesAnyIssueIdentifier,
   gateProjectExecutionWorkspacePolicy,
   inheritedExecutionWorkspaceBranchExempt,
@@ -11570,11 +11571,13 @@ export function issueService(
           return projectPolicyCached;
         };
 
-        if (
+        // Settings left null here were chosen by nobody: no caller selection
+        // and no inherited workspace. Only such a card takes a project default.
+        const defaultsExecutionWorkspaceFromProject =
           executionWorkspaceSettings == null &&
           executionWorkspaceId == null &&
-          issueData.projectId
-        ) {
+          Boolean(issueData.projectId);
+        if (defaultsExecutionWorkspaceFromProject) {
           executionWorkspaceSettings =
             defaultIssueExecutionWorkspaceSettingsForProject(
               gateProjectExecutionWorkspacePolicy(
@@ -11617,6 +11620,39 @@ export function issueService(
               )
               .then((rows) => rows[0]?.id ?? null);
           }
+        }
+        // SUP-26008: such a record_only card defaults to its own isolated git
+        // worktree, the only workspace its first review entry admits. It is
+        // chosen now because the assignee cannot reprovision during a live run.
+        if (
+          defaultsExecutionWorkspaceFromProject &&
+          !hasExplicitExecutionWorkspaceOverride &&
+          executionWorkspacePreference == null &&
+          issueData.deliveryRequirement === "record_only" &&
+          projectWorkspaceId
+        ) {
+          const [projectWorkspace] = await tx
+            .select({
+              sourceType: projectWorkspaces.sourceType,
+              repoUrl: projectWorkspaces.repoUrl,
+            })
+            .from(projectWorkspaces)
+            .where(
+              and(
+                eq(projectWorkspaces.id, projectWorkspaceId),
+                eq(projectWorkspaces.companyId, companyId),
+                eq(projectWorkspaces.projectId, issueData.projectId!),
+              ),
+            );
+          executionWorkspaceSettings =
+            (defaultRecordOnlyIssueExecutionWorkspaceSettings({
+              deliveryRequirement: issueData.deliveryRequirement,
+              projectPolicy: gateProjectExecutionWorkspacePolicy(
+                await loadProjectPolicyOnce(),
+                isolatedWorkspacesEnabled,
+              ),
+              projectWorkspace: projectWorkspace ?? null,
+            }) as Record<string, unknown> | null) ?? executionWorkspaceSettings;
         }
         // SUP-16608: `agent_default` resolves to the agent home directory, never a
         // project workspace — yet both the explicit caller field and the
