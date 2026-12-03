@@ -2586,7 +2586,9 @@ export async function resolveDeliveryIdentity(
   }
   const branch = ctx?.branch ?? null;
   const carryRefusalNote =
-    branch === null ? await readDeliveryBranchCarryRefusal(db, companyId, issueRow?.executionWorkspaceId ?? null) : null;
+    branch === null
+      ? await readDeliveryBranchCarryRefusal(db, companyId, issueId, issueRow?.executionWorkspaceId ?? null)
+      : null;
   return {
     branch,
     repo: projectRepo,
@@ -2597,13 +2599,19 @@ export async function resolveDeliveryIdentity(
 }
 
 /**
- * SUP-26032: the refusal text for a bound execution-workspace row whose
- * provisioning wake refused to carry the recorded delivery branch, or null. The
- * row's metadata is writable by others, so the note only ever words a refusal.
+ * SUP-26032: the refusal text for a bound branchless execution-workspace row
+ * whose provisioning wake found this card's delivery branch only on an earlier
+ * own row, or null. Re-provisioning never carries that branch. The row's
+ * metadata is writable by others, so the note only ever words a refusal, and
+ * it is echoed only after validation: the recorded branch must be a valid git
+ * branch name that one of this card's own rows in this company records, and
+ * the checkout branch must be null or a valid git branch name. Anything else
+ * keeps the generic wording.
  */
 async function readDeliveryBranchCarryRefusal(
   db: Db,
   companyId: string,
+  issueId: string,
   executionWorkspaceId: string | null,
 ): Promise<string | null> {
   if (!executionWorkspaceId) return null;
@@ -2615,10 +2623,27 @@ async function readDeliveryBranchCarryRefusal(
   if (!note || typeof note !== "object" || Array.isArray(note)) return null;
   const { recordedBranch, checkoutBranch } = note as Record<string, unknown>;
   const isBranchName = (value: unknown): value is string =>
-    typeof value === "string" && value.length > 0 && value.length <= 255;
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 255 &&
+    !value.startsWith("refs/") &&
+    isValidGitBranchName(value);
   if (!isBranchName(recordedBranch) || !(checkoutBranch === null || isBranchName(checkoutBranch))) return null;
-  const checkoutState = checkoutBranch === null ? "is detached or unreadable" : `is on '${checkoutBranch}'`;
-  return `the recorded delivery branch '${recordedBranch}' was not carried onto this card's re-provisioned execution workspace because the project checkout ${checkoutState}, not on that branch; record '${recordedBranch}' on the card's current execution workspace row and have the project checkout on that branch before any further reviewer wake (otherwise the next wake saves another branchless row and refuses again), then submit the final verdict again`;
+  const [ownRecord] = await db
+    .select({ id: executionWorkspaces.id })
+    .from(executionWorkspaces)
+    .where(
+      and(
+        eq(executionWorkspaces.companyId, companyId),
+        eq(executionWorkspaces.sourceIssueId, issueId),
+        eq(executionWorkspaces.branchName, recordedBranch),
+      ),
+    )
+    .limit(1);
+  if (!ownRecord) return null;
+  const checkoutState =
+    checkoutBranch === null ? "is detached, bare or unreadable" : `is on '${checkoutBranch}'`;
+  return `this card's delivery branch '${recordedBranch}' is recorded only on an earlier execution workspace row of this card, and re-provisioning does not carry it onto the current row (the project checkout ${checkoutState}); record '${recordedBranch}' on the card's current execution workspace row, then submit the final verdict again without a further reviewer wake (a new wake saves another branchless row)`;
 }
 
 /**

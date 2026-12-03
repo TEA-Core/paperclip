@@ -480,8 +480,8 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       checkoutBranch?: string;
       /** Detach HEAD in the project checkout. */
       detachCheckout?: boolean;
-      /** Runs after seeding and before provisioning. */
-      beforeProvision?: (ctx: { companyId: string; issueId: string }) => Promise<void>;
+      /** Make the project checkout a bare repository whose HEAD names this branch. */
+      bareCheckoutBranch?: string;
     } = {},
   ) {
     const companyId = randomUUID();
@@ -500,7 +500,11 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
 
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "paperclip-provisioning-carry-"));
     tempRoots.push(tempRoot);
-    initTempGitRepo(tempRoot);
+    if (opts.bareCheckoutBranch) {
+      execSync(`git init -q --bare --initial-branch='${opts.bareCheckoutBranch}'`, { cwd: tempRoot, stdio: "pipe" });
+    } else {
+      initTempGitRepo(tempRoot);
+    }
     if (opts.checkoutBranch) {
       execSync(`git checkout -q -b '${opts.checkoutBranch}'`, { cwd: tempRoot, stdio: "pipe" });
     }
@@ -811,7 +815,6 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
     });
     expect(agent).toBeDefined();
 
-    await opts.beforeProvision?.({ companyId, issueId });
     const result = await provisionIssueExecutionWorkspace({
       db,
       run: run!,
@@ -1052,25 +1055,27 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
     expect(childWorkspaceRows.every((row) => row.branchName !== recordedBranch)).toBe(true);
   });
 
-  describe("SUP-26032: carry the delivery branch recorded on the card's own earlier row", () => {
+  describe("SUP-26032: the delivery branch recorded on the card's own earlier row is not carried", () => {
     const AGENT_TOOLS_REPO_URL = "https://github.com/TEA-Core/paperclip-agent-tools";
     const DELIVERY_BRANCH = "fm/registry-grokbot-qae";
+    const GENERIC_REASON =
+      "delivery_identity_unresolved: no delivery branch recorded on this card's execution workspace; refusing to stamp a PR this card cannot be proven to have delivered (ADR-091 D4, fail closed)";
 
-    function provisionAfterPriorRows(
-      priorRows: PriorExecutionWorkspaceRow[],
-      opts: {
-        issueStatus?: string;
-        projectDefaultRef?: string;
-        /** Branch the project checkout is on; defaults to DELIVERY_BRANCH. */
-        checkoutBranch?: string;
-        detachCheckout?: boolean;
-        reuseNewestPriorRow?: boolean;
-        beforeProvision?: (ctx: { companyId: string; issueId: string }) => Promise<void>;
-      } = {},
-    ) {
+    interface PriorRowsProvisionOptions {
+      issueStatus?: string;
+      projectDefaultRef?: string;
+      /** Branch the project checkout is on; defaults to DELIVERY_BRANCH. */
+      checkoutBranch?: string;
+      detachCheckout?: boolean;
+      bareCheckoutBranch?: string;
+      reuseNewestPriorRow?: boolean;
+    }
+
+    function provisionAfterPriorRows(priorRows: PriorExecutionWorkspaceRow[], opts: PriorRowsProvisionOptions = {}) {
       return provisionWithRecordedDeliveryBranch(() => "unused", {
         ...opts,
-        checkoutBranch: opts.detachCheckout ? undefined : (opts.checkoutBranch ?? DELIVERY_BRANCH),
+        checkoutBranch:
+          opts.detachCheckout || opts.bareCheckoutBranch ? undefined : (opts.checkoutBranch ?? DELIVERY_BRANCH),
         withoutRecordedDelivery: true,
         repoUrl: AGENT_TOOLS_REPO_URL,
         priorRows,
@@ -1098,139 +1103,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       return row!.branchName;
     }
 
-    it("carries the branch from the card's newest own shared_workspace row with strategyType project_primary onto the fresh row, so final-approve narrowing resolves the PR", async () => {
-      const { result, issueId, companyId } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH },
-        { owner: "self", branchName: "fm/older-attempt" },
-      ]);
-
-      expect(await persistedBranch(result)).toBe(DELIVERY_BRANCH);
-
-      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
-      expect(narrowed.outcome).toBe("narrowed");
-    });
-
-    it("still refuses delivery_identity_unresolved when no own row recorded a branch", async () => {
-      const { result, issueId, companyId } = await provisionAfterPriorRows([]);
-
-      expect(await persistedBranch(result)).toBeNull();
-      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
-      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
-    });
-
-    it("does not carry a branch recorded on another card's row", async () => {
-      const { result, issueId, companyId } = await provisionAfterPriorRows([
-        { owner: "unrelated", branchName: DELIVERY_BRANCH },
-      ]);
-
-      expect(await persistedBranch(result)).toBeNull();
-      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
-      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
-    });
-
-    it("does not carry a branch the card recorded for a different repository", async () => {
-      const { result } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH, repoUrl: "https://github.com/TEA-Core/paperclip" },
-      ]);
-
-      expect(await persistedBranch(result)).toBeNull();
-    });
-
-    it("does not read a row this card owns in another company (company-scoped lookup)", async () => {
-      const { result } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH, company: "other" },
-      ]);
-
-      expect(await persistedBranch(result)).toBeNull();
-    });
-
-    it("is not blocked by a row in another company that records the same branch (negative control)", async () => {
-      const { result } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH },
-        { owner: "unrelated", branchName: DELIVERY_BRANCH, company: "other" },
-      ]);
-
-      expect(await persistedBranch(result)).toBe(DELIVERY_BRANCH);
-    });
-
-    it.each([
-      ["a fold-sync branch", "fold-sync/2026.11", undefined],
-      ["the project's default branch", "develop", "develop"],
-    ])("does not carry %s from the card's own row", async (_label, branchName, projectDefaultRef) => {
-      const { result } = await provisionAfterPriorRows([{ owner: "self", branchName }], {
-        projectDefaultRef,
-        checkoutBranch: branchName,
-      });
-
-      expect(await persistedBranch(result)).toBeNull();
-    });
-
-    it("does not carry a branch name the validator refuses even when the checkout is on that literal name", async () => {
-      // `fix-%2e%2e` is a legal git ref, but it decodes to `fix-..`, which the
-      // branch-name validator refuses; only that validator blocks this carry.
-      const branchName = "fix-%2e%2e";
-      const { result } = await provisionAfterPriorRows([{ owner: "self", branchName }], { checkoutBranch: branchName });
-
-      expect(await persistedBranch(result)).toBeNull();
-    });
-
-    it("does not carry from an archived own row", async () => {
-      const { result } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH, status: "archived" },
-      ]);
-
-      expect(await persistedBranch(result)).toBeNull();
-    });
-
-    it("does not carry once the card left in_review", async () => {
-      const { result } = await provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }], {
-        issueStatus: "in_progress",
-      });
-
-      expect(await persistedBranch(result)).toBeNull();
-    });
-
-    it("keeps refusing a PR whose head is not the carried branch", async () => {
-      const { result, issueId, companyId } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH },
-      ]);
-
-      expect(await persistedBranch(result)).toBe(DELIVERY_BRANCH);
-      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727("fm/someone-else")]);
-      expect(narrowed).toMatchObject({ outcome: "not-delivered", deliveryBranch: DELIVERY_BRANCH });
-    });
-
-    it("treats the newest own row as authoritative: a newer branchless row refuses the carry", async () => {
-      const { result, issueId, companyId } = await provisionAfterPriorRows([
-        { owner: "self", branchName: null },
-        { owner: "self", branchName: DELIVERY_BRANCH },
-      ]);
-
-      expect(await persistedBranch(result)).toBeNull();
-      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
-      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
-    });
-
-    it("does not fall back past a refused newest branched row to an older good row", async () => {
-      const { result } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH, mode: "project_primary" },
-        { owner: "self", branchName: DELIVERY_BRANCH },
-      ]);
-
-      expect(await persistedBranch(result)).toBeNull();
-    });
-
-    it.each(["project_primary", "legacy_mode"])("does not carry a branch read from the card's own %s-mode row", async (mode) => {
-      const { result, issueId, companyId } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH, mode },
-      ]);
-
-      expect(await persistedBranch(result)).toBeNull();
-      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
-      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
-    });
-
-    async function persistedCarryRefusal(result: ProvisionIssueExecutionWorkspaceResult) {
+    async function persistedNote(result: ProvisionIssueExecutionWorkspaceResult) {
       if (result.kind !== "provisioned") throw new Error("not provisioned");
       const [row] = await db
         .select({ metadata: executionWorkspaces.metadata })
@@ -1239,30 +1112,17 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       return row!.metadata?.deliveryBranchCarryRefusal;
     }
 
-    it("does not carry when the project checkout is on another branch", async () => {
-      const { result } = await provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }], {
-        checkoutBranch: "fm/something-else",
-      });
-
-      expect(await persistedBranch(result)).toBeNull();
-      expect(await persistedCarryRefusal(result)).toMatchObject({
-        recordedBranch: DELIVERY_BRANCH,
-        checkoutBranch: "fm/something-else",
-        at: expect.any(String),
-      });
-    });
-
-    it("does not carry when the project checkout is detached", async () => {
-      const { result } = await provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }], {
-        detachCheckout: true,
-      });
-
-      expect(await persistedBranch(result)).toBeNull();
-      expect(await persistedCarryRefusal(result)).toMatchObject({
-        recordedBranch: DELIVERY_BRANCH,
-        checkoutBranch: null,
-      });
-    });
+    /** No carry (head equals base): the row stays branchless and narrowing stays identity-unresolved. */
+    async function expectNotCarried(provisioned: {
+      result: ProvisionIssueExecutionWorkspaceResult;
+      companyId: string;
+      issueId: string;
+    }) {
+      expect(await persistedBranch(provisioned.result)).toBeNull();
+      const narrowed = await narrowToDelivered(db, provisioned.companyId, provisioned.issueId, [pr727(DELIVERY_BRANCH)]);
+      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
+      return narrowed;
+    }
 
     async function mentionPullRequest(companyId: string, issueId: string, data: Record<string, unknown>) {
       const [pullRequest] = await db
@@ -1285,14 +1145,106 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       });
     }
 
-    function provisionWithRefusedCarry() {
-      return provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }], {
-        checkoutBranch: "fm/something-else",
-      });
-    }
+    it("does not carry the branch from the card's newest own row even with the checkout on it, and notes it", async () => {
+      const provisioned = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH },
+        { owner: "self", branchName: "fm/older-attempt" },
+      ]);
 
-    it("names the recorded and checked-out branches in the final-approve refusal after a refused carry", async () => {
-      const { issueId, issueIdentifier, companyId } = await provisionWithRefusedCarry();
+      const narrowed = await expectNotCarried(provisioned);
+      expect(await persistedNote(provisioned.result)).toMatchObject({
+        recordedBranch: DELIVERY_BRANCH,
+        checkoutBranch: DELIVERY_BRANCH,
+        at: expect.any(String),
+      });
+      expect(narrowed).toMatchObject({ carryRefusalNote: expect.stringContaining(`'${DELIVERY_BRANCH}'`) });
+    });
+
+    const noNoteCases: Array<[string, PriorExecutionWorkspaceRow[], PriorRowsProvisionOptions]> = [
+      ["no own row recorded a branch", [] as PriorExecutionWorkspaceRow[], {}],
+      ["only another card's row records it", [{ owner: "unrelated", branchName: DELIVERY_BRANCH }] as PriorExecutionWorkspaceRow[], {}],
+      [
+        "the own row is for a different repository",
+        [{ owner: "self", branchName: DELIVERY_BRANCH, repoUrl: "https://github.com/TEA-Core/paperclip" }] as PriorExecutionWorkspaceRow[],
+        {},
+      ],
+      ["the own row is in another company", [{ owner: "self", branchName: DELIVERY_BRANCH, company: "other" }] as PriorExecutionWorkspaceRow[], {}],
+      ["the own row is archived", [{ owner: "self", branchName: DELIVERY_BRANCH, status: "archived" }] as PriorExecutionWorkspaceRow[], {}],
+      ["the card left in_review", [{ owner: "self", branchName: DELIVERY_BRANCH }] as PriorExecutionWorkspaceRow[], { issueStatus: "in_progress" }],
+      [
+        "a newer own row is branchless",
+        [{ owner: "self", branchName: null }, { owner: "self", branchName: DELIVERY_BRANCH }] as PriorExecutionWorkspaceRow[],
+        {},
+      ],
+      [
+        "the newest branched own row is refused (no fallback to an older row)",
+        [
+          { owner: "self", branchName: DELIVERY_BRANCH, mode: "project_primary" },
+          { owner: "self", branchName: DELIVERY_BRANCH },
+        ] as PriorExecutionWorkspaceRow[],
+        {},
+      ],
+      ["the own row has mode project_primary", [{ owner: "self", branchName: DELIVERY_BRANCH, mode: "project_primary" }] as PriorExecutionWorkspaceRow[], {}],
+      ["the own row has an unknown mode", [{ owner: "self", branchName: DELIVERY_BRANCH, mode: "legacy_mode" }] as PriorExecutionWorkspaceRow[], {}],
+      ["the own row records a full ref", [{ owner: "self", branchName: `refs/heads/${DELIVERY_BRANCH}` }] as PriorExecutionWorkspaceRow[], {}],
+      ["the branch is fold-sync", [{ owner: "self", branchName: "fold-sync/2026.11" }] as PriorExecutionWorkspaceRow[], { checkoutBranch: "fold-sync/2026.11" }],
+      [
+        "the branch is the project's default branch",
+        [{ owner: "self", branchName: "develop" }] as PriorExecutionWorkspaceRow[],
+        { checkoutBranch: "develop", projectDefaultRef: "develop" },
+      ],
+      // `fix-%2e%2e` is a legal git ref, but it decodes to `fix-..`, which the
+      // branch-name validator refuses; only that validator suppresses this note.
+      ["the branch name is refused by the validator", [{ owner: "self", branchName: "fix-%2e%2e" }] as PriorExecutionWorkspaceRow[], { checkoutBranch: "fix-%2e%2e" }],
+      ...(
+        [
+          ["another card's row", "unrelated", DELIVERY_BRANCH],
+          ["another card's row in a different letter case", "unrelated", DELIVERY_BRANCH.toUpperCase()],
+          ["another card's row as a full ref", "unrelated", `refs/heads/${DELIVERY_BRANCH}`],
+          ["a sourceless row", "sourceless", DELIVERY_BRANCH],
+        ] as const
+      ).map(([label, owner, foreignBranch]): [string, PriorExecutionWorkspaceRow[], PriorRowsProvisionOptions] => [
+        `${label} also records the branch`,
+        [
+          { owner: "self", branchName: DELIVERY_BRANCH },
+          { owner, branchName: foreignBranch, status: "archived" },
+        ],
+        {},
+      ]),
+    ];
+    it.each(noNoteCases)("saves no note and stays unresolved when %s", async (_label, priorRows, opts) => {
+      const provisioned = await provisionAfterPriorRows(priorRows, opts);
+
+      await expectNotCarried(provisioned);
+      expect(await persistedNote(provisioned.result)).toBeUndefined();
+    });
+
+    it.each([
+      ["another company records the same branch", { owner: "unrelated", branchName: DELIVERY_BRANCH, company: "other" }],
+      ["another card records a different branch", { owner: "unrelated", branchName: "fm/other-card-work" }],
+    ] as const)("still notes the card's own branch when %s (negative control)", async (_label, otherRow) => {
+      const provisioned = await provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }, { ...otherRow }]);
+
+      await expectNotCarried(provisioned);
+      expect(await persistedNote(provisioned.result)).toMatchObject({ recordedBranch: DELIVERY_BRANCH });
+    });
+
+    it.each([
+      ["on another branch", { checkoutBranch: "fm/something-else" }, "fm/something-else"],
+      ["detached", { detachCheckout: true }, null],
+      ["a bare repository", { bareCheckoutBranch: DELIVERY_BRANCH }, null],
+    ])("notes the checkout state when the project checkout is %s", async (_label, opts, checkoutBranch) => {
+      const provisioned = await provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }], opts);
+
+      await expectNotCarried(provisioned);
+      expect(await persistedNote(provisioned.result)).toMatchObject({ recordedBranch: DELIVERY_BRANCH, checkoutBranch });
+    });
+
+    it("names the recorded and checked-out branches in the final-approve and publish refusals", async () => {
+      const { issueId, issueIdentifier, companyId } = await provisionAfterPriorRows(
+        [{ owner: "self", branchName: DELIVERY_BRANCH }],
+        { checkoutBranch: "fm/something-else" },
+      );
       await mentionPullRequest(companyId, issueId, { state: "open" });
 
       const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
@@ -1307,15 +1259,18 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       for (const text of [decision.reason, published.message]) {
         expect(text).toContain(`'${DELIVERY_BRANCH}'`);
         expect(text).toContain("'fm/something-else'");
+        expect(text).toContain("without a further reviewer wake");
       }
     });
 
     it.each([
       ["no linked PR", undefined, "no-pr: "],
       ["only a draft linked PR", { state: "open", draft: true }, "head_draft: "],
-    ])("leaves the verdict of a card with a refusal note and %s unchanged", async (_label, mention, prefix) => {
-      const { result, issueId, issueIdentifier, companyId } = await provisionWithRefusedCarry();
-      expect(await persistedCarryRefusal(result)).toBeDefined();
+    ])("leaves the verdict of a card with a note and %s unchanged", async (_label, mention, prefix) => {
+      const { result, issueId, issueIdentifier, companyId } = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH },
+      ]);
+      expect(await persistedNote(result)).toBeDefined();
       if (mention) await mentionPullRequest(companyId, issueId, mention);
 
       const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
@@ -1324,21 +1279,50 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       expect(decision.reason.startsWith(prefix)).toBe(true);
     });
 
-    it("keeps the existing refusal text for a branchless row with no refusal note", async () => {
+    it("keeps the existing refusal text for a branchless row with no note", async () => {
       const { result, issueId, issueIdentifier, companyId } = await provisionAfterPriorRows([]);
-      expect(await persistedCarryRefusal(result)).toBeUndefined();
+      expect(await persistedNote(result)).toBeUndefined();
       await mentionPullRequest(companyId, issueId, { state: "open" });
 
       const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
 
-      expect(decision).toMatchObject({
-        kind: "unresolvable",
-        reason:
-          "delivery_identity_unresolved: no delivery branch recorded on this card's execution workspace; refusing to stamp a PR this card cannot be proven to have delivered (ADR-091 D4, fail closed)",
-      });
+      expect(decision).toMatchObject({ kind: "unresolvable", reason: GENERIC_REASON });
     });
 
-    it("treats a restored branchless newest row as authoritative and drops its stale refusal note", async () => {
+    it.each([
+      ["a newline in the recorded branch", { recordedBranch: `${DELIVERY_BRANCH}\ninjected`, checkoutBranch: null }],
+      ["a path-like checkout branch", { recordedBranch: DELIVERY_BRANCH, checkoutBranch: "/home/user/.ssh/id_ed25519" }],
+      ["a newline in the checkout branch", { recordedBranch: DELIVERY_BRANCH, checkoutBranch: "main\nforged" }],
+      ["a recorded branch no own row records", { recordedBranch: "fm/never-recorded", checkoutBranch: null }],
+    ])("does not echo a forged note with %s", async (_label, forgedNote) => {
+      const { result, issueId, issueIdentifier, companyId } = await provisionAfterPriorRows([]);
+      if (result.kind !== "provisioned") throw new Error("not provisioned");
+      // The bound row records this card's own branch on an older own row so a
+      // genuine recorded branch exists; only the forged fields differ.
+      await db.insert(executionWorkspaces).values({
+        companyId,
+        projectId: result.persistedExecutionWorkspace!.projectId!,
+        sourceIssueId: issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        name: "older-own-row",
+        status: "active",
+        branchName: DELIVERY_BRANCH,
+        providerType: "local_fs",
+        createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await db
+        .update(executionWorkspaces)
+        .set({ metadata: { deliveryBranchCarryRefusal: forgedNote } })
+        .where(eq(executionWorkspaces.id, result.persistedExecutionWorkspace!.id));
+      await mentionPullRequest(companyId, issueId, { state: "open" });
+
+      const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
+
+      expect(decision).toMatchObject({ kind: "unresolvable", reason: GENERIC_REASON });
+    });
+
+    it("treats a restored branchless newest row as authoritative and drops its stale note", async () => {
       const { result, carrierWorkspaceId } = await provisionAfterPriorRows(
         [
           {
@@ -1356,83 +1340,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       expect(await persistedBranch(result)).toBeNull();
       if (result.kind !== "provisioned") throw new Error("not provisioned");
       expect(result.persistedExecutionWorkspace!.id).toBe(carrierWorkspaceId);
-      expect(await persistedCarryRefusal(result)).toBeUndefined();
-    });
-
-    it("does not carry a full ref name recorded on the card's own row", async () => {
-      const { result } = await provisionAfterPriorRows([{ owner: "self", branchName: `refs/heads/${DELIVERY_BRANCH}` }]);
-
-      expect(await persistedBranch(result)).toBeNull();
-    });
-
-    it.each([
-      ["another card's row", "unrelated" as const, DELIVERY_BRANCH],
-      ["another card's row in a different letter case", "unrelated" as const, DELIVERY_BRANCH.toUpperCase()],
-      ["another card's row as a full ref", "unrelated" as const, `refs/heads/${DELIVERY_BRANCH}`],
-      ["a sourceless row", "sourceless" as const, DELIVERY_BRANCH],
-    ])("does not carry the card's own branch when %s also records it", async (_label, owner, foreignBranch) => {
-      const { result, issueId, companyId } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH },
-        { owner, branchName: foreignBranch, status: "archived" },
-      ]);
-
-      expect(await persistedBranch(result)).toBeNull();
-      const narrowed = await narrowToDelivered(db, companyId, issueId, [pr727(DELIVERY_BRANCH)]);
-      expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
-    });
-
-    it("still carries the card's own branch when another card records a different branch (negative control)", async () => {
-      const { result } = await provisionAfterPriorRows([
-        { owner: "self", branchName: DELIVERY_BRANCH },
-        { owner: "unrelated", branchName: "fm/other-card-work" },
-      ]);
-
-      expect(await persistedBranch(result)).toBe(DELIVERY_BRANCH);
-    });
-
-    it("refuses when a competing claim of the branch commits while the carry waits for the claim lock", async () => {
-      let competitor: Promise<boolean> | null = null;
-      const { result } = await provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }], {
-        beforeProvision: async ({ companyId }) => {
-          // Executor form: the server's ES2023 library has no Promise.withResolvers.
-          let markLocked!: () => void;
-          const lockHeld = new Promise<void>((resolve) => {
-            markLocked = resolve;
-          });
-          const [projectRow] = await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId));
-          competitor = db.transaction(async (tx) => {
-            await tx.execute(
-              sql`select pg_advisory_xact_lock(hashtextextended(${`execution-workspace-branch-claim:${companyId}:${DELIVERY_BRANCH}`}, 0))`,
-            );
-            markLocked();
-            // The awaited condition is the carry blocking on this lock: poll
-            // pg_locks for a waiting advisory lock, then commit a competing claim.
-            let sawWaiter = false;
-            for (const deadline = Date.now() + 30_000; !sawWaiter && Date.now() < deadline; ) {
-              const rows = (await db.execute(
-                sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`,
-              )) as unknown as Array<{ waiting: number }>;
-              sawWaiter = (rows[0]?.waiting ?? 0) > 0;
-            }
-            await tx.insert(executionWorkspaces).values({
-              companyId,
-              projectId: projectRow!.id,
-              sourceIssueId: null,
-              mode: "shared_workspace",
-              strategyType: "project_primary",
-              name: "competing-claim",
-              status: "active",
-              branchName: DELIVERY_BRANCH,
-              providerType: "local_fs",
-            });
-            return sawWaiter;
-          });
-          await lockHeld;
-        },
-      });
-
-      expect(await competitor).toBe(true);
-      expect(await persistedBranch(result)).toBeNull();
+      expect(await persistedNote(result)).toBeUndefined();
     });
   });
 
