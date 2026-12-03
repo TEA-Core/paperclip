@@ -9,6 +9,7 @@ import { agents, companies, connectionGrants, issueThreadInteractions, toolConne
 import { and, eq, or } from "drizzle-orm";
 import {
   APP_STORE_DEFINITIONS,
+  isConnectorFeatureEnabled,
   isMemoryConnectorId,
   GITHUB_CONNECTOR_PROFILES,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
@@ -202,7 +203,7 @@ function normalizeCloudConnectorEnrollmentReturnTo(returnTo?: string | null): st
     const parsed = new URL(returnTo, "http://paperclip.local");
     if (
       parsed.origin !== "http://paperclip.local"
-      || parsed.pathname !== "/apps/connect"
+      || !["/apps/connect", "/apps/chat/connect"].includes(parsed.pathname)
       || parsed.username
       || parsed.password
     ) return null;
@@ -327,7 +328,7 @@ export function toolAccessRoutes(
     }
   }
 
-  function requestLoopbackBaseUrl(req: Request) {
+  function requestLoopbackBaseUrl(req: Request, forInitiation = false) {
     const host = req.get("host")?.trim();
     if (!host) return null;
     try {
@@ -346,8 +347,7 @@ export function toolAccessRoutes(
       // interoperable spelling and retain the browser's exact origin as OAuth
       // state for popup postMessage below.
       if (
-        req.method !== "GET"
-        && req.method !== "HEAD"
+        (forInitiation || (req.method !== "GET" && req.method !== "HEAD"))
         && (options.deploymentMode ?? "local_trusted") === "local_trusted"
         && parsed.protocol === "http:"
         && parsed.hostname !== "localhost"
@@ -414,11 +414,11 @@ export function toolAccessRoutes(
     return null;
   }
 
-  function oauthRedirectUri(req: Request) {
+  function oauthRedirectUri(req: Request, forInitiation = false) {
     const baseUrl = configuredPublicBaseUrl()
       ?? trustedBrowserBaseUrl(req)
       ?? enrolledConnectorBaseUrl(req)
-      ?? requestLoopbackBaseUrl(req);
+      ?? requestLoopbackBaseUrl(req, forInitiation);
     if (!baseUrl) {
       throw unprocessable(
         "This Paperclip needs a browser-reachable HTTPS address (or loopback HTTP) before browser sign-in can start.",
@@ -820,8 +820,23 @@ function connectorEnrollmentPrincipal(req: Request): string {
         ? await options.paperclipCloudConnector.getCapabilities()
         : [];
     const vercelConnect = vercelConnectIntegrationStatus();
-    const { enableMemoryConnectors } = await instanceSettingsService(db).getExperimental();
+    const settings = await instanceSettingsService(db).getExperimental();
+    let oauthCallbackUrl: string | undefined;
+    try {
+      // Setup must display the callback used by its initiating POST. Provider
+      // callbacks themselves retain their exact request-derived redirect URI.
+      oauthCallbackUrl = oauthRedirectUri(req, true);
+    } catch (error) {
+      const details = error instanceof HttpError
+        && error.details
+        && typeof error.details === "object"
+        && !Array.isArray(error.details)
+        ? error.details as Record<string, unknown>
+        : null;
+      if (details?.code !== "oauth_redirect_origin_unsupported") throw error;
+    }
     res.json({
+      ...(oauthCallbackUrl ? { oauthCallbackUrl } : {}),
       capabilities: await describeConnectionCreateCapabilities(req, companyId),
       credentialSources: {
         vercelConnect: {
@@ -836,7 +851,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
             : "Vercel Connect setup is disabled on this Paperclip instance.",
         },
       },
-      apps: [...APP_STORE_DEFINITIONS.filter((app) => (enableMemoryConnectors || !isMemoryConnectorId(app.slug))).map((app) =>
+      apps: [...APP_STORE_DEFINITIONS.filter((app) => (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug))
+        && isConnectorFeatureEnabled(app, settings)).map((app) =>
         appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles)
       ), ...await aiConnectionRouterService(db).catalog()],
     });
@@ -908,6 +924,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
           const personalSubjectUserId = req.body.grantKind === "user" ? req.actor.userId ?? null : null;
           const dedicatedSubjectAgentId = req.body.grantKind === "agent" ? req.body.subjectAgentId ?? null : null;
           const start = await svc.startOAuth(companyId, result.connectionId, {
+            workspaceServices: req.body.workspaceServices,
             redirectUri: oauthRedirectUri(req),
             actor: getActorInfo(req),
             ...(personalSubjectUserId ? { subjectUserId: personalSubjectUserId } : {}),
@@ -995,6 +1012,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await assertToolConnectionConfigureAccess(req, existing);
     }
     const result = await svc.startOAuth(existing.companyId, existing.id, {
+      workspaceServices: req.body.workspaceServices,
       redirectUri: oauthRedirectUri(req),
       actor: getActorInfo(req),
       returnTo: oauthBrowserOrigin(req) ?? undefined,
@@ -2294,7 +2312,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoard(req);
     const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
-    res.json({ catalog: await svc.listCatalog(existing.id, existing.companyId) });
+    res.json({ catalog: await svc.listCatalog(existing.id, existing.companyId, getActorInfo(req)) });
   });
 
   router.get("/tool-connections/:connectionId/activity", async (req, res) => {

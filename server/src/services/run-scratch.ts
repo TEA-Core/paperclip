@@ -528,6 +528,8 @@ export async function cleanupHeartbeatRunScratch(input: {
    * Only pass this once the run is terminal.
    */
   terminateProcessGroup?: (processGroupId: number | null | undefined) => Promise<RunScratchTerminationOutcome>;
+  /** Persist recovery evidence after ownership/liveness checks, before removal. */
+  beforeRemove?: () => Promise<void>;
 }): Promise<HeartbeatRunScratchCleanupResult> {
   const tmpRoot = path.resolve(os.tmpdir());
   const dir = path.resolve(input.scratch.dir);
@@ -563,6 +565,7 @@ export async function cleanupHeartbeatRunScratch(input: {
     }
   }
 
+  await input.beforeRemove?.();
   await fs.rm(dir, { recursive: true, force: true });
   return terminatedProcessGroup ? { removed: true, dir, terminatedProcessGroup } : { removed: true, dir };
 }

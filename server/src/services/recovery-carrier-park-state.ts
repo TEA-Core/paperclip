@@ -23,7 +23,7 @@ export function recoveryActionNotBoardParked(companyId: string | SQL, actionId: 
       and ${recoveryActionIdentityMatches(sql`${issueTreeHolds.recoveryCarrierPark} ->> 'recoveryActionId'`, actionId)})`;
 }
 
-export async function isRecoveryActionBoardParked(db: Db, companyId: string, actionId: string) {
+export async function isRecoveryActionBoardParked(db: Pick<Db, "select">, companyId: string, actionId: string) {
   const [row] = await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
     eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"),
     isNotNull(issueTreeHolds.recoveryCarrierPark),

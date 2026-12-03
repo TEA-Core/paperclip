@@ -269,8 +269,9 @@ export function validateInventories(inventories) {
   // ("server-verified external chat turns"), then slice 2d took it to 155 — #13284
   // (experimental persistent agent chat) and #13317 (chief-of-staff hiring) each added one
   // skill/reference heading — #14613 (conversational confirmation answers) took it to 157,
-  // fold-s3b took it to upstream's 161, and fold-s3c took it to upstream's 162.
-  const expectedCounts = { capabilities: 162, evaluations: 106, legacyMcpAliases: LEGACY_MCP_ALIAS_COUNT };
+  // fold-s3b took it to upstream's 161, fold-s3c took it to upstream's 162, and fold-s3e
+  // takes it to upstream's 166.
+  const expectedCounts = { capabilities: 166, evaluations: 106, legacyMcpAliases: LEGACY_MCP_ALIAS_COUNT };
   const normativeNames = ["capabilities", "evaluations"];
   const normativeRows = new Map();
   const globalNormativeIds = new Set();

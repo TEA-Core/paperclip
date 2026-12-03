@@ -84,7 +84,8 @@ vi.mock("../api/instanceSettings", async (importOriginal) => ({
 
 vi.mock("../api/heartbeats", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/heartbeats")>()),
-  heartbeatsApi: { list: vi.fn(async () => []) },
+  // Upstream RunsTab fetches a deep-linked run missing from the list; this fixture has none.
+  heartbeatsApi: { list: vi.fn(async () => []), get: vi.fn(async () => null) },
 }));
 
 vi.mock("../api/issues", async (importOriginal) => ({
@@ -298,7 +299,7 @@ describe("AgentDetail plugin detail views (fork port of #13716)", () => {
   it.each([
     { view: "skills", path: "/ACME/agents/codexcoder/skills", marker: "skills tab stub" },
     { view: "tools", path: "/ACME/agents/codexcoder/tools", marker: "tools tab stub" },
-    { view: "runs/<runId>", path: "/ACME/agents/codexcoder/runs/run-1", marker: "No runs yet." },
+    { view: "runs/<runId>", path: "/ACME/agents/codexcoder/runs/run-1", marker: "This run is unavailable for this agent." },
   ])("mounts the header toolbar outlet on the built-in $view view", async ({ path, marker }) => {
     harness.state.slots = [insightsSlot];
 

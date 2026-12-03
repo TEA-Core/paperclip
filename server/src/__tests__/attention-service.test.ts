@@ -1,9 +1,9 @@
+import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/postgres-js";
-import * as schema from "@paperclipai/db";
+import { createDatabaseResponseCapture, installDatabaseResponseCapture } from "@paperclipai/db/response-capture";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -909,8 +909,8 @@ describeEmbeddedPostgres("attention service", () => {
       },
     ]);
 
-    await agentService(db).pause(pausedReviewerId);
-    await agentService(db).terminate(terminatedReviewerId);
+    await createAgentLifecycle(db).pauseAgent(pausedReviewerId);
+    await createAgentLifecycle(db).terminateAgent(terminatedReviewerId);
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
     const interactionTitles = feed.items
@@ -1000,7 +1000,7 @@ describeEmbeddedPostgres("attention service", () => {
       effectiveResolverPolicy: "human_only",
       payload: { version: 1, questions: [] },
     });
-    await agentService(db).pause(reviewerId);
+    await createAgentLifecycle(db).pauseAgent(reviewerId);
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
     const otherUserFeed = await attentionService(db).list(companyId, { userId: "other-user" });
@@ -1147,27 +1147,6 @@ describeEmbeddedPostgres("attention service", () => {
     expect(feed.items.filter((item) => item.sourceKind === "failed_run")).toEqual([]);
   });
 
-  // Upstream measures these reads with @paperclipai/db/response-capture, which
-  // this fork lacks. Log the feed's statements instead, then replay each
-  // heartbeat_runs read to measure the rows and bytes it returned.
-  async function heartbeatRunReads(build: (loggedDb: typeof db) => Promise<unknown>) {
-    const logged: Array<{ query: string; params: unknown[] }> = [];
-    const loggedDb = drizzle(db.$client, {
-      schema,
-      logger: { logQuery: (query, params) => { logged.push({ query, params }); } },
-    }) as unknown as typeof db;
-    await build(loggedDb);
-    const reads = logged.filter(({ query }) => query.includes('"heartbeat_runs"') && /^\s*(select|with)\b/i.test(query));
-    let rows = 0;
-    let bytes = 0;
-    for (const { query, params } of reads) {
-      const result = await db.$client.unsafe(query, params as never[]);
-      rows += result.length;
-      bytes += JSON.stringify([...result]).length;
-    }
-    return { calls: reads.length, rows, bytes };
-  }
-
   it("hides a failed run only after a newer run of the same agent on the same issue or task", async () => {
     const { companyId, workerId, reviewerId } = await seedCompany("ATK");
     const taskIssueId = await insertIssue({ companyId, identifier: "ATK-1", title: "Task-keyed", status: "in_progress" });
@@ -1244,13 +1223,20 @@ describeEmbeddedPostgres("attention service", () => {
         updatedAt: failedAt, finishedAt: failedAt,
       })));
     }
-    const reads = await heartbeatRunReads(async (loggedDb) => {
-      const feed = await attentionService(loggedDb).list(companyId, { userId: "board-user" });
+    const events: Array<Record<string, unknown>> = [], now = Date.now();
+    const capture = createDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    installDatabaseResponseCapture(db, { heartbeatRuns }, capture);
+    try {
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
       expect(feed.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id)).toEqual([failedId]);
-    });
-    expect(reads.calls).toBeGreaterThan(0);
-    expect(reads.rows).toBeLessThan(64);
-    expect(reads.bytes).toBeLessThan(4096);
+    } finally { capture.flush(); }
+    const reads = events.filter(event => event.event === "paperclip.db_response_capture.entry.v1"
+      && event.table === "heartbeat_runs" && (event.operation === "select" || event.operation === "execute"));
+    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeGreaterThan(0);
+    expect(reads.reduce((sum, event) => sum + Number(event.rows), 0)).toBeLessThan(64);
+    expect(reads.reduce((sum, event) => sum + Number(event.responseValueBytes), 0)).toBeLessThan(4096);
+    expect(reads.filter(event => event.operation === "execute")
+      .reduce((sum, event) => sum + Number(event.calls), 0)).toBeGreaterThan(0);
     const [remaining] = await db.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns)
       .where(eq(heartbeatRuns.companyId, companyId));
     expect(remaining?.count).toBe(2001);
@@ -1282,15 +1268,20 @@ describeEmbeddedPostgres("attention service", () => {
       contextSnapshot: { wakeReason: "timer" }, createdAt: laterAt, updatedAt: laterAt, finishedAt: laterAt,
     });
 
-    const reads = await heartbeatRunReads(async (loggedDb) => {
-      const feed = await attentionService(loggedDb).list(companyId, {
+    const events: Array<Record<string, unknown>> = [], now = Date.now();
+    const capture = createDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    installDatabaseResponseCapture(db, { heartbeatRuns }, capture);
+    try {
+      const feed = await attentionService(db).list(companyId, {
         includeDismissed: true, all: true, allowUnscopedAll: true,
       });
       expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id).sort())
         .toEqual([...keptIds].sort());
-    });
-    expect(reads.calls).toBeGreaterThan(0);
-    expect(reads.calls).toBeLessThan(4);
+    } finally { capture.flush(); }
+    const reads = events.filter(event => event.event === "paperclip.db_response_capture.entry.v1"
+      && event.table === "heartbeat_runs" && (event.operation === "select" || event.operation === "execute"));
+    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeGreaterThan(0);
+    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeLessThan(4);
   }, 180_000);
 
   it("checks more failed runs for a newer run than one statement can bind", async () => {

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { and, asc, desc, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -49,6 +50,7 @@ import {
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
+import { canonicalToolArguments, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
 
 type ToolAccessContext = {
   companyId: string;
@@ -194,6 +196,11 @@ function sha256(value: unknown): string {
   return createHash("sha256").update(stableStringify(value)).digest("hex");
 }
 
+type ConsumedRateAdmission = { policyId: string; versionHash: string };
+function ratePolicyVersionHash(policy: typeof toolPolicies.$inferSelect): string {
+  return sha256({ ...policy, createdAt: policy.createdAt.toISOString(), updatedAt: policy.updatedAt.toISOString() });
+}
+
 function isoDateOrNull(value: unknown): string | null {
   if (!value) return null;
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
@@ -305,7 +312,8 @@ function trustRuleIsActive(policy: typeof toolPolicies.$inferSelect, now = new D
  */
 const DERIVED_SIDE_EFFECT_KEY_PREFIX = "side_effect:";
 
-function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string, format: "v2" | "legacy"): string {
+function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string, version: 1 | 2 = 2): string {
+  const format = version === 1 ? "legacy" : "v2";
   const scope = {
     companyId: ctx.companyId,
     runId: ctx.heartbeatRunId,
@@ -369,7 +377,7 @@ function argumentsHashText(value: unknown): string {
   return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${argumentsHashText(value[key])}`).join(",")}}`;
 }
 
-function summarizeAndRedact(value: unknown): RedactionResult {
+function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): RedactionResult {
   const redactedFields: string[] = [];
   // `shown` is the display/summary tree; `hashed` is what the arguments hash
   // covers. A JSON "__proto__" key is an own data property of parsed input, so
@@ -393,7 +401,7 @@ function summarizeAndRedact(value: unknown): RedactionResult {
     for (const [key, nested] of Object.entries(current)) {
       const nestedPath = path ? `${path}.${key}` : key;
       let entry: { shown: unknown; hashed: unknown };
-      if (SENSITIVE_KEY_RE.test(key)) {
+      if (SENSITIVE_KEY_RE.test(normalizeSensitiveKeys ? key.replace(/([a-z0-9])([A-Z])/g, "$1_$2") : key)) {
         redactedFields.push(nestedPath);
         entry = { shown: "[REDACTED]", hashed: redactedValueDigest(nested) };
       } else {
@@ -430,6 +438,21 @@ function summarizeAndRedact(value: unknown): RedactionResult {
     },
     legacyArgumentsHash: createHash("sha256").update(displayText).digest("hex"),
   };
+}
+
+function completeLegacyArguments(invocation: typeof toolInvocations.$inferSelect): { arguments: unknown } | null {
+  const summary = invocation.argumentsSummary;
+  if (!summary || summary.redactedFields?.length) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(summary.summary); } catch { return null; }
+  // Historical previews did not record array truncation separately. At the
+  // preview cap, even valid JSON cannot prove that no entries were omitted.
+  const mayBeTruncated = (value: unknown): boolean => typeof value === "string"
+    ? value.includes("...[truncated]")
+    : Array.isArray(value) ? value.length >= 50 || value.some(mayBeTruncated)
+      : isRecord(value) && Object.values(value).some(mayBeTruncated);
+  return !mayBeTruncated(parsed) && sha256(parsed) === invocation.argumentsHash
+    ? { arguments: parsed } : null;
 }
 
 function decision(
@@ -711,14 +734,14 @@ function evaluatePolicyConditions(
 }
 
 function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx: ToolAccessContext): boolean {
+  const selected = entry.selectorType === "application" ? entry.applicationId === ctx.applicationId
+    : entry.selectorType === "connection" ? entry.connectionId === ctx.connectionId
+    : entry.selectorType === "catalog_entry" ? entry.catalogEntryId === ctx.catalogEntryId
+    : entry.selectorType === "tool_name" ? entry.toolName === ctx.toolName
+    : entry.selectorType === "risk_level" ? entry.riskLevel === ctx.riskLevel : false;
+  if (!selected) return false;
   const conditions = isRecord(entry.conditions) ? entry.conditions as ToolPolicyConditions : null;
-  if (!evaluatePolicyConditions(conditions, ctx).matched) return false;
-  if (entry.selectorType === "application") return entry.applicationId === ctx.applicationId;
-  if (entry.selectorType === "connection") return entry.connectionId === ctx.connectionId;
-  if (entry.selectorType === "catalog_entry") return entry.catalogEntryId === ctx.catalogEntryId;
-  if (entry.selectorType === "tool_name") return entry.toolName === ctx.toolName;
-  if (entry.selectorType === "risk_level") return entry.riskLevel === ctx.riskLevel;
-  return false;
+  return evaluatePolicyConditions(conditions, ctx).matched;
 }
 
 function targetMatches(binding: typeof toolProfileBindings.$inferSelect, ctx: ToolAccessContext): boolean {
@@ -880,7 +903,7 @@ function scopeAllowsTool(scope: Record<string, unknown> | null, ctx: ToolAccessC
   return selectorMatches(selectors, ctx);
 }
 
-export function toolAccessPolicyService(db: Db) {
+export function toolAccessPolicyService(db: Db, options: { toolActionSigningSecret?: string } = {}) {
   async function listPolicies(companyId: string) {
     return db
       .select()
@@ -897,13 +920,14 @@ export function toolAccessPolicyService(db: Db) {
 
     return db.transaction(async (tx) => {
       const rows = await tx
-        .update(toolPolicies)
-        .set({ updatedAt: sql`${toolPolicies.updatedAt}` })
+        .select()
+        .from(toolPolicies)
         .where(and(
           eq(toolPolicies.companyId, companyId),
           ne(toolPolicies.policyType, "trust_rule"),
         ))
-        .returning();
+        .orderBy(toolPolicies.id)
+        .for("no key update");
       const byId = new Map(rows.map((row) => [row.id, row]));
       const missingIds = uniquePolicyIds.filter((id) => !byId.has(id));
       if (missingIds.length > 0) {
@@ -917,12 +941,11 @@ export function toolAccessPolicyService(db: Db) {
       }
 
       const now = new Date();
-      for (const [index, policyId] of uniquePolicyIds.entries()) {
-        await tx
-          .update(toolPolicies)
-          .set({ priority: (index + 1) * 100, updatedAt: now })
-          .where(eq(toolPolicies.id, policyId));
-      }
+      await tx.execute(sql`UPDATE tool_policies
+        SET priority = (requested.ordinality * 100)::integer, updated_at = ${now.toISOString()}
+        FROM jsonb_array_elements_text(${JSON.stringify(uniquePolicyIds)}::jsonb)
+          WITH ORDINALITY AS requested(id, ordinality)
+        WHERE tool_policies.company_id = ${companyId} AND tool_policies.id = requested.id::uuid`);
       return tx
         .select()
         .from(toolPolicies)
@@ -1096,7 +1119,7 @@ export function toolAccessPolicyService(db: Db) {
           .select({
             companyId: heartbeatRuns.companyId,
             agentId: heartbeatRuns.agentId,
-            issueId: runContextSnapshotString("issueId"),
+            issueId: boundRunIssueIdSql(),
             projectId: runContextSnapshotString("projectId"),
             routineId: runContextSnapshotString("routineId"),
           })
@@ -1268,7 +1291,9 @@ export function toolAccessPolicyService(db: Db) {
         upstreamToolName,
         toolName: input.request.toolName,
         riskLevel,
-        argumentsHash: redaction.summary.sha256 ?? sha256(input.request.arguments ?? {}),
+        argumentsHash: input.request.sideEffecting
+          ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
+          : redaction.summary.sha256 ?? sha256(input.request.arguments ?? {}),
         arguments: input.request.arguments ?? {},
       },
     };
@@ -1455,6 +1480,32 @@ export function toolAccessPolicyService(db: Db) {
     });
   }
 
+  async function admittedRateLimitAdmissions(ctx: ToolAccessContext, invocationId: string): Promise<ConsumedRateAdmission[]> {
+    const [invocation] = await db.select({
+      actorType: toolInvocations.actorType, actorId: toolInvocations.actorId, agentId: toolInvocations.agentId,
+      runId: toolInvocations.runId, issueId: toolInvocations.issueId, gatewayId: toolInvocations.gatewayId,
+      applicationId: toolInvocations.applicationId, connectionId: toolInvocations.connectionId,
+      catalogEntryId: toolInvocations.catalogEntryId, toolName: toolInvocations.toolName,
+      providerType: toolInvocations.providerType, applicationKey: toolInvocations.applicationKey,
+      upstreamToolName: toolInvocations.upstreamToolName, argumentsHash: toolInvocations.argumentsHash,
+      status: toolInvocations.status, policyDecision: toolInvocations.policyDecision, approvalState: toolInvocations.approvalState,
+      policyExplanation: toolInvocations.policyExplanation,
+    }).from(toolInvocations).where(and(eq(toolInvocations.companyId, ctx.companyId), eq(toolInvocations.id, invocationId)));
+    const authorized = invocation && invocation.status === "executing"
+      && (invocation.policyDecision === "allow" || (invocation.policyDecision === "require_approval" && invocation.approvalState === "approved"))
+      && invocation.actorType === ctx.actorType && invocation.actorId === ctx.actorId && invocation.agentId === ctx.agentId
+      && invocation.runId === ctx.heartbeatRunId && invocation.issueId === ctx.issueId && invocation.gatewayId === ctx.gatewayId
+      && invocation.applicationId === ctx.applicationId && invocation.connectionId === ctx.connectionId
+      && invocation.catalogEntryId === ctx.catalogEntryId && invocation.toolName === ctx.toolName
+      && invocation.providerType === ctx.providerType && invocation.applicationKey === ctx.applicationKey
+      && invocation.upstreamToolName === ctx.upstreamToolName
+      && invocation.argumentsHash === ctx.argumentsHash;
+    const stored = authorized ? invocation.policyExplanation?.consumedRateAdmissions : null;
+    return Array.isArray(stored) ? stored.filter((item): item is ConsumedRateAdmission => isRecord(item)
+      && typeof item.policyId === "string" && CANONICAL_UUID_RE.test(item.policyId)
+      && typeof item.versionHash === "string" && /^[a-f0-9]{64}$/.test(item.versionHash)) : [];
+  }
+
   /**
    * Decides one tool access request. Pass the same `cache` to every call of a
    * batch that shares one actor and run context (for example, one tools/list
@@ -1462,14 +1513,32 @@ export function toolAccessPolicyService(db: Db) {
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache } = {},
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string } = {},
+  ): Promise<ToolAccessDecision> {
+    const consumedRateAdmissions: ConsumedRateAdmission[] = [];
+    const result = await decideInternal(input, options, consumedRateAdmissions);
+    return consumedRateAdmissions.length ? { ...result,
+      policyExplanation: { ...result.policyExplanation, consumedRateAdmissions },
+    } : result;
+  }
+
+  async function decideInternal(
+    input: ToolAccessDecisionInput,
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string },
+    consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
     // A decision that consumes a rate limit can also record a trust-rule hit
     // from the policy row, so it always reads fresh rows.
-    const cache = input.consumeRateLimit === true ? undefined : options.cache;
+    const cache = input.consumeRateLimit === true || options.admittedInvocationId ? undefined : options.cache;
     const loaded = await loadContext(input, cache);
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
+    // A final handoff rechecks current permissions for work already admitted by
+    // the gateway. Its own last consumed slot cannot reject that same work.
+    // Only durable consumption of an unchanged rule retains that slot; new or
+    // edited rules still apply. This option never approves or consumes a call.
+    const admittedRates = input.consumeRateLimit === false && options.admittedInvocationId
+      ? await admittedRateLimitAdmissions(ctx, options.admittedInvocationId) : [];
     const profileState = await effectiveProfiles(ctx, cache);
     const effectiveProfileIds = profileState.profiles.map((profile) => profile.id);
     const permittedByProfile = profileState.profiles.some((profile) => {
@@ -1541,10 +1610,13 @@ export function toolAccessPolicyService(db: Db) {
             { redactionPlan: redaction.redactionPlan, policyExplanation },
           );
         }
+        const versionHash = ratePolicyVersionHash(policy);
+        if (admittedRates.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash)) continue;
         const state = await enforceRateLimit(policy, ctx, input.consumeRateLimit === true);
         if (state?.limited) {
           return decision("rate_limited", "rate_limited", "Tool access rate limit exceeded.", effectiveProfileIds, [policy.id], { rateLimitState: state, redactionPlan: redaction.redactionPlan, policyExplanation });
         }
+        if (state && input.consumeRateLimit === true) consumedRateAdmissions.push({ policyId: policy.id, versionHash });
         continue;
       }
       if (policy.policyType === "trust_rule") {
@@ -1724,20 +1796,6 @@ export function toolAccessPolicyService(db: Db) {
       && invocation.agentId === ctx.agentId && invocation.runId === ctx.heartbeatRunId;
   }
 
-  function replayLegacyInvocation(ctx: ToolAccessContext, invocation: typeof toolInvocations.$inferSelect, key: string) {
-    if (!ownsInvocation(ctx, invocation) || failureReplayExpired(invocation)) return null;
-    const marker = isRecord(invocation.argumentsSummary) ? invocation.argumentsSummary.sideEffectReplayKey : null;
-    if (typeof marker === "string") {
-      // This build owns the summary marker. A legacy-hash collision is not an
-      // exact retry: it gets its own v2 row, while old builds retain base replay.
-      return marker === key ? replayRecorded(invocation) : null;
-    }
-    throw conflict(
-      "A call with these arguments was recorded before argument hashing changed and cannot be matched exactly; it was neither replayed nor executed again.",
-      { reasonCode: "tool_invocation_replay_ambiguous", invocationId: invocation.id },
-    );
-  }
-
   /**
    * A stored row is replayed only once it has an outcome. A row still pending,
    * authorized, awaiting approval or executing has none yet, so the caller gets 409 in-progress
@@ -1754,7 +1812,10 @@ export function toolAccessPolicyService(db: Db) {
     const loaded = await loadContext(input);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
     const { ctx, redaction } = loaded;
-    const argumentsHash = redaction.summary.sha256 ?? sha256(input.request.arguments ?? {});
+    const requestIdentityHash = input.request.sideEffecting || accessDecision.decision === "require_approval"
+      ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
+      : null;
+    const argumentsHash = input.request.sideEffecting ? requestIdentityHash! : ctx.argumentsHash;
     const derivedKey = input.request.idempotencyKey == null && Boolean(input.request.sideEffecting);
     // Derived keys are server-generated and name their owner; a caller key in
     // that namespace could claim (and permanently block) another principal's
@@ -1763,7 +1824,15 @@ export function toolAccessPolicyService(db: Db) {
       throw badRequest("Idempotency keys starting with \"side_effect:\" are reserved for the server.", { reasonCode: "idempotency_key_reserved" });
     }
     const idempotencyKey = input.request.idempotencyKey
-      ?? (derivedKey ? sideEffectIdempotencyKey(ctx, argumentsHash, "v2") : null);
+      ?? (derivedKey ? sideEffectIdempotencyKey(ctx, requestIdentityHash!, 2) : null);
+    // Before key-name normalization, previews redacted only literal sensitive
+    // key names. Fork builds before the complete request identity keyed derived
+    // calls on that redaction's full-argument hash (same v2 format). A retry that
+    // spans the upgrade must find that row rather than repeat the side effect.
+    const legacyPreview = derivedKey ? summarizeAndRedact(input.request.arguments, false) : null;
+    const priorFullHashKey = legacyPreview?.summary.sha256
+      ? sideEffectIdempotencyKey(ctx, legacyPreview.summary.sha256, 2)
+      : null;
     const store = async (writer: InvocationWriter) => {
       if (idempotencyKey) {
         const existing = await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer);
@@ -1782,22 +1851,62 @@ export function toolAccessPolicyService(db: Db) {
           if (winner) return replayRecorded(winner);
         }
       }
-      const legacyKey = derivedKey ? sideEffectIdempotencyKey(ctx, redaction.legacyArgumentsHash, "legacy") : null;
-      let storageKey = idempotencyKey;
-      if (legacyKey) {
-        const [legacy] = await writer.select().from(toolInvocations).where(and(
-          eq(toolInvocations.companyId, ctx.companyId),
-          eq(toolInvocations.idempotencyKey, legacyKey),
-        ));
-        if (legacy) {
-          const replay = replayLegacyInvocation(ctx, legacy, idempotencyKey!);
-          if (replay) return replay;
-        } else {
-          // Keep the actual invocation under the key old binaries read. Its
-          // server-owned JSONB marker identifies the full arguments for new
-          // binaries, with no schema change or unsynchronized shadow outcome.
-          // If that legacy key is occupied, use the principal-scoped full key.
-          storageKey = legacyKey;
+      if (derivedKey && priorFullHashKey && priorFullHashKey !== idempotencyKey) {
+        const prior = await callerInvocationByIdempotencyKey(ctx, priorFullHashKey, writer);
+        if (prior && !failureReplayExpired(prior)) return replayRecorded(prior);
+      }
+      if (legacyPreview && requestIdentityHash) {
+        // Before complete request identities, default keys used shortened and
+        // redacted preview hashes. Check both historical key-redaction variants
+        // (the summary digest and the display-preview digest earlier builds
+        // persisted) so upgrading cannot silently repeat a completed or
+        // uncertain write.
+        const legacyKeys = [...new Set([
+          requestIdentityHash,
+          redaction.summary.sha256!,
+          redaction.legacyArgumentsHash,
+          legacyPreview.summary.sha256!,
+          legacyPreview.legacyArgumentsHash,
+        ].map((hash) => sideEffectIdempotencyKey(ctx, hash, 1)))];
+        const legacyInvocations = legacyKeys.length ? await writer.select().from(toolInvocations).where(and(
+          eq(toolInvocations.companyId, input.companyId),
+          inArray(toolInvocations.idempotencyKey, legacyKeys),
+        )) : [];
+        for (const legacy of legacyInvocations) {
+          const marker = isRecord(legacy.argumentsSummary) ? legacy.argumentsSummary.sideEffectReplayKey : null;
+          if (typeof marker === "string") {
+            // Written under the legacy key by a fork full-hash build; its marker
+            // names the exact principal-scoped call, so another marker (another
+            // principal or a legacy-hash collision) is a different call.
+            if (marker !== idempotencyKey && marker !== priorFullHashKey) continue;
+            // Replay only this run's own outcome; an expired failure re-executes.
+            if (ownsInvocation(ctx, legacy) && !failureReplayExpired(legacy)) return replayRecorded(legacy);
+            continue;
+          }
+          if (legacy.actorType !== ctx.actorType || legacy.actorId !== ctx.actorId || legacy.agentId !== ctx.agentId) {
+            throw conflict("An earlier operation belongs to another actor. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
+              { reasonCode: "legacy_tool_idempotency_unverifiable" });
+          }
+          // An interim complete-identity row may still have the old key prefix.
+          // Its digest covers the full request when it differs from its preview.
+          if (legacy.argumentsSummary?.sha256 && legacy.argumentsHash === requestIdentityHash
+              && legacy.argumentsHash !== legacy.argumentsSummary.sha256) {
+            return replayRecorded(legacy);
+          }
+          const [actionRequest] = await writer.select({ signedArguments: toolActionRequests.signedArguments })
+            .from(toolActionRequests).where(and(eq(toolActionRequests.companyId, input.companyId),
+              eq(toolActionRequests.invocationId, legacy.id))).limit(1);
+          const original = actionRequest?.signedArguments
+            ? readSignedToolArgumentsPayload({ signedArguments: actionRequest.signedArguments,
+              invocationId: legacy.id, toolName: legacy.toolName, signingSecret: options.toolActionSigningSecret })
+            : completeLegacyArguments(legacy);
+          if (!original) throw conflict(
+            "An earlier operation has incomplete saved arguments. Reconcile its result before retrying; use a new explicit idempotency key only for an intentional new operation.",
+            { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: legacy.id },
+          );
+          if (canonicalToolArguments(original.arguments) === canonicalToolArguments(input.request.arguments)) {
+            return replayRecorded(legacy);
+          }
         }
       }
       const status = accessDecision.decision === "allow"
@@ -1807,15 +1916,15 @@ export function toolAccessPolicyService(db: Db) {
           : accessDecision.decision === "rate_limited"
             ? "rate_limited"
             : "denied";
-      const argumentsSummary = derivedKey ? { ...redaction.summary, sideEffectReplayKey: idempotencyKey } : redaction.summary;
-      const insertInvocation = (key: string | null) => writer.insert(toolInvocations).values({
+      const [invocation] = await writer.insert(toolInvocations).values({
         companyId: ctx.companyId,
-        idempotencyKey: key,
+        idempotencyKey,
         actorType: ctx.actorType,
         actorId: ctx.actorId,
         agentId: ctx.agentId,
         issueId: ctx.issueId,
         runId: ctx.heartbeatRunId,
+        gatewayId: ctx.gatewayId,
         applicationId: ctx.applicationId,
         connectionId: ctx.connectionId,
         catalogEntryId: ctx.catalogEntryId,
@@ -1827,8 +1936,9 @@ export function toolAccessPolicyService(db: Db) {
         riskLevel: ctx.riskLevel,
         toolName: ctx.toolName,
         argumentsHash,
-        argumentsSummary,
+        argumentsSummary: redaction.summary,
         policyDecision: accessDecision.decision,
+        policyExplanation: accessDecision.policyExplanation ?? null,
         matchedPolicyIds: accessDecision.matchedPolicyIds,
         approvalState: accessDecision.decision === "require_approval" ? "pending" : "not_required",
         status,
@@ -1836,19 +1946,6 @@ export function toolAccessPolicyService(db: Db) {
         errorMessage: accessDecision.allowed || accessDecision.decision === "require_approval" ? null : accessDecision.explanation,
         completedAt: accessDecision.allowed || accessDecision.decision === "require_approval" ? null : new Date(),
       }).onConflictDoNothing({ target: [toolInvocations.companyId, toolInvocations.idempotencyKey] }).returning();
-      let [invocation] = await insertInvocation(storageKey);
-      if (!invocation && storageKey === legacyKey && idempotencyKey) {
-        // Another full identity or an old binary reserved the legacy key first.
-        const [winner] = await writer.select().from(toolInvocations).where(and(
-          eq(toolInvocations.companyId, ctx.companyId),
-          eq(toolInvocations.idempotencyKey, legacyKey!),
-        ));
-        if (winner) {
-          const replay = replayLegacyInvocation(ctx, winner, idempotencyKey);
-          if (replay) return replay;
-          [invocation] = await insertInvocation(idempotencyKey);
-        }
-      }
       if (!invocation) {
         const winner = idempotencyKey && await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer);
         if (winner) return replayRecorded(winner);
@@ -1861,7 +1958,7 @@ export function toolAccessPolicyService(db: Db) {
           invocationId: invocation.id,
           issueId: ctx.issueId,
           status: "pending",
-          canonicalArgumentsHash: invocation.argumentsHash ?? argumentsHash,
+          canonicalArgumentsHash: requestIdentityHash!,
           canonicalArgumentsSummary: redaction.summary,
           requestedByAgentId: ctx.actorType === "agent" ? ctx.agentId : null,
           requestedByUserId: ctx.actorType === "user" ? ctx.actorId : null,
@@ -1871,9 +1968,8 @@ export function toolAccessPolicyService(db: Db) {
     };
     if (!derivedKey || !idempotencyKey) return store(db);
     return db.transaction(async (tx) => {
-      // Both legacy and v2 storage slots name this same full identity. Hold
-      // its lock across lookup, expired-key release, insert and approval
-      // recording, even if a different call releases the legacy slot meanwhile.
+      // The derived key names this full identity. Hold its lock across lookup,
+      // expired-key release, insert and approval recording.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${idempotencyKey}, 0))`);
       return store(tx);
     });

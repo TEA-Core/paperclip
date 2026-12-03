@@ -1,6 +1,14 @@
 #!/bin/sh
 set -e
 
+# Timestamped progress lines make the pre-start phase (container start to
+# the first app log line) measurable from the container log alone.
+log() {
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) docker-entrypoint.sh: $*"
+}
+
+log "starting"
+
 # Capture runtime UID/GID from environment variables, defaulting to 1000
 PUID=${USER_UID:-1000}
 PGID=${USER_GID:-1000}
@@ -16,10 +24,16 @@ if [ "$(id -u)" -ne 0 ]; then
         echo "docker-entrypoint.sh: running unprivileged as $(id -u):$(id -g); cannot remap to requested ${PUID}:${PGID}" >&2
     fi
     umask 002
+    log "starting app as $(id -u):$(id -g)"
     exec "$@"
 fi
 
-# Adjust the node user's UID/GID if they differ from the runtime request
+# Adjust the node user's UID/GID if they differ from the runtime request.
+#
+# FORK DIVERGENCE: upstream #16475 moves the passwd home away during the remap
+# so usermod skips the app home, and relies on its recursive ownership repair
+# below to re-own the tree. This fork forbids that recursive repair (see the
+# block below), so the remap keeps usermod's own re-owning of the home.
 if [ "$(id -u node)" -ne "$PUID" ]; then
     echo "Updating node UID to $PUID"
     usermod -o -u "$PUID" node
@@ -372,4 +386,5 @@ if [ -n "${PAPERCLIP_AGENT_UID:-}" ]; then
     echo "docker-entrypoint.sh: warning: PAPERCLIP_AGENT_UID is set but CAP_KILL/CAP_FOWNER could not be granted (${cap_probe_err:-capsh unavailable}). Starting without them: the server cannot signal agent processes, so run timeouts will fail with EPERM and leave runtimes orphaned, and cannot chmod agent-owned files in mixed-ownership worktrees, so pnpm linkBin will EPERM during provision. Restore the KILL and FOWNER capabilities to fix this." >&2
 fi
 
+log "starting app as node"
 exec gosu node "$@"

@@ -33,7 +33,7 @@ import {
   applyIssueExecutionPolicyTransition,
   normalizeIssueExecutionPolicy,
 } from "../services/issue-execution-policy.ts";
-import { withBuiltInAgentMarker } from "../services/built-in-agent-metadata.ts";
+import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.ts";
 import { issueService } from "../services/issues.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();

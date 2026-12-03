@@ -1,9 +1,10 @@
+import { removePluginWorkspace } from "../services/plugin-workspaces.js";
 import { canActorReadWorkspaceOperation } from "../services/heartbeat-run-privacy.js";
 import { canActorReadExecutionWorkspace, executionWorkspaceReadSqlCondition } from "../services/authorization.js";
 import { spawn } from "node:child_process";
 import { accessSync, constants as fsConstants, existsSync } from "node:fs";
 import path from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { issueComments, issues, projects, projectWorkspaces } from "@paperclipai/db";
@@ -96,7 +97,7 @@ function resolveFallbackSeedSourceConfigPath(baseWorkspaceCwd: string): string |
 
 export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: PluginWorkerManager } = {}) {
   const router = Router();
-  const svc = executionWorkspaceService(db);
+  const svc = executionWorkspaceService(db, { pluginWorkerManager: opts.pluginWorkerManager });
   const access = accessService(db);
   const workspaceOperationsSvc = workspaceOperationService(db);
   const runtimeLeases = workspaceRuntimeLeaseService(db);
@@ -146,6 +147,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       issueId: req.query.issueId as string | undefined,
       status: req.query.status as string | undefined,
       reuseEligible: req.query.reuseEligible === "true",
+      selectableForTask: req.query.selectableForTask === "true",
     };
     const workspaces = req.query.summary === "true"
       ? await svc.listSummaries(companyId, filters)
@@ -331,7 +333,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             and(
               eq(projectWorkspaces.id, existing.projectWorkspaceId),
               eq(projectWorkspaces.companyId, existing.companyId),
-              eq(projectWorkspaces.projectId, existing.projectId),
+              existing.projectId ? eq(projectWorkspaces.projectId, existing.projectId) : sql`false`,
             ),
           )
           .then((rows) => rows[0] ?? null)
@@ -1201,10 +1203,12 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     // project), and a project_primary row never takes a new branch. An unchanged branch is left alone
     // (a project_primary row sits on its default).
     if (typeof req.body.branchName === "string" && req.body.branchName !== existing.branchName) {
-      const projectRefs = await db
-        .select({ defaultRef: projectWorkspaces.defaultRef, repoRef: projectWorkspaces.repoRef })
-        .from(projectWorkspaces)
-        .where(and(eq(projectWorkspaces.companyId, existing.companyId), eq(projectWorkspaces.projectId, existing.projectId)));
+      const projectRefs = existing.projectId
+        ? await db
+          .select({ defaultRef: projectWorkspaces.defaultRef, repoRef: projectWorkspaces.repoRef })
+          .from(projectWorkspaces)
+          .where(and(eq(projectWorkspaces.companyId, existing.companyId), eq(projectWorkspaces.projectId, existing.projectId)))
+        : [];
       if (isProtectedDeliveryBranch({
         branch: req.body.branchName,
         defaultRefs: [existing.baseRef, req.body.baseRef, ...projectRefs.flatMap((ref) => [ref.defaultRef, ref.repoRef])],
@@ -1431,6 +1435,10 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
               executionWorkspaceId: existing.id,
               workspaceCwd: existing.cwd,
             });
+            if (workspace.providerType === "plugin") {
+              await removePluginWorkspace(db, opts.pluginWorkerManager, workspace, readiness.git?.headSha ?? null);
+              return { cleaned: true, warnings: [] };
+            }
             return cleanupExecutionWorkspaceArtifacts({
               workspace: existing,
               projectWorkspace,

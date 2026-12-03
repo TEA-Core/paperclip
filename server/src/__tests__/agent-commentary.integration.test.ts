@@ -213,6 +213,7 @@ describe("internal agent commentary through both transports", () => {
     await submitAgentCommentary(server.db, { companyId: f.companyId, agentId, runId }, { ...input, kind: "complaint" });
     expect((await rows({ ...f, runId }))[0].issueId).toBeNull();
     if (owner === "agent") {
+      await server.db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.id, agentId));
       await agentService(server.db).remove(agentId);
       // Fork agent deletion is a tombstone that retains the agent and run rows,
       // so the commentary stays with that retained history.

@@ -12,7 +12,7 @@ async function json(response: APIResponse) {
   return response.json();
 }
 
-for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "queued_interrupt", "automatic_message"] as const) {
+for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "message", "queued_retry", "automatic_message"] as const) {
   test(`legacy startup hold: ${action} reaches a new agent response`, async ({ page, request }) => {
     // SUP-17651 board decision 302d393f / exec-CTO ruling 75dd7e23 + correction b4441ea3:
     // the two retry variants (thread_retry, inbox_retry) were quarantined because the
@@ -62,7 +62,7 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
     try {
       await writeFile(path.join(root, "continued"), "ready");
       const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
-        name: "Recovery fixture", role: "engineer", adapterType: "claude_local",
+        name: "Recovery fixture", role: "engineer", adapterType: "claude_local", runner: "legacy",
         adapterConfig: { engine: "acp", cwd: root, stateDir: path.join(root, "state"),
           agentCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve("scripts/mcp-fixtures/servers/acp-stop-agent.mjs"))}`,
           // Fork divergence (SUP-13716 local ACP credential gate, slice 2c): upstream 9031516a7
@@ -72,12 +72,15 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
           // unless fileless auth is configured, so the recovered run never reaches the fixture. A
           // placeholder subscription token is that gate's own bypass; the fixture never reads it
           // and billing stays `subscription`, so every recovery assertion below is unchanged.
-          env: { PAPERCLIP_STOP_FIXTURE_ROOT: root, PAPERCLIP_STOP_FIXTURE_FINISH_TASK: "1", CLAUDE_CODE_OAUTH_TOKEN: "paperclip-e2e-fixture-placeholder" } },
+          // The ACP fixture has no provider login. Use a fixture key to keep setup offline.
+          env: { ANTHROPIC_API_KEY: "acp-stop-fixture-key", PAPERCLIP_STOP_FIXTURE_ROOT: root, PAPERCLIP_STOP_FIXTURE_FINISH_TASK: "1", CLAUDE_CODE_OAUTH_TOKEN: "paperclip-e2e-fixture-placeholder" } },
         runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
       } }));
       // SUP-21902: the fixture closes this task at Tier 2, so the task needs a repo-backed
       // project, the company GitHub credential, and a recorded merged pull_request work product.
       const project = await seedTier2Project(request, company.id, "Legacy recovery repo", root);
+      await expect.poll(async () => (await json(await request.get(`/api/agents/${agent.id}`))).lifecycleState,
+        { timeout: 45_000 }).toBe("ready");
       const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: {
         title: "Continue after startup failure", description: "Answer the pending follow-up once.",
         status: "backlog", assigneeAgentId: agent.id,
@@ -94,7 +97,7 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
       // Seed the historical incident, then exercise all recovery through the UI.
       // No adapter.invoke or new dispatch identity exists on this pre-upgrade run.
       await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId: company.id, agentId: agent.id,
-        status: "failed", runtimeMode: "legacy", processPid: action === "queued_interrupt" ? process.pid : 999999999,
+        status: "failed", runtimeMode: "legacy", processPid: action === "queued_retry" ? process.pid : 999999999,
         responsibleUserId: issue.responsibleUserId, errorCode: "process_lost", error: "Server restarted during startup",
         startedAt: new Date(Date.now() - 10_000), finishedAt: new Date(Date.now() - 5_000),
         contextSnapshot: { issueId: issue.id },
@@ -105,18 +108,18 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
         evidence: { runId: sourceRunId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } },
       });
       await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issue.id));
-      if (action === "queued_interrupt") {
+      if (action === "queued_retry") {
         await db.insert(authUsers).values({ id: "original-board", name: "Original author", email: "original-author@example.test",
           createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
         await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user",
           principalId: "original-board", membershipRole: "operator", status: "active" });
       }
-      if (action === "queued_interrupt" || action === "automatic_message") {
+      if (action === "queued_retry" || action === "automatic_message") {
         const commentId = randomUUID();
         // Reproduce a real user comment saved while the failed run was active,
         // including queues originally created by a system wake.
         await db.insert(issueComments).values({ id: commentId, companyId: company.id, issueId: issue.id,
-          authorType: "user", authorUserId: action === "queued_interrupt" ? "original-board" : "local-board", body: "Approved",
+          authorType: "user", authorUserId: action === "queued_retry" ? "original-board" : "local-board", body: "Approved",
           createdAt: new Date(Date.now() - 8_000),
         });
         await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: agent.id,
@@ -128,13 +131,12 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
       const taskUrl = `/${company.issuePrefix}/issues/${issue.identifier}`;
       await page.goto(action === "inbox_retry" ? `/${company.issuePrefix}/inbox/all` : taskUrl);
       if (action === "task_retry") {
-        const notice = page.getByRole("status", { name: "Task recovery" });
+        const notice = page.getByRole("status", { name: "Task status" });
         // Retry renders only after the async runs query resolves; allow a loaded shard the same 45s as below.
         await expect(notice.getByRole("button", { name: "Retry", exact: true })).toBeVisible({ timeout: 45_000 });
-        await expect(notice).toContainText("Server restarted during startup");
-        await expect(notice).toContainText("Automatic recovery stopped.");
-        await expect(notice.getByRole("link", { name: "Inspect run" }))
-          .toHaveAttribute("href", new RegExp(`/agents/${agent.id}/runs/${sourceRunId}$`));
+        await expect(notice).toContainText("Couldn’t finish this attempt. Your message is saved.");
+        await expect(page.getByText("Automatic recovery stopped.", { exact: true })).toHaveCount(0);
+        await expect(notice.getByRole("link", { name: "Inspect run" })).toHaveCount(0);
         await expect(notice.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
         // A one-shot read can land on a notice node React is replacing; a detached node computes
         // empty styles (NaN border), so poll until the attached notice reports its presentation.
@@ -144,7 +146,7 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
         });
         await expect.poll(async () => parseFloat((await readPresentation()).border)).toBeGreaterThan(0);
         await expect.poll(async () => (await readPresentation()).background).not.toBe("rgba(0, 0, 0, 0)");
-        await test.info().attach("recovery-notice", { body: await notice.screenshot(), contentType: "image/png" });
+        await test.info().attach("task-retry", { body: await notice.screenshot(), contentType: "image/png" });
       }
       if (action === "queued_interrupt") {
         const interrupt = page.getByRole("button", { name: "Interrupt", exact: true });
@@ -159,12 +161,48 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
         // so no sweep can promote the queue before the click while the button is verified.
         await releaseDispatchQuiesce();
         await interrupt.click();
+      }
+      if (action === "retry_after_reload") {
+        await page.reload();
+        await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
+      }
+      if (action === "queued_retry") {
+        await expect(page.getByRole("button", { name: "Interrupt", exact: true })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Steer", exact: true })).toHaveCount(0);
+        const retry = page.getByRole("button", { name: "Retry", exact: true });
+        await expect(retry).toBeEnabled();
+        await page.route((url) => url.pathname === `/api/issues/${issue.id}/retry`, async route => {
+          if (route.request().method() !== "POST") return route.continue();
+          await db.update(heartbeatRuns).set({ processPid: 999999999 }).where(eq(heartbeatRuns.id, sourceRunId));
+          await route.continue();
+        }, { times: 1 });
+        const [response] = await Promise.all([
+          page.waitForResponse(response => response.request().method() === "POST" &&
+            new URL(response.url()).pathname === `/api/issues/${issue.id}/retry` &&
+            response.request().postDataJSON()?.observedRunId === sourceRunId),
+          retry.click(),
+        ]);
+        expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
       } else if (action === "automatic_message") {
         // No Retry, duplicate message, or status change: the saved input runs.
       } else if (action === "message") {
         await page.getByRole("textbox", { name: "editable markdown" }).fill("Please continue the pending follow-up.");
         await releaseDispatchQuiesce();
         await page.getByRole("button", { name: "Send", exact: true }).click();
+      } else if (action === "inbox_retry") {
+        // Navigation can cancel the mutation before its request is sent.
+        const [response] = await Promise.all([
+          page.waitForResponse((response) => {
+            const request = response.request();
+            return request.method() === "POST"
+              && new URL(response.url()).pathname.endsWith(`/issues/${issue.id}/retry`)
+              && request.postDataJSON()?.observedRunId === sourceRunId;
+          }),
+          page.getByRole("button", { name: "Retry", exact: true }).click(),
+        ]);
+        expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
+        await page.goto(taskUrl);
       } else {
         // SUP-17740 (server-path drive, exec-CTO b4441ea3 §2): instead of waiting for and
         // clicking the UI affordance -- which the seeded state deliberately withholds, the
@@ -336,7 +374,7 @@ for (const action of ["task_retry", "thread_retry", "inbox_retry", "message", "q
       ).toEqual([]);
       expect(runs.find(run => run.id === sourceRunId)).toMatchObject({ status: "failed", resultJson: null });
       const prompts = await readFile(path.join(root, "prompts"), "utf8");
-      if (action === "queued_interrupt" || action === "automatic_message") {
+      if (action === "queued_retry" || action === "automatic_message") {
         expect(prompts).toContain("Approved");
         await expect(page.getByRole("button", { name: "Interrupt", exact: true })).toHaveCount(0);
       }

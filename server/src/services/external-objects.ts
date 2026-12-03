@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNull, isNotNull, lte, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, isNotNull, lte, lt, not, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companies, documents, externalObjectMentions, externalObjects, issueComments, issueDocuments, issues, plugins } from "@paperclipai/db";
 import {
@@ -73,7 +73,7 @@ export type ExternalObjectResolveResult =
   | { ok: true; snapshot: ExternalObjectResolverSnapshot }
   | {
       ok: false;
-      liveness: Extract<ExternalObjectLivenessState, "auth_required" | "unreachable">;
+      liveness: Extract<ExternalObjectLivenessState, "auth_required" | "rate_limited" | "unreachable">;
       errorCode: string;
       errorMessage?: string | null;
       retryAfterSeconds?: number;
@@ -175,6 +175,9 @@ function addSeconds(date: Date, seconds: number) {
 }
 
 function visibleLiveness(object: ExternalObjectRecord, now = new Date()): ExternalObjectLivenessState {
+  // Terminal objects are never refreshed again, so "stale" (refresh overdue) is
+  // misleading — their resolved status is final. Keep the last liveness as-is.
+  if (object.isTerminal) return object.liveness;
   if (object.liveness === "fresh" && object.nextRefreshAt && object.nextRefreshAt <= now) {
     return "stale";
   }
@@ -755,7 +758,7 @@ export function externalObjectService(
       byLiveness[object.liveness] = (byLiveness[object.liveness] ?? 0) + 1;
       const livenessTone = object.liveness === "auth_required" || object.liveness === "unreachable"
         ? "danger"
-        : object.liveness === "stale"
+        : object.liveness === "rate_limited" || object.liveness === "stale"
         ? "warning"
         : object.statusTone;
       if (severityRank[livenessTone] > severityRank[highestSeverity]) highestSeverity = livenessTone;
@@ -926,7 +929,7 @@ export function externalObjectService(
       const [updated] = await db
         .update(externalObjects)
         .set({
-          liveness: visibleLiveness(object, now) === "fresh" ? "stale" : object.liveness,
+          liveness: object.isTerminal ? object.liveness : visibleLiveness(object, now) === "fresh" ? "stale" : object.liveness,
           nextRefreshAt: addSeconds(now, NO_RESOLVER_BACKOFF_SECONDS),
           refreshStartedAt: null,
           refreshToken: null,
@@ -940,10 +943,15 @@ export function externalObjectService(
 
     const result = pluginResult ?? await resolver!.resolve({ companyId: object.companyId, object });
     if (!result.ok) {
+      // A failed refresh means the object's status is currently unknown, not
+      // terminal. Clear a previous terminal verdict so the object keeps being
+      // scheduled for automatic refresh and self-heals (e.g. a GitHub "not
+      // found" that later resolves once repo access improves).
       const [updated] = await db
         .update(externalObjects)
         .set({
           liveness: result.liveness,
+          isTerminal: false,
           lastErrorAt: now,
           lastErrorCode: result.errorCode,
           lastErrorMessage: sanitizeErrorMessage(result.errorMessage),
@@ -1188,39 +1196,60 @@ export function externalObjectService(
 
   async function refreshDueObjectsUnchecked(companyId: string, limit = 50, now = new Date()) {
     const staleRefreshStartedBefore = new Date(now.getTime() - DEFAULT_REFRESH_LEASE_SECONDS * 1000);
+    // Terminal objects are usually skipped forever, but a GitHub "not found"
+    // verdict is only trustworthy while the repository is actually visible to
+    // the configured credentials. GitHub hides inaccessible (often private)
+    // repos behind a 404, so a not-found object can become resolvable later
+    // when credentials or repo visibility improve. Re-check objects that were
+    // frozen as "not found" before the repository probe existed so they
+    // self-heal instead of freezing. Once the provider has probed the repo and
+    // confirmed it is visible (data.probeVerified = "true"), the not-found
+    // verdict is definitive, so stop re-polling that object to avoid burning
+    // the company's GitHub API budget on deleted references forever.
+    const probeVerifiedNotFound = sql`coalesce(${externalObjects.data}->>'probeVerified', 'false') = 'true'`;
+    const refreshable = or(
+      eq(externalObjects.isTerminal, false),
+      // SUP-16283: refreshable = non-terminal, OR a `not_found` row still
+      // within its bounded re-resolve budget. A `not_found` row is written
+      // isTerminal:true by the provider but is often a transient 404; without
+      // this it would be excluded forever and the row's missing headRef would
+      // permanently disarm the delivery-identity gate. Genuinely-absent
+      // objects stop after NOT_FOUND_MAX_RETRIES re-resolves.
+      //
+      // SUP-22042 recovery tier: a capped `not_found` row that carries a
+      // delivery identity (GitHub pull request) REMAINS selectable past the
+      // fast budget, on the slow NOT_FOUND_RECOVERY_INTERVAL_SECONDS cadence
+      // the resolve path writes — so a transient 404 longer than the fast
+      // budget cannot permanently hide a delivered PR's head (SUP-20766).
+      // Genuinely final terminal states (merged/closed) never match
+      // `not_found`, and non-PR or non-GitHub `not_found` rows keep the
+      // SUP-16283 cap and stay excluded once their budget is spent.
+      // Fork bounded budgets apply even to probe-verified rows: a visible
+      // repository still returns transient PR 404s (SUP-20766), and the budget
+      // and slow cadence bound the API cost upstream's exclusion protects.
+      and(
+        eq(externalObjects.statusKey, "not_found"),
+        sql`(coalesce((${externalObjects.data} ->> 'notFoundRetries')::int, 0) < ${NOT_FOUND_MAX_RETRIES})`,
+      ),
+      and(
+        eq(externalObjects.providerKey, "github"),
+        eq(externalObjects.objectType, "pull_request"),
+        eq(externalObjects.statusKey, "not_found"),
+      ),
+      and(
+        eq(externalObjects.isTerminal, true),
+        eq(externalObjects.providerKey, "github"),
+        eq(externalObjects.statusKey, "not_found"),
+        not(probeVerifiedNotFound),
+      ),
+    )!;
     const due = await db
       .select({ id: externalObjects.id })
       .from(externalObjects)
       .where(
         and(
           eq(externalObjects.companyId, companyId),
-          // SUP-16283: refreshable = non-terminal, OR a `not_found` row still
-          // within its bounded re-resolve budget. A `not_found` row is written
-          // isTerminal:true by the provider but is often a transient 404; without
-          // this it would be excluded forever and the row's missing headRef would
-          // permanently disarm the delivery-identity gate. Genuinely-absent
-          // objects stop after NOT_FOUND_MAX_RETRIES re-resolves.
-          //
-          // SUP-22042 recovery tier: a capped `not_found` row that carries a
-          // delivery identity (GitHub pull request) REMAINS selectable past the
-          // fast budget, on the slow NOT_FOUND_RECOVERY_INTERVAL_SECONDS cadence
-          // the resolve path writes — so a transient 404 longer than the fast
-          // budget cannot permanently hide a delivered PR's head (SUP-20766).
-          // Genuinely final terminal states (merged/closed) never match
-          // `not_found`, and non-PR or non-GitHub `not_found` rows keep the
-          // SUP-16283 cap and stay excluded once their budget is spent.
-          or(
-            eq(externalObjects.isTerminal, false),
-            and(
-              eq(externalObjects.statusKey, "not_found"),
-              sql`(coalesce((${externalObjects.data} ->> 'notFoundRetries')::int, 0) < ${NOT_FOUND_MAX_RETRIES})`,
-            ),
-            and(
-              eq(externalObjects.providerKey, "github"),
-              eq(externalObjects.objectType, "pull_request"),
-              eq(externalObjects.statusKey, "not_found"),
-            ),
-          ),
+          refreshable,
           lte(externalObjects.nextRefreshAt, now),
           or(
             isNull(externalObjects.refreshStartedAt),

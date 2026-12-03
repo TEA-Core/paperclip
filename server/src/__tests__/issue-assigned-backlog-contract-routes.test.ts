@@ -141,6 +141,10 @@ const mockDb = {
   ) => callback({ select: mockDb.select }),
 };
 
+vi.mock("../services/fast-responses.js", () => ({
+  enqueueFastResponse: vi.fn(async () => undefined),
+}));
+
 async function createApp() {
   const { issueRoutes } = await vi.importActual<typeof import("../routes/issues.js")>(
     "../routes/issues.js",
@@ -259,6 +263,7 @@ describe("assigned backlog creation contract", () => {
         assigneeAgentId,
         status: "todo",
       }),
+      expect.anything(),
     );
     expect(res.body).toEqual(expect.objectContaining({
       assigneeAgentId,
