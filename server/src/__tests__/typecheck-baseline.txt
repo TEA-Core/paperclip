@@ -606,7 +606,6 @@ server/src/__tests__/helpers/paperclip-semantic-conformance.ts(520,91): TS2345
 server/src/__tests__/helpers/paperclip-semantic-conformance.ts(524,93): TS2345
 server/src/__tests__/helpers/paperclip-semantic-conformance.ts(54,24): TS2749
 server/src/__tests__/helpers/route-test-harness.ts(24,14): TS4023
-server/src/__tests__/http-log-redaction.test.ts(310,20): TS2339
 server/src/__tests__/inbox-archive-routes.test.ts(227,23): TS2502
 server/src/__tests__/instance-settings-routes.test.ts(1404,49): TS2345
 server/src/__tests__/instrumentation.test.ts(310,70): TS2307
