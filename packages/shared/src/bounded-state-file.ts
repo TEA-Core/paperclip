@@ -106,10 +106,17 @@ export function isLinkRefusal(error: unknown): boolean {
   return error instanceof BoundedStateFileError && (error.code === "parent_symlink" || error.code === "symlink");
 }
 
-const PERMISSION_RECOVERY =
+const RUN_AS_OWNER = " or run Paperclip as the owner of the state directory.";
+
+const READ_PERMISSION_RECOVERY =
   "This user needs read and search permission on the state file and on every directory below its trusted state root;"
-  + " search-only directories are refused. Grant that permission (for example `chmod u+rx` on the directory) or run"
-  + " Paperclip as the owner of the state directory.";
+  + " search-only directories are refused. Grant that permission (for example `chmod u+rx` on the directory)"
+  + RUN_AS_OWNER;
+
+const WRITE_PERMISSION_RECOVERY =
+  "This user needs write and search permission on the state directory. Grant that permission (for example"
+  + " `chmod u+rwx` on the directory)"
+  + RUN_AS_OWNER;
 
 function errorCode(error: unknown): string | undefined {
   return error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
@@ -120,10 +127,15 @@ function errorCode(error: unknown): string | undefined {
  * message names the descriptor path (`/proc/self/fd/<n>/...`) that the walk
  * used, not the state file the caller asked for.
  */
-function fsFailure(filePath: string, detail: string, error: unknown): BoundedStateFileError {
+function fsFailure(
+  filePath: string,
+  detail: string,
+  error: unknown,
+  recovery: string = READ_PERMISSION_RECOVERY,
+): BoundedStateFileError {
   const code = errorCode(error);
   if (code === "EACCES" || code === "EPERM") {
-    return new BoundedStateFileError("permission_denied", filePath, `${detail}: permission denied. ${PERMISSION_RECOVERY}`);
+    return new BoundedStateFileError("permission_denied", filePath, `${detail}: permission denied. ${recovery}`);
   }
   return new BoundedStateFileError("io_error", filePath, `${detail}${code ? ` (${code})` : ""}.`);
 }
@@ -546,7 +558,7 @@ export function writeStateFileAtomic(
     fs.fsyncSync(directory.fd);
   } catch (error) {
     if (error instanceof BoundedStateFileError) throw error;
-    throw fsFailure(filePath, step, error);
+    throw fsFailure(filePath, step, error, WRITE_PERMISSION_RECOVERY);
   } finally {
     if (fd !== null) closeQuietly(fd);
     // Only a temporary file this call created is removed. Whatever else sits at

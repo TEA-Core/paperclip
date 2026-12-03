@@ -447,9 +447,15 @@ describe("writeStateFileAtomic", () => {
       expect(error).toBeInstanceOf(BoundedStateFileError);
       expect((error as BoundedStateFileError).code).toBe("permission_denied");
       expect((error as Error).message).toContain(filePath);
-      expect((error as Error).message).toContain("chmod u+rx");
+      expect((error as Error).message).toContain("write and search permission");
+      expect((error as Error).message).toContain("chmod u+rwx");
       expect((error as Error).message).not.toContain("/proc/self/fd");
     }
+
+    // The advised permission lets the same write through.
+    fs.chmodSync(stateDirectory, fs.statSync(stateDirectory).mode | 0o700);
+    writeStateFileAtomic(filePath, "{}", { trustedRoot: root });
+    expect(readBoundedStateFile(filePath, { trustedRoot: root })?.toString("utf8")).toBe("{}");
   });
 
   // The rename names both entries through the walked directory descriptor, so
