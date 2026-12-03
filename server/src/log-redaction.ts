@@ -252,13 +252,14 @@ const PEM_PRIVATE_KEY_RE =
 /**
  * Masks secret-shaped tokens in free text with {@link SECRET_REDACTION_TOKEN}.
  *
- * Assignment patterns run before value patterns: `FOO_SECRET=eyJ...` must be
- * consumed as one assignment, otherwise the JWT is replaced first and the
- * assignment pattern then rewrites the marker into garbage.
+ * Gateway tokens run first so a bounded assignment or Bearer match cannot
+ * consume their prefix and leave a secret suffix behind. Other value patterns
+ * run after assignments to preserve the surrounding redaction markers.
  */
 export function redactSecretTokens(input: string): string {
   if (!input) return input;
   return input
+    .replace(GATEWAY_TOKEN_RE, SECRET_REDACTION_TOKEN)
     .replace(SECRET_ESCAPED_JSON_ASSIGNMENT_RE, `$1${SECRET_REDACTION_TOKEN}`)
     .replace(SECRET_QUOTED_ASSIGNMENT_RE, `$1${SECRET_REDACTION_TOKEN}`)
     .replace(SECRET_BARE_ASSIGNMENT_RE, `$1${SECRET_REDACTION_TOKEN}`)
@@ -268,7 +269,6 @@ export function redactSecretTokens(input: string): string {
     .replace(SUPABASE_SECRET_KEY_RE, SECRET_REDACTION_TOKEN)
     .replace(PREFIXED_API_KEY_RE, SECRET_REDACTION_TOKEN)
     .replace(VENDOR_TOKEN_RE, SECRET_REDACTION_TOKEN)
-    .replace(GATEWAY_TOKEN_RE, SECRET_REDACTION_TOKEN)
     .replace(JWT_RE, SECRET_REDACTION_TOKEN)
     .replace(PEM_PRIVATE_KEY_RE, SECRET_REDACTION_TOKEN);
 }

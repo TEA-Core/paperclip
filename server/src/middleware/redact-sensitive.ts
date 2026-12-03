@@ -181,32 +181,73 @@ export function redactHttpLogPayload(value: unknown): unknown {
   return redactWalk(value, 0, true);
 }
 
+const MAX_ERROR_LOG_DEPTH = 50;
+const MAX_ERROR_LOG_NODES = 2048;
+const MAX_ERROR_LOG_CHARACTERS = 64 * 1024;
+
 /**
- * Masks credential-shaped tokens in every string of a serialized error while
- * otherwise keeping what JSON serialization of it would emit.
+ * Mask error string values without mutating their source. Keep ordinary JSON
+ * representations, but fail closed if hostile or oversized details cannot be
+ * safely copied. Logging from a response's finish listener must never throw.
  */
-export function redactErrorLogStrings(
-  value: unknown,
-  ancestors: Set<object> = new Set(),
-): unknown {
-  if (typeof value === "string") return redactSecretTokens(value);
-  if (value === null || typeof value !== "object") return value;
-  if (ancestors.has(value)) return "[Circular]";
-  ancestors.add(value);
-  const { toJSON } = value as { toJSON?: unknown };
-  const redacted =
-    typeof toJSON === "function"
-      ? redactErrorLogStrings(toJSON.call(value), ancestors)
-      : Array.isArray(value)
-        ? value.map((entry) => redactErrorLogStrings(entry, ancestors))
-        : Object.fromEntries(
-            Object.entries(value).map(([key, entry]) => [
-              key,
-              redactErrorLogStrings(entry, ancestors),
-            ]),
-          );
-  ancestors.delete(value);
-  return redacted;
+export function redactErrorLogStrings(value: unknown): unknown {
+  const ancestors = new Set<object>();
+  let remainingNodes = MAX_ERROR_LOG_NODES;
+  let remainingCharacters = MAX_ERROR_LOG_CHARACTERS;
+
+  function consumeCharacters(length: number) {
+    remainingCharacters -= length;
+    if (remainingCharacters < 0) throw new RangeError("Error log size limit");
+  }
+
+  function visit(entry: unknown, depth: number): unknown {
+    if (depth > MAX_ERROR_LOG_DEPTH || --remainingNodes < 0) {
+      throw new RangeError("Error log traversal limit");
+    }
+    if (typeof entry === "string") {
+      consumeCharacters(entry.length);
+      return redactSecretTokens(entry);
+    }
+    if (entry === null || (typeof entry !== "object" && typeof entry !== "function")) return entry;
+    if (ancestors.has(entry)) return "[Circular]";
+    ancestors.add(entry);
+
+    const { toJSON } = entry as { toJSON?: unknown };
+    let redacted: unknown;
+    if (typeof toJSON === "function") {
+      redacted = visit(Reflect.apply(toJSON, entry, []), depth + 1);
+    } else if (typeof entry === "function") {
+      redacted = undefined;
+    } else if (Array.isArray(entry)) {
+      const length = entry.length;
+      if (length > remainingNodes) throw new RangeError("Error log traversal limit");
+      const items: unknown[] = [];
+      for (let index = 0; index < length; index++) {
+        items.push(visit(entry[index], depth + 1));
+      }
+      redacted = items;
+    } else {
+      const fields: Record<string, unknown> = Object.create(null);
+      // Avoid eagerly copying every property of an oversized error object.
+      for (const key in entry) {
+        if (--remainingNodes < 0) throw new RangeError("Error log traversal limit");
+        if (!Object.hasOwn(entry, key)) continue;
+        consumeCharacters(key.length);
+        fields[key] = visit((entry as Record<string, unknown>)[key], depth + 1);
+      }
+      redacted = fields;
+    }
+    ancestors.delete(entry);
+    return redacted;
+  }
+
+  try {
+    // This boundary encloses every property access, proxy enumeration and
+    // toJSON call. Never return the original value or exception on failure.
+    return visit(value, 0);
+  } catch {
+    return REDACTED;
+  }
 }
 
 function collectSensitiveStringValuesInto(

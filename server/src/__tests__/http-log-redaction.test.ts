@@ -1,5 +1,7 @@
+import { once } from "node:events";
 import { createServer, request as httpRequest } from "node:http";
 import { Writable } from "node:stream";
+import { setImmediate as waitForImmediate } from "node:timers/promises";
 import express from "express";
 import pino from "pino";
 import { pinoHttp } from "pino-http";
@@ -38,9 +40,11 @@ describe("HTTP logger redaction", () => {
       },
     });
     const app = express();
+    let receivedRequest: express.Request | undefined;
     app.use(express.json({ limit: "1mb" }));
     app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
     app.post("/api/tool-gateway/tools/call", (req, res, next) => {
+      receivedRequest = req;
       // Redaction must not mutate the input seen by authentication or handlers.
       expect(req.header("x-paperclip-tool-gateway-token")).toBe(headerToken);
       expect(req.header("authorization")).toBe(`Bearer ${errorToken}`);
@@ -76,6 +80,12 @@ describe("HTTP logger redaction", () => {
       .set("x-paperclip-tool-gateway-token", headerToken)
       .set("authorization", `Bearer ${errorToken}`)
       .send(body);
+    // Inspect the request after the finish listener has emitted the log, not
+    // only before logging starts: serializers must not mutate authentication
+    // input or parsed tool arguments while building their redacted copies.
+    await waitForImmediate();
+    expect(receivedRequest?.body).toEqual(body);
+    expect(receivedRequest?.header("x-paperclip-tool-gateway-token")).toBe(headerToken);
     const status = failureMode === "server-error" ? 500 : failureMode === "bare-error" ? 502 : 422;
     expect(response.status).toBe(status);
     const output = chunks.join("");
@@ -1019,5 +1029,60 @@ describe("HTTP logger redaction of credential-shaped free text (SUP-25336)", () 
       details: { code: "setup_rejected", hint: `retry with ${OPENAI}` },
     });
     expectNoCredential(chunks.join(""));
+  });
+});
+
+describe("HTTP error logging of hostile details", () => {
+  const secret = `pcgt_ABCDEF12-ABCD-4ABC-8DEF-ABCDEF123456.${"Z".repeat(43)}`;
+  const fail = () => { throw new Error(secret); };
+  it.each([
+    ["3000-level data", () => {
+      let detail: unknown = secret;
+      for (let index = 0; index < 3000; index++) detail = { nested: detail };
+      return detail;
+    }],
+    ["throwing getter", () => Object.defineProperty({}, "detail", { enumerable: true, get: fail })],
+    ["throwing Proxy ownKeys", () => new Proxy({}, { ownKeys: fail })],
+    ["throwing toJSON", () => ({ toJSON: fail })],
+    ["throwing toJSON getter", () => Object.defineProperty({}, "toJSON", { get: fail })],
+    ["oversized array", () => Array.from({ length: 4096 }, () => secret)],
+    ["oversized object", () => Object.fromEntries(Array.from({ length: 4096 }, (_, index) => [String(index), secret]))],
+    ["oversized text", () => `${"a".repeat(64 * 1024)}${secret}`],
+  ] as const)("keeps serving requests after logging %s", async (_label, details) => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+    const app = express();
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.post("/api/tool-gateway/tools/call", (_req, res) => {
+      Object.assign(res, { err: new HttpError(502, "tool failed", { data: details() }) });
+      res.status(502).json({ error: "tool failed" });
+    });
+    app.get("/health", (_req, res) => res.json({ ok: true }));
+    const server = createServer(app);
+    try {
+      const listening = once(server, "listening");
+      server.listen(0, "127.0.0.1");
+      await listening;
+      expect((await request(server).post("/api/tool-gateway/tools/call")).status).toBe(502);
+      const health = await request(server).get("/health");
+      expect(health.status).toBe(200);
+      expect(health.body).toEqual({ ok: true });
+      const output = chunks.join("");
+      const logs = output.trim().split("\n").map((line) => JSON.parse(line));
+      expect(logs[0].res.statusCode).toBe(502);
+      expect(logs[0].err).toBe("[REDACTED]");
+      expect(logs[1].res.statusCode).toBe(200);
+      expect(output.includes(secret)).toBe(false);
+      expect(output.includes("Z".repeat(43))).toBe(false);
+    } finally {
+      const closed = once(server, "close");
+      server.close();
+      await closed;
+    }
   });
 });

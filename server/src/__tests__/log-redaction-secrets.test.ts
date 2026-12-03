@@ -18,6 +18,31 @@ describe("redactSecretTokens — prefixed secret shapes", () => {
     expect(redactSecretTokens(expected)).toBe(expected);
   });
 
+  it.each(["pcgt", "pcgw"])("masks %s credentials with uppercase UUIDs and real 43-character secrets", (prefix) => {
+    // Gateway issuance encodes 32 random bytes as unpadded base64url.
+    const secret = Buffer.alloc(32, 0xa5).toString("base64url");
+    const token = `${prefix}_ABCDEF12-ABCD-4ABC-8DEF-ABCDEF123456.${secret}`;
+    expect(redactSecretTokens(`rejected ${token} end`)).toBe(`rejected ${SECRET_REDACTION_TOKEN} end`);
+  });
+
+  it.each(["pcgt", "pcgw"])("masks %s secrets straddling bounded generic matches", (prefix) => {
+    const token = `${prefix}_ABCDEF12-ABCD-4ABC-8DEF-ABCDEF123456.${"Z".repeat(43)}`;
+    for (let length = 400; length <= 540; length++) {
+      const value = `${"a".repeat(length)}${token}`;
+      for (const input of [
+        `ACCESS_TOKEN=${value}`,
+        `ACCESS_TOKEN="${value}"`,
+        `{"access_token":"${value}"}`,
+        `{\\"access_token\\":\\"${value}\\"}`,
+        `Authorization: Bearer ${value}`,
+        `--token ${value}`,
+      ]) {
+        // Every secret character is Z, so this also catches one-character tails.
+        expect(redactSecretTokens(input), `prefix length ${length}`).not.toContain("Z");
+      }
+    }
+  });
+
   it("leaves public gateway identifiers readable", () => {
     const input = [
       "revoke token pcgw_1a2b3c4d",
