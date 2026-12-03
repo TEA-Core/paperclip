@@ -93,6 +93,7 @@ export function artifactReviewDocumentService(db: Db, storage: StorageService) {
         contentType: assets.contentType,
         byteSize: assets.byteSize,
         originalFilename: assets.originalFilename,
+        originatingRunId: issueAttachments.originatingRunId,
         createdByAgentId: assets.createdByAgentId,
         createdByUserId: assets.createdByUserId,
       })
@@ -183,7 +184,7 @@ export function artifactReviewDocumentService(db: Db, storage: StorageService) {
       const attribution = {
         createdByAgentId: attachment.createdByAgentId ?? null,
         createdByUserId: attachment.createdByUserId ?? null,
-        createdByRunId: workProduct.createdByRunId ?? null,
+        createdByRunId: attachment.originatingRunId ?? workProduct.createdByRunId ?? null,
         sourceTrust: workProduct.sourceTrust ?? null,
       };
 

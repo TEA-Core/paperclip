@@ -23,6 +23,7 @@ import {
   issueWorkProducts,
   issueRelations,
   issues,
+  plugins,
   projectWorkspaces,
   projects,
   type Db,
@@ -282,6 +283,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       externalId: "TEA-Core/paperclip#404", title: "PR #404 TEA-Core/paperclip",
       url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
       reviewState: "none", isPrimary: true, healthStatus: "unknown",
+      authorType: "user", authorUserId: "board-user-1",
       metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
     });
 
@@ -2960,6 +2962,122 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         rmSync(cwd, { recursive: true, force: true });
       }
     });
+
+    // SUP-25804 (release assurance M5): the mention reader excludes
+    // plugin-created PR mentions in SQL (`createdByPluginId is null`), and no
+    // committed test exercised that filter. These two run the real guard over
+    // the real mention rows: a plugin-created mention must not count as a
+    // board link even when its source comment is board-authored.
+    async function seedBoardMentionedPr(
+      companyId: string,
+      issueId: string,
+      options: { pluginCreated: boolean },
+    ): Promise<void> {
+      // The seed's own #404 work product would link the PR on its own.
+      await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({
+        id: commentId,
+        companyId,
+        issueId,
+        authorUserId: "board-user-1",
+        authorType: "user",
+        body: "Delivery landed: https://github.com/TEA-Core/paperclip/pull/404",
+      });
+      const [object] = await db
+        .insert(externalObjects)
+        .values({
+          companyId,
+          providerKey: "github",
+          objectType: "pull_request",
+          externalId: "TEA-Core/paperclip#pull/404",
+          sanitizedCanonicalUrl: "https://github.com/TEA-Core/paperclip/pull/404",
+          canonicalIdentityHash: "gh-pr-TEA-Core/paperclip/404",
+          displayKey: "TEA-Core/paperclip#pull/404",
+          displayTitle: "PR #404",
+          data: {},
+        })
+        .returning();
+      const pluginId = options.pluginCreated
+        ? (await db
+            .insert(plugins)
+            .values({
+              pluginKey: `mention-source-${commentId}`,
+              packageName: `mention-source-${commentId}`,
+              version: "0.1.0",
+              manifestJson: {
+                id: `mention-source-${commentId}`,
+                apiVersion: 1,
+                version: "0.1.0",
+                displayName: "Mention source fixture",
+                description: "Fixture",
+                author: "Tests",
+                categories: [],
+                capabilities: [],
+                entrypoints: { worker: "worker.js" },
+              },
+              status: "installed",
+            })
+            .returning({ id: plugins.id }))[0]!.id
+        : null;
+      await db.insert(externalObjectMentions).values({
+        companyId,
+        sourceIssueId: issueId,
+        sourceKind: "comment",
+        sourceRecordId: commentId,
+        matchedTextRedacted: "https://github.com/TEA-Core/paperclip/pull/404",
+        sanitizedDisplayUrl: "https://github.com/TEA-Core/paperclip/pull/404",
+        canonicalIdentityHash: "gh-pr-TEA-Core/paperclip/404",
+        canonicalIdentity: { url: "https://github.com/TEA-Core/paperclip/pull/404" },
+        objectId: object!.id,
+        providerKey: "github",
+        detectorKey: "github_pr",
+        objectType: "pull_request",
+        ...(pluginId ? { createdByPluginId: pluginId } : {}),
+      });
+    }
+
+    it.each([
+      ["refuses a plugin-created PR mention whose source comment the board wrote", true, 409, "outstanding"],
+      ["counts a board comment's PR mention when no plugin created it", false, 200, "discharged"],
+    ])("SUP-25804 mention provenance: %s", async (_label, pluginCreated, expectedStatus, expectedDisposition) => {
+      const { issueId, companyId, identifier, executionWorkspaceId } = await seedIssue("MENTION");
+      await seedBoardMentionedPr(companyId, issueId, { pluginCreated });
+      const cwd = mkdtempSync(join(tmpdir(), "landing-debt-mention-"));
+      const git = (...args: string[]) => execFileSync("git", args, {
+        cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      }).trim();
+      try {
+        git("init", "-q", "--initial-branch=main");
+        git("config", "user.email", "test@example.invalid");
+        git("config", "user.name", "Landing test");
+        writeFileSync(join(cwd, "delivery.txt"), "base\n");
+        git("add", "delivery.txt");
+        git("commit", "-qm", "base");
+        git("rev-parse", "HEAD");
+        git("checkout", "-qb", "shared-carrier");
+        writeFileSync(join(cwd, "delivery.txt"), "delivered content\n");
+        git("commit", "-qam", `Implement ${identifier}`);
+        const head = git("rev-parse", "HEAD");
+        await db.update(executionWorkspaces).set({
+          cwd, providerRef: cwd, branchName: "shared-carrier", baseRef: "main",
+        }).where(eq(executionWorkspaces.id, executionWorkspaceId));
+        board();
+        await flip(issueId);
+        landing(1);
+        mockGhFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
+          url.includes("/compare/") ? { ahead_by: url.endsWith(`...${head}`) ? 0 : 1 } :
+            url.includes("/search/issues") ? { total_count: 1, items: [{ number: 404, title: `Deliver ${identifier}` }] } :
+              url.endsWith("/pulls/404") ? { merged: true, base: { ref: "main" }, head: { sha: head } } :
+                /\/repos\/[^/]+\/[^/]+$/.test(url) ? { default_branch: "main" } : [],
+        ), { status: 200 }));
+        const response = await patch(issueId, { status: "done" });
+        expect(response.status, JSON.stringify(response.body)).toBe(expectedStatus);
+        expect((await debtRows(issueId))[0]?.details?.landingDebtDisposition).toBe(expectedDisposition);
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    }, 60_000);
 
     it("keeps a fresh post-deploy flip on an open card owed even after a delayed older-close audit", async () => {
       const { issueId, companyId } = await seedIssue("FRESH");

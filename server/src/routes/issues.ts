@@ -251,6 +251,7 @@ import {
 import { recordedLostFutureMonitorCheck, redactIssueCommentBody } from "../services/issues.js";
 import { isValidGitBranchName } from "../services/execution-workspace-branch-ownership.js";
 import { toIssueWorkProduct } from "../services/work-products.js";
+import type { WorkProductLinkAuthor } from "../services/work-product-links.js";
 import {
   carrierArmBlock,
   classifyAncestorCarrierHead,
@@ -10550,6 +10551,24 @@ export function issueRoutes(
       .then((rows) => rows[0] ?? null);
   }
 
+  async function workProductLinkAuthorFor(
+    actor: ReturnType<typeof getActorInfo>,
+    companyId: string,
+    createdByRunId: string | null | undefined,
+  ): Promise<WorkProductLinkAuthor> {
+    if (actor.actorType === "agent") {
+      return { authorType: "agent", authorUserId: null, authorAgentId: actor.agentId };
+    }
+    const runId = actor.runId || createdByRunId;
+    if (!runId) return { authorType: "user", authorUserId: actor.actorId, authorAgentId: null };
+    const run = isUuidLike(runId) ? await loadWorkProductRunAttribution(runId) : null;
+    return {
+      authorType: "agent",
+      authorUserId: null,
+      authorAgentId: run?.companyId === companyId ? run.agentId : null,
+    };
+  }
+
   async function resolveWorkProductCreatedByRunId(
     req: Request,
     res: Response,
@@ -17646,6 +17665,7 @@ export function issueRoutes(
         revisionId,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+        createdByRunId: actor.runId ?? null,
       });
       await issueReferencesSvc.syncDocument(result.document.id);
       const referenceSummaryAfter =
@@ -17901,6 +17921,7 @@ export function issueRoutes(
       );
       if (createdByRunId === undefined) return;
       createInput.createdByRunId = createdByRunId;
+      const linkAuthor = await workProductLinkAuthorFor(actor, issue.companyId, createdByRunId);
       if (
         createdByRunId &&
         (createInput.type === "pull_request" || createInput.type === "commit")
@@ -17961,11 +17982,18 @@ export function issueRoutes(
         ? await workProductsSvc.update(
             existingRunAttachmentProduct.id,
             createInput,
+            linkAuthor,
           )
         : await workProductsSvc.createForIssue(
             issue.id,
             issue.companyId,
-            createInput,
+            // SUP-25804 (merged-PR attribution rule 3): record who added this
+            // link. Server-set: the create schema strips client author fields, and
+            // `linkAuthor` comes from the actor and any attributed run. The
+            // rule-3 reader in the done guard counts a linked merged PR only
+            // when these columns prove a board user or one of the card's reviewers;
+            // NULL (system/import/legacy rows) never counts.
+            { ...createInput, ...linkAuthor },
           );
       if (!product) {
         res.status(422).json({ error: "Invalid work product payload" });
@@ -18390,10 +18418,11 @@ export function issueRoutes(
         }
       }
       const sourceTrust = await sourceTrustForActorWrite(issue, actor);
-      const product = await workProductsSvc.update(id, {
-        ...patch,
-        ...(sourceTrust ? { sourceTrust } : {}),
-      });
+      const product = await workProductsSvc.update(
+        id,
+        { ...patch, ...(sourceTrust ? { sourceTrust } : {}) },
+        await workProductLinkAuthorFor(actor, existing.companyId, createdByRunId),
+      );
       if (!product) {
         res.status(404).json({ error: "Work product not found" });
         return;

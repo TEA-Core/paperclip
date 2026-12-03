@@ -31,6 +31,8 @@ export type IssueWorkProductReviewState =
   | "approved"
   | "changes_requested";
 
+export type IssueWorkProductAuthorType = "user" | "agent";
+
 export interface IssueWorkProduct {
   id: string;
   companyId: string;
@@ -50,6 +52,9 @@ export interface IssueWorkProduct {
   summary: string | null;
   metadata: Record<string, unknown> | null;
   sourceTrust?: import("../trust-policy.js").SourceTrustMetadata | null;
+  authorType?: IssueWorkProductAuthorType | null;
+  authorUserId?: string | null;
+  authorAgentId?: string | null;
   createdByRunId: string | null;
   createdAt: Date;
   updatedAt: Date;

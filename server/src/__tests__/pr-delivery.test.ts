@@ -273,6 +273,19 @@ describeEmbeddedPostgres("prDeliveryService", () => {
     expect(rows.some((row) => childIds.includes(row.issueId))).toBe(false);
   });
 
+  it.each([
+    ["keeps the board author when re-recording the same open PR", "ready_for_review", "user"],
+    ["clears the board author when re-recording revives a closed link", "closed", null],
+  ])("recordAtOpen %s (SUP-25804)", async (_label, status, authorType) => {
+    const service = prDeliveryService(db);
+    await service.recordAtOpen(input());
+    await db.update(issueWorkProducts).set({ status, authorType: "user", authorUserId: "board-user" });
+
+    await service.recordAtOpen(input());
+
+    expect(await readRows()).toMatchObject([{ status: "ready_for_review", authorType }]);
+  });
+
   it("is idempotent: re-recording does not create duplicate rows", async () => {
     const service = prDeliveryService(db);
     await service.recordAtOpen(input());

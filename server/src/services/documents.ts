@@ -586,6 +586,7 @@ export function documentService(db: Db) {
       revisionId: string;
       createdByAgentId?: string | null;
       createdByUserId?: string | null;
+      createdByRunId?: string | null;
     }) => {
       const key = normalizeDocumentKey(input.key);
       return db.transaction(async (tx) => {
@@ -640,6 +641,7 @@ export function documentService(db: Db) {
             changeSummary: `Restored from revision ${revision.revisionNumber}`,
             createdByAgentId: input.createdByAgentId ?? null,
             createdByUserId: input.createdByUserId ?? null,
+            createdByRunId: input.createdByRunId ?? null,
             createdAt: now,
           })
           .returning();

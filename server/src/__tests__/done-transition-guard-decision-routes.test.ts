@@ -392,6 +392,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
       reviewState: "none", isPrimary: true, healthStatus: "unknown",
       metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+      authorType: "user", authorUserId: "board-user-1",
     });
 
     return { companyId, reviewerAgentId, implementerAgentId, secondReviewerAgentId, issueId, identifier, firstStageId, secondStageId };
@@ -575,6 +576,7 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
       reviewState: "none", isPrimary: true, healthStatus: "unknown",
       metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+      authorType: "user", authorUserId: "board-user-1",
     });
 
     const childIdentifiers: { id: string; identifier: string; excluded: boolean }[] = [];

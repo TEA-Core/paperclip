@@ -2005,6 +2005,80 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  it("stamps the creating board user as the work product link author (SUP-25804)", async () => {
+    const app = await createApp(boardActor());
+
+    await request(app).post(`/api/issues/${issueId}/work-products`).send({
+      type: "pull_request",
+      provider: "github",
+      title: "PR 42",
+      url: "https://github.com/paperclipai/paperclip/pull/42",
+      metadata: { repo: "paperclipai/paperclip", number: 42 },
+    }).expect(201);
+
+    expect(mockWorkProductService.createForIssue).toHaveBeenCalledWith(
+      issueId,
+      companyId,
+      expect.objectContaining({
+        authorType: "user",
+        authorUserId: "board-user",
+        authorAgentId: null,
+      }),
+    );
+  });
+
+  it("stamps the creating agent as the work product link author (SUP-25804)", async () => {
+    const app = await createApp(ownerActor());
+
+    await request(app).post(`/api/issues/${issueId}/work-products`).send({
+      type: "pull_request",
+      provider: "github",
+      title: "PR 42",
+      url: "https://github.com/paperclipai/paperclip/pull/42",
+      metadata: { repo: "paperclipai/paperclip", number: 42 },
+    }).expect(201);
+
+    expect(mockWorkProductService.createForIssue).toHaveBeenCalledWith(
+      issueId,
+      companyId,
+      expect.objectContaining({
+        authorType: "agent",
+        authorUserId: null,
+        authorAgentId: ownerAgentId,
+      }),
+    );
+  });
+
+  it.each(["post", "patch"] as const)("attributes a run's work product %s through a board credential to the run's agent (SUP-25804)", async (method) => {
+    const app = await createApp({ ...boardActor(), runId: ownerRunId });
+    const link = { url: "https://github.com/paperclipai/paperclip/pull/42" };
+    const runAuthor = { authorType: "agent", authorUserId: null, authorAgentId: ownerAgentId };
+
+    if (method === "post") {
+      await request(app).post(`/api/issues/${issueId}/work-products`)
+        .send({ type: "pull_request", provider: "github", title: "PR 42", ...link }).expect(201);
+      expect(mockWorkProductService.createForIssue).toHaveBeenCalledWith(issueId, companyId, expect.objectContaining(runAuthor));
+    } else {
+      await request(app).patch("/api/work-products/product-1").send(link).expect(200);
+      expect(mockWorkProductService.update).toHaveBeenCalledWith("product-1", link, runAuthor);
+    }
+  });
+
+  it("passes the patching agent as the writer of a repointed work product link (SUP-25804)", async () => {
+    const app = await createApp(ownerActor());
+
+    await request(app)
+      .patch("/api/work-products/product-1")
+      .send({ url: "https://github.com/paperclipai/paperclip/pull/99", authorType: "user" })
+      .expect(200);
+
+    expect(mockWorkProductService.update).toHaveBeenCalledWith(
+      "product-1",
+      { url: "https://github.com/paperclipai/paperclip/pull/99" },
+      { authorType: "agent", authorUserId: null, authorAgentId: ownerAgentId },
+    );
+  });
+
   it("falls back to GitHub commit stats when the authenticated run has no diff event", async () => {
     mockWorkProductService.resolveCommitDiffSummary.mockResolvedValue({
       additions: 11,
@@ -2625,7 +2699,7 @@ describe("agent issue mutation checkout ownership", () => {
       expect.any(Object),
     );
     expect(mockDocumentService.upsertIssueDocument).toHaveBeenCalled();
-    expect(mockWorkProductService.update).toHaveBeenCalledWith("product-1", { title: "Updated product" });
+    expect(mockWorkProductService.update).toHaveBeenCalledWith("product-1", { title: "Updated product" }, expect.any(Object));
   });
 
   it("preserves board mutations on active checkouts", async () => {

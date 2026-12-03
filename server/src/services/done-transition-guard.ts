@@ -27,10 +27,17 @@ import {
   workspaceOperations,
   workspaceRuntimeServices,
   type Db,
+  externalObjects,
 } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { readBuildCommit } from "../build-commit.js";
+import {
+  NON_DELIVERING_WORK_PRODUCT_STATUSES,
+  forgeHostKey,
+  pullRequestKey,
+  workProductPullRequestLinks,
+} from "./work-product-links.js";
 import {
   HardenedGitError,
   isLegacyProbeUnverified,
@@ -1184,8 +1191,8 @@ function mergedPrAttributionNote(
  * The first merged PR in the repo that references the issue identifier in any
  * normalized id form (SUP-25717), merged into the repository's live default
  * branch, and is attributable to the card (SUP-25777): its head branch names the
- * card (the branch-name matcher) or it is explicitly linked to the card (a PR
- * work product or a PR mention link). It stops at the first such PR, so a card
+ * card (the branch-name matcher) or it is explicitly linked to the card (see
+ * `cardLinkedPullRequestReader`). It stops at the first such PR, so a card
  * named in many PRs costs one detail fetch, not one per PR. Count 0 means none.
  *
  * This is the carrier-delivery discriminator: work is routinely landed on a shared
@@ -2355,8 +2362,6 @@ export async function readPullRequestWorkProductLinks(
   });
 }
 
-const NON_DELIVERING_WORK_PRODUCT_STATUSES = new Set(["closed", "failed", "archived"]);
-
 /**
  * SUP-25717: the card's registered pull-request work products that still name a
  * delivery (any status but closed, failed or archived). Null when the read fails.
@@ -2382,48 +2387,40 @@ async function countDeliveringPullRequestWorkProducts(
   }
 }
 
-function pullRequestKey(owner: string, repo: string, number: number): string {
-  return `${owner}/${repo}#${number}`.toLowerCase();
-}
-
-const WORK_PRODUCT_EXTERNAL_ID_PR = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9][0-9]*)$/;
-const WORK_PRODUCT_URL_PR = /^https?:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)\/*$/i;
-const WORK_PRODUCT_REPOSITORY = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
-
 type WorkProductLinkRow = {
   provider: string;
   status: string;
   externalId: string | null;
   url: string | null;
   metadata: Record<string, unknown> | null;
+  authorType: string | null;
+  authorUserId: string | null;
+  authorAgentId: string | null;
 };
 
 /**
  * SUP-25777: one read per guard evaluation of the pull requests explicitly linked
- * to the card, as `pullRequestKey` values: its PR mention links and its
- * delivering PR work products (any status but closed, failed or archived), by
- * external id, URL, or repository and PR number. The reader yields null when the
- * work-product read fails.
- *
- * SUP-25791: a work product links a PR on the repository's forge host only. A
- * work product from another provider, or whose URL points at another host (or
- * cannot be parsed), links nothing, whatever its external id or repository
- * metadata says.
+ * to the card by a board user or a reviewer (SUP-25804 rule 3), as
+ * `pullRequestKey` values: its PR mention links and the links of its PR work
+ * products (see `workProductPullRequestLinks`) on the repository's forge host.
+ * The reader yields null when a link read fails.
  */
 function cardLinkedPullRequestReader(
   db: Db,
-  issue: { id: string; companyId: string },
-  mentionLinkedPrs: readonly LinkedPullRequest[],
+  issue: { id: string; companyId: string } & CardReviewSeats,
 ): (forgeHost: string) => Promise<Set<string> | null> {
-  const readRows = async (): Promise<WorkProductLinkRow[] | null> => {
+  const readLinks = async (): Promise<{ rows: WorkProductLinkRow[]; mentionKeys: string[] } | null> => {
     try {
-      return await db
+      const rows = await db
         .select({
           provider: issueWorkProducts.provider,
           status: issueWorkProducts.status,
           externalId: issueWorkProducts.externalId,
           url: issueWorkProducts.url,
           metadata: issueWorkProducts.metadata,
+          authorType: issueWorkProducts.authorType,
+          authorUserId: issueWorkProducts.authorUserId,
+          authorAgentId: issueWorkProducts.authorAgentId,
         })
         .from(issueWorkProducts)
         .where(
@@ -2433,46 +2430,173 @@ function cardLinkedPullRequestReader(
             eq(issueWorkProducts.type, "pull_request"),
           ),
         );
+      return { rows, mentionKeys: await readBoardOrReviewerMentionKeys(db, issue) };
     } catch {
       return null;
     }
   };
-  let read: Promise<WorkProductLinkRow[] | null> | undefined;
+  let read: ReturnType<typeof readLinks> | undefined;
   return async (forgeHost) => {
-    const rows = await (read ??= readRows());
-    if (rows === null) return null;
+    const links = await (read ??= readLinks());
+    if (links === null) return null;
     const host = forgeHostKey(forgeHost);
-    const keys = new Set(mentionLinkedPrs.map((pr) => pullRequestKey(pr.owner, pr.repo, pr.number)));
-    for (const row of rows) {
-      if (NON_DELIVERING_WORK_PRODUCT_STATUSES.has(row.status)) continue;
-      if (row.provider.toLowerCase() !== "github") continue;
-      if (row.url && workProductUrlHost(row.url) !== host) continue;
-      const metadata = row.metadata ?? {};
-      const repository = typeof metadata.repository === "string" ? WORK_PRODUCT_REPOSITORY.exec(metadata.repository) : null;
-      const prNumber = metadata.prNumber;
-      if (repository && typeof prNumber === "number" && Number.isSafeInteger(prNumber) && prNumber > 0) {
-        keys.add(pullRequestKey(repository[1]!, repository[2]!, prNumber));
-      }
-      for (const match of [WORK_PRODUCT_EXTERNAL_ID_PR.exec(row.externalId ?? ""), WORK_PRODUCT_URL_PR.exec(row.url ?? "")]) {
-        if (match) keys.add(pullRequestKey(match[1]!, match[2]!, Number(match[3])));
+    const keys = new Set(links.mentionKeys);
+    for (const row of links.rows) {
+      if (!workProductLinkAddedByBoardOrReviewer(row, issue)) continue;
+      for (const link of workProductPullRequestLinks(row)) {
+        if (link.host === null || link.host === host) keys.add(link.key);
       }
     }
     return keys;
   };
 }
 
-/** A forge host as WHATWG URL parsing lowercases it, with www.github.com as github.com. */
-function forgeHostKey(host: string): string {
-  return host === "www.github.com" ? "github.com" : host;
+async function readBoardOrReviewerMentionKeys(
+  db: Db,
+  issue: { id: string; companyId: string } & CardReviewSeats,
+): Promise<string[]> {
+  const mentions = await db
+    .select({
+      externalId: externalObjects.externalId,
+      sourceKind: externalObjectMentions.sourceKind,
+      sourceRecordId: externalObjectMentions.sourceRecordId,
+    })
+    .from(externalObjectMentions)
+    .innerJoin(externalObjects, eq(externalObjects.id, externalObjectMentions.objectId))
+    .where(and(
+      eq(externalObjectMentions.companyId, issue.companyId),
+      eq(externalObjectMentions.sourceIssueId, issue.id),
+      eq(externalObjectMentions.objectType, "pull_request"),
+      isNull(externalObjectMentions.createdByPluginId),
+      eq(externalObjects.providerKey, "github"),
+    ));
+  const sourceIds = (kind: string) =>
+    mentions.flatMap((mention) => (mention.sourceKind === kind && mention.sourceRecordId ? [mention.sourceRecordId] : []));
+  const commentIds = sourceIds("comment");
+  const documentIds = sourceIds("document");
+  const comments = commentIds.length === 0 ? [] : await db
+    .select({
+      id: issueComments.id,
+      authorUserId: issueComments.authorUserId,
+      authorAgentId: issueComments.authorAgentId,
+      derivedAuthorAgentId: issueComments.derivedAuthorAgentId,
+      createdByRunId: issueComments.createdByRunId,
+    })
+    .from(issueComments)
+    .where(and(
+      eq(issueComments.companyId, issue.companyId),
+      eq(issueComments.issueId, issue.id),
+      inArray(issueComments.id, commentIds),
+    ));
+  const revisions = documentIds.length === 0 ? [] : await db
+    .select({
+      documentId: documentRevisions.documentId,
+      createdByUserId: documentRevisions.createdByUserId,
+      createdByAgentId: documentRevisions.createdByAgentId,
+      createdByRunId: documentRevisions.createdByRunId,
+    })
+    .from(documentRevisions)
+    .where(and(
+      eq(documentRevisions.companyId, issue.companyId),
+      inArray(documentRevisions.documentId, documentIds),
+    ));
+  const runIds = [...comments, ...revisions].flatMap((write) => (write.createdByRunId ? [write.createdByRunId] : []));
+  const runs = runIds.length === 0 ? [] : await db
+    .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.id, runIds)));
+  const runAgentIds = new Map(runs.map((run) => [run.id, run.agentId]));
+  const reviewers = reviewStageAgentIds(issue);
+  const allowedWrite = (userId: string | null, agentId: string | null, runId: string | null): boolean => {
+    if (!runId) return writtenByBoardOrReviewer(userId, agentId, reviewers);
+    const runAgentId = runAgentIds.get(runId);
+    if (!runAgentId || !writtenByBoardOrReviewer(null, runAgentId, reviewers)) return false;
+    return writtenByBoardOrReviewer(userId, agentId ?? runAgentId, reviewers);
+  };
+  const allowed = new Set<string>();
+  for (const comment of comments) {
+    const agentId = comment.authorAgentId ?? comment.derivedAuthorAgentId;
+    if (allowedWrite(comment.authorUserId, agentId, comment.createdByRunId)) allowed.add(comment.id);
+  }
+  const refused = new Set<string>();
+  for (const revision of revisions) {
+    if (allowedWrite(revision.createdByUserId, revision.createdByAgentId, revision.createdByRunId)) {
+      allowed.add(revision.documentId);
+    } else {
+      refused.add(revision.documentId);
+    }
+  }
+  for (const documentId of refused) allowed.delete(documentId);
+  return mentions.flatMap((mention) => {
+    if (!mention.sourceRecordId || !allowed.has(mention.sourceRecordId)) return [];
+    const match = /^([^/]+)\/([^/]+)#(?:pull|issues)\/([1-9][0-9]*)$/.exec(mention.externalId);
+    return match ? [pullRequestKey(match[1]!, match[2]!, Number(match[3]))] : [];
+  });
 }
 
-/** The forge host key of a work product's URL, or null when the URL cannot be parsed. */
-function workProductUrlHost(url: string): string | null {
-  try {
-    return forgeHostKey(new URL(url).hostname);
-  } catch {
-    return null;
+function writtenByBoardOrReviewer(
+  userId: string | null,
+  agentId: string | null,
+  reviewers: ReadonlySet<string>,
+): boolean {
+  return agentId ? reviewers.has(agentId.toLowerCase()) : Boolean(userId);
+}
+
+type CardReviewSeats = {
+  executionPolicy?: unknown;
+  executionState?: unknown;
+  assigneeAgentId?: string | null;
+};
+
+/**
+ * SUP-25804 rule 3: the agent ids seated in the card's review-type execution
+ * stages, minus its implementer (the return assignee, the delivery author, and
+ * an assignee not actively seated as the pending participant) — its reviewers.
+ * Reads the policy structurally, so a malformed or absent policy yields an
+ * empty set (no reviewers, so no agent link passes).
+ */
+function reviewStageAgentIds(issue: CardReviewSeats): Set<string> {
+  const { executionPolicy } = issue;
+  const ids = new Set<string>();
+  if (executionPolicy == null || typeof executionPolicy !== "object") return ids;
+  if (!("stages" in executionPolicy) || !Array.isArray(executionPolicy.stages)) return ids;
+  for (const stage of executionPolicy.stages) {
+    if (stage == null || typeof stage !== "object") continue;
+    if (!("type" in stage) || stage.type !== "review") continue;
+    if (!("participants" in stage) || !Array.isArray(stage.participants)) continue;
+    for (const participant of stage.participants) {
+      if (participant == null || typeof participant !== "object") continue;
+      if (!("agentId" in participant) || typeof participant.agentId !== "string") continue;
+      if (participant.agentId.length > 0) ids.add(participant.agentId.toLowerCase());
+    }
   }
+  const state = parseIssueExecutionState(issue.executionState);
+  const seated = state?.status === "pending" ? state.currentParticipant?.agentId : null;
+  const assignee = issue.assigneeAgentId === seated ? null : issue.assigneeAgentId;
+  for (const implementer of [state?.returnAssignee?.agentId, state?.deliveryAuthor?.agentId, assignee]) {
+    if (implementer) ids.delete(implementer.toLowerCase());
+  }
+  return ids;
+}
+
+/**
+ * SUP-25804 (merged-PR attribution rule 3): a work product's link counts for
+ * attribution only when a board user or a reviewer added it. "user" is a
+ * board-context user actor with no run attribution (a run's write is stamped
+ * as that run's agent); an "agent" link counts only when that agent is one of
+ * the card's reviewers (see `reviewStageAgentIds`). Every other row — an agent that is
+ * not a reviewer, and above all a NULL author (rows written before the columns
+ * existed, system-recorded deliveries, imports) — carries unproven provenance
+ * and never counts. That NULL choice is deliberate: the reader treats unknown
+ * provenance conservatively instead of backfilling.
+ */
+function workProductLinkAddedByBoardOrReviewer(
+  row: Pick<WorkProductLinkRow, "authorType" | "authorUserId" | "authorAgentId">,
+  issue: CardReviewSeats,
+): boolean {
+  if (row.authorType === "user") return true;
+  if (row.authorType !== "agent") return false;
+  return writtenByBoardOrReviewer(null, row.authorAgentId, reviewStageAgentIds(issue));
 }
 
 async function proveLandingDelegated(
@@ -7327,6 +7451,7 @@ async function evaluateDoneTransitionGuardCore(
     executionWorkspaceId: string | null;
     parentId?: string | null;
     createdByAgentId?: string | null;
+    assigneeAgentId?: string | null;
     executionPolicy?: unknown;
     executionState?: unknown;
     deliveryRequirement?: IssueDeliveryRequirement | null;
@@ -7706,10 +7831,10 @@ async function evaluateDoneTransitionGuardCore(
   let resolvedPrs = await resolveLinkedPullRequestsWithState(
     db, issue.companyId, issue.id, { includeDrafts: true },
   );
-  // SUP-25777: only these mention links (not the live-discovered PRs added
-  // below, which merely carry the identifier) and the card's PR work products
-  // link a merged PR to the card.
-  const cardLinkedPrs = cardLinkedPullRequestReader(db, issue, resolvedPrs);
+  // SUP-25777: only the card's PR mentions and PR work products (not the
+  // live-discovered PRs added below, which merely carry the identifier) link a
+  // merged PR to the card.
+  const cardLinkedPrs = cardLinkedPullRequestReader(db, issue);
 
   // SUP-13831: zero cached mention rows is a false negative when the PR was
   // never posted with its full URL. Live-discover open PRs carrying the issue

@@ -14,6 +14,8 @@ import {
   createDb,
   getEmbeddedPostgresTestSupport,
   heartbeatRuns as heartbeatRunsTable,
+  documentRevisions as documentRevisionsTable,
+  externalObjectMentions as externalObjectMentionsTable,
   issueComments as issueCommentsTable,
   issueExecutionDecisions as issueExecutionDecisionsTable,
   issueLabels as issueLabelsTable,
@@ -70,6 +72,11 @@ const issue = {
   projectWorkspaceId: "pw-1",
   executionWorkspaceId: "ew-1",
 };
+
+// SUP-25804 rule 3: a work-product link counts for merged-PR attribution only
+// with board/reviewer provenance, so every fixture that means "this link
+// counts" stamps a board user as its author.
+const BOARD_LINK_AUTHOR = { authorType: "user", authorUserId: "board-user-1", authorAgentId: null };
 
 function mockExecutionWorkspaceRow(row: Partial<Record<string, unknown>> = {}) {
   return {
@@ -181,7 +188,7 @@ function filterLabelRowsByName(
  * `select().from().where()` resolves to the `executionWorkspaces` rows exactly
  * as the legacy positional chain did, so pre-existing tests are untouched.
  */
-function setupDbMock(rows: { executionWorkspaces?: Record<string, unknown>[]; projectWorkspaces?: Record<string, unknown>[]; projects?: Record<string, unknown>[]; issues?: Record<string, unknown>[]; blockedByIssues?: Record<string, unknown>[]; issueRelations?: Record<string, unknown>[]; agents?: Record<string, unknown>[]; issueExecutionDecisions?: Record<string, unknown>[]; labels?: Record<string, unknown>[]; issueLabels?: Record<string, unknown>[]; issueWorkProducts?: Record<string, unknown>[]; heartbeatRuns?: Record<string, unknown>[] }) {
+function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSourceComments?: Record<string, unknown>[]; mentionSourceRevisions?: Record<string, unknown>[]; executionWorkspaces?: Record<string, unknown>[]; projectWorkspaces?: Record<string, unknown>[]; projects?: Record<string, unknown>[]; issues?: Record<string, unknown>[]; blockedByIssues?: Record<string, unknown>[]; issueRelations?: Record<string, unknown>[]; agents?: Record<string, unknown>[]; issueExecutionDecisions?: Record<string, unknown>[]; labels?: Record<string, unknown>[]; issueLabels?: Record<string, unknown>[]; issueWorkProducts?: Record<string, unknown>[]; heartbeatRuns?: Record<string, unknown>[] }) {
   // SUP-15233: the guard reads the issues table twice inside
   // countLadderedChildren: read 1 is the parent_id edge (decomposition
   // children), read 2 is the inArray re-read (blockedBy edge, only present in
@@ -277,6 +284,12 @@ function setupDbMock(rows: { executionWorkspaces?: Record<string, unknown>[]; pr
     where: vi.fn().mockResolvedValue([]),
     then: vi.fn().mockResolvedValue([]),
   };
+  const prMentionsJoin = { where: vi.fn().mockResolvedValue(rows.prMentions ?? []) };
+  const seededChain = (seeded: Record<string, unknown>[]) => ({
+    from: vi.fn().mockReturnThis(),
+    where: vi.fn().mockResolvedValue(seeded),
+    then: vi.fn().mockResolvedValue(seeded),
+  });
   let issuesCallCount = 0;
   (mockDb.select as any).mockImplementation((_cols?: any) => {
     let callCount = 0;
@@ -296,8 +309,11 @@ function setupDbMock(rows: { executionWorkspaces?: Record<string, unknown>[]; pr
         // Landing-debt probe (prepareLandingDebtClose): an unseeded card owes none.
         if (table === activityLogTable) return activityLogChain;
         if (table === heartbeatRunsTable) return heartbeatRunsChain;
+        if (table === issueCommentsTable && rows.mentionSourceComments) return seededChain(rows.mentionSourceComments);
+        if (table === documentRevisionsTable && rows.mentionSourceRevisions) return seededChain(rows.mentionSourceRevisions);
         const chain = chains[callCount] ?? selectChain;
         callCount++;
+        if (table === externalObjectMentionsTable) return { ...chain, innerJoin: () => prMentionsJoin };
         return chain;
       },
       where: function() {
@@ -4739,7 +4755,7 @@ describe("evaluateDoneTransitionGuard", () => {
     it("allows when the foreign branch has no attributable commits but a merged PR linked to the issue references it", async () => {
       setupDbMock({
         executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-        issueWorkProducts: [{ provider: "github", status: "merged", externalId: "TEA-Core/paperclip#8", url: null, metadata: null }],
+        issueWorkProducts: [{ provider: "github", status: "merged", externalId: "TEA-Core/paperclip#8", url: null, metadata: null, ...BOARD_LINK_AUTHOR }],
       });
       mockGitProbe("5", "0");
       ghFetchMock.mockImplementation(async (url: string) => {
@@ -5250,7 +5266,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("counts a merged PR naming the card from a shared branch when a PR work product links it by %s", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5261,27 +5277,13 @@ describe("evaluateDoneTransitionGuard", () => {
           expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
         });
 
-        it("counts a merged PR naming the card from a shared branch when a PR mention links it", async () => {
-          setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })] });
-          mockGitProbe("5", "0", " M server/src/x.ts");
-          routes([], landHit, defaultBranch, defaultBranch, sharedHead);
-          mockResolveLinkedPullRequestsWithState.mockResolvedValue([{
-            id: "pr-7", owner: "TEA-Core", repo: "paperclip", number: 7, nodeId: null,
-            headRefName: "fm/shared-carrier", displayName: "TEA-Core/paperclip#7", cachedState: "closed",
-            lastErrorCode: null, draft: false, merged: true, baseRefName: defaultBranch,
-          }]);
-          const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
-          expect(result.allowed).toBe(true);
-          expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
-        });
-
         it.each([
           ["another repository", { externalId: null, url: null, metadata: { repository: "TEA-Core/other", prNumber: 7 } }],
           ["another PR number", { externalId: "TEA-Core/paperclip#8", url: "https://github.com/TEA-Core/paperclip/pull/8", metadata: null }],
         ])("does not count a merged PR naming the card when the card's PR work product names %s", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5293,7 +5295,7 @@ describe("evaluateDoneTransitionGuard", () => {
         it.each(["closed", "failed", "archived"])("does not count a merged PR whose only link is a %s PR work product", async (status) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status, externalId: "TEA-Core/paperclip#7", url: null, metadata: null }],
+            issueWorkProducts: [{ provider: "github", status, externalId: "TEA-Core/paperclip#7", url: null, metadata: null, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5395,7 +5397,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("does not count a merged PR whose only link is a PR work product with %s (SUP-25791)", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5412,13 +5414,253 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("counts a merged PR linked by a PR work product whose URL is on %s (SUP-25791)", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
           const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
           expect(result.allowed).toBe(true);
           expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
+        });
+
+        describe("mention link provenance (SUP-25804 rule 3)", () => {
+          const reviewerAgentId = "99999999-9999-4999-8999-999999999999";
+          const assigneeAgentId = "88888888-8888-4888-8888-888888888888";
+          const reviewedIssue = {
+            ...issue,
+            executionPolicy: {
+              stages: [{ type: "review", participants: [{ agentId: reviewerAgentId }] }],
+            },
+          };
+          const mention = (sourceKind: string) => ({ externalId: "TEA-Core/paperclip#pull/7", sourceKind, sourceRecordId: "source-1" });
+          const wrote = (userId: string | null, agentId: string | null, derivedAgentId: string | null = null) =>
+            ({ id: "source-1", authorUserId: userId, authorAgentId: agentId, derivedAuthorAgentId: derivedAgentId });
+          const revised = (userId: string | null, agentId: string | null, runId: string | null = null) =>
+            ({ documentId: "source-1", createdByUserId: userId, createdByAgentId: agentId, createdByRunId: runId });
+          const postedByRun = { ...wrote("local-board", null), createdByRunId: "run-1" };
+          const runBy = (agentId: string) => [{ id: "run-1", agentId }];
+
+          async function closeWithMention(seed: Parameters<typeof setupDbMock>[0]) {
+            setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })], ...seed });
+            mockGitProbe("5", "0", " M server/src/x.ts");
+            routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+            mockResolveLinkedPullRequestsWithState.mockResolvedValue([{
+              id: "pr-7", owner: "TEA-Core", repo: "paperclip", number: 7, nodeId: null,
+              headRefName: "fm/shared-carrier", displayName: "TEA-Core/paperclip#7", cachedState: "closed",
+              lastErrorCode: null, draft: false, merged: true, baseRefName: defaultBranch,
+            }]);
+            return evaluateDoneTransitionGuard(mockDb, reviewedIssue, null);
+          }
+
+          it.each([
+            ["a board user's comment", { prMentions: [mention("comment")], mentionSourceComments: [wrote("board-user-1", null)] }],
+            ["a review-stage agent's comment", { prMentions: [mention("comment")], mentionSourceComments: [wrote(null, reviewerAgentId)] }],
+            ["a document a board user and a reviewer wrote", { prMentions: [mention("document")], mentionSourceRevisions: [revised("board-user-1", null), revised(null, reviewerAgentId)] }],
+            ["a reviewer run's comment posted as local-board", { prMentions: [mention("comment")], mentionSourceComments: [postedByRun], heartbeatRuns: runBy(reviewerAgentId) }],
+          ])("counts a merged PR mentioned by %s", async (_label, seed) => {
+            const result = await closeWithMention(seed);
+            expect(result.allowed).toBe(true);
+            expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
+          });
+
+          it.each([
+            ["a non-reviewer assignee's comment", { prMentions: [mention("comment")], mentionSourceComments: [wrote(null, assigneeAgentId)] }],
+            ["a user-authored comment derived to a non-reviewer agent", { prMentions: [mention("comment")], mentionSourceComments: [wrote("local-board", null, assigneeAgentId)] }],
+            ["a comment with no author", { prMentions: [mention("comment")], mentionSourceComments: [wrote(null, null)] }],
+            ["a comment that cannot be found", { prMentions: [mention("comment")], mentionSourceComments: [] }],
+            ["a document a non-reviewer agent also wrote", { prMentions: [mention("document")], mentionSourceRevisions: [revised(null, assigneeAgentId), revised("board-user-1", null)] }],
+            ["a document with no revisions", { prMentions: [mention("document")], mentionSourceRevisions: [] }],
+            ["the description, whose author is not recorded", { prMentions: [{ ...mention("description"), sourceRecordId: null }] }],
+            ["an assignee run's comment posted as local-board before the thread is listed", { prMentions: [mention("comment")], mentionSourceComments: [postedByRun], heartbeatRuns: runBy(assigneeAgentId) }],
+            ["a comment attributed to a run that cannot be found", { prMentions: [mention("comment")], mentionSourceComments: [postedByRun], heartbeatRuns: [] }],
+            ["a document an assignee run revised as a board user", { prMentions: [mention("document")], mentionSourceRevisions: [revised("local-board", null, "run-1")], heartbeatRuns: runBy(assigneeAgentId) }],
+          ])("does not count a merged PR mentioned only by %s", async (_label, seed) => {
+            const result = await closeWithMention(seed);
+            expect(result.allowed).toBe(false);
+            expect(result.reason).toContain("uncommitted work");
+            expect(result.skipReason ?? "").not.toContain("merged_pr_attribution");
+          });
+        });
+
+        describe("implementer in the review pool (SUP-25804 rule 3)", () => {
+          const implementerId = "88888888-8888-4888-8888-888888888888";
+          const reviewerId = "99999999-9999-4999-8999-999999999999";
+          const otherAgentId = "77777777-7777-4777-8777-777777777777";
+          const stageId = "11111111-2222-4333-8444-555555555555";
+          const executionPolicy = {
+            stages: [{ id: stageId, type: "review", participants: [{ agentId: implementerId }, { agentId: reviewerId }] }],
+          };
+          const agentPrincipal = (agentId: string) => ({ type: "agent", agentId, userId: null });
+          const reviewing = (returnAssignee: string, deliveryAuthor: string | null = null) => ({
+            assigneeAgentId: reviewerId,
+            executionState: {
+              status: "pending",
+              currentStageId: stageId,
+              currentStageIndex: 0,
+              currentStageType: "review",
+              currentParticipant: agentPrincipal(reviewerId),
+              returnAssignee: agentPrincipal(returnAssignee),
+              deliveryAuthor: deliveryAuthor ? agentPrincipal(deliveryAuthor) : null,
+              completedStageIds: [],
+              lastDecisionId: null,
+              lastDecisionOutcome: null,
+            },
+          });
+          const cards = [
+            ["the return assignee", reviewing(implementerId)],
+            ["the delivery author behind another return assignee", reviewing(otherAgentId, implementerId)],
+            ["the assignee of a completed ladder with no return assignee", {
+              assigneeAgentId: implementerId,
+              executionState: {
+                ...reviewing(implementerId).executionState,
+                status: "completed",
+                currentStageId: null,
+                currentStageIndex: null,
+                currentStageType: null,
+                currentParticipant: null,
+                returnAssignee: null,
+                completedStageIds: [stageId],
+              },
+            }],
+          ] as const;
+          const linkedBy = {
+            "work product": (userId: string | null, agentId: string | null) => ({
+              issueWorkProducts: [{
+                provider: "github", status: "merged", externalId: "TEA-Core/paperclip#7", url: null, metadata: null,
+                authorType: agentId ? "agent" : "user", authorUserId: userId, authorAgentId: agentId,
+              }],
+            }),
+            comment: (userId: string | null, agentId: string | null) => ({
+              prMentions: [{ externalId: "TEA-Core/paperclip#pull/7", sourceKind: "comment", sourceRecordId: "source-1" }],
+              mentionSourceComments: [{ id: "source-1", authorUserId: userId, authorAgentId: agentId, derivedAuthorAgentId: null }],
+            }),
+          };
+
+          async function closeCard(card: (typeof cards)[number][1], seed: Parameters<typeof setupDbMock>[0]) {
+            setupDbMock({
+              executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+              issueExecutionDecisions: [{ stageId, outcome: "approved", actorAgentId: reviewerId, createdAt: new Date() }],
+              ...seed,
+            });
+            mockGitProbe("5", "0", " M server/src/x.ts");
+            routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+            mockResolveLinkedPullRequestsWithState.mockResolvedValue([{
+              id: "pr-7", owner: "TEA-Core", repo: "paperclip", number: 7, nodeId: null,
+              headRefName: "fm/shared-carrier", displayName: "TEA-Core/paperclip#7", cachedState: "closed",
+              lastErrorCode: null, draft: false, merged: true, baseRefName: defaultBranch,
+            }]);
+            return evaluateDoneTransitionGuard(mockDb, { ...issue, executionPolicy, ...card }, null);
+          }
+
+          describe.each(["work product", "comment"] as const)("linking by %s", (kind) => {
+            it.each(cards)("does not count the link of %s", async (_label, card) => {
+              const result = await closeCard(card, linkedBy[kind](null, implementerId));
+              expect(result.allowed).toBe(false);
+              expect(result.reason).toContain("uncommitted work");
+              expect(result.skipReason ?? "").not.toContain("merged_pr_attribution");
+            });
+
+            it.each([
+              ["the seated reviewer", null, reviewerId],
+              ["a board user", "board-user-1", null],
+            ])("counts the link of %s", async (_label, userId, agentId) => {
+              const result = await closeCard(reviewing(implementerId), linkedBy[kind](userId, agentId));
+              expect(result.allowed).toBe(true);
+              expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
+            });
+          });
+        });
+
+        // SUP-25804 rule 3: a work-product link counts for merged-PR
+        // attribution only when a board user or a reviewer added it. Rows
+        // with no provenance (pre-column rows, system-recorded deliveries,
+        // imports) never count — the conservative NULL decision, no backfill.
+        describe("link provenance (SUP-25804 rule 3)", () => {
+          const reviewerStageId = "11111111-2222-4333-8444-555555555555";
+          const reviewerAgentId = "99999999-9999-4999-8999-999999999999";
+          const foreignAgentId = "88888888-8888-4888-8888-888888888888";
+          const link = { externalId: "TEA-Core/paperclip#7", url: null, metadata: null };
+          const reviewerIssue = {
+            ...issue,
+            executionPolicy: {
+              mode: "normal",
+              commentRequired: true,
+              stages: [{
+                id: reviewerStageId,
+                type: "review",
+                approvalsNeeded: 1,
+                participants: [{ id: "participant-1", agentId: reviewerAgentId }],
+              }],
+            },
+            executionState: {
+              status: "completed",
+              currentStageId: null,
+              currentStageIndex: null,
+              currentStageType: null,
+              currentParticipant: null,
+              returnAssignee: null,
+              completedStageIds: [reviewerStageId],
+              skippedStageIds: [],
+              lastDecisionId: null,
+              lastDecisionOutcome: null,
+            },
+          };
+
+          it.each([
+            ["no recorded author", { authorType: null, authorUserId: null, authorAgentId: null }],
+            ["an agent with no id", { authorType: "agent", authorUserId: null, authorAgentId: null }],
+            ["an agent that is not a reviewer", { authorType: "agent", authorUserId: null, authorAgentId: foreignAgentId }],
+          ])("does not count a merged PR whose only link is a PR work product added by %s", async (_label, author) => {
+            setupDbMock({
+              executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+              issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...author }],
+            });
+            mockGitProbe("5", "0", " M server/src/x.ts");
+            routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+            const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+            expect(result.allowed).toBe(false);
+            expect(result.reason).toContain("uncommitted work");
+            expect(result.skipReason ?? "").not.toContain("merged_pr_attribution");
+          });
+
+          it("does not count a merged PR whose only link is a PR work product added by an agent seated only in an approval stage", async () => {
+            const approverIssue = {
+              ...reviewerIssue,
+              executionPolicy: {
+                ...reviewerIssue.executionPolicy,
+                stages: [{
+                  id: reviewerStageId,
+                  type: "approval",
+                  approvalsNeeded: 1,
+                  participants: [{ id: "participant-1", agentId: reviewerAgentId }],
+                }],
+              },
+            };
+            setupDbMock({
+              executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+              issueWorkProducts: [{ provider: "github", status: "merged", ...link, authorType: "agent", authorUserId: null, authorAgentId: reviewerAgentId }],
+            });
+            mockGitProbe("5", "0", " M server/src/x.ts");
+            routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+            const result = await evaluateDoneTransitionGuard(mockDb, approverIssue, null);
+            expect(result.allowed).toBe(false);
+            expect(result.reason).toContain("uncommitted work");
+            expect(result.skipReason ?? "").not.toContain("merged_pr_attribution");
+          });
+
+          it("counts a merged PR whose only link is a PR work product added by an agent seated in a review stage", async () => {
+            setupDbMock({
+              executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+              issueWorkProducts: [{ provider: "github", status: "merged", ...link, authorType: "agent", authorUserId: null, authorAgentId: reviewerAgentId }],
+            });
+            mockGitProbe("5", "0", " M server/src/x.ts");
+            routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+            const result = await evaluateDoneTransitionGuard(mockDb, reviewerIssue, null);
+            expect(result.allowed).toBe(true);
+            expect(result.landingVerified).toBe(true);
+            expect(result.reason).toContain("PR TEA-Core/paperclip#7 is linked to SUP-12345");
+            expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
+          });
         });
 
         it("does not count an unmerged PR naming the card from its own branch", async () => {
