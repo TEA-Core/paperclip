@@ -2582,12 +2582,41 @@ export async function resolveDeliveryIdentity(
       identifier,
     };
   }
+  const branch = ctx?.branch ?? null;
+  const carryRefusal =
+    branch === null ? await readDeliveryBranchCarryRefusal(db, companyId, issueRow?.executionWorkspaceId ?? null) : null;
   return {
-    branch: ctx?.branch ?? null,
+    branch,
     repo: projectRepo,
+    ...(carryRefusal ? { recordedUnusable: carryRefusal } : {}),
     branchIsOwn: branchOwnership.branchIsOwn,
     identifier,
   };
+}
+
+/**
+ * SUP-26032: the refusal text for a bound execution-workspace row whose
+ * provisioning wake refused to carry the recorded delivery branch, or null. The
+ * row's metadata is writable by others, so the note only ever words a refusal.
+ */
+async function readDeliveryBranchCarryRefusal(
+  db: Db,
+  companyId: string,
+  executionWorkspaceId: string | null,
+): Promise<string | null> {
+  if (!executionWorkspaceId) return null;
+  const [row] = await db
+    .select({ metadata: executionWorkspaces.metadata })
+    .from(executionWorkspaces)
+    .where(and(eq(executionWorkspaces.id, executionWorkspaceId), eq(executionWorkspaces.companyId, companyId)));
+  const note = row?.metadata?.deliveryBranchCarryRefusal;
+  if (!note || typeof note !== "object" || Array.isArray(note)) return null;
+  const { recordedBranch, checkoutBranch } = note as Record<string, unknown>;
+  const isBranchName = (value: unknown): value is string =>
+    typeof value === "string" && value.length > 0 && value.length <= 255;
+  if (!isBranchName(recordedBranch) || !(checkoutBranch === null || isBranchName(checkoutBranch))) return null;
+  const checkoutState = checkoutBranch === null ? "is detached or unreadable" : `is on '${checkoutBranch}'`;
+  return `the recorded delivery branch '${recordedBranch}' was not carried onto this card's re-provisioned execution workspace because the project checkout ${checkoutState}, not on that branch; record '${recordedBranch}' on the card's current execution workspace row, then submit the final verdict again`;
 }
 
 /**

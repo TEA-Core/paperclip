@@ -289,13 +289,18 @@ const CARRY_SOURCE_ROW_MODES: Record<ExecutionWorkspace["mode"], true> = {
 /**
  * SUP-26032: the delivery branch recorded on this card's most recent own,
  * non-archived execution-workspace row for the same repository, or null. The
- * newest such row is authoritative: when it records no branch, nothing is
- * carried, and a refusal on it never falls back to an older row. The carry
+ * newest such row, read as stored before this wake and including a row this
+ * wake restores, is authoritative: when it records no branch, nothing is
+ * carried, and a refusal on it never falls back to an older row. A wake whose
+ * carry the checkout match refused therefore leaves a branchless authoritative
+ * row, and its `deliveryBranchCarryRefusal` metadata note never feeds a later
+ * carry: after such a wake the branch must be recorded on the current row (the
+ * checkout had to be on it before that wake). The carry
  * reads only a source row whose mode is a valid execution-workspace mode, so
  * `project_primary` and unknown modes are refused. It is also refused for a
  * full ref name (`refs/...`), a name git would refuse, and a branch that is
  * protected by name or is a base or default ref. The checkout match and the
- * foreign-claim check run later (verifyCheckoutOnBranch, claimCarriedDeliveryBranch).
+ * foreign-claim check run later (readCheckoutBranch, claimCarriedDeliveryBranch).
  */
 async function resolvePriorOwnRowDeliveryBranch(
   db: Db,
@@ -305,7 +310,6 @@ async function resolvePriorOwnRowDeliveryBranch(
     projectId: string | null;
     repoUrl: string | null;
     baseRef: string | null;
-    excludeExecutionWorkspaceId: string | null;
   },
 ): Promise<string | null> {
   if (!input.repoUrl) return null;
@@ -322,7 +326,6 @@ async function resolvePriorOwnRowDeliveryBranch(
         eq(executionWorkspaces.sourceIssueId, input.issueId),
         eq(executionWorkspaces.repoUrl, input.repoUrl),
         ne(executionWorkspaces.status, "archived"),
-        ...(input.excludeExecutionWorkspaceId ? [ne(executionWorkspaces.id, input.excludeExecutionWorkspaceId)] : []),
       ),
     )
     .orderBy(desc(executionWorkspaces.createdAt))
@@ -350,18 +353,18 @@ async function resolvePriorOwnRowDeliveryBranch(
 /**
  * SUP-26032: the carried branch is only an identity on the row; the carry never
  * moves a checkout. It is accepted only when the realized local checkout is
- * already on exactly that branch. A detached HEAD, another branch, an unreadable
- * repository, or a non-local environment refuses (fail closed).
+ * already on exactly that branch, which the caller compares with this result.
+ * Null means no checkout path, a detached HEAD, or an unreadable repository.
  */
-async function verifyCheckoutOnBranch(cwd: string | null, branch: string): Promise<boolean> {
-  if (!cwd) return false;
+async function readCheckoutBranch(cwd: string | null): Promise<string | null> {
+  if (!cwd) return null;
   const head = await runLegacyWorktreeProbe(async (options) =>
     (await runHardenedGit(["-C", cwd, "symbolic-ref", "--quiet", "--short", "HEAD"], {
       ...options,
       ceilingDirectory: path.dirname(cwd),
     })).trim(),
   );
-  return typeof head === "string" && head === branch;
+  return typeof head === "string" ? head : null;
 }
 
 /**
@@ -1044,27 +1047,6 @@ export async function provisionIssueExecutionWorkspace(
       "Could not record provisioned Git admin identity; conditional review entry is unavailable");
     }
   }
-  const nextExecutionWorkspaceMetadata = {
-    ...baseExecutionWorkspaceMetadata,
-    ...(executionWorkspace.strategy === "git_worktree"
-      ? { [PROVISIONED_GIT_ADMIN_IDENTITY_KEY]: persistedGitAdminIdentity }
-      : {}),
-    ...(persistedWorktreeInstanceRoot
-      ? { [WORKTREE_INSTANCE_ROOT_METADATA_KEY]: persistedWorktreeInstanceRoot }
-      : {}),
-    // SUP-17622: keep the re-provision attributable on the row itself — this
-    // workspace was created because the reuse_existing binding named a
-    // workspace that could not be restored, not because reuse succeeded.
-    ...(reprovisionedAfterUnavailableReuse
-      ? {
-          inheritedReuseUnavailable: {
-            requestedWorkspaceId:
-              workspaceReuseRequest.requestedExecutionWorkspaceId ?? null,
-            at: new Date().toISOString(),
-          },
-        }
-      : {}),
-  };
   const pendingForwardBranchReconcile = executionWorkspace.pendingForwardBranchReconcile ?? null;
   // Never stamp this card's recorded branch onto a restored row another
   // issue owns (an ancestor-owned shared_workspace row): the ownership
@@ -1076,8 +1058,6 @@ export async function provisionIssueExecutionWorkspace(
     reusableExistingExecutionWorkspace.sourceIssueId != null &&
     reusableExistingExecutionWorkspace.sourceIssueId !== "" &&
     reusableExistingExecutionWorkspace.sourceIssueId !== issueId;
-  const restoringExistingRow =
-    resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace && reusableExistingExecutionWorkspace != null;
   const realizedOrRecordedBranch =
     pendingForwardBranchReconcile?.recordedBranchName ??
     executionWorkspace.branchName ??
@@ -1104,14 +1084,52 @@ export async function provisionIssueExecutionWorkspace(
           projectId: resolvedProjectId,
           repoUrl: readNonEmptyString(executionWorkspace.repoUrl),
           baseRef: executionWorkspace.repoRef,
-          excludeExecutionWorkspaceId: restoringExistingRow ? reusableExistingExecutionWorkspace!.id : null,
         })
       : null;
-  const priorOwnRowDeliveryBranch =
-    priorOwnRowDeliveryBranchCandidate !== null &&
-    (await verifyCheckoutOnBranch(readNonEmptyString(executionWorkspace.cwd), priorOwnRowDeliveryBranchCandidate))
-      ? priorOwnRowDeliveryBranchCandidate
-      : null;
+  let priorOwnRowDeliveryBranch: string | null = null;
+  let deliveryBranchCarryRefusal: { recordedBranch: string; checkoutBranch: string | null; at: string } | undefined;
+  if (priorOwnRowDeliveryBranchCandidate !== null) {
+    const checkoutBranch = await readCheckoutBranch(readNonEmptyString(executionWorkspace.cwd));
+    if (checkoutBranch === priorOwnRowDeliveryBranchCandidate) {
+      priorOwnRowDeliveryBranch = priorOwnRowDeliveryBranchCandidate;
+    } else {
+      deliveryBranchCarryRefusal = {
+        recordedBranch: priorOwnRowDeliveryBranchCandidate,
+        checkoutBranch,
+        at: new Date().toISOString(),
+      };
+      const checkoutState = checkoutBranch === null ? "is detached or unreadable" : `is on "${checkoutBranch}"`;
+      executionWorkspace.warnings.push(
+        `Recorded delivery branch "${priorOwnRowDeliveryBranchCandidate}" was not carried onto this execution workspace because the project checkout ${checkoutState}.`,
+      );
+      logger.warn(
+        { runId: run.id, issueId, ...deliveryBranchCarryRefusal },
+        "recorded delivery branch was not carried onto the execution workspace",
+      );
+    }
+  }
+  const nextExecutionWorkspaceMetadata = {
+    ...baseExecutionWorkspaceMetadata,
+    deliveryBranchCarryRefusal,
+    ...(executionWorkspace.strategy === "git_worktree"
+      ? { [PROVISIONED_GIT_ADMIN_IDENTITY_KEY]: persistedGitAdminIdentity }
+      : {}),
+    ...(persistedWorktreeInstanceRoot
+      ? { [WORKTREE_INSTANCE_ROOT_METADATA_KEY]: persistedWorktreeInstanceRoot }
+      : {}),
+    // SUP-17622: keep the re-provision attributable on the row itself — this
+    // workspace was created because the reuse_existing binding named a
+    // workspace that could not be restored, not because reuse succeeded.
+    ...(reprovisionedAfterUnavailableReuse
+      ? {
+          inheritedReuseUnavailable: {
+            requestedWorkspaceId:
+              workspaceReuseRequest.requestedExecutionWorkspaceId ?? null,
+            at: new Date().toISOString(),
+          },
+        }
+      : {}),
+  };
   const branchNameForInitialPersistence = realizedOrRecordedBranch;
   try {
     persistedExecutionWorkspace =
