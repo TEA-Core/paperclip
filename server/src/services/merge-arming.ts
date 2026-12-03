@@ -3284,11 +3284,11 @@ export async function publishApprovalStatus(
       // identifier-substring authorization.
        if (narrowed.outcome === "identity-unresolved") {
          return deliveryIdentityUnresolvedOutcome(
-        narrowed.branch,
-        narrowed.recordedUnusable,
-        narrowed.missingIdentifier,
-        narrowed.carryRefusalNote,
-      );
+           narrowed.branch,
+           narrowed.recordedUnusable,
+           narrowed.missingIdentifier,
+           narrowed.carryRefusalNote,
+         );
        }
       if (narrowed.outcome === "not-delivered") {
         return notDeliveredOutcome(
