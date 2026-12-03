@@ -303,7 +303,8 @@ identity supplies a branch, provisioning carries that branch onto the fresh or
 restored branchless row. A re-provisioned reviewer wake then keeps it, and the
 final verdict is not refused with `delivery_identity_unresolved`.
 The carry reads only the newest non-archived row whose source issue is this
-card, in the same company and with the same repository URL. That row is
+card, in the same company and with the same repository URL, as stored before the
+wake; a row the wake restores counts too. That row is
 authoritative: when it records no branch, nothing is carried, and a refusal on
 it never falls back to an older row. So after a wake outside `in_review` mints a
 branchless row, the branch must be recorded again on the card's current row. The
@@ -315,8 +316,24 @@ ref name (`refs/...`), a protected branch (`main`, `master`, `release/*`,
 the row or project), and a name git would refuse. It runs only in a local
 environment, and only when the realized checkout is already on exactly that
 branch: a detached HEAD, another branch, or an unreadable repository refuses.
-The carry records the branch identity on the row only; it never changes the
-checkout. The branch is written after the row is saved, in one transaction under
+The carry records the branch identity on the row only; it never moves a
+checkout.
+
+When only that checkout match refuses, the wake logs a run warning and notes
+`deliveryBranchCarryRefusal` (`recordedBranch`, `checkoutBranch` or `null`, `at`)
+in the saved row's metadata. While the card has no recorded delivery identity and
+its bound row has no branch, the `delivery_identity_unresolved` refusal then
+reads: "the recorded delivery branch '<recordedBranch>' was not carried onto this
+card's re-provisioned execution workspace because the project checkout is on
+'<checkoutBranch>'" (or "is detached or unreadable"), "not on that branch; record
+'<recordedBranch>' on the card's current execution workspace row, then submit the
+final verdict again". The note only words a refusal: it never resolves an
+identity and never feeds a later carry. The refused wake's branchless row stays
+authoritative, so after it the branch must be recorded on the current row;
+putting the checkout on the branch helps only if done before that wake. A later
+wake that refuses nothing leaves no note on the row it saves.
+
+The branch is written after the row is saved, in one transaction under
 a lock keyed on the company and the branch, and only when no other workspace row
 in the company records the same branch (case-insensitive, with any `refs/heads/`
 prefix removed, in any status): a row of another issue, or a row with no source

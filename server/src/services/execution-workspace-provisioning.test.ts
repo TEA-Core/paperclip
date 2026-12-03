@@ -11,6 +11,8 @@ import {
   createDb,
   environments,
   executionWorkspaces,
+  externalObjectMentions,
+  externalObjects,
   heartbeatRuns,
   issues,
   projects,
@@ -26,7 +28,7 @@ import {
   provisionIssueExecutionWorkspace,
   type ProvisionIssueExecutionWorkspaceResult,
 } from "./execution-workspace-provisioning.js";
-import { narrowToDelivered } from "./merge-arming.js";
+import { narrowToDelivered, resolveApprovalDecisionHead } from "./merge-arming.js";
 import type { Environment, ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 import type {
@@ -158,6 +160,8 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       await rm(root, { recursive: true, force: true }).catch(() => undefined);
     }
     await db.delete(heartbeatRuns);
+    await db.delete(externalObjectMentions);
+    await db.delete(externalObjects);
     await db.delete(issues);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
@@ -447,6 +451,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
     repoUrl?: string;
     status?: string;
     mode?: string;
+    metadata?: Record<string, unknown>;
     /** Seed the row under a second company instead of the card's company. */
     company?: "other";
   }
@@ -469,6 +474,8 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
        * the card under test; `unrelated` rows by another card in the same company.
        */
       priorRows?: PriorExecutionWorkspaceRow[];
+      /** Bind the card to the newest prior row with reuse_existing, so the wake restores it. */
+      reuseNewestPriorRow?: boolean;
       /** Check out this branch (created from the initial commit) in the project checkout. */
       checkoutBranch?: string;
       /** Detach HEAD in the project checkout. */
@@ -737,6 +744,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
     for (const [index, row] of (opts.priorRows ?? []).entries()) {
       const createdAt = new Date(now.getTime() - (index + 1) * 60_000);
       await db.insert(executionWorkspaces).values({
+        id: opts.reuseNewestPriorRow && index === 0 ? carrierWorkspaceId : randomUUID(),
         companyId: row.company === "other" ? otherCompanyId : companyId,
         projectId,
         projectWorkspaceId,
@@ -750,9 +758,16 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
         baseRef: "main",
         branchName: row.branchName,
         providerType: "local_fs",
+        metadata: row.metadata ?? null,
         createdAt,
         updatedAt: createdAt,
       });
+    }
+    if (opts.reuseNewestPriorRow) {
+      await db
+        .update(issues)
+        .set({ executionWorkspaceId: carrierWorkspaceId, executionWorkspacePreference: "reuse_existing" })
+        .where(eq(issues.id, issueId));
     }
 
     const localEnvironment: Environment = {
@@ -779,10 +794,11 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       projectId,
       projectWorkspaceId,
       executionWorkspaceId:
-        opts.boundToDeadAncestorCarrier || opts.boundToSourcelessForeignRow || opts.reuseOwnBranchlessRow || opts.reuseAncestorBranchlessRow
+        opts.boundToDeadAncestorCarrier || opts.boundToSourcelessForeignRow || opts.reuseOwnBranchlessRow || opts.reuseAncestorBranchlessRow || opts.reuseNewestPriorRow
           ? carrierWorkspaceId
           : null,
-      executionWorkspacePreference: opts.reuseOwnBranchlessRow || opts.reuseAncestorBranchlessRow ? "reuse_existing" : null,
+      executionWorkspacePreference:
+        opts.reuseOwnBranchlessRow || opts.reuseAncestorBranchlessRow || opts.reuseNewestPriorRow ? "reuse_existing" : null,
     };
 
     const run = await db.query.heartbeatRuns.findFirst({
@@ -861,7 +877,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       },
     });
 
-    return { result, recordedBranch: RECORDED_BRANCH, carrierWorkspaceId, issueId, companyId };
+    return { result, recordedBranch: RECORDED_BRANCH, carrierWorkspaceId, issueId, issueIdentifier, companyId };
   }
 
   it("carries the recorded delivery branch onto a fresh project_primary workspace", async () => {
@@ -1048,6 +1064,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
         /** Branch the project checkout is on; defaults to DELIVERY_BRANCH. */
         checkoutBranch?: string;
         detachCheckout?: boolean;
+        reuseNewestPriorRow?: boolean;
         beforeProvision?: (ctx: { companyId: string; issueId: string }) => Promise<void>;
       } = {},
     ) {
@@ -1213,12 +1230,26 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       expect(narrowed).toMatchObject({ outcome: "identity-unresolved", branch: null });
     });
 
+    async function persistedCarryRefusal(result: ProvisionIssueExecutionWorkspaceResult) {
+      if (result.kind !== "provisioned") throw new Error("not provisioned");
+      const [row] = await db
+        .select({ metadata: executionWorkspaces.metadata })
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, result.persistedExecutionWorkspace!.id));
+      return row!.metadata?.deliveryBranchCarryRefusal;
+    }
+
     it("does not carry when the project checkout is on another branch", async () => {
       const { result } = await provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }], {
         checkoutBranch: "fm/something-else",
       });
 
       expect(await persistedBranch(result)).toBeNull();
+      expect(await persistedCarryRefusal(result)).toMatchObject({
+        recordedBranch: DELIVERY_BRANCH,
+        checkoutBranch: "fm/something-else",
+        at: expect.any(String),
+      });
     });
 
     it("does not carry when the project checkout is detached", async () => {
@@ -1227,6 +1258,77 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       });
 
       expect(await persistedBranch(result)).toBeNull();
+      expect(await persistedCarryRefusal(result)).toMatchObject({
+        recordedBranch: DELIVERY_BRANCH,
+        checkoutBranch: null,
+      });
+    });
+
+    it("names the recorded and checked-out branches in the final-approve refusal after a refused carry", async () => {
+      const { issueId, issueIdentifier, companyId } = await provisionAfterPriorRows(
+        [{ owner: "self", branchName: DELIVERY_BRANCH }],
+        { checkoutBranch: "fm/something-else" },
+      );
+
+      const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
+
+      expect(decision).toMatchObject({ kind: "unresolvable" });
+      if (decision.kind !== "unresolvable") throw new Error("resolved");
+      expect(decision.reason).toMatch(/^delivery_identity_unresolved: /);
+      expect(decision.reason).toContain(`'${DELIVERY_BRANCH}'`);
+      expect(decision.reason).toContain("'fm/something-else'");
+    });
+
+    it("keeps the existing refusal text for a branchless row with no refusal note", async () => {
+      const { result, issueId, issueIdentifier, companyId } = await provisionAfterPriorRows([]);
+      expect(await persistedCarryRefusal(result)).toBeUndefined();
+      const [pullRequest] = await db
+        .insert(externalObjects)
+        .values({
+          companyId,
+          providerKey: "github",
+          objectType: "pull_request",
+          externalId: "TEA-Core/paperclip-agent-tools#pull/727",
+          data: { state: "open" },
+        })
+        .returning();
+      await db.insert(externalObjectMentions).values({
+        companyId,
+        sourceIssueId: issueId,
+        sourceKind: "comment",
+        objectId: pullRequest!.id,
+        objectType: "pull_request",
+        providerKey: "github",
+      });
+
+      const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
+
+      expect(decision).toMatchObject({
+        kind: "unresolvable",
+        reason:
+          "delivery_identity_unresolved: no delivery branch recorded on this card's execution workspace; refusing to stamp a PR this card cannot be proven to have delivered (ADR-091 D4, fail closed)",
+      });
+    });
+
+    it("treats a restored branchless newest row as authoritative and drops its stale refusal note", async () => {
+      const { result, carrierWorkspaceId } = await provisionAfterPriorRows(
+        [
+          {
+            owner: "self",
+            branchName: null,
+            metadata: {
+              deliveryBranchCarryRefusal: { recordedBranch: DELIVERY_BRANCH, checkoutBranch: null },
+            },
+          },
+          { owner: "self", branchName: DELIVERY_BRANCH },
+        ],
+        { reuseNewestPriorRow: true },
+      );
+
+      expect(await persistedBranch(result)).toBeNull();
+      if (result.kind !== "provisioned") throw new Error("not provisioned");
+      expect(result.persistedExecutionWorkspace!.id).toBe(carrierWorkspaceId);
+      expect(await persistedCarryRefusal(result)).toBeUndefined();
     });
 
     it("does not carry a full ref name recorded on the card's own row", async () => {
