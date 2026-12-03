@@ -7,10 +7,9 @@
 // The marker is written through the shared atomic state-file writer: exclusive
 // no-follow temporary file renamed into place inside the state directory that
 // the trusted-root walk reached. A linked `.paperclip` or `uid-<uid>` state
-// directory, and a marker that is a symbolic link (dangling or not) or a
-// hard-linked file, are refused, so the write never reaches a file outside the
-// worktree state. Exits 3 after printing the reason on stderr when the write is
-// refused; other exits are usage or internal errors.
+// directory is refused, and a linked marker is replaced, never written through.
+// Exits 3 after printing the reason on stderr when the write is refused; other
+// exits are usage or internal errors.
 import path from "node:path";
 
 const REFUSED_EXIT = 3;

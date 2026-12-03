@@ -96,8 +96,8 @@ if [[ -L "$base_cwd/.paperclip" && ! -d "$base_cwd/.paperclip" ]]; then
   exit 1
 fi
 # The marker is written through the shared atomic state-file writer, which
-# refuses a linked state directory and a marker that is a symbolic link or a
-# hard-linked file, so the write never reaches a file outside the worktree state.
+# refuses a linked state directory and replaces a linked marker without writing
+# through it.
 write_seed_skip_marker() {
   node "$(dirname "$manifest_check_script")/worktree-seed-skip-marker-write.mjs" \
     "$seed_skip_marker_path" "$2" "$1"

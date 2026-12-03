@@ -897,11 +897,13 @@ test("runtime provisioning never writes the skip marker through a symlink, dangl
 
     const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
 
-    assert.notEqual(result.status, 0, `${cell}: a linked marker must be refused`);
-    assert.match(result.stderr, /Refusing worktree state file .*seed-skip-no-source/, cell);
+    assert.equal(result.status, 0, `${cell}: ${result.stderr}`);
     assert.equal(fs.readFileSync(victim, "utf8"), victimContents, `${cell}: the outside file must be preserved`);
     assert.equal(fs.existsSync(dangling), false, `${cell}: the dangling link target must not be created`);
-    assert.ok(fs.existsSync(manifestPath), `${cell}: the manifest must not be retired`);
+    const markerStat = fs.lstatSync(markerPath);
+    assert.ok(markerStat.isFile(), `${cell}: the marker must be a regular file`);
+    assert.equal(markerStat.nlink, 1, `${cell}: the marker must not be aliased`);
+    assert.equal(JSON.parse(fs.readFileSync(markerPath, "utf8")).reason, "no-on-disk-seed-source", cell);
   }
 });
 

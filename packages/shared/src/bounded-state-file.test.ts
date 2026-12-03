@@ -408,32 +408,34 @@ describe("writeStateFileAtomic", () => {
     expect(fs.readdirSync(directoryTarget)).toEqual(["keep"]);
   });
 
-  it("refuses a target that is a symlink, a dangling symlink or a hard link and leaves the outside file intact", () => {
+  it("replaces a target that is a symlink, a dangling symlink or a hard link without writing through it", () => {
     const root = makeRoot();
     const state = path.join(root, "state");
     fs.mkdirSync(state);
     const victim = path.join(root, "victim");
     const victimContents = randomBytes(16).toString("hex");
     fs.writeFileSync(victim, victimContents);
+    const dangling = path.join(root, "dangling");
     const target = path.join(state, "seed-skip-no-source");
 
-    fs.symlinkSync(victim, target);
-    expect(refusalCode(() => writeStateFileAtomic(target, "{}", { trustedRoot: state }))).toBe("symlink");
-    expect(fs.readlinkSync(target)).toBe(victim);
-    fs.unlinkSync(target);
+    for (const plant of [
+      () => fs.symlinkSync(victim, target),
+      () => fs.symlinkSync(dangling, target),
+      () => fs.linkSync(victim, target),
+    ]) {
+      plant();
+      const contents = randomBytes(16).toString("hex");
+      writeStateFileAtomic(target, contents, { trustedRoot: state });
 
-    const dangling = path.join(root, "dangling");
-    fs.symlinkSync(dangling, target);
-    expect(refusalCode(() => writeStateFileAtomic(target, "{}", { trustedRoot: state }))).toBe("symlink");
-    expect(fs.existsSync(dangling)).toBe(false);
-    fs.unlinkSync(target);
-
-    fs.linkSync(victim, target);
-    expect(refusalCode(() => writeStateFileAtomic(target, "{}", { trustedRoot: state }))).toBe("hard_linked");
-    expect(fs.statSync(target).ino).toBe(fs.statSync(victim).ino);
-
-    expect(fs.readFileSync(victim, "utf8")).toBe(victimContents);
-    expect(fs.readdirSync(state)).toEqual(["seed-skip-no-source"]);
+      const stat = fs.lstatSync(target);
+      expect(stat.isFile()).toBe(true);
+      expect(stat.nlink).toBe(1);
+      expect(fs.readFileSync(target, "utf8")).toBe(contents);
+      expect(fs.readFileSync(victim, "utf8")).toBe(victimContents);
+      expect(fs.existsSync(dangling)).toBe(false);
+      expect(fs.readdirSync(state)).toEqual(["seed-skip-no-source"]);
+      fs.unlinkSync(target);
+    }
   });
 
   it("reports a directory at its temporary name, keeps it, and releases every descriptor", () => {

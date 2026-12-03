@@ -506,12 +506,10 @@ export function readBoundedStateFile(filePath: string, options: BoundedStateFile
  * fsync the directory so the rename itself is durable. The directory is reached
  * through the same trusted-root walk as {@link readBoundedStateFile}, so a
  * linked state directory is refused before anything is written, and on Linux
- * the rename names both entries through the walked directory descriptor. A
- * target that is a symbolic link or a hard-linked file is refused as the reader
- * refuses it; the rename itself never writes through either. The temporary
- * file this call created is removed on any failure, so a reader sees either the
- * old or the new contents. Every failure is a {@link BoundedStateFileError}
- * that names `filePath`, never a descriptor path.
+ * the rename names both entries through the walked directory descriptor. The
+ * temporary file this call created is removed on any failure, so a reader sees
+ * either the old or the new contents. Every failure is a
+ * {@link BoundedStateFileError} that names `filePath`, never a descriptor path.
  */
 export function writeStateFileAtomic(
   filePath: string,
@@ -527,12 +525,6 @@ export function writeStateFileAtomic(
     throw new BoundedStateFileError("parent_invalid", filePath, "its directory does not exist.");
   }
   const name = path.basename(filePath);
-  try {
-    refuseLinkedTarget(filePath, directory.entry(name));
-  } catch (error) {
-    closeQuietly(directory.fd);
-    throw error;
-  }
   const temporaryPath = directory.entry(
     `.${name}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.tmp`,
   );
@@ -579,21 +571,5 @@ export function writeStateFileAtomic(
       }
     }
     closeQuietly(directory.fd);
-  }
-}
-
-function refuseLinkedTarget(filePath: string, entryPath: string): void {
-  let stat: fs.Stats;
-  try {
-    stat = fs.lstatSync(entryPath);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return;
-    throw fsFailure(filePath, "its metadata could not be read", error, WRITE_PERMISSION_RECOVERY);
-  }
-  if (stat.isSymbolicLink()) {
-    throw new BoundedStateFileError("symlink", filePath, "it is a symbolic link.");
-  }
-  if (stat.isFile() && stat.nlink !== 1) {
-    throw new BoundedStateFileError("hard_linked", filePath, "it has more than one hard link.");
   }
 }
