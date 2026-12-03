@@ -18,6 +18,17 @@ describe("redactSecretTokens — prefixed secret shapes", () => {
     expect(redactSecretTokens(expected)).toBe(expected);
   });
 
+  it("leaves public gateway identifiers readable", () => {
+    const input = [
+      "revoke token pcgw_1a2b3c4d",
+      "rejected pcgw_malformed.",
+      "use Authorization with pcgw_...",
+      "session pcgt_00000000-0000-4000-8000-000000000001 expired",
+      "see pcgw_00000000-0000-4000-8000-000000000001.json",
+    ].join("\n");
+    expect(redactSecretTokens(input)).toBe(input);
+  });
+
   it("masks Supabase secret keys but leaves publishable keys intact", () => {
     const input = [
       `secret=sb_secret_${FAKE}`,

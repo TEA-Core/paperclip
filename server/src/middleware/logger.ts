@@ -9,6 +9,7 @@ import {
   shouldSilenceHttpSuccessLog,
 } from "./http-log-policy.js";
 import {
+  redactErrorLogStrings,
   redactHttpLogPayload,
   stripSecretBearingUrlParts,
 } from "./redact-sensitive.js";
@@ -101,10 +102,10 @@ export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
     serializers: {
-      err(err: Record<string, unknown>) {
+      err(err: unknown) {
         // pino-http has already serialized the Error, including message, stack,
         // cause and custom details. Sanitize this independent path as well.
-        return redactHttpLogPayload(err);
+        return redactErrorLogStrings(err);
       },
       req(req: Record<string, unknown> & { url?: unknown }) {
         if (isPrivateAgentCommentaryHttpRequest(typeof req.url === "string" ? req.url : undefined)) {

@@ -240,7 +240,7 @@ const VENDOR_TOKEN_RE =
   /(?<![A-Za-z0-9_./-])(?:github_pat_|gh[pousr]_|xox[baprs]-|glpat-|rk_live_|dop_v1_|hf_|npm_|AKIA|AIza)[A-Za-z0-9_-]{16,512}/g;
 // Gateway credentials have a public ID and a secret suffix separated by a dot.
 // Consume both parts, including tokens embedded in URLs or diagnostic prose.
-const GATEWAY_TOKEN_RE = /pcg[tw]_[A-Za-z0-9_-]{1,128}(?:\.[A-Za-z0-9_-]{1,512})?/g;
+const GATEWAY_TOKEN_RE = /pcg[tw]_[0-9a-fA-F-]{36}\.[A-Za-z0-9_-]{20,512}/g;
 // The "eyJ" anchor is base64url for '{"', so this only fires on real JWT/JWE
 // headers — that is what keeps semver and dotted paths out. 2-4 trailing
 // segments so a JWE is consumed whole rather than leaking its ciphertext.

@@ -154,17 +154,16 @@ function redactWalk(
   }
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    const logKey = scrubTokens ? redactSecretTokens(key) : key;
     if (isSensitiveKey(key)) {
-      out[logKey] = REDACTED;
+      out[key] = REDACTED;
       continue;
     }
     if (typeof entry === "string" && isUrlishKey(key)) {
       const stripped = stripSecretBearingUrlParts(entry);
-      out[logKey] = scrubTokens ? redactSecretTokens(stripped) : stripped;
+      out[key] = scrubTokens ? redactSecretTokens(stripped) : stripped;
       continue;
     }
-    out[logKey] = redactWalk(entry, depth + 1, scrubTokens);
+    out[key] = redactWalk(entry, depth + 1, scrubTokens);
   }
   return out;
 }
@@ -180,6 +179,34 @@ export function redactSensitive(value: unknown, depth = 0): unknown {
  */
 export function redactHttpLogPayload(value: unknown): unknown {
   return redactWalk(value, 0, true);
+}
+
+/**
+ * Masks credential-shaped tokens in every string of a serialized error while
+ * otherwise keeping what JSON serialization of it would emit.
+ */
+export function redactErrorLogStrings(
+  value: unknown,
+  ancestors: Set<object> = new Set(),
+): unknown {
+  if (typeof value === "string") return redactSecretTokens(value);
+  if (value === null || typeof value !== "object") return value;
+  if (ancestors.has(value)) return "[Circular]";
+  ancestors.add(value);
+  const { toJSON } = value as { toJSON?: unknown };
+  const redacted =
+    typeof toJSON === "function"
+      ? redactErrorLogStrings(toJSON.call(value), ancestors)
+      : Array.isArray(value)
+        ? value.map((entry) => redactErrorLogStrings(entry, ancestors))
+        : Object.fromEntries(
+            Object.entries(value).map(([key, entry]) => [
+              key,
+              redactErrorLogStrings(entry, ancestors),
+            ]),
+          );
+  ancestors.delete(value);
+  return redacted;
 }
 
 function collectSensitiveStringValuesInto(

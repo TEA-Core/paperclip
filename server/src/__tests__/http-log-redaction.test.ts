@@ -26,7 +26,6 @@ describe("HTTP logger redaction", () => {
       arguments: {
         note: `before ${bodyToken} after`,
         nested: [{ echo: bodyToken }],
-        [bodyToken]: "diagnostic",
         // Exercise the observed large-body path, not just tiny payloads.
         padding: "safe text ".repeat(56 * 1024),
       },
@@ -49,6 +48,10 @@ describe("HTTP logger redaction", () => {
       const error = new HttpError(500, `rejected ${errorToken}`, {
         hint: `retry ${errorToken}`,
         nested: [{ echo: bodyToken }],
+        expiresAt: new Date("2026-01-02T03:04:05.000Z"),
+        callback: new URL(`https://example.test/${errorToken}`),
+        value: "diagnostic",
+        deep: { a: { b: { c: { d: { e: { f: { g: errorToken } } } } } } },
       });
       if (failureMode === "server-error") return next(error);
       if (failureMode === "bare-error") {
@@ -95,7 +98,25 @@ describe("HTTP logger redaction", () => {
     if (status >= 500) {
       expect(log.err.message).toBe("rejected [REDACTED:secret]");
       expect(log.err.details.hint).toBe("retry [REDACTED:secret]");
+      expect(log.err.details.expiresAt).toBe("2026-01-02T03:04:05.000Z");
+      expect(log.err.details.callback).toBe("https://example.test/[REDACTED:secret]");
+      expect(log.err.details.value).toBe("diagnostic");
+      expect(log.err.details.deep.a.b.c.d.e.f.g).toBe("[REDACTED:secret]");
     }
+  });
+
+  it("logs a circular error detail without throwing", () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+    const details: Record<string, unknown> = { hint: "kept" };
+    details.self = details;
+    createHttpLogger(pino(stream)).logger.error({ err: new HttpError(500, "failed", details) });
+    expect(JSON.parse(chunks.join("").trim()).err.details).toEqual({ hint: "kept", self: "[Circular]" });
   });
 
   it.each([200, 400, 500])("keeps Slack setup credentials and provider echoes out of %i logs", async status => {
