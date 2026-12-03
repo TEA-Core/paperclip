@@ -1170,6 +1170,55 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
     expect(mockGhFetch).not.toHaveBeenCalled();
   });
 
+  // SUP-24556 W6: the republish tag guard must fire even when a verified
+  // recorded delivery binding was written after the tagged decision. The
+  // binding path of resolveApprovalDecisionHead would otherwise resolve the
+  // later-linked head and stamp it (the round-2 F1-later path). The committed
+  // SUP-24085 tests seed no binding, so narrowing the guard to binding-less
+  // cards passes them and reopens that path.
+  it("refuses a tagged decision that later recorded a delivery binding without stamping (SUP-24556 W6)", async () => {
+    const { companyId, issueId } = await seedUncertifiedDecision();
+    const [seeded] = await db.select().from(issues).where(eq(issues.id, issueId));
+    await db.update(issues).set({
+      executionState: {
+        ...((seeded!.executionState as Record<string, unknown>) ?? {}),
+        delivery: {
+          branch: DELIVERY_BRANCH,
+          prNumber: PR_NUMBER,
+          prUrl: `https://github.com/${OWNER}/${REPO}/pull/${PR_NUMBER}`,
+          headSha: HEAD_SHA,
+          repo: { owner: OWNER, repo: REPO },
+          sourceIssueId: issueId,
+        },
+      },
+    }).where(eq(issues.id, issueId));
+    currentActor = boardActor(companyId);
+    mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes("/statuses/") && init?.method === "POST") return createMockResponse({ id: 579 });
+      if (String(url).includes("/commits/") && String(url).includes("/status")) {
+        return createMockResponse({ state: "pending", statuses: [] });
+      }
+      return createMockResponse({
+        state: "open",
+        merged: false,
+        draft: false,
+        head: { sha: HEAD_SHA, ref: DELIVERY_BRANCH, repo: { full_name: `${OWNER}/${REPO}` } },
+        base: { ref: "main" },
+        html_url: `https://github.com/${OWNER}/${REPO}/pull/${PR_NUMBER}`,
+      });
+    });
+
+    const res = await request(app).post(`/api/issues/${issueId}/merge-arming/republish`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body).toMatchObject({ outcome: "rejected", reason: "head_uncertified" });
+    expect(mockGhFetch).not.toHaveBeenCalled();
+    const [receipt] = await db.select().from(issueDeliveryReceipts);
+    expect(receipt?.state).toBe("ready");
+    const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect((after!.executionState as { approvalStatus?: Record<string, unknown> }).approvalStatus?.publishedHeadSha).toBeUndefined();
+  });
+
   it("still republishes when the uncertified tag belongs to an earlier decision (SUP-24085)", async () => {
     const { companyId, issueId } = await seedUncertifiedDecision({ staleTag: true });
     currentActor = boardActor(companyId);

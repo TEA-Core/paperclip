@@ -1052,6 +1052,45 @@ describeEmbeddedPostgres("approval-status-reconciler", () => {
       expect(receipt?.state).toBe("ready");
     });
 
+    // SUP-24556 W5: the reconciler tag guard must fire for an UN-anchored card
+    // too — no publishedHeadSha/approvedHeadSha, only the tag. The first
+    // publish would otherwise recover the anchor from the PR timeline and stamp
+    // the later-linked head (the round-2 F1-later path). The committed
+    // SUP-24085 test above seeds an anchored card, so narrowing the guard to
+    // anchored cards passes it and reopens that path.
+    it("skips an uncertified no-pr decision with no anchored head and never stamps its later-linked PR (SUP-24556 W5)", async () => {
+      const issueId = await insertIssue({
+        executionState: approvedState({
+          lastDecisionId: "decision-42",
+          approvalStatus: {
+            finalDeliveryUncertified: { decisionId: "decision-42", reason: "no-pr: no open linked PR resolvable at decision time" },
+          },
+        }),
+      });
+      await insertDecision(issueId);
+      await insertMention(issueId);
+      // The card's delivery identity matches the linked PR, so the first
+      // publish's ADR-091 D1 delivery-identity gate passes and only the tag
+      // guard stands between the tick and a stamp.
+      await seedDeliveryIdentity(issueId, "some-branch-name", "https://github.com/TEA-Core/paperclip");
+      await seedAuthorizedDeliveryReceipt(issueId, NEW_HEAD, "some-branch-name");
+      installRoutes([
+        { url: PR_URL, body: OPEN_PR_BODY },
+        { url: COMBINED_STATUS_URL, body: { state: "pending", statuses: [] } },
+        { url: TIMELINE_URL, body: TIMELINE_SAME_HEAD_BODY },
+        { url: POST_STATUS_URL, body: { id: 12345 } },
+        { url: GRAPHQL_URL, body: GRAPHQL_ARM_OK_BODY },
+      ]);
+
+      const summary = await runApprovalStatusReconcilerTick(db);
+
+      expect(summary.republished).toBe(0);
+      expect(summary.skipped["head_uncertified"]).toBe(1);
+      expect(postStatusCalls()).toHaveLength(0);
+      const [receipt] = await db.select().from(issueDeliveryReceipts);
+      expect(receipt?.state).toBe("ready");
+    });
+
     it("still republishes when the uncertified tag belongs to an earlier decision (SUP-24085)", async () => {
       const issueId = await insertIssue({
         executionState: approvedState({

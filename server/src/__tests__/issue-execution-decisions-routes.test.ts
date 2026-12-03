@@ -3024,6 +3024,62 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       expect((await receiptsOf(fixture)).map((receipt) => receipt.state)).toEqual(["ready"]);
     });
 
+    // SUP-24556 N9: tagging an uncertified decision must keep the card's prior
+    // approvalStatus (anchors, candidates, the auto-merge take-back record).
+    // Dropping `...prior` in the tag write erases them and passes every
+    // committed test, because no committed fixture starts a tagged approve
+    // with an existing approvalStatus.
+    it.each(stageDoors)("%s: keeps a prior approvalStatus when tagging an uncertified no-pr decision (SUP-24556 N9)", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, missing: true });
+      const seeded = await fixture.read();
+      const priorApprovalStatus = {
+        publishedHeadSha: "a".repeat(40),
+        approvedHeadSha: "a".repeat(40),
+        pendingCandidates: [{
+          owner: "TEA-Core",
+          repo: "paperclip",
+          branch: "some-branch-name",
+          headSha: "b".repeat(40),
+          certifiedAt: new Date().toISOString(),
+          source: "no-pr-branch",
+        }],
+      };
+      await db.update(issues).set({
+        executionState: {
+          ...(seeded.executionState as Record<string, unknown>),
+          approvalStatus: priorApprovalStatus,
+        },
+      }).where(eq(issues.id, fixture.issue.id));
+      const stored = await expectAdvanced(fixture, await approveAtDoor(fixture, door), door, 0);
+      const approvalStatus = approvalStatusOf(stored);
+      expect(approvalStatus.publishedHeadSha).toBe("a".repeat(40));
+      expect(approvalStatus.approvedHeadSha).toBe("a".repeat(40));
+      expect(approvalStatus.pendingCandidates).toEqual(priorApprovalStatus.pendingCandidates);
+      expect(approvalStatus.finalDeliveryUncertified).toMatchObject({
+        decisionId: (stored.executionState as { lastDecisionId: string }).lastDecisionId,
+        reason: expect.stringContaining("no-pr"),
+      });
+      expect(approvalStatus.publishSkipped).toMatchObject({ reason: expect.stringContaining("head_uncertified"), headSha: null });
+      expect(fixture.writes).toEqual([]);
+    });
+
+    // SUP-24556 M16: a mid-ladder approve whose ladder is not terminally
+    // approved takes no delivery verdict at all — even over a draft delivery.
+    // Dropping the `!ladderIsTerminallyApproved` early return runs the
+    // preflight there and newly refuses with head_draft, while every committed
+    // SUP-24085 test uses a terminal ladder.
+    it.each(stageDoors)("%s: admits a mid-ladder approve over a draft delivery without a delivery verdict (SUP-24556 M16)", async (door) => {
+      const fixture = await pendingDelivery({ mid: true, draft: true });
+      const response = await approveAtDoor(fixture, door);
+      expect(response.status, JSON.stringify(response.body)).toBe(accepted[door]);
+      const stored = await fixture.read();
+      expect(stored.executionState).toMatchObject({
+        completedStageIds: [fixture.stageId],
+        lastDecisionOutcome: "approved",
+      });
+      expect(fixture.writes).toEqual([]);
+    });
+
     it.each(stageDoors)("%s: still refuses the final-stage approve when the own PR is closed unmerged", async (door) => {
       const fixture = await pendingDelivery({ adr072: true, mentionState: "closed-unmerged", atStage: 2 });
       const before = await fixture.read();
