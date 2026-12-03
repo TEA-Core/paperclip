@@ -28,7 +28,7 @@ import {
   provisionIssueExecutionWorkspace,
   type ProvisionIssueExecutionWorkspaceResult,
 } from "./execution-workspace-provisioning.js";
-import { narrowToDelivered, resolveApprovalDecisionHead } from "./merge-arming.js";
+import { narrowToDelivered, publishApprovalStatus, resolveApprovalDecisionHead } from "./merge-arming.js";
 import type { Environment, ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 import type {
@@ -1264,24 +1264,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       });
     });
 
-    it("names the recorded and checked-out branches in the final-approve refusal after a refused carry", async () => {
-      const { issueId, issueIdentifier, companyId } = await provisionAfterPriorRows(
-        [{ owner: "self", branchName: DELIVERY_BRANCH }],
-        { checkoutBranch: "fm/something-else" },
-      );
-
-      const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
-
-      expect(decision).toMatchObject({ kind: "unresolvable" });
-      if (decision.kind !== "unresolvable") throw new Error("resolved");
-      expect(decision.reason).toMatch(/^delivery_identity_unresolved: /);
-      expect(decision.reason).toContain(`'${DELIVERY_BRANCH}'`);
-      expect(decision.reason).toContain("'fm/something-else'");
-    });
-
-    it("keeps the existing refusal text for a branchless row with no refusal note", async () => {
-      const { result, issueId, issueIdentifier, companyId } = await provisionAfterPriorRows([]);
-      expect(await persistedCarryRefusal(result)).toBeUndefined();
+    async function mentionPullRequest(companyId: string, issueId: string, data: Record<string, unknown>) {
       const [pullRequest] = await db
         .insert(externalObjects)
         .values({
@@ -1289,7 +1272,7 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
           providerKey: "github",
           objectType: "pull_request",
           externalId: "TEA-Core/paperclip-agent-tools#pull/727",
-          data: { state: "open" },
+          data,
         })
         .returning();
       await db.insert(externalObjectMentions).values({
@@ -1300,6 +1283,51 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
         objectType: "pull_request",
         providerKey: "github",
       });
+    }
+
+    function provisionWithRefusedCarry() {
+      return provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }], {
+        checkoutBranch: "fm/something-else",
+      });
+    }
+
+    it("names the recorded and checked-out branches in the final-approve refusal after a refused carry", async () => {
+      const { issueId, issueIdentifier, companyId } = await provisionWithRefusedCarry();
+      await mentionPullRequest(companyId, issueId, { state: "open" });
+
+      const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
+      const published = await publishApprovalStatus(db, companyId, issueId, issueIdentifier, {
+        enforceDeliveryIdentity: true,
+      });
+
+      if (decision.kind !== "unresolvable") throw new Error("resolved");
+      expect(decision.reason).toMatch(/^delivery_identity_unresolved: /);
+      expect(published.kind).toBe("skipped");
+      expect(published.message).toMatch(/^status:skipped:delivery_identity_unresolved: /);
+      for (const text of [decision.reason, published.message]) {
+        expect(text).toContain(`'${DELIVERY_BRANCH}'`);
+        expect(text).toContain("'fm/something-else'");
+      }
+    });
+
+    it.each([
+      ["no linked PR", undefined, "no-pr: "],
+      ["only a draft linked PR", { state: "open", draft: true }, "head_draft: "],
+    ])("leaves the verdict of a card with a refusal note and %s unchanged", async (_label, mention, prefix) => {
+      const { result, issueId, issueIdentifier, companyId } = await provisionWithRefusedCarry();
+      expect(await persistedCarryRefusal(result)).toBeDefined();
+      if (mention) await mentionPullRequest(companyId, issueId, mention);
+
+      const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
+
+      if (decision.kind !== "unresolvable") throw new Error("resolved");
+      expect(decision.reason.startsWith(prefix)).toBe(true);
+    });
+
+    it("keeps the existing refusal text for a branchless row with no refusal note", async () => {
+      const { result, issueId, issueIdentifier, companyId } = await provisionAfterPriorRows([]);
+      expect(await persistedCarryRefusal(result)).toBeUndefined();
+      await mentionPullRequest(companyId, issueId, { state: "open" });
 
       const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
 
