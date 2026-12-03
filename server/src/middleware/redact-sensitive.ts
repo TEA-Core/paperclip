@@ -154,16 +154,17 @@ function redactWalk(
   }
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const logKey = scrubTokens ? redactSecretTokens(key) : key;
     if (isSensitiveKey(key)) {
-      out[key] = REDACTED;
+      out[logKey] = REDACTED;
       continue;
     }
     if (typeof entry === "string" && isUrlishKey(key)) {
       const stripped = stripSecretBearingUrlParts(entry);
-      out[key] = scrubTokens ? redactSecretTokens(stripped) : stripped;
+      out[logKey] = scrubTokens ? redactSecretTokens(stripped) : stripped;
       continue;
     }
-    out[key] = redactWalk(entry, depth + 1, scrubTokens);
+    out[logKey] = redactWalk(entry, depth + 1, scrubTokens);
   }
   return out;
 }

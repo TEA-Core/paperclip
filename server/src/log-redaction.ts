@@ -238,6 +238,9 @@ const PREFIXED_API_KEY_RE =
   /(?<![A-Za-z0-9_./-])sk[-_](?=[A-Za-z0-9_-]{0,512}\d)[A-Za-z0-9_-]{17,512}/g;
 const VENDOR_TOKEN_RE =
   /(?<![A-Za-z0-9_./-])(?:github_pat_|gh[pousr]_|xox[baprs]-|glpat-|rk_live_|dop_v1_|hf_|npm_|AKIA|AIza)[A-Za-z0-9_-]{16,512}/g;
+// Gateway credentials have a public ID and a secret suffix separated by a dot.
+// Consume both parts, including tokens embedded in URLs or diagnostic prose.
+const GATEWAY_TOKEN_RE = /pcg[tw]_[A-Za-z0-9_-]{1,128}(?:\.[A-Za-z0-9_-]{1,512})?/g;
 // The "eyJ" anchor is base64url for '{"', so this only fires on real JWT/JWE
 // headers — that is what keeps semver and dotted paths out. 2-4 trailing
 // segments so a JWE is consumed whole rather than leaking its ciphertext.
@@ -265,6 +268,7 @@ export function redactSecretTokens(input: string): string {
     .replace(SUPABASE_SECRET_KEY_RE, SECRET_REDACTION_TOKEN)
     .replace(PREFIXED_API_KEY_RE, SECRET_REDACTION_TOKEN)
     .replace(VENDOR_TOKEN_RE, SECRET_REDACTION_TOKEN)
+    .replace(GATEWAY_TOKEN_RE, SECRET_REDACTION_TOKEN)
     .replace(JWT_RE, SECRET_REDACTION_TOKEN)
     .replace(PEM_PRIVATE_KEY_RE, SECRET_REDACTION_TOKEN);
 }

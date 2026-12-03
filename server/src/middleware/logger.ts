@@ -101,6 +101,11 @@ export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
     serializers: {
+      err(err: Record<string, unknown>) {
+        // pino-http has already serialized the Error, including message, stack,
+        // cause and custom details. Sanitize this independent path as well.
+        return redactHttpLogPayload(err);
+      },
       req(req: Record<string, unknown> & { url?: unknown }) {
         if (isPrivateAgentCommentaryHttpRequest(typeof req.url === "string" ? req.url : undefined)) {
           return { id: req.id, method: req.method, url: stripSecretBearingUrlParts(req.url as string) };

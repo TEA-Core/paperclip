@@ -10,6 +10,14 @@ import {
 const FAKE = "TESTONLYaaaabbbbcccc1234";
 
 describe("redactSecretTokens — prefixed secret shapes", () => {
+  it.each(["pcgt", "pcgw"])("masks the complete %s gateway credential in prose and URLs", (prefix) => {
+    const token = `${prefix}_00000000-0000-4000-8000-000000000001.TESTONLY_gateway_secret_0123456789abcdefghijk`;
+    const input = `rejected ${token}; https://example.test/${token} end`;
+    const expected = `rejected ${SECRET_REDACTION_TOKEN}; https://example.test/${SECRET_REDACTION_TOKEN} end`;
+    expect(redactSecretTokens(input)).toBe(expected);
+    expect(redactSecretTokens(expected)).toBe(expected);
+  });
+
   it("masks Supabase secret keys but leaves publishable keys intact", () => {
     const input = [
       `secret=sb_secret_${FAKE}`,

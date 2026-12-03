@@ -12,6 +12,92 @@ import { testAdapterEnvironmentSchema } from "@paperclipai/shared";
 import { createHttpLogger } from "../middleware/logger.js";
 
 describe("HTTP logger redaction", () => {
+  it.each(
+    ["pcgt", "pcgw"].flatMap((prefix) =>
+      ["warning", "context", "server-error", "bare-error"].map((failureMode) => ({ prefix, failureMode })),
+    ),
+  )("keeps gateway credentials out of $failureMode logs ($prefix)", async ({ prefix, failureMode }) => {
+    // Synthetic credentials with the same UUID + base64url shape as live tokens.
+    const headerToken = "pcgt_00000000-0000-4000-8000-000000000001.TESTONLY_header_0123456789abcdefghijklmnopqrs";
+    const bodyToken = `${prefix}_00000000-0000-4000-8000-000000000002.TESTONLY_body_0123456789abcdefghijklmnopqrstu`;
+    const errorToken = `${prefix}_00000000-0000-4000-8000-000000000003.TESTONLY_error_0123456789abcdefghijklmnopqrst`;
+    const body = {
+      name: "example.tool",
+      arguments: {
+        note: `before ${bodyToken} after`,
+        nested: [{ echo: bodyToken }],
+        [bodyToken]: "diagnostic",
+        // Exercise the observed large-body path, not just tiny payloads.
+        padding: "safe text ".repeat(56 * 1024),
+      },
+    };
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+    const app = express();
+    app.use(express.json({ limit: "1mb" }));
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.post("/api/tool-gateway/tools/call", (req, res, next) => {
+      // Redaction must not mutate the input seen by authentication or handlers.
+      expect(req.header("x-paperclip-tool-gateway-token")).toBe(headerToken);
+      expect(req.header("authorization")).toBe(`Bearer ${errorToken}`);
+      expect(req.body).toEqual(body);
+      const error = new HttpError(500, `rejected ${errorToken}`, {
+        hint: `retry ${errorToken}`,
+        nested: [{ echo: bodyToken }],
+      });
+      if (failureMode === "server-error") return next(error);
+      if (failureMode === "bare-error") {
+        // Exercise pino-http's independent res.err path without errorContext.
+        Object.assign(res, { err: error });
+        return res.status(502).json({ error: "failed" });
+      }
+      if (failureMode === "context") {
+        Object.assign(res, {
+          __errorContext: {
+            error: { message: error.message, details: error.details },
+            reqBody: req.body,
+            reqParams: req.params,
+          },
+        });
+      }
+      return res.status(422).json({ error: "refused" });
+    });
+    app.use(errorHandler);
+    const response = await request(app)
+      .post("/api/tool-gateway/tools/call")
+      .set("x-paperclip-tool-gateway-token", headerToken)
+      .set("authorization", `Bearer ${errorToken}`)
+      .send(body);
+    const status = failureMode === "server-error" ? 500 : failureMode === "bare-error" ? 502 : 422;
+    expect(response.status).toBe(status);
+    const output = chunks.join("");
+    for (const token of [headerToken, bodyToken, errorToken]) {
+      // Avoid dumping the large payload in a failing assertion.
+      expect.soft(output.includes(token), `leaked ${token}`).toBe(false);
+      expect.soft(output.includes(token.split(".")[1]), "leaked credential suffix").toBe(false);
+    }
+    const log = JSON.parse(output.trim());
+    expect(log.level).toBe(status < 500 ? 40 : 50);
+    expect(log.res.statusCode).toBe(status);
+    expect(log.req.url).toBe("/api/tool-gateway/tools/call");
+    expect(log.req.headers["x-paperclip-tool-gateway-token"]).toBe("[Redacted]");
+    expect(log.reqBody.name).toBe("example.tool");
+    expect(log.reqBody.arguments.note).toBe("before [REDACTED:secret] after");
+    expect(log.reqBody.arguments.nested).toEqual([{ echo: "[REDACTED:secret]" }]);
+    if (failureMode === "context" || failureMode === "server-error") {
+      expect(log.errorContext.details.hint).toBe("retry [REDACTED:secret]");
+    }
+    if (status >= 500) {
+      expect(log.err.message).toBe("rejected [REDACTED:secret]");
+      expect(log.err.details.hint).toBe("retry [REDACTED:secret]");
+    }
+  });
+
   it.each([200, 400, 500])("keeps Slack setup credentials and provider echoes out of %i logs", async status => {
     const canaries = ["configuration-canary", "signing-canary", "client-canary", "bot-canary", "oauth-code-canary", "provider-echo-canary"];
     const chunks: string[] = [];
