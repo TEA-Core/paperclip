@@ -1035,20 +1035,35 @@ describe("HTTP logger redaction of credential-shaped free text (SUP-25336)", () 
 describe("HTTP error logging of hostile details", () => {
   const secret = `pcgt_ABCDEF12-ABCD-4ABC-8DEF-ABCDEF123456.${"Z".repeat(43)}`;
   const fail = () => { throw new Error(secret); };
+  const wholeError = (err: unknown) => expect(err).toBe("[REDACTED]");
+  const keptError = (err: any) => {
+    expect(err.message).toBe("tool failed");
+    expect(err.stack).toContain("tool failed");
+    expect(err.status).toBe(502);
+  };
+  const replacedData = (err: any) => {
+    keptError(err);
+    expect(err.details).toEqual({ data: "[REDACTED]" });
+  };
   it.each([
     ["3000-level data", () => {
       let detail: unknown = secret;
       for (let index = 0; index < 3000; index++) detail = { nested: detail };
       return detail;
+    }, (err: any) => {
+      keptError(err);
+      let detail = err.details.data;
+      while (typeof detail === "object") detail = detail.nested;
+      expect(detail).toBe("[REDACTED]");
     }],
-    ["throwing getter", () => Object.defineProperty({}, "detail", { enumerable: true, get: fail })],
-    ["throwing Proxy ownKeys", () => new Proxy({}, { ownKeys: fail })],
-    ["throwing toJSON", () => ({ toJSON: fail })],
-    ["throwing toJSON getter", () => Object.defineProperty({}, "toJSON", { get: fail })],
-    ["oversized array", () => Array.from({ length: 4096 }, () => secret)],
-    ["oversized object", () => Object.fromEntries(Array.from({ length: 4096 }, (_, index) => [String(index), secret]))],
-    ["oversized text", () => `${"a".repeat(64 * 1024)}${secret}`],
-  ] as const)("keeps serving requests after logging %s", async (_label, details) => {
+    ["throwing getter", () => Object.defineProperty({}, "detail", { enumerable: true, get: fail }), wholeError],
+    ["throwing Proxy ownKeys", () => new Proxy({}, { ownKeys: fail }), wholeError],
+    ["throwing toJSON", () => ({ toJSON: fail }), wholeError],
+    ["throwing toJSON getter", () => Object.defineProperty({}, "toJSON", { get: fail }), wholeError],
+    ["oversized array", () => Array.from({ length: 4096 }, () => secret), replacedData],
+    ["oversized object", () => Object.fromEntries(Array.from({ length: 4096 }, (_, index) => [String(index), secret])), replacedData],
+    ["oversized text", () => `${"a".repeat(64 * 1024)}${secret}`, replacedData],
+  ] as const)("keeps serving requests after logging %s", async (_label, details, expectError) => {
     const chunks: string[] = [];
     const stream = new Writable({
       write(chunk, _encoding, callback) {
@@ -1075,7 +1090,7 @@ describe("HTTP error logging of hostile details", () => {
       const output = chunks.join("");
       const logs = output.trim().split("\n").map((line) => JSON.parse(line));
       expect(logs[0].res.statusCode).toBe(502);
-      expect(logs[0].err).toBe("[REDACTED]");
+      expectError(logs[0].err);
       expect(logs[1].res.statusCode).toBe(200);
       expect(output.includes(secret)).toBe(false);
       expect(output.includes("Z".repeat(43))).toBe(false);
@@ -1084,5 +1099,48 @@ describe("HTTP error logging of hostile details", () => {
       server.close();
       await closed;
     }
+  });
+
+  it("keeps the type, message and stack of an error carrying a 25 KB bound parameter", () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+    const bound = "b".repeat(25 * 1024);
+    const error = Object.assign(new Error(`query failed ${secret} params: ${bound}`), {
+      params: [bound, bound, bound],
+      code: "22001",
+    });
+    createHttpLogger(pino(stream)).logger.error({ err: error }, "query failed");
+    const { err } = JSON.parse(chunks.join("").trim());
+    expect(err.type).toBe("Error");
+    expect(err.message).toBe(`query failed [REDACTED:secret] params: ${bound}`);
+    expect(err.stack).toContain(`query failed [REDACTED:secret] params: ${bound}`);
+    expect(err.params).toEqual([bound, bound, "[REDACTED]"]);
+    expect(err.code).toBe("22001");
+    expect(chunks.join("")).not.toContain(secret);
+  });
+
+  it("truncates an oversized message after masking it", () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+    createHttpLogger(pino(stream)).logger.error(
+      { err: new Error(`${secret} ${"m".repeat(80 * 1024)}`) },
+      "oversized message",
+    );
+    const { err } = JSON.parse(chunks.join("").trim());
+    expect(err.type).toBe("Error");
+    expect(err.message.startsWith("[REDACTED:secret] mmm")).toBe(true);
+    expect(err.message.endsWith("...[truncated]")).toBe(true);
+    expect(err.message.length).toBeLessThan(65 * 1024);
+    expect(chunks.join("")).not.toContain(secret);
   });
 });
