@@ -2049,6 +2049,21 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  it.each(["post", "patch"] as const)("attributes a run's work product %s through a board credential to the run's agent (SUP-25804)", async (method) => {
+    const app = await createApp({ ...boardActor(), runId: ownerRunId });
+    const link = { url: "https://github.com/paperclipai/paperclip/pull/42" };
+    const runAuthor = { authorType: "agent", authorUserId: null, authorAgentId: ownerAgentId };
+
+    if (method === "post") {
+      await request(app).post(`/api/issues/${issueId}/work-products`)
+        .send({ type: "pull_request", provider: "github", title: "PR 42", ...link }).expect(201);
+      expect(mockWorkProductService.createForIssue).toHaveBeenCalledWith(issueId, companyId, expect.objectContaining(runAuthor));
+    } else {
+      await request(app).patch("/api/work-products/product-1").send(link).expect(200);
+      expect(mockWorkProductService.update).toHaveBeenCalledWith("product-1", link, runAuthor);
+    }
+  });
+
   it("passes the patching agent as the writer of a repointed work product link (SUP-25804)", async () => {
     const app = await createApp(ownerActor());
 

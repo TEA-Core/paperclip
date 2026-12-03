@@ -996,14 +996,6 @@ function requiresPaperclipAttachmentMetadata(
   return type === "artifact" && provider === "paperclip";
 }
 
-function workProductLinkAuthorFor(actor: ReturnType<typeof getActorInfo>): WorkProductLinkAuthor {
-  return {
-    authorType: actor.actorType,
-    authorUserId: actor.actorType === "user" ? actor.actorId : null,
-    authorAgentId: actor.actorType === "agent" ? actor.agentId : null,
-  };
-}
-
 /**
  * Detect a delivery-shaped `pull_request` work product and normalize its
  * externalId to the canonical `owner/repo#N` form (SUP-14645). The signature
@@ -10559,6 +10551,24 @@ export function issueRoutes(
       .then((rows) => rows[0] ?? null);
   }
 
+  async function workProductLinkAuthorFor(
+    actor: ReturnType<typeof getActorInfo>,
+    companyId: string,
+    createdByRunId: string | null | undefined,
+  ): Promise<WorkProductLinkAuthor> {
+    if (actor.actorType === "agent") {
+      return { authorType: "agent", authorUserId: null, authorAgentId: actor.agentId };
+    }
+    const runId = actor.runId || createdByRunId;
+    if (!runId) return { authorType: "user", authorUserId: actor.actorId, authorAgentId: null };
+    const run = isUuidLike(runId) ? await loadWorkProductRunAttribution(runId) : null;
+    return {
+      authorType: "agent",
+      authorUserId: null,
+      authorAgentId: run?.companyId === companyId ? run.agentId : null,
+    };
+  }
+
   async function resolveWorkProductCreatedByRunId(
     req: Request,
     res: Response,
@@ -17655,6 +17665,7 @@ export function issueRoutes(
         revisionId,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+        createdByRunId: actor.runId ?? null,
       });
       await issueReferencesSvc.syncDocument(result.document.id);
       const referenceSummaryAfter =
@@ -17896,7 +17907,6 @@ export function issueRoutes(
       )
         return;
       const actor = getActorInfo(req);
-      const linkAuthor = workProductLinkAuthorFor(actor);
       const createInput = {
         ...req.body,
         projectId: req.body.projectId ?? issue.projectId ?? null,
@@ -17911,6 +17921,7 @@ export function issueRoutes(
       );
       if (createdByRunId === undefined) return;
       createInput.createdByRunId = createdByRunId;
+      const linkAuthor = await workProductLinkAuthorFor(actor, issue.companyId, createdByRunId);
       if (
         createdByRunId &&
         (createInput.type === "pull_request" || createInput.type === "commit")
@@ -18410,7 +18421,7 @@ export function issueRoutes(
       const product = await workProductsSvc.update(
         id,
         { ...patch, ...(sourceTrust ? { sourceTrust } : {}) },
-        workProductLinkAuthorFor(actor),
+        await workProductLinkAuthorFor(actor, existing.companyId, createdByRunId),
       );
       if (!product) {
         res.status(404).json({ error: "Work product not found" });

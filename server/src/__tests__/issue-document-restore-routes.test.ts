@@ -333,6 +333,7 @@ describe("issue document revision routes", () => {
       revisionId: "revision-1",
       createdByAgentId: null,
       createdByUserId: "board-user",
+      createdByRunId: null,
     });
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),

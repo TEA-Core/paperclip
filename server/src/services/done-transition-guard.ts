@@ -2474,49 +2474,59 @@ async function readBoardOrReviewerMentionKeys(
     mentions.flatMap((mention) => (mention.sourceKind === kind && mention.sourceRecordId ? [mention.sourceRecordId] : []));
   const commentIds = sourceIds("comment");
   const documentIds = sourceIds("document");
+  const comments = commentIds.length === 0 ? [] : await db
+    .select({
+      id: issueComments.id,
+      authorUserId: issueComments.authorUserId,
+      authorAgentId: issueComments.authorAgentId,
+      derivedAuthorAgentId: issueComments.derivedAuthorAgentId,
+      createdByRunId: issueComments.createdByRunId,
+    })
+    .from(issueComments)
+    .where(and(
+      eq(issueComments.companyId, issue.companyId),
+      eq(issueComments.issueId, issue.id),
+      inArray(issueComments.id, commentIds),
+    ));
+  const revisions = documentIds.length === 0 ? [] : await db
+    .select({
+      documentId: documentRevisions.documentId,
+      createdByUserId: documentRevisions.createdByUserId,
+      createdByAgentId: documentRevisions.createdByAgentId,
+      createdByRunId: documentRevisions.createdByRunId,
+    })
+    .from(documentRevisions)
+    .where(and(
+      eq(documentRevisions.companyId, issue.companyId),
+      inArray(documentRevisions.documentId, documentIds),
+    ));
+  const runIds = [...comments, ...revisions].flatMap((write) => (write.createdByRunId ? [write.createdByRunId] : []));
+  const runs = runIds.length === 0 ? [] : await db
+    .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.id, runIds)));
+  const runAgentIds = new Map(runs.map((run) => [run.id, run.agentId]));
   const reviewers = reviewStageAgentIds(issue.executionPolicy);
+  const allowedWrite = (userId: string | null, agentId: string | null, runId: string | null): boolean => {
+    if (!runId) return writtenByBoardOrReviewer(userId, agentId, reviewers);
+    const runAgentId = runAgentIds.get(runId);
+    if (!runAgentId || !writtenByBoardOrReviewer(null, runAgentId, reviewers)) return false;
+    return writtenByBoardOrReviewer(userId, agentId ?? runAgentId, reviewers);
+  };
   const allowed = new Set<string>();
-  if (commentIds.length > 0) {
-    const comments = await db
-      .select({
-        id: issueComments.id,
-        authorUserId: issueComments.authorUserId,
-        authorAgentId: issueComments.authorAgentId,
-        derivedAuthorAgentId: issueComments.derivedAuthorAgentId,
-      })
-      .from(issueComments)
-      .where(and(
-        eq(issueComments.companyId, issue.companyId),
-        eq(issueComments.issueId, issue.id),
-        inArray(issueComments.id, commentIds),
-      ));
-    for (const comment of comments) {
-      const agentId = comment.authorAgentId ?? comment.derivedAuthorAgentId;
-      if (writtenByBoardOrReviewer(comment.authorUserId, agentId, reviewers)) allowed.add(comment.id);
+  for (const comment of comments) {
+    const agentId = comment.authorAgentId ?? comment.derivedAuthorAgentId;
+    if (allowedWrite(comment.authorUserId, agentId, comment.createdByRunId)) allowed.add(comment.id);
+  }
+  const refused = new Set<string>();
+  for (const revision of revisions) {
+    if (allowedWrite(revision.createdByUserId, revision.createdByAgentId, revision.createdByRunId)) {
+      allowed.add(revision.documentId);
+    } else {
+      refused.add(revision.documentId);
     }
   }
-  if (documentIds.length > 0) {
-    const revisions = await db
-      .select({
-        documentId: documentRevisions.documentId,
-        createdByUserId: documentRevisions.createdByUserId,
-        createdByAgentId: documentRevisions.createdByAgentId,
-      })
-      .from(documentRevisions)
-      .where(and(
-        eq(documentRevisions.companyId, issue.companyId),
-        inArray(documentRevisions.documentId, documentIds),
-      ));
-    const refused = new Set<string>();
-    for (const revision of revisions) {
-      if (writtenByBoardOrReviewer(revision.createdByUserId, revision.createdByAgentId, reviewers)) {
-        allowed.add(revision.documentId);
-      } else {
-        refused.add(revision.documentId);
-      }
-    }
-    for (const documentId of refused) allowed.delete(documentId);
-  }
+  for (const documentId of refused) allowed.delete(documentId);
   return mentions.flatMap((mention) => {
     if (!mention.sourceRecordId || !allowed.has(mention.sourceRecordId)) return [];
     const match = /^([^/]+)\/([^/]+)#(?:pull|issues)\/([1-9][0-9]*)$/.exec(mention.externalId);
@@ -2556,10 +2566,10 @@ function reviewStageAgentIds(executionPolicy: unknown): Set<string> {
 
 /**
  * SUP-25804 (merged-PR attribution rule 3): a work product's link counts for
- * attribution only when a board user or a reviewer added it. "user" is any
- * board-context user actor (the link-adding route stamps every user actor
- * that way); an "agent" link counts only when that agent is seated in one of
- * the card's review-type execution stages. Every other row — an agent that is
+ * attribution only when a board user or a reviewer added it. "user" is a
+ * board-context user actor with no run attribution (a run's write is stamped
+ * as that run's agent); an "agent" link counts only when that agent is seated
+ * in one of the card's review-type execution stages. Every other row — an agent that is
  * not a reviewer, and above all a NULL author (rows written before the columns
  * existed, system-recorded deliveries, imports) — carries unproven provenance
  * and never counts. That NULL choice is deliberate: the reader treats unknown

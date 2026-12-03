@@ -5435,8 +5435,10 @@ describe("evaluateDoneTransitionGuard", () => {
           const mention = (sourceKind: string) => ({ externalId: "TEA-Core/paperclip#pull/7", sourceKind, sourceRecordId: "source-1" });
           const wrote = (userId: string | null, agentId: string | null, derivedAgentId: string | null = null) =>
             ({ id: "source-1", authorUserId: userId, authorAgentId: agentId, derivedAuthorAgentId: derivedAgentId });
-          const revised = (userId: string | null, agentId: string | null) =>
-            ({ documentId: "source-1", createdByUserId: userId, createdByAgentId: agentId });
+          const revised = (userId: string | null, agentId: string | null, runId: string | null = null) =>
+            ({ documentId: "source-1", createdByUserId: userId, createdByAgentId: agentId, createdByRunId: runId });
+          const postedByRun = { ...wrote("local-board", null), createdByRunId: "run-1" };
+          const runBy = (agentId: string) => [{ id: "run-1", agentId }];
 
           async function closeWithMention(seed: Parameters<typeof setupDbMock>[0]) {
             setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })], ...seed });
@@ -5454,6 +5456,7 @@ describe("evaluateDoneTransitionGuard", () => {
             ["a board user's comment", { prMentions: [mention("comment")], mentionSourceComments: [wrote("board-user-1", null)] }],
             ["a review-stage agent's comment", { prMentions: [mention("comment")], mentionSourceComments: [wrote(null, reviewerAgentId)] }],
             ["a document a board user and a reviewer wrote", { prMentions: [mention("document")], mentionSourceRevisions: [revised("board-user-1", null), revised(null, reviewerAgentId)] }],
+            ["a reviewer run's comment posted as local-board", { prMentions: [mention("comment")], mentionSourceComments: [postedByRun], heartbeatRuns: runBy(reviewerAgentId) }],
           ])("counts a merged PR mentioned by %s", async (_label, seed) => {
             const result = await closeWithMention(seed);
             expect(result.allowed).toBe(true);
@@ -5468,6 +5471,9 @@ describe("evaluateDoneTransitionGuard", () => {
             ["a document a non-reviewer agent also wrote", { prMentions: [mention("document")], mentionSourceRevisions: [revised(null, assigneeAgentId), revised("board-user-1", null)] }],
             ["a document with no revisions", { prMentions: [mention("document")], mentionSourceRevisions: [] }],
             ["the description, whose author is not recorded", { prMentions: [{ ...mention("description"), sourceRecordId: null }] }],
+            ["an assignee run's comment posted as local-board before the thread is listed", { prMentions: [mention("comment")], mentionSourceComments: [postedByRun], heartbeatRuns: runBy(assigneeAgentId) }],
+            ["a comment attributed to a run that cannot be found", { prMentions: [mention("comment")], mentionSourceComments: [postedByRun], heartbeatRuns: [] }],
+            ["a document an assignee run revised as a board user", { prMentions: [mention("document")], mentionSourceRevisions: [revised("local-board", null, "run-1")], heartbeatRuns: runBy(assigneeAgentId) }],
           ])("does not count a merged PR mentioned only by %s", async (_label, seed) => {
             const result = await closeWithMention(seed);
             expect(result.allowed).toBe(false);

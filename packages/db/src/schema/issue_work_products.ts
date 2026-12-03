@@ -43,7 +43,7 @@ export const issueWorkProducts = pgTable(
     // link to the card. Nullable: rows written before the columns existed (and
     // system-recorded deliveries) carry no author, and the done-guard's rule-3
     // reader treats that unknown provenance conservatively — it does not count
-    // as board/reviewer provenance. "user" is any board-context user actor;
+    // as board/reviewer provenance. "user" is a board user write with no run;
     // "agent" rows count only when the agent is a review-stage participant.
     authorType: text("author_type").$type<IssueWorkProductAuthorType>(),
     authorUserId: text("author_user_id"),
