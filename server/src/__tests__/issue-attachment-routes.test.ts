@@ -952,6 +952,7 @@ describe("issue attachment routes", () => {
           originalFilename: "clip.webm",
         },
       }),
+      expect.any(Object),
     );
   });
 });

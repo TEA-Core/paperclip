@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { companies, createDb, executionWorkspaces, issues, issueWorkProducts, projects, projectWorkspaces } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { workProductService } from "../services/work-products.js";
+import { SYSTEM_WORK_PRODUCT_WRITER } from "../services/work-product-links.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -56,7 +57,7 @@ describeDatabase("work product execution workspace validation", () => {
     const secondary = await svc.createForIssue(f.issueId, f.companyId, { ...input, isPrimary: false, executionWorkspaceId: f.executionWorkspaceId });
     const invalidId = kind === "project" ? f.projectWorkspaceId
       : kind === "other company" ? (await fixture()).executionWorkspaceId : randomUUID();
-    await expect(svc.update(secondary!.id, { executionWorkspaceId: invalidId, isPrimary: true, title: "Invalid change" }))
+    await expect(svc.update(secondary!.id, { executionWorkspaceId: invalidId, isPrimary: true, title: "Invalid change" }, SYSTEM_WORK_PRODUCT_WRITER))
       .rejects.toMatchObject({ status: 422 });
     expect(await svc.getById(primary!.id)).toMatchObject({ isPrimary: true });
     expect(await svc.getById(secondary!.id)).toMatchObject({ isPrimary: false, title: input.title, executionWorkspaceId: f.executionWorkspaceId });
@@ -67,9 +68,9 @@ describeDatabase("work product execution workspace validation", () => {
     const svc = workProductService(db);
     const product = await svc.createForIssue(f.issueId, f.companyId, { ...input, executionWorkspaceId: f.executionWorkspaceId });
     expect(product?.executionWorkspaceId).toBe(f.executionWorkspaceId);
-    expect((await svc.update(product!.id, { title: "Updated" }))?.executionWorkspaceId).toBe(f.executionWorkspaceId);
-    expect((await svc.update(product!.id, { executionWorkspaceId: null }))?.executionWorkspaceId).toBeNull();
-    expect((await svc.update(product!.id, { executionWorkspaceId: f.executionWorkspaceId }))?.executionWorkspaceId).toBe(f.executionWorkspaceId);
+    expect((await svc.update(product!.id, { title: "Updated" }, SYSTEM_WORK_PRODUCT_WRITER))?.executionWorkspaceId).toBe(f.executionWorkspaceId);
+    expect((await svc.update(product!.id, { executionWorkspaceId: null }, SYSTEM_WORK_PRODUCT_WRITER))?.executionWorkspaceId).toBeNull();
+    expect((await svc.update(product!.id, { executionWorkspaceId: f.executionWorkspaceId }, SYSTEM_WORK_PRODUCT_WRITER))?.executionWorkspaceId).toBe(f.executionWorkspaceId);
     expect((await svc.createForIssue(f.issueId, f.companyId, { ...input, executionWorkspaceId: null }))?.executionWorkspaceId).toBeNull();
   });
 

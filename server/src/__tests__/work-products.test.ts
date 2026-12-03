@@ -5,6 +5,7 @@ import {
   workProductDiffSummaryFromEventPayload,
   workProductService,
 } from "../services/work-products.ts";
+import { SYSTEM_WORK_PRODUCT_WRITER } from "../services/work-product-links.js";
 
 function createWorkProductRow(overrides: Partial<Record<string, unknown>> = {}) {
   const now = new Date("2026-03-17T00:00:00.000Z");
@@ -183,7 +184,8 @@ describe("workProductService", () => {
   it("uses a transaction when promoting an existing work product to primary", async () => {
     const existingRow = createWorkProductRow({ isPrimary: false });
 
-    const selectWhere = vi.fn(async () => [existingRow]);
+    const selectFor = vi.fn(async () => [existingRow]);
+    const selectWhere = vi.fn(() => ({ for: selectFor }));
     const selectFrom = vi.fn(() => ({ where: selectWhere }));
     const txSelect = vi.fn(() => ({ from: selectFrom }));
 
@@ -204,7 +206,7 @@ describe("workProductService", () => {
     const result = await svc.update("work-product-1", {
       isPrimary: true,
       reviewState: "ready_for_review",
-    });
+    }, SYSTEM_WORK_PRODUCT_WRITER);
 
     expect(transaction).toHaveBeenCalledTimes(1);
     expect(txSelect).toHaveBeenCalledTimes(1);

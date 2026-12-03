@@ -9,6 +9,7 @@ import {
 import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import type { LogActivityInput } from "./activity-log.js";
 import { resolveCardDeliveryBranchOwnership } from "./merge-arming.js";
+import { SYSTEM_WORK_PRODUCT_WRITER, workProductLinkAuthorPatch } from "./work-product-links.js";
 
 /**
  * Produce-side of the delivery-path PR work product (SUP-14645).
@@ -244,11 +245,7 @@ export function prDeliveryService(
     externalId: string,
   ) {
     const rows = await dbLike
-      .select({
-        id: issueWorkProducts.id,
-        status: issueWorkProducts.status,
-        metadata: issueWorkProducts.metadata,
-      })
+      .select()
       .from(issueWorkProducts)
       .where(
         and(
@@ -256,7 +253,8 @@ export function prDeliveryService(
           eq(issueWorkProducts.type, "pull_request"),
           eq(issueWorkProducts.externalId, externalId),
         ),
-      );
+      )
+      .for("update");
     return rows[0] ?? null;
   }
 
@@ -288,12 +286,12 @@ export function prDeliveryService(
           // predicate from merged_via_pr back to unknown (SUP-14645). Preserve
           // merged rows; only refresh rows that are not yet merged.
           if (existing.status !== "merged") {
+            const patch = { status: "ready_for_review", url: input.url, metadata };
             await tx
               .update(issueWorkProducts)
               .set({
-                status: "ready_for_review",
-                url: input.url,
-                metadata,
+                ...patch,
+                ...workProductLinkAuthorPatch(existing, patch, SYSTEM_WORK_PRODUCT_WRITER),
                 updatedAt: new Date(),
               })
               .where(eq(issueWorkProducts.id, existing.id));
@@ -371,9 +369,14 @@ export function prDeliveryService(
             ...(mergeCommitSha ? { mergeCommitSha } : {}),
             ...deliveredLocMetadata(details.additions, details.deletions),
           };
+          const patch = { status: "merged", metadata: nextMetadata };
           await tx
             .update(issueWorkProducts)
-            .set({ status: "merged", metadata: nextMetadata, updatedAt: new Date() })
+            .set({
+              ...patch,
+              ...workProductLinkAuthorPatch(existing, patch, SYSTEM_WORK_PRODUCT_WRITER),
+              updatedAt: new Date(),
+            })
             .where(eq(issueWorkProducts.id, existing.id));
           await logActivityInTransaction(
             tx as unknown as Db,
@@ -434,12 +437,12 @@ export function prDeliveryService(
           // rationale as recordAtOpen: a merged row must stay merged, not reset
           // to the open-time status). Only refresh non-merged rows.
           if (existing.status !== "merged") {
+            const patch = { status: input.status, url: input.url, metadata };
             await tx
               .update(issueWorkProducts)
               .set({
-                status: input.status,
-                url: input.url,
-                metadata,
+                ...patch,
+                ...workProductLinkAuthorPatch(existing, patch, SYSTEM_WORK_PRODUCT_WRITER),
                 updatedAt: new Date(),
               })
               .where(eq(issueWorkProducts.id, existing.id));
@@ -492,6 +495,22 @@ export function prDeliveryService(
     return { writtenIssueIds, externalId: input.externalId };
   }
 
+  async function writeSweptRow(
+    id: string,
+    metadataChanges: Record<string, unknown>,
+    changes: { status?: string; updatedAt?: Date } = {},
+  ) {
+    await db.transaction(async (tx) => {
+      const [current] = await tx.select().from(issueWorkProducts).where(eq(issueWorkProducts.id, id)).for("update");
+      if (!current) return;
+      const patch = { ...changes, metadata: { ...(current.metadata ?? {}), ...metadataChanges } };
+      await tx
+        .update(issueWorkProducts)
+        .set({ ...patch, ...workProductLinkAuthorPatch(current, patch, SYSTEM_WORK_PRODUCT_WRITER) })
+        .where(eq(issueWorkProducts.id, id));
+    });
+  }
+
   /**
    * Scheduled merge-state refresh. Re-resolves every non-merged GitHub
    * `pull_request` row that carries a delivery signature against live GitHub
@@ -538,15 +557,7 @@ export function prDeliveryService(
         // Not a resolvable PR (no repository/prNumber metadata and no usable
         // URL): stamp a check marker so it stops occupying a `limit` slot every
         // tick and the rest of the fleet keeps making progress (SUP-14645).
-        await db
-          .update(issueWorkProducts)
-          .set({
-            metadata: {
-              ...((row.metadata as Record<string, unknown> | null) ?? {}),
-              mergeStateCheckedAt: new Date(now).toISOString(),
-            },
-          })
-          .where(eq(issueWorkProducts.id, row.id));
+        await writeSweptRow(row.id, { mergeStateCheckedAt: new Date(now).toISOString() });
         continue;
       }
 
@@ -561,17 +572,13 @@ export function prDeliveryService(
       try {
         const details = await resolvePullRequestDetails(row.companyId, reference);
         const nextMetadata: Record<string, unknown> = {
-          ...metadata,
           mergeStateCheckedAt: new Date(now).toISOString(),
         };
         if (details.state === "merged") {
           if (details.mergedAt) nextMetadata.mergedAt = details.mergedAt;
           if (details.mergeCommitSha) nextMetadata.mergeCommitSha = details.mergeCommitSha;
           Object.assign(nextMetadata, deliveredLocMetadata(details.additions, details.deletions));
-          await db
-            .update(issueWorkProducts)
-            .set({ status: "merged", metadata: nextMetadata, updatedAt: new Date(now) })
-            .where(eq(issueWorkProducts.id, row.id));
+          await writeSweptRow(row.id, nextMetadata, { status: "merged", updatedAt: new Date(now) });
           flipped += 1;
           await logActivity(
             db,
@@ -586,10 +593,7 @@ export function prDeliveryService(
             }),
           );
         } else {
-          await db
-            .update(issueWorkProducts)
-            .set({ metadata: nextMetadata })
-            .where(eq(issueWorkProducts.id, row.id));
+          await writeSweptRow(row.id, nextMetadata);
         }
       } catch (error) {
         // One row failing to resolve must not abort the sweep: log it and keep
@@ -605,12 +609,7 @@ export function prDeliveryService(
         // `NULLS FIRST` and starving the rest of the fleet (SUP-14645).
         // Best-effort: a marker failure must not abort the sweep either.
         try {
-          await db
-            .update(issueWorkProducts)
-            .set({
-              metadata: { ...metadata, mergeStateCheckedAt: new Date(now).toISOString() },
-            })
-            .where(eq(issueWorkProducts.id, row.id));
+          await writeSweptRow(row.id, { mergeStateCheckedAt: new Date(now).toISOString() });
         } catch (stampError) {
           console.warn(
             `[pr-delivery] sweep: failed to stamp cooldown marker for work product ${row.id}: ${

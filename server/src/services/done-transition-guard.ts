@@ -32,6 +32,12 @@ import { conflict } from "../errors.js";
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { readBuildCommit } from "../build-commit.js";
 import {
+  NON_DELIVERING_WORK_PRODUCT_STATUSES,
+  forgeHostKey,
+  pullRequestKey,
+  workProductPullRequestLinks,
+} from "./work-product-links.js";
+import {
   HardenedGitError,
   isLegacyProbeUnverified,
   type LegacyProbeResult,
@@ -2355,8 +2361,6 @@ export async function readPullRequestWorkProductLinks(
   });
 }
 
-const NON_DELIVERING_WORK_PRODUCT_STATUSES = new Set(["closed", "failed", "archived"]);
-
 /**
  * SUP-25717: the card's registered pull-request work products that still name a
  * delivery (any status but closed, failed or archived). Null when the read fails.
@@ -2382,14 +2386,6 @@ async function countDeliveringPullRequestWorkProducts(
   }
 }
 
-function pullRequestKey(owner: string, repo: string, number: number): string {
-  return `${owner}/${repo}#${number}`.toLowerCase();
-}
-
-const WORK_PRODUCT_EXTERNAL_ID_PR = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9][0-9]*)$/;
-const WORK_PRODUCT_URL_PR = /^https?:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)\/*$/i;
-const WORK_PRODUCT_REPOSITORY = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
-
 type WorkProductLinkRow = {
   provider: string;
   status: string;
@@ -2403,15 +2399,9 @@ type WorkProductLinkRow = {
 
 /**
  * SUP-25777: one read per guard evaluation of the pull requests explicitly linked
- * to the card, as `pullRequestKey` values: its PR mention links and its
- * delivering PR work products (any status but closed, failed or archived), by
- * external id, URL, or repository and PR number. The reader yields null when the
- * work-product read fails.
- *
- * SUP-25791: a work product links a PR on the repository's forge host only. A
- * work product from another provider, or whose URL points at another host (or
- * cannot be parsed), links nothing, whatever its external id or repository
- * metadata says.
+ * to the card, as `pullRequestKey` values: its PR mention links and the links of
+ * its PR work products (see `workProductPullRequestLinks`) on the repository's
+ * forge host. The reader yields null when the work-product read fails.
  */
 function cardLinkedPullRequestReader(
   db: Db,
@@ -2450,18 +2440,9 @@ function cardLinkedPullRequestReader(
     const host = forgeHostKey(forgeHost);
     const keys = new Set(mentionLinkedPrs.map((pr) => pullRequestKey(pr.owner, pr.repo, pr.number)));
     for (const row of rows) {
-      if (NON_DELIVERING_WORK_PRODUCT_STATUSES.has(row.status)) continue;
       if (!workProductLinkAddedByBoardOrReviewer(row, issue)) continue;
-      if (row.provider.toLowerCase() !== "github") continue;
-      if (row.url && workProductUrlHost(row.url) !== host) continue;
-      const metadata = row.metadata ?? {};
-      const repository = typeof metadata.repository === "string" ? WORK_PRODUCT_REPOSITORY.exec(metadata.repository) : null;
-      const prNumber = metadata.prNumber;
-      if (repository && typeof prNumber === "number" && Number.isSafeInteger(prNumber) && prNumber > 0) {
-        keys.add(pullRequestKey(repository[1]!, repository[2]!, prNumber));
-      }
-      for (const match of [WORK_PRODUCT_EXTERNAL_ID_PR.exec(row.externalId ?? ""), WORK_PRODUCT_URL_PR.exec(row.url ?? "")]) {
-        if (match) keys.add(pullRequestKey(match[1]!, match[2]!, Number(match[3])));
+      for (const link of workProductPullRequestLinks(row)) {
+        if (link.host === null || link.host === host) keys.add(link.key);
       }
     }
     return keys;
@@ -2508,20 +2489,6 @@ function workProductLinkAddedByBoardOrReviewer(
   if (row.authorType === "user") return true;
   if (row.authorType !== "agent" || !row.authorAgentId) return false;
   return reviewStageAgentIds(issue.executionPolicy).has(row.authorAgentId.toLowerCase());
-}
-
-/** A forge host as WHATWG URL parsing lowercases it, with www.github.com as github.com. */
-function forgeHostKey(host: string): string {
-  return host === "www.github.com" ? "github.com" : host;
-}
-
-/** The forge host key of a work product's URL, or null when the URL cannot be parsed. */
-function workProductUrlHost(url: string): string | null {
-  try {
-    return forgeHostKey(new URL(url).hostname);
-  } catch {
-    return null;
-  }
 }
 
 async function proveLandingDelegated(

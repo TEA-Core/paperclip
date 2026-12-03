@@ -2049,6 +2049,21 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  it("passes the patching agent as the writer of a repointed work product link (SUP-25804)", async () => {
+    const app = await createApp(ownerActor());
+
+    await request(app)
+      .patch("/api/work-products/product-1")
+      .send({ url: "https://github.com/paperclipai/paperclip/pull/99", authorType: "user" })
+      .expect(200);
+
+    expect(mockWorkProductService.update).toHaveBeenCalledWith(
+      "product-1",
+      { url: "https://github.com/paperclipai/paperclip/pull/99" },
+      { authorType: "agent", authorUserId: null, authorAgentId: ownerAgentId },
+    );
+  });
+
   it("falls back to GitHub commit stats when the authenticated run has no diff event", async () => {
     mockWorkProductService.resolveCommitDiffSummary.mockResolvedValue({
       additions: 11,
@@ -2669,7 +2684,7 @@ describe("agent issue mutation checkout ownership", () => {
       expect.any(Object),
     );
     expect(mockDocumentService.upsertIssueDocument).toHaveBeenCalled();
-    expect(mockWorkProductService.update).toHaveBeenCalledWith("product-1", { title: "Updated product" });
+    expect(mockWorkProductService.update).toHaveBeenCalledWith("product-1", { title: "Updated product" }, expect.any(Object));
   });
 
   it("preserves board mutations on active checkouts", async () => {

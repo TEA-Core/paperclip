@@ -251,6 +251,7 @@ import {
 import { recordedLostFutureMonitorCheck, redactIssueCommentBody } from "../services/issues.js";
 import { isValidGitBranchName } from "../services/execution-workspace-branch-ownership.js";
 import { toIssueWorkProduct } from "../services/work-products.js";
+import type { WorkProductLinkAuthor } from "../services/work-product-links.js";
 import {
   carrierArmBlock,
   classifyAncestorCarrierHead,
@@ -993,6 +994,14 @@ function requiresPaperclipAttachmentMetadata(
       ? input.provider
       : (fallback?.provider ?? null);
   return type === "artifact" && provider === "paperclip";
+}
+
+function workProductLinkAuthorFor(actor: ReturnType<typeof getActorInfo>): WorkProductLinkAuthor {
+  return {
+    authorType: actor.actorType,
+    authorUserId: actor.actorType === "user" ? actor.actorId : null,
+    authorAgentId: actor.actorType === "agent" ? actor.agentId : null,
+  };
 }
 
 /**
@@ -17887,19 +17896,11 @@ export function issueRoutes(
       )
         return;
       const actor = getActorInfo(req);
+      const linkAuthor = workProductLinkAuthorFor(actor);
       const createInput = {
         ...req.body,
         projectId: req.body.projectId ?? issue.projectId ?? null,
         sourceTrust: await sourceTrustForActorWrite(issue, actor),
-        // SUP-25804 (merged-PR attribution rule 3): record who added this
-        // link. Server-set: the create schema strips client author fields, so
-        // `actor` is the only source. The rule-3 reader in the done guard
-        // counts a linked merged PR only when these columns prove a board
-        // user or a review-stage agent; NULL (system/import/legacy rows)
-        // never counts.
-        authorType: actor.actorType,
-        authorUserId: actor.actorType === "user" ? actor.actorId : null,
-        authorAgentId: actor.actorType === "agent" ? actor.agentId : null,
       };
       const createdByRunId = await resolveWorkProductCreatedByRunId(
         req,
@@ -17970,11 +17971,18 @@ export function issueRoutes(
         ? await workProductsSvc.update(
             existingRunAttachmentProduct.id,
             createInput,
+            linkAuthor,
           )
         : await workProductsSvc.createForIssue(
             issue.id,
             issue.companyId,
-            createInput,
+            // SUP-25804 (merged-PR attribution rule 3): record who added this
+            // link. Server-set: the create schema strips client author fields, so
+            // `actor` is the only source. The rule-3 reader in the done guard
+            // counts a linked merged PR only when these columns prove a board
+            // user or a review-stage agent; NULL (system/import/legacy rows)
+            // never counts.
+            { ...createInput, ...linkAuthor },
           );
       if (!product) {
         res.status(422).json({ error: "Invalid work product payload" });
@@ -18399,10 +18407,11 @@ export function issueRoutes(
         }
       }
       const sourceTrust = await sourceTrustForActorWrite(issue, actor);
-      const product = await workProductsSvc.update(id, {
-        ...patch,
-        ...(sourceTrust ? { sourceTrust } : {}),
-      });
+      const product = await workProductsSvc.update(
+        id,
+        { ...patch, ...(sourceTrust ? { sourceTrust } : {}) },
+        workProductLinkAuthorFor(actor),
+      );
       if (!product) {
         res.status(404).json({ error: "Work product not found" });
         return;
