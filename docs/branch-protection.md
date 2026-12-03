@@ -302,20 +302,27 @@ the card is `in_review`, and when neither the realized workspace nor the recorde
 identity supplies a branch, provisioning carries that branch onto the fresh or
 restored branchless row. A re-provisioned reviewer wake then keeps it, and the
 final verdict is not refused with `delivery_identity_unresolved`.
-The carry reads the newest non-archived row whose source issue is this card,
-in the same company and with the same repository URL, that records a branch.
-Newer branchless rows are passed over, but a refusal on that row never falls
-back to an older row. The carry reads only a source row whose mode is a valid
-execution-workspace mode (`shared_workspace`, `isolated_workspace`,
-`operator_branch`, `adapter_managed`, `cloud_sandbox`) and refuses
-`project_primary` or unknown modes. It skips a protected branch (`main`,
-`master`, `release/*`, `releases/*`, `hotfix/*`, `fold/*`, `fold-sync/*`, or a
-base or default ref of the row or project) and a name git would refuse. It also
-skips a branch that any other workspace row in the company records
-(case-insensitive, in any status): a row of another issue, or a row with no
-source issue. It never lands on a restored row another issue owns. A card with
-no such row still refuses. The carry records the branch identity on the row
-only; it does not change the checkout.
+The carry reads only the newest non-archived row whose source issue is this
+card, in the same company and with the same repository URL. That row is
+authoritative: when it records no branch, nothing is carried, and a refusal on
+it never falls back to an older row. So after a wake outside `in_review` mints a
+branchless row, the branch must be recorded again on the card's current row. The
+carry reads only a source row whose mode is a valid execution-workspace mode
+(`shared_workspace`, `isolated_workspace`, `operator_branch`, `adapter_managed`,
+`cloud_sandbox`) and refuses `project_primary` or unknown modes. It skips a full
+ref name (`refs/...`), a protected branch (`main`, `master`, `release/*`,
+`releases/*`, `hotfix/*`, `fold/*`, `fold-sync/*`, or a base or default ref of
+the row or project), and a name git would refuse. It runs only in a local
+environment, and only when the realized checkout is already on exactly that
+branch: a detached HEAD, another branch, or an unreadable repository refuses.
+The carry records the branch identity on the row only; it never changes the
+checkout. The branch is written after the row is saved, in one transaction under
+a lock keyed on the company and the branch, and only when no other workspace row
+in the company records the same branch (case-insensitive, with any `refs/heads/`
+prefix removed, in any status): a row of another issue, or a row with no source
+issue. Two carries of one branch are serialized by that lock. Other writers of a
+row's branch (for example the branch `PATCH`) do not take it. The carry never
+lands on a restored row another issue owns. A card with no such row still refuses.
 
 A `deliveryIdentity` write is validated against the workspace the card holds at
 the time of the request, so a `PATCH` that carries `deliveryIdentity` and also

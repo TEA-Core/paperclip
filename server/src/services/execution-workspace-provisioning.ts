@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, executionWorkspaces, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
 import type {
@@ -72,7 +72,7 @@ import {
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { EffectiveRunConfigSecretManifestEntry } from "./effective-run-config-fingerprints.js";
 import type { ProjectExecutionWorkspacePolicy } from "@paperclipai/shared";
-import { runHardenedGit } from "./hardened-git-probe.js";
+import { runHardenedGit, runLegacyWorktreeProbe } from "./hardened-git-probe.js";
 import { PROVISIONED_GIT_ADMIN_IDENTITY_KEY, parseGitAdminIdentity, readGitAdminDirectoryIdentity } from "./worktree-git-admin-identity.js";
 
 type AgentRow = typeof agents.$inferSelect;
@@ -287,16 +287,15 @@ const CARRY_SOURCE_ROW_MODES: Record<ExecutionWorkspace["mode"], true> = {
 };
 
 /**
- * SUP-26032: the delivery branch on this card's most recent own, non-archived
- * execution-workspace row for the same repository, or null. Newer branchless
- * rows are passed over (each wake mints one), but only the newest row that
- * records a branch is read: a refusal there never falls back to an older row.
- * The carry reads only a source row whose mode is a valid execution-workspace
- * mode, so `project_primary` and unknown modes are refused. It is also refused
- * when the branch is protected by name or is a base or default ref, and when
- * any execution-workspace row in the company that this card does not own
- * records the same branch (a branch another card or a sourceless row also
- * claims is not provably this card's delivery branch, ADR-091 D1).
+ * SUP-26032: the delivery branch recorded on this card's most recent own,
+ * non-archived execution-workspace row for the same repository, or null. The
+ * newest such row is authoritative: when it records no branch, nothing is
+ * carried, and a refusal on it never falls back to an older row. The carry
+ * reads only a source row whose mode is a valid execution-workspace mode, so
+ * `project_primary` and unknown modes are refused. It is also refused for a
+ * full ref name (`refs/...`), a name git would refuse, and a branch that is
+ * protected by name or is a base or default ref. The checkout match and the
+ * foreign-claim check run later (verifyCheckoutOnBranch, claimCarriedDeliveryBranch).
  */
 async function resolvePriorOwnRowDeliveryBranch(
   db: Db,
@@ -322,7 +321,6 @@ async function resolvePriorOwnRowDeliveryBranch(
         eq(executionWorkspaces.companyId, input.companyId),
         eq(executionWorkspaces.sourceIssueId, input.issueId),
         eq(executionWorkspaces.repoUrl, input.repoUrl),
-        isNotNull(executionWorkspaces.branchName),
         ne(executionWorkspaces.status, "archived"),
         ...(input.excludeExecutionWorkspaceId ? [ne(executionWorkspaces.id, input.excludeExecutionWorkspaceId)] : []),
       ),
@@ -330,7 +328,14 @@ async function resolvePriorOwnRowDeliveryBranch(
     .orderBy(desc(executionWorkspaces.createdAt))
     .limit(1);
   const branch = prior?.branchName ?? null;
-  if (!branch || !Object.hasOwn(CARRY_SOURCE_ROW_MODES, prior!.mode) || !isValidGitBranchName(branch)) return null;
+  if (
+    !branch ||
+    !Object.hasOwn(CARRY_SOURCE_ROW_MODES, prior!.mode) ||
+    branch.startsWith("refs/") ||
+    !isValidGitBranchName(branch)
+  ) {
+    return null;
+  }
   const projectRefs = input.projectId
     ? await db
         .select({ defaultRef: projectWorkspaces.defaultRef, repoRef: projectWorkspaces.repoRef })
@@ -339,19 +344,69 @@ async function resolvePriorOwnRowDeliveryBranch(
     : [];
   const defaultRefs = [prior!.baseRef, input.baseRef, ...projectRefs.flatMap((ref) => [ref.defaultRef, ref.repoRef])];
   if (isProtectedDeliveryBranch({ branch, defaultRefs })) return null;
-  const [foreignClaim] = await db
-    .select({ id: executionWorkspaces.id })
-    .from(executionWorkspaces)
-    .where(
-      and(
-        eq(executionWorkspaces.companyId, input.companyId),
-        sql`lower(${executionWorkspaces.branchName}) = lower(${branch})`,
-        or(isNull(executionWorkspaces.sourceIssueId), ne(executionWorkspaces.sourceIssueId, input.issueId)),
-      ),
-    )
-    .limit(1);
-  if (foreignClaim) return null;
   return branch;
+}
+
+/**
+ * SUP-26032: the carried branch is only an identity on the row; the carry never
+ * moves a checkout. It is accepted only when the realized local checkout is
+ * already on exactly that branch. A detached HEAD, another branch, an unreadable
+ * repository, or a non-local environment refuses (fail closed).
+ */
+async function verifyCheckoutOnBranch(cwd: string | null, branch: string): Promise<boolean> {
+  if (!cwd) return false;
+  const head = await runLegacyWorktreeProbe(async (options) =>
+    (await runHardenedGit(["-C", cwd, "symbolic-ref", "--quiet", "--short", "HEAD"], {
+      ...options,
+      ceilingDirectory: path.dirname(cwd),
+    })).trim(),
+  );
+  return typeof head === "string" && head === branch;
+}
+
+/**
+ * SUP-26032: write the carried branch onto the persisted row only when no
+ * execution-workspace row in the company that this card does not own (another
+ * issue's row, or a sourceless row) records the same branch, compared
+ * case-insensitively and with any `refs/heads/` prefix removed. The check and
+ * the write run in one transaction under an advisory lock keyed on the company
+ * and the branch, so two carries of one branch are serialized and a claim that
+ * lands between the check and the write is seen. Returns whether the branch was written.
+ */
+async function claimCarriedDeliveryBranch(
+  db: Db,
+  input: { companyId: string; issueId: string; executionWorkspaceId: string; branch: string },
+): Promise<boolean> {
+  const comparable = input.branch.toLowerCase();
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`execution-workspace-branch-claim:${input.companyId}:${comparable}`}, 0))`,
+    );
+    const [foreignClaim] = await tx
+      .select({ id: executionWorkspaces.id })
+      .from(executionWorkspaces)
+      .where(
+        and(
+          eq(executionWorkspaces.companyId, input.companyId),
+          sql`lower(regexp_replace(${executionWorkspaces.branchName}, '^refs/heads/', '', 'i')) = ${comparable}`,
+          or(isNull(executionWorkspaces.sourceIssueId), ne(executionWorkspaces.sourceIssueId, input.issueId)),
+        ),
+      )
+      .limit(1);
+    if (foreignClaim) return false;
+    const updated = await tx
+      .update(executionWorkspaces)
+      .set({ branchName: input.branch, updatedAt: new Date() })
+      .where(
+        and(
+          eq(executionWorkspaces.id, input.executionWorkspaceId),
+          eq(executionWorkspaces.companyId, input.companyId),
+          isNull(executionWorkspaces.branchName),
+        ),
+      )
+      .returning({ id: executionWorkspaces.id });
+    return updated.length === 1;
+  });
 }
 
 export interface ProvisionIssueExecutionWorkspaceOptions {
@@ -1031,18 +1086,18 @@ export async function provisionIssueExecutionWorkspace(
   // earlier execution-workspace rows (a board PATCH of branch_name, or a branch
   // realized for this card) lost it on every wake that minted a fresh
   // branchless row, and final review refused delivery_identity_unresolved.
-  // Carry the most recent such branch forward under the same bound as the
-  // recorded-identity carry (in_review only, never onto a foreign row), and
-  // only from a row this card owns (same company, source_issue_id = this card,
-  // not archived) for the same repository. The approval-time resolver already
-  // accepted that row's branch as this card's own delivery branch while the
-  // card was bound to it, so the carry restores that verdict and widens
-  // nothing; a protected branch is refused.
-  const priorOwnRowDeliveryBranch =
+  // Carry it forward under the same bound as the recorded-identity carry
+  // (in_review only, never onto a foreign row), only from this card's newest
+  // own row for the same repository (resolvePriorOwnRowDeliveryBranch), only
+  // when the local checkout is already on that branch, and only through the
+  // locked foreign-claim check (claimCarriedDeliveryBranch) after the row is
+  // persisted. The carry never moves a checkout.
+  const priorOwnRowDeliveryBranchCandidate =
     realizedOrRecordedBranch === null &&
     !restoringOntoForeignRow &&
     issueId &&
-    recordedDeliveryRow?.status === "in_review"
+    recordedDeliveryRow?.status === "in_review" &&
+    (input.selectedEnvironmentForConfig?.driver ?? "local") === "local"
       ? await resolvePriorOwnRowDeliveryBranch(db, {
           companyId: agent.companyId,
           issueId,
@@ -1052,7 +1107,12 @@ export async function provisionIssueExecutionWorkspace(
           excludeExecutionWorkspaceId: restoringExistingRow ? reusableExistingExecutionWorkspace!.id : null,
         })
       : null;
-  const branchNameForInitialPersistence = realizedOrRecordedBranch ?? priorOwnRowDeliveryBranch;
+  const priorOwnRowDeliveryBranch =
+    priorOwnRowDeliveryBranchCandidate !== null &&
+    (await verifyCheckoutOnBranch(readNonEmptyString(executionWorkspace.cwd), priorOwnRowDeliveryBranchCandidate))
+      ? priorOwnRowDeliveryBranchCandidate
+      : null;
+  const branchNameForInitialPersistence = realizedOrRecordedBranch;
   try {
     persistedExecutionWorkspace =
       resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace && reusableExistingExecutionWorkspace
@@ -1144,6 +1204,20 @@ export async function provisionIssueExecutionWorkspace(
       }
     }
     throw error;
+  }
+  if (
+    priorOwnRowDeliveryBranch !== null &&
+    persistedExecutionWorkspace !== null &&
+    persistedExecutionWorkspace.branchName === null &&
+    issueId &&
+    (await claimCarriedDeliveryBranch(db, {
+      companyId: agent.companyId,
+      issueId,
+      executionWorkspaceId: persistedExecutionWorkspace.id,
+      branch: priorOwnRowDeliveryBranch,
+    }))
+  ) {
+    persistedExecutionWorkspace = { ...persistedExecutionWorkspace, branchName: priorOwnRowDeliveryBranch };
   }
 
   await workspaceOperationRecorder.attachExecutionWorkspaceId(persistedExecutionWorkspace?.id ?? null);
