@@ -496,7 +496,13 @@ async function startFakeRemoteMcpServer(handler: (request: FakeMcpRequest) => Pr
   delayMs?: number;
 }) {
   const requests: FakeMcpRequest[] = [];
+  const path = `/mcp/${randomUUID()}`;
   const server = createServer(async (req, res) => {
+    if (req.url !== path) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     req.on("end", async () => {
@@ -533,7 +539,7 @@ async function startFakeRemoteMcpServer(handler: (request: FakeMcpRequest) => Pr
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected TCP fake MCP server address");
   return {
-    url: `http://127.0.0.1:${address.port}/mcp`,
+    url: `http://127.0.0.1:${address.port}${path}`,
     requests,
     close: () => new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
