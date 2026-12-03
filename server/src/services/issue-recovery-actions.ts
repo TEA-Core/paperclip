@@ -1,3 +1,5 @@
+import { writeExecutionControl } from "./execution-control-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { and, asc, desc, eq, inArray, isNull, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issueRecoveryActions, issues, workspaceOperations } from "@paperclipai/db";
@@ -166,11 +168,11 @@ function isUniqueRecoveryActionConflict(error: unknown) {
   );
 }
 
-export function issueRecoveryActionService(db: Db) {
+export function issueRecoveryActionService(db: DbOrTransaction) {
   return createIssueRecoveryActionService(db, false);
 }
 
-function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
+function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: boolean) {
   const upsertQueues = new Map<string, Promise<void>>();
 
   async function runExclusiveUpsert<T>(
@@ -639,6 +641,8 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
   ): Promise<IssueRecoveryAction> {
     try {
       const created = await db.transaction(async (tx) => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
         const [superseded] = await tx
           .update(issueRecoveryActions)
           .set({
@@ -706,6 +710,18 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
       // beyond the advertised cap. A distinct identity can still supersede the
       // exhausted action through the branch above.
       if (isRecoveryBudgetExhausted(existing.evidence ?? {})) {
+        // Older sweeps replaced this operator-only hold with instructions to
+        // start another run. Restore the exact copyback recovery instructions
+        // without reopening its budget or erasing a recorded stop confirmation.
+        if (existing.cause === "native_workspace_finalization_owner_unverified"
+          && input.cause === existing.cause && input.fingerprint === existing.fingerprint
+          && !existing.evidence?.workspaceOwnerStop && existing.nextAction !== input.nextAction) {
+          const [updated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx => tx.update(issueRecoveryActions).set({ nextAction: input.nextAction, updatedAt: now })
+            .where(and(eq(issueRecoveryActions.id, existing.id),
+              inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+              sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`)).returning());
+          if (updated) return toReadModel(updated);
+        }
         return existing;
       }
       const nextAttemptCount =
@@ -728,11 +744,11 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
           existing.attemptCount,
           Math.min(nextAttemptCount, effectiveMaxAttempts),
         );
-        const [exhausted] = await db
+        const [exhausted] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx => tx
           .update(issueRecoveryActions)
           .set({
             status: "escalated",
-            ownerType: "board",
+            ownerType: existing.ownerType === "system" || input.ownerType === "system" ? "system" : "board",
             ownerAgentId: null,
             ownerUserId: null,
             previousOwnerAgentId:
@@ -753,8 +769,9 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
                 fingerprint: existing.fingerprint,
               },
             },
-            nextAction:
-              `Automatic recovery exhausted after ${attemptsUsed}/${effectiveMaxAttempts} attempts. ` +
+            nextAction: existing.cause === "native_workspace_finalization_owner_unverified"
+              ? input.nextAction
+              : `Automatic recovery exhausted after ${attemptsUsed}/${effectiveMaxAttempts} attempts. ` +
               "Review the infrastructure failure and explicitly choose a replacement run or provider configuration.",
             wakePolicy: null,
             monitorPolicy: null,
@@ -775,13 +792,13 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
               ]),
             ),
           )
-          .returning();
+          .returning());
         if (!exhausted) {
           return retryUpsertSourceScoped(input, retryCount);
         }
         return toReadModel(exhausted);
       }
-      const [updated] = await db
+      const [updated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx => tx
         .update(issueRecoveryActions)
         .set({
           recoveryIssueId: input.preserveExistingOwner
@@ -852,7 +869,7 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
             inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
           ),
         )
-        .returning();
+        .returning());
       if (!updated) {
         return retryUpsertSourceScoped(input, retryCount);
       }
@@ -989,7 +1006,7 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
           const latestIssueRunId = await getLatestIssueRunId(input.companyId, input.sourceIssueId);
           // Only suppress when the cited run really is the issue's latest run.
           if (latestIssueRunId != null && latestIssueRunId === staleRunId) {
-            const [escalated] = await db
+            const [escalated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx => tx
               .insert(issueRecoveryActions)
               .values({
                 ...buildInsertValues(input, "board", now, effectiveMaxAttempts),
@@ -1025,7 +1042,7 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
                 resolutionNote: null,
                 resolvedAt: null,
               })
-              .returning();
+              .returning());
             return toReadModel(escalated!);
           }
         } else {
@@ -1033,7 +1050,7 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
           // against the issue's latest run, so the cumulative depth alone is the
           // signal. Mint the same terminal board-facing shape, just without the
           // stale-run citation.
-          const [escalated] = await db
+          const [escalated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx => tx
             .insert(issueRecoveryActions)
             .values({
               ...buildInsertValues(input, "board", now, effectiveMaxAttempts),
@@ -1070,11 +1087,11 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
               resolutionNote: null,
               resolvedAt: null,
             })
-            .returning();
+            .returning());
           return toReadModel(escalated!);
         }
       }
-      const [created] = await db
+      const [created] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx => tx
         .insert(issueRecoveryActions)
         .values(buildInsertValues(
           // A capped successor's wake clock starts at the predecessor's last
@@ -1092,7 +1109,7 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
           nextAttemptCount,
           insertEvidenceExtra,
         ))
-        .returning();
+        .returning());
       return toReadModel(created!);
     } catch (error) {
       if (!isUniqueRecoveryActionConflict(error)) throw error;
@@ -1178,7 +1195,7 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
       );
     }
 
-    const [updated] = await dbOrTx
+    const [updated] = await writeExecutionControl(dbOrTx, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx => tx
       .update(issueRecoveryActions)
       .set({
         status: input.status,
@@ -1189,7 +1206,7 @@ function createIssueRecoveryActionService(db: Db, issueRowLocked: boolean) {
         ...(input.evidence ? { evidence: input.evidence } : {}),
       })
       .where(and(...predicates))
-      .returning();
+      .returning());
 
     return updated ? toReadModel(updated) : null;
   }

@@ -232,7 +232,8 @@ describe("Git-context probe call-site guard (D3)", () => {
     }
     expect(directCalls, "call the probe through prepareGitExecutionEnvironmentWithHostFallback (fold decision D3)").toEqual([]);
 
+    // The fold moved the call into a timePreparation("github_environment", ...) callback.
     const heartbeat = await readFile(path.join(serverSrc, "services/heartbeat.ts"), "utf8");
-    expect(heartbeat.split("await prepareGitExecutionEnvironmentWithHostFallback(").length - 1).toBe(1);
+    expect(heartbeat.split("prepareGitExecutionEnvironmentWithHostFallback({").length - 1).toBe(1);
   });
 });

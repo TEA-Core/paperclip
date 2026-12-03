@@ -3743,6 +3743,7 @@ async function proveZeroDeltaRepositoryClose(
     return refuse(`the base branch ${baseBranch} starts with origin/, which the remote compare cannot name unambiguously`);
   }
   if (!workspace.projectWorkspaceId) return refuse("the card's execution workspace names no project workspace");
+  if (!workspace.projectId) return refuse("the card's execution workspace names no project");
   const projectWorkspace = await db
     .select({ defaultRef: projectWorkspaces.defaultRef, repoRef: projectWorkspaces.repoRef, repoUrl: projectWorkspaces.repoUrl })
     .from(projectWorkspaces)
@@ -4011,6 +4012,9 @@ export async function verifyZeroDeltaCloseAtTransition(
       .then((rows) => rows[0] ?? null);
     if (!workspace || workspace.sourceIssueId !== lockedIssue.id) {
       return refuse("the card's execution workspace is not one this card owns in this company at the close write");
+    }
+    if (!workspace.projectId) {
+      return refuse("the card's execution workspace names no project at the close write");
     }
     if (workspace.projectWorkspaceId !== measurement.workspaceProjectWorkspaceId) {
       return refuse("the execution workspace's project workspace changed after the close was measured");
@@ -5074,6 +5078,9 @@ async function readNoRepositoryLandingRecord(
   }
   if (!workspace.projectWorkspaceId) {
     return noRepositoryRefusal("requires the workspace's project workspace to name the default branch.");
+  }
+  if (!workspace.projectId) {
+    return noRepositoryRefusal("requires the execution workspace to belong to a project.");
   }
   const projectWorkspace = await db
     .select({

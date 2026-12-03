@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
+  authUsers,
   companies,
   companyMemberships,
   companySkills,
@@ -174,10 +175,17 @@ describeEmbeddedPostgres("heartbeat push capability host gate (D5/D7)", () => {
     await db.insert(companySkills).values({
       id: skillId,
       companyId,
-      key: "paperclipai/bundled/software-development/github-pr-workflow",
+      // A company-owned, database-only copy: upstream's inventory sync drops an uninstalled
+      // bundled-catalog key and a local_path row without a source directory. Push-capability
+      // detection matches the `/github-pr-workflow` slug suffix.
+      key: `company/${companyId}/github-pr-workflow`,
+      sourceType: "agent",
       slug: "github-pr-workflow",
       name: "GitHub PR workflow",
       markdown: "# GitHub PR workflow\n",
+      // Upstream snapshots a mentioned skill's installed bytes before dispatch; a
+      // markdown-only row resolves through its single SKILL.md inventory entry.
+      fileInventory: [{ path: "SKILL.md", kind: "skill" }],
     });
     await db.insert(issues).values({
       id: issueId,
@@ -192,14 +200,23 @@ describeEmbeddedPostgres("heartbeat push capability host gate (D5/D7)", () => {
       issueNumber: 1,
       identifier: `${issuePrefix}-1`,
     });
+    // Upstream's responsible-user authorization intersection needs a real, active member.
+    await db.insert(authUsers).values({
+      id: "responsible-user",
+      name: "Responsible user",
+      email: "responsible-user@fixture.invalid",
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "responsible-user",
+      status: "active",
+      membershipRole: "member",
+    });
     if (opts.managedGitHub) {
-      await db.insert(companyMemberships).values({
-        companyId,
-        principalType: "user",
-        principalId: "responsible-user",
-        status: "active",
-        membershipRole: "member",
-      });
       const [application] = await db.insert(toolApplications).values({
         companyId,
         applicationKey: `github-${randomUUID().slice(0, 8)}`,

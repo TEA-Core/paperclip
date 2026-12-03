@@ -238,6 +238,8 @@ describeEmbeddedPostgres("agent service remove with decision/watchdog/ownership 
       resolvedByAgentId: agentId,
     });
 
+    // Upstream purges only an agent whose termination completed.
+    await db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.id, agentId));
     const removed = await agentService(db).remove(agentId);
     expect(removed).toMatchObject({ id: agentId });
 

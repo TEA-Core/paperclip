@@ -280,8 +280,8 @@ describe("createCoalescedAsyncTrigger", () => {
 
 describe("chat publication commit signals", () => {
   it("emits the accepted signals only after their durable source writes", () => {
-    const heartbeatSource = readFileSync(
-      new URL("./heartbeat.ts", import.meta.url),
+    const lifecycleSource = readFileSync(
+      new URL("./heartbeat/run-lifecycle.ts", import.meta.url),
       "utf8",
     );
     // Fork divergence (heartbeat_run_events error column, slice 2c): upstream
@@ -301,7 +301,7 @@ describe("chat publication commit signals", () => {
       appendRunEventEnd,
       persistedEvent,
       emittedEvent,
-    } = locateAppendRunEventOrder(heartbeatSource);
+    } = locateAppendRunEventOrder(lifecycleSource);
     expect(appendRunEventStart).toBeGreaterThanOrEqual(0);
     expect(appendRunEventEnd).toBeGreaterThan(appendRunEventStart);
     expect(persistedEvent).toBeGreaterThan(appendRunEventStart);
@@ -311,11 +311,15 @@ describe("chat publication commit signals", () => {
     // this bound the check passes when the emit is moved into another function.
     expect(emittedEvent).toBeLessThan(appendRunEventEnd);
 
-    const presentationMarker = heartbeatSource.indexOf(
+    const completionSource = readFileSync(
+      new URL("./heartbeat/run-completion.ts", import.meta.url),
+      "utf8",
+    );
+    const presentationMarker = completionSource.indexOf(
       'eventType: "run.presentation.resolved"',
     );
-    const committedComment = heartbeatSource.lastIndexOf(
-      "await issuesSvc.addComment",
+    const committedComment = completionSource.lastIndexOf(
+      "issuesSvc.addComment",
       presentationMarker,
     );
     expect(presentationMarker).toBeGreaterThanOrEqual(0);

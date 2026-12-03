@@ -107,6 +107,8 @@ describeEmbeddedPostgres("agent service remove with billing events (SUP-14056)",
       })
       .returning();
 
+    // Upstream purges only an agent whose termination completed.
+    await db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.id, agentId));
     const removed = await agentService(db).remove(agentId);
 
     expect(removed).toMatchObject({ id: agentId });

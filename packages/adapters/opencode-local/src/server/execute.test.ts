@@ -42,7 +42,8 @@ vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
   readAdapterExecutionTarget: ({ executionTarget }: { executionTarget?: unknown }) =>
     executionTarget ?? { kind: "local" },
   readAdapterExecutionTargetHomeDir: vi.fn(async () => null),
-  resolveAdapterExecutionTargetTimeoutSec: (_target: unknown, timeoutSec: number) => timeoutSec,
+  resolveAdapterExecutionTargetTimeout: (_target: unknown, timeoutSec: number) =>
+    ({ timeoutSec, source: timeoutSec > 0 ? "configured" : "unlimited" }),
   resolveAdapterExecutionTargetCommandForLogs: async (command: string) => command,
   runAdapterExecutionTargetProcess: runAdapterExecutionTargetProcessMock,
   runAdapterExecutionTargetShellCommand: vi.fn(async () => ({
@@ -683,7 +684,7 @@ describe("execute — cliVersion validation", () => {
 });
 
 describe("execute — OpenRouter credentials", () => {
-  it("passes an OpenRouter key and complete model to OpenCode without logging the key", async () => {
+  it.each([false, true])("preserves API billing in streamed usage and final results without leaking keys (timedOut=%s)", async (timedOut) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-openrouter-"));
     const workspace = path.join(root, "workspace");
     const commandPath = path.join(root, "opencode");
@@ -693,18 +694,16 @@ describe("execute — OpenRouter credentials", () => {
     await fs.writeFile(commandPath, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf '1.17.9\\n'; fi\nexit 0\n", "utf8");
     await fs.chmod(commandPath, 0o755);
     runAdapterExecutionTargetProcessMock.mockReset();
-    runAdapterExecutionTargetProcessMock.mockImplementation(async (_runId: string, _target: unknown, _command: string, args: string[]) => {
+    const usageLine = JSON.stringify({ type: "step_finish", sessionID: "session-openrouter",
+      part: { cost: 0.0025, tokens: { input: 10, output: 2, cache: { read: 100, write: 0 } } } });
+    runAdapterExecutionTargetProcessMock.mockImplementation(async (_runId: string, _target: unknown, _command: string, args: string[], options?: { onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> }) => {
       if (args[0] === "--version") return probeResult({ stdout: "1.17.9\n" });
-      return probeResult({
-        stdout: JSON.stringify({
-          type: "text",
-          sessionID: "session-openrouter",
-          part: { text: "done" },
-        }),
-      });
+      await options?.onLog?.("stdout", `${usageLine}\n`);
+      return probeResult({ stdout: usageLine, timedOut, exitCode: timedOut ? 143 : 0, signal: timedOut ? "SIGTERM" : null });
     });
     const logs: string[] = [];
     const metadata: unknown[] = [];
+    const onUsage = vi.fn();
 
     try {
       const result = await execute({
@@ -734,6 +733,7 @@ describe("execute — OpenRouter credentials", () => {
         },
         context: {},
         authToken: "run-jwt-token",
+        onUsage,
         onLog: async (_stream, chunk) => {
           logs.push(chunk);
         },
@@ -742,8 +742,13 @@ describe("execute — OpenRouter credentials", () => {
         },
       });
 
-      expect(result.exitCode).toBe(0);
+      expect(result.exitCode).toBe(timedOut ? 143 : 0);
+      expect(result.usageComplete).toBe(!timedOut);
       expect(result.model).toBe(model);
+      expect(result.billingType).toBe("metered_api");
+      expect(result.biller).toBe("openrouter");
+      expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({ billingType: "metered_api", biller: "openrouter", model, complete: false }));
+      expect(onUsage).toHaveBeenLastCalledWith(expect.objectContaining({ billingType: "metered_api", biller: "openrouter", model, complete: !timedOut }));
       const executionCall = runAdapterExecutionTargetProcessMock.mock.calls.at(-1)!;
       expect(executionCall[3]).toContain("--model");
       expect(executionCall[3]).toContain(model);

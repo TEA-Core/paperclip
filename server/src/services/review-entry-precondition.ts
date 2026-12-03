@@ -103,7 +103,7 @@ async function readBinding(db: Db, issue: Subject, lock = false) {
       workspace.mode !== "isolated_workspace" || workspace.strategyType !== "git_worktree" || workspace.providerType !== "git_worktree") {
     fail("workspace_not_isolated", "Run this card in its own isolated git worktree workspace. Shared workspaces (shared_workspace rows and project_primary directories) and borrowed workspaces cannot supply strict first-entry proof.");
   }
-  if (!workspace.projectWorkspaceId || !workspace.cwd || !workspace.providerRef || workspace.cwd !== workspace.providerRef) {
+  if (!workspace.projectWorkspaceId || !workspace.projectId || !workspace.cwd || !workspace.providerRef || workspace.cwd !== workspace.providerRef) {
     fail("workspace_unverified", "The isolated workspace must have one authoritative project binding and worktree path.");
   }
   const projectQuery = db.select().from(projectWorkspaces).where(and(

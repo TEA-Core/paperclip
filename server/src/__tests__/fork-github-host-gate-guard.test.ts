@@ -101,16 +101,21 @@ describe("fold decision D1 call-site guard", () => {
         // managed-clone and project-repositories sites moved to heartbeat/workspaces.ts.
         // That module also gains upstream's reused git worktree anchor (#15528), whose
         // original-repository clone is RUN-BEARING and passes environmentDriver (5 + 1 -> 6).
-        "services/heartbeat.ts": 1,
+        // The executor's workspace-preparation site moved into heartbeat/workspace-preparation.ts
+        // (RUN-BEARING, passes environmentDriver).
+        "services/heartbeat/workspace-preparation.ts": 1,
         "services/heartbeat/workspaces.ts": 5,
         "services/execution-workspace-provisioning.ts": 1,
-        // Both workspace refresh and reaper reachability fetch are NON-RUN:
-        // neither supplies heartbeatRunId, so D1 keeps host credentials by default.
-        "services/execution-workspaces.ts": 2,
+        // Upstream's task-repository admission mints one provider per admission. It is
+        // RUN-BEARING (heartbeatRunId) and passes environmentDriver.
+        "services/execution-workspace-repositories.ts": 1,
+        // The workspace refresh fetch is NON-RUN: it supplies no heartbeatRunId, so D1 keeps
+        // host credentials by default.
+        "services/execution-workspaces.ts": 1,
         "routes/execution-workspaces.ts": 1,
       },
       resolveManagedGitHubIdentitySelection: {
-        "services/heartbeat.ts": 1,
+        "services/heartbeat/execution-configuration.ts": 1,
         "services/git-credentials.ts": 3,
         "services/tool-gateway.ts": 3,
         "services/connection-intents.ts": 1,
@@ -118,6 +123,10 @@ describe("fold decision D1 call-site guard", () => {
       resolveManagedGitHubCredential: {
         "services/git-credentials.ts": 1,
         "services/github-operation-credentials.ts": 1,
+        // Upstream's project Git authorization (private project sources) is TOOL-PLANE per D1:
+        // the control plane clones with the board-consented project grant; the token is
+        // transient and never projected into a run's environment.
+        "services/project-git-authorization.ts": 1,
       },
       // The native session executor only runs this under input.managedGitHub, which heartbeat
       // sets to `!useHostGitHub && selection.configured`: the driver gate is upstream of the site.
@@ -129,6 +138,9 @@ describe("fold decision D1 call-site guard", () => {
         "routes/connection-intents.ts": 1,
         "services/native-runtime/native-session-executor.ts": 1,
         "services/skill-source-github-access.ts": 1,
+        // Project Git authorization's run-scoped arm (TOOL-PLANE, see above): the control plane
+        // resolves the run's operation credential for a server-side clone only.
+        "services/project-git-authorization.ts": 1,
       },
       // Upstream moved both run-preparation sites to heartbeat/run-preparation.ts.
       filterResolvedGitHubConnectionsForRun: {
@@ -145,7 +157,7 @@ describe("fold decision D1 call-site guard", () => {
       prepareGitHubOperationLaunchers: { "services/native-runtime/native-github-access.ts": 1 },
       forkForcesHostGitHub: {
         "services/git-credentials.ts": 1,
-        "services/heartbeat.ts": 1,
+        "services/heartbeat/execution-configuration.ts": 1,
       },
     };
     for (const [name, counts] of Object.entries(expected)) {
@@ -172,7 +184,7 @@ describe("fold decision D1 call-site guard", () => {
   });
 
   it("wraps upstream's useHostGitHub with the environment-driver gate", () => {
-    const heartbeat = sources.get("services/heartbeat.ts")!;
+    const heartbeat = sources.get("services/heartbeat/execution-configuration.ts")!;
     const start = heartbeat.indexOf("const useHostGitHub =");
     expect(start).toBeGreaterThan(-1);
     expect(heartbeat.indexOf("const useHostGitHub =", start + 1)).toBe(-1);
@@ -194,7 +206,8 @@ describe("fold decision D1 call-site guard", () => {
   // Fold decision D6 (+ D5): upstream #13005 removed the run-env GitHub credential projection.
   // The fork's sandbox-only copy is gone; a clean resurrection by a later fold or rebase fails here.
   it("executeRun carries no run-env GitHub credential projection and gates the PAT binding on host mode", () => {
-    const heartbeat = sources.get("services/heartbeat.ts")!;
+    expect(sources.get("services/heartbeat.ts")!).not.toContain("credential-probe.git");
+    const heartbeat = sources.get("services/heartbeat/execution-configuration.ts")!;
     expect(heartbeat).not.toContain("credential-probe.git");
     expect(heartbeat).not.toContain("githubRunAuth");
     expect(heartbeat.match(/\bGIT_CREDENTIAL_TOKEN_ENV_KEY\b/g)).toBeNull();

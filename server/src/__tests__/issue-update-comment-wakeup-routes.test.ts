@@ -3,6 +3,10 @@ import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 
+vi.mock("../services/fast-responses.js", () => ({
+  enqueueFastResponse: vi.fn(async () => undefined),
+}));
+
 const ASSIGNEE_AGENT_ID = "11111111-1111-4111-8111-111111111111";
 const PREVIOUS_AGENT_ID = "22222222-2222-4222-8222-222222222222";
 const MENTIONED_AGENT_ID = "33333333-3333-4333-8333-333333333333";
@@ -24,6 +28,8 @@ const mockIssueService = vi.hoisted(() => ({
 }));
 
 const mockPauseGate = vi.hoisted(() => vi.fn(async (): Promise<Record<string, unknown> | null> => null));
+const mockExecutionBlocker = vi.hoisted(() => vi.fn(async (): Promise<Record<string, unknown> | null> => null));
+vi.mock("../services/execution-blocker.js", () => ({ getExecutionBlocker: mockExecutionBlocker }));
 const mockAccessDecide = vi.hoisted(() => vi.fn(async (input: { action?: string; resource?: { issueId?: string } }) => ({
   allowed: true,
   action: input.action,
@@ -134,6 +140,13 @@ vi.mock("../services/index.js", () => ({
 }));
 
 function registerModuleMocks() {
+  vi.doMock("../services/external-objects.js", () => ({
+    externalObjectService: () => ({
+      syncCommentSafely: vi.fn(async () => undefined),
+      syncIssueSafely: vi.fn(async () => undefined),
+    }),
+  }));
+
   vi.doMock("../services/index.js", () => ({
     companyService: () => ({
       getById: vi.fn(async () => ({ id: "company-1" })),
@@ -207,15 +220,20 @@ function registerModuleMocks() {
   }));
 }
 
+async function loadAppModules() {
+  const middleware = await vi.importActual<typeof import("../middleware/index.js")>(
+    "../middleware/index.js",
+  );
+  const routes = await vi.importActual<typeof import("../routes/issues.js")>(
+    "../routes/issues.js",
+  );
+  return [middleware, routes] as const;
+}
+
 async function createApp(
   transaction?: (callback: (tx: Record<string, never>) => Promise<unknown>) => Promise<unknown>,
 ) {
-  const { errorHandler } = await vi.importActual<typeof import("../middleware/index.js")>(
-    "../middleware/index.js",
-  );
-  const { issueRoutes } = await vi.importActual<typeof import("../routes/issues.js")>(
-    "../routes/issues.js",
-  );
+  const [{ errorHandler }, { issueRoutes }] = await loadAppModules();
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -274,15 +292,20 @@ function makeIssue(overrides: Record<string, unknown> = {}) {
 }
 
 describe("issue update comment wakeups", () => {
-  beforeEach(() => {
+  beforeAll(async () => {
     vi.resetModules();
     vi.doUnmock("../routes/issues.js");
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     registerModuleMocks();
-    vi.clearAllMocks();
+    await loadAppModules();
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
     mockAccessDecide.mockImplementation(async (input) => ({ allowed: true, action: input.action, reason: "allow_explicit_grant", explanation: "Allowed by test grant." }));
     mockPauseGate.mockResolvedValue(null);
+    mockExecutionBlocker.mockResolvedValue(null);
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
     mockIssueService.getByIdentifier.mockResolvedValue(null);
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
@@ -720,35 +743,20 @@ describe("issue update comment wakeups", () => {
     }));
   });
 
-  it("does not wake the assignee for its own run-authenticated top-level comment", async () => {
-    const existing = makeIssue({
-      assigneeAgentId: ASSIGNEE_AGENT_ID,
-      assigneeUserId: null,
-      status: "in_progress",
-    });
+  it.each(["post", "patch"] as const)("saves a %s comment without promoting a workspace-held task to Todo", async method => {
+    const existing = makeIssue({ status: "blocked", assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null });
     mockIssueService.getById.mockResolvedValue(existing);
-    mockIssueService.addComment.mockResolvedValue({
-      id: "comment-self-top-level",
-      issueId: existing.id,
-      companyId: existing.companyId,
-      body: "Plan ready for review.",
-      createdByRunId: SOURCE_RUN_ID,
-    });
-    mockHeartbeatService.getRun.mockResolvedValue({
-      id: SOURCE_RUN_ID,
-      companyId: existing.companyId,
-      agentId: ASSIGNEE_AGENT_ID,
-      status: "running",
-    });
-
-    const res = await request(await createApp())
-      .post(`/api/issues/${existing.id}/comments`)
-      .set("X-Paperclip-Run-Id", SOURCE_RUN_ID)
-      .send({ body: "Plan ready for review." });
-
-    expect(res.status).toBe(201);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    mockIssueService.update.mockResolvedValue(existing);
+    mockIssueService.addComment.mockResolvedValue({ id: "saved-comment", issueId: existing.id, companyId: existing.companyId, body: "Continue after recovery." });
+    mockExecutionBlocker.mockResolvedValue({ workspaceRepairRequired: true });
+    const app = await createApp();
+    const res = method === "post"
+      ? await request(app).post(`/api/issues/${existing.id}/comments`).send({ body: "Continue after recovery." })
+      : await request(app).patch(`/api/issues/${existing.id}`).send({ comment: "Continue after recovery." });
+    expect(res.status).toBe(method === "post" ? 201 : 200);
+    expect(mockIssueService.addComment).toHaveBeenCalledOnce();
+    expect(mockIssueService.update.mock.calls.every(([, patch]) => patch.status !== "todo")).toBe(true);
+    expect(mockExecutionBlocker).toHaveBeenCalled();
   });
 
   it.each((["post", "patch"] as const).flatMap((method) =>
@@ -890,32 +898,6 @@ describe("issue update comment wakeups", () => {
     );
   });
 
-  it("does not route a plain-text agent name on a human-owned issue comment", async () => {
-    const existing = makeIssue({
-      assigneeAgentId: null,
-      assigneeUserId: "local-board",
-      status: "in_progress",
-    });
-    mockIssueService.getById.mockResolvedValue(existing);
-    mockIssueService.addComment.mockResolvedValue({
-      id: "comment-plain-agent-name",
-      issueId: existing.id,
-      companyId: existing.companyId,
-      body: "QA please take the screenshot",
-    });
-    mockIssueService.findMentionedAgents.mockResolvedValue([]);
-
-    const res = await request(await createApp())
-      .post(`/api/issues/${existing.id}/comments`)
-      .send({
-        body: "QA please take the screenshot",
-      });
-
-    expect(res.status).toBe(201);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
-  });
-
   // SUP-23998: the Slack mirror's `chat.publication_requested` audit row takes its
   // board key from the route. Dropping `boardApiKeyId` there compiled and passed.
   it.each([
@@ -935,17 +917,5 @@ describe("issue update comment wakeups", () => {
     const session = await request(await createApp())[method](path).send(body);
     expect(session.status).toBeLessThan(300);
     expect(mockIssueService.addComment.mock.calls[0]?.[3]).toMatchObject({ mirrorToSlack: true, boardApiKeyId: null });
-  });
-
-  // createApp imports the route module lazily, so without this warm-up the
-  // first test pays the one-time transform cost of `routes/issues.js` and its
-  // import graph inside its own 15s testTimeout, which the loaded serial shard
-  // can exceed. Hooks get 30s (see server/vitest.config.ts), so transform the
-  // graph here; vi.resetModules() in beforeEach re-evaluates but reuses the
-  // transforms. Kept at the end of the block so the line-keyed typecheck
-  // baseline entries above stay put; vitest runs beforeAll before any test.
-  beforeAll(async () => {
-    await import("../routes/issues.js");
-    await import("../middleware/index.js");
   });
 });

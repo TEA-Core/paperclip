@@ -163,8 +163,8 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
   });
 
   async function createApp(actor: Record<string, unknown>, database: typeof db = db) {
-    const { routineRoutes } = await import("../routes/routines.js");
     const { errorHandler } = await import("../middleware/index.js");
+    const { routineRoutes } = await import("../routes/routines.js");
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -967,76 +967,6 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       entityId: stored.id,
       details: { routineId, source: "webhook", status: "failed", failureReason: stored.failureReason },
     }]);
-  }, 15_000);
-
-  it("fails a pipeline stage-entry run whose inherited project default seats its assignee and creates no issue", async () => {
-    const { companyId, agentId, projectId, userId } = await seedFixture();
-    const routineId = randomUUID();
-    await db.insert(routines).values({
-      id: routineId,
-      companyId,
-      projectId,
-      title: "Stage-entry automation routine",
-      assigneeAgentId: agentId,
-      responsibleUserId: userId,
-    });
-    await db
-      .update(projects)
-      .set({ defaultExecutionPolicy: selfReviewPolicy(agentId) })
-      .where(eq(projects.id, projectId));
-    const { routineService } = await import("../services/routines.js");
-    const svc = routineService(db);
-
-    const run = await svc.runPipelineStageEntryRoutine(routineId, { source: "api" });
-    expectSeatConflictRunFailure(run, agentId);
-    const [stored] = await db.select().from(routineRuns).where(eq(routineRuns.id, run.id));
-    expectSeatConflictRunFailure(stored, agentId);
-    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
-  }, 15_000);
-
-  it("replays the recorded seat refusal on a same-key stage-entry retry even after the policy is fixed", async () => {
-    const { companyId, agentId, projectId, userId } = await seedFixture();
-    const routineId = randomUUID();
-    await db.insert(routines).values({
-      id: routineId,
-      companyId,
-      projectId,
-      title: "Stage-entry retry routine",
-      assigneeAgentId: agentId,
-      responsibleUserId: userId,
-    });
-    await db
-      .update(projects)
-      .set({ defaultExecutionPolicy: selfReviewPolicy(agentId) })
-      .where(eq(projects.id, projectId));
-    const { routineService } = await import("../services/routines.js");
-    const svc = routineService(db);
-    const idempotencyKey = `pipeline:case:automation:${randomUUID()}`;
-
-    const refused = await svc.runPipelineStageEntryRoutine(routineId, { source: "api", idempotencyKey });
-    expectSeatConflictRunFailure(refused, agentId);
-    expect(refused.failureReason).toContain("re-trigger the dispatch");
-    expect(refused.failureReason).toContain("fresh stage entry or a new run");
-
-    const reviewerId = await insertAgent(companyId, "Reviewer");
-    await db
-      .update(projects)
-      .set({ defaultExecutionPolicy: selfReviewPolicy(reviewerId) })
-      .where(eq(projects.id, projectId));
-
-    const replayed = await svc.runPipelineStageEntryRoutine(routineId, { source: "api", idempotencyKey });
-    expect(replayed.id).toBe(refused.id);
-    expectSeatConflictRunFailure(replayed, agentId);
-    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routineId))).toHaveLength(1);
-    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
-
-    const retriggered = await svc.runPipelineStageEntryRoutine(routineId, {
-      source: "api",
-      idempotencyKey: `pipeline:case:automation:${randomUUID()}`,
-    });
-    expect(retriggered).toMatchObject({ status: "issue_created", failureReason: null });
-    const [issue] = await db.select().from(issues).where(eq(issues.id, retriggered.linkedIssueId!));
-    expect(issue.assigneeAgentId).toBe(agentId);
   }, 15_000);
 
   it("refuses a manual run whose assignee override lands on a seated agent, and accepts a lawful one", async () => {

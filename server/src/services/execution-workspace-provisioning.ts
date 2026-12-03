@@ -54,6 +54,7 @@ import {
   type ParsedExecutionWorkspaceMode,
 } from "./execution-workspace-policy.js";
 import { issueService, isStrictAncestorIssueIdOf } from "./issues.js";
+import { resolveIssueIdentifierAndDepth } from "./heartbeat/environment-selection.js";
 import { environmentService } from "./environments.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 import {
@@ -237,45 +238,6 @@ export interface DeferredIssueExecutionWorkspace {
 export type ProvisionIssueExecutionWorkspaceResult =
   | ProvisionedIssueExecutionWorkspace
   | DeferredIssueExecutionWorkspace;
-
-/**
- * SUP-15837: resolve an issue's identifier and its ancestor depth (the number of
- * strict ancestors, root = 0) in one recursive-CTE walk over `issues.parent_id`,
- * the same shape `isStrictAncestorIssueIdOf` uses. The ADR-083 isolated-carrier
- * exemption needs both: the identifier to check the branch anchor (D11) and the
- * depth for the <= 2 guard (D6). Returns null when the issue cannot be read.
- */
-async function resolveIssueIdentifierAndDepth(
-  db: Pick<Db, "execute">,
-  companyId: string,
-  issueId: string,
-): Promise<{ identifier: string | null; depth: number } | null> {
-  if (!issueId) return null;
-  const result = await db.execute(sql`
-    WITH RECURSIVE ancestors(id) AS (
-      SELECT parent_id
-      FROM issues
-      WHERE id = ${issueId} AND company_id = ${companyId}
-      UNION
-      SELECT i.parent_id
-      FROM issues i
-      JOIN ancestors a ON i.id = a.id
-      WHERE i.parent_id IS NOT NULL AND i.company_id = ${companyId}
-    )
-    SELECT
-      (SELECT identifier FROM issues WHERE id = ${issueId} AND company_id = ${companyId} LIMIT 1) AS identifier,
-      (SELECT COUNT(*) FROM ancestors WHERE id IS NOT NULL) AS depth
-  `);
-  const rows: unknown[] = Array.isArray(result)
-    ? result
-    : ((result as { rows?: unknown[] }).rows ?? []);
-  const row = rows[0] as { identifier?: unknown; depth?: unknown } | undefined;
-  if (!row) return null;
-  const identifier =
-    typeof row.identifier === "string" && row.identifier.trim().length > 0 ? row.identifier : null;
-  const depth = Number(row.depth ?? 0);
-  return { identifier, depth: Number.isFinite(depth) ? depth : 0 };
-}
 
 export interface ProvisionIssueExecutionWorkspaceOptions {
   pluginWorkerManager?: PluginWorkerManager;
@@ -1000,6 +962,7 @@ export async function provisionIssueExecutionWorkspace(
       try {
         await cleanupExecutionWorkspaceArtifacts({
           workspace: {
+            companyId: agent.companyId,
             id:
               reusableExistingExecutionWorkspace?.id ??
               workspaceReuseRequest.requestedExecutionWorkspaceId ??

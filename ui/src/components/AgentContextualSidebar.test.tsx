@@ -69,15 +69,19 @@ describe("AgentContextualSidebar", () => {
       </QueryClientProvider>,
     );
 
-    expect(markup).not.toContain("Plugins");
+    expect(markup).not.toContain("/plugin:");
   });
 
   it.each([false, true])("keeps Channels available for default email regardless of the chat setting (%s)", (enabled) => {
+    pluginDetailSlots.value = [{ pluginKey: "test.plugin", id: "insights", displayName: "Insights" }];
     const client = new QueryClient();
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableChatConnectors: enabled });
     const markup = renderToStaticMarkup(<QueryClientProvider client={client}><MemoryRouter>
       <AgentContextualSidebar agentRef="agent" agentId="agent-1" agentName="Agent" />
     </MemoryRouter></QueryClientProvider>);
+    expect(markup).toContain("Insights");
+    // The fork links plugin views through agentDetailHref (unencoded segment).
+    expect(markup).toContain('href="/agents/agent/plugin:test.plugin:insights"');
     expect(markup.includes('href="/agents/agent/channels"')).toBe(true);
     expect(markup).toContain('href="/agents/agent/tools"');
     client.clear();

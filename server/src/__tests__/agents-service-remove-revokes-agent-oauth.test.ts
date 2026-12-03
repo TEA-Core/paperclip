@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
+  agents,
   authUsers,
   companies,
   createDb,
@@ -46,9 +47,14 @@ describeEmbeddedPostgres("agent service remove ends the agent's OAuth and Dot au
     const now = new Date();
     await db.insert(authUsers).values({ id: "operator", name: "Operator", email: "operator@example.invalid", createdAt: now, updatedAt: now });
     await db.insert(mcpOauthClients).values({ id: "dot-client", name: "Dot", redirectUris: ["https://dot.example.invalid/callback"] });
+    // Upstream purges only an agent whose termination completed.
+    const [removed, kept] = await db.insert(agents).values([
+      { companyId, name: "Dot runner", role: "engineer", adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {},
+        status: "terminated", lifecycleState: "terminated" },
+      { companyId, name: "Other runner", role: "engineer", adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {},
+        status: "idle" },
+    ]).returning();
     const service = agentService(db);
-    const removed = await service.create(companyId, { name: "Dot runner", adapterType: "paperclip_runner", status: "idle" });
-    const kept = await service.create(companyId, { name: "Other runner", adapterType: "paperclip_runner", status: "idle" });
     const grant = (agentId: string | null, purpose: "agent" | "personal") => ({
       companyId, userId: "operator", clientId: "dot-client", resource: "https://paperclip.example.invalid/mcp",
       scopes: ["paperclip:agent"], purpose, agentId,

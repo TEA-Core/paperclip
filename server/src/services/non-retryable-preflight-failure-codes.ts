@@ -18,6 +18,8 @@ export const SPAWN_ENVELOPE_TOO_LARGE_FAILURE_CODE = "spawn_envelope_too_large";
 // heartbeat from recovery would close an import cycle. heartbeat.ts re-exports
 // nothing; both modules import from here.
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
+  // Upstream #17509 (d0c8f0b090): a project access denial is a structural refusal too.
+  "project_access_denied",
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
