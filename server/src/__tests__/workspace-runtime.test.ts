@@ -15153,3 +15153,22 @@ describe("pruneExpiredRescueRefs (SUP-15576)", () => {
     expect(await verify(root, "refs/paperclip/rescue/base-repo/20200101T000000Z/head")).toBe(null);
   });
 });
+
+// Kept at the end of the file so the typecheck baseline line numbers above stay put.
+describe("resolveRuntimeProvisionCommand with an incomplete manifest and a skip marker", () => {
+  it("runs the seed command, as the seed evidence rejects the same manifest", async () => {
+    const { baseCwd, cwd, workspace } = await createSeedWorktree("paperclip-runtime-provision-incomplete-skip-");
+    try {
+      await fs.writeFile(path.join(cwd, ".paperclip", "seed-skip-no-source"), "{}\n");
+      await fs.writeFile(
+        path.join(cwd, ".paperclip", "seed-manifest.json"),
+        completeSeedManifest({ state: "pending", phase: "pending" }),
+      );
+
+      expect(readWorkspaceSeedOperationEvidence(cwd).verified).toBe(false);
+      expect(resolveRuntimeProvisionCommand({ config: {}, workspace })).toBe(BUILTIN_SEED_COMMAND);
+    } finally {
+      await fs.rm(baseCwd, { recursive: true, force: true });
+    }
+  });
+});

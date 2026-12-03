@@ -60,8 +60,10 @@ fi
 
 # SUP-15609: an intentional no-source skip is recorded as durable evidence that
 # the worktree has nothing to seed. Re-dispatches must fast-exit on it instead of
-# re-deriving the (still missing) source.
-if [[ -e "$seed_skip_marker_path" ]]; then
+# re-deriving the (still missing) source. The marker counts only when no
+# manifest exists, as in the control plane's seed evidence: an incomplete
+# manifest is reseeded, never skipped.
+if [[ "$seed_manifest_state" == "absent" && -e "$seed_skip_marker_path" ]]; then
   echo "Worktree recorded a no-source seed skip; nothing to seed." >&2
   exit 0
 fi

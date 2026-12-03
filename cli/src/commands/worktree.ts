@@ -7,7 +7,6 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
-  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -31,7 +30,11 @@ import {
   withWorktreePortRegistryLock,
   writeWorktreePortRegistry,
 } from "@paperclipai/shared/worktree-port-registry";
-import { readBoundedStateFile, resolveWorktreeStateRoot } from "@paperclipai/shared/bounded-state-file";
+import {
+  readBoundedStateFile,
+  resolveWorktreeStateRoot,
+  writeStateFileAtomic,
+} from "@paperclipai/shared/bounded-state-file";
 import {
   computeWorktreeSchemaLineage,
   parseWorktreeEnvInstanceId,
@@ -1861,23 +1864,30 @@ function resolveSeedInstanceId(configPath: string): string {
     ?? sanitizeWorktreeInstanceId(path.basename(path.dirname(path.resolve(configPath))));
 }
 
-function writeWorktreeSeedManifest(filePath: string, manifest: WorktreeSeedManifest): void {
+/**
+ * Seed state is written through the trusted-root atomic writer, the same walk
+ * the readers use, so a linked `.paperclip` or `uid-<uid>` state directory is
+ * refused before anything is written and another instance's state is never
+ * replaced.
+ */
+function writeWorktreeStateFile(filePath: string, contents: string): void {
   mkdirSync(path.dirname(filePath), { recursive: true });
-  const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(temporaryPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporaryPath, filePath);
+  writeStateFileAtomic(filePath, contents, { trustedRoot: resolveWorktreeStateRoot(filePath) });
+}
+
+function writeWorktreeSeedManifest(filePath: string, manifest: WorktreeSeedManifest): void {
+  writeWorktreeStateFile(path.resolve(filePath), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 function writeNoSourceSeedSkipMarker(
   configPath: string,
   input: { reason: "no-on-disk-seed-source" | "source-config-is-target-config"; sourceConfigPath?: string | null },
 ): void {
-  const markerPath = path.join(path.dirname(path.resolve(configPath)), "seed-skip-no-source");
-  writeFileSync(markerPath, `${JSON.stringify({
+  writeWorktreeStateFile(path.join(path.dirname(path.resolve(configPath)), "seed-skip-no-source"), `${JSON.stringify({
     reason: input.reason,
     sourceConfigPath: input.sourceConfigPath ?? null,
     at: new Date().toISOString(),
-  }, null, 2)}\n`, { mode: 0o600 });
+  }, null, 2)}\n`);
 }
 
 /**

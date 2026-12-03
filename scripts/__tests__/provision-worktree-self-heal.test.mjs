@@ -771,6 +771,43 @@ test("runtime provisioning exits 0 when no seed source config exists on disk", (
   );
 });
 
+test("runtime provisioning does not fast-exit on a skip marker next to an incomplete manifest", () => {
+  // The marker is seed evidence only where no manifest exists, as in the
+  // control plane's seed evidence. An incomplete manifest is never skipped.
+  const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+  const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(
+    "paperclip-provision-runtime-incomplete-skip-",
+  );
+  fs.writeFileSync(path.join(worktreeCwd, ".paperclip", "seed-skip-no-source"), "{}\n");
+  fs.writeFileSync(path.join(worktreeCwd, ".paperclip", "seed-manifest.json"), JSON.stringify({
+    version: 2,
+    source: { instanceId: "source", configPath: "/source/config.json" },
+    snapshotAt: null,
+    seedMode: "minimal",
+    migrationRevision: null,
+    targetInstanceId: "target",
+    phase: "pending",
+    state: "pending",
+    attemptId: "attempt",
+    startedAt: null,
+    finishedAt: null,
+    diagnostics: [{ phase: "pending", status: "succeeded", at: "2026-09-10T00:00:00.000Z" }],
+  }));
+
+  const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
+  assert.doesNotMatch(result.stderr, /recorded a no-source seed skip/);
+  // With no source on disk the provisioner re-derives the skip; the incomplete
+  // manifest stays, so the control plane still reports the seed as unverified.
+  assert.match(
+    result.stderr,
+    /No on-disk Paperclip seed source config found; the self-contained worktree has nothing to seed/,
+  );
+  assert.equal(
+    JSON.parse(fs.readFileSync(path.join(worktreeCwd, ".paperclip", "seed-manifest.json"), "utf8")).state,
+    "pending",
+  );
+});
+
 test("runtime provisioning exits 0 when the registered PAPERCLIP_CONFIG points at nothing", () => {
   // The production-shaped env-only case: PAPERCLIP_CONFIG is set at the control
   // plane's registered instance config path but no such file exists, and the

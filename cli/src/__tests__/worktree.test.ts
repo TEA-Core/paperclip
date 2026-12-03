@@ -816,6 +816,37 @@ describe("worktree helpers", () => {
     }
   });
 
+  it("refuses to write a pending seed manifest through a linked .paperclip state directory", () => {
+    const tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-worktree-linked-state-writer-")));
+    try {
+      const sourceConfigPath = path.join(tempRoot, "source", "config.json");
+      fs.mkdirSync(path.dirname(sourceConfigPath), { recursive: true });
+      fs.writeFileSync(sourceConfigPath, `${JSON.stringify(buildSourceConfig())}\n`);
+      fs.writeFileSync(path.join(path.dirname(sourceConfigPath), ".env"), "PAPERCLIP_INSTANCE_ID=source\n");
+
+      const otherState = path.join(tempRoot, "other-instance", ".paperclip");
+      fs.mkdirSync(otherState, { recursive: true });
+      const otherManifest = `${randomBytes(16).toString("hex")}\n`;
+      fs.writeFileSync(path.join(otherState, "seed-manifest.json"), otherManifest);
+      fs.writeFileSync(path.join(otherState, "seed-complete"), "complete\n");
+      const worktree = path.join(tempRoot, "worktree");
+      fs.mkdirSync(worktree);
+      fs.symlinkSync(otherState, path.join(worktree, ".paperclip"));
+
+      expect(() => markWorktreeSeedPending({
+        configPath: path.join(worktree, ".paperclip", "config.json"),
+        sourceConfigPath,
+        targetInstanceId: "worktree",
+      })).toThrow(/symbolic link/);
+      // Nothing reached the other instance: no manifest, temporary file or
+      // removed legacy marker.
+      expect(fs.readdirSync(otherState).sort()).toEqual(["seed-complete", "seed-manifest.json"]);
+      expect(fs.readFileSync(path.join(otherState, "seed-manifest.json"), "utf8")).toBe(otherManifest);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("honors a legacy complete marker without resolving a seed source", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-worktree-complete-marker-"));
     try {
