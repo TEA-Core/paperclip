@@ -42,6 +42,7 @@ import {
 } from "@paperclipai/shared/worktree-initialization-identity";
 import {
   classifyWorktreeStateManifest,
+  isUnstartedWorktreeSeedManifest,
   type WorktreeInitializationManifest,
   WORKTREE_INITIALIZATION_KEY_FILE,
 } from "@paperclipai/shared/worktree-initialization-manifest";
@@ -1888,6 +1889,9 @@ function writeNoSourceSeedSkipMarker(
     sourceConfigPath: input.sourceConfigPath ?? null,
     at: new Date().toISOString(),
   }, null, 2)}\n`);
+  if (isUnstartedWorktreeSeedManifest(readWorktreeSeedManifest(configPath))) {
+    rmSync(resolveWorktreeSeedMarkerPaths(configPath).manifest, { force: true });
+  }
 }
 
 /**

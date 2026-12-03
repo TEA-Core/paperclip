@@ -62,7 +62,7 @@ fi
 # the worktree has nothing to seed. Re-dispatches must fast-exit on it instead of
 # re-deriving the (still missing) source. The marker counts only when no
 # manifest exists, as in the control plane's seed evidence: an incomplete
-# manifest is reseeded, never skipped.
+# manifest never fast-exits on it.
 if [[ "$seed_manifest_state" == "absent" && -e "$seed_skip_marker_path" ]]; then
   echo "Worktree recorded a no-source seed skip; nothing to seed." >&2
   exit 0
@@ -100,6 +100,12 @@ write_seed_skip_marker() {
   SEED_SKIP_SOURCE_CONFIG_PATH="$1" \
   SEED_SKIP_REASON="$2" \
   node -e 'const fs = require("node:fs"); const marker = { reason: process.env.SEED_SKIP_REASON, sourceConfigPath: process.env.SEED_SKIP_SOURCE_CONFIG_PATH || null, at: new Date().toISOString() }; fs.writeFileSync(process.env.SEED_SKIP_MARKER_PATH, JSON.stringify(marker, null, 2) + "\n");'
+  # Checked again here: the built-in provisioner above may have just written one.
+  local manifest_state
+  manifest_state="$(node "$manifest_check_script" "$seed_manifest_path")"
+  if [[ "$manifest_state" == "unstarted" ]]; then
+    rm -f "$seed_manifest_path"
+  fi
 }
 
 source_config_args=()

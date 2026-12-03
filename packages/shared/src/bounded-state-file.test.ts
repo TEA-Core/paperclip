@@ -547,5 +547,7 @@ describe("resolveWorktreeStateRoot", () => {
       .toBe("parent_symlink");
     expect(refusalCode(() => resolveWorktreeStateRoot(path.join(worktrees, "linked", ".paperclip", "uid-1001", "seed-manifest.json"))))
       .toBe("parent_symlink");
+    expect(() => resolveWorktreeStateRoot(path.join(worktrees, "linked", ".paperclip", "seed-manifest.json")))
+      .toThrow(`${path.join(worktrees, "linked")} is a symbolic link`);
   });
 });

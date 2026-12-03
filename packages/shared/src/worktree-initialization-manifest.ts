@@ -654,6 +654,16 @@ type LegacySeedDiagnostic = {
 };
 
 /**
+ * A v2 manifest on which no seed attempt ever started records only an intent to
+ * seed. A no-source skip retires it, so the skip marker is the state's evidence.
+ */
+export function isUnstartedWorktreeSeedManifest(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const manifest = value as Record<string, unknown>;
+  return manifest.version === 2 && manifest.state === "pending" && manifest.startedAt === null;
+}
+
+/**
  * A v2 manifest is readiness evidence only when the complete validation phase
  * was durably recorded. A bare `state: verified` is deliberately insufficient so
  * truncated or hand-edited files cannot start a partially restored workspace.

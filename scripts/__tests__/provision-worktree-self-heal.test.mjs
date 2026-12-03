@@ -773,7 +773,8 @@ test("runtime provisioning exits 0 when no seed source config exists on disk", (
 
 test("runtime provisioning does not fast-exit on a skip marker next to an incomplete manifest", () => {
   // The marker is seed evidence only where no manifest exists, as in the
-  // control plane's seed evidence. An incomplete manifest is never skipped.
+  // control plane's seed evidence. With no source, a never-started manifest is
+  // retired so the marker becomes that evidence.
   const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
   const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(
     "paperclip-provision-runtime-incomplete-skip-",
@@ -796,16 +797,40 @@ test("runtime provisioning does not fast-exit on a skip marker next to an incomp
 
   const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
   assert.doesNotMatch(result.stderr, /recorded a no-source seed skip/);
-  // With no source on disk the provisioner re-derives the skip; the incomplete
-  // manifest stays, so the control plane still reports the seed as unverified.
+  assert.equal(result.status, 0, result.stderr);
   assert.match(
     result.stderr,
     /No on-disk Paperclip seed source config found; the self-contained worktree has nothing to seed/,
   );
-  assert.equal(
-    JSON.parse(fs.readFileSync(path.join(worktreeCwd, ".paperclip", "seed-manifest.json"), "utf8")).state,
-    "pending",
+  assert.equal(fs.existsSync(path.join(worktreeCwd, ".paperclip", "seed-manifest.json")), false);
+});
+
+test("runtime provisioning keeps a failed seed manifest when no seed source exists", () => {
+  const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+  const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(
+    "paperclip-provision-runtime-failed-skip-",
   );
+  const manifestPath = path.join(worktreeCwd, ".paperclip", "seed-manifest.json");
+  const contents = JSON.stringify({
+    version: 2,
+    source: { instanceId: "source", configPath: "/source/config.json" },
+    snapshotAt: null,
+    seedMode: "minimal",
+    migrationRevision: null,
+    targetInstanceId: "target",
+    phase: "restore",
+    state: "failed",
+    attemptId: "attempt",
+    startedAt: "2026-09-10T00:00:00.000Z",
+    finishedAt: "2026-09-10T00:01:00.000Z",
+    diagnostics: [{ phase: "restore", status: "failed", at: "2026-09-10T00:01:00.000Z" }],
+  });
+  fs.writeFileSync(manifestPath, contents);
+
+  const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(manifestPath, "utf8"), contents);
 });
 
 test("runtime provisioning exits 0 when the registered PAPERCLIP_CONFIG points at nothing", () => {

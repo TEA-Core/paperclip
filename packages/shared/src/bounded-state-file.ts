@@ -179,7 +179,8 @@ function refuseLinkBelowEnclosingStateDirectory(filePath: string, root: string):
       throw new BoundedStateFileError(
         "parent_symlink",
         filePath,
-        "a directory between its enclosing .paperclip directory and its trusted state root is a symbolic link.",
+        `${current} is a symbolic link below the enclosing .paperclip directory of its trusted state root.`
+          + " Place the link above that innermost .paperclip directory, or relocate the state root.",
       );
     }
   }

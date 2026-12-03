@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:net";
@@ -1648,6 +1649,66 @@ describe("worktree helpers", () => {
       process.chdir(originalCwd);
       if (originalJwt === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET; else process.env.PAPERCLIP_AGENT_JWT_SECRET = originalJwt;
       if (originalSigning === undefined) delete process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET; else process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET = originalSigning;
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("retires the pending manifest of a --no-seed init when runtime provisioning finds no seed source", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-worktree-env-only-"));
+    const originalCwd = process.cwd();
+    const runtimeScript = fileURLToPath(new URL("../../../scripts/provision-worktree-runtime.sh", import.meta.url));
+    try {
+      const repoRoot = path.join(tempRoot, "repo");
+      const baseCwd = path.join(tempRoot, "base");
+      fs.mkdirSync(repoRoot, { recursive: true });
+      fs.mkdirSync(baseCwd);
+      process.chdir(repoRoot);
+      const missingSource = path.join(tempRoot, "missing.json");
+      await worktreeInitCommand({ seed: false, fromConfig: missingSource, home: path.join(tempRoot, "instances") });
+      const configPath = path.join(repoRoot, ".paperclip/config.json");
+      expect(readWorktreeSeedManifest(configPath)?.state).toBe("pending");
+
+      const result = spawnSync("bash", [runtimeScript], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          HOME: tempRoot,
+          PAPERCLIP_HOME: path.join(tempRoot, "empty-home"),
+          PAPERCLIP_CONFIG: missingSource,
+          PAPERCLIP_WORKSPACE_BASE_CWD: baseCwd,
+          PAPERCLIP_WORKSPACE_CWD: repoRoot,
+        },
+      });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(fs.existsSync(path.join(repoRoot, ".paperclip/seed-skip-no-source"))).toBe(true);
+      expect(readWorktreeSeedManifest(configPath)).toBeNull();
+    } finally {
+      process.chdir(originalCwd);
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("retires a pending manifest when ensure-seeded finds the target is its own source", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-worktree-self-source-"));
+    const originalCwd = process.cwd();
+    try {
+      const repoRoot = path.join(tempRoot, "repo");
+      fs.mkdirSync(repoRoot, { recursive: true });
+      process.chdir(repoRoot);
+      await worktreeInitCommand({ seed: false, fromConfig: path.join(tempRoot, "missing.json"), home: path.join(tempRoot, "instances") });
+      const configPath = path.join(fs.realpathSync(repoRoot), ".paperclip/config.json");
+      const seedDatabase = vi.fn();
+
+      await expect(ensureWorktreeSeeded({ config: configPath, fromConfig: configPath }, { seedDatabase }))
+        .resolves.toEqual({ seeded: false, reason: "no_source" });
+
+      expect(seedDatabase).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(repoRoot, ".paperclip/seed-skip-no-source"))).toBe(true);
+      expect(readWorktreeSeedManifest(configPath)).toBeNull();
+    } finally {
+      process.chdir(originalCwd);
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
