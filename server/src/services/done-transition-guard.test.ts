@@ -5513,7 +5513,6 @@ describe("evaluateDoneTransitionGuard", () => {
 
           it.each([
             ["no recorded author", { authorType: null, authorUserId: null, authorAgentId: null }],
-            ["a system author", { authorType: "system", authorUserId: null, authorAgentId: null }],
             ["an agent with no id", { authorType: "agent", authorUserId: null, authorAgentId: null }],
             ["an agent that is not a reviewer", { authorType: "agent", authorUserId: null, authorAgentId: foreignAgentId }],
           ])("does not count a merged PR whose only link is a PR work product added by %s", async (_label, author) => {

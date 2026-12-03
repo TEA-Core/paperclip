@@ -31,7 +31,7 @@ export type IssueWorkProductReviewState =
   | "approved"
   | "changes_requested";
 
-export type IssueWorkProductAuthorType = "user" | "agent" | "system";
+export type IssueWorkProductAuthorType = "user" | "agent";
 
 export interface IssueWorkProduct {
   id: string;

@@ -2560,10 +2560,10 @@ function reviewStageAgentIds(executionPolicy: unknown): Set<string> {
  * board-context user actor (the link-adding route stamps every user actor
  * that way); an "agent" link counts only when that agent is seated in one of
  * the card's review-type execution stages. Every other row — an agent that is
- * not a reviewer, a system row, and above all a NULL author (rows written
- * before the columns existed, system-recorded deliveries, imports) — carries
- * unproven provenance and never counts. That NULL choice is deliberate: the
- * reader treats unknown provenance conservatively instead of backfilling.
+ * not a reviewer, and above all a NULL author (rows written before the columns
+ * existed, system-recorded deliveries, imports) — carries unproven provenance
+ * and never counts. That NULL choice is deliberate: the reader treats unknown
+ * provenance conservatively instead of backfilling.
  */
 function workProductLinkAddedByBoardOrReviewer(
   row: Pick<WorkProductLinkRow, "authorType" | "authorUserId" | "authorAgentId">,
