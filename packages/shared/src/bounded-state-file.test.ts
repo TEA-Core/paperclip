@@ -12,6 +12,7 @@ import {
   readBoundedStateFile,
   resolveWorktreeStateRoot,
   STATE_FILE_MAX_BYTES,
+  retireStateFileIf,
   writeStateFileAtomic,
 } from "./bounded-state-file.js";
 
@@ -556,6 +557,124 @@ describe("writeStateFileAtomic", () => {
       trustedRoot: path.join(root, "worktree"),
     }))).toBe("parent_invalid");
     expect(fs.readdirSync(root)).toEqual(["worktree"]);
+  });
+});
+
+describe("retireStateFileIf", () => {
+  /** Records `contents` at `filePath` the way a concurrent manifest writer does. */
+  function landWriter(filePath: string, contents: string): void {
+    fs.writeFileSync(`${filePath}.landing`, contents);
+    fs.renameSync(`${filePath}.landing`, filePath);
+  }
+
+  it("removes a qualifying file and leaves nothing behind", () => {
+    const root = makeRoot();
+    const filePath = path.join(root, "seed-manifest.json");
+    fs.writeFileSync(filePath, "unstarted");
+
+    const judged: string[] = [];
+    expect(retireStateFileIf(filePath, (contents) => {
+      judged.push(contents.toString("utf8"));
+      return true;
+    }, { trustedRoot: root })).toBe(true);
+    expect(judged).toEqual(["unstarted"]);
+    expect(fs.readdirSync(root)).toEqual([]);
+  });
+
+  it("keeps a file that does not qualify under its name, inode and mode", () => {
+    const root = makeRoot();
+    const filePath = path.join(root, "seed-manifest.json");
+    fs.writeFileSync(filePath, "failed", { mode: 0o640 });
+    fs.chmodSync(filePath, 0o640);
+    const before = fs.statSync(filePath, { bigint: true });
+
+    expect(retireStateFileIf(filePath, () => false, { trustedRoot: root })).toBe(false);
+    const after = fs.statSync(filePath, { bigint: true });
+    expect(isSameFileIdentity(after, before)).toBe(true);
+    expect(after.mode & 0o777n).toBe(0o640n);
+    expect(after.nlink).toBe(1n);
+    expect(fs.readFileSync(filePath, "utf8")).toBe("failed");
+    expect(fs.readdirSync(root)).toEqual(["seed-manifest.json"]);
+  });
+
+  it("never removes a file recorded at its name after the judged file qualified", () => {
+    // A check of the path followed by a separate removal of the path deletes
+    // the file the writer recorded between them.
+    const root = makeRoot();
+    const filePath = path.join(root, "seed-manifest.json");
+    fs.writeFileSync(filePath, "unstarted");
+
+    expect(retireStateFileIf(filePath, (contents) => {
+      landWriter(filePath, "failed");
+      return contents.toString("utf8") === "unstarted";
+    }, { trustedRoot: root })).toBe(true);
+    expect(fs.readFileSync(filePath, "utf8")).toBe("failed");
+    expect(fs.readdirSync(root)).toEqual(["seed-manifest.json"]);
+  });
+
+  it("keeps a newer file recorded while a file that does not qualify is judged", () => {
+    const root = makeRoot();
+    const filePath = path.join(root, "seed-manifest.json");
+    fs.writeFileSync(filePath, "running");
+
+    expect(retireStateFileIf(filePath, () => {
+      landWriter(filePath, "failed");
+      return false;
+    }, { trustedRoot: root })).toBe(false);
+    expect(fs.readFileSync(filePath, "utf8")).toBe("failed");
+    expect(fs.readdirSync(root)).toEqual(["seed-manifest.json"]);
+  });
+
+  it("leaves a missing file, a symlink and a directory alone", () => {
+    const root = makeRoot();
+    const shouldRetire = vi.fn(() => true);
+    expect(retireStateFileIf(path.join(root, "seed-manifest.json"), shouldRetire, { trustedRoot: root })).toBe(false);
+
+    const outside = path.join(root, "outside");
+    fs.writeFileSync(outside, "unstarted");
+    const linkPath = path.join(root, "linked.json");
+    fs.symlinkSync(outside, linkPath);
+    expect(retireStateFileIf(linkPath, shouldRetire, { trustedRoot: root })).toBe(false);
+    expect(fs.readlinkSync(linkPath)).toBe(outside);
+
+    const directoryPath = path.join(root, "directory.json");
+    fs.mkdirSync(directoryPath);
+    expect(retireStateFileIf(directoryPath, shouldRetire, { trustedRoot: root })).toBe(false);
+
+    expect(shouldRetire).not.toHaveBeenCalled();
+    expect(fs.readdirSync(root).sort()).toEqual(["directory.json", "linked.json", "outside"]);
+  });
+
+  it("restores a file the bounded reader refuses and reports the refusal by its name", () => {
+    const root = makeRoot();
+    const filePath = path.join(root, "seed-manifest.json");
+    fs.writeFileSync(filePath, "unstarted");
+    fs.linkSync(filePath, path.join(root, "alias"));
+    const shouldRetire = vi.fn(() => true);
+
+    let message = "";
+    expect(refusalCode(() => {
+      try {
+        retireStateFileIf(filePath, shouldRetire, { trustedRoot: root });
+      } catch (error) {
+        message = (error as Error).message;
+        throw error;
+      }
+    })).toBe("hard_linked");
+    expect(message).toContain(filePath);
+    expect(message).not.toContain("retiring");
+    expect(shouldRetire).not.toHaveBeenCalled();
+    expect(fs.readFileSync(filePath, "utf8")).toBe("unstarted");
+    expect(fs.readdirSync(root).sort()).toEqual(["alias", "seed-manifest.json"]);
+  });
+
+  it("refuses a state directory below the trusted root that is a symbolic link", () => {
+    const { worktree, otherState, otherContents } = worktreeBesideOtherInstance();
+    fs.symlinkSync(otherState, path.join(worktree, ".paperclip"));
+    expect(refusalCode(() => retireStateFileIf(path.join(worktree, ".paperclip", "seed-manifest.json"), () => true, {
+      trustedRoot: worktree,
+    }))).toBe("parent_symlink");
+    expect(fs.readFileSync(path.join(otherState, "seed-manifest.json"), "utf8")).toBe(otherContents);
   });
 });
 

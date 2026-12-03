@@ -33,6 +33,7 @@ import {
 import {
   readBoundedStateFile,
   resolveWorktreeStateRoot,
+  retireStateFileIf,
   writeStateFileAtomic,
 } from "@paperclipai/shared/bounded-state-file";
 import {
@@ -42,7 +43,7 @@ import {
 } from "@paperclipai/shared/worktree-initialization-identity";
 import {
   classifyWorktreeStateManifest,
-  isUnstartedWorktreeSeedManifest,
+  isUnstartedWorktreeSeedManifestBytes,
   type WorktreeInitializationManifest,
   WORKTREE_INITIALIZATION_KEY_FILE,
 } from "@paperclipai/shared/worktree-initialization-manifest";
@@ -1889,9 +1890,12 @@ function writeNoSourceSeedSkipMarker(
     sourceConfigPath: input.sourceConfigPath ?? null,
     at: new Date().toISOString(),
   }, null, 2)}\n`);
-  if (isUnstartedWorktreeSeedManifest(readWorktreeSeedManifest(configPath))) {
-    rmSync(resolveWorktreeSeedMarkerPaths(configPath).manifest, { force: true });
-  }
+  // The manifest is judged and removed as one step, so a manifest written while
+  // it is judged is never removed.
+  const manifestPath = path.resolve(resolveWorktreeSeedMarkerPaths(configPath).manifest);
+  retireStateFileIf(manifestPath, isUnstartedWorktreeSeedManifestBytes, {
+    trustedRoot: resolveWorktreeStateRoot(manifestPath),
+  });
 }
 
 /**

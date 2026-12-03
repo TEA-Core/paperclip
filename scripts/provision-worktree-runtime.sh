@@ -97,16 +97,12 @@ if [[ -L "$base_cwd/.paperclip" && ! -d "$base_cwd/.paperclip" ]]; then
 fi
 # The marker is written through the shared atomic state-file writer, which
 # refuses a linked state directory and replaces a linked marker without writing
-# through it.
+# through it. The same call retires a manifest on which no seed attempt ever
+# started (the built-in provisioner above may have just written one), judging
+# and removing it as one step so a manifest written meanwhile is kept.
 write_seed_skip_marker() {
   node "$(dirname "$manifest_check_script")/worktree-seed-skip-marker-write.mjs" \
-    "$seed_skip_marker_path" "$2" "$1"
-  # Checked again here: the built-in provisioner above may have just written one.
-  local manifest_state
-  manifest_state="$(node "$manifest_check_script" "$seed_manifest_path")"
-  if [[ "$manifest_state" == "unstarted" ]]; then
-    rm -f "$seed_manifest_path"
-  fi
+    "$seed_skip_marker_path" "$seed_manifest_path" "$2" "$1"
 }
 
 source_config_args=()

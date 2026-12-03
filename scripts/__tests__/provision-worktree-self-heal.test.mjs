@@ -5,6 +5,7 @@ import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const script = new URL("../provision-worktree.sh", import.meta.url).pathname;
 const runtimeScript = new URL("../provision-worktree-runtime.sh", import.meta.url).pathname;
@@ -188,14 +189,21 @@ function makeEnvOnlyWorktree(prefix) {
 }
 
 // Runs the runtime provisioner in the env-only shape: base is a plain checkout,
-// only DATABASE_URL in env. `paperclipConfig` optionally sets PAPERCLIP_CONFIG.
-function runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome, paperclipConfig }) {
+// only DATABASE_URL in env. `paperclipConfig` optionally sets PAPERCLIP_CONFIG;
+// `pathPrefix` puts a directory before the test PATH and `extraEnv` adds
+// variables.
+function runEnvOnlyRuntimeProvision(
+  baseCwd,
+  worktreeCwd,
+  { emptyInstanceHome, paperclipConfig, pathPrefix, extraEnv = {} },
+) {
   const worktreesHome = makeTempDir("paperclip-provision-runtime-env-only-home-");
   return spawnSync("bash", [runtimeScript], {
     cwd: worktreeCwd,
     encoding: "utf8",
     env: {
-      PATH: testPath,
+      ...extraEnv,
+      PATH: pathPrefix ? `${pathPrefix}:${testPath}` : testPath,
       HOME: os.homedir(),
       PAPERCLIP_WORKSPACE_BASE_CWD: baseCwd,
       PAPERCLIP_WORKSPACE_CWD: worktreeCwd,
@@ -849,6 +857,79 @@ function freshPendingSeedManifest() {
     diagnostics: [{ phase: "pending", status: "succeeded", at: "2026-09-10T00:00:00.000Z" }],
   };
 }
+
+test("runtime provisioning keeps a failed manifest recorded just before the unstarted one is removed", () => {
+  // A concurrent manifest writer records a failed seed at the last moment
+  // before the provisioner removes the unstarted manifest it judged: in the
+  // Node process before any unlink or rm of a seed manifest name, and in the
+  // shell before `rm`. The removal must take only the judged manifest; a check
+  // followed by a separate removal of the path removes the failed record.
+  const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+  const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree("paperclip-provision-runtime-retire-race-");
+  const stateDir = path.join(worktreeCwd, ".paperclip");
+  const manifestPath = path.join(stateDir, "seed-manifest.json");
+  fs.writeFileSync(manifestPath, JSON.stringify(freshPendingSeedManifest()));
+  const failedContents = JSON.stringify({
+    ...freshPendingSeedManifest(),
+    phase: "restore",
+    state: "failed",
+    startedAt: "2026-09-10T00:00:00.000Z",
+    finishedAt: "2026-09-10T00:01:00.000Z",
+    diagnostics: [{ phase: "restore", status: "failed", at: "2026-09-10T00:01:00.000Z" }],
+  });
+
+  const harness = makeTempDir("paperclip-provision-runtime-retire-race-harness-");
+  const failedFixture = path.join(harness, "failed-manifest.json");
+  fs.writeFileSync(failedFixture, failedContents);
+  const landedPath = path.join(harness, "landed");
+  const preload = path.join(harness, "land-before-removal.mjs");
+  fs.writeFileSync(preload, `
+import fs from "node:fs";
+import path from "node:path";
+function land(target) {
+  if (!path.basename(String(target)).includes("seed-manifest.json") || fs.existsSync(${JSON.stringify(landedPath)})) return;
+  fs.writeFileSync(${JSON.stringify(landedPath)}, "");
+  fs.copyFileSync(${JSON.stringify(failedFixture)}, ${JSON.stringify(`${manifestPath}.landing`)});
+  fs.renameSync(${JSON.stringify(`${manifestPath}.landing`)}, ${JSON.stringify(manifestPath)});
+}
+for (const name of ["unlinkSync", "rmSync"]) {
+  const original = fs[name];
+  fs[name] = function (target, ...rest) {
+    land(target);
+    return original.call(this, target, ...rest);
+  };
+}
+`);
+  const shimBin = makeTempDir("paperclip-provision-runtime-retire-race-bin-");
+  fs.writeFileSync(path.join(shimBin, "rm"), `#!/bin/sh
+for target in "$@"; do
+  case "$target" in
+    *seed-manifest.json)
+      if [ ! -e '${landedPath}' ]; then
+        : > '${landedPath}'
+        cp '${failedFixture}' '${manifestPath}.landing'
+        mv '${manifestPath}.landing' '${manifestPath}'
+      fi
+      ;;
+  esac
+done
+exec /bin/rm "$@"
+`, { mode: 0o755 });
+
+  const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, {
+    emptyInstanceHome,
+    pathPrefix: shimBin,
+    extraEnv: { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` },
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(fs.existsSync(landedPath), "the concurrent writer must have landed before a removal");
+  assert.equal(fs.readFileSync(manifestPath, "utf8"), failedContents, "the failed record must be kept");
+  assert.deepEqual(
+    fs.readdirSync(stateDir).filter((name) => name.includes("seed-manifest.json")),
+    ["seed-manifest.json"],
+  );
+});
 
 test("runtime provisioning keeps a partial or contradictory pending manifest when no seed source exists", () => {
   const cells = {

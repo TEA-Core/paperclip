@@ -673,6 +673,16 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 /**
+ * Whether `bytes` hold a v2 seed manifest on which no seed attempt ever
+ * started, as judged by {@link isUnstartedWorktreeSeedManifest}. Refused,
+ * v3, and any other v2 manifests do not qualify.
+ */
+export function isUnstartedWorktreeSeedManifestBytes(bytes: Uint8Array): boolean {
+  const classification = classifyWorktreeStateManifest(bytes, { targetInstanceId: null, schema: null, bindingKey: null });
+  return classification.kind === "legacy-seed" && isUnstartedWorktreeSeedManifest(classification.manifest);
+}
+
+/**
  * A v2 manifest on which no seed attempt ever started records only an intent to
  * seed. A no-source skip retires it, so the skip marker is the state's evidence.
  *
