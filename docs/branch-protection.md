@@ -320,30 +320,31 @@ The carry records the branch identity on the row only; it never moves a
 checkout.
 
 When only that checkout match refuses, the wake logs a run warning and notes
-`deliveryBranchCarryRefusal` (`recordedBranch`, `checkoutBranch` or `null`, `at`)
-in the saved row's metadata. While the card has no recorded delivery identity and
-its bound row has no branch, a `delivery_identity_unresolved` refusal that the
-missing branch already causes then says, in place of "no delivery branch recorded
-on this card's execution workspace": "the recorded delivery branch '<recordedBranch>' was not carried onto this
-card's re-provisioned execution workspace because the project checkout is on
-'<checkoutBranch>'" (or "is detached or unreadable"), "not on that branch; record
-'<recordedBranch>' on the card's current execution workspace row and have the
-project checkout on that branch before any further reviewer wake (otherwise the
-next wake saves another branchless row and refuses again), then submit the final
-verdict again". The note is wording only: it changes no verdict (a card with no
-open linked PR still resolves `no-pr:` or `head_draft:`), never resolves an
-identity and never feeds a later carry. The refused wake's branchless row stays
-authoritative, so after it the branch must be recorded on the current row;
+`deliveryBranchCarryRefusal` (`recordedBranch`, `checkoutBranch` or `null`,
+`at`) in the saved row's metadata. While the card has no recorded delivery
+identity and its bound row has no branch, a `delivery_identity_unresolved`
+refusal that the missing branch already causes then says, in place of "no
+delivery branch recorded on this card's execution workspace": "the recorded
+delivery branch '<recordedBranch>' was not carried onto this card's
+re-provisioned execution workspace because the project checkout is on
+'<checkoutBranch>'" (or "is detached or unreadable"), "not on that branch;
+record '<recordedBranch>' on the card's current execution workspace row and have
+the project checkout on that branch before any further reviewer wake (otherwise
+the next wake saves another branchless row and refuses again), then submit the
+final verdict again". The note is wording only: it changes no verdict (a card
+with no open linked PR still resolves `no-pr:` or `head_draft:`), never resolves
+an identity and never feeds a later carry. The refused wake's branchless row
+stays authoritative, so after it the branch must be recorded on the current row;
 putting the checkout on the branch helps only if done before that wake. A later
 wake that refuses nothing leaves no note on the row it saves.
 
-The branch is written after the row is saved, in one transaction under
-a lock keyed on the company and the branch, and only when no other workspace row
-in the company records the same branch (case-insensitive, with any `refs/heads/`
-prefix removed, in any status): a row of another issue, or a row with no source
-issue. Two carries of one branch are serialized by that lock. Other writers of a
-row's branch (for example the branch `PATCH`) do not take it. The carry never
-lands on a restored row another issue owns. A card with no such row still refuses.
+The branch is written after the row is saved, in one transaction under a lock
+keyed on the company and the branch, and only when no other workspace row in the
+company records the same branch (case-insensitive, with any `refs/heads/` prefix
+removed, in any status): a row of another issue, or a row with no source issue.
+Two carries of one branch are serialized by that lock. Other writers of a row's
+branch (for example the branch `PATCH`) do not take it. The carry never lands on
+a restored row another issue owns.
 
 A `deliveryIdentity` write is validated against the workspace the card holds at
 the time of the request, so a `PATCH` that carries `deliveryIdentity` and also
