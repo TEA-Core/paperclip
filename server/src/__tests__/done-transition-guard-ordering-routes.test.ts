@@ -282,6 +282,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       externalId: "TEA-Core/paperclip#404", title: "PR #404 TEA-Core/paperclip",
       url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
       reviewState: "none", isPrimary: true, healthStatus: "unknown",
+      authorType: "user", authorUserId: "board-user-1",
       metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
     });
 

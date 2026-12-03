@@ -17891,6 +17891,15 @@ export function issueRoutes(
         ...req.body,
         projectId: req.body.projectId ?? issue.projectId ?? null,
         sourceTrust: await sourceTrustForActorWrite(issue, actor),
+        // SUP-25804 (merged-PR attribution rule 3): record who added this
+        // link. Server-set: the create schema strips client author fields, so
+        // `actor` is the only source. The rule-3 reader in the done guard
+        // counts a linked merged PR only when these columns prove a board
+        // user or a review-stage agent; NULL (system/import/legacy rows)
+        // never counts.
+        authorType: actor.actorType,
+        authorUserId: actor.actorType === "user" ? actor.actorId : null,
+        authorAgentId: actor.actorType === "agent" ? actor.agentId : null,
       };
       const createdByRunId = await resolveWorkProductCreatedByRunId(
         req,

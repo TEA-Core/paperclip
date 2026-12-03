@@ -632,6 +632,7 @@ export { CONNECTION_RECOVERABLE_ERROR_CODES } from "./tool-access.js";
 export type {
   IssueWorkProduct,
   IssueWorkProductType,
+  IssueWorkProductAuthorType,
   IssueWorkProductProvider,
   IssueWorkProductStatus,
   IssueWorkProductReviewState,

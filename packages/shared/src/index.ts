@@ -1071,6 +1071,7 @@ export type {
   IssueExecutionWorkspaceSettings,
   IssueWorkProduct,
   IssueWorkProductType,
+  IssueWorkProductAuthorType,
   IssueWorkProductProvider,
   IssueWorkProductStatus,
   IssueWorkProductReviewState,

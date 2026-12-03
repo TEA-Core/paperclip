@@ -2005,6 +2005,50 @@ describe("agent issue mutation checkout ownership", () => {
     );
   });
 
+  it("stamps the creating board user as the work product link author (SUP-25804)", async () => {
+    const app = await createApp(boardActor());
+
+    await request(app).post(`/api/issues/${issueId}/work-products`).send({
+      type: "pull_request",
+      provider: "github",
+      title: "PR 42",
+      url: "https://github.com/paperclipai/paperclip/pull/42",
+      metadata: { repo: "paperclipai/paperclip", number: 42 },
+    }).expect(201);
+
+    expect(mockWorkProductService.createForIssue).toHaveBeenCalledWith(
+      issueId,
+      companyId,
+      expect.objectContaining({
+        authorType: "user",
+        authorUserId: "board-user",
+        authorAgentId: null,
+      }),
+    );
+  });
+
+  it("stamps the creating agent as the work product link author (SUP-25804)", async () => {
+    const app = await createApp(ownerActor());
+
+    await request(app).post(`/api/issues/${issueId}/work-products`).send({
+      type: "pull_request",
+      provider: "github",
+      title: "PR 42",
+      url: "https://github.com/paperclipai/paperclip/pull/42",
+      metadata: { repo: "paperclipai/paperclip", number: 42 },
+    }).expect(201);
+
+    expect(mockWorkProductService.createForIssue).toHaveBeenCalledWith(
+      issueId,
+      companyId,
+      expect.objectContaining({
+        authorType: "agent",
+        authorUserId: null,
+        authorAgentId: ownerAgentId,
+      }),
+    );
+  });
+
   it("falls back to GitHub commit stats when the authenticated run has no diff event", async () => {
     mockWorkProductService.resolveCommitDiffSummary.mockResolvedValue({
       additions: 11,

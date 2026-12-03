@@ -71,6 +71,11 @@ const issue = {
   executionWorkspaceId: "ew-1",
 };
 
+// SUP-25804 rule 3: a work-product link counts for merged-PR attribution only
+// with board/reviewer provenance, so every fixture that means "this link
+// counts" stamps a board user as its author.
+const BOARD_LINK_AUTHOR = { authorType: "user", authorUserId: "board-user-1", authorAgentId: null };
+
 function mockExecutionWorkspaceRow(row: Partial<Record<string, unknown>> = {}) {
   return {
     id: "ew-1",
@@ -4739,7 +4744,7 @@ describe("evaluateDoneTransitionGuard", () => {
     it("allows when the foreign branch has no attributable commits but a merged PR linked to the issue references it", async () => {
       setupDbMock({
         executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-        issueWorkProducts: [{ provider: "github", status: "merged", externalId: "TEA-Core/paperclip#8", url: null, metadata: null }],
+        issueWorkProducts: [{ provider: "github", status: "merged", externalId: "TEA-Core/paperclip#8", url: null, metadata: null, ...BOARD_LINK_AUTHOR }],
       });
       mockGitProbe("5", "0");
       ghFetchMock.mockImplementation(async (url: string) => {
@@ -5250,7 +5255,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("counts a merged PR naming the card from a shared branch when a PR work product links it by %s", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5281,7 +5286,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("does not count a merged PR naming the card when the card's PR work product names %s", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5293,7 +5298,7 @@ describe("evaluateDoneTransitionGuard", () => {
         it.each(["closed", "failed", "archived"])("does not count a merged PR whose only link is a %s PR work product", async (status) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status, externalId: "TEA-Core/paperclip#7", url: null, metadata: null }],
+            issueWorkProducts: [{ provider: "github", status, externalId: "TEA-Core/paperclip#7", url: null, metadata: null, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5395,7 +5400,7 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("does not count a merged PR whose only link is a PR work product with %s (SUP-25791)", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
@@ -5412,13 +5417,106 @@ describe("evaluateDoneTransitionGuard", () => {
         ])("counts a merged PR linked by a PR work product whose URL is on %s (SUP-25791)", async (_label, link) => {
           setupDbMock({
             executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
-            issueWorkProducts: [{ provider: "github", status: "merged", ...link }],
+            issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...BOARD_LINK_AUTHOR }],
           });
           mockGitProbe("5", "0", " M server/src/x.ts");
           routes([], landHit, defaultBranch, defaultBranch, sharedHead);
           const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
           expect(result.allowed).toBe(true);
           expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
+        });
+
+        // SUP-25804 rule 3: a work-product link counts for merged-PR
+        // attribution only when a board user or a reviewer added it. Rows
+        // with no provenance (pre-column rows, system-recorded deliveries,
+        // imports) never count — the conservative NULL decision, no backfill.
+        describe("link provenance (SUP-25804 rule 3)", () => {
+          const reviewerStageId = "11111111-2222-4333-8444-555555555555";
+          const reviewerAgentId = "99999999-9999-4999-8999-999999999999";
+          const foreignAgentId = "88888888-8888-4888-8888-888888888888";
+          const link = { externalId: "TEA-Core/paperclip#7", url: null, metadata: null };
+          const reviewerIssue = {
+            ...issue,
+            executionPolicy: {
+              mode: "normal",
+              commentRequired: true,
+              stages: [{
+                id: reviewerStageId,
+                type: "review",
+                approvalsNeeded: 1,
+                participants: [{ id: "participant-1", agentId: reviewerAgentId }],
+              }],
+            },
+            executionState: {
+              status: "completed",
+              currentStageId: null,
+              currentStageIndex: null,
+              currentStageType: null,
+              currentParticipant: null,
+              returnAssignee: null,
+              completedStageIds: [reviewerStageId],
+              skippedStageIds: [],
+              lastDecisionId: null,
+              lastDecisionOutcome: null,
+            },
+          };
+
+          it.each([
+            ["no recorded author", { authorType: null, authorUserId: null, authorAgentId: null }],
+            ["a system author", { authorType: "system", authorUserId: null, authorAgentId: null }],
+            ["an agent with no id", { authorType: "agent", authorUserId: null, authorAgentId: null }],
+            ["an agent that is not a reviewer", { authorType: "agent", authorUserId: null, authorAgentId: foreignAgentId }],
+          ])("does not count a merged PR whose only link is a PR work product added by %s", async (_label, author) => {
+            setupDbMock({
+              executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+              issueWorkProducts: [{ provider: "github", status: "merged", ...link, ...author }],
+            });
+            mockGitProbe("5", "0", " M server/src/x.ts");
+            routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+            const result = await evaluateDoneTransitionGuard(mockDb, issue, null);
+            expect(result.allowed).toBe(false);
+            expect(result.reason).toContain("uncommitted work");
+            expect(result.skipReason ?? "").not.toContain("merged_pr_attribution");
+          });
+
+          it("does not count a merged PR whose only link is a PR work product added by an agent seated only in an approval stage", async () => {
+            const approverIssue = {
+              ...reviewerIssue,
+              executionPolicy: {
+                ...reviewerIssue.executionPolicy,
+                stages: [{
+                  id: reviewerStageId,
+                  type: "approval",
+                  approvalsNeeded: 1,
+                  participants: [{ id: "participant-1", agentId: reviewerAgentId }],
+                }],
+              },
+            };
+            setupDbMock({
+              executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+              issueWorkProducts: [{ provider: "github", status: "merged", ...link, authorType: "agent", authorUserId: null, authorAgentId: reviewerAgentId }],
+            });
+            mockGitProbe("5", "0", " M server/src/x.ts");
+            routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+            const result = await evaluateDoneTransitionGuard(mockDb, approverIssue, null);
+            expect(result.allowed).toBe(false);
+            expect(result.reason).toContain("uncommitted work");
+            expect(result.skipReason ?? "").not.toContain("merged_pr_attribution");
+          });
+
+          it("counts a merged PR whose only link is a PR work product added by an agent seated in a review stage", async () => {
+            setupDbMock({
+              executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+              issueWorkProducts: [{ provider: "github", status: "merged", ...link, authorType: "agent", authorUserId: null, authorAgentId: reviewerAgentId }],
+            });
+            mockGitProbe("5", "0", " M server/src/x.ts");
+            routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+            const result = await evaluateDoneTransitionGuard(mockDb, reviewerIssue, null);
+            expect(result.allowed).toBe(true);
+            expect(result.landingVerified).toBe(true);
+            expect(result.reason).toContain("PR TEA-Core/paperclip#7 is linked to SUP-12345");
+            expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
+          });
         });
 
         it("does not count an unmerged PR naming the card from its own branch", async () => {

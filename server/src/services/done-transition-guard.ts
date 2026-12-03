@@ -2396,6 +2396,9 @@ type WorkProductLinkRow = {
   externalId: string | null;
   url: string | null;
   metadata: Record<string, unknown> | null;
+  authorType: string | null;
+  authorUserId: string | null;
+  authorAgentId: string | null;
 };
 
 /**
@@ -2412,7 +2415,7 @@ type WorkProductLinkRow = {
  */
 function cardLinkedPullRequestReader(
   db: Db,
-  issue: { id: string; companyId: string },
+  issue: { id: string; companyId: string; executionPolicy?: unknown },
   mentionLinkedPrs: readonly LinkedPullRequest[],
 ): (forgeHost: string) => Promise<Set<string> | null> {
   const readRows = async (): Promise<WorkProductLinkRow[] | null> => {
@@ -2424,6 +2427,9 @@ function cardLinkedPullRequestReader(
           externalId: issueWorkProducts.externalId,
           url: issueWorkProducts.url,
           metadata: issueWorkProducts.metadata,
+          authorType: issueWorkProducts.authorType,
+          authorUserId: issueWorkProducts.authorUserId,
+          authorAgentId: issueWorkProducts.authorAgentId,
         })
         .from(issueWorkProducts)
         .where(
@@ -2445,6 +2451,7 @@ function cardLinkedPullRequestReader(
     const keys = new Set(mentionLinkedPrs.map((pr) => pullRequestKey(pr.owner, pr.repo, pr.number)));
     for (const row of rows) {
       if (NON_DELIVERING_WORK_PRODUCT_STATUSES.has(row.status)) continue;
+      if (!workProductLinkAddedByBoardOrReviewer(row, issue)) continue;
       if (row.provider.toLowerCase() !== "github") continue;
       if (row.url && workProductUrlHost(row.url) !== host) continue;
       const metadata = row.metadata ?? {};
@@ -2459,6 +2466,48 @@ function cardLinkedPullRequestReader(
     }
     return keys;
   };
+}
+
+/**
+ * SUP-25804 rule 3: the agent ids seated in the card's review-type execution
+ * stages — its reviewers. Reads the policy structurally, so a malformed or
+ * absent policy yields an empty set (no reviewers, so no agent link passes).
+ */
+function reviewStageAgentIds(executionPolicy: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (executionPolicy == null || typeof executionPolicy !== "object") return ids;
+  if (!("stages" in executionPolicy) || !Array.isArray(executionPolicy.stages)) return ids;
+  for (const stage of executionPolicy.stages) {
+    if (stage == null || typeof stage !== "object") continue;
+    if (!("type" in stage) || stage.type !== "review") continue;
+    if (!("participants" in stage) || !Array.isArray(stage.participants)) continue;
+    for (const participant of stage.participants) {
+      if (participant == null || typeof participant !== "object") continue;
+      if (!("agentId" in participant) || typeof participant.agentId !== "string") continue;
+      if (participant.agentId.length > 0) ids.add(participant.agentId.toLowerCase());
+    }
+  }
+  return ids;
+}
+
+/**
+ * SUP-25804 (merged-PR attribution rule 3): a work product's link counts for
+ * attribution only when a board user or a reviewer added it. "user" is any
+ * board-context user actor (the link-adding route stamps every user actor
+ * that way); an "agent" link counts only when that agent is seated in one of
+ * the card's review-type execution stages. Every other row — an agent that is
+ * not a reviewer, a system row, and above all a NULL author (rows written
+ * before the columns existed, system-recorded deliveries, imports) — carries
+ * unproven provenance and never counts. That NULL choice is deliberate: the
+ * reader treats unknown provenance conservatively instead of backfilling.
+ */
+function workProductLinkAddedByBoardOrReviewer(
+  row: Pick<WorkProductLinkRow, "authorType" | "authorUserId" | "authorAgentId">,
+  issue: { executionPolicy?: unknown },
+): boolean {
+  if (row.authorType === "user") return true;
+  if (row.authorType !== "agent" || !row.authorAgentId) return false;
+  return reviewStageAgentIds(issue.executionPolicy).has(row.authorAgentId.toLowerCase());
 }
 
 /** A forge host as WHATWG URL parsing lowercases it, with www.github.com as github.com. */
