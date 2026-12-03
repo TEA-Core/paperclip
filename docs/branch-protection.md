@@ -297,54 +297,47 @@ stall trigger that reads this head is described in
 [Execution policy](guides/execution-policy.md).
 
 A card's delivery branch can also be recorded only on one of its own earlier
-workspace rows (for example by a board `PATCH` of the row's `branchName`). While
-the card is `in_review`, and when neither the realized workspace nor the recorded
-identity supplies a branch, provisioning carries that branch onto the fresh or
-restored branchless row. A re-provisioned reviewer wake then keeps it, and the
-final verdict is not refused with `delivery_identity_unresolved`.
-The carry reads only the newest non-archived row whose source issue is this
-card, in the same company and with the same repository URL, as stored before the
-wake; a row the wake restores counts too. That row is
-authoritative: when it records no branch, nothing is carried, and a refusal on
-it never falls back to an older row. So after a wake outside `in_review` mints a
-branchless row, the branch must be recorded again on the card's current row. The
-carry reads only a source row whose mode is a valid execution-workspace mode
-(`shared_workspace`, `isolated_workspace`, `operator_branch`, `adapter_managed`,
-`cloud_sandbox`) and refuses `project_primary` or unknown modes. It skips a full
-ref name (`refs/...`), a protected branch (`main`, `master`, `release/*`,
-`releases/*`, `hotfix/*`, `fold/*`, `fold-sync/*`, or a base or default ref of
-the row or project), and a name git would refuse. It runs only in a local
-environment, and only when the realized checkout is already on exactly that
-branch: a detached HEAD, another branch, or an unreadable repository refuses.
-The carry records the branch identity on the row only; it never moves a
-checkout.
+workspace rows (for example by a board `PATCH` of the row's `branchName`). A
+reviewer wake that mints a fresh or restored branchless row does not carry that
+branch onto it, so the final-delivery preflight is exactly as strict as before
+and refuses with `delivery_identity_unresolved`. Carrying the branch safely needs
+an exclusive branch-claim invariant that every branch writer honours, and a
+card-owned checkout of the recorded branch. Both are a separate design item.
 
-When only that checkout match refuses, the wake logs a run warning and notes
-`deliveryBranchCarryRefusal` (`recordedBranch`, `checkoutBranch` or `null`,
-`at`) in the saved row's metadata. While the card has no recorded delivery
-identity and its bound row has no branch, a `delivery_identity_unresolved`
-refusal that the missing branch already causes then says, in place of "no
-delivery branch recorded on this card's execution workspace": "the recorded
-delivery branch '<recordedBranch>' was not carried onto this card's
-re-provisioned execution workspace because the project checkout is on
-'<checkoutBranch>'" (or "is detached or unreadable"), "not on that branch;
-record '<recordedBranch>' on the card's current execution workspace row and have
-the project checkout on that branch before any further reviewer wake (otherwise
-the next wake saves another branchless row and refuses again), then submit the
-final verdict again". The note is wording only: it changes no verdict (a card
-with no open linked PR still resolves `no-pr:` or `head_draft:`), never resolves
-an identity and never feeds a later carry. The refused wake's branchless row
-stays authoritative, so after it the branch must be recorded on the current row;
-putting the checkout on the branch helps only if done before that wake. A later
-wake that refuses nothing leaves no note on the row it saves.
+What provisioning does instead, while the card is `in_review` and neither the
+realized workspace nor the recorded identity supplies a branch, is save a note.
+It reads the newest non-archived row whose source issue is this card, in the same
+company and with the same repository URL, as stored before the wake (a row the
+wake restores counts too). There is no note when that row records no branch,
+when the row's mode is not a valid execution-workspace mode (`shared_workspace`,
+`isolated_workspace`, `operator_branch`, `adapter_managed`, `cloud_sandbox`), or
+when its branch is a full ref name (`refs/...`), a name git would refuse, a
+protected branch (`main`, `master`, `release/*`, `releases/*`, `hotfix/*`,
+`fold/*`, `fold-sync/*`, or a base or default ref of the row or project), or a
+branch that another workspace row in the company records (case-insensitive,
+`refs/heads/` prefix removed, any status: a row of another issue or a row with
+no source issue). Otherwise the wake logs a run warning and saves
+`deliveryBranchCarryRefusal` (`recordedBranch`, `checkoutBranch` or `null`, `at`)
+in the new row's metadata. `checkoutBranch` is the branch of the realized local
+checkout, or `null` for a bare repository, a path outside a work tree, a detached
+HEAD or an unreadable repository. A wake that saves no note clears a stale note
+from a row it restores.
 
-The branch is written after the row is saved, in one transaction under a lock
-keyed on the company and the branch, and only when no other workspace row in the
-company records the same branch (case-insensitive, with any `refs/heads/` prefix
-removed, in any status): a row of another issue, or a row with no source issue.
-Two carries of one branch are serialized by that lock. Other writers of a row's
-branch (for example the branch `PATCH`) do not take it. The carry never lands on
-a restored row another issue owns.
+While the card has no recorded delivery identity and its bound row has no
+branch, a `delivery_identity_unresolved` refusal that the missing branch already
+causes then says, in place of "no delivery branch recorded on this card's
+execution workspace": "this card's delivery branch '<recordedBranch>' is
+recorded only on an earlier execution workspace row of this card, and
+re-provisioning does not carry it onto the current row (the project checkout is
+on '<checkoutBranch>')" (or "is detached, bare or unreadable"), "; record
+'<recordedBranch>' on the card's current execution workspace row, then submit
+the final verdict again without a further reviewer wake (a new wake saves
+another branchless row)". Row metadata can be written by others, so the note is
+wording only: it changes no verdict (a card with no open linked PR still
+resolves `no-pr:` or `head_draft:`) and never resolves an identity. It is
+echoed only when `recordedBranch` is a valid git branch name that one of this
+card's own rows in the company records and `checkoutBranch` is `null` or a valid
+git branch name. Any other note keeps the generic wording.
 
 A `deliveryIdentity` write is validated against the workspace the card holds at
 the time of the request, so a `PATCH` that carries `deliveryIdentity` and also
