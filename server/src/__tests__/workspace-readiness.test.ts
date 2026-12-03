@@ -218,6 +218,21 @@ describe("resolveWorkspaceReadiness", () => {
     expect(linkedManifestReadiness).toMatchObject({ state: "failed", failurePhase: "seed_manifest_linked" });
   });
 
+  it("labels a worktree behind a linked directory below an enclosing .paperclip as a link refusal", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "paperclip-workspace-readiness-nested-"));
+    tempDirs.push(root);
+    const target = path.join(root, "disk", "branch", ".paperclip");
+    mkdirSync(target, { recursive: true });
+    writeFileSync(path.join(target, "seed-manifest.json"), verifiedManifest(), "utf8");
+    mkdirSync(path.join(root, "repo", ".paperclip"), { recursive: true });
+    symlinkSync(path.join(root, "disk"), path.join(root, "repo", ".paperclip", "worktrees"));
+    const readiness = await resolveWorkspaceReadiness({
+      db: readyDb(),
+      env: readyGuestEnv(path.join(root, "repo", ".paperclip", "worktrees", "branch", ".paperclip", "config.json")),
+    });
+    expect(readiness).toMatchObject({ state: "failed", failurePhase: "seed_manifest_linked" });
+  });
+
   it("does not claim the handoff is ready without a signing key", async () => {
     const { configPath } = createMarkerDir({ "seed-manifest.json": verifiedManifest() });
     const readiness = await resolveWorkspaceReadiness({
