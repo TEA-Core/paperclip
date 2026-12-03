@@ -504,12 +504,9 @@ async function listenOnPort(port: number) {
 }
 
 async function findFreePort() {
-  const server = await listenOnPort(0);
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : null;
-  await closeNetServer(server);
-  if (!port) throw new Error("Failed to find a free test port");
-  return port;
+  const { basePort, servers } = await reserveContiguousPorts(1);
+  await closeNetServer(servers[0]!);
+  return basePort;
 }
 
 async function reserveContiguousPorts(count: number) {
@@ -11608,8 +11605,11 @@ describeEmbeddedPostgres("workspace runtime service control persistence", () => 
     const fixture = await createRuntimeFixture({ workspaceModes: ["shared_workspace"] });
     const cleanupRuntimeHome = await createRuntimeHome();
     const workspace = fixture.workspaces[0]!;
-    const occupiedPort = await findFreePort();
-    const occupant = await listenOnPort(occupiedPort);
+    // Reserve the occupant port out of the ephemeral range: a stolen probe port
+    // makes the occupant's own listen fail before the start under test runs.
+    const occupantReservation = await reserveContiguousPorts(1);
+    const occupiedPort = occupantReservation.basePort;
+    const occupant = occupantReservation.servers[0]!;
     const config = fixedPortRuntimeConfig(occupiedPort);
 
     try {
@@ -11716,26 +11716,6 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
     process.env.PAPERCLIP_HOME = paperclipHome;
     process.env.PAPERCLIP_INSTANCE_ID = `runtime-desired-reconcile-${randomUUID()}`;
 
-    const reservePorts = async () => {
-      const probes = [net.createServer(), net.createServer()];
-      try {
-        // Keep both sockets open until both allocations finish. Closing the
-        // first probe early lets the kernel return that same port again.
-        for (const probe of probes) await new Promise<void>((resolve, reject) => {
-          probe.once("error", reject);
-          probe.listen(0, "127.0.0.1", resolve);
-        });
-        return probes.map(probe => {
-          const address = probe.address();
-          if (!address || typeof address !== "object") throw new Error("Failed to reserve runtime reconciliation test port");
-          return address.port;
-        });
-      } finally {
-        await Promise.all(probes.filter(probe => probe.listening).map(probe => new Promise<void>((resolve, reject) => {
-          probe.close(error => error ? reject(error) : resolve());
-        })));
-      }
-    };
     const isLoopbackPortFree = async (port: number) => {
       const probe = net.createServer();
       return await new Promise<boolean>((resolve) => {
@@ -11755,8 +11735,10 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
       }
       throw new Error(`Port ${port} did not become free in time`);
     };
-    const [stoppedPort, livePort] = await reservePorts();
-    expect(stoppedPort).not.toBe(livePort);
+    const reservation = await reserveContiguousPorts(2);
+    await Promise.all(reservation.servers.map((server) => closeNetServer(server)));
+    const stoppedPort = reservation.basePort;
+    const livePort = stoppedPort + 1;
     const companyId = randomUUID();
     const projectId = randomUUID();
     const projectWorkspaceId = randomUUID();
@@ -11908,25 +11890,6 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
     process.env.PAPERCLIP_HOME = paperclipHome;
     process.env.PAPERCLIP_INSTANCE_ID = `runtime-https-backfill-${randomUUID()}`;
 
-    const reservePort = async () => {
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const probe = net.createServer();
-        // macOS can allocate an entire ephemeral range above 55535. Pick a
-        // bounded candidate so the test's HMR companion remains a valid port.
-        await new Promise<void>((resolve) => {
-          probe.once("error", () => resolve());
-          probe.listen(20_000 + Math.floor(Math.random() * 20_000), "127.0.0.1", resolve);
-        });
-        if (!probe.listening) continue;
-        const address = probe.address();
-        const port = typeof address === "object" && address ? address.port : null;
-        await new Promise<void>((resolve, reject) => {
-          probe.close((error) => error ? reject(error) : resolve());
-        });
-        if (port && port <= 55_535 && (port < 42_000 || port > 42_999)) return port;
-      }
-      throw new Error("Failed to reserve an HTTPS backfill test port outside the broker range");
-    };
     const isLoopbackPortFree = async (port: number) => {
       const probe = net.createServer();
       return await new Promise<boolean>((resolve) => {
@@ -11939,13 +11902,13 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
 
     // Stands in for the persisted template's hard-coded 45439: a pinned port
     // outside the broker's dedicated allowlist, so the backfill has to relocate.
-    const legacyPort = await reservePort();
+    const legacyPort = await findFreePort();
     const companyId = randomUUID();
     const projectId = randomUUID();
     const projectWorkspaceId = randomUUID();
-    // Binds the app port and its HMR companion, both loopback-only.
+    // Binds the app port, plus the HMR companion on a broker-range port, both loopback-only.
     const command =
-      "node -e \"const http=require('node:http');const p=Number(process.env.PORT);for(const q of [p,p+10000])http.createServer((req,res)=>{if(req.url==='/api/health'){res.setHeader('content-type','application/json');res.end(JSON.stringify({status:'ok'}));return;}res.end('ok')}).listen(q,'127.0.0.1');setInterval(()=>{},1000)\"";
+      "node -e \"const http=require('node:http');const p=Number(process.env.PORT);for(const q of p<42000?[p]:[p,p+10000])http.createServer((req,res)=>{if(req.url==='/api/health'){res.setHeader('content-type','application/json');res.end(JSON.stringify({status:'ok'}));return;}res.end('ok')}).listen(q,'127.0.0.1');setInterval(()=>{},1000)\"";
     const workspaceRuntime = {
       services: [
         {
@@ -12251,32 +12214,7 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
     process.env.PAPERCLIP_HOME = paperclipHome;
     process.env.PAPERCLIP_INSTANCE_ID = `runtime-pnpm-reconcile-${randomUUID()}`;
 
-    // Reserve a port outside the runtime exposure app-port range (42000-42999).
-    // The reconciler stores this port on the row. A port inside that range makes
-    // the reconciler treat the row as an exposure reservation and report drift,
-    // so the live service never reaches the adoption path this test verifies.
-    const reservePort = async () => {
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const probe = net.createServer();
-        // macOS can allocate an entire ephemeral range above 55535. Pick a
-        // bounded candidate so the test's HMR companion remains a valid port.
-        await new Promise<void>((resolve) => {
-          probe.once("error", () => resolve());
-          probe.listen(20_000 + Math.floor(Math.random() * 20_000), "127.0.0.1", resolve);
-        });
-        if (!probe.listening) continue;
-        const address = probe.address();
-        const candidate = typeof address === "object" && address ? address.port : null;
-        await new Promise<void>((resolve, reject) => {
-          probe.close((error) => error ? reject(error) : resolve());
-        });
-        if (candidate && candidate <= 55_535 && (candidate < 42_000 || candidate > 42_999)) {
-          return candidate;
-        }
-      }
-      throw new Error("Failed to reserve pnpm reconciliation test port outside the broker range");
-    };
-    const port = await reservePort();
+    const port = await findFreePort();
 
     const companyId = randomUUID();
     const projectId = randomUUID();
@@ -12470,17 +12408,7 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
     process.env.PAPERCLIP_HOME = paperclipHome;
     process.env.PAPERCLIP_INSTANCE_ID = `runtime-unhealthy-adopt-${randomUUID()}`;
 
-    const portProbe = net.createServer();
-    await new Promise<void>((resolve) => portProbe.listen(0, "127.0.0.1", resolve));
-    const address = portProbe.address();
-    const stalePort = typeof address === "object" && address ? address.port : null;
-    await new Promise<void>((resolve, reject) => {
-      portProbe.close((err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-    expect(stalePort).toBeTypeOf("number");
+    const stalePort = await findFreePort();
 
     const companyId = randomUUID();
     const agentId = randomUUID();
