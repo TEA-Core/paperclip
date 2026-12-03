@@ -2407,7 +2407,7 @@ type WorkProductLinkRow = {
  */
 function cardLinkedPullRequestReader(
   db: Db,
-  issue: { id: string; companyId: string; executionPolicy?: unknown },
+  issue: { id: string; companyId: string } & CardReviewSeats,
 ): (forgeHost: string) => Promise<Set<string> | null> {
   const readLinks = async (): Promise<{ rows: WorkProductLinkRow[]; mentionKeys: string[] } | null> => {
     try {
@@ -2453,7 +2453,7 @@ function cardLinkedPullRequestReader(
 
 async function readBoardOrReviewerMentionKeys(
   db: Db,
-  issue: { id: string; companyId: string; executionPolicy?: unknown },
+  issue: { id: string; companyId: string } & CardReviewSeats,
 ): Promise<string[]> {
   const mentions = await db
     .select({
@@ -2506,7 +2506,7 @@ async function readBoardOrReviewerMentionKeys(
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.id, runIds)));
   const runAgentIds = new Map(runs.map((run) => [run.id, run.agentId]));
-  const reviewers = reviewStageAgentIds(issue.executionPolicy);
+  const reviewers = reviewStageAgentIds(issue);
   const allowedWrite = (userId: string | null, agentId: string | null, runId: string | null): boolean => {
     if (!runId) return writtenByBoardOrReviewer(userId, agentId, reviewers);
     const runAgentId = runAgentIds.get(runId);
@@ -2542,12 +2542,21 @@ function writtenByBoardOrReviewer(
   return agentId ? reviewers.has(agentId.toLowerCase()) : Boolean(userId);
 }
 
+type CardReviewSeats = {
+  executionPolicy?: unknown;
+  executionState?: unknown;
+  assigneeAgentId?: string | null;
+};
+
 /**
  * SUP-25804 rule 3: the agent ids seated in the card's review-type execution
- * stages — its reviewers. Reads the policy structurally, so a malformed or
- * absent policy yields an empty set (no reviewers, so no agent link passes).
+ * stages, minus its implementer (the return assignee, the delivery author, and
+ * an assignee not actively seated as the pending participant) — its reviewers.
+ * Reads the policy structurally, so a malformed or absent policy yields an
+ * empty set (no reviewers, so no agent link passes).
  */
-function reviewStageAgentIds(executionPolicy: unknown): Set<string> {
+function reviewStageAgentIds(issue: CardReviewSeats): Set<string> {
+  const { executionPolicy } = issue;
   const ids = new Set<string>();
   if (executionPolicy == null || typeof executionPolicy !== "object") return ids;
   if (!("stages" in executionPolicy) || !Array.isArray(executionPolicy.stages)) return ids;
@@ -2561,6 +2570,12 @@ function reviewStageAgentIds(executionPolicy: unknown): Set<string> {
       if (participant.agentId.length > 0) ids.add(participant.agentId.toLowerCase());
     }
   }
+  const state = parseIssueExecutionState(issue.executionState);
+  const seated = state?.status === "pending" ? state.currentParticipant?.agentId : null;
+  const assignee = issue.assigneeAgentId === seated ? null : issue.assigneeAgentId;
+  for (const implementer of [state?.returnAssignee?.agentId, state?.deliveryAuthor?.agentId, assignee]) {
+    if (implementer) ids.delete(implementer.toLowerCase());
+  }
   return ids;
 }
 
@@ -2568,8 +2583,8 @@ function reviewStageAgentIds(executionPolicy: unknown): Set<string> {
  * SUP-25804 (merged-PR attribution rule 3): a work product's link counts for
  * attribution only when a board user or a reviewer added it. "user" is a
  * board-context user actor with no run attribution (a run's write is stamped
- * as that run's agent); an "agent" link counts only when that agent is seated
- * in one of the card's review-type execution stages. Every other row — an agent that is
+ * as that run's agent); an "agent" link counts only when that agent is one of
+ * the card's reviewers (see `reviewStageAgentIds`). Every other row — an agent that is
  * not a reviewer, and above all a NULL author (rows written before the columns
  * existed, system-recorded deliveries, imports) — carries unproven provenance
  * and never counts. That NULL choice is deliberate: the reader treats unknown
@@ -2577,11 +2592,11 @@ function reviewStageAgentIds(executionPolicy: unknown): Set<string> {
  */
 function workProductLinkAddedByBoardOrReviewer(
   row: Pick<WorkProductLinkRow, "authorType" | "authorUserId" | "authorAgentId">,
-  issue: { executionPolicy?: unknown },
+  issue: CardReviewSeats,
 ): boolean {
   if (row.authorType === "user") return true;
   if (row.authorType !== "agent") return false;
-  return writtenByBoardOrReviewer(null, row.authorAgentId, reviewStageAgentIds(issue.executionPolicy));
+  return writtenByBoardOrReviewer(null, row.authorAgentId, reviewStageAgentIds(issue));
 }
 
 async function proveLandingDelegated(
@@ -7436,6 +7451,7 @@ async function evaluateDoneTransitionGuardCore(
     executionWorkspaceId: string | null;
     parentId?: string | null;
     createdByAgentId?: string | null;
+    assigneeAgentId?: string | null;
     executionPolicy?: unknown;
     executionState?: unknown;
     deliveryRequirement?: IssueDeliveryRequirement | null;

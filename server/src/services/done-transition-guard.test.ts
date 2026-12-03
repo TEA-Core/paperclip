@@ -5482,6 +5482,95 @@ describe("evaluateDoneTransitionGuard", () => {
           });
         });
 
+        describe("implementer in the review pool (SUP-25804 rule 3)", () => {
+          const implementerId = "88888888-8888-4888-8888-888888888888";
+          const reviewerId = "99999999-9999-4999-8999-999999999999";
+          const otherAgentId = "77777777-7777-4777-8777-777777777777";
+          const stageId = "11111111-2222-4333-8444-555555555555";
+          const executionPolicy = {
+            stages: [{ id: stageId, type: "review", participants: [{ agentId: implementerId }, { agentId: reviewerId }] }],
+          };
+          const agentPrincipal = (agentId: string) => ({ type: "agent", agentId, userId: null });
+          const reviewing = (returnAssignee: string, deliveryAuthor: string | null = null) => ({
+            assigneeAgentId: reviewerId,
+            executionState: {
+              status: "pending",
+              currentStageId: stageId,
+              currentStageIndex: 0,
+              currentStageType: "review",
+              currentParticipant: agentPrincipal(reviewerId),
+              returnAssignee: agentPrincipal(returnAssignee),
+              deliveryAuthor: deliveryAuthor ? agentPrincipal(deliveryAuthor) : null,
+              completedStageIds: [],
+              lastDecisionId: null,
+              lastDecisionOutcome: null,
+            },
+          });
+          const cards = [
+            ["the return assignee", reviewing(implementerId)],
+            ["the delivery author behind another return assignee", reviewing(otherAgentId, implementerId)],
+            ["the assignee of a completed ladder with no return assignee", {
+              assigneeAgentId: implementerId,
+              executionState: {
+                ...reviewing(implementerId).executionState,
+                status: "completed",
+                currentStageId: null,
+                currentStageIndex: null,
+                currentStageType: null,
+                currentParticipant: null,
+                returnAssignee: null,
+                completedStageIds: [stageId],
+              },
+            }],
+          ] as const;
+          const linkedBy = {
+            "work product": (userId: string | null, agentId: string | null) => ({
+              issueWorkProducts: [{
+                provider: "github", status: "merged", externalId: "TEA-Core/paperclip#7", url: null, metadata: null,
+                authorType: agentId ? "agent" : "user", authorUserId: userId, authorAgentId: agentId,
+              }],
+            }),
+            comment: (userId: string | null, agentId: string | null) => ({
+              prMentions: [{ externalId: "TEA-Core/paperclip#pull/7", sourceKind: "comment", sourceRecordId: "source-1" }],
+              mentionSourceComments: [{ id: "source-1", authorUserId: userId, authorAgentId: agentId, derivedAuthorAgentId: null }],
+            }),
+          };
+
+          async function closeCard(card: (typeof cards)[number][1], seed: Parameters<typeof setupDbMock>[0]) {
+            setupDbMock({
+              executionWorkspaces: [mockExecutionWorkspaceRow({ branchName: foreignBranch })],
+              issueExecutionDecisions: [{ stageId, outcome: "approved", actorAgentId: reviewerId, createdAt: new Date() }],
+              ...seed,
+            });
+            mockGitProbe("5", "0", " M server/src/x.ts");
+            routes([], landHit, defaultBranch, defaultBranch, sharedHead);
+            mockResolveLinkedPullRequestsWithState.mockResolvedValue([{
+              id: "pr-7", owner: "TEA-Core", repo: "paperclip", number: 7, nodeId: null,
+              headRefName: "fm/shared-carrier", displayName: "TEA-Core/paperclip#7", cachedState: "closed",
+              lastErrorCode: null, draft: false, merged: true, baseRefName: defaultBranch,
+            }]);
+            return evaluateDoneTransitionGuard(mockDb, { ...issue, executionPolicy, ...card }, null);
+          }
+
+          describe.each(["work product", "comment"] as const)("linking by %s", (kind) => {
+            it.each(cards)("does not count the link of %s", async (_label, card) => {
+              const result = await closeCard(card, linkedBy[kind](null, implementerId));
+              expect(result.allowed).toBe(false);
+              expect(result.reason).toContain("uncommitted work");
+              expect(result.skipReason ?? "").not.toContain("merged_pr_attribution");
+            });
+
+            it.each([
+              ["the seated reviewer", null, reviewerId],
+              ["a board user", "board-user-1", null],
+            ])("counts the link of %s", async (_label, userId, agentId) => {
+              const result = await closeCard(reviewing(implementerId), linkedBy[kind](userId, agentId));
+              expect(result.allowed).toBe(true);
+              expect(result.skipReason).toContain("merged_pr_attribution:linked:TEA-Core/paperclip#7");
+            });
+          });
+        });
+
         // SUP-25804 rule 3: a work-product link counts for merged-PR
         // attribution only when a board user or a reviewer added it. Rows
         // with no provenance (pre-column rows, system-recorded deliveries,
