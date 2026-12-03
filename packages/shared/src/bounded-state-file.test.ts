@@ -577,8 +577,21 @@ describe("retireStateFileIf", () => {
       judged.push(contents.toString("utf8"));
       return true;
     }, { trustedRoot: root })).toBe(true);
-    expect(judged).toEqual(["unstarted"]);
+    expect(judged).toEqual(["unstarted", "unstarted"]);
     expect(fs.readdirSync(root)).toEqual([]);
+  });
+
+  it("never moves a file that does not qualify", () => {
+    const root = makeRoot();
+    const filePath = path.join(root, "seed-manifest.json");
+    fs.writeFileSync(filePath, "failed");
+    const listings: string[][] = [];
+
+    expect(retireStateFileIf(filePath, () => {
+      listings.push(fs.readdirSync(root));
+      return false;
+    }, { trustedRoot: root })).toBe(false);
+    expect(listings).toEqual([["seed-manifest.json"]]);
   });
 
   it("keeps a file that does not qualify under its name, inode and mode", () => {
@@ -604,25 +617,74 @@ describe("retireStateFileIf", () => {
     const filePath = path.join(root, "seed-manifest.json");
     fs.writeFileSync(filePath, "unstarted");
 
+    let judgements = 0;
     expect(retireStateFileIf(filePath, (contents) => {
-      landWriter(filePath, "failed");
+      if (++judgements === 2) landWriter(filePath, "failed");
       return contents.toString("utf8") === "unstarted";
     }, { trustedRoot: root })).toBe(true);
     expect(fs.readFileSync(filePath, "utf8")).toBe("failed");
     expect(fs.readdirSync(root)).toEqual(["seed-manifest.json"]);
   });
 
-  it("keeps a newer file recorded while a file that does not qualify is judged", () => {
+  /** Records "running" after the first judgement, so the moved file no longer qualifies. */
+  function replaceBeforeMove(filePath: string, whileMoved: () => void = () => {}) {
+    let judgements = 0;
+    return (contents: Buffer) => {
+      if (++judgements === 1) landWriter(filePath, "running");
+      else whileMoved();
+      return contents.toString("utf8") === "unstarted";
+    };
+  }
+
+  it("keeps a newer file recorded while a moved file that does not qualify is judged", () => {
     const root = makeRoot();
     const filePath = path.join(root, "seed-manifest.json");
-    fs.writeFileSync(filePath, "running");
+    fs.writeFileSync(filePath, "unstarted");
 
-    expect(retireStateFileIf(filePath, () => {
-      landWriter(filePath, "failed");
-      return false;
-    }, { trustedRoot: root })).toBe(false);
+    expect(retireStateFileIf(filePath, replaceBeforeMove(filePath, () => landWriter(filePath, "failed")), {
+      trustedRoot: root,
+    })).toBe(false);
     expect(fs.readFileSync(filePath, "utf8")).toBe("failed");
     expect(fs.readdirSync(root)).toEqual(["seed-manifest.json"]);
+  });
+
+  it("puts a moved file back by rename when it cannot be hard-linked", () => {
+    const root = makeRoot();
+    const filePath = path.join(root, "seed-manifest.json");
+    fs.writeFileSync(filePath, "unstarted");
+    vi.spyOn(fs, "linkSync").mockImplementation(() => {
+      throw Object.assign(new Error("link refused"), { code: "EPERM" });
+    });
+
+    expect(retireStateFileIf(filePath, replaceBeforeMove(filePath), { trustedRoot: root })).toBe(false);
+    expect(fs.readFileSync(filePath, "utf8")).toBe("running");
+    expect(fs.readdirSync(root)).toEqual(["seed-manifest.json"]);
+  });
+
+  it("names where a moved file was left when it cannot be put back", () => {
+    const root = makeRoot();
+    const filePath = path.join(root, "seed-manifest.json");
+    fs.writeFileSync(filePath, "unstarted");
+    const refuse = () => {
+      throw Object.assign(new Error("refused"), { code: "EPERM" });
+    };
+    vi.spyOn(fs, "linkSync").mockImplementation(refuse);
+    const rename = fs.renameSync;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(from).endsWith(".retiring")) refuse();
+      rename(from, to);
+    });
+
+    let message = "";
+    try {
+      retireStateFileIf(filePath, replaceBeforeMove(filePath), { trustedRoot: root });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    const [leftName] = fs.readdirSync(root);
+    expect(leftName).toMatch(/\.retiring$/);
+    expect(message).toContain(path.join(root, leftName!));
+    expect(fs.readFileSync(path.join(root, leftName!), "utf8")).toBe("running");
   });
 
   it("leaves a missing file, a symlink and a directory alone", () => {

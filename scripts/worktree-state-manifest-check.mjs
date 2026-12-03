@@ -10,8 +10,7 @@
 //               initialization manifest for the instance named in the state
 //               `.env`, for a revision of this checkout's migration lineage,
 //               and bound under the state `initialization.key`
-//   unstarted   v2 seed manifest on which no seed attempt ever started
-//   incomplete  any other v2 seed manifest (running, failed, partial)
+//   incomplete  any other v2 seed manifest (pending, running, failed, partial)
 // Exits 3 after printing an actionable reason on stderr when the manifest is
 // refused: legacy-unsafe v2 `minimal-no-secrets`, a v3 initialization
 // manifest that is not verified for this instance and schema, malformed,
@@ -43,7 +42,6 @@ const { parseWorktreeEnvInstanceId, resolveWorktreeSchemaLineage } = await impor
 );
 const {
   classifyWorktreeStateManifest,
-  isUnstartedWorktreeSeedManifest,
   isVerifiedWorktreeSeedManifest,
   WORKTREE_INITIALIZATION_KEY_FILE,
 } = await import(new URL("worktree-initialization-manifest.ts", sharedSource).href);
@@ -92,8 +90,7 @@ if (classification.kind === "initialization") {
   process.exit(0);
 }
 if (classification.kind === "legacy-seed") {
-  const pendingToken = isUnstartedWorktreeSeedManifest(classification.manifest) ? "unstarted" : "incomplete";
-  process.stdout.write(isVerifiedWorktreeSeedManifest(classification.manifest) ? "verified" : pendingToken);
+  process.stdout.write(isVerifiedWorktreeSeedManifest(classification.manifest) ? "verified" : "incomplete");
   process.exit(0);
 }
 process.stderr.write(`Refusing worktree state manifest ${manifestPath}: ${classification.message}\n`);

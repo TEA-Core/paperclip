@@ -596,14 +596,15 @@ export function writeStateFileAtomic(
 
 /**
  * Remove a state file only when its contents satisfy `shouldRetire`, with the
- * removal bound to that decision. The file is first renamed to a private
- * tombstone name inside the walked state directory; the tombstone is then read
- * with the checks of {@link readBoundedStateFile} and judged, and only that
- * judged file is unlinked. A file that does not qualify or cannot be read is
- * linked back under its name. A writer that lands at the name while the file is
- * judged is therefore never removed: its file stays, and it supersedes a judged
- * file that does not qualify, as its atomic rename would have. Concurrent
- * readers can find the file absent while it is judged.
+ * removal bound to that decision. The file is first read in place with the
+ * checks of {@link readBoundedStateFile} and judged; one that does not qualify
+ * or cannot be read is never moved. A qualifying file is renamed to a private
+ * tombstone name inside the walked state directory, read and judged again, and
+ * only that judged file is unlinked. If the moved file no longer qualifies or
+ * cannot be read, it is put back under its name. A writer that lands at the name
+ * while the moved file is judged is therefore never removed: its file stays, and
+ * it supersedes the moved file, as its atomic rename would have. Concurrent
+ * readers can find a qualifying file absent while it is judged again.
  *
  * Returns whether a file was retired; a missing or non-regular entry is left
  * alone and not retired. Every failure is a {@link BoundedStateFileError} that
@@ -635,6 +636,12 @@ export function retireStateFileIf(
     }
     if (!stat.isFile()) return false;
 
+    const qualifies = (entryName: string) => {
+      const contents = readDirectoryEntry(directory, entryName, filePath, flags, STATE_FILE_MAX_BYTES, undefined);
+      return contents !== null && shouldRetire(contents);
+    };
+    if (!qualifies(name)) return false;
+
     try {
       fs.renameSync(entryPath, tombstonePath);
     } catch (error) {
@@ -644,8 +651,7 @@ export function retireStateFileIf(
 
     let retire = false;
     try {
-      const contents = readDirectoryEntry(directory, tombstoneName, filePath, flags, STATE_FILE_MAX_BYTES, undefined);
-      retire = contents !== null && shouldRetire(contents);
+      retire = qualifies(tombstoneName);
     } finally {
       if (!retire) restoreTombstone(entryPath, tombstonePath, filePath);
     }
@@ -668,20 +674,35 @@ export function retireStateFileIf(
  * the name meanwhile is newer and is kept.
  */
 function restoreTombstone(entryPath: string, tombstonePath: string, filePath: string): void {
+  const leftAt = path.join(path.dirname(filePath), path.basename(tombstonePath));
   try {
     fs.linkSync(tombstonePath, entryPath);
   } catch (error) {
     const code = errorCode(error);
     if (code === "ENOENT") return;
     if (code !== "EEXIST") {
-      throw fsFailure(filePath, "it could not be restored after it was judged", error, WRITE_PERMISSION_RECOVERY);
+      // Not every filesystem or file owner allows a hard link, so a free name
+      // takes the file back by rename.
+      try {
+        if (fs.lstatSync(entryPath, { throwIfNoEntry: false }) === undefined) {
+          fs.renameSync(tombstonePath, entryPath);
+          return;
+        }
+      } catch (renameError) {
+        throw fsFailure(
+          filePath,
+          `it could not be restored after it was judged and was left at ${leftAt}`,
+          renameError,
+          WRITE_PERMISSION_RECOVERY,
+        );
+      }
     }
   }
   try {
     fs.unlinkSync(tombstonePath);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") {
-      throw fsFailure(filePath, "its judged copy could not be removed", error, WRITE_PERMISSION_RECOVERY);
+      throw fsFailure(filePath, `its judged copy could not be removed from ${leftAt}`, error, WRITE_PERMISSION_RECOVERY);
     }
   }
 }
