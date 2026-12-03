@@ -1191,8 +1191,8 @@ function mergedPrAttributionNote(
  * The first merged PR in the repo that references the issue identifier in any
  * normalized id form (SUP-25717), merged into the repository's live default
  * branch, and is attributable to the card (SUP-25777): its head branch names the
- * card (the branch-name matcher) or it is explicitly linked to the card (a PR
- * work product or a PR mention link). It stops at the first such PR, so a card
+ * card (the branch-name matcher) or it is explicitly linked to the card (see
+ * `cardLinkedPullRequestReader`). It stops at the first such PR, so a card
  * named in many PRs costs one detail fetch, not one per PR. Count 0 means none.
  *
  * This is the carrier-delivery discriminator: work is routinely landed on a shared

@@ -17991,7 +17991,7 @@ export function issueRoutes(
             // link. Server-set: the create schema strips client author fields, and
             // `linkAuthor` comes from the actor and any attributed run. The
             // rule-3 reader in the done guard counts a linked merged PR only
-            // when these columns prove a board user or a review-stage agent;
+            // when these columns prove a board user or one of the card's reviewers;
             // NULL (system/import/legacy rows) never counts.
             { ...createInput, ...linkAuthor },
           );

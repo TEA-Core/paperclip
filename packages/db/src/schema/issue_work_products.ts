@@ -44,7 +44,8 @@ export const issueWorkProducts = pgTable(
     // system-recorded deliveries) carry no author, and the done-guard's rule-3
     // reader treats that unknown provenance conservatively — it does not count
     // as board/reviewer provenance. "user" is a board user write with no run;
-    // "agent" rows count only when the agent is a review-stage participant.
+    // "agent" rows count only when the agent is one of the card's reviewers
+    // (a review-stage participant other than its implementer).
     authorType: text("author_type").$type<IssueWorkProductAuthorType>(),
     authorUserId: text("author_user_id"),
     authorAgentId: uuid("author_agent_id").references(() => agents.id),
