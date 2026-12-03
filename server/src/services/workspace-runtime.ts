@@ -9882,19 +9882,17 @@ export function resolveRuntimeProvisionCommand(input: {
   // The provisioner reads this same manifest and fails fast on a refused one
   // with the reason, without a reseed, so a skip marker never hides a refusal.
   if (manifest.kind === "refused") return BUILTIN_WORKSPACE_SEED_COMMAND;
-  // An incomplete manifest needs seeding in either layout. The skip marker
-  // below is seed evidence only where no manifest exists (as in
-  // readWorkspaceSeedOperationEvidence), so it never skips past one.
-  if (manifest.kind === "incomplete") return BUILTIN_WORKSPACE_SEED_COMMAND;
 
   // SUP-15609: a recorded no-source skip has no database to seed; the marker is
   // the completion evidence of its state directory.
-  if (existsSync(path.join(stateDir, NO_SOURCE_SEED_SKIP_MARKER))) return "";
-  if (!scoped) return BUILTIN_WORKSPACE_SEED_COMMAND;
+  const skipRecorded = existsSync(path.join(stateDir, NO_SOURCE_SEED_SKIP_MARKER));
+  if (!scoped) return skipRecorded ? "" : BUILTIN_WORKSPACE_SEED_COMMAND;
 
   // Scoped state is marker-based (a scoped dir provisioned before the manifest
-  // landed has markers only): it needs seeding while seed-pending has no
-  // sibling seed-complete.
+  // landed has markers only): it needs seeding for an incomplete manifest, or
+  // while seed-pending has no sibling seed-complete.
+  if (manifest.kind === "incomplete") return BUILTIN_WORKSPACE_SEED_COMMAND;
+  if (skipRecorded) return "";
   return existsSync(path.join(stateDir, "seed-pending")) && !existsSync(path.join(stateDir, "seed-complete"))
     ? BUILTIN_WORKSPACE_SEED_COMMAND
     : "";

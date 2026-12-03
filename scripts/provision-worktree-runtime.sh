@@ -60,10 +60,8 @@ fi
 
 # SUP-15609: an intentional no-source skip is recorded as durable evidence that
 # the worktree has nothing to seed. Re-dispatches must fast-exit on it instead of
-# re-deriving the (still missing) source. The marker counts only when no
-# manifest exists, as in the control plane's seed evidence: an incomplete
-# manifest never fast-exits on it.
-if [[ "$seed_manifest_state" == "absent" && -e "$seed_skip_marker_path" ]]; then
+# re-deriving the (still missing) source.
+if [[ -e "$seed_skip_marker_path" ]]; then
   echo "Worktree recorded a no-source seed skip; nothing to seed." >&2
   exit 0
 fi
@@ -97,15 +95,8 @@ if [[ -L "$base_cwd/.paperclip" && ! -d "$base_cwd/.paperclip" ]]; then
 fi
 # The marker is written through the shared atomic state-file writer, which
 # refuses a linked state directory and replaces a linked marker without writing
-# through it. It is recorded only when no manifest exists: an existing manifest
-# (pending, running, failed, or partial) is evidence and is never deleted, moved,
-# or covered by a skip marker. A marker is seed evidence only where no manifest
-# exists, so one that lands beside a concurrently written manifest is ignored.
+# through it.
 write_seed_skip_marker() {
-  if [[ "$seed_manifest_state" != "absent" ]]; then
-    echo "An $seed_manifest_state seed manifest exists at $seed_manifest_path; it is kept as evidence and no seed skip is recorded." >&2
-    return 0
-  fi
   node "$(dirname "$manifest_check_script")/worktree-seed-skip-marker-write.mjs" \
     "$seed_skip_marker_path" "$2" "$1"
 }

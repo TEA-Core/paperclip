@@ -1653,7 +1653,7 @@ describe("worktree helpers", () => {
     }
   });
 
-  it("keeps the pending manifest of a --no-seed init and records no skip when runtime provisioning finds no seed source", async () => {
+  it("keeps the pending manifest of a --no-seed init and records the skip when runtime provisioning finds no seed source", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-worktree-env-only-"));
     const originalCwd = process.cwd();
     const runtimeScript = fileURLToPath(new URL("../../../scripts/provision-worktree-runtime.sh", import.meta.url));
@@ -1684,8 +1684,8 @@ describe("worktree helpers", () => {
       });
 
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stderr).toContain("it is kept as evidence and no seed skip is recorded");
-      expect(fs.existsSync(path.join(repoRoot, ".paperclip/seed-skip-no-source"))).toBe(false);
+      expect(JSON.parse(fs.readFileSync(path.join(repoRoot, ".paperclip/seed-skip-no-source"), "utf8")).reason)
+        .toBe("no-on-disk-seed-source");
       expect(fs.readFileSync(manifestPath).equals(manifestBytes)).toBe(true);
     } finally {
       process.chdir(originalCwd);
@@ -1693,7 +1693,7 @@ describe("worktree helpers", () => {
     }
   });
 
-  it("keeps a pending manifest and records no skip when ensure-seeded finds the target is its own source", async () => {
+  it("keeps a pending manifest and records the skip when ensure-seeded finds the target is its own source", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-worktree-self-source-"));
     const originalCwd = process.cwd();
     try {
@@ -1710,7 +1710,8 @@ describe("worktree helpers", () => {
         .resolves.toEqual({ seeded: false, reason: "no_source" });
 
       expect(seedDatabase).not.toHaveBeenCalled();
-      expect(fs.existsSync(path.join(repoRoot, ".paperclip/seed-skip-no-source"))).toBe(false);
+      expect(JSON.parse(fs.readFileSync(path.join(repoRoot, ".paperclip/seed-skip-no-source"), "utf8")).reason)
+        .toBe("source-config-is-target-config");
       expect(fs.readFileSync(manifestPath).equals(manifestBytes)).toBe(true);
     } finally {
       process.chdir(originalCwd);

@@ -15155,9 +15155,9 @@ describe("pruneExpiredRescueRefs (SUP-15576)", () => {
 });
 
 // Kept at the end of the file so the typecheck baseline line numbers above stay put.
-describe("resolveRuntimeProvisionCommand with an incomplete manifest and a skip marker", () => {
-  it("runs the seed command, as the seed evidence rejects the same manifest", async () => {
-    const { baseCwd, cwd, workspace } = await createSeedWorktree("paperclip-runtime-provision-incomplete-skip-");
+describe("resolveRuntimeProvisionCommand with a pending manifest and a skip marker", () => {
+  it("skips the seed command for the non-scoped state directory", async () => {
+    const { baseCwd, cwd, workspace } = await createSeedWorktree("paperclip-runtime-provision-pending-skip-");
     try {
       await fs.writeFile(path.join(cwd, ".paperclip", "seed-skip-no-source"), "{}\n");
       await fs.writeFile(
@@ -15165,8 +15165,7 @@ describe("resolveRuntimeProvisionCommand with an incomplete manifest and a skip 
         completeSeedManifest({ state: "pending", phase: "pending" }),
       );
 
-      expect(readWorkspaceSeedOperationEvidence(cwd).verified).toBe(false);
-      expect(resolveRuntimeProvisionCommand({ config: {}, workspace })).toBe(BUILTIN_SEED_COMMAND);
+      expect(resolveRuntimeProvisionCommand({ config: {}, workspace })).toBe("");
     } finally {
       await fs.rm(baseCwd, { recursive: true, force: true });
     }
