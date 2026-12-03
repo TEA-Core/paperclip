@@ -408,6 +408,34 @@ describe("writeStateFileAtomic", () => {
     expect(fs.readdirSync(directoryTarget)).toEqual(["keep"]);
   });
 
+  it("refuses a target that is a symlink, a dangling symlink or a hard link and leaves the outside file intact", () => {
+    const root = makeRoot();
+    const state = path.join(root, "state");
+    fs.mkdirSync(state);
+    const victim = path.join(root, "victim");
+    const victimContents = randomBytes(16).toString("hex");
+    fs.writeFileSync(victim, victimContents);
+    const target = path.join(state, "seed-skip-no-source");
+
+    fs.symlinkSync(victim, target);
+    expect(refusalCode(() => writeStateFileAtomic(target, "{}", { trustedRoot: state }))).toBe("symlink");
+    expect(fs.readlinkSync(target)).toBe(victim);
+    fs.unlinkSync(target);
+
+    const dangling = path.join(root, "dangling");
+    fs.symlinkSync(dangling, target);
+    expect(refusalCode(() => writeStateFileAtomic(target, "{}", { trustedRoot: state }))).toBe("symlink");
+    expect(fs.existsSync(dangling)).toBe(false);
+    fs.unlinkSync(target);
+
+    fs.linkSync(victim, target);
+    expect(refusalCode(() => writeStateFileAtomic(target, "{}", { trustedRoot: state }))).toBe("hard_linked");
+    expect(fs.statSync(target).ino).toBe(fs.statSync(victim).ino);
+
+    expect(fs.readFileSync(victim, "utf8")).toBe(victimContents);
+    expect(fs.readdirSync(state)).toEqual(["seed-skip-no-source"]);
+  });
+
   it("reports a directory at its temporary name, keeps it, and releases every descriptor", () => {
     const root = makeRoot();
     const filePath = path.join(root, "seed-manifest.json");

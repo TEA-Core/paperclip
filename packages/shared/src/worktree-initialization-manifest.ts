@@ -653,14 +653,58 @@ type LegacySeedDiagnostic = {
   at?: unknown;
 };
 
+const UNSTARTED_SEED_MANIFEST_FIELDS = [
+  "version",
+  "source",
+  "snapshotAt",
+  "seedMode",
+  "migrationRevision",
+  "targetInstanceId",
+  "phase",
+  "state",
+  "attemptId",
+  "startedAt",
+  "finishedAt",
+  "diagnostics",
+] as const;
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
 /**
  * A v2 manifest on which no seed attempt ever started records only an intent to
  * seed. A no-source skip retires it, so the skip marker is the state's evidence.
+ *
+ * Only the exact shape `worktree init`/`reseed` writes before a seed starts
+ * qualifies: every field present, no progress (phase, start, finish, snapshot
+ * or migration revision) and the single pending diagnostic. A partial or
+ * contradictory manifest never qualifies; it stays as unproven seed evidence.
  */
 export function isUnstartedWorktreeSeedManifest(value: unknown): boolean {
-  if (!value || typeof value !== "object") return false;
-  const manifest = value as Record<string, unknown>;
-  return manifest.version === 2 && manifest.state === "pending" && manifest.startedAt === null;
+  if (!isPlainObject(value) || !hasExactFields(value, UNSTARTED_SEED_MANIFEST_FIELDS)) return false;
+  const { source, diagnostics } = value;
+  if (!isPlainObject(source) || !hasExactFields(source, ["instanceId", "configPath"])) return false;
+  if (!Array.isArray(diagnostics) || diagnostics.length !== 1) return false;
+  const [diagnostic] = diagnostics;
+  return value.version === 2
+    && value.state === "pending"
+    && value.phase === "pending"
+    && value.startedAt === null
+    && value.finishedAt === null
+    && value.snapshotAt === null
+    && value.migrationRevision === null
+    && (value.seedMode === "minimal" || value.seedMode === "full")
+    && isNonEmptyString(source.instanceId)
+    && isNonEmptyString(source.configPath)
+    && isNonEmptyString(value.targetInstanceId)
+    && isNonEmptyString(value.attemptId)
+    && isPlainObject(diagnostic)
+    && hasExactFields(diagnostic, ["phase", "status", "at"], ["message"])
+    && diagnostic.phase === "pending"
+    && diagnostic.status === "succeeded"
+    && parseUtcTimestamp(diagnostic.at) !== null
+    && (diagnostic.message === undefined || typeof diagnostic.message === "string");
 }
 
 /**

@@ -833,6 +833,78 @@ test("runtime provisioning keeps a failed seed manifest when no seed source exis
   assert.equal(fs.readFileSync(manifestPath, "utf8"), contents);
 });
 
+function freshPendingSeedManifest() {
+  return {
+    version: 2,
+    source: { instanceId: "source", configPath: "/source/config.json" },
+    snapshotAt: null,
+    seedMode: "minimal",
+    migrationRevision: null,
+    targetInstanceId: "target",
+    phase: "pending",
+    state: "pending",
+    attemptId: "attempt",
+    startedAt: null,
+    finishedAt: null,
+    diagnostics: [{ phase: "pending", status: "succeeded", at: "2026-09-10T00:00:00.000Z" }],
+  };
+}
+
+test("runtime provisioning keeps a partial or contradictory pending manifest when no seed source exists", () => {
+  const cells = {
+    partial: { version: 2, state: "pending", startedAt: null },
+    contradictory: {
+      ...freshPendingSeedManifest(),
+      phase: "restore",
+      snapshotAt: "2026-09-10T00:00:30.000Z",
+      finishedAt: "2026-09-10T00:01:00.000Z",
+      diagnostics: [
+        { phase: "pending", status: "succeeded", at: "2026-09-10T00:00:00.000Z" },
+        { phase: "restore", status: "failed", at: "2026-09-10T00:01:00.000Z", message: "Seed failed during restore." },
+      ],
+    },
+  };
+  for (const [cell, manifest] of Object.entries(cells)) {
+    const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+    const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(`paperclip-provision-runtime-${cell}-pending-`);
+    const manifestPath = path.join(worktreeCwd, ".paperclip", "seed-manifest.json");
+    const contents = JSON.stringify(manifest);
+    fs.writeFileSync(manifestPath, contents);
+
+    const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
+
+    assert.equal(result.status, 0, `${cell}: ${result.stderr}`);
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), contents, `${cell} manifest must be kept as unproven evidence`);
+  }
+});
+
+test("runtime provisioning never writes the skip marker through a symlink, dangling symlink or hard link", () => {
+  const cells = ["symlink", "dangling", "hardlink"];
+  for (const cell of cells) {
+    const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+    const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(`paperclip-provision-runtime-marker-${cell}-`);
+    const outside = makeTempDir(`paperclip-provision-runtime-marker-${cell}-outside-`);
+    const victim = path.join(outside, "victim");
+    const victimContents = randomBytes(16).toString("hex");
+    fs.writeFileSync(victim, victimContents);
+    const manifestPath = path.join(worktreeCwd, ".paperclip", "seed-manifest.json");
+    fs.writeFileSync(manifestPath, JSON.stringify(freshPendingSeedManifest()));
+    const markerPath = path.join(worktreeCwd, ".paperclip", "seed-skip-no-source");
+    const dangling = path.join(outside, "dangling");
+    if (cell === "symlink") fs.symlinkSync(victim, markerPath);
+    if (cell === "dangling") fs.symlinkSync(dangling, markerPath);
+    if (cell === "hardlink") fs.linkSync(victim, markerPath);
+
+    const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
+
+    assert.notEqual(result.status, 0, `${cell}: a linked marker must be refused`);
+    assert.match(result.stderr, /Refusing worktree state file .*seed-skip-no-source/, cell);
+    assert.equal(fs.readFileSync(victim, "utf8"), victimContents, `${cell}: the outside file must be preserved`);
+    assert.equal(fs.existsSync(dangling), false, `${cell}: the dangling link target must not be created`);
+    assert.ok(fs.existsSync(manifestPath), `${cell}: the manifest must not be retired`);
+  }
+});
+
 test("runtime provisioning exits 0 when the registered PAPERCLIP_CONFIG points at nothing", () => {
   // The production-shaped env-only case: PAPERCLIP_CONFIG is set at the control
   // plane's registered instance config path but no such file exists, and the

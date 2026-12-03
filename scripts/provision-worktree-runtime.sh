@@ -95,11 +95,12 @@ if [[ -L "$base_cwd/.paperclip" && ! -d "$base_cwd/.paperclip" ]]; then
   echo "Registered base project workspace .paperclip is a broken symlink: $base_cwd/.paperclip" >&2
   exit 1
 fi
+# The marker is written through the shared atomic state-file writer, which
+# refuses a linked state directory and a marker that is a symbolic link or a
+# hard-linked file, so the write never reaches a file outside the worktree state.
 write_seed_skip_marker() {
-  SEED_SKIP_MARKER_PATH="$seed_skip_marker_path" \
-  SEED_SKIP_SOURCE_CONFIG_PATH="$1" \
-  SEED_SKIP_REASON="$2" \
-  node -e 'const fs = require("node:fs"); const marker = { reason: process.env.SEED_SKIP_REASON, sourceConfigPath: process.env.SEED_SKIP_SOURCE_CONFIG_PATH || null, at: new Date().toISOString() }; fs.writeFileSync(process.env.SEED_SKIP_MARKER_PATH, JSON.stringify(marker, null, 2) + "\n");'
+  node "$(dirname "$manifest_check_script")/worktree-seed-skip-marker-write.mjs" \
+    "$seed_skip_marker_path" "$2" "$1"
   # Checked again here: the built-in provisioner above may have just written one.
   local manifest_state
   manifest_state="$(node "$manifest_check_script" "$seed_manifest_path")"

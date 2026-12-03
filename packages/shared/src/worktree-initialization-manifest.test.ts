@@ -7,6 +7,7 @@ import { BoundedStateFileError, readBoundedStateFile, STATE_FILE_MAX_BYTES } fro
 import {
   classifyWorktreeStateManifest,
   computeWorktreeInitializationBinding,
+  isUnstartedWorktreeSeedManifest,
   isVerifiedWorktreeSeedManifest,
   WORKTREE_INITIALIZATION_DIAGNOSTIC_LIMIT,
   type WorktreeInitializationExpectation,
@@ -105,6 +106,69 @@ function completeLegacyManifest(seedMode: string): Record<string, unknown> {
     diagnostics: [{ phase: "complete", status: "succeeded", at: "2026-08-18T00:01:00.000Z" }],
   };
 }
+
+/** The manifest `markWorktreeSeedPending` writes before any seed attempt starts. */
+function unstartedLegacyManifest() {
+  return {
+    version: 2,
+    source: { instanceId: "legacy-source", configPath: "/fixture/source/config.json" },
+    snapshotAt: null,
+    seedMode: "minimal",
+    migrationRevision: null,
+    targetInstanceId: "legacy-target",
+    phase: "pending",
+    state: "pending",
+    attemptId: "attempt",
+    startedAt: null,
+    finishedAt: null,
+    diagnostics: [{ phase: "pending", status: "succeeded", at: "2026-08-18T00:00:00.000Z" }],
+  };
+}
+
+function withoutField(field: string): Record<string, unknown> {
+  const manifest: Record<string, unknown> = unstartedLegacyManifest();
+  delete manifest[field];
+  return manifest;
+}
+
+/** Pending manifests missing part of the fresh shape. None may be retired as never-started. */
+const PARTIAL_UNSTARTED_CELLS: Record<string, unknown> = {
+  "only version, state and start": { version: 2, state: "pending", startedAt: null },
+  "no source": withoutField("source"),
+  "no attempt": withoutField("attemptId"),
+  "no target instance": withoutField("targetInstanceId"),
+  "no diagnostics": withoutField("diagnostics"),
+  "no phase": withoutField("phase"),
+  "no finish time": withoutField("finishedAt"),
+  "source without config path": { ...unstartedLegacyManifest(), source: { instanceId: "legacy-source" } },
+};
+
+/** Pending manifests with a null start that also record progress or unknown fields. */
+const CONTRADICTORY_UNSTARTED_CELLS: Record<string, unknown> = {
+  "restore phase": { ...unstartedLegacyManifest(), phase: "restore" },
+  "snapshot recorded": { ...unstartedLegacyManifest(), snapshotAt: "2026-08-18T00:00:30.000Z" },
+  "finish time recorded": { ...unstartedLegacyManifest(), finishedAt: "2026-08-18T00:01:00.000Z" },
+  "migration revision recorded": { ...unstartedLegacyManifest(), migrationRevision: "0001" },
+  "failed restore diagnostic": {
+    ...unstartedLegacyManifest(),
+    diagnostics: [
+      { phase: "pending", status: "succeeded", at: "2026-08-18T00:00:00.000Z" },
+      { phase: "restore", status: "failed", at: "2026-08-18T00:01:00.000Z", message: "Seed failed during restore." },
+    ],
+  },
+  "all progress at once": {
+    ...unstartedLegacyManifest(),
+    phase: "restore",
+    snapshotAt: "2026-08-18T00:00:30.000Z",
+    finishedAt: "2026-08-18T00:01:00.000Z",
+    diagnostics: [{ phase: "restore", status: "failed", at: "2026-08-18T00:01:00.000Z" }],
+  },
+  "pending diagnostic that failed": {
+    ...unstartedLegacyManifest(),
+    diagnostics: [{ phase: "pending", status: "failed", at: "2026-08-18T00:00:00.000Z" }],
+  },
+  "unknown field": { ...unstartedLegacyManifest(), restoredTables: 12 },
+};
 
 describe("classifyWorktreeStateManifest", () => {
   it("accepts a verified fresh manifest only for the exact policy, identity and schema", () => {
@@ -366,6 +430,23 @@ describe("classifyWorktreeStateManifest", () => {
     }
     const bareVerified = classifyFile(JSON.stringify({ version: 2, state: "verified" }), expected);
     expect(bareVerified.kind === "legacy-seed" && isVerifiedWorktreeSeedManifest(bareVerified.manifest)).toBe(false);
+  });
+
+  it("treats only the exact fresh pending v2 shape as unstarted", () => {
+    const fresh = unstartedLegacyManifest();
+    expect(isUnstartedWorktreeSeedManifest(fresh)).toBe(true);
+    expect(isUnstartedWorktreeSeedManifest({ ...fresh, seedMode: "full" })).toBe(true);
+    expect(isUnstartedWorktreeSeedManifest({
+      ...fresh,
+      diagnostics: [{ ...fresh.diagnostics[0], message: "Seeding deferred by --no-seed." }],
+    })).toBe(true);
+
+    for (const [cell, manifest] of Object.entries(PARTIAL_UNSTARTED_CELLS)) {
+      expect(isUnstartedWorktreeSeedManifest(manifest), `partial: ${cell}`).toBe(false);
+    }
+    for (const [cell, manifest] of Object.entries(CONTRADICTORY_UNSTARTED_CELLS)) {
+      expect(isUnstartedWorktreeSeedManifest(manifest), `contradictory: ${cell}`).toBe(false);
+    }
   });
 
   it("never echoes parsed content in a refusal", () => {
