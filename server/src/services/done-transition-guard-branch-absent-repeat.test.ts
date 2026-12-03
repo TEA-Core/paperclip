@@ -9,6 +9,7 @@ import {
   executionWorkspaces,
   issues,
   projects,
+  type Db,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -36,7 +37,10 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import { ghFetch } from "./github-fetch.js";
-import { writeGuardSkippedAuditLog } from "./done-transition-guard.js";
+import {
+  evaluateDoneTransitionGuardForBackstopClose,
+  writeGuardSkippedAuditLog,
+} from "./done-transition-guard.js";
 import {
   reapStrandedSummaryGenerationIssues,
   SUMMARIZER_AGENT_ID,
@@ -165,6 +169,12 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
       .where(eq(issues.id, issueId))
       .then((found) => found[0]?.status);
 
+  const readIssue = async (issueId: string) => {
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId)).limit(1);
+    expect(issue).toBeDefined();
+    return issue!;
+  };
+
   const tickReaper = async () => {
     expect(await reapStrandedSummaryGenerationIssues(db)).toEqual({ scanned: 1, terminalized: 0 });
   };
@@ -172,7 +182,26 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
   it("caps ten sweep ticks on one absent branch at three skip rows and one escalation row, and refuses on every tick", async () => {
     const { issueId } = await seedStrandedCard(BRANCH_A);
 
-    for (let tick = 0; tick < 10; tick++) await tickReaper();
+    for (let tick = 0; tick < 10; tick++) {
+      // SUP-24644 M13: the reaper swallows the guard verdict and the 5-minute
+      // settle window defers an allowed close while the capped rows stay fresh,
+      // so `{ scanned: 1, terminalized: 0 }` alone cannot tell allow from
+      // refuse. Assert the refusal itself on every tick, through the same
+      // backstop door the reaper uses. The extra evaluation writes through the
+      // same cap, so the totals below are unchanged.
+      const verdict = await evaluateDoneTransitionGuardForBackstopClose({
+        db,
+        issue: await readIssue(issueId),
+        actorId: "system:execution-control-reconciliation",
+        closeComment: null,
+      });
+      expect(verdict.allowed).toBe(false);
+      if (!verdict.allowed) {
+        expect(verdict.code).toBe("done_transition_missing_delivery");
+        expect(verdict.reason).toContain(`Branch ${BRANCH_A} does not exist on the remote`);
+      }
+      await tickReaper();
+    }
 
     expect(await statusOf(issueId)).toBe("in_progress");
     const skipped = await rows(issueId, SKIPPED);
@@ -303,5 +332,49 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
     await writeGuardSkippedAuditLog(db, issue, failOpenDetails(BRANCH_A));
 
     expect(await rows(issueId, SKIPPED)).toHaveLength(4);
+  });
+
+  it("reopens the count at exactly the window edge, on the database clock (SUP-24644 M3b)", async () => {
+    const { issueId } = await seedStrandedCard(BRANCH_A);
+    const issue = issueRef(issueId);
+    for (let tick = 0; tick < 5; tick++) await writeGuardSkippedAuditLog(db, issue, failOpenDetails(BRANCH_A));
+    expect(await rows(issueId, SKIPPED)).toHaveLength(3);
+    expect(await rows(issueId, SKIP_REPEATED)).toHaveLength(1);
+
+    // The window compares activity_log.created_at against the database now()
+    // in the same statement (one clock). Age the rows and run the capped
+    // write inside one transaction so both see the same now(): a row aged to
+    // exactly the window is outside (`>`), which a `>=` mutant would count.
+    await db.transaction(async (tx) => {
+      const tdb = tx as unknown as Db;
+      await tdb
+        .update(activityLog)
+        .set({ createdAt: sql`now() - make_interval(secs => 3600)` })
+        .where(eq(activityLog.entityId, issueId));
+      await writeGuardSkippedAuditLog(tdb, issue, failOpenDetails(BRANCH_A));
+    });
+
+    expect(await rows(issueId, SKIPPED)).toHaveLength(4);
+    expect(await rows(issueId, SKIP_REPEATED)).toHaveLength(1);
+  });
+
+  it("keeps rows just inside the window capped, on the database clock (SUP-24644 M3b)", async () => {
+    const { issueId } = await seedStrandedCard(BRANCH_A);
+    const issue = issueRef(issueId);
+    for (let tick = 0; tick < 5; tick++) await writeGuardSkippedAuditLog(db, issue, failOpenDetails(BRANCH_A));
+    expect(await rows(issueId, SKIPPED)).toHaveLength(3);
+    expect(await rows(issueId, SKIP_REPEATED)).toHaveLength(1);
+
+    await db.transaction(async (tx) => {
+      const tdb = tx as unknown as Db;
+      await tdb
+        .update(activityLog)
+        .set({ createdAt: sql`now() - make_interval(secs => 3599)` })
+        .where(eq(activityLog.entityId, issueId));
+      await writeGuardSkippedAuditLog(tdb, issue, failOpenDetails(BRANCH_A));
+    });
+
+    expect(await rows(issueId, SKIPPED)).toHaveLength(3);
+    expect(await rows(issueId, SKIP_REPEATED)).toHaveLength(1);
   });
 });

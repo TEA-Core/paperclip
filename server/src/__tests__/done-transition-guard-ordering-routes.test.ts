@@ -989,6 +989,59 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
     expect(allRows.every((r) => r.action !== "issue.done_transition_guard_note")).toBe(true);
   });
 
+  it("branch_absent_on_remote fail-open skip records the capped signature row through the route (SUP-24644 M12 wiring detector)", async () => {
+    // SUP-24644 M12: recordGuardSkipDisposition must route branch_absent skip
+    // rows through writeGuardSkippedAuditLog, not writeAuditLog. Only the
+    // capped writer stamps details.repeatSignature, so a rewiring mutant that
+    // calls writeAuditLog directly leaves a row without it and this test goes
+    // red. The guard itself is mocked; the tier declaration is real.
+    const { companyId, agentId, issueId, identifier, branchName, defaultRef } = await seedIssue("SUP24644M12");
+    currentActor = agentActor(companyId, agentId, await seedRun(companyId, agentId, issueId));
+
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+
+    mockEvaluateDoneTransitionGuard.mockResolvedValue({
+      allowed: true,
+      reason: `Branch ${branchName} is absent from the remote; transition allowed`,
+      aheadBy: null,
+      branch: branchName,
+      defaultRef,
+      owner: "TEA-Core",
+      repo: "paperclip",
+      skipped: true,
+      skipReason: `branch_absent_on_remote:${branchName}`,
+    });
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment:
+          "Closed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: probe confirms the changed path is live.",
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+    const statusRows = await db
+      .select({ status: issues.status })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    expect(statusRows[0]?.status).toBe("done");
+
+    const skippedRows = await vi.waitFor(async () => {
+      const rows = await guardAuditRows(issueId).then((rs) =>
+        rs.filter((r) => r.action === "issue.done_transition_guard_skipped"),
+      );
+      if (rows.length === 0) throw new Error("waiting for issue.done_transition_guard_skipped row");
+      return rows;
+    }, { timeout: 5000 });
+
+    expect(skippedRows).toHaveLength(1);
+    expect(skippedRows[0]!.details?.skipReason).toBe(`branch_absent_on_remote:${branchName}`);
+    expect(skippedRows[0]!.details?.repeatSignature).toBe(`branch_absent_on_remote:${branchName}`);
+  });
+
   it("allowed not-skipped done carrying an auth_failed skipReason records the note row and does NOT post the auth-failure comment (M3 detector)", async () => {
     // SUP-13204 (redo of SUP-13197 F2): the real guard only ever emits
     // `auth_failed:*` on `skipped:true` fallbacks, so no end-to-end test can make
