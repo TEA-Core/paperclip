@@ -82,5 +82,7 @@ describe("generic connection instructions", () => {
     } finally {
       rmSync(fixture, { recursive: true, force: true });
     }
-  });
+  // Copies the catalog and runs the generator three times in subprocesses, so
+  // its duration follows runner load and can far exceed Vitest's 5s default.
+  }, 60_000);
 });
