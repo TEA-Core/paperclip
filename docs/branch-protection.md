@@ -322,12 +322,16 @@ checkout.
 When only that checkout match refuses, the wake logs a run warning and notes
 `deliveryBranchCarryRefusal` (`recordedBranch`, `checkoutBranch` or `null`, `at`)
 in the saved row's metadata. While the card has no recorded delivery identity and
-its bound row has no branch, the `delivery_identity_unresolved` refusal then
-reads: "the recorded delivery branch '<recordedBranch>' was not carried onto this
+its bound row has no branch, a `delivery_identity_unresolved` refusal that the
+missing branch already causes then says, in place of "no delivery branch recorded
+on this card's execution workspace": "the recorded delivery branch '<recordedBranch>' was not carried onto this
 card's re-provisioned execution workspace because the project checkout is on
 '<checkoutBranch>'" (or "is detached or unreadable"), "not on that branch; record
-'<recordedBranch>' on the card's current execution workspace row, then submit the
-final verdict again". The note only words a refusal: it never resolves an
+'<recordedBranch>' on the card's current execution workspace row and have the
+project checkout on that branch before any further reviewer wake (otherwise the
+next wake saves another branchless row and refuses again), then submit the final
+verdict again". The note is wording only: it changes no verdict (a card with no
+open linked PR still resolves `no-pr:` or `head_draft:`), never resolves an
 identity and never feeds a later carry. The refused wake's branchless row stays
 authoritative, so after it the branch must be recorded on the current row;
 putting the checkout on the branch helps only if done before that wake. A later
