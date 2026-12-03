@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -11,6 +12,7 @@ import {
   heartbeatRuns,
   issueAttachments,
   issueDocuments,
+  issueWorkProducts,
   issues,
 } from "@paperclipai/db";
 import { artifactReviewDocumentKey } from "@paperclipai/shared";
@@ -20,6 +22,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { artifactReviewDocumentService } from "../services/artifact-review-documents.js";
 import { documentService } from "../services/documents.js";
+import { issueService } from "../services/issues.js";
 import { HttpError } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
 
@@ -64,6 +67,7 @@ describeEmbeddedPostgres("artifactReviewDocumentService", () => {
     await db.delete(documentRevisions);
     await db.delete(issueDocuments);
     await db.delete(documents);
+    await db.delete(issueWorkProducts);
     await db.delete(issueAttachments);
     await db.delete(assets);
     await db.delete(issues);
@@ -298,6 +302,59 @@ describeEmbeddedPostgres("artifactReviewDocumentService", () => {
     });
     expect(unchanged.revisionChanged).toBe(false);
     expect(unchanged.document.latestRevisionNumber).toBe(3);
+  });
+
+  it.each([
+    ["an assignee run's upload through a board credential", true],
+    ["a board user's upload outside any run", false],
+  ])("keeps the uploading run on the review revision for %s", async (_label, uploadedByRun) => {
+    const fixture = await seedFixture();
+    const runId = uploadedByRun ? randomUUID() : null;
+    if (runId) {
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        status: "running",
+      });
+    }
+    const attachment = await issueService(db).createAttachment({
+      issueId: fixture.issueId,
+      provider: "local_disk",
+      objectKey: `${fixture.objectKey}-upload`,
+      contentType: "text/markdown",
+      byteSize: 64,
+      sha256: "sha256-upload",
+      originalFilename: "report.md",
+      createdByUserId: "local-board",
+      createdByRunId: runId,
+    });
+    const contentPath = `/api/attachments/${attachment.id}/content`;
+    fixture.files[`${fixture.objectKey}-upload`] = Buffer.from(
+      "https://github.com/TEA-Core/paperclip/pull/7\n",
+      "utf8",
+    );
+
+    const result = await fixture.svc.ensureForWorkProduct({
+      issue: { id: fixture.issueId, companyId: fixture.companyId },
+      workProduct: {
+        ...fixture.workProduct,
+        metadata: {
+          ...fixture.workProduct.metadata,
+          attachmentId: attachment.id,
+          contentPath,
+          openPath: contentPath,
+          downloadPath: `${contentPath}?download=1`,
+        },
+        createdByRunId: null,
+      },
+    });
+
+    const [revision] = await db
+      .select()
+      .from(documentRevisions)
+      .where(eq(documentRevisions.id, result.document.latestRevisionId!));
+    expect(revision).toMatchObject({ createdByUserId: "local-board", createdByRunId: runId });
   });
 
   it("rejects work products that are not attachment-backed Paperclip artifacts", async () => {
