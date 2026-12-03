@@ -2,6 +2,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   promises as fsPromises,
   readdirSync,
@@ -33,7 +34,6 @@ import {
 import {
   readBoundedStateFile,
   resolveWorktreeStateRoot,
-  retireStateFileIf,
   writeStateFileAtomic,
 } from "@paperclipai/shared/bounded-state-file";
 import {
@@ -43,7 +43,6 @@ import {
 } from "@paperclipai/shared/worktree-initialization-identity";
 import {
   classifyWorktreeStateManifest,
-  isUnstartedWorktreeSeedManifestBytes,
   type WorktreeInitializationManifest,
   WORKTREE_INITIALIZATION_KEY_FILE,
 } from "@paperclipai/shared/worktree-initialization-manifest";
@@ -1881,21 +1880,24 @@ function writeWorktreeSeedManifest(filePath: string, manifest: WorktreeSeedManif
   writeWorktreeStateFile(path.resolve(filePath), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
+/**
+ * Records a no-source seed skip only when the state directory holds no seed
+ * manifest. An existing manifest (pending, running, failed, or partial) is
+ * evidence: it is never deleted, moved, or covered by a skip marker. A marker is
+ * seed evidence only where no manifest exists, so one that lands beside a
+ * concurrently written manifest is ignored.
+ */
 function writeNoSourceSeedSkipMarker(
   configPath: string,
   input: { reason: "no-on-disk-seed-source" | "source-config-is-target-config"; sourceConfigPath?: string | null },
 ): void {
+  const manifestPath = path.resolve(resolveWorktreeSeedMarkerPaths(configPath).manifest);
+  if (lstatSync(manifestPath, { throwIfNoEntry: false }) !== undefined) return;
   writeWorktreeStateFile(path.join(path.dirname(path.resolve(configPath)), "seed-skip-no-source"), `${JSON.stringify({
     reason: input.reason,
     sourceConfigPath: input.sourceConfigPath ?? null,
     at: new Date().toISOString(),
   }, null, 2)}\n`);
-  // The manifest is judged and removed as one step, so a manifest written while
-  // it is judged is never removed.
-  const manifestPath = path.resolve(resolveWorktreeSeedMarkerPaths(configPath).manifest);
-  retireStateFileIf(manifestPath, isUnstartedWorktreeSeedManifestBytes, {
-    trustedRoot: resolveWorktreeStateRoot(manifestPath),
-  });
 }
 
 /**

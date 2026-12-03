@@ -779,68 +779,6 @@ test("runtime provisioning exits 0 when no seed source config exists on disk", (
   );
 });
 
-test("runtime provisioning does not fast-exit on a skip marker next to an incomplete manifest", () => {
-  // The marker is seed evidence only where no manifest exists, as in the
-  // control plane's seed evidence. With no source, a never-started manifest is
-  // retired so the marker becomes that evidence.
-  const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
-  const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(
-    "paperclip-provision-runtime-incomplete-skip-",
-  );
-  fs.writeFileSync(path.join(worktreeCwd, ".paperclip", "seed-skip-no-source"), "{}\n");
-  fs.writeFileSync(path.join(worktreeCwd, ".paperclip", "seed-manifest.json"), JSON.stringify({
-    version: 2,
-    source: { instanceId: "source", configPath: "/source/config.json" },
-    snapshotAt: null,
-    seedMode: "minimal",
-    migrationRevision: null,
-    targetInstanceId: "target",
-    phase: "pending",
-    state: "pending",
-    attemptId: "attempt",
-    startedAt: null,
-    finishedAt: null,
-    diagnostics: [{ phase: "pending", status: "succeeded", at: "2026-09-10T00:00:00.000Z" }],
-  }));
-
-  const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
-  assert.doesNotMatch(result.stderr, /recorded a no-source seed skip/);
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(
-    result.stderr,
-    /No on-disk Paperclip seed source config found; the self-contained worktree has nothing to seed/,
-  );
-  assert.equal(fs.existsSync(path.join(worktreeCwd, ".paperclip", "seed-manifest.json")), false);
-});
-
-test("runtime provisioning keeps a failed seed manifest when no seed source exists", () => {
-  const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
-  const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(
-    "paperclip-provision-runtime-failed-skip-",
-  );
-  const manifestPath = path.join(worktreeCwd, ".paperclip", "seed-manifest.json");
-  const contents = JSON.stringify({
-    version: 2,
-    source: { instanceId: "source", configPath: "/source/config.json" },
-    snapshotAt: null,
-    seedMode: "minimal",
-    migrationRevision: null,
-    targetInstanceId: "target",
-    phase: "restore",
-    state: "failed",
-    attemptId: "attempt",
-    startedAt: "2026-09-10T00:00:00.000Z",
-    finishedAt: "2026-09-10T00:01:00.000Z",
-    diagnostics: [{ phase: "restore", status: "failed", at: "2026-09-10T00:01:00.000Z" }],
-  });
-  fs.writeFileSync(manifestPath, contents);
-
-  const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(fs.readFileSync(manifestPath, "utf8"), contents);
-});
-
 function freshPendingSeedManifest() {
   return {
     version: 2,
@@ -858,41 +796,106 @@ function freshPendingSeedManifest() {
   };
 }
 
-test("runtime provisioning keeps a failed manifest recorded just before the unstarted one is removed", () => {
-  // A concurrent manifest writer records a failed seed at the last moment
-  // before the provisioner removes the unstarted manifest it judged: in the
-  // Node process before any unlink or rm of a seed manifest name, and in the
-  // shell before `rm`. The removal must take only the judged manifest; a check
-  // followed by a separate removal of the path removes the failed record.
-  const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
-  const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree("paperclip-provision-runtime-retire-race-");
-  const stateDir = path.join(worktreeCwd, ".paperclip");
-  const manifestPath = path.join(stateDir, "seed-manifest.json");
-  fs.writeFileSync(manifestPath, JSON.stringify(freshPendingSeedManifest()));
-  const failedContents = JSON.stringify({
+function failedSeedManifest() {
+  return {
     ...freshPendingSeedManifest(),
     phase: "restore",
     state: "failed",
     startedAt: "2026-09-10T00:00:00.000Z",
     finishedAt: "2026-09-10T00:01:00.000Z",
     diagnostics: [{ phase: "restore", status: "failed", at: "2026-09-10T00:01:00.000Z" }],
-  });
+  };
+}
 
-  const harness = makeTempDir("paperclip-provision-runtime-retire-race-harness-");
+// Every kind of seed manifest a no-source run can find: never-started, failed,
+// partial, and contradictory. With no seed source, each is evidence that is
+// kept byte for byte and never covered by a skip marker.
+const NO_SOURCE_KEPT_MANIFESTS = {
+  unstarted: freshPendingSeedManifest(),
+  failed: failedSeedManifest(),
+  partial: { version: 2, state: "pending", startedAt: null },
+  contradictory: {
+    ...freshPendingSeedManifest(),
+    phase: "restore",
+    snapshotAt: "2026-09-10T00:00:30.000Z",
+    finishedAt: "2026-09-10T00:01:00.000Z",
+    diagnostics: [
+      { phase: "pending", status: "succeeded", at: "2026-09-10T00:00:00.000Z" },
+      { phase: "restore", status: "failed", at: "2026-09-10T00:01:00.000Z", message: "Seed failed during restore." },
+    ],
+  },
+};
+
+test("runtime provisioning keeps every incomplete seed manifest and records no skip when no seed source exists", () => {
+  for (const [cell, manifest] of Object.entries(NO_SOURCE_KEPT_MANIFESTS)) {
+    const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+    const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(`paperclip-provision-runtime-kept-${cell}-`);
+    const stateDir = path.join(worktreeCwd, ".paperclip");
+    const manifestPath = path.join(stateDir, "seed-manifest.json");
+    const contents = JSON.stringify(manifest);
+    fs.writeFileSync(manifestPath, contents);
+
+    const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
+
+    assert.equal(result.status, 0, `${cell}: ${result.stderr}`);
+    assert.match(result.stderr, /it is kept as evidence and no seed skip is recorded/, cell);
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), contents, `${cell}: the manifest must be kept byte for byte`);
+    assert.equal(fs.existsSync(path.join(stateDir, "seed-skip-no-source")), false, `${cell}: no skip marker`);
+    assert.deepEqual(
+      fs.readdirSync(stateDir).filter((name) => name.includes("seed-manifest")),
+      ["seed-manifest.json"],
+      `${cell}: no other copy of the manifest`,
+    );
+  }
+});
+
+test("runtime provisioning does not fast-exit on a skip marker next to an incomplete manifest", () => {
+  // The marker is seed evidence only where no manifest exists, as in the
+  // control plane's seed evidence; the manifest and the marker stay as found.
+  const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+  const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(
+    "paperclip-provision-runtime-incomplete-skip-",
+  );
+  const markerPath = path.join(worktreeCwd, ".paperclip", "seed-skip-no-source");
+  const manifestPath = path.join(worktreeCwd, ".paperclip", "seed-manifest.json");
+  fs.writeFileSync(markerPath, "{}\n");
+  const contents = JSON.stringify(freshPendingSeedManifest());
+  fs.writeFileSync(manifestPath, contents);
+
+  const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
+
+  assert.doesNotMatch(result.stderr, /recorded a no-source seed skip/);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /it is kept as evidence and no seed skip is recorded/);
+  assert.equal(fs.readFileSync(manifestPath, "utf8"), contents);
+  assert.equal(fs.readFileSync(markerPath, "utf8"), "{}\n");
+});
+
+test("runtime provisioning never removes a seed manifest written while the skip is recorded", () => {
+  // A concurrent writer records a failed seed at the first filesystem change
+  // the provisioner makes after it found no manifest: in its Node processes
+  // before any rename, unlink or rm, and in the shell before `rm`. The failed
+  // record must survive this run, and the next run must not skip past it.
+  const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+  const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree("paperclip-provision-runtime-concurrent-");
+  const stateDir = path.join(worktreeCwd, ".paperclip");
+  const manifestPath = path.join(stateDir, "seed-manifest.json");
+  const failedContents = JSON.stringify(failedSeedManifest());
+
+  const harness = makeTempDir("paperclip-provision-runtime-concurrent-harness-");
   const failedFixture = path.join(harness, "failed-manifest.json");
   fs.writeFileSync(failedFixture, failedContents);
   const landedPath = path.join(harness, "landed");
-  const preload = path.join(harness, "land-before-removal.mjs");
+  const preload = path.join(harness, "land-before-change.mjs");
   fs.writeFileSync(preload, `
 import fs from "node:fs";
-import path from "node:path";
 function land(target) {
-  if (!path.basename(String(target)).includes("seed-manifest.json") || fs.existsSync(${JSON.stringify(landedPath)})) return;
+  if (!/seed-(manifest|skip)/.test(String(target)) || fs.existsSync(${JSON.stringify(landedPath)})) return;
   fs.writeFileSync(${JSON.stringify(landedPath)}, "");
   fs.copyFileSync(${JSON.stringify(failedFixture)}, ${JSON.stringify(`${manifestPath}.landing`)});
   fs.renameSync(${JSON.stringify(`${manifestPath}.landing`)}, ${JSON.stringify(manifestPath)});
 }
-for (const name of ["unlinkSync", "rmSync"]) {
+for (const name of ["renameSync", "unlinkSync", "rmSync"]) {
   const original = fs[name];
   fs[name] = function (target, ...rest) {
     land(target);
@@ -900,15 +903,15 @@ for (const name of ["unlinkSync", "rmSync"]) {
   };
 }
 `);
-  const shimBin = makeTempDir("paperclip-provision-runtime-retire-race-bin-");
+  const shimBin = makeTempDir("paperclip-provision-runtime-concurrent-bin-");
   fs.writeFileSync(path.join(shimBin, "rm"), `#!/bin/sh
 for target in "$@"; do
   case "$target" in
-    *seed-manifest.json)
+    *seed-manifest*|*seed-skip*)
       if [ ! -e '${landedPath}' ]; then
         : > '${landedPath}'
         cp '${failedFixture}' '${manifestPath}.landing'
-        mv '${manifestPath}.landing' '${manifestPath}'
+        /bin/mv '${manifestPath}.landing' '${manifestPath}'
       fi
       ;;
   esac
@@ -923,68 +926,86 @@ exec /bin/rm "$@"
   });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.ok(fs.existsSync(landedPath), "the concurrent writer must have landed before a removal");
+  assert.ok(fs.existsSync(landedPath), "the concurrent writer must have landed during the run");
   assert.equal(fs.readFileSync(manifestPath, "utf8"), failedContents, "the failed record must be kept");
   assert.deepEqual(
-    fs.readdirSync(stateDir).filter((name) => name.includes("seed-manifest.json")),
+    fs.readdirSync(stateDir).filter((name) => name.includes("seed-manifest")),
     ["seed-manifest.json"],
   );
+
+  const rerun = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
+
+  assert.equal(rerun.status, 0, rerun.stderr);
+  assert.doesNotMatch(rerun.stderr, /recorded a no-source seed skip/);
+  assert.match(rerun.stderr, /it is kept as evidence and no seed skip is recorded/);
+  assert.equal(fs.readFileSync(manifestPath, "utf8"), failedContents, "the failed record must be kept on rerun");
 });
 
-test("runtime provisioning keeps a partial or contradictory pending manifest when no seed source exists", () => {
-  const cells = {
-    partial: { version: 2, state: "pending", startedAt: null },
-    contradictory: {
-      ...freshPendingSeedManifest(),
-      phase: "restore",
-      snapshotAt: "2026-09-10T00:00:30.000Z",
-      finishedAt: "2026-09-10T00:01:00.000Z",
-      diagnostics: [
-        { phase: "pending", status: "succeeded", at: "2026-09-10T00:00:00.000Z" },
-        { phase: "restore", status: "failed", at: "2026-09-10T00:01:00.000Z", message: "Seed failed during restore." },
-      ],
-    },
-  };
-  for (const [cell, manifest] of Object.entries(cells)) {
-    const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
-    const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(`paperclip-provision-runtime-${cell}-pending-`);
-    const manifestPath = path.join(worktreeCwd, ".paperclip", "seed-manifest.json");
-    const contents = JSON.stringify(manifest);
-    fs.writeFileSync(manifestPath, contents);
+const markerWriteScript = new URL("../worktree-seed-skip-marker-write.mjs", import.meta.url).pathname;
 
-    const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
+// A linked skip marker beside an outside victim file: `symlink` and `hardlink`
+// alias the victim, `dangling` points at a missing outside path.
+function makeLinkedSkipMarker(cell) {
+  const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(`paperclip-provision-runtime-marker-${cell}-`);
+  const outside = makeTempDir(`paperclip-provision-runtime-marker-${cell}-outside-`);
+  const victim = path.join(outside, "victim");
+  const victimContents = randomBytes(16).toString("hex");
+  fs.writeFileSync(victim, victimContents);
+  const markerPath = path.join(worktreeCwd, ".paperclip", "seed-skip-no-source");
+  const dangling = path.join(outside, "dangling");
+  if (cell === "symlink") fs.symlinkSync(victim, markerPath);
+  if (cell === "dangling") fs.symlinkSync(dangling, markerPath);
+  if (cell === "hardlink") fs.linkSync(victim, markerPath);
+  return { worktreeCwd, emptyInstanceHome, victim, victimContents, markerPath, dangling };
+}
+
+function assertMarkerReplacedNotWrittenThrough({ victim, victimContents, markerPath, dangling }, cell, reason) {
+  assert.equal(fs.readFileSync(victim, "utf8"), victimContents, `${cell}: the outside file must be preserved`);
+  assert.equal(fs.existsSync(dangling), false, `${cell}: the dangling link target must not be created`);
+  const markerStat = fs.lstatSync(markerPath);
+  assert.ok(markerStat.isFile(), `${cell}: the marker must be a regular file`);
+  assert.equal(markerStat.nlink, 1, `${cell}: the marker must not be aliased`);
+  assert.equal(JSON.parse(fs.readFileSync(markerPath, "utf8")).reason, reason, cell);
+}
+
+test("the skip marker writer replaces a symlinked, dangling or hard-linked marker without writing through it", () => {
+  for (const cell of ["symlink", "dangling", "hardlink"]) {
+    const fixture = makeLinkedSkipMarker(cell);
+
+    const result = spawnSync(process.execPath, [markerWriteScript, fixture.markerPath, "no-on-disk-seed-source"], {
+      encoding: "utf8",
+    });
 
     assert.equal(result.status, 0, `${cell}: ${result.stderr}`);
-    assert.equal(fs.readFileSync(manifestPath, "utf8"), contents, `${cell} manifest must be kept as unproven evidence`);
+    assertMarkerReplacedNotWrittenThrough(fixture, cell, "no-on-disk-seed-source");
   }
 });
 
 test("runtime provisioning never writes the skip marker through a symlink, dangling symlink or hard link", () => {
-  const cells = ["symlink", "dangling", "hardlink"];
-  for (const cell of cells) {
-    const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
-    const { worktreeCwd, emptyInstanceHome } = makeEnvOnlyWorktree(`paperclip-provision-runtime-marker-${cell}-`);
-    const outside = makeTempDir(`paperclip-provision-runtime-marker-${cell}-outside-`);
-    const victim = path.join(outside, "victim");
-    const victimContents = randomBytes(16).toString("hex");
-    fs.writeFileSync(victim, victimContents);
-    const manifestPath = path.join(worktreeCwd, ".paperclip", "seed-manifest.json");
-    fs.writeFileSync(manifestPath, JSON.stringify(freshPendingSeedManifest()));
-    const markerPath = path.join(worktreeCwd, ".paperclip", "seed-skip-no-source");
-    const dangling = path.join(outside, "dangling");
-    if (cell === "symlink") fs.symlinkSync(victim, markerPath);
-    if (cell === "dangling") fs.symlinkSync(dangling, markerPath);
-    if (cell === "hardlink") fs.linkSync(victim, markerPath);
+  for (const cell of ["symlink", "dangling", "hardlink"]) {
+    for (const withManifest of [false, true]) {
+      const label = `${cell}${withManifest ? " beside a pending manifest" : ""}`;
+      const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+      const fixture = makeLinkedSkipMarker(cell);
+      const manifestPath = path.join(fixture.worktreeCwd, ".paperclip", "seed-manifest.json");
+      const manifestContents = JSON.stringify(freshPendingSeedManifest());
+      if (withManifest) fs.writeFileSync(manifestPath, manifestContents);
 
-    const result = runEnvOnlyRuntimeProvision(baseCwd, worktreeCwd, { emptyInstanceHome });
+      const result = runEnvOnlyRuntimeProvision(baseCwd, fixture.worktreeCwd, {
+        emptyInstanceHome: fixture.emptyInstanceHome,
+      });
 
-    assert.equal(result.status, 0, `${cell}: ${result.stderr}`);
-    assert.equal(fs.readFileSync(victim, "utf8"), victimContents, `${cell}: the outside file must be preserved`);
-    assert.equal(fs.existsSync(dangling), false, `${cell}: the dangling link target must not be created`);
-    const markerStat = fs.lstatSync(markerPath);
-    assert.ok(markerStat.isFile(), `${cell}: the marker must be a regular file`);
-    assert.equal(markerStat.nlink, 1, `${cell}: the marker must not be aliased`);
-    assert.equal(JSON.parse(fs.readFileSync(markerPath, "utf8")).reason, "no-on-disk-seed-source", cell);
+      assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+      assert.equal(fs.readFileSync(fixture.victim, "utf8"), fixture.victimContents, `${label}: the outside file must be preserved`);
+      assert.equal(fs.existsSync(fixture.dangling), false, `${label}: the dangling link target must not be created`);
+      if (withManifest) {
+        assert.equal(fs.readFileSync(manifestPath, "utf8"), manifestContents, `${label}: the manifest must be kept`);
+      } else if (cell === "dangling") {
+        // A dangling marker does not exist for the fast exit, so the skip is
+        // recorded, replacing the link.
+        assertMarkerReplacedNotWrittenThrough(fixture, label, "no-on-disk-seed-source");
+      }
+    }
   }
 });
 
