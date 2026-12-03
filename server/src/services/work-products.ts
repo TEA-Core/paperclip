@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, heartbeatRunEvents, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
 import type { IssueWorkProduct } from "@paperclipai/shared";
@@ -41,6 +41,31 @@ async function validateExecutionWorkspace(
       "Project workspace IDs are not execution workspace IDs. Omit this field when no execution workspace is available.",
     );
   }
+}
+
+/**
+ * SUP-25804 (release assurance F1): lock the issue's work-product rows in ONE
+ * deterministic order (ascending id) before any promotion write, so two
+ * concurrent primary promotions of different rows serialize instead of taking
+ * opposing target locks and deadlocking (PostgreSQL 40P01). The whole issue's
+ * rows are locked, not just one type's: a concurrent retype can move the
+ * promotion domain between the domain read and the lock, while companyId and
+ * issueId are immutable on update.
+ */
+async function lockIssueWorkProductsForPromotion(
+  tx: WorkProductTransaction,
+  companyId: string,
+  issueId: string,
+): Promise<void> {
+  await tx
+    .select({ id: issueWorkProducts.id })
+    .from(issueWorkProducts)
+    .where(and(
+      eq(issueWorkProducts.companyId, companyId),
+      eq(issueWorkProducts.issueId, issueId),
+    ))
+    .orderBy(asc(issueWorkProducts.id))
+    .for("update");
 }
 
 export interface WorkProductDiffSummary {
@@ -278,6 +303,7 @@ export function workProductService(
       const row = await db.transaction(async (tx) => {
         await validateExecutionWorkspace(tx, companyId, data.executionWorkspaceId);
         if (data.isPrimary) {
+          await lockIssueWorkProductsForPromotion(tx, companyId, issueId);
           await tx
             .update(issueWorkProducts)
             .set({ isPrimary: false, updatedAt: new Date() })
@@ -304,6 +330,21 @@ export function workProductService(
 
     update: async (id: string, patch: Partial<typeof issueWorkProducts.$inferInsert>, writer: WorkProductLinkAuthor) => {
       const row = await db.transaction(async (tx) => {
+        // SUP-25804 (release assurance F1): a promotion must take the issue's
+        // work-product row locks in ascending-id order BEFORE locking its
+        // target; locking the target first is exactly the opposing-lock cycle
+        // two concurrent promotions deadlocked on. The domain read stays
+        // lock-free for the same reason, and the locked re-read below
+        // refreshes the row once the deterministic lock is held.
+        if (patch.isPrimary === true) {
+          const domain = await tx
+            .select({ companyId: issueWorkProducts.companyId, issueId: issueWorkProducts.issueId })
+            .from(issueWorkProducts)
+            .where(eq(issueWorkProducts.id, id))
+            .then((rows) => rows[0] ?? null);
+          if (!domain) return null;
+          await lockIssueWorkProductsForPromotion(tx, domain.companyId, domain.issueId);
+        }
         const existing = await tx
           .select()
           .from(issueWorkProducts)

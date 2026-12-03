@@ -159,7 +159,16 @@ describe("workProductService", () => {
     const insertValues = vi.fn(() => ({ returning: insertReturning }));
     const txInsert = vi.fn(() => ({ values: insertValues }));
 
+    // SUP-25804 F1: creating a primary takes the promotion lock first
+    // (select ... order by id for update), then demotes, then inserts.
+    const lockFor = vi.fn(async () => []);
+    const lockOrderBy = vi.fn(() => ({ for: lockFor }));
+    const lockWhere = vi.fn(() => ({ orderBy: lockOrderBy }));
+    const lockFrom = vi.fn(() => ({ where: lockWhere }));
+    const txSelect = vi.fn(() => ({ from: lockFrom }));
+
     const tx = {
+      select: txSelect,
       update: txUpdate,
       insert: txInsert,
     };
@@ -176,6 +185,7 @@ describe("workProductService", () => {
     });
 
     expect(transaction).toHaveBeenCalledTimes(1);
+    expect(lockFor).toHaveBeenCalledWith("update");
     expect(txUpdate).toHaveBeenCalledTimes(1);
     expect(txInsert).toHaveBeenCalledTimes(1);
     expect(result?.id).toBe("work-product-1");
@@ -184,8 +194,17 @@ describe("workProductService", () => {
   it("uses a transaction when promoting an existing work product to primary", async () => {
     const existingRow = createWorkProductRow({ isPrimary: false });
 
-    const selectFor = vi.fn(async () => [existingRow]);
-    const selectWhere = vi.fn(() => ({ for: selectFor }));
+    // SUP-25804 F1: the promotion first reads the target's domain lock-free,
+    // then locks the issue's rows in id order, then re-reads the target.
+    // Every select resolves the same existing row, which carries the
+    // companyId and issueId the domain read needs.
+    const selectThen = (resolve: (rows: unknown[]) => unknown) => Promise.resolve([existingRow]).then(resolve);
+    const lockFor = vi.fn(async () => []);
+    const selectWhere = vi.fn(() => ({
+      orderBy: vi.fn(() => ({ for: lockFor })),
+      for: vi.fn(async () => [existingRow]),
+      then: selectThen,
+    }));
     const selectFrom = vi.fn(() => ({ where: selectWhere }));
     const txSelect = vi.fn(() => ({ from: selectFrom }));
 
@@ -209,7 +228,7 @@ describe("workProductService", () => {
     }, SYSTEM_WORK_PRODUCT_WRITER);
 
     expect(transaction).toHaveBeenCalledTimes(1);
-    expect(txSelect).toHaveBeenCalledTimes(1);
+    expect(lockFor).toHaveBeenCalledWith("update");
     expect(txUpdate).toHaveBeenCalledTimes(2);
     expect(result?.reviewState).toBe("ready_for_review");
   });
