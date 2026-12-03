@@ -98,12 +98,6 @@ export type StateFileWriteOptions = {
   };
 };
 
-export type StateFileRetireOptions = {
-  /** Absolute directory the caller trusts; see {@link BoundedStateFileReadOptions.trustedRoot}. */
-  trustedRoot: string;
-  hooks?: DirectoryWalkHooks;
-};
-
 /**
  * Whether `error` refuses a state file because the file or a directory below
  * its trusted root is, or was swapped for, a symbolic link.
@@ -420,103 +414,89 @@ export function readBoundedStateFile(filePath: string, options: BoundedStateFile
 
   try {
     options.hooks?.afterDirectoryCheck?.();
-    return readDirectoryEntry(directory, path.basename(filePath), filePath, flags, maxBytes, options.hooks);
+    const entryPath = directory.entry(path.basename(filePath));
+
+    // BigInt stats keep `dev`/`ino` exact; Number stats lose precision above
+    // 2^53, which could make two distinct files compare as the same inode.
+    let pathStat: fs.BigIntStats;
+    try {
+      pathStat = fs.lstatSync(entryPath, { bigint: true });
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return null;
+      throw fsFailure(filePath, "its metadata could not be read", error);
+    }
+    if (pathStat.isSymbolicLink()) {
+      throw new BoundedStateFileError("symlink", filePath, "it is a symbolic link.");
+    }
+    if (!pathStat.isFile()) {
+      throw new BoundedStateFileError("not_regular", filePath, `${describeNonRegular(pathStat)}.`);
+    }
+
+    options.hooks?.afterPathCheck?.();
+
+    let fd: number;
+    try {
+      fd = fs.openSync(entryPath, fs.constants.O_RDONLY | flags.noFollow | flags.nonBlock | flags.noCtty);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "ENOENT") return null;
+      if (code === "ELOOP") {
+        throw new BoundedStateFileError("symlink", filePath, "it was replaced by a symbolic link while being opened.");
+      }
+      if (code === "ENXIO" || code === "EISDIR" || code === "EMLINK") {
+        throw new BoundedStateFileError("changed", filePath, "it was replaced by a non-regular file while being opened.");
+      }
+      throw fsFailure(filePath, "it could not be opened", error);
+    }
+
+    try {
+      const fdStat = fs.fstatSync(fd, { bigint: true });
+      if (!fdStat.isFile()) {
+        throw new BoundedStateFileError("changed", filePath, `the opened file is not regular (${describeNonRegular(fdStat)}).`);
+      }
+      if (!isSameFileIdentity(fdStat, pathStat)) {
+        throw new BoundedStateFileError("changed", filePath, "it was replaced while being opened.");
+      }
+      const owners = trustedOwners(directory.stat);
+      if (owners !== null && !owners.has(Number(fdStat.uid))) {
+        throw new BoundedStateFileError("owner_mismatch", filePath, "it is owned by an untrusted user.");
+      }
+      if (fdStat.nlink !== 1n) {
+        throw new BoundedStateFileError("hard_linked", filePath, "it has more than one hard link.");
+      }
+      if (fdStat.size > BigInt(maxBytes)) {
+        throw new BoundedStateFileError("oversize", filePath, `it is larger than ${maxBytes} bytes.`);
+      }
+      // Bounded by maxBytes above, so the conversion is exact.
+      const expectedSize = Number(fdStat.size);
+
+      options.hooks?.afterDescriptorCheck?.();
+
+      const buffer = Buffer.alloc(maxBytes + 1);
+      let total = 0;
+      while (total < buffer.length) {
+        const read = fs.readSync(fd, buffer, total, buffer.length - total, total);
+        if (read === 0) break;
+        total += read;
+      }
+      if (total > maxBytes) {
+        throw new BoundedStateFileError("oversize", filePath, `it grew beyond ${maxBytes} bytes while being read.`);
+      }
+      if (total > expectedSize) {
+        throw new BoundedStateFileError("grown", filePath, "it grew while being read.");
+      }
+      if (total < expectedSize) {
+        throw new BoundedStateFileError("truncated", filePath, "it was truncated while being read.");
+      }
+      return buffer.subarray(0, total);
+    } catch (error) {
+      if (error instanceof BoundedStateFileError) throw error;
+      throw new BoundedStateFileError("io_error", filePath, "it could not be read.");
+    } finally {
+      fs.closeSync(fd);
+    }
   } finally {
     fs.closeSync(directory.fd);
-  }
-}
-
-/**
- * Read the entry `name` of an opened trusted directory with the checks of
- * {@link readBoundedStateFile}. Refusals name `filePath`.
- */
-function readDirectoryEntry(
-  directory: TrustedDirectory,
-  name: string,
-  filePath: string,
-  flags: OpenFlags,
-  maxBytes: number,
-  hooks: BoundedStateFileReadOptions["hooks"],
-): Buffer | null {
-  const entryPath = directory.entry(name);
-  // BigInt stats keep `dev`/`ino` exact; Number stats lose precision above
-  // 2^53, which could make two distinct files compare as the same inode.
-  let pathStat: fs.BigIntStats;
-  try {
-    pathStat = fs.lstatSync(entryPath, { bigint: true });
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return null;
-    throw fsFailure(filePath, "its metadata could not be read", error);
-  }
-  if (pathStat.isSymbolicLink()) {
-    throw new BoundedStateFileError("symlink", filePath, "it is a symbolic link.");
-  }
-  if (!pathStat.isFile()) {
-    throw new BoundedStateFileError("not_regular", filePath, `${describeNonRegular(pathStat)}.`);
-  }
-
-  hooks?.afterPathCheck?.();
-
-  let fd: number;
-  try {
-    fd = fs.openSync(entryPath, fs.constants.O_RDONLY | flags.noFollow | flags.nonBlock | flags.noCtty);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === "ENOENT") return null;
-    if (code === "ELOOP") {
-      throw new BoundedStateFileError("symlink", filePath, "it was replaced by a symbolic link while being opened.");
-    }
-    if (code === "ENXIO" || code === "EISDIR" || code === "EMLINK") {
-      throw new BoundedStateFileError("changed", filePath, "it was replaced by a non-regular file while being opened.");
-    }
-    throw fsFailure(filePath, "it could not be opened", error);
-  }
-
-  try {
-    const fdStat = fs.fstatSync(fd, { bigint: true });
-    if (!fdStat.isFile()) {
-      throw new BoundedStateFileError("changed", filePath, `the opened file is not regular (${describeNonRegular(fdStat)}).`);
-    }
-    if (!isSameFileIdentity(fdStat, pathStat)) {
-      throw new BoundedStateFileError("changed", filePath, "it was replaced while being opened.");
-    }
-    const owners = trustedOwners(directory.stat);
-    if (owners !== null && !owners.has(Number(fdStat.uid))) {
-      throw new BoundedStateFileError("owner_mismatch", filePath, "it is owned by an untrusted user.");
-    }
-    if (fdStat.nlink !== 1n) {
-      throw new BoundedStateFileError("hard_linked", filePath, "it has more than one hard link.");
-    }
-    if (fdStat.size > BigInt(maxBytes)) {
-      throw new BoundedStateFileError("oversize", filePath, `it is larger than ${maxBytes} bytes.`);
-    }
-    // Bounded by maxBytes above, so the conversion is exact.
-    const expectedSize = Number(fdStat.size);
-
-    hooks?.afterDescriptorCheck?.();
-
-    const buffer = Buffer.alloc(maxBytes + 1);
-    let total = 0;
-    while (total < buffer.length) {
-      const read = fs.readSync(fd, buffer, total, buffer.length - total, total);
-      if (read === 0) break;
-      total += read;
-    }
-    if (total > maxBytes) {
-      throw new BoundedStateFileError("oversize", filePath, `it grew beyond ${maxBytes} bytes while being read.`);
-    }
-    if (total > expectedSize) {
-      throw new BoundedStateFileError("grown", filePath, "it grew while being read.");
-    }
-    if (total < expectedSize) {
-      throw new BoundedStateFileError("truncated", filePath, "it was truncated while being read.");
-    }
-    return buffer.subarray(0, total);
-  } catch (error) {
-    if (error instanceof BoundedStateFileError) throw error;
-    throw new BoundedStateFileError("io_error", filePath, "it could not be read.");
-  } finally {
-    fs.closeSync(fd);
   }
 }
 
@@ -591,118 +571,5 @@ export function writeStateFileAtomic(
       }
     }
     closeQuietly(directory.fd);
-  }
-}
-
-/**
- * Remove a state file only when its contents satisfy `shouldRetire`, with the
- * removal bound to that decision. The file is first read in place with the
- * checks of {@link readBoundedStateFile} and judged; one that does not qualify
- * or cannot be read is never moved. A qualifying file is renamed to a private
- * tombstone name inside the walked state directory, read and judged again, and
- * only that judged file is unlinked. If the moved file no longer qualifies or
- * cannot be read, it is put back under its name. A writer that lands at the name
- * while the moved file is judged is therefore never removed: its file stays, and
- * it supersedes the moved file, as its atomic rename would have. Concurrent
- * readers can find a qualifying file absent while it is judged again.
- *
- * Returns whether a file was retired; a missing or non-regular entry is left
- * alone and not retired. Every failure is a {@link BoundedStateFileError} that
- * names `filePath`.
- */
-export function retireStateFileIf(
-  filePath: string,
-  shouldRetire: (contents: Buffer) => boolean,
-  options: StateFileRetireOptions,
-): boolean {
-  if (!path.isAbsolute(filePath)) {
-    throw new BoundedStateFileError("not_absolute", filePath, "state file paths must be absolute.");
-  }
-  const flags = requireNoFollowFlags(filePath);
-  const directory = openTrustedDirectory(filePath, options.trustedRoot, flags, options.hooks);
-  if (directory === null) return false;
-  const name = path.basename(filePath);
-  const entryPath = directory.entry(name);
-  const tombstoneName = `.${name}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.retiring`;
-  const tombstonePath = directory.entry(tombstoneName);
-
-  try {
-    let stat: fs.BigIntStats;
-    try {
-      stat = fs.lstatSync(entryPath, { bigint: true });
-    } catch (error) {
-      if (errorCode(error) === "ENOENT") return false;
-      throw fsFailure(filePath, "its metadata could not be read", error);
-    }
-    if (!stat.isFile()) return false;
-
-    const qualifies = (entryName: string) => {
-      const contents = readDirectoryEntry(directory, entryName, filePath, flags, STATE_FILE_MAX_BYTES, undefined);
-      return contents !== null && shouldRetire(contents);
-    };
-    if (!qualifies(name)) return false;
-
-    try {
-      fs.renameSync(entryPath, tombstonePath);
-    } catch (error) {
-      if (errorCode(error) === "ENOENT") return false;
-      throw fsFailure(filePath, "it could not be moved aside to be judged", error, WRITE_PERMISSION_RECOVERY);
-    }
-
-    let retire = false;
-    try {
-      retire = qualifies(tombstoneName);
-    } finally {
-      if (!retire) restoreTombstone(entryPath, tombstonePath, filePath);
-    }
-    if (!retire) return false;
-
-    try {
-      fs.unlinkSync(tombstonePath);
-      fs.fsyncSync(directory.fd);
-    } catch (error) {
-      throw fsFailure(filePath, "it could not be removed", error, WRITE_PERMISSION_RECOVERY);
-    }
-    return true;
-  } finally {
-    closeQuietly(directory.fd);
-  }
-}
-
-/**
- * Put a judged file that is not retired back under its name. A file that took
- * the name meanwhile is newer and is kept.
- */
-function restoreTombstone(entryPath: string, tombstonePath: string, filePath: string): void {
-  const leftAt = path.join(path.dirname(filePath), path.basename(tombstonePath));
-  try {
-    fs.linkSync(tombstonePath, entryPath);
-  } catch (error) {
-    const code = errorCode(error);
-    if (code === "ENOENT") return;
-    if (code !== "EEXIST") {
-      // Not every filesystem or file owner allows a hard link, so a free name
-      // takes the file back by rename.
-      try {
-        if (fs.lstatSync(entryPath, { throwIfNoEntry: false }) === undefined) {
-          fs.renameSync(tombstonePath, entryPath);
-          return;
-        }
-      } catch (renameError) {
-        throw fsFailure(
-          filePath,
-          `it could not be restored after it was judged and was left at ${leftAt}`,
-          renameError,
-          WRITE_PERMISSION_RECOVERY,
-        );
-      }
-    }
-  }
-  try {
-    fs.unlinkSync(tombstonePath);
-  } catch (error) {
-    if (errorCode(error) !== "ENOENT") {
-      throw fsFailure(filePath, `its judged copy could not be removed from ${leftAt}`, error, WRITE_PERMISSION_RECOVERY);
-    }
   }
 }
