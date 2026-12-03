@@ -8,8 +8,12 @@ import { setIssueTitle } from "../services/issue-title.js";
 import {
   assertReviewEntryRequest,
   listReviewEntryBlockers,
+  prepareForgeReviewEntry,
   prepareReviewEntry,
+  verifyForgeReviewEntryAtTransition,
   verifyReviewEntryAtTransition,
+  type PreparedForgeReviewEntry,
+  type PreparedReviewEntry,
 } from "../services/review-entry-precondition.js";
 import { nulFreeTextSchema, setIssueTitleSchema } from "@paperclipai/shared";
 import type { DoneTierDeclaration } from "@paperclipai/shared/validators/issue";
@@ -22216,9 +22220,14 @@ export function issueRoutes(
       userId: actor.actorType === "user" ? actor.actorId : null,
       runId: actor.runId ?? null,
     };
-    const preparedReviewEntry = reviewEntryPrecondition === undefined ? null : await prepareReviewEntry(
-      db, existing, reviewEntryPrecondition, reviewEntryActor,
-    );
+    // SUP-25006: the forge-only proof runs before the write lock like the
+    // local-clone proof, but measures the default-branch landing entirely from
+    // server-held rows and the trusted forge; the transaction rechecks the
+    // measured digest under the status-write lock.
+    const preparedReviewEntry = reviewEntryPrecondition === undefined ? null
+      : reviewEntryPrecondition.kind === "defaultBranchLanding"
+        ? await prepareForgeReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor)
+        : await prepareReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor);
     const transition = applyIssueExecutionPolicyTransition({
       issue: existing,
       policy: nextExecutionPolicy,
@@ -24153,9 +24162,15 @@ export function issueRoutes(
             await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
             const locked = await svc.getByIdForUpdate(existing.id, tx);
             if (!locked) return null;
-            entryProof = await verifyReviewEntryAtTransition(
-              tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor, preparedReviewEntry, commentBody!,
-            );
+            entryProof = reviewEntryPrecondition.kind === "defaultBranchLanding"
+              ? await verifyForgeReviewEntryAtTransition(
+                  tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor,
+                  preparedReviewEntry as PreparedForgeReviewEntry, commentBody!,
+                )
+              : await verifyReviewEntryAtTransition(
+                  tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor,
+                  preparedReviewEntry as PreparedReviewEntry, commentBody!,
+                );
             // Recompute from the locked state; never persist an unlocked
             // stage selection even if its expected policy still matches.
             Object.assign(issueUpdateData, entryProof.transition.patch);
