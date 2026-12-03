@@ -27,6 +27,7 @@ import {
   workspaceOperations,
   workspaceRuntimeServices,
   type Db,
+  externalObjects,
 } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
@@ -2399,18 +2400,18 @@ type WorkProductLinkRow = {
 
 /**
  * SUP-25777: one read per guard evaluation of the pull requests explicitly linked
- * to the card, as `pullRequestKey` values: its PR mention links and the links of
- * its PR work products (see `workProductPullRequestLinks`) on the repository's
- * forge host. The reader yields null when the work-product read fails.
+ * to the card by a board user or a reviewer (SUP-25804 rule 3), as
+ * `pullRequestKey` values: its PR mention links and the links of its PR work
+ * products (see `workProductPullRequestLinks`) on the repository's forge host.
+ * The reader yields null when a link read fails.
  */
 function cardLinkedPullRequestReader(
   db: Db,
   issue: { id: string; companyId: string; executionPolicy?: unknown },
-  mentionLinkedPrs: readonly LinkedPullRequest[],
 ): (forgeHost: string) => Promise<Set<string> | null> {
-  const readRows = async (): Promise<WorkProductLinkRow[] | null> => {
+  const readLinks = async (): Promise<{ rows: WorkProductLinkRow[]; mentionKeys: string[] } | null> => {
     try {
-      return await db
+      const rows = await db
         .select({
           provider: issueWorkProducts.provider,
           status: issueWorkProducts.status,
@@ -2429,17 +2430,18 @@ function cardLinkedPullRequestReader(
             eq(issueWorkProducts.type, "pull_request"),
           ),
         );
+      return { rows, mentionKeys: await readBoardOrReviewerMentionKeys(db, issue) };
     } catch {
       return null;
     }
   };
-  let read: Promise<WorkProductLinkRow[] | null> | undefined;
+  let read: ReturnType<typeof readLinks> | undefined;
   return async (forgeHost) => {
-    const rows = await (read ??= readRows());
-    if (rows === null) return null;
+    const links = await (read ??= readLinks());
+    if (links === null) return null;
     const host = forgeHostKey(forgeHost);
-    const keys = new Set(mentionLinkedPrs.map((pr) => pullRequestKey(pr.owner, pr.repo, pr.number)));
-    for (const row of rows) {
+    const keys = new Set(links.mentionKeys);
+    for (const row of links.rows) {
       if (!workProductLinkAddedByBoardOrReviewer(row, issue)) continue;
       for (const link of workProductPullRequestLinks(row)) {
         if (link.host === null || link.host === host) keys.add(link.key);
@@ -2447,6 +2449,87 @@ function cardLinkedPullRequestReader(
     }
     return keys;
   };
+}
+
+async function readBoardOrReviewerMentionKeys(
+  db: Db,
+  issue: { id: string; companyId: string; executionPolicy?: unknown },
+): Promise<string[]> {
+  const mentions = await db
+    .select({
+      externalId: externalObjects.externalId,
+      sourceKind: externalObjectMentions.sourceKind,
+      sourceRecordId: externalObjectMentions.sourceRecordId,
+    })
+    .from(externalObjectMentions)
+    .innerJoin(externalObjects, eq(externalObjects.id, externalObjectMentions.objectId))
+    .where(and(
+      eq(externalObjectMentions.companyId, issue.companyId),
+      eq(externalObjectMentions.sourceIssueId, issue.id),
+      eq(externalObjectMentions.objectType, "pull_request"),
+      isNull(externalObjectMentions.createdByPluginId),
+      eq(externalObjects.providerKey, "github"),
+    ));
+  const sourceIds = (kind: string) =>
+    mentions.flatMap((mention) => (mention.sourceKind === kind && mention.sourceRecordId ? [mention.sourceRecordId] : []));
+  const commentIds = sourceIds("comment");
+  const documentIds = sourceIds("document");
+  const reviewers = reviewStageAgentIds(issue.executionPolicy);
+  const allowed = new Set<string>();
+  if (commentIds.length > 0) {
+    const comments = await db
+      .select({
+        id: issueComments.id,
+        authorUserId: issueComments.authorUserId,
+        authorAgentId: issueComments.authorAgentId,
+        derivedAuthorAgentId: issueComments.derivedAuthorAgentId,
+      })
+      .from(issueComments)
+      .where(and(
+        eq(issueComments.companyId, issue.companyId),
+        eq(issueComments.issueId, issue.id),
+        inArray(issueComments.id, commentIds),
+      ));
+    for (const comment of comments) {
+      const agentId = comment.authorAgentId ?? comment.derivedAuthorAgentId;
+      if (writtenByBoardOrReviewer(comment.authorUserId, agentId, reviewers)) allowed.add(comment.id);
+    }
+  }
+  if (documentIds.length > 0) {
+    const revisions = await db
+      .select({
+        documentId: documentRevisions.documentId,
+        createdByUserId: documentRevisions.createdByUserId,
+        createdByAgentId: documentRevisions.createdByAgentId,
+      })
+      .from(documentRevisions)
+      .where(and(
+        eq(documentRevisions.companyId, issue.companyId),
+        inArray(documentRevisions.documentId, documentIds),
+      ));
+    const refused = new Set<string>();
+    for (const revision of revisions) {
+      if (writtenByBoardOrReviewer(revision.createdByUserId, revision.createdByAgentId, reviewers)) {
+        allowed.add(revision.documentId);
+      } else {
+        refused.add(revision.documentId);
+      }
+    }
+    for (const documentId of refused) allowed.delete(documentId);
+  }
+  return mentions.flatMap((mention) => {
+    if (!mention.sourceRecordId || !allowed.has(mention.sourceRecordId)) return [];
+    const match = /^([^/]+)\/([^/]+)#(?:pull|issues)\/([1-9][0-9]*)$/.exec(mention.externalId);
+    return match ? [pullRequestKey(match[1]!, match[2]!, Number(match[3]))] : [];
+  });
+}
+
+function writtenByBoardOrReviewer(
+  userId: string | null,
+  agentId: string | null,
+  reviewers: ReadonlySet<string>,
+): boolean {
+  return agentId ? reviewers.has(agentId.toLowerCase()) : Boolean(userId);
 }
 
 /**
@@ -2487,8 +2570,8 @@ function workProductLinkAddedByBoardOrReviewer(
   issue: { executionPolicy?: unknown },
 ): boolean {
   if (row.authorType === "user") return true;
-  if (row.authorType !== "agent" || !row.authorAgentId) return false;
-  return reviewStageAgentIds(issue.executionPolicy).has(row.authorAgentId.toLowerCase());
+  if (row.authorType !== "agent") return false;
+  return writtenByBoardOrReviewer(null, row.authorAgentId, reviewStageAgentIds(issue.executionPolicy));
 }
 
 async function proveLandingDelegated(
@@ -7722,10 +7805,10 @@ async function evaluateDoneTransitionGuardCore(
   let resolvedPrs = await resolveLinkedPullRequestsWithState(
     db, issue.companyId, issue.id, { includeDrafts: true },
   );
-  // SUP-25777: only these mention links (not the live-discovered PRs added
-  // below, which merely carry the identifier) and the card's PR work products
-  // link a merged PR to the card.
-  const cardLinkedPrs = cardLinkedPullRequestReader(db, issue, resolvedPrs);
+  // SUP-25777: only the card's PR mentions and PR work products (not the
+  // live-discovered PRs added below, which merely carry the identifier) link a
+  // merged PR to the card.
+  const cardLinkedPrs = cardLinkedPullRequestReader(db, issue);
 
   // SUP-13831: zero cached mention rows is a false negative when the PR was
   // never posted with its full URL. Live-discover open PRs carrying the issue
