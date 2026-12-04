@@ -62,8 +62,7 @@ describe.skipIf(!support.supported)("remote workspace reservation authority", ()
       metadata: { remoteWorkspace: authority } }).returning();
     await db.update(issues).set({ executionWorkspaceId: workspace.id, executionWorkspacePreference: "reuse_existing",
       executionWorkspaceSettings: { mode } }).where(eq(issues.id, parent.id));
-    const child = await issueService(db).create(company.id, { parentId: parent.id, title: "Continue the saved work", assigneeAgentId: agent.id });
-    expect(child.executionWorkspaceId).toBe(workspace.id);
+    const child = await createBoundChild(company.id, parent.id, workspace.id, mode, "Continue the saved work", agent.id);
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
       issueId: child.id, status: "running", runtimeMode: "legacy" }).returning();
     const storage = { ...createStorageService(createLocalDiskStorageProvider(join(home, company.id))), provider: "s3" as const };
@@ -72,6 +71,17 @@ describe.skipIf(!support.supported)("remote workspace reservation authority", ()
       existingWorkspaceId: workspace.id, source: authority.source };
     const [boundWorkspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
     return { input, parent, child, workspace: boundWorkspace!, authority, run, agent, company };
+  }
+  // Fork contract (SUP-11260): a child does not inherit the workspace of a finished parent
+  // at create time, so the inherited binding under test is persisted on the task explicitly.
+  async function createBoundChild(companyId: string, parentId: string, workspaceId: string, mode: string,
+    title: string, assigneeAgentId: string) {
+    const created = await issueService(db).create(companyId, { parentId, title, assigneeAgentId });
+    expect(created.executionWorkspaceId).not.toBe(workspaceId);
+    const [bound] = await db.update(issues).set({ executionWorkspaceId: workspaceId,
+      executionWorkspacePreference: "reuse_existing", executionWorkspaceSettings: { mode } })
+      .where(eq(issues.id, created.id)).returning();
+    return bound!;
   }
   const current = async (id: string) => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id)))[0]!;
 
@@ -180,8 +190,8 @@ describe.skipIf(!support.supported)("remote workspace reservation authority", ()
 
   it("grants only one writer when two bound children reserve concurrently", async () => {
     const f = await fixture();
-    const sibling = await issueService(db).create(f.company.id, { parentId: f.parent.id,
-      title: "Another child", assigneeAgentId: f.agent.id });
+    const sibling = await createBoundChild(f.company.id, f.parent.id, f.workspace.id, f.workspace.mode,
+      "Another child", f.agent.id);
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id,
       issueId: sibling.id, status: "running" }).returning();
     const inputs = [f.input, { ...f.input, issueId: sibling.id, runId: run.id }];

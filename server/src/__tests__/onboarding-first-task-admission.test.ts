@@ -83,7 +83,8 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
     const route = path === "root" ? `/api/companies/${f.companyId}/issues` : `/api/issues/${f.issueId}/children`;
     const response = await fetch(`${server.apiUrl}${route}`, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ title: "Bypass proposal", parentId: null, assigneeAgentId: f.agentId, status: "todo" }),
+      // The fork's strict child schema refuses a body-level parentId (the URL names the parent).
+      body: JSON.stringify({ title: "Bypass proposal", ...(path === "root" ? { parentId: null } : {}), assigneeAgentId: f.agentId, status: "todo" }),
     });
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(403);
@@ -771,7 +772,7 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
     await accept(f, await proposal(f));
     const token = createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", f.runId, f.responsibleUserId)!;
     const route = `${server.apiUrl}/api/companies/${f.companyId}/issues`;
-    const body = { title: "Approved child", parentId: f.issueId, idempotencyKey: "owned-rest", assigneeAgentId: f.agentId, status: "backlog" };
+    const body = { title: "Approved child", parentId: f.issueId, idempotencyKey: "owned-rest", assigneeAgentId: f.agentId, status: "backlog", parkDeliberately: true };
     const post = async (input = body) => {
       const response = await fetch(route, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(input) });
       return { response, data: await response.json() };

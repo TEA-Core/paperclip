@@ -1893,10 +1893,9 @@ const ISSUE_BOARD_ROUTES = [
   "PATCH /api/secrets/{id}",
   "POST /api/companies/{companyId}/secret-proposals/{id}/reject",
   "POST /api/secrets/{id}/rotate",
-  "GET /api/tool-connections/{connectionId}/installs",
-  "PUT /api/tool-connections/{connectionId}/installs",
-  "GET /api/tool-gateway/audit",
-  "GET /api/tool-gateway/runtime-slots",
+  // Upstream moved GET/PUT /tool-connections/{id}/installs, GET /tool-gateway/audit and
+  // GET /tool-gateway/runtime-slots behind connection-management guards (no assertBoard);
+  // they publish board_or_agent, so they left this closure (was 54).
 ];
 
 // The 7 instance-admin routes named by SUP-14798 (handler calls assertInstanceAdmin).
@@ -2420,8 +2419,8 @@ describe("openapi auth parity (SUP-14798)", () => {
     return security.some((req: Record<string, unknown>) => AGENT_BEARER in req);
   }
 
-  it("reproduces the issue's 54 board + 7 instance-admin closure counts", () => {
-    expect(ISSUE_BOARD_ROUTES).toHaveLength(54);
+  it("reproduces the issue's 50 board + 7 instance-admin closure counts", () => {
+    expect(ISSUE_BOARD_ROUTES).toHaveLength(50);
     expect(ISSUE_INSTANCE_ADMIN_ROUTES).toHaveLength(7);
     expect(DISCOVERED_BOARD_ROUTES).toHaveLength(10);
     expect(SUP16341_BOARD_ROUTES).toHaveLength(38);

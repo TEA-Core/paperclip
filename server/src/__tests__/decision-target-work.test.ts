@@ -262,7 +262,9 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     await db.transaction(async tx => {
       const scoped = issueService(tx as unknown as typeof db);
       if (deleteFirst) await scoped.remove(targetId);
-      await scoped.update(otherId, { status: "done", actorUserId: userId });
+      // A human completion inside a caller-owned transaction must queue its
+      // activity publications for after the commit (fork db-handle contract).
+      await scoped.update(otherId, { status: "done", actorUserId: userId }, undefined, []);
       if (!deleteFirst) await scoped.remove(targetId);
     });
     expect(await db.select().from(decisionTargetIssues).where(eq(decisionTargetIssues.decisionId, row.id))).toHaveLength(0);

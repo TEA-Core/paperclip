@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { describeIssueRecovery, issueRecoveryFixture } from "./issue-recovery.test-fixture.js";
@@ -10,6 +10,9 @@ describeIssueRecovery("issue recovery production producers and dependencies", ()
   const { start, compete, fixture, completingProvider, quiet, finish, completed } = state;
   it.each(["startup", "committed"])("restores blocker-only and completed-action debt with no assignment candidates (%s)", async mode => {
     const f = await fixture();
+    // The fork creates agent cards as repository_delivery and bounces them only to an agent
+    // whose capabilities say it implements code (canExecuteRecoveryDelivery).
+    await state.db.update(agents).set({ capabilities: "Implements code changes" }).where(eq(agents.id, f.agentId));
     if (mode === "committed") { await start(); await quiet(); }
     const blocker = await issueService(state.db).create(f.companyId, { title: "Orphan blocker", status: "blocked", createdByAgentId: f.agentId });
     const dependent = await issueService(state.db).create(f.companyId, { title: "Blocked dependent", status: "blocked", blockedByIssueIds: [blocker.id] });
@@ -41,7 +44,10 @@ describeIssueRecovery("issue recovery production producers and dependencies", ()
       sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'issue_blockers_resolved'`))).toHaveLength(1);
     expect(await state.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
   }, 90_000);
-  it("settles competing recovery inserts after both owners read an empty source", async () => {
+  // Fork contract: upsertSourceScoped locks the source issue row first (`for update`), so two owners that
+  // both read an empty source serialize on that lock and the second updates the first's action instead
+  // of losing a unique-index race.
+  it("settles competing recovery inserts after both owners read an empty source, serialized on the source row lock", async () => {
     const f = await fixture();
     const issue = await issueService(state.db).create(f.companyId, { title: "Concurrent recovery", status: "todo" });
     const transaction = state.db.transaction.bind(state.db);
@@ -63,8 +69,7 @@ describeIssueRecovery("issue recovery production producers and dependencies", ()
       issueRecoveryActionService(state.db).upsertSourceScoped(input),
       issueRecoveryActionService(state.db).upsertSourceScoped(input),
     ]);
-    expect(conflicts).toHaveLength(1);
-    expect(conflicts[0]).toMatchObject({ cause: { code: "23505", constraint_name: "issue_recovery_actions_active_source_uq" } });
+    expect(conflicts).toEqual([]);
     expect(results.map(result => result.status)).toEqual(["fulfilled", "fulfilled"]);
     const actions = await state.db.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, f.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id)));

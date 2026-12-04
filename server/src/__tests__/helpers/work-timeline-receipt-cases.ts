@@ -45,17 +45,25 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
     expect(result.childIssues.map(issue => issue.id)).toEqual(result.childIssueIds);
     expect(result.newlyCreatedIssues).toHaveLength(1);
     expect(result.newlyCreatedIssues[0]!.id).not.toBe(existing.issue.id);
-    const publicInput = createAcceptedPlanDecompositionSchema.parse({ acceptedPlanRevisionId: ctx.revisionId,
+    // Fork contract: the public issue schemas are strict, so unsupported replay keys are refused instead of stripped.
+    const publicInput = createAcceptedPlanDecompositionSchema.safeParse({ acceptedPlanRevisionId: ctx.revisionId,
       children: [{ ...keyed, conversationAgentId: ctx.agentAId, conversationUserId: ctx.userId }] });
-    for (const unsupported of ["idempotencyKey", "conversationAgentId", "conversationUserId"]) expect(publicInput.children[0]).not.toHaveProperty(unsupported);
+    expect(publicInput.success).toBe(false);
+    const refusedKeys = publicInput.error!.issues.flatMap(issue => issue.code === "unrecognized_keys" ? issue.keys : []);
+    for (const unsupported of ["idempotencyKey", "conversationAgentId", "conversationUserId"]) expect(refusedKeys).toContain(unsupported);
   });
 
   it("keeps the existing serialized watchdog blocker while supported public plan inputs create a fresh child", async () => {
     const db = f.getDb(); const ctx = await acceptedPlanContext(true); const svc = issueService(db);
     const keyed = { title: "Existing serialized child", status: "todo" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() };
     const existing = await svc.createChild(ctx.sourceId, { ...keyed, createdByUserId: ctx.userId });
-    const response = await request(f.createApp(ctx.userId, true)).post(`/api/issues/${ctx.sourceId}/accepted-plan-decompositions`)
+    const app = f.createApp(ctx.userId, true);
+    const refused = await request(app).post(`/api/issues/${ctx.sourceId}/accepted-plan-decompositions`)
       .send({ acceptedPlanRevisionId: ctx.revisionId, children: [keyed] });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(400);
+    const { idempotencyKey: _replayKey, ...supported } = keyed;
+    const response = await request(app).post(`/api/issues/${ctx.sourceId}/accepted-plan-decompositions`)
+      .send({ acceptedPlanRevisionId: ctx.revisionId, children: [supported] });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.childIssueIds).toHaveLength(1);
     const freshId = response.body.childIssueIds[0];
@@ -79,9 +87,14 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
     const parentId = randomUUID(), from = new Date(Date.now() - 1000);
     await db.update(agents).set({ status: "idle" }).where(eq(agents.companyId, companyId));
     await db.insert(issues).values({ id: parentId, companyId, title: "Parent", status: "backlog", assigneeAgentId: agentAId, createdByUserId: userId, createdAt: from });
-    const body = { title: "Canonical child", status: "backlog", assigneeAgentId: agentBId, idempotencyKey: randomUUID() };
-    expect(createChildIssueSchema.parse(body)).not.toHaveProperty("idempotencyKey");
-    const created = await request(f.createApp(userId, true, { companyId, agentId: agentAId })).post(`/api/issues/${parentId}/children`).send(body);
+    // Fork contract: an assigned backlog child that blocks its parent must be parked deliberately.
+    const supported = { title: "Canonical child", status: "backlog", assigneeAgentId: agentBId, parkDeliberately: true };
+    const body = { ...supported, idempotencyKey: randomUUID() };
+    // Fork contract: the strict public schema refuses the replay key rather than stripping it.
+    expect(createChildIssueSchema.safeParse(body).success).toBe(false);
+    const app = f.createApp(userId, true, { companyId, agentId: agentAId });
+    expect((await request(app).post(`/api/issues/${parentId}/children`).send(body)).status).toBe(400);
+    const created = await request(app).post(`/api/issues/${parentId}/children`).send(supported);
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const id = created.body.id;
     const receipt = (await db.select().from(activityLog).where(eq(activityLog.entityId, id))).find(row => row.action === "issue.child_created")!;

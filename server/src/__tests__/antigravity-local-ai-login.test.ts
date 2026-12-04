@@ -12,7 +12,7 @@ vi.mock("../services/local-ai-browser-login.js", () => ({ startLocalBrowserLogin
 vi.mock("../services/local-ai-credentials.js", () => ({ readVerifiedLocalAiCredentialDetails: mocks.credential }));
 vi.mock("../services/ai-connections.js", () => ({ aiConnectionService: () => ({ save: mocks.save }) }));
 vi.mock("../services/delivery-work-notifications.js", () => ({ DELIVERY_QUEUES: { localLoginCleanup: "localLoginCleanup" }, notifyDeliveryWork: mocks.notify }));
-vi.mock("../services/activity-log.js", () => ({ logActivity: mocks.activity }));
+vi.mock("../services/activity-log.js", () => ({ logActivity: mocks.activity, logActivityInTransaction: mocks.activity }));
 import { localAiLoginService } from "../services/local-ai-login.js";
 
 const intent: AiConnectionLoginIntent = { provider: "google", method: "subscription", name: "Google account", ownership: "personal", allAgents: true, agentIds: [] };

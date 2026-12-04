@@ -936,7 +936,11 @@ describe("residual recovery production matrix", () => {
     while (timeline.filter(event => Array.isArray(event) && event[0] === "finished" && event[1] === "native-process-sessions").length <= before && performance.now() < deadline)
       await realDelay(5);
     expect(timeline.filter(event => Array.isArray(event) && event[0] === "finished" && event[1] === "native-process-sessions").length).toBeGreaterThan(before);
-    const expectedPhase = gate === "agent" ? "retryable_failure" : "terminal_failure";
+    // Fork (SUP-11085, FOLD 2c in recovery/service.ts): a paused owner gets a grace-window
+    // hold, not upstream's immediate `blocked` escalation, so the card is still in
+    // progress at resume and the revalidated resumption settles the stateless run
+    // terminally (blocking the card) for both gates.
+    const expectedPhase = "terminal_failure";
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0].phase).toBe(expectedPhase);
     if (gate === "agent") expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].status).toBe("blocked");
     expect((await getRun(run.id)).errorCode).toBe("saved_native_failure");

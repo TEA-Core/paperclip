@@ -331,7 +331,7 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     expect((await f.receipts()).items).toEqual([]);
   });
 
-  it("keeps the proposing run as the source when a person accepts a task suggestion", async () => {
+  it("links an accepted task suggestion without crediting its stored proposing run as authenticated origin", async () => {
     const f = await seed();
     const runId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "succeeded",
@@ -342,7 +342,9 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     const page = await conversationDecisionReceiptsService(db).listCreatedTasks(f.companyId, f.conversationId, {
       actor: { type: "board", userId: f.userId, source: "session", ignoreInstanceAdmin: true }, userId: f.userId,
     });
-    expect(page.items).toMatchObject([{ issueId: accepted.createdIssues[0]!.id, sourceRunId: runId, suggestionInteractionId: suggestion.id }]);
+    // Fork SUP-20121: stored interaction source attribution is not authenticated
+    // run proof, so accepted suggestions create tasks with originRunId null.
+    expect(page.items).toMatchObject([{ issueId: accepted.createdIssues[0]!.id, sourceRunId: null, suggestionInteractionId: suggestion.id }]);
   });
 
   it("rolls back acceptance and all task effects if a later creation fails, and rejects another chat participant", async () => {

@@ -13,6 +13,8 @@ const mockRegistry = vi.hoisted(() => ({
   list: vi.fn(),
   listConfigs: vi.fn(),
   update: vi.fn(),
+  // Fork: plugin activation resolves the enabled-company set for per-company job scoping.
+  listEnabledCompanyIds: vi.fn(async () => [] as string[]),
 }));
 
 vi.mock("../services/plugin-registry.js", () => ({

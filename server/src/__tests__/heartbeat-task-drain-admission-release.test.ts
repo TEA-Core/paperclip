@@ -355,13 +355,20 @@ describeEmbeddedPostgres("heartbeat task-drain admission release", () => {
       await heartbeat.drainActiveRunExecutions();
       const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, error: heartbeatRuns.error })
         .from(heartbeatRuns);
-      expect(runs).toHaveLength(1);
-      expect.soft(runs[0]).toMatchObject({ id: queued!.id, status: "failed", error: expect.stringContaining(acquisitionFailure) });
-      expect.soft(calls).toEqual([{
+      // Fork contract: a setup_failed run keeps the fork's bounded immediate recovery
+      // (issue_continuation_needed) and the stranded sweep's source-scoped owner wake, so
+      // the released run can be followed by further attempts. Each attempt must still
+      // acquire its lease through the preserved plugin worker manager.
+      expect.soft(runs.find(run => run.id === queued!.id)).toMatchObject({ status: "failed", error: expect.stringContaining(acquisitionFailure) });
+      expect.soft(calls[0]).toEqual({
         pluginId, method: "environmentAcquireLease",
         params: expect.objectContaining({ driverKey: provider, companyId, environmentId,
           issueId, agentId, runId: queued!.id, adapterType: "process" }),
-      }]);
+      });
+      const attemptedRunIds = calls.map(({ params }) =>
+        params && typeof params === "object" && "runId" in params ? params.runId : null);
+      expect.soft(attemptedRunIds.sort()).toEqual(runs.map(run => run.id).sort());
+      expect.soft(calls.every(call => call.pluginId === pluginId && call.method === "environmentAcquireLease")).toBe(true);
     } finally {
       await heartbeat.drainActiveRunExecutions();
       await db.update(agents).set({ defaultEnvironmentId: null }).where(eq(agents.id, agentId));

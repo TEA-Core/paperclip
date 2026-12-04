@@ -109,7 +109,7 @@ describe.skipIf(!support.supported)("onboarding approval producer/consumer contr
         const post = async () => {
           const route = path === "decomposition" ? `/api/issues/${f.issueId}/accepted-plan-decompositions`
             : path === "REST child" ? `/api/issues/${f.issueId}/children` : `/api/companies/${f.companyId}/issues`;
-          const child = { title: "Step 1: Discovery and architecture", status: "backlog", workMode: "standard", priority: "medium", assigneeAgentId: workerId };
+          const child = { title: "Step 1: Discovery and architecture", status: "backlog", workMode: "standard", priority: "medium", assigneeAgentId: workerId, ...(path === "decomposition" ? {} : { parkDeliberately: true }) };
           const body = path === "decomposition" ? { acceptedPlanRevisionId: plan.latestRevisionId, children: [child] }
             : path === "REST child" ? child : { ...child, parentId: f.issueId, idempotencyKey: "step-1" };
           const response = await fetch(`${server.apiUrl}${route}`, { method: "POST",

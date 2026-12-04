@@ -378,6 +378,9 @@ vi.mock("../activity-log.js", () => ({
 }));
 
 vi.mock("../issue-recovery-actions.js", () => ({
+  // Fork recovery/service.ts (SUP-14151) reads this at service construction;
+  // the HTTP Stop case builds the real agent routes, which construct it.
+  DEFAULT_RECOVERY_ACTION_MAX_ATTEMPTS: 5,
   issueRecoveryActionService: () => ({
     upsertSourceScoped: state.upsertRecoveryAction,
   }),

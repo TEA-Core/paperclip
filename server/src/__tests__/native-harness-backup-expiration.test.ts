@@ -971,7 +971,8 @@ describeEmbeddedPostgres("native harness backup expiration", () => {
     if (restart) { await backupWorker!.stop(); await coordinator!.stop(); }
     await db.update(agents).set({ status: "terminated", lifecycleState: "terminated" }).where(eq(agents.id, session.agentId));
     await agentService(db).remove(session.agentId);
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, session.runId))).toEqual([]);
+    // Fork contract: agent deletion tombstones the agent and keeps its runs.
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, session.runId))).toHaveLength(1);
     fault.mockRestore();
     if (restart) await startBackups(); else await vi.advanceTimersByTimeAsync(retryAt - Date.now());
     await settled();

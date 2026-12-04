@@ -436,7 +436,15 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       payload: { version: 1, prompt: "Review the work", target: { type: "custom", key: "native_completion_review", revisionId: decision.id } },
     }).returning();
     const wakeId = randomUUID();
-    await db.insert(agentWakeupRequests).values({ id: wakeId, companyId: f.companyId, agentId: reviewer.id, source: "automation", status: "queued" });
+    // Fork reviewer-admission gate: the claim requires the committer's own wake, recorded in a bind_reviewer effect.
+    await db.insert(agentWakeupRequests).values({ id: wakeId, companyId: f.companyId, agentId: reviewer.id, source: "automation", status: "queued",
+      reason: "native_completion_review", idempotencyKey: `native-review:${interaction.id}`,
+      requestedByActorType: "system", requestedByActorId: "native-status-committer",
+      payload: { issueId: f.issueId, nativeReviewInteractionId: interaction.id, nativeReviewDecisionId: decision.id } });
+    await db.insert(statusDecisionEffects).values({ companyId: f.companyId, issueId: f.issueId, decisionId: decision.id,
+      ordinal: 99, effectKind: "bind_reviewer", targetType: "issue_thread_interaction", targetId: interaction.id,
+      idempotencyKey: `native-status:${decision.id}:99`, payload: { interactionId: interaction.id, ownerAgentId: reviewer.id, reviewerWakeId: wakeId },
+      deliveryState: "delivered", deliveredAt: new Date() });
     const seeded = await run(f, { agentId: reviewer.id, status: "queued", runtimeMode: "native", nativeIssueId: f.issueId, wakeupRequestId: wakeId,
       contextSnapshot: { ...runValues().contextSnapshot, nativeReviewInteractionId: interaction.id, nativeReviewDecisionId: decision.id },
     });

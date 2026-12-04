@@ -3431,7 +3431,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
           commitFailure = error instanceof Error ? error.message : String(error);
         }
         try {
-          await runGit(seeded.worktreePath, ["update-ref", "HEAD", seeded.headSha]);
+          await runGit(seeded.worktreePath, ["update-ref", "HEAD", seeded.headSha!]);
         } catch (error) {
           refUpdateFailure = error instanceof Error ? error.message : String(error);
         }

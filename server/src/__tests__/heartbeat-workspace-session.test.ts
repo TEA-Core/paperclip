@@ -3356,7 +3356,7 @@ describe("effective run session config freshness", () => {
     const before = await metadata("/retired-controller");
     const after = await metadata("/replacement-controller");
     const freshness = (next: SessionConfigMetadata) => resolveTaskSessionConfigFreshness({
-      hasTaskSession: true, configuredModel: "gpt-5.4-mini",
+      hasTaskSession: true,
       taskSessionParams: sessionParamsWithConfigMetadata(before), configMetadata: next,
     });
     expect(freshness(after).reset).toBe(false);
@@ -3379,12 +3379,13 @@ describe("effective run session config freshness", () => {
         managedInstructions: { ...managedInstructions, contentHash }, retainManagedInstructionPaths });
     const after = await metadata();
     const decide = (current: SessionConfigMetadata, compatible: SessionConfigMetadata[] = []) => resolveTaskSessionConfigFreshness({
-      hasTaskSession: true, configuredModel: config.model, taskSessionParams: sessionParamsWithConfigMetadata(before),
+      hasTaskSession: true, taskSessionParams: sessionParamsWithConfigMetadata(before),
       configMetadata: current, compatibleConfigMetadata: compatible });
     expect(decide(after)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
     expect(decide(after, [await metadata(undefined, undefined, true)]).reset).toBe(false);
     expect(decide(await metadata("sha256:changed"), [await metadata("sha256:changed", undefined, true)]).reset).toBe(true);
-    expect(decide(await metadata(undefined, "different-model"), [await metadata(undefined, "different-model", true)]).reset).toBe(true);
+    // Fork divergence (SUP-13734): a model swap is not session identity, so it does not rotate the session.
+    expect(decide(await metadata(undefined, "different-model"), [await metadata(undefined, "different-model", true)]).reset).toBe(false);
   });
 
   it("does not read unbounded legacy instructions paths for config fingerprints", async () => {
@@ -4156,11 +4157,11 @@ describe("SUP-13585 / SUP-13733 session workspaceConfig category — resumabilit
         updatedAt: new Date("2026-08-20T11:30:00.000Z"),
         status: "in_review",
         title: "after",
-      },
+      } as typeof baseInput.issueContext,
       projectContext: {
         ...baseInput.projectContext,
         updatedAt: new Date("2026-08-20T11:30:00.000Z"),
-      },
+      } as typeof baseInput.projectContext,
     });
 
     expect(after).toBe(before);
@@ -4234,7 +4235,7 @@ describe("SUP-13585 / SUP-13733 session workspaceConfig category — resumabilit
         // The issue's executionWorkspaceId changed (cc352dbd -> 7eddf776 in the live case),
         // but that is attach-state noise, not a workspace-config change.
         executionWorkspaceId: "ew-row-2",
-      },
+      } as typeof baseInput.issueContext,
       existingExecutionWorkspace: projectExecutionWorkspaceForSessionCategory(reattachedWorkspace as Parameters<typeof projectExecutionWorkspaceForSessionCategory>[0]),
     });
 

@@ -14,6 +14,7 @@ import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { workProductService } from "../services/work-products.js";
+import { SYSTEM_WORK_PRODUCT_WRITER } from "../services/work-product-links.js";
 import { issueService } from "../services/issues.js";
 import { approvalService } from "../services/approvals.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -497,7 +498,7 @@ describe("native reassessment worker lifecycle", () => {
     await start();
     await flush();
     await quiet();
-    await workProductService(db).update(seeded.workProductId, { reviewState: "approved" });
+    await workProductService(db).update(seeded.workProductId, { reviewState: "approved" }, SYSTEM_WORK_PRODUCT_WRITER);
     await flush();
     expect(await status(seeded.issueId)).toBe(required ? "in_progress" : "done");
     const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId));
@@ -516,7 +517,7 @@ describe("native reassessment worker lifecycle", () => {
     await start(); await flush(); await quiet();
     expect(await status(seeded.issueId)).toBe("in_review");
     const products = workProductService(db);
-    if (writer === "update") await products.update(seeded.workProductId, { reviewState: "approved" });
+    if (writer === "update") await products.update(seeded.workProductId, { reviewState: "approved" }, SYSTEM_WORK_PRODUCT_WRITER);
     if (writer === "create" || writer === "primary replacement") await products.createForIssue(seeded.issueId, companyId, {
       ...(writer === "create" ? { id: seeded.workProductId } : {}),
       type: "artifact", provider: "paperclip", title: "Verified artifact", status: "approved", reviewState: "approved",
@@ -554,7 +555,7 @@ describe("native reassessment worker lifecycle", () => {
     await db.update(issueWorkProducts).set({ reviewState: "none" }).where(eq(issueWorkProducts.id, seeded.workProductId));
     await start(); await flush(); await quiet();
     await expect(db.transaction(async tx => {
-      await workProductService(tx as unknown as typeof db).update(seeded.workProductId, { reviewState: "approved" });
+      await workProductService(tx as unknown as typeof db).update(seeded.workProductId, { reviewState: "approved" }, SYSTEM_WORK_PRODUCT_WRITER);
       await vi.advanceTimersByTimeAsync(1000);
       expect(await status(seeded.issueId)).toBe("in_review");
       throw new Error("rollback evidence approval");
@@ -562,7 +563,7 @@ describe("native reassessment worker lifecycle", () => {
     await flush(); await quiet();
     expect(await status(seeded.issueId)).toBe("in_review");
     await db.transaction(async tx => {
-      await workProductService(tx as unknown as typeof db).update(seeded.workProductId, { reviewState: "approved" });
+      await workProductService(tx as unknown as typeof db).update(seeded.workProductId, { reviewState: "approved" }, SYSTEM_WORK_PRODUCT_WRITER);
       await vi.advanceTimersByTimeAsync(1000);
       expect(await status(seeded.issueId)).toBe("in_review");
     });

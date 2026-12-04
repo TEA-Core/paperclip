@@ -1283,7 +1283,7 @@ describe("buildReferencedProjectRunObservability", () => {
 
 describe("buildRunWorkspaceHints", () => {
   const anchorHints = [
-    { workspaceId: "anchor-ws", cwd: "/anchor", repoUrl: "https://example.test/anchor.git", repoRef: "main" },
+    { workspaceId: "anchor-ws", cwd: "/anchor", repoUrl: "https://example.test/anchor.git", repoRef: "main", defaultRef: null },
   ];
 
   it("returns only the anchor hints when no referenced project resolves (flag OFF, inert)", () => {
@@ -1309,7 +1309,7 @@ describe("buildRunWorkspaceHints", () => {
     });
 
     expect(hints).toEqual([
-      { workspaceId: "anchor-ws", cwd: "/anchor", repoUrl: "https://example.test/anchor.git", repoRef: "main" },
+      { workspaceId: "anchor-ws", cwd: "/anchor", repoUrl: "https://example.test/anchor.git", repoRef: "main", defaultRef: null },
       {
         workspaceId: "project-b-ws",
         cwd: "/managed/project-b",

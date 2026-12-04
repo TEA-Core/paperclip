@@ -369,7 +369,12 @@ describe("committed native recovery notice lifecycle", () => {
     const replacementRun = randomUUID();
     try {
       await vi.waitFor(() => { expect(waiting).toBe(true); });
-      const updated = await notice({ ...binding, runId: replacementRun }); expect(updated.id).toBe(pending.id);
+      // Fork contract: upsertSourceScoped first locks the source issue row, which the waiting resolver
+      // already holds, so a re-notice through the service cannot interleave here. Rebind the active
+      // notice to the replacement run directly, as that upsert would, while the resolver waits.
+      await db.update(issueRecoveryActions).set({ fingerprint: replacementRun, evidence: { runId: replacementRun },
+        wakePolicy: { kind: "resume_native_run", runId: replacementRun }, updatedAt: new Date() })
+        .where(eq(issueRecoveryActions.id, pending.id));
     } finally { release(); db.$client.options.debug = previous; await holding; await resolving; }
     expect(await action(pending.id)).toMatchObject({ status: "active", evidence: { runId: replacementRun } });
   });

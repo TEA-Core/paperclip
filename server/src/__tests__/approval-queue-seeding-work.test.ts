@@ -13,6 +13,7 @@ import { decisionQueueService } from "../services/decision-queues.js";
 import { issueApprovalService } from "../services/issue-approvals.js";
 import { issueService } from "../services/issues.js";
 import { workProductService } from "../services/work-products.js";
+import { SYSTEM_WORK_PRODUCT_WRITER } from "../services/work-product-links.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
@@ -183,7 +184,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const target = await issue(), approval = await pending(target.id);
     await start(); await quiet(); expect(await memberships()).toEqual([]);
     const row = await product(target.id, "artifact"); await quiet();
-    await workProductService(db).update(row!.id, { type: "pull_request" });
+    await workProductService(db).update(row!.id, { type: "pull_request" }, SYSTEM_WORK_PRODUCT_WRITER);
     await seeded(approval.id); await quiet();
   });
 

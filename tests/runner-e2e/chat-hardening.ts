@@ -1,5 +1,5 @@
 import { expect } from "@playwright/test";
-import { updateIssueSchema } from "../../packages/shared/src/validators/issue.js";
+import { updateIssueObjectSchema } from "../../packages/shared/src/validators/issue.js";
 import type { RunnerApi } from "./api.js";
 import { readChatOutputDocument, sendChatMessage, type ChatFlowInput, type ChatIssue, type ChatRun } from "./chat-flow.js";
 import { dropChatSendAcknowledgement } from "./lost-send.js";
@@ -15,7 +15,7 @@ export function mutableIssueSnapshot(issue: ChatIssue) {
   // Follow the public mutation contract as it grows. Include relationships and
   // fields governed by dedicated endpoints; omit derived read projections such
   // as inbound references, which a legitimate status reply can add to the chat.
-  const keys = new Set([...Object.keys(updateIssueSchema.shape),
+  const keys = new Set([...Object.keys(updateIssueObjectSchema.shape),
     "id", "companyId", "responsibleUserId", "labels", "blockedBy", "blocks", "watchdog", "sourceTrust"]);
   const record = issue as unknown as Record<string, unknown>;
   return Object.fromEntries([...keys].map(key => [key, record[key]]));

@@ -21,6 +21,7 @@ function issue(input: Partial<Issue> & Pick<Issue, "id" | "companyId" | "title">
   const now = new Date();
   return {
     workMode: "standard",
+    deliveryRequirement: "repository_delivery",
     reviewPolicy: null,
     responsibleUserId: null,
     projectId: null,

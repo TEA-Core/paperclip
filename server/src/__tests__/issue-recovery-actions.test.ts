@@ -58,6 +58,7 @@ import { caseHandoffService } from "../services/case-handoffs.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { noticeMetadataReferencesRecoveryAction } from "../services/recovery/successful-run-handoff.js";
+import type { GitHubTokenResolution } from "../services/github-credential.js";
 
 // SUP-21902: the done-transition guard resolves a company GitHub token and
 // the declared Tier 2 probe head through the commits API. These mocks are
@@ -91,6 +92,24 @@ vi.mock("../services/secrets.js", async (importOriginal) => {
             resolveSecretValue: async () => "test-token",
           }
         : actual.secretService(...args),
+  };
+});
+// secrets.ts now reaches github-credential.ts through its own static imports
+// (instance-settings -> external-agents -> ... -> approval-status-reconciler),
+// so github-credential binds the unmocked secret service while the factory
+// above loads the original module. Gate the token resolvers on the same flag at
+// the credential seam so the Tier 2 and delivery-head reads still get a token.
+vi.mock("../services/github-credential.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/github-credential.js")>();
+  const testToken: GitHubTokenResolution = { token: "test-token", scope: "company", secretName: "GITHUB_TOKEN" };
+  return {
+    ...actual,
+    resolveGitHubToken: (...args: Parameters<typeof actual.resolveGitHubToken>) =>
+      tier2GuardMock.enabled ? Promise.resolve(testToken) : actual.resolveGitHubToken(...args),
+    resolveGitHubTokenForRepo: (...args: Parameters<typeof actual.resolveGitHubTokenForRepo>) =>
+      tier2GuardMock.enabled ? Promise.resolve(testToken) : actual.resolveGitHubTokenForRepo(...args),
+    resolveGitHubTokenCandidatesForRepo: (...args: Parameters<typeof actual.resolveGitHubTokenCandidatesForRepo>) =>
+      tier2GuardMock.enabled ? Promise.resolve([testToken]) : actual.resolveGitHubTokenCandidatesForRepo(...args),
   };
 });
 
@@ -140,8 +159,12 @@ describe("issueRecoveryActionService", () => {
     const error: Error & { cause?: unknown } = new Error("Wrapped database failure");
     error.cause = kind === "unrelated unique constraint" ? { code: "23505", constraint_name: "other_unique_constraint" }
       : kind === "other SQLSTATE" ? { code: "23503", constraint_name: constraint } : error;
+    // The fork locks the source issue row first (`.for("update")`) to serialize
+    // action creation with restore-participant, reads the active action, then
+    // reads the fingerprint's cumulative history (SUP-15847) before inserting.
     const query = { from() { return this; }, where() { return this; }, orderBy() { return this; },
-      limit() { return Promise.resolve([]); } };
+      for() { return Promise.resolve([{ id: "issue" }]); }, limit() { return Promise.resolve([]); },
+      then(onFulfilled?: (rows: unknown[]) => unknown) { return Promise.resolve([]).then(onFulfilled); } };
     const fakeDb = {
       async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> { return fn(fakeDb); },
       select: vi.fn(() => query),
@@ -150,7 +173,7 @@ describe("issueRecoveryActionService", () => {
     await expect(issueRecoveryActionService(fakeDb as never).upsertSourceScoped({ companyId: "company", sourceIssueId: "issue",
       kind: "missing_disposition", cause: "saved-debt", fingerprint: "same-source", nextAction: "Restore existing work." }))
       .rejects.toBe(error);
-    expect(fakeDb.select).toHaveBeenCalledOnce();
+    expect(fakeDb.select).toHaveBeenCalledTimes(3);
     expect(fakeDb.insert).toHaveBeenCalledOnce();
   });
   it("does not reactivate an action resolved between the active read and update", async () => {
@@ -522,7 +545,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     },
   );
 
-  it("converges two service instances after their real inserts compete for one active source", async () => {
+  // Fork contract: upsertSourceScoped locks the source issue row before it reads
+  // or inserts, so the two instances serialize on that row instead of both
+  // racing their inserts (upstream's shape). The second must still converge.
+  it("converges two service instances serialized on the source issue row lock", async () => {
     const { companyId, managerId, sourceIssueId } = await seedCompany();
     const input = { companyId, sourceIssueId, kind: "stranded_assigned_issue" as const, ownerType: "agent" as const,
       ownerAgentId: managerId, cause: "stranded_assigned_issue", fingerprint: "concurrent-source",
@@ -540,10 +566,13 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       issueRecoveryActionService(db).upsertSourceScoped(input)]);
     try {
       await vi.waitFor(async () => {
-        const [waiting] = await db.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
-          where datname = current_database() and state = 'active' and wait_event_type = 'Lock'
-            and query like 'insert into "issue_recovery_actions"%'`);
-        expect(waiting.count).toBe(2);
+        const [waiting] = await db.execute<{ inserts: number; total: number }>(sql`select
+            count(*) filter (where query like 'insert into "issue_recovery_actions"%')::int as inserts,
+            count(*)::int as total
+          from pg_stat_activity
+          where datname = current_database() and state = 'active' and wait_event_type = 'Lock'`);
+        // One insert waits on the table lock; the other upsert waits on the row lock.
+        expect(waiting).toMatchObject({ inserts: 1, total: 2 });
       }, { timeout: 5000, interval: 20 });
     } finally { release(); await lock; await outcomes; }
     const results = await outcomes;
@@ -1180,7 +1209,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   it("escalates stranded assigned work into a source action instead of a recovery issue", async () => {
     const { companyId, coderId, sourceIssue, prefix } = await seedCompany();
     const blockerIssueId = await seedUnresolvedBlocker({ companyId, prefix, relatedIssueId: sourceIssue.id });
-    const enqueueWakeup = vi.fn(async () => null);
+    const enqueueWakeup = vi.fn(async (_agentId: string, _options?: Record<string, unknown>) => null);
     const recovery = recoveryService(db, { enqueueWakeup });
     const latestRun = {
       id: randomUUID(),
@@ -1439,6 +1468,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       agentId: coderId,
       status: "failed",
       errorCode: "adapter_failed",
+      error: null,
+      livenessState: null,
       contextSnapshot: { issueId: sourceIssue.id },
     } as const;
     await recovery.escalateStrandedAssignedIssue({

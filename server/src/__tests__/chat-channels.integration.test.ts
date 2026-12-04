@@ -67460,13 +67460,16 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
                 await heartbeat.resumeQueuedRuns();
                 await heartbeat.drainActiveRunExecutions();
                 const [successor] = await readHeartbeatRunsById(resumed.runId!);
-                expect(successor).toMatchObject({ error: "certified_batch_identity_probe_complete",
+                // Fork setup failures carry the SUP-15275 ` (issue: <identifier> <uuid>)` attribution suffix.
+                expect(successor).toMatchObject({ error: expect.stringMatching(/^certified_batch_identity_probe_complete(?: \(issue: [^)\n]+\))?$/),
                   contextSnapshot: { wakeCommentIds: expectedComments } });
                 expect(successor.contextSnapshot?.queuedCommentSourceWakeIds).toBeUndefined();
                 const [boardReceipt] = await readAgentWakeupRequestsById(boardWake.id);
                 expect(boardReceipt.runId).toBeTruthy();
                 expect(boardReceipt.runId).not.toBe(resumed.runId);
-                expect(initialized).toEqual([
+                // Fork keeps the recovery-owner wake (Fold 2c / D12): the probe failure may also start a
+                // stranded-issue recovery run, which has no chat message; only chat-bound runs are asserted.
+                expect(initialized.filter(entry => entry.messageId !== null)).toEqual([
                   { runId: resumed.runId, messageId: saved.payload.commentId },
                   { runId: boardReceipt.runId, messageId: boardComment!.id },
                 ]);
@@ -70289,7 +70292,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     const settings = instanceSettingsService(db);
     const previousSettings = await settings.getExperimental();
     let providerTurns = 0;
+    // Fork keeps the recovery-owner wake (Fold 2c / D12): once the probe fails the retry run, the stranded-issue
+    // recovery run may legitimately reach the factory. Only the retry run itself must never get a backend.
+    const backendRunIds: string[] = [];
     const backend = vi.fn((execution: NativeExecutionInput): NativeSessionBackend => {
+      backendRunIds.push(execution.binding.runId);
       if (!success) throw new Error("The authorization probe must not create a provider backend");
       const turnId = randomUUID();
       const identity = { companyId, agentId: execution.binding.agentId, issueId: f.issue.id,
@@ -70450,11 +70457,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       expect(late ? lateAuthorizationCompleted : initialized).toEqual(late ? !denied : denied ? [] : [runId]);
       if (denied) expect(attempts).toBeLessThanOrEqual(late ? 3 : 2);
       else expect(attempts).toBe(late ? 3 : 2);
-      expect(backend).toHaveBeenCalledTimes(success ? 1 : 0);
+      if (success) expect(backend).toHaveBeenCalledTimes(1);
+      else expect(backendRunIds).not.toContain(runId);
       expect(providerTurns).toBe(success ? 1 : 0);
       const [run] = await readHeartbeatRunsById(runId);
       expect(run.retryOfRunId).toBe(f.runId);
-      if (!denied && !success) expect(run.error).toBe("execution_authorization_probe_complete");
+      // Fork setup failures carry the SUP-15275 ` (issue: <identifier> <uuid>)` attribution suffix.
+      if (!denied && !success) expect(run.error).toMatch(/^execution_authorization_probe_complete(?: \(issue: [^)\n]+\))?$/);
       if (late) expect(run.runnerProfileJson!.nativeExecutionInput).toEqual(frozenInput);
       if (newOwnerId) expect((await readIssuesById(f.issue.id))[0].executionRunId).toBe(newOwnerId);
       expect((await readHeartbeatRunsByCompanyId(companyId)).filter(value => value.retryOfRunId === f.runId)).toHaveLength(1);

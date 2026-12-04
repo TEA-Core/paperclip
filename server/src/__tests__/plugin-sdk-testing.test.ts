@@ -6,6 +6,7 @@ function seededIssue(input: Partial<Issue> & Pick<Issue, "id" | "companyId" | "t
   const now = new Date();
   return {
     workMode: "standard",
+    deliveryRequirement: "repository_delivery",
     reviewPolicy: null,
     responsibleUserId: null,
     projectId: null,

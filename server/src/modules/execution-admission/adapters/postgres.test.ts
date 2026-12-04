@@ -260,16 +260,17 @@ describe.skipIf(!support.supported)("execution admission storage", () => {
       .toEqual([{ primaryProjectId: a }]);
   });
 
-  it("guards agent deletion while unsettled and removes admissions with the company", async () => {
+  it("keeps admission history through agent tombstoning and removes admissions with the company", async () => {
     const { companyId, agentId, runId, projectIds: [a] } = await fixture();
     const admissionId = randomUUID();
     await admit({ companyId, runId, admissionId, record: record(a, []) });
-    await expect(withAccountingTransaction(db, companyId, tx => deleteAgentDependencies(tx, companyId, agentId)))
-      .rejects.toMatchObject({ status: 409, details: { code: "agent_execution_admission_pending" } });
-    expect(await chargedProjects(admissionId)).toEqual([a]);
-    await settle(companyId, admissionId);
+    // Fork contract: agent deletion tombstones the agent and keeps its runs, so the
+    // admission history stays with them; upstream's admission purge (and its refusal
+    // while an admission is unsettled) belonged to its run hard-delete.
     await withAccountingTransaction(db, companyId, tx => deleteAgentDependencies(tx, companyId, agentId));
-    expect(await db.select().from(admissions).where(eq(admissions.runId, runId))).toEqual([]);
+    expect(await chargedProjects(admissionId)).toEqual([a]);
+    expect(await settle(companyId, admissionId)).toMatchObject({ kind: "settled", releasedProjectIds: [a] });
+    expect(await db.select({ id: admissions.id }).from(admissions).where(eq(admissions.runId, runId))).toHaveLength(1);
 
     const deleted = await fixture();
     const retained = await fixture();

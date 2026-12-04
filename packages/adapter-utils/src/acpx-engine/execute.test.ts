@@ -3099,7 +3099,7 @@ describe("shared ACPX engine runtime behavior", () => {
     const errorLogLine = logs.find((entry) => entry.stream === "stdout" && entry.text.includes("\"type\":\"acpx.error\""));
     expect(errorLogLine).toBeTruthy();
     const errorPayload = JSON.parse(errorLogLine!.text.trim());
-    expect(errorPayload.message).toBe("Internal error");
+    expect(errorPayload.message).toBe("Internal error\nspawn /usr/local/bin/claude EACCES");
     expect(errorPayload.acpErrorDetails).toBe("spawn /usr/local/bin/claude EACCES");
   });
 

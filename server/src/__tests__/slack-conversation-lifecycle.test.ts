@@ -31,7 +31,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, chatConversations, chatEndpoints,
-  chatMessageLinks, chatPublications, companies, createDb, heartbeatRuns, issueApprovals,
+  chatMessageLinks, chatPublications, companies, createDb, heartbeatRuns, issueApprovals, issueMonitorRecoveryClaims,
   issueComments, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations,
   toolApplications, toolConnections, subscribeDatabaseWork, type Db,
 } from "@paperclipai/db";
@@ -44,7 +44,7 @@ import { attentionService } from "../services/attention.js";
 import { companySearchQuerySchema } from "@paperclipai/shared";
 import { companySearchService } from "../services/company-search.js";
 import { recoveryService } from "../services/recovery/service.js";
-import { issueService } from "../services/issues.js"; import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_EXTERNAL_CONVERSATION_TEST_DATABASE_URL");
@@ -109,12 +109,14 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       } },
     }).where(eq(issues.id, f.issueId));
     const state = createHeartbeatRunState(db), preparation = createHeartbeatRunPreparation(db);
+    const deps = createHeartbeatQueueTestDependencies(db), queue = createHeartbeatQueue(db, deps);
     return createHeartbeatScheduling(db, {
       getAgent: state.getAgent, getRun: state.getRun,
       toAgentOrgRow: preparation.toAgentOrgRow, groupAgentOrgRowsByCompany: preparation.groupAgentOrgRowsByCompany,
       issuesSvc: issueService(db), enqueueWakeup,
       getSchedulingSuppression: async () => ({ suppressed: false }), getWorktreeExecutionCutoff: async () => null,
       scheduleBoundedRetryForRun: vi.fn(), claimDueTimerHeartbeat: vi.fn(), parseHeartbeatPolicy: vi.fn(), nextTimerHeartbeatAt: vi.fn(),
+      budgets: deps.budgets, getAgentInvokability: deps.getAgentInvokability, timerBaselineMs: queue.timerBaselineMs,
     });
   }
 
@@ -169,28 +171,45 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     if (mode === "failure") await expect(scheduler.triggerIssueMonitor(f.issueId)).rejects.toThrow("recovery handoff unavailable");
     else await scheduler.triggerIssueMonitor(f.issueId);
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(issue!.monitorNextCheckAt).not.toBeNull();
+    if (mode === "failure") expect(issue!.monitorNextCheckAt).not.toBeNull();
+    else {
+      // Fork divergence (SUP-23786): an owner wake that was not queued is recorded on the exhaustion
+      // episode claim and the monitor clears, instead of staying armed for a re-dispatch.
+      expect(issue!.monitorNextCheckAt).toBeNull();
+      const [claim] = await db.select().from(issueMonitorRecoveryClaims).where(eq(issueMonitorRecoveryClaims.issueId, f.issueId));
+      expect(claim).toMatchObject({ recoveryOutcome: "owner_wake_not_queued", clearReason: "max_attempts_exhausted" });
+    }
     expect(issue!.monitorWakeRequestedAt).toBeNull();
-    expect(await pendingExternalConversationSettlement(db, f.companyId, f.issueId)).toBe(false);
+    // Only a still-armed monitor holds the conversation open; once it clears, settlement is due.
+    expect(await pendingExternalConversationSettlement(db, f.companyId, f.issueId)).toBe(mode === "deferred");
   });
 
-  it.each(["original limit", "later timeout", "stable key"])("consumes accepted monitor recovery after restart (%s)", async scenario => {
+  it.each(["original limit", "later timeout"])("consumes accepted monitor recovery after restart (%s)", async scenario => {
     const f = await fixture();
     const enqueue = vi.fn<HeartbeatSchedulingDependencies["enqueueWakeup"]>(async () => null);
     const scheduler = await exhaustedMonitor(f, enqueue);
-    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
-      source: "automation", status: "completed", runId: f.runId, reason: "issue_monitor_recovery",
-      idempotencyKey: scenario === "stable key"
-        ? `issue-monitor-recovery:${f.issueId}:${issue!.monitorNextCheckAt!.toISOString()}`
-        : `issue-monitor-recovery:${f.issueId}:max_attempts_exhausted:${issue!.monitorNextCheckAt!.toISOString()}`,
-      payload: { issueId: f.issueId } });
     const now = new Date();
     if (scenario === "later timeout") {
-      const policy = issue!.executionPolicy!;
+      const [armed] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const policy = armed!.executionPolicy!;
       await db.update(issues).set({ executionPolicy: { ...policy,
         monitor: { ...policy.monitor as object, timeoutAt: new Date(now.getTime() - 1).toISOString() },
       } }).where(eq(issues.id, f.issueId));
+    }
+    // Re-arming bumps `monitorArmGeneration` and drops earlier claims, so read the arm after the policy write.
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const scheduledAt = issue!.monitorNextCheckAt!;
+    // Fork divergence (SUP-23786): the exhaustion episode is keyed by clear reason, schedule and arm
+    // generation and recorded on a claim; there is no schedule-only wake key to recognise.
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+      source: "automation", status: "completed", runId: f.runId, reason: "issue_monitor_recovery",
+      idempotencyKey: `issue-monitor-recovery:${f.issueId}:max_attempts_exhausted:${scheduledAt.toISOString()}:${issue!.monitorArmGeneration}`,
+      payload: { issueId: f.issueId } });
+    if (scenario === "later timeout") {
+      // The restart sees a different clear reason for the same arm: the recorded claim outcome wins.
+      await db.insert(issueMonitorRecoveryClaims).values({ companyId: f.companyId, issueId: f.issueId,
+        armGeneration: issue!.monitorArmGeneration, clearReason: "max_attempts_exhausted", scheduledAt,
+        recoveryPolicy: "wake_owner", recoveryOutcome: "owner_wake_queued" });
     }
     await scheduler.triggerIssueMonitor(f.issueId, { now });
     expect(enqueue).not.toHaveBeenCalled();
@@ -202,7 +221,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const enqueue = vi.fn<HeartbeatSchedulingDependencies["enqueueWakeup"]>(async () => null);
     const scheduler = await exhaustedMonitor(f, enqueue);
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    const key = `issue-monitor-recovery:${f.issueId}:${issue!.monitorNextCheckAt!.toISOString()}`;
+    const key = `issue-monitor-recovery:${f.issueId}:max_attempts_exhausted:${issue!.monitorNextCheckAt!.toISOString()}:${issue!.monitorArmGeneration}`;
     await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, f.runId));
     await db.transaction(async tx => {
       await createWakeAdmissionWriter().coalesceIntoActiveExecutionRun(createAdmissionTransactionScope(f.companyId, tx as unknown as typeof db), {
@@ -230,13 +249,14 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const previousSchedule = new Date(issue!.monitorNextCheckAt!.getTime() - 60_000).toISOString();
     await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
       source: "automation", status: "completed", runId: f.runId, reason,
-      idempotencyKey: `issue-monitor-recovery:${f.issueId}:${previousSchedule}`,
+      idempotencyKey: `issue-monitor-recovery:${f.issueId}:max_attempts_exhausted:${previousSchedule}:${issue!.monitorArmGeneration}`,
       payload: { issueId: f.issueId } });
     await scheduler.triggerIssueMonitor(f.issueId);
     expect(enqueue).toHaveBeenCalledOnce();
     expect(enqueue.mock.calls[0]![1]?.idempotencyKey).toBe(
-      `issue-monitor-recovery:${f.issueId}:${issue!.monitorNextCheckAt!.toISOString()}`);
-    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.monitorNextCheckAt).not.toBeNull();
+      `issue-monitor-recovery:${f.issueId}:max_attempts_exhausted:${issue!.monitorNextCheckAt!.toISOString()}:${issue!.monitorArmGeneration}`);
+    // Fork divergence (SUP-23786): a wake that was not queued clears the monitor and is recorded on the claim.
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.monitorNextCheckAt).toBeNull();
   });
 
   describe("settlement worker", () => {

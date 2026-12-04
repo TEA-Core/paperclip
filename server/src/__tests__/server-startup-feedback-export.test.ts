@@ -477,6 +477,7 @@ vi.mock("../middleware/logger.js", () => ({
     child: vi.fn(function child(this: unknown) {
       return this;
     }),
+    debug: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
@@ -862,7 +863,9 @@ describe("startServer feedback export wiring", () => {
       v: 1, mode: "cloud", catalogVersion: "2026.720.0", features: {}, plugins: { autoInstall: [] },
     });
     process.env.PAPERCLIP_STORAGE_PROVIDER = "s3";
-    delete process.env.PAPERCLIP_DECISION_SIGNING_SECRET;
+    // Fork divergence (SUP-13017): the decision-signing gate is unconditional and runs at boot before
+    // the Cloud prerequisites, so the secret stays configured (the beforeEach value) and no key file
+    // is ever generated; the refusal is still asserted ahead of DB creation and HTTP setup.
     cloudRuntimeStartupMocks.bootstrap.mockImplementationOnce(realConfig.loadCloudBootstrapConfig);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", undefined);
     vi.stubEnv("DATABASE_URL", buildTestConfig().databaseUrl);
@@ -894,7 +897,8 @@ describe("startServer feedback export wiring", () => {
     vi.stubEnv("DATABASE_URL", buildTestConfig().databaseUrl);
     vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", undefined);
-    vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", undefined);
+    // Fork divergence (SUP-13017): the boot-time decision-signing gate needs a configured secret.
+    vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", "fedcba9876543210fedcba9876543210");
     cloudRuntimeStartupMocks.initialize.mockImplementationOnce(async () => {
       setCloudRuntimeConfigSnapshot({ version: 1, revision: 0, config: null });
       return null;
@@ -1616,7 +1620,7 @@ describe("startServer feedback export wiring", () => {
       expect(heartbeatServiceMock.sweepStaleIssueLocks).not.toHaveBeenCalled();
       expect(heartbeatServiceMock.ingestStaleInReviewChildIssues).toHaveBeenCalledTimes(1);
       expect(intervalCallback).not.toBeNull();
-      intervalCallback?.();
+      (intervalCallback as (() => void) | null)?.();
       // The fork's periodic recovery chain runs its fork-only sweeps in sequence; wait for
       // its tail (the step the retired detector used to follow) before asserting.
       await vi.waitFor(() => {
@@ -1648,6 +1652,7 @@ describe("startServer feedback export wiring", () => {
     }) as typeof setInterval);
     try {
       await startServer();
+      await settleStartupHousekeeping();
       expect(heartbeatServiceMock.detectStaleIssueMonitors).toHaveBeenCalledTimes(1);
       expect(heartbeatInterval.callback).not.toBeNull();
       heartbeatInterval.callback?.();

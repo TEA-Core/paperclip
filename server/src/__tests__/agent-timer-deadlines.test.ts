@@ -78,6 +78,7 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
       scheduleBoundedRetryForRun: vi.fn(), enqueueWakeup,
       parseHeartbeatPolicy: queue.parseHeartbeatPolicy, nextTimerHeartbeatAt: queue.nextTimerHeartbeatAt,
       claimDueTimerHeartbeat: queue.claimDueTimerHeartbeat,
+      budgets: deps.budgets, getAgentInvokability: deps.getAgentInvokability, timerBaselineMs: queue.timerBaselineMs,
     });
     return { company, agent, queue, scheduling, enqueueWakeup, deps };
   }
@@ -353,7 +354,7 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
     await quiet();
   });
 
-  it("reactivates after checkout adopts an execution that finished between its two write attempts", async () => {
+  it("reactivates after checkout adopts an execution that finished after a refused attempt", async () => {
     const f = await fixture({ enabled: true, intervalSec: 600, skipTimerWhenNoActionableWork: true });
     const [oldRun, newRun] = await db.insert(heartbeatRuns).values([
       { companyId: f.company.id, agentId: f.agent.id, status: "running" },
@@ -362,26 +363,16 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
     const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Checkout race",
       status: "backlog", assigneeAgentId: f.agent.id, executionRunId: oldRun.id }).returning();
     await start(f); await quiet();
-    const transaction = db.transaction.bind(db);
-    let firstAttemptSettled = false;
-    const intercepted = vi.spyOn(db, "transaction").mockImplementation(async (work, config) => {
-      const result = await transaction(work, config);
-      if (result === null && !firstAttemptSettled) {
-        firstAttemptSettled = true;
-        intercepted.mockRestore();
-
-
-        await quiet();
-        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, oldRun.id));
-      }
-      return result;
-    });
-    try {
-      expect(await issueService(db).checkout(issue.id, f.agent.id, ["backlog"], newRun.id))
-        .toMatchObject({ status: "in_progress", executionRunId: newRun.id });
-      expect(firstAttemptSettled).toBe(true);
-      await vi.waitFor(() => expect(coordinator!.nextWakeAt()).toBe(now.getTime() + 600_000), { timeout: 3000 });
-    } finally { intercepted.mockRestore(); }
+    // Fork divergence: checkout refuses outright while a live run holds the execution lock
+    // (findLiveIssueExecutionHolder), so upstream's in-transaction second write attempt is
+    // unreachable. The finish-between-attempts window is exercised by the caller's retry instead.
+    await expect(issueService(db).checkout(issue.id, f.agent.id, ["backlog"], newRun.id))
+      .rejects.toThrow("Issue checkout conflict");
+    await quiet();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, oldRun.id));
+    expect(await issueService(db).checkout(issue.id, f.agent.id, ["backlog"], newRun.id))
+      .toMatchObject({ status: "in_progress", executionRunId: newRun.id });
+    await vi.waitFor(() => expect(coordinator!.nextWakeAt()).toBe(now.getTime() + 600_000), { timeout: 3000 });
   });
 
   it("keeps a zero cost cap quiet even when today's positive run cap was also reached", async () => {

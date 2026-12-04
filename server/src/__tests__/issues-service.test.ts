@@ -42,7 +42,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import type { IssueBlockerAttention, IssueRelationIssueSummary } from "@paperclipai/shared";
+import type { IssueBlockerAttention, IssueRelationIssueSummary, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import {
   clampIssueListLimit,
@@ -3397,7 +3397,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       .then((rows) => rows[0]);
 
     expect(row?.executionPolicy?.baseRef).toBe("SUP-15486-carrier");
-    expect((row?.executionPolicy?.stages ?? []).length).toBe(1);
+    expect(row?.executionPolicy?.stages).toHaveLength(1);
 
     // A subsequent PATCH re-targets the base; the value must come back verbatim.
     await svc.update(issue.id, {
@@ -3414,7 +3414,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       .then((rows) => rows[0]);
 
     expect(row?.executionPolicy?.baseRef).toBe("SUP-15486-carrier-followup");
-    expect((row?.executionPolicy?.stages ?? []).length).toBe(1);
+    expect(row?.executionPolicy?.stages).toHaveLength(1);
 
     // An explicit null clears the override while leaving the rest intact.
     await svc.update(issue.id, {
@@ -3431,7 +3431,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       .then((rows) => rows[0]);
 
     expect(row?.executionPolicy?.baseRef ?? null).toBeNull();
-    expect((row?.executionPolicy?.stages ?? []).length).toBe(1);
+    expect(row?.executionPolicy?.stages).toHaveLength(1);
   });
 
   it("rejects create with nonexistent returnAssigneeAgentId", async () => {
@@ -8473,7 +8473,7 @@ describeEmbeddedPostgres("issueService.update Wiki handoff guard", () => {
       version: "0.1.0",
       apiVersion: 1,
       categories: ["automation"],
-      manifestJson: {} as Record<string, unknown>,
+      manifestJson: {} as PaperclipPluginManifestV1,
       status: "ready",
       installOrder: 1,
     });
@@ -8730,7 +8730,7 @@ describeEmbeddedPostgres("issueService.update Wiki handoff guard", () => {
       version: "0.1.0",
       apiVersion: 1,
       categories: ["automation"],
-      manifestJson: {} as Record<string, unknown>,
+      manifestJson: {} as PaperclipPluginManifestV1,
       status: "ready",
       installOrder: 1,
     });
@@ -9062,9 +9062,10 @@ describeEmbeddedPostgres("issueService.create defaultExecutionPolicy inheritance
     commentRequired: true,
     stages: [
       {
+        id: randomUUID(),
         type: "review",
         approvalsNeeded: 1,
-        participants: [{ type: "agent", agentId: defaultPolicyAgentId, userId: null }],
+        participants: [{ id: randomUUID(), type: "agent", agentId: defaultPolicyAgentId, userId: null }],
       },
     ],
   };

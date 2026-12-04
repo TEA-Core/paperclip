@@ -2389,7 +2389,8 @@ describeEmbeddedPostgres("tool gateway service", () => {
     let pendingId = "";
     // A concurrent executor wins the approved -> executing claim immediately
     // before this retry's own claim runs, so the retry settles by waiting.
-    const racingDb = new Proxy(db, {
+    // The claim now runs inside a review-change transaction, so the race hook wraps transaction handles too.
+    const racing = <H extends Pick<typeof db, "update">>(handle: H): H => new Proxy(handle, {
       get(target, prop) {
         if (prop === "update") {
           return (table: Parameters<typeof target.update>[0]) => {
@@ -2414,10 +2415,16 @@ describeEmbeddedPostgres("tool gateway service", () => {
             };
           };
         }
+        if (prop === "transaction") {
+          return (callback: (tx: never) => Promise<unknown>, ...rest: unknown[]) =>
+            (target as unknown as { transaction: (...args: unknown[]) => Promise<unknown> })
+              .transaction((tx: typeof db) => callback(racing(tx) as never), ...rest);
+        }
         const value: unknown = Reflect.get(target, prop, target);
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
+    const racingDb = racing(db);
     const gateway = createTestToolGatewayService(racingDb);
     const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
     const call = () => gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "claim-lost" } });

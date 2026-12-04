@@ -42,7 +42,10 @@ describe("remote harness verification recovery", () => {
             exitCode: failing && selected ? fault === "timeout" ? null : 1 : 0,
             timedOut: failing && selected && fault === "timeout", signal: null, stderr: "", pid: null,
             startedAt: new Date().toISOString(),
-            stdout: input.command === "opencode" ? JSON.stringify({ type: "text", part: { text: "hello" } }) : "",
+            // The fork refuses an undeterminable CLI version (fail-closed), so the
+            // runner reports a stable V1 version the way a real binary does.
+            stdout: input.command === "opencode" && input.args?.includes("--version") ? "1.17.9\n"
+              : input.command === "opencode" ? JSON.stringify({ type: "text", part: { text: "hello" } }) : "",
           };
         },
       },

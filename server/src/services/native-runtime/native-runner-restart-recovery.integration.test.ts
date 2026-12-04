@@ -85,7 +85,7 @@ vi.mock("../../sentry.js", async () => {
     captureRunFailure: mockCaptureRunFailure,
   };
 });
-import { claimNativeRestartRecoveries, currentNativeControllerIdentity, NATIVE_RESTART_RECOVERY_FAILED, type NativeControllerIdentity } from "./native-restart-recovery.js";
+import { claimNativeRestartRecoveries, currentNativeControllerIdentity, NATIVE_RESTART_RECOVERY_FAILED, type NativeControllerIdentity, type NativeRestartRecoveryDisposition } from "./native-restart-recovery.js";
 
 // Exact v5 wire prompt from before the task-monitor upgrade (#15446).
 const historicalPrompt = {
@@ -2017,44 +2017,39 @@ describeEmbeddedPostgres("native runner restart recovery with real processes", (
     }
   });
 
-  it("retries a run-row lock timeout rather than failing the restart recovery pass", async () => {
+  // Upstream #18552 (c0550e7010) replaced the fork's wait-then-retry lock
+  // handling: recovery takes its issue and run rows with SKIP LOCKED and defers
+  // a busy run as `awaiting_evidence / recovery_rows_busy`, so a held run row
+  // neither stalls nor fails the pass and the next pass claims the run.
+  it("defers a held run row instead of waiting on it or failing the restart recovery pass", async () => {
     const fixture = await seedRun("LOCK-RETRY");
-    let signalLocked!: (pid: number) => void;
+    let signalLocked!: () => void;
     let releaseRun!: () => void;
-    const locked = new Promise<number>((resolve) => { signalLocked = resolve; });
+    const locked = new Promise<void>((resolve) => { signalLocked = resolve; });
     const release = new Promise<void>((resolve) => { releaseRun = resolve; });
     const holder = fixture.db.transaction(async (tx) => {
-      const [connection] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid()::int as pid`);
       await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, fixture.runId)).for("update");
-      signalLocked(connection!.pid);
+      signalLocked();
       await release;
     });
-    const holderPid = await locked;
-    const recovering = claimNativeRestartRecoveries({
-      db: fixture.db, controller: successor, restartKind: "hard", runIds: [fixture.runId],
-    });
-    let waitedForRun = false;
+    await locked;
+    let whileHeld: NativeRestartRecoveryDisposition[];
     try {
-      for (let attempt = 0; attempt < 80; attempt += 1) {
-        const [row] = await fixture.db.execute<{ waiting: boolean }>(sql`
-          select exists (
-            select 1 from pg_stat_activity
-            where datname = current_database() and pid <> pg_backend_pid()
-              and ${holderPid} = any(pg_blocking_pids(pid))
-          ) as waiting
-        `);
-        if (row?.waiting) { waitedForRun = true; break; }
-        await delay(25);
-      }
-      // The first 1s lock budget expires while the holder is still active.
-      if (waitedForRun) await delay(1100);
+      // Settles while the holder still holds the row: nothing waited on it.
+      whileHeld = await claimNativeRestartRecoveries({
+        db: fixture.db, controller: successor, restartKind: "hard", runIds: [fixture.runId],
+      });
     } finally {
       releaseRun();
       await holder;
     }
-    expect(waitedForRun).toBe(true);
-    expect(await recovering).toMatchObject([
+    expect(whileHeld).toEqual([{
+      kind: "awaiting_evidence", runId: fixture.runId, reason: "recovery_rows_busy", retryAt: expect.any(Date),
+    }]);
+    expect(await claimNativeRestartRecoveries({
+      db: fixture.db, controller: successor, restartKind: "hard", runIds: [fixture.runId],
+    })).toMatchObject([
       { kind: "bootstrap_incomplete", runId: fixture.runId },
     ]);
   }, 20_000);
@@ -2081,16 +2076,18 @@ describeEmbeddedPostgres("native runner restart recovery with real processes", (
           expect(await claimNativeRestartRecoveries({
             db: fixture.db, controller: successor, restartKind: "hard", runIds: [fixture.runId],
           })).toEqual([{
-            kind: "deferred_lock_conflict",
+            kind: "awaiting_evidence",
             runId: fixture.runId,
-            reason: "native_restart_recovery_lock_conflict",
+            reason: "recovery_rows_busy",
+            retryAt: expect.any(Date),
           }]);
         } catch (error) {
           failures.push(error);
         }
       }
       expect(failures).toEqual([]);
-      expect(warnings).toHaveBeenCalledTimes(20);
+      // A busy-row deferral is routine overlap, not lock contention: no warning.
+      expect(warnings).not.toHaveBeenCalled();
     } finally {
       warnings.mockRestore();
       releaseRun();

@@ -177,6 +177,8 @@ const support = await getEmbeddedPostgresTestSupport();
       await svc.sweepTerminalWorkspaces(100);
       expect(await svc.nextTerminalWorkspaceSweepAt()).toBeNull();
       expect(f.calls.some(call => call.operation.kind === "inspect")).toBe(false);
+      // Fork SUP-14644: once ancestry lets the reaper inspect, storage is removed only on a recorded merged PR.
+      await recordMergedPullRequest(f);
       const events: string[] = [];
       const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.terminalWorkspaces, (event, hints) => {
         events.push(event);

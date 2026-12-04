@@ -317,6 +317,8 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await db.update(issues).set({ parentId: null }).where(eq(issues.id, child.id));
     await f.svc.deleteTrigger(a.trigger.id, {});
     expect(await readTaskCreationProvenance(db, f.companyId, child.id)).toMatchObject({ status: "complete", routineIds: [f.routine.id] });
+    // The fork's routine issue.created audit rows (SUP-24205) reference the caller run.
+    await db.update(activityLog).set({ runId: null }).where(eq(activityLog.runId, caller!.id));
     await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, caller!.id));
     expect((await db.select().from(routineRuns).where(eq(routineRuns.id, second.id)))[0]?.createdByRunId).toBe(caller!.id);
     expect(await readTaskCreationProvenance(db, f.companyId, second.linkedIssueId!)).toMatchObject({ status: "unknown" });
@@ -1630,6 +1632,9 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       const [parent] = await db.insert(issues).values({ companyId, title: "Parent context", status: "backlog",
         responsibleUserId: parentUserId }).returning();
       if (source === "missing") await db.update(companies).set({ defaultResponsibleUserId: null }).where(eq(companies.id, companyId));
+      // Fork contract: only an actor with an active company membership becomes the responsible user.
+      if (source === "board") await db.insert(companyMemberships).values({ companyId, principalType: "user",
+        principalId: boardUserId, status: "active", membershipRole: "member", updatedAt: new Date() });
       const creation = svc.create(companyId, createRoutineSchema.parse({
         title: "Responsibility fallback", assigneeAgentId: agentId, status: "paused",
         ...(source === "parent" ? { parentIssueId: parent.id } : {}),
@@ -3793,30 +3798,28 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         expect(agentRow).toMatchObject({ actorType: "agent", actorId: agentId, agentId });
       });
 
-      it("treats a v7-shaped run id like the activity column does: dropped from the column and from details", async () => {
+      // Upstream validates an agent caller's run before dispatch (validateCreationRun), so a
+      // run id the activity column would drop is now refused outright: nothing is stored.
+      it("refuses a v7-shaped caller run id before dispatch, storing neither the issue nor its audit", async () => {
         const { agentId, companyId, routine, svc } = await seedFixture();
         const v7 = "0191d3a0-7c3e-7abc-8def-0123456789ab";
         await db.insert(heartbeatRuns).values({ id: v7, companyId, agentId, status: "running" });
 
-        const run = await svc.runRoutine(routine.id, { source: "manual" }, { agentId, runId: v7 });
+        await expect(svc.runRoutine(routine.id, { source: "manual" }, { agentId, runId: v7 })).rejects.toMatchObject({ status: 401 });
 
-        const [created] = (await activityService(db).list({ companyId, entityId: run.linkedIssueId!, limit: 100 })).filter((row) => row.action === "issue.created");
-        expect(created!.runId).toBeNull();
-        expect(created!.details).not.toHaveProperty("runId");
+        expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.originId, routine.id))).toEqual([]);
+        expect(await db.select({ id: activityLog.id }).from(activityLog).where(eq(activityLog.runId, v7))).toEqual([]);
       });
 
-      it("drops a caller run id that names no run in this company instead of storing it verbatim", async () => {
-        const { agentId, companyId, routine, svc } = await seedFixture();
+      it("refuses a caller run id that names no run in this company instead of storing it verbatim", async () => {
+        const { agentId, routine, svc } = await seedFixture();
         const badIds = [randomUUID(), "not-a-uuid", `<b>${"x".repeat(16_000)}</b>`];
         for (const badId of badIds) {
-          const run = await svc.runRoutine(routine.id, { source: "manual" }, { agentId, runId: badId });
-          const rows = await activityService(db).list({ companyId, entityId: run.linkedIssueId!, limit: 100 });
-          const created = rows.filter((row) => row.action === "issue.created");
-          expect(created).toHaveLength(1);
-          expect(created[0]!.runId).toBeNull();
-          expect(created[0]!.details).not.toHaveProperty("runId");
-          await db.update(issues).set({ status: "done" }).where(eq(issues.id, run.linkedIssueId!));
+          await expect(svc.runRoutine(routine.id, { source: "manual" }, { agentId, runId: badId })).rejects.toMatchObject({ status: 401 });
         }
+        expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.originId, routine.id))).toEqual([]);
+        const created = await db.select({ details: activityLog.details }).from(activityLog).where(eq(activityLog.action, "issue.created"));
+        expect(JSON.stringify(created)).not.toContain("x".repeat(64));
       });
     });
 

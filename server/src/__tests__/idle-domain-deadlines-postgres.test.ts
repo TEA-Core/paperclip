@@ -257,7 +257,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
           if (input.scopeKind !== "instance") throw new Error("Fixture job must publish instance-scoped state");
           await state.set(pluginId, { ...input, scopeKind: "instance" });
         } } });
-      await store.syncJobDeclarations(pluginId, manifest.jobs);
+      await store.syncJobDeclarations(pluginId, manifest.jobs, [companyId]);
       const [job] = await db.select().from(pluginJobs).where(eq(pluginJobs.pluginId, pluginId));
       expect((await prepare()).blocked).toBe(true);
       resume();

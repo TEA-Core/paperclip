@@ -334,7 +334,7 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     const [coordinator] = await server.db.insert(agents).values({ companyId: f.companyId, name: "Coordinator", status: "active", adapterType: "process" }).returning();
     const origin = await svc.create(f.companyId, { title: "Origin chat", assigneeAgentId: coordinator.id,
       conversationAgentId: coordinator.id, conversationUserId: f.responsibleUserId!, conversationState: "waiting", status: "in_review" });
-    await recordAcceptedChatHandoff(server.db, (await svc.getById(f.issueId))!, origin);
+    await recordAcceptedChatHandoff(server.db, await server.db.select().from(issues).where(eq(issues.id, f.issueId)).then((rows) => rows[0]!), origin);
     const [question] = await server.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: own.id,
       kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Proceed?" } }).returning();
     expect(await send(f)).toMatchObject({ conversationId: own.id });

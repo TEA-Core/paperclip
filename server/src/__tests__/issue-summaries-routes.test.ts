@@ -127,8 +127,9 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     expect(res.body[0].blockerAttention).toMatchObject({ state: "covered", reason: "active_child", sampleBlockerIdentifier: "SUM-9" });
     // Only what the glyph needs: no blocker titles or IDs.
     expect(Object.keys(res.body[0].blockerAttention).sort()).toEqual([
-      "attentionBlockerCount", "coveredBlockerCount", "reason", "sampleBlockerIdentifier",
-      "sampleStalledBlockerIdentifier", "stalledBlockerCount", "state", "unresolvedBlockerCount",
+      "attentionBlockerCount", "childBlockerCount", "computed", "coveredBlockerCount", "explicitBlockerCount",
+      "reason", "sampleBlockerIdentifier", "sampleStalledBlockerIdentifier", "stalledBlockerCount", "state",
+      "unresolvedBlockerCount",
     ]);
     expect(JSON.stringify(res.body)).not.toContain("Running child");
     expect(JSON.stringify(res.body)).not.toContain(child!.id);

@@ -232,6 +232,10 @@ function registerRouteMocks() {
 
   vi.doMock("../services/issues.js", () => ({
     issueService: () => mockIssueService,
+    // The fork's duplicate-run write guard asks whether the issue's execution
+    // holder is terminal or missing. These fixtures keep no heartbeat_runs rows,
+    // so a holder other than the actor's own run is absent from the database.
+    isTerminalOrMissingHeartbeatRun: vi.fn(async () => true),
   }));
 
   vi.doMock("../services/work-products.js", () => ({
@@ -5052,6 +5056,10 @@ describe("agent issue mutation checkout ownership", () => {
       }));
     });
 
+    // Fork contract (#1148, SUP-23801): the reassignment commits first and the
+    // outgoing run is stopped afterwards, so the route never re-reads the run's
+    // Stop fence through the execution-evidence projection the way upstream's
+    // pre-write stop does.
     it("applies the reassignment when the native stop is durably recorded but its owner has not settled yet", async () => {
       const fenced = { ...nativeRun, resultJson: { reassignmentStopRequested: true } };
       mockHeartbeatService.getRun.mockResolvedValueOnce(nativeRun).mockResolvedValue(fenced);
@@ -5062,11 +5070,11 @@ describe("agent issue mutation checkout ownership", () => {
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(ownerRunId, "Cancelled before issue reassignment",
         expect.objectContaining({ errorCode: "issue_reassigned" }));
-      expect(mockHeartbeatService.getRun).toHaveBeenLastCalledWith(ownerRunId, { includeExecutionEvidence: true });
+      expect(mockHeartbeatService.getRun).not.toHaveBeenCalledWith(ownerRunId, { includeExecutionEvidence: true });
       expect(mockIssueService.update).toHaveBeenCalledTimes(1);
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject(reassign);
       expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0])
-        .toBeLessThan(mockIssueService.update.mock.invocationCallOrder[0]!);
+        .toBeGreaterThan(mockIssueService.update.mock.invocationCallOrder[0]!);
     });
 
     it("applies the reassignment when the native owner's acknowledgement is still pending", async () => {
@@ -5093,15 +5101,23 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject(reassign);
     });
 
-    it("still refuses the reassignment when no stop was recorded for a run that is still active", async () => {
+    // Upstream refuses with runner_goal_reassignment_stop_unconfirmed before the
+    // write. The fork commits the reassignment and records the unconfirmed stop
+    // as heartbeat.cancel_failed (SUP-23801), so the operator still sees it.
+    it("records an unconfirmed stop as cancel_failed after the reassignment commits", async () => {
       mockHeartbeatService.getRun.mockResolvedValue(nativeRun);
       mockHeartbeatService.cancelRun.mockResolvedValue(nativeRun);
 
       const res = await request(createApp(boardActor())).patch(`/api/issues/${issueId}`).send(reassign);
 
-      expect(res.status, JSON.stringify(res.body)).toBe(409);
-      expect(res.body.details).toMatchObject({ code: "runner_goal_reassignment_stop_unconfirmed", runId: ownerRunId });
-      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject(reassign);
+      expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        action: "heartbeat.cancel_failed",
+        entityId: ownerRunId,
+        details: expect.objectContaining({ source: "issue_reassigned", issueId }),
+      }));
     });
   });
 
@@ -5153,8 +5169,14 @@ describe("agent issue mutation checkout ownership", () => {
       });
 
       const app = createApp(runActor());
+      // The fork runs the shared done-transition guard before the transaction
+      // (SUP-21910), so a done restore carries a valid Tier 2 declaration here
+      // to reach the native-run lock check this case is about.
+      const resolutionNote = status === "done"
+        ? "Closed at Tier 2 (live): probe `curl -sf https://native-lock.example/ready` head 3b8e1f0c9d2a post-merge: probed the merged head."
+        : undefined;
       const res = await request(app).post(`/api/issues/${issueId}/recovery-actions/resolve`)
-        .send({ actionId: recoveryActionId, outcome: "restored", sourceIssueStatus: status });
+        .send({ actionId: recoveryActionId, outcome: "restored", sourceIssueStatus: status, resolutionNote });
 
       expect(res.status, JSON.stringify(res.body)).toBe(409);
       expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: status });
@@ -5199,12 +5221,12 @@ describe("agent issue mutation checkout ownership", () => {
     });
 
     it("does not intercept a native run handing its task to a human", async () => {
-      // A native handoff still stops the outgoing run first; confirm that stop
-      // so the request reaches the update instead of the stop-unconfirmed 409.
+      // The fork stops the outgoing run after the handoff commits (#1148,
+      // SUP-23801); confirm that stop so no cancel_failed row is recorded.
       mockHeartbeatService.cancelRun.mockResolvedValue({ ...nativeRun, status: "cancelled" });
       const handoff = { assigneeAgentId: null, assigneeUserId: "board-user", status: "in_review" };
 
-      const res = await request(createApp(runActor(), createRunContextDb({}, ownerAgentId, ownerRunId, [], true)))
+      const res = await request(createApp(runActor(), createRunContextDb({}, ownerAgentId, ownerRunId, [], undefined, true)))
         .patch(`/api/issues/${issueId}`).send(handoff);
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
@@ -5212,7 +5234,7 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(ownerRunId, expect.anything(), expect.anything());
       expect(mockIssueService.update).toHaveBeenCalledTimes(1);
       expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0])
-        .toBeLessThan(mockIssueService.update.mock.invocationCallOrder[0]!);
+        .toBeGreaterThan(mockIssueService.update.mock.invocationCallOrder[0]!);
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject(handoff);
     });
 

@@ -78,13 +78,14 @@ describe("canonical instruction revisions", () => {
     await fs.mkdir(path.join(externalRoot, "doctrine"));
     await fs.writeFile(path.join(externalRoot, "doctrine", "mission.md"), "# Mission\n");
     await fs.rm(root, { recursive: true });
+    // The projection reads the persisted agent, not a caller-supplied config: persist the external bundle first.
+    await db.update(agents).set({
+      adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: externalRoot, instructionsEntryFile: "AGENTS.md" },
+    }).where(eq(agents.id, agentId));
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     const previousUmask = process.umask(0o002);
     try {
-      const result = await withAgentsGid(agentsGid!, () => agentInstructionsService(db).updateBundle({
-        ...agent,
-        adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: externalRoot, instructionsEntryFile: "AGENTS.md" },
-      }, { mode: "managed" }));
+      const result = await withAgentsGid(agentsGid!, () => agentInstructionsService(db).updateBundle(agent, { mode: "managed" }));
       expect(result.bundle.rootPath).toBe(root);
       expect((await fs.stat(root)).mode & 0o7777).toBe(0o750);
       expect((await fs.stat(root)).gid).toBe(agentsGid);
@@ -100,12 +101,11 @@ describe("canonical instruction revisions", () => {
   });
   it.skipIf(agentsGid === undefined)("migrates the legacy prompt entry and creates its root without group write under umask 002", async () => {
     await fs.rm(root, { recursive: true });
+    await db.update(agents).set({ adapterConfig: { promptTemplate: "# Legacy prompt" } }).where(eq(agents.id, agentId));
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     const previousUmask = process.umask(0o002);
     try {
-      const result = await withAgentsGid(agentsGid!, () => agentInstructionsService(db).ensureManagedBundle({
-        ...agent, adapterConfig: { promptTemplate: "# Legacy prompt" },
-      }));
+      const result = await withAgentsGid(agentsGid!, () => agentInstructionsService(db).ensureManagedBundle(agent));
       expect(result.state.rootPath).toBe(root);
       expect((await fs.stat(root)).mode & 0o7777).toBe(0o750);
       expect((await fs.stat(root)).gid).toBe(agentsGid);

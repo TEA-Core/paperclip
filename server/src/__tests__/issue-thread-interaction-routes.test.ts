@@ -170,6 +170,10 @@ vi.mock("../services/task-watchdog-scope.js", () => ({
   TASK_WATCHDOG_ORIGIN_KIND: "task_watchdog",
   resolveTaskWatchdogMutationScope: mockResolveTaskWatchdogMutationScope,
   taskWatchdogScopeAllowsIssueMutation: vi.fn(async (_db, scope) => scope),
+  // The fork advances a watchdog run's stop fingerprint after a source-subtree
+  // write (SUP-15257); in these fixtures only the watched issue is in the subtree.
+  issueIsInTaskWatchdogSubtree: vi.fn(async (_db: unknown, _companyId: string, issueId: string, watchedIssueId: string) =>
+    issueId === watchedIssueId),
 }));
 
 vi.mock("../services/trust-preset-resolver.js", () => ({
@@ -1433,6 +1437,7 @@ describe("issue thread interaction routes", () => {
       watchedIssueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       watchdogIssueId: null,
       stopFingerprint: "stop-1",
+      runId: RUN_WATCHDOG,
     });
     const app = await createApp({ type: "agent", agentId: ASSIGNEE_AGENT_ID, companyId: "company-1", runId: RUN_WATCHDOG });
     const res = await request(app)
@@ -4014,7 +4019,7 @@ describe("issue thread interaction routes", () => {
     it("does not let a watchdog create an unrelated standalone task from a conversation", async () => {
       mockResolveTaskWatchdogMutationScope.mockResolvedValue({
         kind: "watchdog", watchdogId: "watchdog-1", companyId: "company-1",
-        watchedIssueId: ISSUE_ID, watchdogIssueId: null, stopFingerprint: "stop-1",
+        watchedIssueId: ISSUE_ID, watchdogIssueId: null, stopFingerprint: "stop-1", runId: RUN_2,
       });
       const response = await request(await createApp({
         type: "agent", agentId: ASSIGNEE_AGENT_ID, companyId: "company-1", runId: RUN_2,
@@ -4083,6 +4088,7 @@ describe("issue thread interaction routes", () => {
       watchedIssueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       watchdogIssueId: null,
       stopFingerprint: "stop-1",
+      runId: RUN_2,
     });
     const watchdogApp = await createApp(actor);
     const watchdog = await request(watchdogApp)

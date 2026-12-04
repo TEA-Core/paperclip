@@ -950,9 +950,19 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
       lease: await lease(), target: first });
     await fs.writeFile(path.join(prepared.remoteRoot, "shared-result.txt"), "from the first task\n");
     const childInput = { title: "Continue saved work", status: "in_progress" as const, assigneeAgentId: ids.agent };
-    const child = inherited ? await issueService(db).create(ids.company, { ...childInput, parentId: ids.issue })
+    const created = inherited ? await issueService(db).create(ids.company, { ...childInput, parentId: ids.issue })
       : (await db.insert(issues).values({ ...childInput, companyId: ids.company, projectId, projectWorkspaceId: sourceId }).returning())[0]!;
-    if (inherited) expect(child.executionWorkspaceId).toBe(reserved.id);
+    // Fork contract (SUP-14139): only the shared_workspace plan carrier is inherited from a
+    // parent-sourced row at create time; an isolated (non-carrier) or operator_branch row is
+    // declined, so that binding is persisted on the child explicitly.
+    if (inherited) {
+      if (mode === "shared_workspace") expect(created.executionWorkspaceId).toBe(reserved.id);
+      else expect(created.executionWorkspaceId).not.toBe(reserved.id);
+    }
+    const child = inherited && mode !== "shared_workspace"
+      ? (await db.update(issues).set({ executionWorkspaceId: reserved.id, executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: { mode } }).where(eq(issues.id, created.id)).returning())[0]!
+      : created;
     const secondIssue = child.id, secondRun = randomUUID(), secondLease = randomUUID();
     await db.insert(heartbeatRuns).values({ id: secondRun, companyId: ids.company, agentId: ids.agent,
       nativeIssueId: secondIssue, runtimeMode: "native", status: "running" });

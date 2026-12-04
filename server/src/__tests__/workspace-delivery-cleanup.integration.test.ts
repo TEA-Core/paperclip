@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { createDb, executionWorkspaces, heartbeatRuns, issues, plugins, projectWorkspaces, workspaceOperations } from "@paperclipai/db";
+import { createDb, executionWorkspaces, heartbeatRuns, issues, issueWorkProducts, plugins, projectWorkspaces, workspaceOperations } from "@paperclipai/db";
 import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { preparePluginWorkspace } from "../services/plugin-workspaces.js";
@@ -31,6 +31,12 @@ const support = await getEmbeddedPostgresTestSupport();
     const [receipt] = await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: workspace.id,
       heartbeatRunId: f.runId, issueId: f.issueId, phase: "workspace_finalize", status: "succeeded", finishedAt: new Date(),
       metadata: { pluginWorkspace: { providerType: "plugin", inspection: { kind: "finalized", headSha: "a".repeat(40), branchName: workspace.branchName } } } }).returning();
+    // Fork contract (SUP-14644): the reaper removes provider storage only on a recorded merged
+    // PR (status "merged" + mergedAt). Upstream's discovered delivery proof stays an additional
+    // gate before inspection and removal, so every fixture records the merged delivery.
+    await db.insert(issueWorkProducts).values({ companyId: f.companyId, issueId: f.issueId, type: "pull_request",
+      provider: "github", title: "Delivery", status: "merged",
+      metadata: { mergedAt: new Date().toISOString(), headSha: "a".repeat(40) } });
     let clock = new Date();
     let proof: GitHubWorkspaceDeliveryResult = { status: "not_delivered" };
     const resolve = vi.fn(async (_input: GitHubWorkspaceDeliveryInput) => proof);
@@ -80,7 +86,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await startup;
     }
   });
-  it("retries a known commit remotely and inspects only after delivery without a work product", async () => {
+  it("retries a known commit remotely and inspects only after delivery is proven", async () => {
     const f = await fixture();
     await f.service.sweepTerminalWorkspaces();
     expect(f.resolve).toHaveBeenCalledWith(expect.objectContaining({ headSha: "a".repeat(40), destinationRef: "main", pullRequests: [], projectSource: { projectId: f.input.projectId, workspaceId: f.input.projectWorkspaceId } }));

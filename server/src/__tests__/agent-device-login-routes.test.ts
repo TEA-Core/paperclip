@@ -365,10 +365,9 @@ function boardActor(userId: string, companyIds: string[] = [COMPANY_1, COMPANY_2
 }
 
 async function loadRouteModules() {
-  return Promise.all([
-    vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),
-    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-  ]);
+  const routes = await vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js");
+  const middleware = await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js");
+  return [routes, middleware] as const;
 }
 
 async function createApp() {

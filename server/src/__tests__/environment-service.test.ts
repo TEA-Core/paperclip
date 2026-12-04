@@ -1314,7 +1314,7 @@ describeEmbeddedPostgres("environmentService leases", () => {
     const reconciled = await svc.ensureManagedSandboxEnvironment({ ...input, name: "Managed sandbox",
       description: "New description", extraMetadata: { platformLabel: "new label" } });
     expect(reconciled.action).toBe("updated");
-    const freshness = resolveTaskSessionConfigFreshness({ hasTaskSession: true, configuredModel: "model-a",
+    const freshness = resolveTaskSessionConfigFreshness({ hasTaskSession: true,
       taskSessionParams, configMetadata: await metadata(reconciled.environment) });
     expect(freshness).toMatchObject({ reset: false, changedCategories: [] });
     expect(reconciled.environment.updatedAt).toEqual(revision);
@@ -1322,7 +1322,7 @@ describeEmbeddedPostgres("environmentService leases", () => {
       eq(activityLog.action, "environment.managed_stock_updated")))).toHaveLength(1);
     const changed = await svc.ensureManagedSandboxEnvironment({ ...input, name: "Managed sandbox",
       description: "New description", extraMetadata: { platformLabel: "new label" }, config: { snapshot: "snapshot-b" } });
-    expect(resolveTaskSessionConfigFreshness({ hasTaskSession: true, configuredModel: "model-a",
+    expect(resolveTaskSessionConfigFreshness({ hasTaskSession: true,
       taskSessionParams, configMetadata: await metadata(changed.environment) })).toMatchObject({
       reset: true, changedCategories: ["environment"],
     });

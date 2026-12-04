@@ -99,13 +99,21 @@ describe.skipIf(!support.supported)("inherited remote workspace heartbeat wait",
       expect(retries).toHaveLength(1);
       expect(retries[0]).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "workspace_busy" });
       const [bound] = await db.select().from(issues).where(eq(issues.id, child.id));
-      expect(bound).toMatchObject({ executionRunId: retries[0].id, executionWorkspaceId: workspace.id });
+      // Fork contract: a workspace_busy retry claims the task lock on promotion,
+      // so the deferral releases the cancelled run's lock instead of handing it over.
+      expect(bound).toMatchObject({ executionRunId: null, executionWorkspaceId: workspace.id });
       expect(bound.status).not.toBe("blocked");
       expect((await db.select().from(environmentLeases)).filter(lease => lease.heartbeatRunId === run!.id)).toEqual([]);
       expect(readRemoteWorkspaceAuthority((await db.select().from(executionWorkspaces)
         .where(eq(executionWorkspaces.id, workspace.id)))[0].metadata)).toEqual(authority);
-      if (action === "Stop") await heartbeat.cancelRun(retries[0].id);
+      // A Stop is issued the way the board Stop route issues it. Fork contract: a bare
+      // control-plane cancel of a parked retry is not an operator stop, so fork recovery
+      // routing would queue a continuation for the still-assigned task.
+      if (action === "Stop") await heartbeat.cancelRun(retries[0].id, "Cancelled by a board operator", {
+        suppressImmediateRecovery: true, resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
       expect((await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 5 * 60_000))).runIds).not.toContain(retries[0].id);
+      await heartbeat.drainActiveRunExecutions();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, retries[0].id))).toEqual([]);
       if (action === "reassignment") {
         expect(reassignmentInjected).toBe(true);
         expect(await heartbeat.getRun(retries[0].id)).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
@@ -258,8 +266,14 @@ describe.skipIf(!support.supported)("inherited remote workspace heartbeat wait",
 
   it("stops waiting for an ended writer whose save stayed unsettled past the holder cutoff", async () => {
     const f = await terminalWriterFixture(new Date(Date.now() - 2 * 60 * 60_000));
-    expect(f.run).toMatchObject({ status: "failed", error: "The workspace still has an unfinished writer or save operation." });
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.run.id))).toEqual([]);
+    // Fork contract: run failure messages carry the owning issue's attribution.
+    expect(f.run).toMatchObject({ status: "failed",
+      error: `The workspace still has an unfinished writer or save operation. (issue: ${f.workspace.sourceIssueId})` });
+    // Fork contract (SUP-15589): `setup_failed` keeps one immediate continuation on the
+    // release path, so the only successor allowed is that continuation, never a workspace wait.
+    const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.run.id));
+    expect(successors.filter(row => row.scheduledRetryReason === "workspace_busy"
+      || row.contextSnapshot?.retryReason !== "issue_continuation_needed")).toEqual([]);
     expect(readRemoteWorkspaceAuthority(f.current.metadata)).toEqual(f.authority);
   });
 });

@@ -47,7 +47,14 @@ const DELETE_METHOD = "DELETE" as never;
     const [row] = await db.execute<{ blocked: boolean }>(sql`SELECT EXISTS (${sql.raw(query)} AND a.kind = ${kind}) AS blocked`);
     return row.blocked;
   };
+  // The fork refuses a master key file that disagrees with PAPERCLIP_SECRETS_MASTER_KEY. Tests here pin
+  // the env key to "a" * 64, so the suite's key file holds the same key instead of a generated one.
+  let masterKeyDirectory: string | undefined, previousMasterKeyFile: string | undefined;
   beforeAll(async () => {
+    masterKeyDirectory = await mkdtemp(path.join(tmpdir(), "idle-history-master-key-"));
+    previousMasterKeyFile = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = path.join(masterKeyDirectory, "master.key");
+    await writeFile(process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE, "a".repeat(64), { mode: 0o600 });
     if (!externalDatabaseUrl) database = await startEmbeddedPostgresTestDatabase("idle-history-");
     db = tables.createDb(externalDatabaseUrl ?? database!.connectionString, { maxConnections: 4 });
   }, 90_000);
@@ -55,7 +62,12 @@ const DELETE_METHOD = "DELETE" as never;
     await tx.execute(sql`SET LOCAL client_min_messages = warning`);
     await tx.execute(sql`TRUNCATE companies CASCADE`);
   }); });
-  afterAll(async () => { await db?.$client.end({ timeout: 1 }); await database?.cleanup(); });
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 }); await database?.cleanup();
+    if (previousMasterKeyFile === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+    else process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = previousMasterKeyFile;
+    if (masterKeyDirectory) await rm(masterKeyDirectory, { recursive: true, force: true });
+  });
 
   async function seed() {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();

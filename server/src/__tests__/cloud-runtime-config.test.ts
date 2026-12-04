@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { applyPendingMigrations, closeRegisteredClients, createDb, instanceSettings, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { paperclipConfigSchema } from "@paperclipai/shared";
+import { resetBootEnvForTests } from "@paperclipai/shared/boot-env";
 import { loadCloudBootstrapConfig, loadConfig } from "../config.js";
 import { readConfigFile } from "../config-file.js";
 import {
@@ -50,6 +51,8 @@ function legacyConfig() {
 }
 
 beforeEach(() => {
+  // The fork pins the config path in the boot-env plan at config.ts import; drop it so the per-test PAPERCLIP_CONFIG below is honoured.
+  resetBootEnvForTests();
   home = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-runtime-config-"));
   configPath = path.join(home, "config.json");
   vi.stubEnv("PAPERCLIP_HOME", home);

@@ -44,10 +44,10 @@ const mockAccessService = vi.hoisted(() => ({
 }));
 
 const mockHeartbeatService = vi.hoisted(() => ({
-  wakeup: vi.fn(async (_agentId: string, _wakeup: { reason?: string }) => undefined),
+  wakeup: vi.fn(async (_agentId: string, _wakeup: { reason?: string }): Promise<unknown> => undefined),
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async (): Promise<unknown> => null),
-  getActiveRunForAgent: vi.fn(async () => null),
+  getActiveRunForAgent: vi.fn(async (): Promise<unknown> => null),
   cancelRun: vi.fn(async (): Promise<unknown> => null),
 }));
 
@@ -67,7 +67,9 @@ const mockAgentService = vi.hoisted(() => ({
   resolveByReference: vi.fn(),
 }));
 
-const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
+const mockLogActivity = vi.hoisted(() =>
+  vi.fn(async (_db: unknown, _input: { action?: string; details?: unknown }, ..._rest: unknown[]) => undefined),
+);
 const mockSyncCommentReferences = vi.hoisted(() => vi.fn(async () => undefined));
 const mockTxInsertValues = vi.hoisted(() => vi.fn(async () => undefined));
 const mockTxInsert = vi.hoisted(() =>
@@ -105,7 +107,13 @@ const makeDbSelectWhereNode = vi.hoisted(() => () => {
   };
   return node;
 });
-const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => makeDbSelectWhereNode()));
+// Widened to any thenable row source so per-test overrides may return a bare
+// `{ then }` node; the default node still supports every chained shape.
+type DbSelectWhereNode = {
+  then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) => unknown;
+  [key: string]: unknown;
+};
+const mockDbSelectWhere = vi.hoisted(() => vi.fn((): DbSelectWhereNode => makeDbSelectWhereNode()));
 // The done-transition guard resolves linked pull requests with a joined
 // select. These route tests only need that lookup to answer "no linked PRs".
 const mockDbSelectJoined = vi.hoisted(() => () => {
@@ -121,7 +129,10 @@ const mockDbSelectJoined = vi.hoisted(() => () => {
   return query;
 });
 const mockDbSelectFrom = vi.hoisted(() =>
-  vi.fn((_table: unknown) => ({ where: mockDbSelectWhere, innerJoin: mockDbSelectJoined })),
+  vi.fn((_table: unknown): { where: (...args: unknown[]) => unknown; innerJoin: () => unknown } => ({
+    where: mockDbSelectWhere,
+    innerJoin: mockDbSelectJoined,
+  })),
 );
 const mockDbSelect = vi.hoisted(() =>
   vi.fn(() => ({ from: mockDbSelectFrom })),
@@ -162,8 +173,8 @@ const mockIssueThreadInteractionService = vi.hoisted(() => ({
   listForIssue: vi.fn(async () => []),
 }));
 const mockIssueRecoveryActionService = vi.hoisted(() => ({
-  getActiveForIssue: vi.fn(async () => null),
-  getLiveContinuationForIssue: vi.fn(async () => null),
+  getActiveForIssue: vi.fn(async (): Promise<unknown> => null),
+  getLiveContinuationForIssue: vi.fn(async (): Promise<unknown> => null),
   // Present so that a test which returns a non-null active action exercises the
   // post-write revalidation instead of logging a "not a function" warning from
   // its catch. Returns a truthy row: `revalidateActiveSourceRecovery` warns on a
@@ -1202,7 +1213,7 @@ describe("issue comment reopen routes", () => {
       };
     }
 
-    async function reopenViaComment(issue: Record<string, unknown>) {
+    async function reopenViaComment(issue: ReturnType<typeof makeIssue>) {
       mockIssueService.getById.mockResolvedValue(issue);
       mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
         makeIssueUpdateReceipt(issue, patch));

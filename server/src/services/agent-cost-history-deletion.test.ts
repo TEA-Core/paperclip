@@ -5,6 +5,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 
+// Fork contract: purge tombstones the agent (row kept with `status: "deleted"`)
+// and keeps its runs and every accounting row, so cost/finance history that
+// references the agent never blocks the purge (upstream refuses it with
+// `agent_cost_history_retained` because its purge hard-deletes the runs).
 describe("agent purge with retained cost history", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -25,37 +29,38 @@ describe("agent purge with retained cost history", () => {
     companyId, usageKind: "decision", provider: "anthropic", model: "claude", costCents: 1, occurredAt: new Date(), ...values,
   }).returning();
 
-  async function expectRetained(f: Awaited<ReturnType<typeof fixture>>) {
-    await expect(createAgentLifecycle(db).purgeAgent(f.agentId)).rejects.toMatchObject({ status: 409,
-      details: { code: "agent_cost_history_retained" } });
+  async function expectTombstonedWithRuns(f: Awaited<ReturnType<typeof fixture>>) {
+    expect(await createAgentLifecycle(db).purgeAgent(f.agentId)).toMatchObject({ id: f.agentId, status: "deleted" });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id))).toHaveLength(1);
-    expect(await db.select().from(agents).where(eq(agents.id, f.agentId))).toMatchObject([{ lifecycleState: "terminated" }]);
+    expect(await db.select().from(agents).where(eq(agents.id, f.agentId))).toMatchObject([{
+      status: "deleted", name: "Deleted agent", lifecycleState: "terminated", metadata: { tombstone: true },
+    }]);
   }
 
-  it("refuses before cleanup when a cost event references one of the agent's runs", async () => {
+  it("tombstones and keeps a cost event that references one of the agent's runs", async () => {
     const f = await fixture();
     const [event] = await cost(f.companyId, { heartbeatRunId: f.run.id });
-    await expectRetained(f);
+    await expectTombstonedWithRuns(f);
     expect(await db.select().from(costEvents).where(eq(costEvents.id, event!.id))).toEqual([event]);
   });
 
-  it("refuses when a cost event is attributed to the agent", async () => {
+  it("tombstones and keeps a cost event attributed to the agent", async () => {
     const f = await fixture();
-    await cost(f.companyId, { usageKind: "agent", agentId: f.agentId });
-    await expectRetained(f);
+    const [event] = await cost(f.companyId, { usageKind: "agent", agentId: f.agentId });
+    await expectTombstonedWithRuns(f);
+    expect(await db.select().from(costEvents).where(eq(costEvents.id, event!.id))).toEqual([event]);
   });
 
-  it("refuses when a finance event references one of the agent's runs", async () => {
+  it("tombstones and keeps a finance event that references one of the agent's runs", async () => {
     const f = await fixture();
     const [event] = await db.insert(financeEvents).values({ companyId: f.companyId, heartbeatRunId: f.run.id,
       eventKind: "usage", biller: "anthropic", amountCents: 1, occurredAt: new Date() }).returning();
-    await expectRetained(f);
+    await expectTombstonedWithRuns(f);
     expect(await db.select().from(financeEvents).where(eq(financeEvents.id, event!.id))).toEqual([event]);
   });
 
-  it("still purges an agent whose runs have no cost history", async () => {
+  it("tombstones an agent whose runs have no cost history and keeps the runs", async () => {
     const f = await fixture();
-    expect(await createAgentLifecycle(db).purgeAgent(f.agentId)).toMatchObject({ id: f.agentId });
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id))).toHaveLength(0);
+    await expectTombstonedWithRuns(f);
   });
 });

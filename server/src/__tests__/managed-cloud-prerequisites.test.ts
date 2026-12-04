@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { createStorageProviderFromConfig } from "../storage/provider-registry.js";
 import { createLocalEncryptedCipher } from "../secrets/local-encrypted-provider.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetBootEnvForTests } from "@paperclipai/shared/boot-env";
 import { loadConfig } from "../config.js";
 import { readConfigFile } from "../config-file.js";
 import { readLegacyCloudRuntimeConfig } from "../services/cloud-runtime-config.js";
@@ -18,6 +19,8 @@ let configDir: string;
 
 beforeEach(() => {
   setCloudRuntimeConfigSnapshot({ version: 1, revision: 0, config: null });
+  // The fork pins the config path in the boot-env plan at config.ts import; drop it so the per-test PAPERCLIP_CONFIG below is honoured.
+  resetBootEnvForTests();
   configDir = mkdtempSync(path.join(tmpdir(), "paperclip-cloud-config-"));
   vi.stubEnv("PAPERCLIP_CONFIG", path.join(configDir, "config.json"));
   vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", managed);

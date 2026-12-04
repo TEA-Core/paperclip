@@ -257,7 +257,8 @@ describe("execution workspace runtime control conflict and failure reconciliatio
   beforeAll(async () => {
     // Route-module transformation is fixture setup, outside the HTTP control
     // operation whose latency each test measures.
-    await Promise.all([import("../routes/execution-workspaces.js"), import("../middleware/index.js")]);
+    await import("../routes/execution-workspaces.js");
+    await import("../middleware/index.js");
   }, 30_000);
   beforeEach(() => {
     vi.clearAllMocks();

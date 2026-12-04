@@ -161,7 +161,12 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
       await db.update(projects).set({ executionWorkspacePolicy: { enabled: true, allowIssueOverride: false, storageProviderPluginId: storage.pluginId } }).where(eq(projects.id, storage.input.projectId));
       const changed = await execute(f);
       expect(changed.input.runtime.sessionId).toBeNull();
-      expect(changed.finished.resultJson).toMatchObject({ configFreshness: { session: { reset: true, changedCategories: ["workspaceConfig"] } } });
+      // Fork: allowIssueOverride=false drops the issue's workspaceStrategy from the
+      // adapter config (buildExecutionWorkspaceAdapterConfig), so an issue strategy
+      // override also rotates the adapterConfig category.
+      const overrideDropsStrategy = Boolean(settings && "workspaceStrategy" in settings);
+      expect(changed.finished.resultJson).toMatchObject({ configFreshness: { session: { reset: true,
+        changedCategories: overrideDropsStrategy ? ["adapterConfig", "workspaceConfig"] : ["workspaceConfig"] } } });
       const [retained] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, bound.executionWorkspaceId!));
       expect(retained.metadata?.workspaceProviderOwner).toBe(storage.pluginId);
     } finally {
@@ -172,7 +177,9 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
       await db.delete(plugins).where(eq(plugins.id, storage.pluginId));
       await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false, enableIsolatedWorkspacesByDefault: false });
     }
-  });
+    // Three adapter dispatches take ~9s alone; a 15s default timeout under the
+    // loaded serial shard abandons the spy restore and overflows the next case.
+  }, 60_000);
 
   // FORK DIVERGENCE (SUP-13734): a configured-model change alone keeps the task session.
   it("keeps the task session through a configured-model change (fork SUP-13734)", async () => {

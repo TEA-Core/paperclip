@@ -3102,7 +3102,7 @@ describe("IssueProperties", () => {
 
     renderMonitor(createIssue({
       status: "blocked",
-      executionPolicy: createExecutionPolicy({ monitor: { ...baseMonitorState, nextCheckAt: at(-18) } }),
+      executionPolicy: createExecutionPolicy({ monitor: { ...basePolicyMonitor, nextCheckAt: at(-18) } }),
       executionState: createExecutionState({ monitor: { ...baseMonitorState, nextCheckAt: at(-18) } }),
     }));
     await flush();

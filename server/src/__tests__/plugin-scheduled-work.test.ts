@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { createDb, plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
+import { createDb, companies, plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createPluginJobScheduler } from "../services/plugin-job-scheduler.js";
@@ -17,7 +17,7 @@ const external = resolveExternalTestDatabaseUrl("PAPERCLIP_PLUGIN_SCHEDULE_TEST_
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("plugin job scheduling without idle polling", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
-  let db: ReturnType<typeof createDb>, pluginId: string;
+  let db: ReturnType<typeof createDb>, pluginId: string, companyId: string;
   let scheduler: ReturnType<typeof createPluginJobScheduler> | undefined;
   let coordinator: ReturnType<typeof createDeliveryWorkCoordinator> | undefined;
   let available = true, draining = false;
@@ -29,9 +29,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     db = createDb(external ?? temporary!.connectionString, { maxConnections: 6, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
   }, 30_000);
   beforeEach(async () => {
-    pluginId = randomUUID(); available = true; draining = false; events = new EventEmitter(); errors.length = 0;
+    pluginId = randomUUID(); companyId = randomUUID(); declared = new Map(); available = true; draining = false; events = new EventEmitter(); errors.length = 0;
     rpc.mockReset(); rpc.mockResolvedValue({});
     await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: pluginId, version: "1.0.0", manifestJson: {} as never });
+    await db.insert(companies).values({ id: companyId, name: "Plugin schedule fixture", issuePrefix: `P${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}` });
     await Promise.all(Array.from({ length: 6 }, () => db.execute(sql`select pg_sleep(0.01)`)));
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"], shouldAdvanceTime: true });
     // Retry tests must not accidentally cross the next real hourly cron tick.
@@ -43,6 +44,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.execute(sql`drop trigger if exists plugin_settlement_failure on plugin_job_runs`);
     await db.execute(sql`drop function if exists plugin_settlement_failure()`);
     await db.delete(plugins).where(eq(plugins.id, pluginId));
+    await db.delete(companies).where(eq(companies.id, companyId));
     expect(errors).toEqual([]);
   });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
@@ -55,7 +57,15 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await scheduler.start(coordinator);
     await scheduler.registerPlugin(pluginId);
   }
-  const job = (key = "hourly", schedule = "0 * * * *") => pluginRegistryService(db).upsertJob(pluginId, key, { schedule });
+  // Jobs are company-scoped: the scheduler ignores rows without a company. Declarations replace the
+  // plugin's whole set, so each call re-declares every job this test has created so far.
+  let declared = new Map<string, string>();
+  const job = async (key = "hourly", schedule = "0 * * * *") => {
+    declared.set(key, schedule);
+    const store = pluginJobStore(db);
+    await store.syncJobDeclarations(pluginId, [...declared].map(([jobKey, jobSchedule]) => ({ jobKey, displayName: jobKey, schedule: jobSchedule })), [companyId]);
+    return (await store.getJobByKey(pluginId, companyId, key))!;
+  };
   const runs = () => db.select().from(pluginJobRuns).where(eq(pluginJobRuns.pluginId, pluginId));
   async function settled() {
     await vi.waitFor(async () => {
@@ -88,7 +98,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 
   it("does not query repeatedly after an empty startup reconciliation", async () => { await start(); await quiet(); });
   it("bounds full refreshes while many job status writes arrive sequentially", async () => {
-    await pluginJobStore(db).syncJobDeclarations(pluginId, Array.from({ length: 40 }, (_, i) => ({ jobKey: `manual-${i}`, displayName: `Manual ${i}`, schedule: "" })));
+    await pluginJobStore(db).syncJobDeclarations(pluginId, Array.from({ length: 40 }, (_, i) => ({ jobKey: `manual-${i}`, displayName: `Manual ${i}`, schedule: "" })), [companyId]);
     const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.pluginId, pluginId));
     await start(); await quiet();
     const reads = vi.spyOn(db, "select");
@@ -157,8 +167,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("does not dispatch a nested write until the outer transaction commits", async () => {
     await start(); await quiet();
     await db.transaction(async tx => {
-      await pluginJobStore(tx).syncJobDeclarations(pluginId, [{ jobKey: "outer", displayName: "Outer", schedule: "0 * * * *" }]);
-      const row = await pluginJobStore(tx).getJobByKey(pluginId, "outer");
+      await pluginJobStore(tx).syncJobDeclarations(pluginId, [{ jobKey: "outer", displayName: "Outer", schedule: "0 * * * *" }], [companyId]);
+      const row = await pluginJobStore(tx).getJobByKey(pluginId, companyId, "outer");
       await pluginJobStore(tx).updateRunTimestamps(row!.id, new Date(0), new Date(Date.now() - 1000));
       await vi.advanceTimersByTimeAsync(5000); expect(rpc).not.toHaveBeenCalled();
     });
@@ -167,14 +177,14 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("disarms after a rolled-back declaration", async () => {
     await start(); await quiet();
     await expect(db.transaction(async tx => {
-      await pluginJobStore(tx).syncJobDeclarations(pluginId, [{ jobKey: "rollback", displayName: "Rollback", schedule: "* * * * *" }]);
+      await pluginJobStore(tx).syncJobDeclarations(pluginId, [{ jobKey: "rollback", displayName: "Rollback", schedule: "* * * * *" }], [companyId]);
       throw new Error("abort");
     })).rejects.toThrow("abort");
     await quiet(); expect(rpc).not.toHaveBeenCalled();
   });
   it("parks removed declarations while retaining their history", async () => {
     await due(); await start(); await completed();
-    await pluginJobStore(db).syncJobDeclarations(pluginId, []); await quiet(); expect(await runs()).toHaveLength(1);
+    await pluginJobStore(db).syncJobDeclarations(pluginId, [], [companyId]); await quiet(); expect(await runs()).toHaveLength(1);
   });
   it("recomputes a changed cron schedule", async () => {
     await job("changed", "0 0 1 1 *"); await start(); await settled();

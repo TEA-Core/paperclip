@@ -30,7 +30,7 @@ describe("workspace preference authorization", () => {
     expect(response.headers["cache-control"]).toBe("private, no-store");
     expect(mocks.get).toHaveBeenCalledWith("alice");
     await request(app()).put(url).send({ coordinatorWorkspaceEnabled: true }).expect(200);
-    expect(mocks.set).toHaveBeenCalledWith(companyId, "alice", true);
+    expect(mocks.set).toHaveBeenCalledWith(companyId, "alice", true, null);
   });
   it.each([
     { type: "none", source: "none" },
@@ -58,7 +58,7 @@ describe("workspace preference authorization", () => {
   it("accepts the existing local implicit principal", async () => {
     await request(app({ type: "board", source: "local_implicit", userId: "local-board", isInstanceAdmin: true }))
       .put(url).send({ coordinatorWorkspaceEnabled: false }).expect(200);
-    expect(mocks.set).toHaveBeenCalledWith(companyId, "local-board", false);
+    expect(mocks.set).toHaveBeenCalledWith(companyId, "local-board", false, null);
   });
   it("reports a failed save rather than claiming the shell changed", async () => {
     mocks.set.mockRejectedValue(new Error("Database unavailable"));

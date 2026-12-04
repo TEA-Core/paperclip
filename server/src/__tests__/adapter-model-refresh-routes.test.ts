@@ -103,10 +103,8 @@ function registerModuleMocks() {
 }
 
 registerModuleMocks();
-const [{ agentRoutes }, { errorHandler }] = await Promise.all([
-  vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),
-  vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-]);
+const { agentRoutes } = await vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js");
+const { errorHandler } = await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js");
 
 const refreshableAdapterType = "refreshable_adapter_route_test";
 

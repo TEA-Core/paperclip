@@ -50,7 +50,7 @@ const mockAccessService = vi.hoisted(() => ({
   decide: vi.fn(),
   hasPermission: vi.fn(async () => false),
 }));
-const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
+const mockDbSelectWhere = vi.hoisted(() => vi.fn((): Record<string, unknown> => ({
   for: () => ({
     then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
       Promise.resolve([{
@@ -75,7 +75,7 @@ const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
 // Without it the guard throws and the route answers 500 instead of the
 // authorization status under test.
 // The landing-debt probe reads activity_log; these fixtures have no debt rows.
-const mockDbSelectFrom = vi.hoisted(() => vi.fn((table?: unknown) => ({
+const mockDbSelectFrom = vi.hoisted(() => vi.fn((table?: unknown): Record<string, unknown> => ({
   where: (...args: unknown[]) =>
     (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")] === "activity_log"
       ? Promise.resolve([])
@@ -137,7 +137,7 @@ const mockIssueThreadInteractionService = vi.hoisted(() => ({
   rejectInteraction: vi.fn(),
 }));
 const mockIssueApprovalService = vi.hoisted(() => ({
-  listApprovalsForIssue: vi.fn(async () => []),
+  listApprovalsForIssue: vi.fn(async (): Promise<Array<{ id: string; status: string }>> => []),
 }));
 const mockRunnerGoalService = vi.hoisted(() => ({
   projection: vi.fn(async () => null),

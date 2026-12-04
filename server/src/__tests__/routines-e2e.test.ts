@@ -160,10 +160,10 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     vi.doUnmock("../middleware/index.js");
     registerRoutineServiceMock();
     vi.doMock("../services/index.js", async () => {
-      const [{ accessService }, { documentAnnotationService }, { logActivity }, { routineService }] = await Promise.all([
-        import("../services/access.js"), import("../services/document-annotations.js"),
-        import("../services/activity-log.js"), import("../services/routines.js"),
-      ]);
+      const { accessService } = await import("../services/access.js");
+      const { documentAnnotationService } = await import("../services/document-annotations.js");
+      const { logActivity } = await import("../services/activity-log.js");
+      const { routineService } = await import("../services/routines.js");
       return { accessService, documentAnnotationService, logActivity, routineService };
     });
     vi.doMock("../routes/authz.js", async () => vi.importActual("../routes/authz.js"));

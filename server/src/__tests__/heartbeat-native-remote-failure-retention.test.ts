@@ -11,6 +11,7 @@ import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { pinFailedObservedWorkspace } from "../services/native-runtime/native-observed-workspace-preservation.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueAttributionSuffix } from "../services/heartbeat/fork-helpers.js";
 import { environmentRuntimeService, classifyEnvironmentCapabilities, type EnvironmentDriverResumeInput } from "../services/environment-runtime.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
@@ -173,9 +174,10 @@ describeEmbeddedPostgres("heartbeat native remote preparation failure retention"
       expect(acquireAllocation).not.toHaveBeenCalled();
       expect(resumed).toHaveBeenCalledOnce();
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-      expect(run.error).toBe(preparationFailure.message);
       const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
       const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      // Fork: setup-failure messages carry the owning issue's attribution.
+      expect(run.error).toBe(preparationFailure.message + issueAttributionSuffix(f.issueId, task.identifier));
       const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
       expect({ status: run.status, phase: coordinator.phase, taskExecution: task.executionRunId, dirty: workspace.metadata?.remoteWorkspace })
         .toMatchObject({ status: "failed", phase: "terminal_failure", taskExecution: null, dirty: { writerRunId: f.runId, dirty: true } });
@@ -224,7 +226,9 @@ describeEmbeddedPostgres("heartbeat native remote preparation failure retention"
       await heartbeat.drainActiveRunExecutions();
       expect(readyAllocation).toHaveBeenCalledOnce();
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
-      expect(run).toMatchObject({ status: "failed", error: "native_remote_recovery_lease_mismatch" });
+      const [lostTask] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(run).toMatchObject({ status: "failed",
+        error: "native_remote_recovery_lease_mismatch" + issueAttributionSuffix(f.issueId, lostTask.identifier) });
       const retryKey = `task-retry:restart-interrupted-turn:${f.runId}`;
       await vi.waitFor(async () => {
         const retries = await db.select().from(agentWakeupRequests).where(and(

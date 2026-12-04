@@ -503,10 +503,8 @@ describe("agent routes adapter validation", () => {
   });
 
   it.runIf(process.platform === "darwin" && process.arch === "arm64")("saves only the exact company-authorized Antigravity candidate without persisting operator authority", async () => {
-    const [{ QUALIFIED_ACPX_PROFILES }, distributionJson] = await Promise.all([
-      import("../vendor/paperclip-runner/index.js"),
-      readFile(new URL("../../../packages/paperclip-runner/antigravity-distributions.json", import.meta.url), "utf8"),
-    ]);
+    const { QUALIFIED_ACPX_PROFILES } = await import("../vendor/paperclip-runner/index.js");
+    const distributionJson = await readFile(new URL("../../../packages/paperclip-runner/antigravity-distributions.json", import.meta.url), "utf8");
     const distributions = JSON.parse(distributionJson);
     const adapterConfig = { provider: "acpx", acpxAgent: "antigravity", model: "exact-antigravity-model" };
     const admission = { schema: "paperclip.acpx-candidate-admission.v1", companyId: "company-1", agent: "antigravity",

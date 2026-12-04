@@ -5,7 +5,7 @@ import path from "node:path";
 import { resolveAgentAppearance } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { redactAgentAdapterConfig } from "../redaction.js";
-import { resolveDefaultSecretsKeyFilePath } from "../home-paths.js";
+import { resolveSecretsKeyDir } from "../home-paths.js";
 
 const agent = {
   id: "11111111-1111-4111-8111-111111111111", name: "Codie", role: "engineer" as const, title: null,
@@ -34,7 +34,7 @@ describe("agent configuration revisions and redactions", () => {
     vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", "");
     try {
       const original = agentConfigurationRevision(agent);
-      const keyPath = path.join(path.dirname(resolveDefaultSecretsKeyFilePath()), "decision-signing.key");
+      const keyPath = path.join(resolveSecretsKeyDir(), "decision-signing.key");
       const previous = readFileSync(keyPath, "utf8");
       writeFileSync(keyPath, "rotated-private-key".repeat(4), { mode: 0o600 });
       expect(agentConfigurationRevision(agent)).not.toBe(original);

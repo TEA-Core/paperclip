@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
+import { useEffect } from "react";
 import { MemoryRouter } from "@/lib/router";
 import { useLocation } from "react-router-dom";
 import { Issues } from "./Issues";
@@ -23,16 +24,16 @@ vi.mock("../api/agents", () => ({ agentsApi: { list: async () => [] } }));
 vi.mock("../api/projects", () => ({ projectsApi: { list: async () => [] } }));
 vi.mock("../api/heartbeats", () => ({ heartbeatsApi: { liveRunsForCompany: async () => [] } }));
 vi.mock("../hooks/useUpdateIssueMutation", () => ({ useUpdateIssueMutation: () => ({ mutate: vi.fn() }) }));
-vi.mock("../components/IssuesList", () => ({ IssuesList: ({ issues, routineTasksOnly, onRoutineTasksOnlyChange, onLoadMoreIssues, sort, onSortChange, searchFilters }: {
-  searchFilters?: Record<string, unknown>;
+vi.mock("../components/IssuesList", () => ({ IssuesList: ({ onStatusFilterChange, issues, routineTasksOnly, onRoutineTasksOnlyChange, onLoadMoreIssues, sort, onSortChange, searchFilters }: {
+  searchFilters?: Record<string, unknown>; onStatusFilterChange?: (statuses: string[]) => void;
   sort?: IssueSort; onSortChange: (sort: IssueSort) => void; issues: Issue[]; routineTasksOnly: boolean; onRoutineTasksOnlyChange: (checked: boolean) => void; onLoadMoreIssues: () => void;
-}) => <>
+}) => { useEffect(() => { onStatusFilterChange?.([]); }, [onStatusFilterChange]); return <>
   <label><input type="checkbox" checked={routineTasksOnly} onChange={event => onRoutineTasksOnlyChange(event.target.checked)} />Routine tasks</label>
   <button onClick={onLoadMoreIssues}>Load more</button>
   <button data-sort onClick={() => onSortChange({ sortField: "created", sortDir: sort?.sortDir === "desc" ? "asc" : "desc" })}>Created</button>
   <output data-search-filters={JSON.stringify(searchFilters)}>{issues.map(issue => issue.id).join(",")}</output>
   <p>{useLocation().search}</p>
-</> }));
+</>; } }));
 
 afterEach(() => { localStorage.clear(); vi.clearAllMocks(); });
 

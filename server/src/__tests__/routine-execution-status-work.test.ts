@@ -281,7 +281,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await start(); await projected(other.id, "failed"); await quiet();
   });
   it("preserves notifications during a sweep, coalesces duplicate hints and never overlaps", async () => {
-    const f = await fixture(), first = await dispatch(f), second = await dispatch(f), service = routineExecutionStatusService(db);
+    // Fork divergence: an always_enqueue routine supersedes its previous open run, so the untouched
+    // run lives on a separate routine instead of being dispatched ahead of `second` on the same one.
+    const f = await fixture(), first = await dispatch(await fixture()), second = await dispatch(f), service = routineExecutionStatusService(db);
     let entered!: () => void, release!: () => void;
     const enteredGate = new Promise<void>(resolve => { entered = resolve; });
     const releaseGate = new Promise<void>(resolve => { release = resolve; });
@@ -303,7 +305,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const deps = {
       ...createHeartbeatRunState(db), ...createHeartbeatRunPreparation(db),
       issuesSvc: { addComment: vi.fn(), listReviewAttention: vi.fn() },
-      recovery: { escalateStrandedAssignedIssue: vi.fn() }, companySkills: { completeTestRunForIssue: vi.fn() },
+      recovery: { escalateStrandedAssignedIssue: vi.fn(), escalateExhaustedRunLivenessContinuation: vi.fn() }, companySkills: { completeTestRunForIssue: vi.fn() },
       budgets: { getInvocationBlock: vi.fn(async () => null) }, treeControlSvc: { getActivePauseHoldGate: vi.fn(async () => null) },
       enqueueWakeup: vi.fn(), getCurrentUserRedactionOptions: vi.fn(async () => ({})),
       getAgentInvokability: vi.fn<HeartbeatLifecycleDependencies["getAgentInvokability"]>(async () => ({ invokable: true })), emitTerminalAgentTaskRun: vi.fn(), budgetHooks: {},

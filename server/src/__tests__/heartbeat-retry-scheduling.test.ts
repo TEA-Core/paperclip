@@ -1025,6 +1025,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     const resultJson = { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } };
     await db.update(heartbeatRuns).set({ errorCode, resultJson }).where(eq(heartbeatRuns.id, runId));
     let predecessor = runId;
+    const retryChainRunIds = [runId];
     for (const attempt of [1, 2]) {
       const restarted = heartbeatService(db);
       const outcomes = await Promise.all([
@@ -1036,10 +1037,18 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       expect(children).toHaveLength(1);
       const child = children[0]!;
       expect(child).toMatchObject({ status: "scheduled_retry", scheduledRetryAttempt: attempt, scheduledRetryReason: "transient_failure" });
-      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.executionRunId).toBe(child.id);
+      // Fork contract (claim on promotion): only explicit-continuation and assignee
+      // subscription-wait retries inherit the task claim; a bootstrap retry releases
+      // the predecessor's execution lock and claims it when promoted for dispatch.
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.executionRunId).toBeNull();
       if (action !== "resume") {
         if (action === "paused") await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
-        if (action === "Stop") await restarted.cancelRun(child.id);
+        // The board Stop route's cancellation (routes/agents.ts): operator-attributed and
+        // without immediate recovery. A bare control-plane cancel of the unclaimed retry
+        // lets the fork's release queue an issue_continuation_needed run instead.
+        if (action === "Stop") await restarted.cancelRun(child.id, "Cancelled by a board operator", {
+          suppressImmediateRecovery: true, resultJson: { cancelledByActorType: "user", cancelledByUserId: "responsible-user" },
+        });
         if (action === "dependency") {
           const [blocker] = await db.insert(issues).values({ companyId, title: "Required dependency", status: "todo" }).returning();
           await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
@@ -1051,12 +1060,22 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         return;
       }
       predecessor = child.id;
+      retryChainRunIds.push(predecessor);
       await db.update(heartbeatRuns).set({ status: "failed", errorCode, resultJson, finishedAt: now })
         .where(eq(heartbeatRuns.id, predecessor));
     }
     expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now })).toMatchObject({ outcome: "retry_exhausted" });
+    // The fork's stranded sweep dispatches one owner wake (below); keep it off a native
+    // Runner session, which this unit fixture does not provision.
+    await db.update(agents).set({ adapterType: "claude_local", adapterConfig: {} }).where(eq(agents.id, agentId));
     await heartbeatService(db).reconcileStrandedAssignedIssues();
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(3);
+    // Fork divergence (source-scoped owner wake kept, slice 2c; see the next test): the
+    // stranded sweep adds exactly one status_only owner wake beside the 3-run chain.
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect(runs).toHaveLength(4);
+    const ownerWakeRuns = runs.filter(run => !retryChainRunIds.includes(run.id));
+    expect(ownerWakeRuns).toEqual([expect.objectContaining({ retryOfRunId: null,
+      contextSnapshot: expect.objectContaining({ wakeReason: "source_scoped_recovery_action", strandedRunId: predecessor }) })]);
   });
 
   // Fork divergence (source-scoped owner wake kept, slice 2c): upstream #13237 (b1efd65ed) expects

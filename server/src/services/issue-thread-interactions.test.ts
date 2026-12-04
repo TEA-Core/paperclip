@@ -454,6 +454,13 @@ describe("issueThreadInteractionService", () => {
     const issueTouches: Array<Record<string, unknown>> = [];
 
     const db: any = {
+      // Upstream's native status reassessment hint resolves the attention-retention scope in the transaction.
+      execute: vi.fn(async (query: SQL) => {
+        const { sql: text } = new PgDialect().sqlToQuery(query);
+        if (text.includes("origin_kind")) return [{ id: interactionRow.issueId, originKind: null, originId: null }];
+        if (text.includes("with recursive affected")) return [{ issueId: interactionRow.issueId }];
+        throw new Error(`Unexpected board-approval fixture query: ${text}`);
+      }),
       // Chat publication fan-out selects { conversation, endpoint } bindings; none exist here.
       select: vi.fn((fields?: Record<string, unknown>) =>
         createSelectChain(fields && "endpoint" in fields ? [] : [interactionRow])),

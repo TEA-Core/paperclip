@@ -160,7 +160,7 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
     const issueStatus = await db
       .select({ status: issues.status })
       .from(issues)
-      .where(eq(issues.id, issueId))
+      .where(eq(issues.id, issueId!))
       .then((rows) => rows[0]?.status);
     expect(issueStatus).toBe("done");
 

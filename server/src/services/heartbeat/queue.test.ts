@@ -786,8 +786,11 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     await db.update(issues).set({ executionRunId: holderRun.id }).where(eq(issues.id, holder.id));
     const deps = callbacks(db);
     deps.getAgent.mockResolvedValue(agent);
+    // Fork contract (W2 fold decision): the claim's outer catch leaves the run queued on
+    // the issues_open_routine_execution_uq violation and returns null, instead of
+    // upstream's in-bind 409 conflict rethrow.
     await expect(createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" }))
-      .rejects.toMatchObject({ status: 409 });
+      .resolves.toBeNull();
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]).toMatchObject({ status: "queued" });
     expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0]).toMatchObject({ executionRunId: null });
     expect((await db.select().from(issues).where(eq(issues.id, holder.id)))[0]).toMatchObject({ executionRunId: holderRun.id });

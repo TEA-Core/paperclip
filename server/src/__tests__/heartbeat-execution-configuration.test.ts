@@ -60,7 +60,7 @@ describe("Runner home mode during recovery preparation", () => {
     const next = await fingerprint(prepare(null));
     expect(recovered.fingerprint).toBe(fresh.fingerprint);
     expect(next.fingerprint).toBe(recovered.fingerprint);
-    expect(resolveTaskSessionConfigFreshness({ hasTaskSession: true, configuredModel: config.model,
+    expect(resolveTaskSessionConfigFreshness({ hasTaskSession: true,
       taskSessionParams: { __paperclipConfiguredModel: config.model, __paperclipConfigFingerprint: recovered.fingerprint,
         __paperclipConfigFingerprintVersion: recovered.version, __paperclipConfigCategoryFingerprints: recovered.categoryFingerprints },
       configMetadata: next })).toMatchObject({ reset: false, changedCategories: [] });
@@ -75,7 +75,7 @@ describe("Runner home mode during recovery preparation", () => {
     const recovered = await fingerprint(recoveredConfig);
     const next = await fingerprint(config);
     expect(next.fingerprint).not.toBe(recovered.fingerprint);
-    expect(resolveTaskSessionConfigFreshness({ hasTaskSession: true, configuredModel: config.model,
+    expect(resolveTaskSessionConfigFreshness({ hasTaskSession: true,
       taskSessionParams: { __paperclipConfiguredModel: config.model, __paperclipConfigFingerprint: recovered.fingerprint,
         __paperclipConfigFingerprintVersion: recovered.version, __paperclipConfigCategoryFingerprints: recovered.categoryFingerprints },
       configMetadata: next })).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
@@ -542,6 +542,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     };
     const prepare = async () => {
       const selected = await selectHeartbeatEnvironment(db, selectionInput);
+      if (selected.deferred) throw new Error("Environment selection was deferred");
       const result = await prepareHeartbeatExecutionConfiguration(db, { run, agent,
         task: { issueId: issue.id, context: {}, responsibleUserId: f.userId, acceptedPlanContinuationWake: false,
           acceptedPlanWakeRoutingDecision: null, taskProjectContext: null,
@@ -585,7 +586,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(recovered.selected.nativeRecoveryExecutionWorkspaceId).toBe(workspaceId);
     expect(recovered.selected.useIsolatedTaskDirectory).toBe(false);
     expect(recovered.result.runtimeSkillEntries).toEqual(first.result.runtimeSkillEntries);
-    expect(resolveTaskSessionConfigFreshness({ hasTaskSession: true, configuredModel: config.model,
+    expect(resolveTaskSessionConfigFreshness({ hasTaskSession: true,
       taskSessionParams: { __paperclipConfiguredModel: config.model, __paperclipConfigFingerprint: first.metadata.fingerprint,
         __paperclipConfigFingerprintVersion: first.metadata.version, __paperclipConfigCategoryFingerprints: first.metadata.categoryFingerprints },
       configMetadata: recovered.metadata })).toMatchObject({ reset: false, changedCategories: [] });
@@ -603,13 +604,14 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(fewerSkills.result.runtimeSkillEntries).toHaveLength(3);
     expect(fewerSkills.metadata.fingerprint).not.toBe(first.metadata.fingerprint);
 
-    // A real model change must still invalidate the next admission.
+    // Fork divergence (SUP-13734): model selection is not session identity, so a model change
+    // reaches the next admission's runtime config without rotating the session fingerprint.
     selectionInput.config.config = { ...config, model: "changed-model" };
     selectionInput.config.sourceWorkspaceConfig = sourceConfig(selectionInput.config.config);
     const changed = await prepare();
     expect(changed.selected.useIsolatedTaskDirectory).toBe(false);
     expect(changed.result.runtimeConfig.model).toBe("changed-model");
-    expect(changed.metadata.fingerprint).not.toBe(first.metadata.fingerprint);
+    expect(changed.metadata.fingerprint).toBe(first.metadata.fingerprint);
   }, 30_000);
 
   it.each([

@@ -84,7 +84,9 @@ describe("plugin agent sessions", () => {
     await createRunSecretRedactionRegistry(db as never).register(session.companyId, "run-1", secret);
     const notifyWorker = vi.fn();
     mockWakeup.mockResolvedValue({ id: "run-1" });
-    const services = buildHostServices(db as never, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker);
+    // Message text reaches the worker only with issues.read (upstream); that is the text redaction must cover.
+    const manifest = { id: "paperclip.gateway", capabilities: ["agent.sessions.send", "issues.read"] } as unknown as PaperclipPluginManifestV1;
+    const services = buildHostServices(db as never, "plugin-record-id", "paperclip.gateway", createEventBusStub(), notifyWorker, { manifest });
     try {
       await services.agentSessions.sendMessage({ sessionId: session.id, companyId: session.companyId, prompt: "synthetic" });
       const native = { runId: "run-1", seq: 1, message: `output ${secret}`, payload: {

@@ -187,8 +187,9 @@ describeEmbeddedPostgres("companySearchService", () => {
       const blocked = result.results.find((row) => row.id === parent)?.issue;
       expect(blocked?.blockerAttention).toMatchObject({ state: "needs_attention", unresolvedBlockerCount: 1 });
       expect(Object.keys(blocked!.blockerAttention!).sort()).toEqual([
-        "attentionBlockerCount", "coveredBlockerCount", "reason", "sampleBlockerIdentifier",
-        "sampleStalledBlockerIdentifier", "stalledBlockerCount", "state", "unresolvedBlockerCount",
+        "attentionBlockerCount", "childBlockerCount", "computed", "coveredBlockerCount", "explicitBlockerCount",
+        "reason", "sampleBlockerIdentifier", "sampleStalledBlockerIdentifier", "stalledBlockerCount", "state",
+        "unresolvedBlockerCount",
       ]);
       expect(blocked?.blockerAttention?.sampleBlockerIdentifier).toBeNull();
       expect(JSON.stringify(result)).not.toContain("Hidden blocker detail");

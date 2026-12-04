@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync, unlinkSync } from "node:f
 import os, { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resolveDefaultSecretsKeyFilePath } from "../home-paths.js";
+import { resolveSecretsKeyDir } from "../home-paths.js";
 import { resolveDecisionSigningSecret, signDecisionSpec, verifyDecisionSpec } from "./decision-signing.js";
 
 const tmpDir = path.join(os.tmpdir(), `paperclip-decision-signing-test-${randomUUID()}`);
@@ -239,13 +239,14 @@ describe("decision-signing key migration", () => {
     home = await mkdtemp(path.join(tmpdir(), "decision-migration-"));
     vi.stubEnv("PAPERCLIP_HOME", home);
     vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", "");
-    // Fork: the generated key lives beside the master key (SUP-12234); an empty
-    // override falls back to the default under PAPERCLIP_HOME.
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", "");
+    // Fork: the generated key lives beside the master key (SUP-12234), whose
+    // default is /etc/paperclip/secrets, outside PAPERCLIP_HOME. Point the
+    // master key into the temp home so the key this suite generates is removable.
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", path.join(home, "secrets", "master.key"));
   });
   afterEach(async () => { vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); });
   it("does not manufacture a replacement key when the legacy volume is missing", () => {
-    const key = path.join(path.dirname(resolveDefaultSecretsKeyFilePath()), "decision-signing.key");
+    const key = path.join(resolveSecretsKeyDir(), "decision-signing.key");
     expect(() => resolveDecisionSigningSecret({ allowCreate: false })).toThrow();
     expect(existsSync(key)).toBe(false);
   });

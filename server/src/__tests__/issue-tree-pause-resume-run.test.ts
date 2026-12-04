@@ -73,12 +73,10 @@ describeEmbeddedPostgres("subtree pause and release of an in-flight child run", 
       tempDb = await startEmbeddedPostgresTestDatabase("paperclip-tree-pause-resume-");
       db = createDb(tempDb.connectionString);
     }
-    const [{ heartbeatService }, blocker, { issueTreeControlRoutes }, { errorHandler }] = await Promise.all([
-      import("../services/heartbeat.ts"),
-      import("../services/execution-blocker.js"),
-      import("../routes/issue-tree-control.js"),
-      import("../middleware/index.js"),
-    ]);
+    const { heartbeatService } = await import("../services/heartbeat.ts");
+    const blocker = await import("../services/execution-blocker.js");
+    const { issueTreeControlRoutes } = await import("../routes/issue-tree-control.js");
+    const { errorHandler } = await import("../middleware/index.js");
     heartbeat = heartbeatService(db);
     getExecutionBlocker = blocker.getExecutionBlocker;
     registerServerAdapter({

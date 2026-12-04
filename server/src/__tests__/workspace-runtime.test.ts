@@ -5507,8 +5507,8 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
       enableWorkspaceBranchReconcileForward: false,
     });
 
-    expect(result.branchName).toBe("main");
-    expect(result.pendingForwardBranchReconcile).toBeUndefined();
+    expect(result?.branchName).toBe("main");
+    expect(result?.pendingForwardBranchReconcile).toBeUndefined();
   }, 15_000);
 
   it("does NOT rebind a dirty worktree with deleted recorded branch to the default branch", async () => {
