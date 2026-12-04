@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   collectSensitiveStringValues,
+  redactErrorLogStrings,
   redactSensitive,
   redactSensitiveValueOccurrences,
   stripSecretBearingUrlParts,
@@ -230,5 +231,86 @@ describe("stripSecretBearingUrlParts", () => {
         "/api/tools/oauth/callback?code=authorization-code&error_description=provider-prose#fragment",
       ),
     ).toBe("/api/tools/oauth/callback");
+  });
+});
+
+describe("redactErrorLogStrings traversal bounds", () => {
+  const secret = `pcgt_ABCDEF12-ABCD-4ABC-8DEF-ABCDEF123456.${"Z".repeat(43)}`;
+
+  it("bounds a 40-level array DAG without exhausting the logging thread", () => {
+    let reads = 0;
+    let guardTripped = false;
+    let started = 0;
+    let data: unknown = null;
+    for (let level = 0; level < 40; level++) {
+      const child = data;
+      const pair: unknown[] = [];
+      for (const index of [0, 1]) {
+        Object.defineProperty(pair, index, {
+          enumerable: true,
+          get() {
+            // A broken budget would expand 2^40 paths. Abort the fixture rather
+            // than hang the test process; hitting this guard must fail the test.
+            if (++reads > 8192 || performance.now() - started >= 1000) {
+              guardTripped = true;
+              throw new Error("array DAG exceeded the test traversal guard");
+            }
+            return child;
+          },
+        });
+      }
+      data = pair;
+    }
+
+    started = performance.now();
+    const out = redactErrorLogStrings({ type: "Error", message: "tool failed", data });
+    const elapsed = performance.now() - started;
+
+    expect(guardTripped, "the logger must stop before the fixture safety guard").toBe(false);
+    expect(elapsed).toBeLessThan(1000);
+    expect(out).toMatchObject({ type: "Error", message: "tool failed", data: expect.any(Array) });
+    expect(JSON.stringify(out)).toContain("[REDACTED]");
+  });
+
+  it("replaces the subtree immediately beyond the 50-level depth bound", () => {
+    let data: unknown = secret;
+    for (let level = 0; level < 60; level++) data = { nested: data };
+    const out = redactErrorLogStrings({ type: "Error", message: "tool failed", data });
+
+    expect(out).toHaveProperty("type", "Error");
+    // The error is depth zero, so its data field starts at depth one.
+    expect(out).toHaveProperty(`data${".nested".repeat(50)}`, "[REDACTED]");
+  });
+
+  it("replaces a custom object whose keys exceed the character budget", () => {
+    const out = redactErrorLogStrings({
+      type: "Error",
+      message: "tool failed",
+      data: { ["k".repeat(64 * 1024 + 1)]: "diagnostic" },
+      after: "still readable",
+    });
+
+    expect(out).toEqual({
+      type: "Error",
+      message: "tool failed",
+      data: "[REDACTED]",
+      after: "still readable",
+    });
+  });
+
+  it("keeps shared sibling details instead of marking them circular", () => {
+    const shared = { note: secret };
+    const out = redactErrorLogStrings({
+      message: "tool failed",
+      data: { first: shared, second: shared },
+    });
+
+    expect(out).toEqual({
+      message: "tool failed",
+      data: {
+        first: { note: "[REDACTED:secret]" },
+        second: { note: "[REDACTED:secret]" },
+      },
+    });
   });
 });

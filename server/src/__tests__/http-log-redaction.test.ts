@@ -1101,6 +1101,51 @@ describe("HTTP error logging of hostile details", () => {
     }
   });
 
+  it("does not mutate the source error when logging its scrubbed details", () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+    const error = Object.assign(new Error(`tool failed ${secret}`), {
+      details: { note: secret, nested: [{ echo: secret, safe: "keep" }] },
+    });
+    // Include the non-enumerable Error diagnostics as well as all custom fields.
+    const before = structuredClone({
+      ...error, name: error.name, message: error.message, stack: error.stack,
+    });
+
+    createHttpLogger(pino(stream)).logger.error({ err: error }, "tool failed");
+    const { err } = JSON.parse(chunks.join("").trim());
+
+    expect({
+      ...error, name: error.name, message: error.message, stack: error.stack,
+    }).toStrictEqual(before);
+    expect(err.details).toEqual({
+      note: "[REDACTED:secret]",
+      nested: [{ echo: "[REDACTED:secret]", safe: "keep" }],
+    });
+    expect(chunks.join("")).not.toContain(secret);
+  });
+
+  it.each(["pcgt", "pcgw"])("scrubs a %s credential in a string err field", (prefix) => {
+    const token = `${prefix}_ABCDEF12-ABCD-4ABC-8DEF-ABCDEF123456.${"Z".repeat(43)}`;
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+
+    createHttpLogger(pino(stream)).logger.error({ err: `tool failed ${token}` }, "tool failed");
+
+    expect(JSON.parse(chunks.join("").trim()).err).toBe("tool failed [REDACTED:secret]");
+    expect(chunks.join("")).not.toContain(token);
+  });
+
   it("keeps the type, message and stack of an error carrying a 25 KB bound parameter", () => {
     const chunks: string[] = [];
     const stream = new Writable({
