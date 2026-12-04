@@ -144,6 +144,7 @@ import {
   commitNativeStatusDecision,
   NativeStatusRaceError,
 } from "../services/native-runtime/status-decision-committer.js";
+import { undeliveredLegacyUserCommentIds } from "../services/explicit-native-continuation.ts";
 const mockTelemetryClient = vi.hoisted(() => ({
   track: vi.fn(),
   hashPrivateRef: vi.fn(() => "test-private-reference"),
@@ -2364,6 +2365,98 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     await heartbeat.waitForRunExecutionDrain(recoveryRuns[0]!.id);
     await waitForHeartbeatIdle(db);
   });
+
+  async function seedDeferredCommentWake(
+    input: { companyId: string; agentId: string; issueId: string },
+    wakeCommentIds: string[],
+  ) {
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId: input.companyId,
+      agentId: input.agentId,
+      source: "automation",
+      reason: "issue_execution_deferred",
+      status: "deferred_issue_execution",
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      payload: {
+        issueId: input.issueId,
+        _paperclipWakeContext: { issueId: input.issueId, wakeReason: "issue_commented", wakeCommentIds },
+      },
+    }).returning();
+    return wake!;
+  }
+
+  async function seedFollowUpComment(input: { companyId: string; issueId: string }) {
+    const [comment] = await db.insert(issueComments).values({
+      companyId: input.companyId,
+      issueId: input.issueId,
+      authorType: "user",
+      authorUserId: "responsible-user",
+      body: "Follow-up while the run was active.",
+    }).returning();
+    return comment!;
+  }
+
+  it.each(["only", "mixed"] as const)(
+    "releases the issue when a deferred wake carries a non-UUID wake comment id (%s)",
+    async (batch) => {
+      const fixture = await seedQueuedIssueRunFixture();
+      const comment = batch === "mixed" ? await seedFollowUpComment(fixture) : null;
+      const wakeCommentIds = ["1a2b3c4d", ...(comment ? [comment.id] : [])];
+      const wake = await seedDeferredCommentWake(fixture, wakeCommentIds);
+      const run = await failFixtureRunForRelease(fixture.runId, "adapter_failed");
+      const heartbeat = heartbeatService(db);
+
+      expect(await undeliveredLegacyUserCommentIds(
+        db, fixture.companyId, fixture.issueId, fixture.agentId, wakeCommentIds,
+      )).toEqual(comment ? [comment.id] : []);
+      await heartbeat.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true });
+
+      const [issue] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+      const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+      expect(issue!.checkoutRunId).not.toBe(fixture.runId);
+      expect(issue!.executionRunId).not.toBe(fixture.runId);
+      if (comment) {
+        expect(saved!.runId).not.toBeNull();
+        expect(saved!.payload).toMatchObject({ _paperclipWakeContext: { wakeCommentIds: [comment.id] } });
+        await heartbeat.waitForRunExecutionDrain(saved!.runId!);
+      } else {
+        expect(issue!.executionRunId).toBeNull();
+        expect(saved!.status).toBe("cancelled");
+      }
+      await waitForHeartbeatIdle(db);
+    },
+  );
+
+  it.each([false, true])(
+    "promotes only queued follow-ups after a failed saved board-message retry (follow-up: %s)",
+    async (followUp) => {
+      const fixture = await seedQueuedIssueRunFixture();
+      await db.update(heartbeatRuns)
+        .set({ contextSnapshot: { issueId: fixture.issueId, taskId: fixture.issueId, boardMessageRetry: true } })
+        .where(eq(heartbeatRuns.id, fixture.runId));
+      const comment = followUp ? await seedFollowUpComment(fixture) : null;
+      const wake = comment ? await seedDeferredCommentWake(fixture, [comment.id]) : null;
+      const run = await failFixtureRunForRelease(fixture.runId, "setup_failed");
+      const heartbeat = heartbeatService(db);
+
+      await heartbeat.releaseIssueExecutionAndPromote(run);
+
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, fixture.runId))).toHaveLength(0);
+      expect(await db.select().from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(0);
+      if (wake) {
+        const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+        expect(saved!.reason).toBe("issue_execution_promoted");
+        expect(saved!.runId).not.toBeNull();
+        await heartbeat.waitForRunExecutionDrain(saved!.runId!);
+      } else {
+        const [issue] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+        expect(issue).toMatchObject({ status: "in_progress", executionRunId: null });
+      }
+      await waitForHeartbeatIdle(db);
+    },
+  );
 
   it("refuses setup_failed re-dispatch at the SUP-15589 streak bound and records retry exhaustion", async () => {
     const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();

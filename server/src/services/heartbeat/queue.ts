@@ -4781,7 +4781,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       if (!activeRunExecutions.has(failed.id) && !adapterExecutionControls.has(failed.id)) {
         await sweepPendingCleanupLeases({ explicitRetry: {
-          companyId: failed.companyId, runId: failed.id, actorId: opts.requestedByActorId,
+          companyId: failed.companyId, runId: failed.id, actorId: opts.requestedByActorId, boardApiKeyId: opts.boardApiKeyId,
         } });
       }
       if (isConversationAdapter(agent.adapterType) || agent.adapterType === "paperclip_runner") {

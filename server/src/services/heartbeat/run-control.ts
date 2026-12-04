@@ -709,11 +709,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
   }
 
-  async function resumeQueuedCommentInterrupt(companyId: string, queueId: string, opts?: { retryCleanup?: boolean }) {
+  async function resumeQueuedCommentInterrupt(companyId: string, queueId: string, opts?: { retryCleanup?: boolean; boardApiKeyId?: string | null }) {
     return resumeSavedLegacyComments(companyId, queueId, true, opts);
   }
 
-  async function resumeSavedLegacyComments(companyId: string, queueId: string, interrupted = false, opts?: { retryCleanup?: boolean }) {
+  async function resumeSavedLegacyComments(companyId: string, queueId: string, interrupted = false, opts?: { retryCleanup?: boolean; boardApiKeyId?: string | null }) {
     const [wake] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.id, queueId), eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -810,7 +810,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return run;
       });
       if (sourceRun) await sweepPendingCleanupLeases({ explicitRetry: {
-        companyId, runId: sourceRun.id, actorId, reason: "queued_comment_interrupt",
+        companyId, runId: sourceRun.id, actorId, boardApiKeyId: opts.boardApiKeyId, reason: "queued_comment_interrupt",
       } });
     }
     const deliveryPayload = response ? { ...payload } : withQueuedCommentIdsInWakePayload(payload, commentIds);
@@ -1344,19 +1344,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return { kind: "released" as const };
       }
 
-      // A failed saved board-message Retry is chat-owned like the message it replays, but
-      // its wake is a task_retry receipt the chat-action lookup cannot see. Upstream blocks
-      // it on the first failure because `setup_failed` is non-retryable there; the fork keeps
-      // its bounded setup_failed retry for every other run. Replaying the saved message
-      // through generic recovery would bypass its retry authority, and a recovery action would
-      // supersede the failed run the board's next Retry must observe, so release and do nothing.
-      if (
-        parseObject(run.contextSnapshot).boardMessageRetry === true &&
-        (run.status === "failed" || run.status === "timed_out" || run.status === "cancelled")
-      ) {
-        return { kind: "released" as const };
-      }
-
       // Upstream #13275, ported from the dormant wake-queue postgres adapter (fold D9): a legacy
       // queue interrupt authorizes only its original pending queue for the interrupted agent.
       // Replays after dispatch, a discarded queue, or a stale queue id cannot launch other work.
@@ -1514,6 +1501,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           deferred.payload,
         );
         if (queuedCommentIds.length > 0) {
+          const queryableCommentIds = queuedCommentIds
+            .map((commentId) => commentId.trim())
+            .filter((commentId) => isUuidLike(commentId));
           const queuedCommentRows = await tx
             .select({
               id: issueComments.id,
@@ -1525,7 +1515,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               and(
                 eq(issueComments.companyId, issue.companyId),
                 eq(issueComments.issueId, issue.id),
-                inArray(issueComments.id, queuedCommentIds),
+                inArray(issueComments.id, queryableCommentIds),
                 // Fold 2d / D9: upstream #13284 added this boundary filter to the
                 // module's `getQueuedCommentLiveness`
                 // (modules/wake-queue/adapters/postgres.ts). That adapter has no
@@ -1543,7 +1533,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               ),
             );
           const targetsFinishingRunAgent = deferred.agentId === run.agentId;
-          const liveNonSelfCommentIds = queuedCommentIds.filter((commentId) => {
+          const liveNonSelfCommentIds = queryableCommentIds.filter((commentId) => {
             const row = queuedCommentRows.find(
               (candidate) => candidate.id === commentId,
             );
@@ -2238,6 +2228,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
 
       if (promotionOnly) return { kind: "released" as const };
+
+      // A failed saved board-message Retry is chat-owned like the message it replays, but
+      // its wake is a task_retry receipt the chat-action lookup cannot see. Upstream blocks
+      // it on the first failure because `setup_failed` is non-retryable there; the fork keeps
+      // its bounded setup_failed retry for every other run. Replaying the saved message
+      // through generic recovery would bypass its retry authority, and a recovery action would
+      // supersede the failed run the board's next Retry must observe, so release and do nothing.
+      if (
+        parseObject(run.contextSnapshot).boardMessageRetry === true &&
+        (run.status === "failed" || run.status === "timed_out" || run.status === "cancelled")
+      ) {
+        return { kind: "released" as const };
+      }
 
       const findExistingExecutionPath = (agentId?: string | null) =>
         tx

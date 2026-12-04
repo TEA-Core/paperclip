@@ -1651,7 +1651,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
      * A later user Retry may bypass the cooldown after a provider failure,
      * but cannot take over an in-flight cleanup attempt.
      */
-    explicitRetry?: { companyId: string; runId: string; actorId: string; reason?: "retry_failed_run" | "queued_comment_interrupt" };
+    explicitRetry?: { companyId: string; runId: string; actorId: string; boardApiKeyId?: string | null; reason?: "retry_failed_run" | "queued_comment_interrupt" };
   }): Promise<{
     swept: number;
     destroyed: number;
@@ -1790,7 +1790,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
       try {
         if (opts?.explicitRetry) await logActivity(db, {
-          companyId: row.companyId, actorType: "user", actorId: opts.explicitRetry.actorId, boardApiKeyId: null,
+          companyId: row.companyId, actorType: "user", actorId: opts.explicitRetry.actorId, boardApiKeyId: opts.explicitRetry.boardApiKeyId ?? null,
           action: "environment_lease.cleanup_retried", entityType: "environment_lease", entityId: row.id,
           runId: opts.explicitRetry.runId, details: { attempt: attempts + 1, reason: opts.explicitRetry.reason ?? "retry_failed_run" },
         });

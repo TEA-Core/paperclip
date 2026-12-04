@@ -4904,6 +4904,33 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       await expectCloseRefusedAfterReopen(seeded, res, "todo");
     });
 
+    it("PATCH: a reassignment with a new blocker decision on a blocked card makes the in-flight close refuse", async () => {
+      const seeded = await seedIssueAwaitingReview("S24233BR");
+      await db
+        .update(issues)
+        .set({ status: "blocked", assigneeAgentId: seeded.implementerAgentId, executionPolicy: null, executionState: null })
+        .where(eq(issues.id, seeded.issueId));
+      currentActor = boardOwner(seeded.companyId);
+      mockMergedBranchWithConcurrentWrite(async () => {
+        await db
+          .update(issues)
+          .set({
+            assigneeAgentId: seeded.secondReviewerAgentId,
+            unblockDescriptor: { owner: "board", action: "Decide on the new blocker." },
+          })
+          .where(eq(issues.id, seeded.issueId));
+      });
+      serveDeliveryBranchHead(DELIVERY_HEAD);
+
+      const res = await request(app)
+        .patch(`/api/issues/${seeded.identifier}`)
+        .send({ status: "done", comment: "Board close.", doneTier: TIER2_DONE });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details?.code ?? res.body.code).toBe("done_close_status_conflict");
+      expect(await statusOf(seeded.issueId)).toBe("blocked");
+    });
+
     it("PATCH: a close and a reopen that both commit first make the in-flight durable-approval close refuse", async () => {
       const seeded = await seedParticipantApprovedCard("S24233E");
       let winner: request.Response | undefined;

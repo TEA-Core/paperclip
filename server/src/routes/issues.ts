@@ -24128,6 +24128,7 @@ export function issueRoutes(
         readStatusVersion !== null &&
         lockedStatusVersion === readStatusVersion + 1 &&
         locked.status === existing.status &&
+        locked.status !== "blocked" &&
         (locked.assigneeAgentId !== existing.assigneeAgentId ||
           locked.assigneeUserId !== existing.assigneeUserId);
       if (
@@ -27529,7 +27530,9 @@ export function issueRoutes(
         suppressImmediateRecovery: true,
         resultJson: { ...options.resultJson, queuedCommentInterruptQueueId: req.body.queueId },
       });
-      await heartbeat.resumeQueuedCommentInterrupt(issue.companyId, req.body.queueId, { retryCleanup: true });
+      await heartbeat.resumeQueuedCommentInterrupt(issue.companyId, req.body.queueId, {
+        retryCleanup: true, boardApiKeyId: actor.boardApiKeyId,
+      });
       await logActivity(db, {
         companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
         boardApiKeyId: actor.boardApiKeyId,

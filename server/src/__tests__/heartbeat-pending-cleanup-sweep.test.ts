@@ -11,6 +11,10 @@ import {
   createDb,
   environmentLeases,
   environments,
+  agentWakeupRequests,
+  authUsers,
+  boardApiKeys,
+  issues,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -434,6 +438,42 @@ describeEmbeddedPostgres("heartbeat sweepPendingCleanupLeases", () => {
       expect(metadata?.pendingCleanupAttemptId).not.toBe("previous-attempt");
       const events = await db.select().from(activityLog).where(eq(activityLog.runId, runId));
       expect(events).toEqual(expect.arrayContaining([expect.objectContaining({ action: "environment_lease.cleanup_retried" })]));
+    }
+  });
+
+  it("keeps the board API key on the audit row of an exact-run Retry cleanup", async () => {
+    const { companyId, environmentId } = await seedCompanyAndEnvironment();
+    const agentId = randomUUID(), runId = randomUUID(), issueId = randomUUID();
+    const userId = randomUUID(), boardApiKeyId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(boardApiKeys).values({ id: boardApiKeyId, userId, name: "Retry key", keyHash: boardApiKeyId });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Cleanup owner", status: "paused" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Retry me", status: "in_progress",
+      assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "failed",
+      contextSnapshot: { issueId } });
+    const leaseId = await insertOrphanEphemeralLease({ companyId, environmentId, updatedAt: new Date(0) });
+    await db.update(environmentLeases).set({ heartbeatRunId: runId }).where(eq(environmentLeases.id, leaseId));
+    const service = heartbeatService(db, { environmentRuntime: {
+      retryPendingSandboxTeardown: async () => {},
+    } as unknown as HeartbeatEnvironmentRuntime });
+    try {
+      // The paused agent refuses admission after the explicit cleanup retry ran.
+      await expect(service.wakeup(agentId, { failedRunId: runId, source: "on_demand", triggerDetail: "manual",
+        reason: "retry_failed_run", requestedByActorType: "user", requestedByActorId: userId, boardApiKeyId,
+        payload: { issueId },
+      })).rejects.toThrow();
+      const events = await db.select().from(activityLog).where(eq(activityLog.runId, runId));
+      expect(events).toEqual(expect.arrayContaining([expect.objectContaining({
+        action: "environment_lease.cleanup_retried", boardApiKeyId,
+      })]));
+    } finally {
+      await db.delete(activityLog);
+      await db.delete(agentWakeupRequests);
+      await db.delete(issues);
+      await db.delete(boardApiKeys);
+      await db.delete(authUsers);
     }
   });
 
