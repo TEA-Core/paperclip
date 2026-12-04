@@ -33,7 +33,17 @@ const mockExecFile = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   const { spawnFromExecFile } = await import("../__tests__/helpers/spawn-from-exec-file.js");
-  return { ...actual, execFile: mockExecFile, spawn: spawnFromExecFile(mockExecFile) };
+  // Only git is stubbed. Every other process (the embedded test database's template build and
+  // teardown, e.g. execFile("/bin/rm")) must reach the real one, or those calls never settle.
+  const isGit = (file: unknown) => typeof file === "string" && /(^|\/)git$/.test(file);
+  const stubSpawn = spawnFromExecFile(mockExecFile);
+  const execFile = ((file: string, ...rest: unknown[]) => isGit(file)
+    ? (mockExecFile as (...args: unknown[]) => unknown)(file, ...rest)
+    : (actual.execFile as (...args: unknown[]) => unknown)(file, ...rest)) as typeof actual.execFile;
+  const spawn = ((file: string, ...rest: unknown[]) => isGit(file)
+    ? (stubSpawn as (...args: unknown[]) => unknown)(file, ...rest)
+    : (actual.spawn as (...args: unknown[]) => unknown)(file, ...rest)) as typeof actual.spawn;
+  return { ...actual, execFile, spawn };
 });
 // Upstream's agent-runner-platform probes `getconf` through execFile at import
 // (top-level await); the bare execFile stub above never calls back, so the
