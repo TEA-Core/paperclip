@@ -308,7 +308,9 @@ Tests and migration fixtures can write records directly.
 Production creation and lifecycle state writes must use the lifecycle module.
 Production record deletion must also use the lifecycle module.
 Execution configuration writes must use the module. The offline worktree seed
-command can disable timers in a copied database before the server starts.
+command can disable timers in a copied database before the server starts. The
+offline fresh-worktree writer (`cli/src/commands/worktree-fresh-init.ts`) can
+insert agents into an empty instance before any server runs against it.
 
 ## Extension rules
 
