@@ -16,6 +16,8 @@ import {
   evaluateStageIntegrity,
   findStageIntegrityAuditCandidates,
 } from "../services/approval-status-reconciler.js";
+import { issueContextUsage } from "../services/issue-context-usage.js";
+import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { caseActivityReadSqlCondition } from "../services/case-activity-access.js";
@@ -493,10 +495,28 @@ export function activityRoutes(db: Db) {
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
+    if (req.query.runIds !== undefined) {
+      const parsed = z.array(z.string().uuid()).min(1).max(100).safeParse(
+        typeof req.query.runIds === "string" ? req.query.runIds.split(",") : null,
+      );
+      if (!parsed.success) throw badRequest("runIds must contain 1 to 100 UUIDs");
+      res.json(await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, parsed.data));
+      return;
+    }
     const result = await (req.query.view === "recent"
       ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2)
       : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
     res.json(result);
+  });
+
+  router.get("/issues/:id/context-usage", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, resolveIssueByRef(req.params.id as string), "Issue not found");
+    if (!issue) return;
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const usage = await issueContextUsage(db, issue.companyId, issue);
+    res.json(usage
+      ? { ...usage, compaction: await contextCompactionService(db).availability(issue.companyId, issue) }
+      : null);
   });
 
   router.get("/heartbeat-runs/:runId/issues", async (req, res) => {

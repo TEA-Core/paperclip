@@ -10,8 +10,13 @@ async function json(response: APIResponse) {
   return JSON.parse(body);
 }
 
-for (const { unfinishedWrite, stopResponse } of [{ unfinishedWrite: false, stopResponse: false }, { unfinishedWrite: true, stopResponse: false }, { unfinishedWrite: false, stopResponse: true }]) {
-  test(`embedded ACP Stop: ${unfinishedWrite ? "Interrupt continues without replaying the write" : stopResponse ? "composer Stop preserves queued input and accepts a new direction" : "Interrupt delivers queued input in the same session"}`, async ({ page, request }) => {
+for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
+  { unfinishedWrite: false, stopResponse: false },
+  { unfinishedWrite: true, stopResponse: false },
+  { unfinishedWrite: false, stopResponse: true },
+  { unfinishedWrite: false, stopResponse: true, sendSavedQueue: true },
+]) {
+  test(`embedded ACP Stop: ${unfinishedWrite ? "Interrupt continues without replaying the write" : sendSavedQueue ? "Send resumes saved input after Stop" : stopResponse ? "composer Stop preserves queued input and accepts a new direction" : "Interrupt delivers queued input in the same session"}`, async ({ page, request }) => {
     test.setTimeout(120_000);
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-stop-browser-"));
     const company = await json(await request.post("/api/companies", { data: { name: `ACP Stop ${Date.now()}` } }));
@@ -97,6 +102,8 @@ for (const { unfinishedWrite, stopResponse } of [{ unfinishedWrite: false, stopR
         // successor run (asserted below).
         await expect.poll(async () => (await readFile(path.join(root, "prompts"), "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length, { timeout: 30_000 }).toBe(2);
         const saved = await json(await request.get(`/api/issues/${issue.id}/queued-comments`));
+        // `sendSavedQueue` (upstream's "Send queued messages" arm) has no queued input to send on the
+        // fork arm: the saved input was already adopted above, so both stop-response arms assert the same.
         expect(saved.entries).toHaveLength(0);
       }
       // Fork divergence (SUP-12693 done-tier close comment, slice 2c): upstream 018ca5daa posts

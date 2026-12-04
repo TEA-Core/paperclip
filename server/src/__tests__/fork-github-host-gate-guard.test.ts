@@ -107,8 +107,10 @@ describe("fold decision D1 call-site guard", () => {
         "services/heartbeat/workspaces.ts": 5,
         "services/execution-workspace-provisioning.ts": 1,
         // Upstream's task-repository admission mints one provider per admission. It is
-        // RUN-BEARING (heartbeatRunId) and passes environmentDriver.
-        "services/execution-workspace-repositories.ts": 1,
+        // RUN-BEARING (heartbeatRunId) and passes environmentDriver. Fold s3f: upstream's
+        // remote-workspace admission branch adds a second RUN-BEARING site (1 -> 2), which
+        // also passes environmentDriver.
+        "services/execution-workspace-repositories.ts": 2,
         // The workspace refresh fetch is NON-RUN: it supplies no heartbeatRunId, so D1 keeps
         // host credentials by default.
         "services/execution-workspaces.ts": 1,

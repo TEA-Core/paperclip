@@ -1,3 +1,6 @@
+import { budgetServiceInTransaction } from "./budgets.js";
+import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
+import type { ConnectionManagementContext } from "./connection-management.js";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { fastResponseService, enqueueFastResponse, fastResponseSourceCurrent, fastResponseTurnQueued } from "./fast-responses.js";
@@ -31,7 +34,6 @@ import {
   companyMemberships,
   instanceUserRoles,
 } from "@paperclipai/db";
-import { compareCents } from "@paperclipai/shared";
 import type {
   AgentPermissions,
   EmailEndpointSetupInput,
@@ -73,6 +75,7 @@ import {
 } from "./agentmail-api.js";
 
 export type EmailActor = {
+  managementContext?: ConnectionManagementContext;
   userId?: string;
   agentId?: string;
   runId?: string;
@@ -280,6 +283,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
       actorId: actor.agentId ?? actor.userId ?? "agentmail",
       boardApiKeyId: actor.boardApiKeyId ?? null,
+      ...actor.managementContext?.audit,
       action,
       entityType: "tool_connection",
       entityId: endpoint.connectionId,
@@ -538,7 +542,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         );
       await authorizeRead(endpoint.companyId, issueId, actor);
       const [agent] = await db
-        .select({ ...getTableColumns(agents), spentMonthlyCentsExact: sql<string>`${agents.spentMonthlyCents}::text` })
+        .select(getTableColumns(agents))
         .from(agents)
         .where(
           and(
@@ -549,8 +553,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       if (
         !agent ||
         ["paused", "terminated", "deleted", "pending_approval"].includes(agent.status) ||
-        (agent.budgetMonthlyCents > 0 &&
-          compareCents(agent.spentMonthlyCentsExact, agent.budgetMonthlyCents) >= 0)
+        await budgetServiceInTransaction(db).getInvocationBlock(endpoint.companyId, actor.agentId, { issueId })
       )
         throw forbidden("Agent is not available to send email");
       if (!actor.runId)
@@ -630,6 +633,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     input: EmailEndpointSetupInput,
     actor: EmailActor,
   ) {
+    await actor.managementContext?.reauthorize();
     const [agent] = await db
       .select()
       .from(agents)
@@ -687,6 +691,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     )
       throw conflict("Setup request already belongs to another inbox");
     if (!endpoint) {
+      await actor.managementContext?.reauthorize();
       const applicationId = input.applicationId ?? randomUUID();
       const connectionId = randomUUID();
       await db.transaction(async (tx) => {
@@ -728,6 +733,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           authKind: "api_key",
           ownership: "customer",
           credentialPolicy: "shared",
+          createdByUserId: actor.userId ?? null,
           status: "draft",
           enabled: false,
           config: { provider: "agentmail" },
@@ -834,6 +840,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           });
       if (scope.scope_type === "inbox" && scope.inbox_id !== inbox.inbox_id)
         throw forbidden("API key belongs to a different inbox");
+      await actor.managementContext?.reauthorize();
       await db
         .update(chatEndpoints)
         .set({
@@ -854,6 +861,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       if (!config.ownedApiKeyId && scope.scope_type !== "inbox") {
         const key = await api.createInboxKey(inbox.inbox_id);
         try {
+          await actor.managementContext?.reauthorize();
           await vault(endpoint, "apiKey", key.api_key);
           await db
             .update(emailEndpoints)
@@ -884,6 +892,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           );
         const webhook = await createWebhook({ ...endpoint, botExternalId: inbox.inbox_id }, api);
         try {
+          await actor.managementContext?.reauthorize();
           await vault(endpoint, "webhookSecret", webhook.secret);
           await db
             .update(emailEndpoints)
@@ -894,6 +903,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           throw error;
         }
       }
+      await actor.managementContext?.reauthorize();
       const now = new Date();
       await db.transaction(async (tx) => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.email);
@@ -916,6 +926,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             updatedAt: now,
           })
           .where(eq(chatEndpoints.id, endpoint.id));
+        await notifyToolConnectionHealth(tx, { companyId: endpoint.companyId, id: endpoint.connectionId });
         await tx
           .update(toolConnections)
           .set({ status: "active", enabled: true, healthStatus: "ok" })
@@ -1356,6 +1367,8 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             {
               ...(defaults.projectId !== undefined ? { projectId: defaults.projectId } : {}),
               ...placement,
+              // Boundary placement is a trust decision; the agent depth limit must not move it.
+              parentDepthPolicy: "allow_nested",
               ...(defaults.workspace ? { workspaceSelection: defaults.workspace, workspaceSelectionSource: "channel" as const } : {}),
               title: message.subject.slice(0, 200),
               description: `Email conversation for ${current.botExternalId}`,
@@ -1588,6 +1601,8 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           {
             title: input.subject!,
             parentId: input.parentIssueId,
+            // Channel tasks stay inside their source/boundary subtree.
+            parentDepthPolicy: "allow_nested",
             projectId: sourceTask.projectId,
             executionWorkspaceSettings: sourceTask.executionWorkspaceSettings,
             description: `Email conversation from ${endpoint.botExternalId}`,
@@ -2004,7 +2019,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         .update(chatEndpoints)
         .set({ lastError: null, healthMessage: "Connected" })
         .where(eq(chatEndpoints.id, endpoint.id));
-      await db
+      await writeToolConnectionHealthChange(db, { companyId: endpoint.companyId, id: endpoint.connectionId }, tx => tx
         .update(toolConnections)
         .set({
           healthStatus: "ok",
@@ -2012,7 +2027,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           lastError: null,
           healthCheckedAt: new Date(),
         })
-        .where(eq(toolConnections.id, endpoint.connectionId));
+        .where(eq(toolConnections.id, endpoint.connectionId)));
     }
   }
   async function maintainSocket(endpoint: Endpoint) {
@@ -2112,7 +2127,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     });
   }
   async function markError(endpoint: Endpoint, error: string) {
-    await db
+    await writeToolConnectionHealthChange(db, { companyId: endpoint.companyId, id: endpoint.connectionId }, tx => tx
       .update(toolConnections)
       .set({
         healthStatus: "degraded",
@@ -2120,7 +2135,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         lastError: error,
         healthCheckedAt: new Date(),
       })
-      .where(eq(toolConnections.id, endpoint.connectionId));
+      .where(eq(toolConnections.id, endpoint.connectionId)));
     await db
       .update(chatEndpoints)
       .set({ lastError: error, healthMessage: error, updatedAt: new Date() })
@@ -2382,6 +2397,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         .update(chatEndpoints)
         .set({ status: "paused" })
         .where(eq(chatEndpoints.id, endpoint.id));
+      await notifyToolConnectionHealth(tx, { companyId: endpoint.companyId, id: endpoint.connectionId });
       await tx
         .update(toolConnections)
         .set({ enabled: false, status: "disabled" })
@@ -2395,6 +2411,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     action: "pause" | "resume" | "remove",
     actor: EmailActor,
   ) {
+    await actor.managementContext?.reauthorize();
     const endpoint = await getEndpoint(id);
     const result = await withLease(endpoint, async () => {
       const config = await getConfig(id);
@@ -2407,6 +2424,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           endpoint.botExternalId!,
         );
       }
+      await actor.managementContext?.reauthorize();
       if (action !== "resume") await stopEndpoint(endpoint);
       let cleanupError: string | null = null;
       if (action === "remove") {
@@ -2475,6 +2493,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             updatedAt: new Date(),
           })
           .where(eq(chatEndpoints.id, id));
+        await notifyToolConnectionHealth(tx, { companyId: endpoint.companyId, id: endpoint.connectionId });
         await tx
           .update(toolConnections)
           .set({
@@ -2497,6 +2516,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     receiveMode: "websocket" | "webhook",
     actor: EmailActor,
   ) {
+    await actor.managementContext?.reauthorize();
     const endpoint = await getEndpoint(id);
     if (endpoint.status === "archived" || !endpoint.botExternalId)
       throw conflict("Create a new inbox connection");
@@ -2508,6 +2528,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     )
       throw forbidden("API key belongs to a different inbox");
     await api.getInbox(endpoint.botExternalId);
+    await actor.managementContext?.reauthorize();
     const result = await withLease(endpoint, async () => {
       const config = await getConfig(id);
       // Check registration permissions before interrupting a working socket.
@@ -2516,6 +2537,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         : null;
       if (preparedWebhook) {
         try {
+          await actor.managementContext?.reauthorize();
           await vault(endpoint, "webhookSecret", preparedWebhook.secret);
           await db.update(emailEndpoints).set({ webhookId: preparedWebhook.webhook_id })
             .where(eq(emailEndpoints.endpointId, id));
@@ -2524,6 +2546,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
           throw error;
         }
       }
+      await actor.managementContext?.reauthorize();
       await stopEndpoint(endpoint);
       // Only registrations and scoped keys created by Paperclip are removed.
       if (config.webhookId)

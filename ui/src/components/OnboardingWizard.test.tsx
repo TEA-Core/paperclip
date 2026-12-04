@@ -2,6 +2,7 @@
 
 import { act, StrictMode } from "react";
 import { buildClaudeLocalConfig } from "../../../packages/adapters/claude-local/src/ui/build-config";
+import { buildCodexRunnerConfig } from "../adapters/codex-local/config-fields";
 import type { CreateConfigValues } from "@paperclipai/adapter-utils";
 import type { LocalAiLoginStatus } from "@paperclipai/shared";
 import { createRoot } from "react-dom/client";
@@ -36,15 +37,6 @@ const managedApi = vi.hoisted(() => ({
   create: vi.fn(async () => ({ connectionId: "managed-connection", grantId: "managed-grant" })),
 }));
 vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: managedApi }));
-// Keep the wizard tests focused on binding/model/creation boundaries. The
-// connection component has its own tests; the ordinary-install UI canary
-// exercises its real token storage and default selection.
-vi.mock("./ai-connections/AiConnectionField", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./ai-connections/AiConnectionField")>();
-  return { ...actual, AiConnectionField: (props: { environmentId?: string; onChange: (value: import("@paperclipai/shared").AiConnectionBinding) => void }) => (
-    <button data-environment={props.environmentId} onClick={() => props.onChange({ provider: "github", method: "api_key", mode: "responsible_user" })}>Use saved Copilot connection</button>
-  ) };
-});
 vi.mock("../api/auth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/auth")>();
   return { ...actual, authApi: { ...actual.authApi, getSession: mockAuthApi.getSession } };
@@ -405,6 +397,12 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
     mockAgentsApi.getActiveAdapterAuthLoginSession.mockRejectedValue(
       new ApiError("Not found", 404, null),
     );
+    for (const mock of [mockAgentsApi.startClaudeSetupTokenLogin, mockAgentsApi.getClaudeSetupTokenLoginStatus,
+      mockAgentsApi.getClaudeSetupTokenLoginPrompt, mockAgentsApi.cancelClaudeSetupTokenLogin,
+      mockAgentsApi.submitClaudeSetupTokenBrowserCode, mockAgentsApi.completeClaudeSetupTokenLogin,
+      mockAgentsApi.startAdapterAuthLogin, mockAgentsApi.getAdapterAuthLoginStatus, mockAgentsApi.cancelAdapterAuthLogin]) {
+      mock.mockReset();
+    }
     mockAgentsApi.getActiveClaudeSetupTokenLoginSession.mockReset();
     mockAgentsApi.getActiveClaudeSetupTokenLoginSession.mockRejectedValue(
       new ApiError("Not found", 404, null),
@@ -445,142 +443,98 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
     vi.clearAllMocks();
   });
 
-  describe("qualified Copilot onboarding", () => {
-    async function openCopilot(overrides: Record<string, unknown> = {}) {
-      mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false, enableNativeRunner: true });
-      mockCompany.companies = [{ id: "c1", name: "Canary", issuePrefix: "CAN" }];
+  describe("first-agent provider choices", () => {
+    async function openProviderChoices(savedOverrides: Record<string, unknown> = {}) {
+      mockCompany.companies = [{ id: "c1", name: "Acme", issuePrefix: "ACM" }];
       mockCompaniesApi.list.mockResolvedValue(mockCompany.companies);
-      mockAdapterRegistry.list = [{ type: "claude_local" }, { type: "paperclip_runner" }];
-      window.localStorage.setItem(ONBOARDING_STORAGE_KEY, JSON.stringify({ step: 4, createdCompanyId: "c1", agentName: "Copilot canary", ...overrides }));
-      mockAgentsApi.adapterModels.mockResolvedValue([{ id: "gpt-5.6-luna", label: "GPT 5.6 Luna" }]);
-      mockAdapterBuild.buildAdapterConfig.mockImplementation((...args: unknown[]) => {
-        const values = args[0] as { adapterSchemaValues: Record<string, unknown>; model: string };
-        if (!values.model) throw new Error("Copilot requires a selected model");
-        return { ...values.adapterSchemaValues, model: values.model };
-      });
+      mockAdapterRegistry.list = [
+        { type: "claude_local" }, { type: "codex_local" },
+        { type: "paperclip_runner" }, { type: "copilot_runtime", recommended: true },
+        { type: "gemini_local", recommended: true }, { type: "opencode_local" },
+      ];
+      window.localStorage.setItem(ONBOARDING_STORAGE_KEY, JSON.stringify({
+        step: 4, createdCompanyId: "c1", agentName: "Ada", ...savedOverrides,
+      }));
       const { root, queryClient } = render();
-      queryClient.setQueryData(queryKeys.instance.experimentalSettings, { enableManagedSandboxOnly: false, enableNativeRunner: true });
-      await act(async () => root.render(<QueryClientProvider client={queryClient}><OnboardingWizard /></QueryClientProvider>));
+      await renderWizardView(root, queryClient);
       await flushReact();
-      const click = async (label: string) => {
-        const button = [...document.body.querySelectorAll("button")].find((entry) => entry.textContent?.includes(label))!;
-        expect(button).toBeTruthy();
-        await act(async () => button.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-        await flushReact();
-      };
-      await click("GitHub Copilot");
-      await flushReact();
-      return { root, click };
+      return root;
     }
 
-    it("keeps Copilot selection available while its setup has no model", async () => {
-      const { root, click } = await openCopilot();
+    it.each([true, false, undefined].flatMap(enableNativeRunner =>
+      (["paperclip", "legacy"] as const).map(defaultRunner => ({ enableNativeRunner, defaultRunner })),
+    ))("offers the same Claude and Codex choices with $defaultRunner availability and native runner setting $enableNativeRunner", async ({ enableNativeRunner, defaultRunner }) => {
+      mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false, enableNativeRunner });
+      mockAdaptersApi.list.mockResolvedValue(["claude_local", "codex_local"].map(type =>
+        setupAdapterInfo({ type, defaultRunner, supportedRunners: defaultRunner === "paperclip" ? ["paperclip", "legacy"] : ["legacy"] }),
+      ));
+      const root = await openProviderChoices();
       try {
-        expect(mockAgentsApi.create).toHaveBeenCalled();
-        expect(mockAgentsApi.update).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot" }, metadata: { setupAdapterPending: false } }), "c1");
-        await click("Use saved Copilot connection");
-        await vi.waitFor(() => expect(document.body.querySelector('[aria-label="Copilot model"]')?.textContent).toContain("GPT 5.6 Luna"));
-        const model = document.body.querySelector('[aria-label="Copilot model"]') as HTMLSelectElement;
-        await act(async () => { model.value = "gpt-5.6-luna"; model.dispatchEvent(new Event("change", { bubbles: true })); });
-        await vi.waitFor(() => expect(mockAgentsApi.update).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ adapterConfig: expect.objectContaining({ model: "gpt-5.6-luna" }) }), "c1"));
+        const sources = [...document.body.querySelectorAll("button[aria-checked]")];
+        expect(sources).toHaveLength(2);
+        expect(sources.map(source => source.textContent)).toEqual([
+          expect.stringContaining("Claude"), expect.stringContaining("OpenAI"),
+        ]);
+        expect(document.body.textContent).not.toContain("GitHub Copilot");
+        expect(document.body.textContent).not.toContain("Windows");
+        expect(JSON.parse(window.localStorage.getItem(ONBOARDING_STORAGE_KEY)!).runner).toBe("auto");
       } finally { await act(async () => root.unmount()); }
     });
 
-    it("restores the saved Copilot source and model without switching providers", async () => {
-      const setupId = "00000000-0000-4000-8000-000000000085";
-      mockAgentsApi.create.mockResolvedValueOnce({ id: setupId, companyId: "c1", name: "Copilot canary", role: "general",
-        adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" },
-        pauseReason: "setup", runtimeConfig: { aiConnection: { provider: "github", method: "api_key", mode: "responsible_user" } },
-      } as never);
-      const { root, click } = await openCopilot({ adapterType: "paperclip_runner", onboardingCopilot: true, setupAgentId: setupId });
+    it("still hides disabled providers from first-agent setup", async () => {
+      mockAdapterRegistry.disabled = new Set(["claude_local"]);
+      const root = await openProviderChoices();
       try {
-        await vi.waitFor(() => expect((document.body.querySelector('[aria-label="Copilot model"]') as HTMLSelectElement)?.value).toBe("gpt-5.6-luna"));
-        expect(JSON.parse(window.localStorage.getItem(ONBOARDING_STORAGE_KEY)!)).toMatchObject({ adapterType: "paperclip_runner", model: "gpt-5.6-luna" });
-        await click("Connect");
-        expect(mockAgentsApi.hire).toHaveBeenCalledWith("c1", expect.objectContaining({ setupAgentId: setupId, adapterType: "paperclip_runner" }));
+        const sources = [...document.body.querySelectorAll("button[aria-checked]")];
+        expect(sources).toHaveLength(1);
+        expect(sources[0]?.textContent).toContain("OpenAI");
       } finally { await act(async () => root.unmount()); }
     });
 
-    it.each(["choices", "authentication error"])("refreshes Copilot onboarding after reconnecting the same binding with cached %s", async (cachedState) => {
-      const { root, click } = await openCopilot();
+    it("requires a new choice when resuming a Copilot draft", async () => {
+      const root = await openProviderChoices({
+        adapterType: "paperclip_runner", onboardingCopilot: true, model: "copilot-model",
+      });
       try {
-        mockAgentsApi.adapterModels.mockReset();
-        if (cachedState === "authentication error") mockAgentsApi.adapterModels.mockRejectedValueOnce(new Error("Expired token"));
-        else mockAgentsApi.adapterModels.mockResolvedValueOnce([{ id: "old-model", label: "Old account model" }]);
-        await click("Use saved Copilot connection");
-        await vi.waitFor(() => expect(mockAgentsApi.adapterModels).toHaveBeenCalledTimes(1));
-        mockAgentsApi.adapterModels.mockResolvedValue([{ id: "new-model", label: "New account model" }]);
-        await click("Use saved Copilot connection");
-        await vi.waitFor(() => expect(mockAgentsApi.adapterModels).toHaveBeenCalledTimes(2));
-        await vi.waitFor(() => expect(document.body.querySelector('[aria-label="Copilot model"]')?.textContent).toContain("New account model"));
-        expect(document.body.textContent).not.toContain("Old account model");
-        expect(document.body.textContent).not.toContain("Expired token");
-        expect((document.body.querySelector('[aria-label="Copilot model"]') as HTMLSelectElement).value).toBe("");
-      } finally { await act(async () => root.unmount()); }
-    });
-
-    it.each([null, "copilot-daytona"])("discovers models and tests the same saved-token configuration it hires in environment %s", async (environmentId) => {
-      mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: environmentId });
-      mockEnvironmentsApi.list.mockResolvedValue(environmentId ? [{ id: environmentId, name: "Daytona", driver: "sandbox", status: "active", config: { provider: "daytona" } }] : []);
-      const { root, click } = await openCopilot();
-      const claudeReadsBeforeCopilot = mockAgentsApi.getClaudeOAuthTokenStatus.mock.calls.length;
-      expect((mockAgentsApi.adapterModels.mock.calls as unknown[][]).some((call) => call[1] === "paperclip_runner")).toBe(false);
-      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
-      await click("Use saved Copilot connection");
-      expect(document.body.querySelector('[data-environment]')?.getAttribute("data-environment") ?? null).toBe(environmentId);
-      expect(mockAgentsApi.adapterModels).toHaveBeenCalledWith("c1", "paperclip_runner", { environmentId, provider: "acpx", acpxAgent: "copilot", aiConnection: { provider: "github", method: "api_key", mode: "responsible_user" } });
-      const select = document.body.querySelector('[aria-label="Copilot model"]') as HTMLSelectElement;
-      expect(select.value).toBe("");
-      await act(async () => { select.value = "gpt-5.6-luna"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-      await flushReact();
-      await click("Connect");
-      const tested = mockAgentsApi.testEnvironment.mock.calls[0] as unknown as [string, string, { adapterConfig: Record<string, unknown>; aiConnection: unknown }];
-      const hired = mockAgentsApi.hire.mock.calls[0] as unknown[];
-      expect(tested).toMatchObject(["c1", "paperclip_runner", { adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" }, aiConnection: { provider: "github", method: "api_key", mode: "responsible_user" } }]);
-      expect(hired).toMatchObject(["c1", { adapterType: "paperclip_runner", adapterConfig: tested[2].adapterConfig, runtimeConfig: { aiConnection: tested[2].aiConnection } }]);
-      expect(mockAgentsApi.getClaudeOAuthTokenStatus.mock.calls.length).toBe(claudeReadsBeforeCopilot);
-      expect(JSON.stringify(hired)).not.toContain("COPILOT_GITHUB_TOKEN");
-      expect(JSON.parse(window.localStorage.getItem(ONBOARDING_STORAGE_KEY)!)).toMatchObject({ adapterType: "paperclip_runner", onboardingCopilot: true, model: "gpt-5.6-luna" });
-      await act(async () => root.unmount());
-      mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
-      mockEnvironmentsApi.list.mockResolvedValue([]);
-    });
-
-    it("reuses an existing Copilot hire after losing its draft id without adopting another Runner", async () => {
-      mockAgentsApi.list.mockResolvedValue([
-        { id: "codex-other", name: "Copilot canary", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } },
-        { id: "copilot-existing", name: "Copilot canary", adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" } },
-      ]);
-      const { root, click } = await openCopilot();
-      try {
-        await click("Use saved Copilot connection");
-        const select = document.body.querySelector('[aria-label="Copilot model"]') as HTMLSelectElement;
-        await act(async () => { select.value = "gpt-5.6-luna"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-        await flushReact();
-        await click("Connect");
+        expect(document.body.querySelector('button[aria-checked="true"]')).toBeNull();
+        expect(document.body.textContent).not.toContain("Connect GitHub Copilot");
+        const connect = [...document.body.querySelectorAll("button")].find(button => isArcPrimary(button.textContent?.trim() ?? ""));
+        expect(connect?.disabled).toBe(true);
         expect(mockAgentsApi.hire).not.toHaveBeenCalled();
-        expect(JSON.parse(window.localStorage.getItem(ONBOARDING_STORAGE_KEY)!)).toMatchObject({ createdAgentId: "copilot-existing" });
-        expect(document.body.textContent).toContain("Copilot canary is ready to work!");
-      } finally {
-        await act(async () => root.unmount());
-      }
+        expect(JSON.parse(window.localStorage.getItem(ONBOARDING_STORAGE_KEY)!)).toMatchObject({
+          adapterType: "claude_local", runner: "auto", model: "",
+        });
+      } finally { await act(async () => root.unmount()); }
     });
 
-    it("refuses an unavailable model after refresh without substituting or hiring", async () => {
-      const { root, click } = await openCopilot();
-      await click("Use saved Copilot connection");
-      const select = document.body.querySelector('[aria-label="Copilot model"]') as HTMLSelectElement;
-      await act(async () => { select.value = "gpt-5.6-luna"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-      await flushReact();
-      mockAgentsApi.adapterModels.mockResolvedValue([{ id: "other-model", label: "Other model" }]);
-      await click("Refresh models");
-      expect(select.value).toBe("gpt-5.6-luna");
-      expect(select.textContent).toContain("gpt-5.6-luna (unavailable)");
-      const primary = [...document.body.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === "Connect");
-      expect(primary?.disabled).toBe(true);
-      expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
-      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
-      await act(async () => root.unmount());
+    it("clears a saved Gemini model when only Codex is available", async () => {
+      mockAdapterRegistry.disabled = new Set(["claude_local"]);
+      const root = await openProviderChoices({ adapterType: "gemini_local", model: "gemini-model" });
+      try {
+        expect(document.body.querySelector('button[aria-checked="true"]')).toBeNull();
+        expect(JSON.parse(window.localStorage.getItem(ONBOARDING_STORAGE_KEY)!)).toMatchObject({
+          adapterType: "codex_local", model: "",
+        });
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      } finally { await act(async () => root.unmount()); }
+    });
+
+    it.each([false, true])("explains unavailable onboarding providers and clears an old Copilot draft: %s", async savedCopilot => {
+      mockAdapterRegistry.disabled = new Set(["claude_local", "codex_local"]);
+      const root = await openProviderChoices(savedCopilot ? {
+        adapterType: "paperclip_runner", onboardingCopilot: true, runner: "paperclip", model: "copilot-model",
+      } : {});
+      try {
+        expect(document.body.querySelectorAll("button[aria-checked]")).toHaveLength(0);
+        expect(document.body.textContent).toContain("Claude and Codex are unavailable on this instance.");
+        expect(document.body.textContent).toContain("choose New Agent on the Agents page");
+        const next = [...document.body.querySelectorAll("button")].find(button => isArcPrimary(button.textContent?.trim() ?? ""));
+        expect(next?.disabled).toBe(true);
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+        const saved = JSON.parse(window.localStorage.getItem(ONBOARDING_STORAGE_KEY)!);
+        expect(saved).toMatchObject({ adapterType: "claude_local", runner: "auto", model: "" });
+        expect(saved).not.toHaveProperty("onboardingCopilot");
+      } finally { await act(async () => root.unmount()); }
     });
   });
 
@@ -590,10 +544,10 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
     // so "Continue" on step 1 creates the organization and lands on the agent
     // step with no mission question in between.
 
-    async function openStepOne() {
+    async function openStepOne(savedOverrides: Record<string, unknown> = {}) {
       window.localStorage.setItem(
         ONBOARDING_STORAGE_KEY,
-        JSON.stringify({ step: 1, companyName: "Initech" }),
+        JSON.stringify({ step: 1, companyName: "Initech", ...savedOverrides }),
       );
       mockDialog.onboardingOptions = {};
       mockCompany.companies = [];
@@ -620,6 +574,34 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       });
       await flushReact();
     }
+
+    it("defers the native runner until the name-only setup has a chosen provider", async () => {
+      mockCompaniesApi.create.mockResolvedValue({ id: "company-new", issuePrefix: "INI" });
+      const { root } = await openStepOne({ adapterType: "codex_local", runner: "paperclip" });
+      try {
+        await clickByText((text) => text.startsWith("Continue"));
+        const field = document.body.querySelector("#onboarding-agent-name") as HTMLInputElement;
+        await act(async () => setControlledValue(field, "Chief of Staff"));
+        await flushReact();
+        await clickByText((text) => isArcPrimary(text));
+
+        expect(document.body.textContent).toContain("Connect a model");
+        expect(mockAgentsApi.create).toHaveBeenCalledTimes(1);
+        const setup = mockAgentsApi.create.mock.calls[0][1];
+        expect(setup).toMatchObject({ adapterType: "process", metadata: { setupAdapterPending: true } });
+        expect(setup).not.toHaveProperty("runner");
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+
+        await clickByText((text) => /OpenAI.*Subscription/.test(text));
+        for (let i = 0; i < 3; i++) await flushReact();
+        expect(mockAgentsApi.update).toHaveBeenCalledWith(setup.setupId, expect.objectContaining({
+          adapterType: "codex_local", runner: "paperclip", metadata: { setupAdapterPending: false },
+        }), "company-new");
+        expect(mockAgentsApi.create).toHaveBeenCalledTimes(1);
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
 
     it("shows no environment-check card on the model step, and no Mission row on review", async () => {
       // Round-3 walk feedback: the adapter environment check still runs —
@@ -2486,15 +2468,6 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
     });
 
     it("will not advance on a saved adapter the row does not show", async () => {
-      // The other shape of the same defect, and the one the snap cannot cover.
-      //
-      // The tile row is `recommendedAdapters`; the snap's idea of "visible" is
-      // recommended *plus* the advanced list. An adapter in the second but not
-      // the first — a saved `opencode_local`, say — therefore satisfies the
-      // snap, which leaves it alone, while the row it is supposed to be chosen
-      // in never shows it. Nothing is highlighted, the canvas is shut, and with
-      // the gate on `sourcePicked` the CTA was live: one press hires against an
-      // adapter the customer has not seen on this screen.
       mockAdapterRegistry.list = [setupAdapterInfo({ type: "claude_local" }), { type: "opencode_local" }];
       const { root } = await openStep4({ adapterType: "opencode_local" });
 
@@ -2705,6 +2678,34 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       await act(async () => root.unmount());
     });
 
+    it.each([false, true])("migrates a stored Copilot setup without reusing its model or binding, with providers disabled: %s", async providersDisabled => {
+      const setupId = "00000000-0000-4000-8000-000000000095";
+      if (providersDisabled) mockAdapterRegistry.disabled = new Set(["claude_local", "codex_local"]);
+      mockAgentsApi.create.mockResolvedValueOnce({ id: setupId, companyId: "company-new", name: "Ada", role: "general",
+        adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "copilot-model" },
+        runtimeConfig: { aiConnection: { provider: "github", method: "api_key", mode: "responsible_user" } },
+        pauseReason: "setup", defaultEnvironmentId: "env-sandbox-1" } as never);
+      const { root } = await openStep4({ adapterType: "paperclip_runner", onboardingCopilot: true, setupAgentId: setupId });
+      try {
+        const saved = JSON.parse(window.localStorage.getItem(ONBOARDING_STORAGE_KEY)!);
+        expect(saved).toMatchObject({ adapterType: "claude_local", runner: "auto", model: "", setupAgentId: setupId });
+        expect(saved).not.toHaveProperty("onboardingCopilot");
+        expect(document.body.querySelector('button[aria-checked="true"]')).toBeNull();
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+        if (!providersDisabled) {
+          await pickSource(/Claude/);
+          const saves = mockAgentsApi.update.mock.calls.filter(([id, body]) => id === setupId && body.adapterConfig);
+          expect(saves.length).toBeGreaterThan(0);
+          for (const [, body] of saves) {
+            expect(body).toMatchObject({ adapterType: "claude_local", runner: "auto" });
+            expect(body.adapterConfig).not.toHaveProperty("acpxAgent", "copilot");
+            expect(body.adapterConfig).not.toHaveProperty("model", "copilot-model");
+            expect(body.runtimeConfig).not.toHaveProperty("aiConnection.provider", "github");
+          }
+        }
+      } finally { await act(async () => root.unmount()); }
+    });
+
     it("tests and hires in the restored setup environment instead of the instance default", async () => {
       const setupId = "00000000-0000-4000-8000-000000000083";
       mockEnvironmentsApi.list.mockResolvedValue([SANDBOX_ENVIRONMENT, { ...SANDBOX_ENVIRONMENT, id: "saved-environment" }]);
@@ -2878,6 +2879,131 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       await act(async () => root.unmount());
     });
 
+    it.each([
+      ["claude_local", /Claude/, "claude.ai", "link"],
+      ["claude_local", /Claude/, "claude.ai", "button"],
+      ["codex_local", /OpenAI/, "auth.openai.com", "link"],
+      ["codex_local", /OpenAI/, "auth.openai.com", "button"],
+    ] as const)("waits for the code after the %s %s %s %s opens sign-in", async (adapterType, source, host, control) => {
+      mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
+      const { root } = await openStep4({ adapterType });
+      await pickSource(source);
+      const open = vi.spyOn(window, "open").mockImplementation(() => null);
+      try {
+        const link = document.body.querySelector(`a[href*="${host}"]`) as HTMLAnchorElement;
+        expect(link.target).toBe("_blank");
+        await act(async () => {
+          if (control === "link") link.click();
+          else [...document.body.querySelectorAll("button")].at(-1)!.click();
+        });
+        expect(open).toHaveBeenCalledExactlyOnceWith(link.href, "_blank", "noreferrer,noopener");
+        const primary = [...document.body.querySelectorAll("button")].at(-1)!;
+        expect(primary.textContent?.trim()).toBe("Waiting for code…");
+        expect(primary.disabled).toBe(true);
+        await act(async () => primary.click());
+        await act(async () => document.querySelector('[data-testid="onboarding-wizard"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true })));
+        expect(open).toHaveBeenCalledTimes(1);
+        await act(async () => link.click());
+        expect(open).toHaveBeenNthCalledWith(2, link.href, "_blank", "noreferrer,noopener");
+        expect(primary.textContent?.trim()).toBe("Waiting for code…");
+        expect(primary.disabled).toBe(true);
+        if (adapterType === "claude_local") expect((document.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement).disabled).toBe(false);
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+        expect(adapterType === "claude_local" ? mockAgentsApi.startClaudeSetupTokenLogin : mockAgentsApi.startAdapterAuthLogin).toHaveBeenCalledTimes(1);
+      } finally {
+        open.mockRestore();
+        await act(async () => root.unmount());
+      }
+    });
+
+    it.each([false, true])("submits a code inserted without a paste event from the footer (opened link: %s)", async openedLink => {
+      mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
+      const { root } = await openStep4({ adapterType: "claude_local" });
+      await pickSource(/Claude/);
+      const open = vi.spyOn(window, "open").mockImplementation(() => null);
+      try {
+        if (openedLink) await act(async () => (document.body.querySelector('a[href*="claude.ai"]') as HTMLAnchorElement).click());
+        open.mockClear();
+        const field = document.body.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+        await act(async () => setControlledValue(field, "authorization-code"));
+        expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).not.toHaveBeenCalled();
+        const primary = [...document.body.querySelectorAll("button")].at(-1)!;
+        expect(primary.textContent?.trim()).toBe("Submit code");
+        expect(primary.disabled).toBe(false);
+        await act(async () => { primary.click(); primary.click(); });
+        expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).toHaveBeenCalledExactlyOnceWith("company-new", "claude-session-1", "authorization-code");
+        expect(open).not.toHaveBeenCalled();
+        expect([...document.body.querySelectorAll("button")].at(-1)!.textContent?.trim()).toBe("Connecting");
+        expect(mockAgentsApi.startClaudeSetupTokenLogin).toHaveBeenCalledTimes(1);
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      } finally {
+        open.mockRestore();
+        await act(async () => root.unmount());
+      }
+    });
+
+    it.each([{}, { metaKey: true }, { ctrlKey: true }])("submits the code once with Enter from its field (%j)", async modifier => {
+      mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
+      const { root } = await openStep4({ adapterType: "claude_local" });
+      await pickSource(/Claude/);
+      const open = vi.spyOn(window, "open").mockImplementation(() => null);
+      try {
+        open.mockClear();
+        const field = document.body.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+        await act(async () => setControlledValue(field, "authorization-code"));
+        await act(async () => field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...modifier })));
+        expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).toHaveBeenCalledExactlyOnceWith("company-new", "claude-session-1", "authorization-code");
+        expect(open).not.toHaveBeenCalled();
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      } finally {
+        open.mockRestore();
+        await act(async () => root.unmount());
+      }
+    });
+
+    it.each([{ metaKey: true }, { ctrlKey: true }])("submits the code with the wizard shortcut while waiting (%j)", async modifier => {
+      mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
+      const { root } = await openStep4({ adapterType: "claude_local" });
+      await pickSource(/Claude/);
+      const open = vi.spyOn(window, "open").mockImplementation(() => null);
+      try {
+        await act(async () => (document.body.querySelector('a[href*="claude.ai"]') as HTMLAnchorElement).click());
+        open.mockClear();
+        const field = document.body.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+        await act(async () => setControlledValue(field, "authorization-code"));
+        const wizard = document.querySelector('[data-testid="onboarding-wizard"]')!;
+        await act(async () => wizard.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...modifier })));
+        expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).toHaveBeenCalledExactlyOnceWith("company-new", "claude-session-1", "authorization-code");
+        expect(open).not.toHaveBeenCalled();
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      } finally {
+        open.mockRestore();
+        await act(async () => root.unmount());
+      }
+    });
+
+    it("withdraws the footer submit action when the code is cleared or the card is closed", async () => {
+      mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
+      const { root } = await openStep4({ adapterType: "claude_local" });
+      await pickSource(/Claude/);
+      const field = document.body.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+      await act(async () => (document.body.querySelector('a[href*="claude.ai"]') as HTMLAnchorElement).click());
+      await act(async () => setControlledValue(field, "authorization-code"));
+      const primary = () => [...document.body.querySelectorAll("button")].at(-1)!;
+      expect(primary().textContent?.trim()).toBe("Submit code");
+      await act(async () => setControlledValue(field, ""));
+      expect(primary().textContent?.trim()).toBe("Waiting for code…");
+      expect(primary().disabled).toBe(true);
+      await act(async () => setControlledValue(field, "authorization-code"));
+      const back = [...document.body.querySelectorAll("button")].find(button => button.textContent?.trim().startsWith("Back"))!;
+      await act(async () => back.click());
+      for (let i = 0; i < 10; i++) await flushReact();
+      expect(primary().textContent?.trim()).toBe("Next");
+      expect(primary().disabled).toBe(true);
+      expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).not.toHaveBeenCalled();
+      await act(async () => root.unmount());
+    });
+
     it("submits the browser code on the paste, not on the first keystroke", async () => {
       mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
       const { root } = await openStep4({ adapterType: "claude_local" });
@@ -2991,11 +3117,155 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       for (let i = 0; i < 8; i++) await flushReact();
 
       expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).toHaveBeenCalledTimes(1);
-      expect(document.body.textContent).toContain("That authorization code was not accepted.");
-      expect(cta()).toBe("Sign in to Claude");
+      expect(document.body.textContent).toContain("Sign-in didn’t finish");
+      expect(document.body.textContent).not.toContain("That authorization code was not accepted.");
+      expect(cta()).toBe("Retry sign-in");
       expect(mockAgentsApi.hire).not.toHaveBeenCalled();
 
       await act(async () => root.unmount());
+    });
+
+    it.each(["code", "start", "lookup", "prompt", "status", "failed", "timed_out", "gone", "completion"] as const)("retries Claude sign-in after a %s failure", async failure => {
+      mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
+      if (failure === "code") mockAgentsApi.submitClaudeSetupTokenBrowserCode.mockRejectedValueOnce(new Error("Private provider detail"));
+      if (failure === "start") mockAgentsApi.startClaudeSetupTokenLogin.mockRejectedValueOnce(new Error("Sandbox unavailable"));
+      if (failure === "lookup") mockAgentsApi.getActiveClaudeSetupTokenLoginSession.mockRejectedValue(new Error("Lookup unavailable"));
+      if (failure === "gone" || failure === "status") mockAgentsApi.getClaudeSetupTokenLoginStatus.mockRejectedValueOnce(new ApiError("Session unavailable", failure === "gone" ? 404 : 503, {}));
+      if (failure === "prompt") mockAgentsApi.getClaudeSetupTokenLoginPrompt.mockRejectedValueOnce(new ApiError("Sandbox unavailable", 503, {}));
+      if (failure === "failed" || failure === "timed_out" || failure === "completion") {
+        mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValueOnce({
+          sessionId: "claude-session-1", status: failure === "completion" ? "authenticated" : failure,
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        });
+      }
+      if (failure === "completion") mockAgentsApi.completeClaudeSetupTokenLogin.mockRejectedValueOnce(new Error("Completion unavailable"));
+      const { root } = await openStep4({ adapterType: "claude_local" });
+      try {
+        await pickSource(/Claude/);
+        if (failure === "code") {
+          const field = document.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+          await act(async () => {
+            field.dispatchEvent(new Event("paste", { bubbles: true }));
+            setControlledValue(field, "expired-code");
+          });
+        }
+        for (let i = 0; i < 8; i++) await flushReact();
+        const primary = () => [...document.body.querySelectorAll("button")].at(-1)!;
+        expect(document.body.textContent).toContain(failure === "timed_out" ? "This sign-in expired" : "Sign-in didn’t finish");
+        expect(document.querySelector('[role="alert"]')?.className).not.toContain("text-destructive");
+        expect(document.body.textContent).toContain("Retry sign-in to get a fresh code. Your setup is saved.");
+        expect(document.body.textContent).not.toContain("Private provider detail");
+        expect(document.querySelector('a[href*="claude.ai"]')).toBeNull();
+        expect(document.querySelector('input[aria-label="Authorization code"]')).toBeNull();
+        expect(primary().textContent?.trim()).toBe("Retry sign-in");
+        expect(primary().disabled).toBe(false);
+        const startsBeforeRetry = mockAgentsApi.startClaudeSetupTokenLogin.mock.calls.length;
+        let release: () => void = () => {};
+        if (failure !== "start" && failure !== "lookup") mockAgentsApi.cancelClaudeSetupTokenLogin.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({}); }));
+        mockAgentsApi.getActiveClaudeSetupTokenLoginSession.mockRejectedValue(new ApiError("Not found", 404, null));
+        mockAgentsApi.startClaudeSetupTokenLogin.mockResolvedValueOnce({
+          sessionId: "claude-session-2", status: "pending", expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        });
+        mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValue({
+          sessionId: "claude-session-2", status: "pending", expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        });
+        mockAgentsApi.getClaudeSetupTokenLoginPrompt.mockResolvedValue({ authorizationUrl: "https://claude.ai/oauth/authorize?attempt=2", transportAdvisory: null });
+        await act(async () => { primary().click(); primary().click(); });
+        if (failure !== "start" && failure !== "lookup") {
+          expect(mockAgentsApi.cancelClaudeSetupTokenLogin).toHaveBeenCalledExactlyOnceWith("company-new", "claude-session-1");
+          expect(mockAgentsApi.startClaudeSetupTokenLogin).toHaveBeenCalledTimes(startsBeforeRetry);
+          expect(primary().disabled).toBe(true);
+          await act(async () => release());
+        }
+        for (let i = 0; i < 12; i++) await flushReact();
+        expect(mockAgentsApi.startClaudeSetupTokenLogin).toHaveBeenCalledTimes(startsBeforeRetry + 1);
+        expect(primary().textContent?.trim()).toBe("Sign in to Claude");
+        const field = document.querySelector('input[aria-label="Authorization code"]') as HTMLInputElement;
+        expect(field.value).toBe("");
+        expect(document.querySelector('[role="alert"]')).toBeNull();
+        await act(async () => setControlledValue(field, "fresh-code"));
+        await act(async () => primary().click());
+        expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).toHaveBeenLastCalledWith("company-new", "claude-session-2", "fresh-code");
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+
+    it.each(["claude_local", "codex_local"] as const)("keeps a missing resumed %s session retryable", async adapterType => {
+      mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
+      const claude = adapterType === "claude_local";
+      const active = {
+        sessionId: claude ? "claude-session-1" : "codex-session-1", environmentId: "env-sandbox-1",
+        status: "waiting_for_user", expiresAt: null, failure: null,
+        aiConnection: { provider: claude ? "anthropic" : "openai", method: "subscription", ownership: "personal", agentIds: [], allAgents: true },
+        panelMode: claude ? "submitted_browser_code" : "displayed_code",
+        prompt: claude ? { authorizationUrl: "https://claude.ai/oauth/authorize?code=true" } : { url: "https://auth.openai.com/codex/device", code: "OLD-CODE" },
+      };
+      const activeApi = claude ? mockAgentsApi.getActiveClaudeSetupTokenLoginSession : mockAgentsApi.getActiveAdapterAuthLoginSession;
+      activeApi.mockResolvedValue(active);
+      const statusApi = claude ? mockAgentsApi.getClaudeSetupTokenLoginStatus : mockAgentsApi.getAdapterAuthLoginStatus;
+      statusApi.mockRejectedValueOnce(new ApiError("Session gone", 404, {}));
+      const { root } = await openStep4({ adapterType });
+      try {
+        for (let i = 0; i < 10; i++) await flushReact();
+        const primary = () => [...document.body.querySelectorAll("button")].at(-1)!;
+        expect(primary().textContent?.trim()).toBe("Retry sign-in");
+        expect(document.body.textContent).toContain("Sign-in didn’t finish");
+        activeApi.mockRejectedValue(new ApiError("Not found", 404, null));
+        await act(async () => primary().click());
+        for (let i = 0; i < 12; i++) await flushReact();
+        expect(primary().textContent?.trim()).toBe(claude ? "Sign in to Claude" : "Sign in to OpenAI");
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+
+    it("keeps retry available after cancellation fails, and accepts an already-removed session", async () => {
+      mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
+      mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValueOnce({ sessionId: "claude-session-1", status: "failed", expiresAt: new Date(Date.now() + 600_000).toISOString() });
+      mockAgentsApi.cancelClaudeSetupTokenLogin.mockRejectedValueOnce(new Error("Temporary error"))
+        .mockRejectedValueOnce(new ApiError("Session gone", 404, {}));
+      const { root } = await openStep4({ adapterType: "claude_local" });
+      try {
+        await pickSource(/Claude/);
+        const primary = () => [...document.body.querySelectorAll("button")].at(-1)!;
+        await act(async () => primary().click());
+        for (let i = 0; i < 8; i++) await flushReact();
+        expect(primary().textContent?.trim()).toBe("Retry sign-in");
+        expect(mockAgentsApi.startClaudeSetupTokenLogin).toHaveBeenCalledTimes(1);
+        mockAgentsApi.startClaudeSetupTokenLogin.mockResolvedValueOnce({ sessionId: "claude-session-2", status: "pending", expiresAt: new Date(Date.now() + 600_000).toISOString() });
+        await act(async () => primary().click());
+        for (let i = 0; i < 12; i++) await flushReact();
+        expect(mockAgentsApi.startClaudeSetupTokenLogin).toHaveBeenCalledTimes(2);
+        expect(primary().textContent?.trim()).toBe("Sign in to Claude");
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+
+    it.each(["timed_out", "gone"] as const)("retries OpenAI sign-in after the session is %s", async failure => {
+      mockAgentsApi.getAdapterAuthSignal.mockResolvedValue({ status: "absent" });
+      if (failure === "gone") mockAgentsApi.getAdapterAuthLoginStatus.mockRejectedValueOnce(new ApiError("Session gone", 404, {}));
+      else mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValueOnce({ sessionId: "codex-session-1", status: "timed_out", prompt: { url: "https://auth.openai.com/codex/device", code: "OLD-CODE" } });
+      const { root } = await openStep4({ adapterType: "codex_local" });
+      try {
+        await pickSource(/OpenAI/);
+        const primary = () => [...document.body.querySelectorAll("button")].at(-1)!;
+        expect(primary().textContent?.trim()).toBe("Retry sign-in");
+        mockAgentsApi.startAdapterAuthLogin.mockResolvedValueOnce({ sessionId: "codex-session-2", status: "pending" });
+        mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValue({ sessionId: "codex-session-2", status: "pending", prompt: { url: "https://auth.openai.com/codex/device", code: "FRESH-CODE" } });
+        await act(async () => { primary().click(); primary().click(); });
+        for (let i = 0; i < 12; i++) await flushReact();
+        expect(mockAgentsApi.cancelAdapterAuthLogin).toHaveBeenCalledExactlyOnceWith("company-new", "codex_local", "codex-session-1");
+        expect(mockAgentsApi.startAdapterAuthLogin).toHaveBeenCalledTimes(2);
+        expect(primary().textContent?.trim()).toBe("Sign in to OpenAI");
+        expect(document.body.textContent).toContain("FRESH-CODE");
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => root.unmount());
+      }
     });
 
     it("does not reopen the card when a pasted code fails after Back", async () => {
@@ -3306,7 +3576,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           {
             code: "environment_identity",
             level: "info",
-            message: 'Environment test identity for "Paperclip Computer".',
+            message: 'Environment test identity for "Paperclip Sandbox".',
             detail: "paperclipLeaseId=ff9e58e9; provider=daytona",
           },
         ],
@@ -3456,7 +3726,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       await pickSource(/OpenAI/);
 
       expect(mockAgentsApi.startAdapterAuthLogin).not.toHaveBeenCalled();
-      expect(document.body.textContent).toContain("Service unavailable");
+      expect(document.body.textContent).toContain("Sign-in didn’t finish");
 
       await act(async () => root.unmount());
     });
@@ -3472,7 +3742,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       await pickSource(/Claude/);
 
       expect(mockAgentsApi.startClaudeSetupTokenLogin).not.toHaveBeenCalled();
-      expect(document.body.textContent).toContain("Service unavailable");
+      expect(document.body.textContent).toContain("Sign-in didn’t finish");
 
       await act(async () => root.unmount());
     });
@@ -3846,31 +4116,41 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         expect(document.body.textContent).not.toContain("Start sign-in again");
       }
 
-      it.each(["paperclip", "legacy"] as const)("waits for Claude runner discovery before saved subscription verification (%s)", async defaultRunner => {
+      it.each(providers.flatMap(([adapterType, provider, source]) =>
+        (["paperclip", "legacy"] as const).map(defaultRunner => ({ adapterType, provider, source, defaultRunner })),
+      ))("waits for $adapterType discovery before verification and keeps $defaultRunner routing automatic", async ({ adapterType, provider, source, defaultRunner }) => {
         let finish!: (value: import("../api/adapters").AdapterInfo[]) => void;
         mockAdaptersApi.list.mockReturnValue(new Promise<import("../api/adapters").AdapterInfo[]>(resolve => { finish = resolve; }));
-        mockAdapterBuild.buildAdapterConfig.mockImplementation(values => buildClaudeLocalConfig(values!));
-        const { root, queryClient } = await openStep4({ adapterType: "claude_local" });
+        mockAdapterBuild.buildAdapterConfig.mockImplementation(values => adapterType === "claude_local"
+          ? buildClaudeLocalConfig(values!) : buildCodexRunnerConfig(values!));
+        const { root, queryClient } = await openStep4({ adapterType });
         try {
           await act(async () => queryClient.setQueryData(["ai-connections", "company-new"], {
-            currentUserId: "user-1", connections: [{ id: "saved", grantId: "grant", companyId: "company-new", provider: "anthropic", method: "subscription", ownership: "personal", ownerUserId: "user-1", status: "connected", isDefault: true }],
+            currentUserId: "user-1", connections: [{ id: "saved", grantId: "grant", companyId: "company-new", provider, method: "subscription", ownership: "personal", ownerUserId: "user-1", status: "connected", isDefault: true }],
           }));
-          await pickSource(/Claude/);
+          await pickSource(source);
           await settle();
           expect(button("Connect").disabled).toBe(true);
           await act(async () => button("Connect").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true })));
           await settle();
           expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
-          await act(async () => finish([setupAdapterInfo({ type: "claude_local", defaultRunner, supportedRunners: ["paperclip", "legacy"] })]));
+          await act(async () => finish([setupAdapterInfo({ type: adapterType, defaultRunner, supportedRunners: defaultRunner === "paperclip" ? ["paperclip", "legacy"] : ["legacy"] })]));
           await settle();
           expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
           expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
           const tested = mockAgentsApi.testEnvironment.mock.calls[0] as unknown as [string, string, { adapterConfig: Record<string, unknown> }];
           const hired = mockAgentsApi.hire.mock.calls[0] as unknown as [string, { adapterConfig: Record<string, unknown> }];
+          expect(mockAdapterBuild.buildAdapterConfig).toHaveBeenCalledWith(expect.objectContaining({ adapterType, runner: "auto", resolvedRunner: defaultRunner }));
+          expect(tested[1]).toBe(adapterType);
+          expect(tested[2]).not.toHaveProperty("runner");
+          expect(hired[1]).toMatchObject({ adapterType, onboardingFirstAgent: true });
+          expect(hired[1]).not.toHaveProperty("runner");
           expect(hired[1].adapterConfig).toEqual(tested[2].adapterConfig);
-          if (defaultRunner === "paperclip") expect(hired[1].adapterConfig).not.toHaveProperty("maxTurnsPerRun");
-          else expect(hired[1].adapterConfig.maxTurnsPerRun).toBe(1000);
+          if (adapterType === "claude_local") {
+            if (defaultRunner === "paperclip") expect(hired[1].adapterConfig).not.toHaveProperty("maxTurnsPerRun");
+            else expect(hired[1].adapterConfig.maxTurnsPerRun).toBe(1000);
+          }
           expect(hired[1].adapterConfig).not.toHaveProperty("resolvedRunner");
         } finally { await act(async () => root.unmount()); }
       });
@@ -4213,14 +4493,17 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       });
     });
 
-    it("keeps Gemini local login out of managed Claude subscription setup", async () => {
+    it("does not offer Gemini from a saved initial onboarding draft", async () => {
       localHealth.get.mockResolvedValue({ deploymentMode: "local_trusted" });
       mockEnvironmentsApi.list.mockResolvedValue([LOCAL_ENVIRONMENT]);
       mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
       mockAdapterRegistry.list.push({ type: "gemini_local", recommended: true });
       const { root } = await openStep4({ adapterType: "gemini_local" });
       try {
-        await pickSource(/Gemini|Google|gemini_local/);
+        const sources = [...document.body.querySelectorAll("button[aria-checked]")];
+        expect(sources).toHaveLength(2);
+        expect(sources.some(source => /Gemini|Google|gemini_local/.test(source.textContent ?? ""))).toBe(false);
+        expect(document.body.querySelector('button[aria-checked="true"]')).toBeNull();
         expect(managedApi.startLocalLogin).not.toHaveBeenCalled();
         expect(managedApi.connectLocal).not.toHaveBeenCalled();
         expect(document.body.textContent).not.toContain("claude auth login");
@@ -4273,6 +4556,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         expiresAt: null,
         failure: null,
         panelMode: "submitted_browser_code",
+        aiConnection: { provider: "anthropic", method: "subscription", ownership: "personal", agentIds: [], allAgents: true },
         prompt: { authorizationUrl: "https://claude.ai/oauth/authorize?code=true" },
       });
       const { root } = await openStep4({ adapterType: "claude_local" });

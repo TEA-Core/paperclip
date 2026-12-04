@@ -1,6 +1,10 @@
+import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentRuntimeState, issues,
-  budgetReservations, caseHandoffs, principalPermissionGrants,
+  budgetReservations, caseHandoffs, costEvents, financeEvents, heartbeatRuns, principalPermissionGrants,
   decisionQueues, decisionQueueItems, decisionTriage, decisionTriageEvents, decisionRetention,
   mcpOauthGrants, dotAgentBindings, dotRunnerAssignments, museAgentBindings, museCredentials, museRunnerAssignments,
   type Db } from "@paperclipai/db";
@@ -9,6 +13,9 @@ import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 
 export async function deleteAgentDependencies(tx: Db, companyId: string, id: string) {
+  // Lifecycle callers use READ COMMITTED. Fence admissions before inspecting
+  // holds, so the next statement sees any admission that committed while waiting.
+  await tx.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, id))).for("update");
   const [retainedHandoff] = await tx.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
     eq(caseHandoffs.companyId, companyId), or(eq(caseHandoffs.fromAgentId, id), eq(caseHandoffs.toAgentId, id)),
   )).limit(1);
@@ -29,7 +36,29 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   if (classifierHold) throw conflict("Wait for active prompt injection checks or resolve their unknown charges in Costs before deleting this agent", {
     code: "agent_prompt_injection_accounting_pending",
   });
+  const [fastResponseHold] = await tx.select({ id: budgetReservations.id }).from(budgetReservations).where(and(
+    eq(budgetReservations.companyId, companyId), eq(budgetReservations.agentId, id),
+    eq(budgetReservations.state, "held"), sql`${budgetReservations.fastResponseRequestId} is not null`,
+  )).limit(1);
+  if (fastResponseHold) throw conflict("Wait for active fast responses or resolve their unknown charges in Costs before deleting this agent", {
+    code: "agent_fast_response_accounting_pending",
+  });
+  const agentRuns = sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.agentId} = ${id}`;
+  const [retainedCost] = await tx.select({ id: costEvents.id }).from(costEvents).where(and(
+    eq(costEvents.companyId, companyId), or(eq(costEvents.agentId, id), sql`${costEvents.heartbeatRunId} in (${agentRuns})`),
+  )).limit(1);
+  const [retainedFinance] = await tx.select({ id: financeEvents.id }).from(financeEvents).where(and(
+    eq(financeEvents.companyId, companyId), or(eq(financeEvents.agentId, id), sql`${financeEvents.heartbeatRunId} in (${agentRuns})`),
+  )).limit(1);
+  if (retainedCost || retainedFinance) throw conflict("Cost history requires this agent record. Keep the agent terminated instead of permanently deleting it", {
+    code: "agent_cost_history_retained",
+  });
+  await notifyAttentionRetentionWork(tx, { companyId });
+  await notifyExternalConversationSettlement(tx, { companyId });
   await issueThreadInteractionService(tx).cancelPendingForDeletedAddressee(companyId, id);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+  await notifyStatusCardIssueChange(tx, companyId);
   await tx.update(agents).set({ reportsTo: null }).where(eq(agents.reportsTo, id));
   await tx
     .update(issues)
