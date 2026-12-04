@@ -272,6 +272,26 @@ describe("redactErrorLogStrings traversal bounds", () => {
     expect(JSON.stringify(out)).toContain("[REDACTED]");
   });
 
+  it.each([2048, 2049])(
+    "enforces the 2048-node budget on an error with %i mixed nodes",
+    (nodeCount) => {
+      // Root object + data array + 1023 object/array pairs = 2048 nodes.
+      // Core diagnostic strings have independent budgets and consume no nodes.
+      const atLimit = {
+        type: "Error",
+        message: "tool failed",
+        data: Array.from({ length: 1023 }, () => ({ details: [] })),
+      };
+      // A string tail exposes decrement ordering without a container's separate
+      // size preflight masking a one-node overshoot.
+      const input = nodeCount === 2048 ? atLimit : { ...atLimit, after: "tail diagnostic" };
+
+      expect(redactErrorLogStrings(input)).toEqual(
+        nodeCount === 2048 ? atLimit : { ...atLimit, after: "[REDACTED]" },
+      );
+    },
+  );
+
   it("replaces the subtree immediately beyond the 50-level depth bound", () => {
     let data: unknown = secret;
     for (let level = 0; level < 60; level++) data = { nested: data };
