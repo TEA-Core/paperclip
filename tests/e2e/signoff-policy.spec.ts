@@ -44,6 +44,8 @@ interface AgentAuth {
   token: string;
   keyId: string;
   request: APIRequestContext;
+  /** The fixture run stays alive on purpose (the approver), so a running run is settled. */
+  keepsRunLive?: boolean;
 }
 
 interface TestContext {
@@ -127,7 +129,7 @@ async function fetchVerifiedRun(
   candidateRunId: string | null | undefined,
   agentId: string,
   issueId: string,
-): Promise<{ id: string; status: string } | null> {
+): Promise<{ id: string; status: string; errorCode: string | null } | null> {
   if (!candidateRunId) return null;
   const runRes = await board.get(`${BASE_URL}/api/heartbeat-runs/${candidateRunId}`);
   if (!runRes.ok()) return null;
@@ -135,7 +137,9 @@ async function fetchVerifiedRun(
   const context = candidateRun.contextSnapshot ?? {};
   if (candidateRun.agentId !== agentId) return null;
   if (context.issueId !== issueId && context.taskId !== issueId) return null;
-  return { id: candidateRunId, status: candidateRun.status };
+  const errorCode = typeof candidateRun.errorCode === "string" && /^[a-z][a-z0-9_.-]{0,79}$/i.test(candidateRun.errorCode)
+    ? candidateRun.errorCode : null;
+  return { id: candidateRunId, status: candidateRun.status, errorCode };
 }
 
 /**
@@ -309,6 +313,30 @@ async function lockRunIdForAgent(
   return (await holderRes.json()).agentId === agent.agentId ? holderRunId : ownRunId;
 }
 
+async function waitForFixtureRun(
+  board: APIRequestContext,
+  agent: AgentAuth,
+  issueId: string,
+  runId: string,
+  allowCancelledLock = false,
+) {
+  // Negative authorization cases deliberately invoke a non-participant. Leave
+  // their API rejection intact instead of waiting for a run they cannot own.
+  if ((await getIssueRunLockState(board, issueId)).assigneeAgentId !== agent.agentId) return;
+  const waitBudgetMs = wakeupWaitBudgetMs();
+  const deadline = Date.now() + waitBudgetMs;
+  let status: string | null = null;
+  do {
+    const run = await fetchVerifiedRun(board, runId, agent.agentId, issueId);
+    expect(run, "Fixture run must belong to the acting agent and issue").not.toBeNull();
+    status = run!.status;
+    if (status === "succeeded" || (status === "running" && agent.keepsRunLive)) return true;
+    if (status === "cancelled" && allowCancelledLock) return false;
+    expect(["queued", "running"], `Fixture run ${runId} ended as ${status} (errorCode=${run!.errorCode ?? "unavailable"})`).toContain(status);
+    await new Promise((resolve) => setTimeout(resolve, WAKEUP_POLL_INTERVAL_MS));
+  } while (Date.now() < deadline);
+  throw new Error(`Fixture run ${runId} did not succeed within ${waitBudgetMs}ms (last status: ${status})`);
+}
 async function retryAgentPatchWithCurrentLockOnConflict(
   board: APIRequestContext,
   agent: AgentAuth,
@@ -325,6 +353,11 @@ async function retryAgentPatchWithCurrentLockOnConflict(
     if (issueRunLock.assigneeAgentId !== agent.agentId) return res;
 
     const lockedRunId = await lockRunIdForAgent(board, agent, issueRunLock, fallbackRunId);
+    // A new lock can belong to a newly promoted fixture run, not the completed
+    // run we first invoked. Let that exact verified run settle before PATCH.
+    // Recovery can cancel the selected lock while this wait is in flight.
+    // Read the current lock again; never PATCH under that cancelled run.
+    if (!(await waitForFixtureRun(board, agent, issueId, lockedRunId, true))) continue;
     res = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
       headers: { "X-Paperclip-Run-Id": lockedRunId },
       data: patchData,
@@ -364,6 +397,9 @@ async function agentPatch(
   }: { maxAttempts?: number; backoffMs?: number; maxBackoffMs?: number } = {},
 ) {
   const runId = await invokeHeartbeat(board, agent.agentId, issueId);
+  // The fixture process only prints "done". Let its startup and cleanup settle
+  // before a simulated decision reassigns the issue and cancels that process.
+  await waitForFixtureRun(board, agent, issueId, runId);
   const patchWith = (patchRunId: string) =>
     agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
       headers: { "X-Paperclip-Run-Id": patchRunId },
@@ -377,6 +413,8 @@ async function agentPatch(
     // A 409 on an issue no longer assigned to us is a genuine rejection, not a
     // run-lock race — leave it for the caller to assert on.
     if (issueRunLock.assigneeAgentId !== agent.agentId) break;
+    const retryRunId = await lockRunIdForAgent(board, agent, issueRunLock, runId);
+    if (!(await waitForFixtureRun(board, agent, issueId, retryRunId, true))) continue;
     res = await patchWith(await lockRunIdForAgent(board, agent, issueRunLock, runId));
   }
   return res;
@@ -391,6 +429,7 @@ async function agentCheckoutAndPatch(
   patchData: Record<string, unknown>,
 ) {
   const runId = await invokeHeartbeat(board, agent.agentId, issueId);
+  await waitForFixtureRun(board, agent, issueId, runId);
   const directPatchRes = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
     headers: { "X-Paperclip-Run-Id": runId },
     data: patchData,
@@ -542,12 +581,10 @@ async function setupCompany(boardRequest: APIRequestContext): Promise<TestContex
   // approver sends its close from inside a live run, so this run stays alive
   // for the per-test timeout (60_000 ms in tests/e2e/playwright.config.ts) and
   // then exits by itself.
-  const approver = await createAgent(
-    "Approver",
-    "cto",
-    "CTO",
-    "setTimeout(() => process.stdout.write('done\\n'), 60_000)",
-  );
+  const approver: AgentAuth = {
+    ...await createAgent("Approver", "cto", "CTO", "setTimeout(() => process.stdout.write('done\\n'), 60_000)"),
+    keepsRunLive: true,
+  };
 
   return {
     companyId,

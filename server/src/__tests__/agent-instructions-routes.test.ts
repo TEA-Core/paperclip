@@ -1,7 +1,8 @@
 import express from "express";
 import request from "supertest";
 import { Readable } from "node:stream";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 
 const mockAgentService = vi.hoisted(() => ({
@@ -96,46 +97,12 @@ vi.mock("../adapters/index.js", () => ({
   listAdapterModels: vi.fn(),
 }));
 
-function registerModuleMocks() {
-  vi.doMock("../services/change-consent-gate.js", async () => ({
-    ...(await vi.importActual<typeof import("../services/change-consent-gate.js")>(
-      "../services/change-consent-gate.js",
-    )),
-    changeConsentGateService: () => mockChangeConsentGate,
-  }));
-
-  vi.doMock("../services/index.js", () => ({
-    agentService: () => mockAgentService,
-    agentInstructionsService: () => mockAgentInstructionsService,
-    accessService: () => mockAccessService,
-    approvalService: () => ({}),
-    builtInAgentService: () => mockBuiltInAgentService,
-    companySkillService: () => ({ listRuntimeSkillEntries: vi.fn() }),
-    budgetService: () => ({}),
-    heartbeatService: () => ({}),
-    issueApprovalService: () => ({}),
-    issueService: () => ({}),
-    logActivity: mockLogActivity,
-    secretService: () => mockSecretService,
-    syncInstructionsBundleConfigFromFilePath: mockSyncInstructionsBundleConfigFromFilePath,
-    workspaceOperationService: () => ({}),
-  }));
-
-  vi.doMock("../services/secrets.js", () => ({
-    secretService: () => mockSecretService,
-  }));
-
-  vi.doMock("../services/environments.js", () => ({
-    environmentService: () => mockEnvironmentService,
-  }));
-
-  vi.doMock("../adapters/index.js", () => ({
-    findServerAdapter: mockFindServerAdapter,
-    findActiveServerAdapter: mockFindServerAdapter,
-    listAdapterModels: vi.fn(),
-  }));
-}
-
+vi.mock("../services/change-consent-gate.js", async () => ({
+  ...(await vi.importActual<typeof import("../services/change-consent-gate.js")>(
+    "../services/change-consent-gate.js",
+  )),
+  changeConsentGateService: () => mockChangeConsentGate,
+}));
 function boardActor() {
   return {
     type: "board",
@@ -146,22 +113,26 @@ function boardActor() {
   };
 }
 
+const routeModules = hoistModuleGraph(() => {
+  vi.doUnmock("../routes/agents.js");
+  vi.doUnmock("../routes/authz.js");
+  vi.doUnmock("../middleware/index.js");
+}, async () => {
+  const { agentRoutes } = await vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js");
+  const { errorHandler } = await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js");
+  return { agentRoutes, errorHandler };
+});
+
 async function createApp(actor: Record<string, unknown> = boardActor(), db: Record<string, unknown> = {}) {
-  const { agentRoutes } = await vi.importActual<typeof import("../routes/agents.js")>(
-    "../routes/agents.js",
-  );
-  const { errorHandler } = await vi.importActual<typeof import("../middleware/index.js")>(
-    "../middleware/index.js",
-  );
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     (req as any).actor = actor;
     next();
   });
-  app.use("/api", agentRoutes(db as any));
+  app.use("/api", routeModules.value.agentRoutes(db as any));
   app.use(reportUnexpectedRouteError("agent-instructions-routes"));
-  app.use(errorHandler);
+  app.use(routeModules.value.errorHandler);
   return app;
 }
 
@@ -227,22 +198,9 @@ function makeReflectionCoachAgent(overrides: Record<string, unknown> = {}) {
 }
 
 describe("agent instructions bundle routes", () => {
-  // `beforeEach` resets modules, so each test re-imports routes/agents.js, and the first one also
-  // pays the cold transform of its import graph (larger since the s3b fold: AI pool routing, MCP,
-  // connection access). On a loaded host that alone exceeds the 15 s test timeout and the late
-  // request then leaks a call into the next test. Warm the transform cache once here (hooks get
-  // 30 s, see server/vitest.config.ts); every test still imports a fresh module instance.
-  beforeAll(async () => {
-    await vi.importActual("../routes/agents.js");
-    await vi.importActual("../middleware/index.js");
-  });
-  beforeEach(async () => {
-    vi.resetModules();
-    vi.doUnmock("../routes/agents.js");
-    vi.doUnmock("../routes/authz.js");
-    vi.doUnmock("../middleware/index.js");
-    registerModuleMocks();
-    vi.clearAllMocks();
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockSecretService.normalizeAdapterConfigForPersistence.mockImplementation(async (_companyId: string, config: Record<string, unknown>) => config);
     mockAuthorizeInstructionRead.mockImplementation(async (_db, actor) => actor);
     mockInstructionRevisions.readCurrent.mockResolvedValue(null);
     mockInstructionRevisions.commit.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 18 }, content: "# Updated Agent\n", changed: true, materialization: "current" });
@@ -313,11 +271,7 @@ describe("agent instructions bundle routes", () => {
         instructionsFilePath: "/tmp/agent-1/AGENTS.md",
       },
     });
-    // Cold route compilation belongs to fixture setup. Timing it as a request
-    // let a timed-out import resume under the next case's reset mocks.
-    await vi.importActual("../routes/agents.js");
-    await vi.importActual("../middleware/index.js");
-  }, 60_000);
+  });
 
   it("returns bundle metadata", async () => {
     const res = await requestApp(
@@ -998,4 +952,11 @@ describe("agent instructions bundle routes", () => {
     expect(res.body.adapterConfig.instructionsEntryFile).toBeUndefined();
     expect(res.body.adapterConfig.instructionsFilePath).toBeUndefined();
   });
+});
+
+vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/agent-lifecycle.js")>();
+  return { ...actual, createAgentLifecycle: () => ({
+    requestHire: (...args: unknown[]) => mockAgentService.create(...args),
+  }) };
 });

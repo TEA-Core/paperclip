@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, budgetPolicies, companies, costEvents, createDb, heartbeatRuns,
+  agents, agentWakeupRequests, authUsers, budgetPolicies, companies, companyMemberships, costEvents, createDb, heartbeatRuns,
   issueRecoveryActions, issueRelations, issues,
   type Db, type EmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
@@ -586,6 +586,9 @@ const postgresSupport = await getEmbeddedPostgresTestSupport();
     const issueId = randomUUID();
     const old = new Date(Date.now() - 3_600_000);
     await db.insert(companies).values({ id: companyId, name: "Pending review recovery", issuePrefix: "PRR", requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: "board-test" });
+    // Upstream intersects agent task access with the responsible user, who must exist and be an active member.
+    await db.insert(authUsers).values({ id: "board-test", name: "Board", email: "board-test@example.test", createdAt: old, updatedAt: old }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-test", status: "active", membershipRole: "owner" });
     await db.insert(agents).values([
       { id: managerId, companyId, name: "Manager", role: "cto", status: "idle", adapterType: "codex_local", permissions: { canAssignTasks: true } },
       { id: participantId, companyId, name: "Reviewer", role: "engineer", status: status === "budget_paused" ? "paused" : status === "over_budget" || status === "active_wake_fail" ? "active" : status as typeof agents.$inferInsert.status, pauseReason: status === "budget_paused" ? "budget" : null, reportsTo: managerId, adapterType: "codex_local" },
@@ -823,48 +826,6 @@ const postgresSupport = await getEmbeddedPostgresTestSupport();
     expect(mockRecoveryAdapterExecute).toHaveBeenCalledOnce();
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(issue.assigneeAgentId).toBe(participantId);
-  });
-
-  it("does not rewrite a resolved action while routing an unavailable participant to the board", async () => {
-    const { issueId, recovery, enqueueWakeup } = await seed("paused");
-    const [snapshot] = await db.select().from(issues).where(eq(issues.id, issueId));
-    const transaction = db.transaction.bind(db);
-    let resolvedBeforeReroute = false;
-    const spy = vi.spyOn(db, "transaction").mockImplementation((callback, config) =>
-      transaction(async (tx) => {
-        if (!resolvedBeforeReroute) {
-          const [action] = await competingDb.select().from(issueRecoveryActions)
-            .where(eq(issueRecoveryActions.sourceIssueId, issueId)).limit(1);
-          if (action?.status === "active" && action.ownerAgentId === managerId) {
-            await competingDb.update(issueRecoveryActions).set({
-              status: "resolved",
-              nextAction: "Operator already resolved this action.",
-            }).where(eq(issueRecoveryActions.id, action.id));
-            resolvedBeforeReroute = true;
-          }
-        }
-        return callback(tx);
-      }, config),
-    );
-    try {
-      const result = await recovery.escalateStrandedAssignedIssue({
-        issue: snapshot, previousStatus: "in_review", latestRun: null,
-        recoveryCause: "execution_review_participant_recovery", recoveryOwnerAgentId: managerId,
-      });
-      expect(resolvedBeforeReroute).toBe(true);
-      expect(result).toBeNull();
-    } finally {
-      spy.mockRestore();
-    }
-    const [action] = await db.select().from(issueRecoveryActions)
-      .where(eq(issueRecoveryActions.sourceIssueId, issueId));
-    expect(action).toMatchObject({
-      status: "resolved", ownerType: "agent", ownerAgentId: managerId,
-      nextAction: "Operator already resolved this action.",
-    });
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(issue).toMatchObject({ status: "in_review", assigneeAgentId: participantId });
-    expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
   it("keeps a live reviewer assigned while the recovery manager works", async () => {

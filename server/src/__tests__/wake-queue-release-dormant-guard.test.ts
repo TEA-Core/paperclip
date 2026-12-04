@@ -48,8 +48,10 @@ describe("wake-queue release stays dormant while D9 is deferred (fold 2c)", () =
 
   it("keeps exactly one in-file release implementation and both DORMANT markers in heartbeat.ts", () => {
     const heartbeat = readFileSync(path.join(serverSrc, "services", "heartbeat.ts"), "utf8");
-    expect(heartbeat.match(/async function releaseIssueExecutionAndPromote\(/g) ?? []).toHaveLength(1);
-    expect(heartbeat.match(/wakeQueue\.releaseIssueExecution\(/g) ?? []).toHaveLength(0);
+    // Upstream moved the release body into services/heartbeat/run-control.ts (the fork's D9 body lives there).
+    const runControl = readFileSync(path.join(serverSrc, "services", "heartbeat", "run-control.ts"), "utf8");
+    expect((heartbeat + runControl).match(/async function releaseIssueExecutionAndPromote\(/g) ?? []).toHaveLength(1);
+    expect((heartbeat + runControl).match(/wakeQueue\.releaseIssueExecution\(/g) ?? []).toHaveLength(0);
     // One on the `deps.recovery` port, one on applyWakeQueuePostCommitEffects.
     expect(heartbeat.match(/DORMANT \(fold 2c \/ D9\)/g) ?? []).toHaveLength(2);
   });

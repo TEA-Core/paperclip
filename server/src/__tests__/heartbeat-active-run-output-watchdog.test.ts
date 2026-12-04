@@ -7,6 +7,7 @@ import {
   agentWakeupRequests,
   companies,
   createDb,
+  environmentLeases,
   heartbeatRunEvents,
   heartbeatRunWatchdogDecisions,
   heartbeatRuns,
@@ -14,6 +15,7 @@ import {
   issueRecoveryActions,
   issueRelations,
   issues,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -21,7 +23,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { truncateWithLockRetry } from "./helpers/truncate-with-lock-retry.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { createPostgresWatchdogAdapter } from "../modules/active-run-watchdog/adapters/postgres.js";
 import {
+  ACTIVE_RUN_NO_OUTPUT_TERMINATION_THRESHOLD_MS,
   ACTIVE_RUN_OUTPUT_CONTINUE_REARM_MS,
   ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
   ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
@@ -266,6 +270,26 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["ready", "idle"],
+    ["preparing", "running"],
+    ["terminated", "running"],
+  ] as const)(
+    "after a no-output hard-stop, leaves a %s agent with status %s",
+    async (lifecycleState, expectedStatus) => {
+      const now = new Date("2026-04-22T20:00:00.000Z");
+      const seeded = await seedRunningRun({ now, ageMs: ACTIVE_RUN_NO_OUTPUT_TERMINATION_THRESHOLD_MS + 60_000 });
+      // Above the kernel's pid ceiling, so cleanup never signals a real process.
+      await db.update(heartbeatRuns).set({ processPid: 2_147_483_000 }).where(eq(heartbeatRuns.id, seeded.runId));
+      await db.update(agents).set({ lifecycleState }).where(eq(agents.id, seeded.coderId));
+
+      await expect(createRecovery().recovery.scanTerminableSilentActiveRuns({ now, companyId: seeded.companyId }))
+        .resolves.toMatchObject({ terminated: 1 });
+      const [agent] = await db.select().from(agents).where(eq(agents.id, seeded.coderId));
+      expect(agent?.status).toBe(expectedStatus);
+    },
+  );
+
   it("scopes candidates, readers, and writers to one company", async () => {
     const now = new Date("2026-04-22T20:00:00.000Z");
     const companyA = await seedRunningRun({ now, ageMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS + 60_000 });
@@ -449,6 +473,75 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
       eq(issues.companyId, seeded.companyId),
       eq(issues.originKind, "stale_active_run_evaluation"),
     ))).toHaveLength(0);
+  });
+
+  it.each(["remote_lease", "workspace_finalize", "failed_finalize", "native_owner", "restore_failed"])(
+    "leaves a terminal task's run with its lifecycle owner while %s is unsettled",
+    async pending => {
+      const now = new Date("2026-04-22T20:00:00.000Z");
+      const seeded = await seedRunningRun({ now, ageMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS + 60_000,
+        sourceStatus: "done", sameRunTerminalEvidence: true });
+      if (pending === "remote_lease") {
+        await db.insert(environmentLeases).values({ companyId: seeded.companyId, heartbeatRunId: seeded.runId,
+          issueId: seeded.issueId, status: "active", provider: "daytona", providerLeaseId: "sandbox-with-unsaved-files" });
+      } else if (pending === "workspace_finalize" || pending === "failed_finalize") {
+        await db.insert(workspaceOperations).values({ companyId: seeded.companyId, heartbeatRunId: seeded.runId,
+          issueId: seeded.issueId, phase: "workspace_finalize", status: pending === "failed_finalize" ? "failed" : "running" });
+      } else if (pending === "native_owner") {
+        await db.update(heartbeatRuns).set({ runtimeMode: "native" }).where(eq(heartbeatRuns.id, seeded.runId));
+      } else {
+        await db.update(heartbeatRuns).set({ resultJson: { workspaceRestoreFailure: "restore_failed" } })
+          .where(eq(heartbeatRuns.id, seeded.runId));
+      }
+      const { recovery, enqueueWakeup } = createRecovery();
+      expect(await recovery.scanSilentActiveRuns({ now, companyId: seeded.companyId }))
+        .toMatchObject({ folded: 0, created: 0, skipped: 1 });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      const [task] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+      const [agent] = await db.select().from(agents).where(eq(agents.id, seeded.coderId));
+      expect(run.status).toBe("running");
+      expect(task).toMatchObject({ status: "done", executionRunId: seeded.runId });
+      expect(agent.status).toBe("running");
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+      expect(await db.select().from(heartbeatRunWatchdogDecisions).where(eq(heartbeatRunWatchdogDecisions.runId, seeded.runId)))
+        .toHaveLength(0);
+    },
+  );
+
+  it("folds stale bookkeeping after remote release and successful workspace finalization", async () => {
+    const now = new Date("2026-04-22T20:00:00.000Z");
+    const seeded = await seedRunningRun({ now, ageMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS + 60_000,
+      sourceStatus: "done", sameRunTerminalEvidence: true });
+    await db.insert(environmentLeases).values({ companyId: seeded.companyId, heartbeatRunId: seeded.runId,
+      issueId: seeded.issueId, status: "released", releasedAt: now, cleanupStatus: "success",
+      provider: "daytona", providerLeaseId: "finished-sandbox" });
+    await db.insert(workspaceOperations).values({ companyId: seeded.companyId, heartbeatRunId: seeded.runId,
+      issueId: seeded.issueId, phase: "workspace_finalize", status: "succeeded", finishedAt: now });
+    expect(await createRecovery().recovery.scanSilentActiveRuns({ now, companyId: seeded.companyId }))
+      .toMatchObject({ folded: 1, created: 0 });
+  });
+
+  it("rechecks remote ownership when a lease appears after the initial fold check", async () => {
+    const now = new Date("2026-04-22T20:00:00.000Z");
+    const seeded = await seedRunningRun({ now, ageMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS + 60_000,
+      sourceStatus: "done", sameRunTerminalEvidence: true });
+    const adapter = createPostgresWatchdogAdapter(db);
+    const run = await adapter.findRunForCompany(seeded.companyId, seeded.runId);
+    expect(await adapter.isRuntimeSettlementPending(seeded.companyId, seeded.runId)).toBe(false);
+    await db.insert(environmentLeases).values({ companyId: seeded.companyId, heartbeatRunId: seeded.runId,
+      issueId: seeded.issueId, status: "active", provider: "daytona", providerLeaseId: "late-owned-sandbox" });
+    expect(await adapter.foldSourceResolvedRun(seeded.companyId, {
+      run: run!, sourceIssue: { id: seeded.issueId, identifier: `${seeded.issuePrefix}-1`, status: "done",
+        originKind: "manual", isRecoveryOriginKind: false },
+      evidence: { kind: "activity", id: randomUUID(), action: "issue.updated", createdAt: now },
+      existingEvaluation: null, silenceStartedAt: seeded.startedAt, silenceAgeMs: 16 * 60 * 1000,
+      cleanup: { attempted: false, outcome: "no_process_metadata", adapterType: "grok_local" }, now,
+    })).toEqual({ kind: "stale" });
+    const [persisted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+    expect(persisted.status).toBe("running");
+    expect(persisted.resultJson).toBeNull();
+    expect(await db.select().from(heartbeatRunWatchdogDecisions).where(eq(heartbeatRunWatchdogDecisions.runId, seeded.runId)))
+      .toHaveLength(0);
   });
 
   it("folds existing legacy evaluation and recovery rows idempotently", async () => {

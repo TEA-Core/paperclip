@@ -26,6 +26,9 @@ import {
 } from "../services/execution-workspaces.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+// Upstream made the reopen authorize the caller on the issue (`authorizationActor`);
+// these cases exercise the live-status boundary, so they reopen as the local board.
+const BOARD_AUTHORIZATION_ACTOR = { type: "board", source: "local_implicit", isInstanceAdmin: true } as const;
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
@@ -193,6 +196,7 @@ describeEmbeddedPostgres("checkout reopen boundary is atomic with the persisted 
       issue: { id: issueId, companyId, projectId },
       actor: { agentId: null, actorType: "agent" },
       requireLiveIssue: true,
+      authorizationActor: BOARD_AUTHORIZATION_ACTOR,
     });
 
     expect(result.ok).toBe(true);
@@ -240,6 +244,7 @@ describeEmbeddedPostgres("checkout reopen boundary is atomic with the persisted 
       issue: { id: issueId, companyId, projectId },
       actor: { agentId: null, actorType: "agent" },
       requireLiveIssue: true,
+      authorizationActor: BOARD_AUTHORIZATION_ACTOR,
       rebuildBarrier: async () => {
         rebuildEntered = true;
       },
@@ -285,6 +290,7 @@ describeEmbeddedPostgres("checkout reopen boundary is atomic with the persisted 
       workspaceId,
       issue: { id: issueId, companyId, projectId },
       actor: { agentId: null, actorType: "user" },
+      authorizationActor: BOARD_AUTHORIZATION_ACTOR,
     });
 
     expect(result.ok).toBe(true);
@@ -322,6 +328,7 @@ describeEmbeddedPostgres("checkout reopen boundary is atomic with the persisted 
           issue: { id: issueId, companyId, projectId },
           actor: { agentId: null, actorType: "agent" },
           requireLiveIssue: true,
+          authorizationActor: BOARD_AUTHORIZATION_ACTOR,
           rebuildBarrier: async () => {
             reachedSeam = true;
             await gate;

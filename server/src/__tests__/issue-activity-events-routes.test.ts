@@ -203,6 +203,7 @@ function issueUpdateWithReceipt<T extends Record<string, unknown>>(issue: T, pat
     actorRunId: _actorRunId,
     actorRunStopId: _actorRunStopId,
     actorUserId: _actorUserId,
+    workspaceSelectionActor: _workspaceSelectionActor,
     blockedByIssueIds: _blockedByIssueIds,
     boardApiKeyId: _boardApiKeyId,
     ...issuePatch

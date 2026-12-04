@@ -1,9 +1,10 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import path, { resolve } from "node:path";
-import { resolveSecretsMasterKeyFilePath } from "../home-paths.js";
+import { resolveDefaultSecretsKeyFilePath } from "../home-paths.js";
 import { resolvePaperclipHomeDir } from "@paperclipai/shared/home-paths";
+import { SecretProviderClientError } from "./types.js";
 import type {
   PreparedSecretVersion,
   SecretProviderHealthCheck,
@@ -155,8 +156,14 @@ interface LocalEncryptedMaterial extends StoredSecretVersionMaterial {
   ciphertext: string;
 }
 
-function resolveMasterKeyFilePath() {
-  return resolveSecretsMasterKeyFilePath();
+export type LocalEncryptedKeyEnv = Partial<Record<
+  "PAPERCLIP_SECRETS_MASTER_KEY" | "PAPERCLIP_SECRETS_MASTER_KEY_FILE", string | undefined
+>>;
+
+function resolveMasterKeyFilePath(env: LocalEncryptedKeyEnv = process.env) {
+  const fromEnv = env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+  if (fromEnv && fromEnv.trim().length > 0) return path.resolve(fromEnv.trim());
+  return resolveDefaultSecretsKeyFilePath();
 }
 
 function decodeMasterKey(raw: string): Buffer | null {
@@ -180,9 +187,9 @@ function decodeMasterKey(raw: string): Buffer | null {
   return null;
 }
 
-function loadOrCreateMasterKey(allowCreate = true): Buffer {
-  const envKeyRaw = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
-  const keyPath = resolveMasterKeyFilePath();
+function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = process.env): Buffer {
+  const envKeyRaw = env.PAPERCLIP_SECRETS_MASTER_KEY;
+  const keyPath = resolveMasterKeyFilePath(env);
   enforceKeyPathIsolation(keyPath);
   if (envKeyRaw && envKeyRaw.trim().length > 0) {
     const fromEnv = decodeMasterKey(envKeyRaw);
@@ -217,6 +224,7 @@ function loadOrCreateMasterKey(allowCreate = true): Buffer {
 
     return fromEnv;
   }
+
 
   if (existsSync(keyPath)) {
     enforceKeyFilePermissionsBestEffort(keyPath);
@@ -253,7 +261,13 @@ function loadOrCreateMasterKey(allowCreate = true): Buffer {
   } finally {
     unlinkSync(temporaryPath);
   }
-  return loadOrCreateMasterKey(false);
+  return loadOrCreateMasterKey(false, env);
+}
+
+/** Derive a purpose-specific instance secret without exposing or reusing the vault key. */
+export function deriveLocalEncryptedInstanceSecret(purpose: string, env: LocalEncryptedKeyEnv = process.env): string {
+  return Buffer.from(hkdfSync("sha256", loadOrCreateMasterKey(true, env), Buffer.alloc(0),
+    `paperclip:instance-secret:v1\0${purpose}`, 32)).toString("base64url");
 }
 
 function enforceKeyFilePermissionsBestEffort(keyPath: string) {
@@ -497,8 +511,18 @@ export const localEncryptedProvider: SecretProviderModule = {
     throw badRequest("local_encrypted does not support external reference secrets");
   },
   async resolveVersion(input) {
-    const masterKey = loadOrCreateMasterKey(false);
-    return decryptValue(masterKey, asLocalEncryptedMaterial(input.material));
+    try {
+      const masterKey = loadOrCreateMasterKey(false);
+      return decryptValue(masterKey, asLocalEncryptedMaterial(input.material));
+    } catch (cause) {
+      // This boundary contains only local key I/O and decryption, never database
+      // work. Consumers can handle a vault outage without swallowing DB errors.
+      throw new SecretProviderClientError({
+        code: "provider_unavailable", provider: "local_encrypted", operation: "resolveVersion",
+        message: cause instanceof Error ? cause.message : "Local encrypted secret could not be resolved",
+        cause,
+      });
+    }
   },
   async deleteOrArchive() {
     // Secret metadata deletion is handled in Paperclip DB; the local key is shared and must remain.

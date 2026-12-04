@@ -8,6 +8,8 @@ import {
   documentRevisions,
   documents,
   environmentLeases,
+  executionWorkspaceRepositories,
+  executionWorkspaceRestorePoints,
   executionWorkspaceRuntimeLeases,
   executionWorkspaces,
   externalObjectMentions,
@@ -3743,6 +3745,7 @@ async function proveZeroDeltaRepositoryClose(
     return refuse(`the base branch ${baseBranch} starts with origin/, which the remote compare cannot name unambiguously`);
   }
   if (!workspace.projectWorkspaceId) return refuse("the card's execution workspace names no project workspace");
+  if (!workspace.projectId) return refuse("the card's execution workspace names no project");
   const projectWorkspace = await db
     .select({ defaultRef: projectWorkspaces.defaultRef, repoRef: projectWorkspaces.repoRef, repoUrl: projectWorkspaces.repoUrl })
     .from(projectWorkspaces)
@@ -4011,6 +4014,9 @@ export async function verifyZeroDeltaCloseAtTransition(
       .then((rows) => rows[0] ?? null);
     if (!workspace || workspace.sourceIssueId !== lockedIssue.id) {
       return refuse("the card's execution workspace is not one this card owns in this company at the close write");
+    }
+    if (!workspace.projectId) {
+      return refuse("the card's execution workspace names no project at the close write");
     }
     if (workspace.projectWorkspaceId !== measurement.workspaceProjectWorkspaceId) {
       return refuse("the execution workspace's project workspace changed after the close was measured");
@@ -4355,7 +4361,7 @@ type NoRepositoryLandingRefusal = Extract<NoRepositoryLandingVerdict, { ok: fals
 
 /** The records checked to establish that a card never had a project, a workspace or a repository deliverable. */
 const NO_WORKSPACE_HISTORY_RECORDS = [
-  "execution_workspaces, workspace_operations, environment_leases, workspace_runtime_services, execution_workspace_runtime_leases, tool_runtime_slots (any row tied to the issue)",
+  "execution_workspaces, workspace_operations, environment_leases, workspace_runtime_services, execution_workspace_runtime_leases, tool_runtime_slots, execution_workspace_repositories, execution_workspace_restore_points (any row tied to the issue)",
   "issue_work_products (only artifact or document, no project or workspace, no repository reference)",
   "heartbeat_runs linked by native_issue_id or whose context names the issue by id or identifier (no project, workspace, repository, branch, worktree or pull request key in context, result_json, usage_json, stdout/stderr excerpts or error), and native_run_results.result_json of the issue",
   "activity_log of the issue (allow-listed actions and changed fields only, no truncated text change, no repository reference, and issue.created records projectId, projectWorkspaceId and description, or, where it does not, the issue's current null project and workspace pointers stand in for the creation snapshot; the creationSnapshot field says which)",
@@ -4378,6 +4384,8 @@ export const NO_WORKSPACE_REFERENCE_TABLES: Readonly<Record<string, string>> = {
   workspace_runtime_services: "issue_id",
   execution_workspace_runtime_leases: "owner_issue_id",
   tool_runtime_slots: "issue_id",
+  execution_workspace_repositories: "requested_by_issue_id",
+  execution_workspace_restore_points: "source_issue_id",
   issue_work_products: "issue_id",
 };
 
@@ -4652,6 +4660,8 @@ async function noWorkspaceHistoryRefusal(
     union all select 1 from ${workspaceRuntimeServices} where ${workspaceRuntimeServices.companyId} = ${issue.companyId} and ${workspaceRuntimeServices.issueId} = ${issue.id}
     union all select 1 from ${executionWorkspaceRuntimeLeases} where ${executionWorkspaceRuntimeLeases.companyId} = ${issue.companyId} and ${executionWorkspaceRuntimeLeases.ownerIssueId} = ${issue.id}
     union all select 1 from ${toolRuntimeSlots} where ${toolRuntimeSlots.companyId} = ${issue.companyId} and ${toolRuntimeSlots.issueId} = ${issue.id}
+    union all select 1 from ${executionWorkspaceRepositories} where ${executionWorkspaceRepositories.companyId} = ${issue.companyId} and ${executionWorkspaceRepositories.requestedByIssueId} = ${issue.id}
+    union all select 1 from ${executionWorkspaceRestorePoints} where ${executionWorkspaceRestorePoints.companyId} = ${issue.companyId} and ${executionWorkspaceRestorePoints.sourceIssueId} = ${issue.id}
     union all select 1 from ${issueWorkProducts} where ${issueWorkProducts.companyId} = ${issue.companyId} and ${issueWorkProducts.issueId} = ${issue.id}
       and (${issueWorkProducts.projectId} is not null or ${issueWorkProducts.executionWorkspaceId} is not null)
     limit 1
@@ -5074,6 +5084,9 @@ async function readNoRepositoryLandingRecord(
   }
   if (!workspace.projectWorkspaceId) {
     return noRepositoryRefusal("requires the workspace's project workspace to name the default branch.");
+  }
+  if (!workspace.projectId) {
+    return noRepositoryRefusal("requires the execution workspace to belong to a project.");
   }
   const projectWorkspace = await db
     .select({

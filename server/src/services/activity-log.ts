@@ -1,3 +1,8 @@
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { isTransactionHandle } from "./db-handle.js";
+import { beginRunPhase } from "./execution-preparation-timing.js";
+import type { ActivityPublication } from "../types/activity-publication.js";
+export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
@@ -74,11 +79,6 @@ export interface LogActivityInput {
   responsibleUserIdOverride?: string | null;
 }
 
-export interface ActivityPublication {
-  companyId: string;
-  payload: Record<string, unknown>;
-  pluginEvent: PluginEvent | null;
-}
 
 export async function createActivityDetailsRedactor(db: Db) {
   const currentUserRedactionOptions = {
@@ -174,12 +174,18 @@ export async function resolveResponsibleUserIdForActivity(db: Db, input: LogActi
 }
 
 export function publishActivity(publication: ActivityPublication) {
+  const finish = beginRunPhase("execution.realtime");
+  try {
   publishLiveEvent({
     companyId: publication.companyId,
     type: "activity.logged",
     payload: publication.payload,
   });
   if (publication.pluginEvent) publishPluginDomainEvent(publication.pluginEvent);
+  } catch (error) {
+    finish(true);
+    throw error;
+  } finally { finish(); }
 }
 
 export async function persistActivity(db: Db, input: LogActivityInput) {
@@ -217,7 +223,7 @@ export async function persistActivity(db: Db, input: LogActivityInput) {
   // Only stamp board_api_key_id when it is a real key id; a dangling reference would trip the
   // `activity_log_board_api_key_id_board_api_keys_id_fk` foreign key and cost us the whole audit row.
   const boardApiKeyId = isUuidLike(input.boardApiKeyId ?? "") ? input.boardApiKeyId : null;
-  const [activity] = await db.insert(activityLog).values({
+  const insert = (runner: Db) => runner.insert(activityLog).values({
     companyId: input.companyId,
     actorType: input.actorType,
     actorId: input.actorId,
@@ -230,6 +236,17 @@ export async function persistActivity(db: Db, input: LogActivityInput) {
     responsibleUserId,
     details: redactedDetails,
   }).returning({ id: activityLog.id });
+  // On a caller-owned transaction the audit shares the caller's fate: a nested
+  // db.transaction would only open a savepoint, letting a failed insert roll back
+  // alone while a caller that swallows the error still commits its mutation.
+  const [activity] = input.entityType === "issue"
+    ? isTransactionHandle(db)
+      ? await notifyDeliveryWork(db, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`).then(() => insert(db))
+      : await db.transaction(async tx => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
+        return insert(tx as unknown as Db);
+      })
+    : await insert(db);
 
   const payload = {
     issueId: input.issueId ?? (input.entityType === "issue" ? input.entityId : null),

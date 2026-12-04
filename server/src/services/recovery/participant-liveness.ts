@@ -25,7 +25,7 @@ export const REVIEW_PARTICIPANT_LIVE_WINDOW_MS = 6 * 60 * 60 * 1000;
  * single `Date.now()` window anchor.
  */
 export async function participantRanSince(
-  db: Db,
+  db: Pick<Db, "select">,
   companyId: string,
   agentId: string,
   sinceMs: number,

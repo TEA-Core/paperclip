@@ -19,22 +19,22 @@ for (const { unfinishedWrite, stopResponse } of [{ unfinishedWrite: false, stopR
     try {
       await json(await request.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: false } }));
       const owner = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
-        name: "ACP Stop fixture", role: "engineer", adapterType: "claude_local",
+        name: "ACP Stop fixture", role: "engineer", adapterType: "claude_local", runner: "legacy",
         adapterConfig: { engine: "acp", cwd: root, stateDir: path.join(root, "state"),
           agentCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve("scripts/mcp-fixtures/servers/acp-stop-agent.mjs"))}`,
           // Fork divergence (SUP-13716 local ACP credential gate, slice 2c): upstream 018ca5daa
           // runs this claude_local fixture with no Claude login, but the fork's
-          // prepareClaudeLocalManagedHome (packages/adapters/claude-local/src/server/acp.ts, fork
-          // 3f7308253) refuses a local ACP run whose agent-side home holds no OAuth credentials
-          // unless fileless auth is configured, so no prompt is ever sent. A placeholder
-          // subscription token is that gate's own bypass; the fixture never reads it and billing
-          // stays `subscription`, so every Stop/continuation assertion below is unchanged.
-          env: { PAPERCLIP_STOP_FIXTURE_ROOT: root, PAPERCLIP_STOP_FIXTURE_FINISH_TASK: "1", CLAUDE_CODE_OAUTH_TOKEN: "paperclip-e2e-fixture-placeholder", ...(unfinishedWrite ? { PAPERCLIP_STOP_FIXTURE_TOOL: "write" } : {}) },
+          // prepareClaudeLocalManagedHome refuses a local ACP run whose agent-side home holds no
+          // OAuth credentials unless fileless auth is configured. Upstream also requires a fixture
+          // API key so setup stays offline. The fixture never reads either value.
+          env: { ANTHROPIC_API_KEY: "acp-stop-fixture-key", PAPERCLIP_STOP_FIXTURE_ROOT: root, PAPERCLIP_STOP_FIXTURE_FINISH_TASK: "1", CLAUDE_CODE_OAUTH_TOKEN: "paperclip-e2e-fixture-placeholder", ...(unfinishedWrite ? { PAPERCLIP_STOP_FIXTURE_TOOL: "write" } : {}) },
         }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
       } }));
       // SUP-21902: the fixture closes this task at Tier 2, so the task needs a repo-backed
       // project, the company GitHub credential, and a recorded merged pull_request work product.
       const project = await seedTier2Project(request, company.id, "ACP Stop repo", root);
+      await expect.poll(async () => (await json(await request.get(`/api/agents/${owner.id}`))).lifecycleState,
+        { timeout: 45_000 }).toBe("ready");
       const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: {
         title: "ACP Stop continuation", status: "backlog", assigneeAgentId: owner.id,
         projectId: project.id, deliveryRequirement: "record_only",

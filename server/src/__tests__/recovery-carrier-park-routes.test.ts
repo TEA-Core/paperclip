@@ -124,6 +124,12 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
     return id;
   }
   const park = (f: Fixture, body = f.body, client = app(f.companyId)) => request(client).post(`/api/issues/${f.carrierId}/recovery-carrier-park`).send(body);
+  async function assignCarrierToAgent(f: Fixture, assigneeAgentId: string) {
+    // Upstream migration 0391: an assignment change also advances statusVersion.
+    const [carrier] = await db.update(issues).set({ assigneeAgentId, assigneeUserId: null }).where(eq(issues.id, f.carrierId))
+      .returning({ statusVersion: issues.statusVersion });
+    f.body.expectedStatusVersion = carrier!.statusVersion;
+  }
   async function snapshot(f: Fixture) {
     return {
       source: await db.select().from(issues).where(eq(issues.id, f.sourceId)),
@@ -252,7 +258,7 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
 
   it("rejects park admission while a verified carrier interaction is deferred", async () => {
     const f = await fixture();
-    await db.update(issues).set({ assigneeAgentId: f.agentId, assigneeUserId: null }).where(eq(issues.id, f.carrierId));
+    await assignCarrierToAgent(f, f.agentId);
     f.body.expectedAssigneeAgentId = f.agentId;
     f.body.expectedAssigneeUserId = null;
     await deferredInteraction(f);
@@ -268,7 +274,7 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
 
   it("never promotes a previously deferred verified interaction through an active carrier park", async () => {
     const f = await fixture();
-    await db.update(issues).set({ assigneeAgentId: f.agentId, assigneeUserId: null }).where(eq(issues.id, f.carrierId));
+    await assignCarrierToAgent(f, f.agentId);
     f.body.expectedAssigneeAgentId = f.agentId;
     f.body.expectedAssigneeUserId = null;
     const parked = await park(f);
@@ -617,7 +623,7 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
 
   it("rechecks carrier parking after a wake passes the early read but waits on the issue lock", async () => {
     const f = await fixture();
-    await db.update(issues).set({ assigneeAgentId: f.agentId, assigneeUserId: null }).where(eq(issues.id, f.carrierId));
+    await assignCarrierToAgent(f, f.agentId);
     f.body.expectedAssigneeAgentId = f.agentId;
     f.body.expectedAssigneeUserId = null;
     const before = await snapshot(f);
@@ -792,7 +798,7 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
   it.each(["board", "agent"])("survives sweeps, ticks, comments and service restart with %s ownership, then releases without source repair", async owner => {
     const f = await fixture();
     if (owner === "agent") {
-      await db.update(issues).set({ assigneeAgentId: f.agentId, assigneeUserId: null }).where(eq(issues.id, f.carrierId));
+      await assignCarrierToAgent(f, f.agentId);
       f.body.expectedAssigneeAgentId = f.agentId;
       f.body.expectedAssigneeUserId = null;
     }
@@ -990,14 +996,14 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
       relatedIssueId: f.sourceId, type: "blocks" });
     const [source] = await db.select().from(issues).where(eq(issues.id, f.sourceId));
     const before = await snapshot(f), assertNoProtectedWrites = await protectSourceRows(f);
-    let actionPrepared = false, holdId: string | undefined;
+    let holdId: string | undefined;
+    // Upstream creates the stranded action on the escalation's own write
+    // transaction (under the source lock), so no action-preparation commit
+    // precedes it. The park lands after the pool-side preflight (pause hold and
+    // owner routing) and before that single write transaction begins.
     const observed = observeTransactions({
-      afterCommit: async result => {
-        if (result && typeof result === "object" && "id" in result && result.id === f.actionId) actionPrepared = true;
-      },
       beforeBegin: async () => {
-        if (!actionPrepared || holdId) return;
-        actionPrepared = false;
+        if (holdId) return;
         const accepted = await park(f);
         expect(accepted.status).toBe(201);
         holdId = accepted.body.hold.id;
@@ -1177,7 +1183,7 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
 
   it.each(["issue_blockers_resolved", "issue_children_completed"])("does not replay a native %s intent suppressed during a park after release", async reason => {
     const f = await fixture();
-    await db.update(issues).set({ assigneeAgentId: f.agentId, assigneeUserId: null }).where(eq(issues.id, f.carrierId));
+    await assignCarrierToAgent(f, f.agentId);
     f.body.expectedAssigneeAgentId = f.agentId;
     f.body.expectedAssigneeUserId = null;
     const parked = await park(f);
@@ -1217,7 +1223,7 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
     const f = await fixture(), completedIssueId = randomUUID(), runId = randomUUID(), contractId = randomUUID();
     const resultId = randomUUID(), assessmentId = randomUUID();
     let nativeParentId = f.carrierId, nestedHoldId: string | null = null;
-    await db.update(issues).set({ assigneeAgentId: f.agentId, assigneeUserId: null }).where(eq(issues.id, f.carrierId));
+    await assignCarrierToAgent(f, f.agentId);
     f.body.expectedAssigneeAgentId = f.agentId;
     f.body.expectedAssigneeUserId = null;
     if (shape.endsWith("nested child")) {
@@ -2096,7 +2102,7 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
     const f = await fixture(), ownerId = `e${randomUUID().slice(1)}`;
     await db.insert(agents).values({ id: ownerId, companyId: f.companyId, name: "Carrier owner",
       role: "engineer", adapterType: "process", status: "idle" });
-    await db.update(issues).set({ assigneeAgentId: ownerId, assigneeUserId: null }).where(eq(issues.id, f.carrierId));
+    await assignCarrierToAgent(f, ownerId);
     f.body.expectedAssigneeAgentId = ownerId.toUpperCase();
     f.body.expectedAssigneeUserId = null;
     const before = await snapshot(f), assertNoProtectedWrites = await protectSourceRows(f);
@@ -2256,7 +2262,7 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
   it.each([false, true])("keeps dormant-module verified interaction promotion behind the typed fence, parked %s", async parked => {
     const f = await fixture();
     await db.update(agents).set({ status: "active", adapterType: "codex_local" }).where(eq(agents.id, f.agentId));
-    await db.update(issues).set({ assigneeAgentId: f.agentId, assigneeUserId: null }).where(eq(issues.id, f.carrierId));
+    await assignCarrierToAgent(f, f.agentId);
     f.body.expectedAssigneeAgentId = f.agentId;
     f.body.expectedAssigneeUserId = null;
     if (parked) expect((await park(f)).status).toBe(201);
@@ -2355,7 +2361,7 @@ describePostgres("board accepted recovery carrier park (real routes)", () => {
 
   it.each([false, true])("keeps native quiescence deferral distinct from terminal park suppression, parked %s", async parked => {
     const f = await fixture();
-    await db.update(issues).set({ assigneeAgentId: f.agentId, assigneeUserId: null }).where(eq(issues.id, f.carrierId));
+    await assignCarrierToAgent(f, f.agentId);
     f.body.expectedAssigneeAgentId = f.agentId;
     f.body.expectedAssigneeUserId = null;
     const accepted = parked ? await park(f) : null;

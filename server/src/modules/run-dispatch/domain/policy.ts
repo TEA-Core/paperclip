@@ -112,6 +112,7 @@ export const MAX_QUEUED_ISSUE_RUN_AGE_MS = 24 * 60 * 60 * 1000;
 
 export type QueuedRunStalenessErrorCode =
   | "queued_run_expired"
+  | "issue_waiting_for_response"
   | "execution_reconciliation_required"
   | "issue_dependencies_blocked"
   | "issue_not_found"
@@ -138,6 +139,7 @@ export type QueuedRunFacts = {
   scheduledRetryAt?: Date | null;
   hasActiveExecutionLease?: boolean;
   hasActiveCheckoutLease?: boolean;
+  pendingResponse?: "interaction" | "approval" | null;
   /** Rechecked for automatic native replacements immediately before dispatch. */
   dependenciesBlocked?: DependencyBlockFacts | null;
   /** Armed worktree cutoff; a queued run created before it must not dispatch. */
@@ -622,6 +624,12 @@ export function decideQueuedRunStaleness(
         },
       };
     }
+  }
+
+  if (facts.pendingResponse) {
+    return { stale: true, errorCode: "issue_waiting_for_response",
+      reason: "Cancelled because the continuation is still waiting for an authorized response",
+      details: { issueId: facts.issueId, pendingResponse: facts.pendingResponse } };
   }
 
   if (facts.continuationParkApplies && facts.continuationParksExecutor) {

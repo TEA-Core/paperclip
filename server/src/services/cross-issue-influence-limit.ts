@@ -109,12 +109,16 @@ export async function observeCrossIssueInfluence(
       throw crossIssueInfluenceRunContextError();
     }
 
+    // An unscoped run (timer heartbeat with no checked-out issue) has no source
+    // issue, so every issue write it makes is cross-issue by definition and
+    // spends the cap. The locked run row above is the attribution anchor;
+    // rejecting these writes as run-less left live heartbeat runs unable to
+    // comment or update any task at all.
     const sourceIssueId = readRunSourceIssueId(run.contextSnapshot);
     // SUP-13049: an issue-less heartbeat run is allowed to write, but is still
-    // counted against the shared per-run cap. Upstream throws here instead; that
-    // would re-break every issue-less run, which this fork's suite pins as allowed.
+    // counted against the shared per-run cap.
     if (
-      sourceIssueId &&
+      sourceIssueId !== null &&
       (sourceIssueId === input.targetIssueId ||
         (input.targetIssueIdentifier && sourceIssueId.toUpperCase() === input.targetIssueIdentifier.toUpperCase()))
     ) {

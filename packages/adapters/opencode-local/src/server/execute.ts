@@ -21,7 +21,7 @@ import {
   adapterExecutionTargetEnablesSandboxDuplexBridge,
   readAdapterExecutionTarget,
   readAdapterExecutionTargetHomeDir,
-  resolveAdapterExecutionTargetTimeoutSec,
+  resolveAdapterExecutionTargetTimeout,
   resolveAdapterExecutionTargetCommandForLogs,
   runAdapterExecutionTargetProcess,
   runAdapterExecutionTargetShellCommand,
@@ -107,6 +107,7 @@ import {
   type OpenCodeDatabaseGrowthTrip,
 } from "./db-guard.js";
 import { ensureAgentAccessibleDir } from "@paperclipai/adapter-utils/agent-shared-dir";
+import { apiKeyBillingType } from "@paperclipai/adapter-utils/api-billing-type";
 import { prepareOpenCodeRuntimeConfig, prepareManagedOpenCodeRemoteHomes } from "./runtime-config.js";
 import { OPENCODE_V2_CLI_VERSION, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { redactCommandText } from "@paperclipai/adapter-utils/command-redaction";
@@ -748,7 +749,8 @@ export function buildOpenCodeRunArgs(input: {
   const isV2 = isOpenCodeV2CliVersion(input.cliVersion);
   const args = isV2 ? ["run", "--standalone", "--format", "json"] : ["run", "--format", "json"];
   if (input.printLogs) args.push("--print-logs");
-  if (!isV2 && input.dir) args.push("--dir", input.dir);
+  const extraOptionArgs = input.extraArgs.slice(0, input.extraArgs.indexOf("--") === -1 ? undefined : input.extraArgs.indexOf("--"));
+  if (!isV2 && input.dir && !extraOptionArgs.some((arg) => arg === "--dir" || arg.startsWith("--dir="))) args.push("--dir", input.dir);
   if (input.resumeSessionId) args.push("--session", input.resumeSessionId);
   if (input.model) args.push("--model", input.variant && isV2 ? `${input.model}#${input.variant}` : input.model);
   if (input.variant && !isV2) args.push("--variant", input.variant);
@@ -965,10 +967,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       void onLog("stderr", `paperclip-gh-wrapper: ${message}\n`);
     },
   });
-  const timeoutSec = resolveAdapterExecutionTargetTimeoutSec(
+  const adapterExecutionTimeout = resolveAdapterExecutionTargetTimeout(
     executionTarget,
     asNumber(config.timeoutSec, 0),
   );
+  const timeoutSec = adapterExecutionTimeout.timeoutSec;
   const graceSec = asNumber(config.graceSec, 20);
   const deadlineEnv = buildRunDeadlineEnv(timeoutSec);
   Object.assign(env, deadlineEnv);
@@ -1033,6 +1036,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     config,
     openCodeV2,
     runtimeMcpServers,
+    sandboxToolOomPreference: executionTarget?.kind === "remote" && executionTarget.transport === "sandbox",
   });
   if (openCodeDatabaseFile) {
     preparedRuntimeConfig.env.OPENCODE_DB = openCodeDatabaseFile;
@@ -1498,6 +1502,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       await onLog("stdout", `[paperclip] Warning: ${warning}\n`);
     }
 
+    // Remote targets receive only the prepared environment, never host keys.
+    const accountingEnv = executionTargetIsRemote ? preparedRuntimeConfig.env : runtimeEnv;
     const runAttempt = async (resumeSessionId: string | null) => {
       await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(resumeSessionId) });
       const { basePrompt, promptMetrics } = buildPrompt(Boolean(resumeSessionId));
@@ -1535,7 +1541,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const provider = parseModelProvider(model || null);
         return { usage: parsed.usageReported ? parsed.usage : undefined, costUsd: parsed.costUsd,
           costStatus: parsed.usageComplete || parsed.costUsd != null ? undefined : "unpriced",
-          usageBasis: "per_run", provider, biller: resolveOpenCodeBiller(runtimeEnv, provider), billingType: "unknown", model, complete: false };
+          usageBasis: "per_run", provider, biller: resolveOpenCodeBiller(accountingEnv, provider), billingType: apiKeyBillingType(provider, accountingEnv), model, complete: false };
       });
       // Assigned just below; the log interceptor closes over it so the guard
       // learns which opencode session this run writes to as soon as the first
@@ -1614,6 +1620,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             })
           : await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
               onProcessStopped: providerStop.beginInvocation(),
+              // Keep a long sandbox run off the synchronous command HTTP request.
+              // Probes and preparation keep their existing execution paths.
+              ...(runtimeExecutionTarget?.kind === "remote" && runtimeExecutionTarget.transport === "sandbox"
+                && runtimeExecutionTarget.providerKey === "daytona" ? { useSession: true } : {}),
               cwd,
               env: preparedRuntimeConfig.env,
               stdin: prompt,
@@ -1749,9 +1759,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           sessionParams: null,
           sessionDisplayId: attempt.parsed.sessionId ?? runtimeSessionId ?? runtime.sessionId ?? null,
           provider: parseModelProvider(billingModelId),
-          biller: resolveOpenCodeBiller(runtimeEnv, parseModelProvider(billingModelId)),
+          biller: resolveOpenCodeBiller(accountingEnv, parseModelProvider(billingModelId)),
           model: billingModelId,
-          billingType: "unknown",
+          billingType: apiKeyBillingType(parseModelProvider(billingModelId), accountingEnv),
           costUsd,
           costStatus,
           resultJson: {
@@ -1793,10 +1803,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           exitCode: attempt.proc.exitCode,
           signal: attempt.proc.signal,
           timedOut: true,
-          errorMessage: `Timed out after ${timeoutSec}s`,
+          // A provider or output-observation timeout can arrive before the
+          // configured execution deadline. The boolean does not prove which
+          // timer fired, and provider stderr is not safe exception text.
+          errorMessage: "OpenCode execution timed out",
           errorCode: "timeout",
+          // Upstream keeps provider stderr out of the timed-out result: a
+          // gateway timeout page can carry provider tokens. The redacted tail
+          // still reaches the run log through emitAdapterFailureLog below.
           errorMeta: {
-            stderrTail: stderrTail(attempt.proc.stderr),
             adapterSessionId: runtimeSessionId ?? runtime.sessionId ?? null,
             // Present only when the run timed out and the process outlived
             // every signal we could send it, so an operator reading the run
@@ -1814,14 +1829,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           sessionParams: resolvedSessionParams,
           sessionDisplayId: resolvedSessionId,
           provider: parseModelProvider(model || null),
-          biller: resolveOpenCodeBiller(runtimeEnv, parseModelProvider(model || null)),
+          biller: resolveOpenCodeBiller(accountingEnv, parseModelProvider(model || null)),
           model,
-          billingType: "unknown",
+          billingType: apiKeyBillingType(parseModelProvider(model || null), accountingEnv),
           costUsd,
           costStatus,
+          resultJson: { adapterExecutionTimeout },
           clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),
         };
-        await emitAdapterFailureLog(result);
+        await emitAdapterFailureLog({
+          errorCode: result.errorCode,
+          errorMeta: { ...result.errorMeta, stderrTail: stderrTail(attempt.proc.stderr) },
+        });
         return result;
       }
 
@@ -1883,12 +1902,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
         provider: parseModelProvider(modelId),
-        biller: resolveOpenCodeBiller(runtimeEnv, parseModelProvider(modelId)),
+        biller: resolveOpenCodeBiller(accountingEnv, parseModelProvider(modelId)),
         model: modelId,
-        billingType: "unknown",
+        billingType: apiKeyBillingType(parseModelProvider(modelId), accountingEnv),
         costUsd,
         costStatus,
         resultJson: {
+          adapterExecutionTimeout,
           stdout: attempt.proc.stdout,
           stderr: attempt.proc.stderr,
           paperclipToolCallCount: attempt.parsed.paperclipToolCallCount,

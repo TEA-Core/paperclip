@@ -15,10 +15,10 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
+import { usePluginSlots } from "@/plugins/slots";
 import { agentsApi } from "@/api/agents";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
-import { usePluginSlots } from "@/plugins/slots";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { contextualSidebarStyles } from "./contextual-sidebar-styles";
@@ -69,11 +69,11 @@ export function AgentContextualSidebar({
   });
   const resolvedId = agentId ?? resolvedAgent?.id;
   const resolvedName = agentName ?? resolvedAgent?.name ?? "Agent";
-  const { slots: pluginDetailSlots } = usePluginSlots({
+  const { slots: pluginTabs } = usePluginSlots({
     slotTypes: ["detailTab"],
     entityType: "agent",
-    companyId: selectedCompanyId,
-    enabled: !!selectedCompanyId,
+    companyId: resolvedAgent?.companyId ?? selectedCompanyId,
+    enabled: Boolean(resolvedId),
   });
 
   return (
@@ -118,16 +118,16 @@ export function AgentContextualSidebar({
           </div>
         ))}
 
-        {pluginDetailSlots.length > 0 && (
+        {pluginTabs.length > 0 && (
           <div data-slot="contextual-sidebar-section" className={contextualSidebarStyles.section}>
             <p
               data-slot="contextual-sidebar-section-label"
               className={contextualSidebarStyles.sectionLabel}
             >
-              Plugins
+              Apps
             </p>
             <div data-slot="contextual-sidebar-group" className={contextualSidebarStyles.group}>
-              {pluginDetailSlots.map((slot) => (
+              {pluginTabs.map((slot) => (
                 <SidebarNavItem
                   key={`${slot.pluginKey}:${slot.id}`}
                   to={agentDetailHref(agentRef, `plugin:${slot.pluginKey}:${slot.id}`)}

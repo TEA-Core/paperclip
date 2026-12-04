@@ -1,6 +1,6 @@
 import { availableParallelism } from "node:os";
 
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 /**
  * Bound on the GLOBAL worker pool this root config drives.
@@ -82,6 +82,9 @@ export default defineConfig({
     // per-pool `maxForks`/`maxThreads` keys silently do nothing. Keep them here.
     maxWorkers,
     minWorkers: 1,
+    ...(process.env.PAPERCLIP_CI_PROFILE === "true"
+      ? { reporters: [...configDefaults.reporters, "./scripts/ci-profile/vitest-reporter.mjs"] }
+      : {}),
     projects: [
       "packages/shared",
       "packages/skills-catalog",

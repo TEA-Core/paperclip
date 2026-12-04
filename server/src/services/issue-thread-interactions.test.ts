@@ -434,7 +434,9 @@ describe("issueThreadInteractionService", () => {
     const issueTouches: Array<Record<string, unknown>> = [];
 
     const db: any = {
-      select: vi.fn(() => createSelectChain([interactionRow])),
+      // Chat publication fan-out selects { conversation, endpoint } bindings; none exist here.
+      select: vi.fn((fields?: Record<string, unknown>) =>
+        createSelectChain(fields && "endpoint" in fields ? [] : [interactionRow])),
       insert: vi.fn(() => ({
         values() {
           return {

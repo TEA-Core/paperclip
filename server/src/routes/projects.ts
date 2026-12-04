@@ -1,7 +1,11 @@
+import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
+import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
 import { and, asc, eq, or, sql } from "drizzle-orm";
 import { activityLog, executionWorkspaces, issues, projectWorkspaces } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
+import { museExternalAgents, withExternalExecutionAdmission } from "../modules/external-agents/index.js";
+import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
 import { z } from "zod";
 import { normalizeProjectRepositoryUrl, resolveProjectRepositorySelection } from "../services/project-repositories.js";
@@ -64,6 +68,7 @@ const PROJECT_DELETE_AFFECTED_ISSUE_LIMIT = 5000;
 
 export function projectRoutes(db: Db) {
   const router = Router();
+  router.use(skillAccessRequestContext);
   const svc = projectService(db);
 
   async function repositoryViewer(req: Request) {
@@ -170,6 +175,16 @@ export function projectRoutes(db: Db) {
     });
     if (decision.allowed) return true;
     res.status(404).json({ error: "Project not found" });
+    return false;
+  }
+
+  async function assertProjectWorkspaceWriteAllowed(req: Request, res: Response, project: { id: string; companyId: string }) {
+    const assigneeAgentId = req.actor.type === "agent" ? req.actor.agentId ?? null : null;
+    const decision = await access.decide({ actor: req.actor, action: "project:write_workspace",
+      resource: { type: "issue", companyId: project.companyId, projectId: project.id, assigneeAgentId },
+      scope: { projectId: project.id, assigneeAgentId } });
+    if (decision.allowed) return true;
+    res.status(403).json({ error: decision.explanation });
     return false;
   }
 
@@ -288,10 +303,28 @@ export function projectRoutes(db: Db) {
     res.json(await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted));
   });
 
+  router.get("/projects/:id/git-authorization", async (req, res) => {
+    assertBoard(req);
+    const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
+    if (!project || !(await assertProjectReadAllowed(req, res, project))) return;
+    if (!req.actor.userId) throw forbidden("A signed-in user is required");
+    res.json(await projectGitAuthorizationService(db).read(project.companyId, project.id, req.actor.userId));
+  });
+
+  router.put("/projects/:id/git-authorization", validate(z.object({ grantId: z.string().uuid().nullable() }).strict()), async (req, res) => {
+    assertBoard(req);
+    const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
+    if (!project || !(await assertProjectReadAllowed(req, res, project)) || !(await assertProjectWorkspaceWriteAllowed(req, res, project))) return;
+    if (!req.actor.userId) throw forbidden("A signed-in user is required");
+    res.json(await projectGitAuthorizationService(db).set(project.companyId, project.id, req.actor.userId, req.body.grantId, getActorInfo(req).boardApiKeyId));
+  });
+
   router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)) })), async (req, res) => {
     assertBoard(req);
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
     if (!project) return;
+    if (!(await assertProjectReadAllowed(req, res, project))) return;
+    if (!(await assertProjectWorkspaceWriteAllowed(req, res, project))) return;
     const repositories = await selectedRepositories(req, project.companyId, req.body.repositoryIds, project.workspaces);
     const updated = await svc.replaceRepositories(project.id, repositories);
     const actor = getActorInfo(req);
@@ -390,6 +423,31 @@ export function projectRoutes(db: Db) {
     const result = await db.transaction(async (tx) => {
       if (receiptKey) {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${receiptKey}, 0))`);
+      }
+      const museActor = runContext && req.actor.type === "agent" && req.actor.authorizingUserId ? req.actor : null;
+      if (museActor) {
+        const { companyId: actorCompanyId, agentId, runId, authorizingUserId } = museActor;
+        if (!actorCompanyId || !agentId || !runId) throw forbidden("Muse native tool authority is unavailable");
+        // The receipt lock can wait too. Keep current authority behind every
+        // admission wait and ahead of both receipt replay and project creation.
+        await withExternalExecutionAdmission(tx, actorCompanyId, agentId, runId, async () => {
+          const current = await projectToolContext(tx as unknown as Db, museActor, true);
+          try {
+            const execution = parseNativeExecutionInput(current.run.runnerProfileJson?.nativeExecutionInput);
+            const broker = museExternalAgents(db);
+            if (current.run.runtimeMode !== "native" || execution.schema !== "paperclip.native-execution-input.v8"
+              || execution.binding.companyId !== actorCompanyId || execution.binding.agentId !== agentId
+              || execution.binding.runId !== runId || execution.binding.issueId !== current.issue.id
+              || await broker.authorizingUserIdForBinding(execution.provider.binding) !== authorizingUserId) {
+              throw new Error("Muse internal tool authority mismatch");
+            }
+            await broker.assertRunAuthority(execution, tx as unknown as Db);
+          } catch {
+            throw forbidden("Muse native tool authority is unavailable");
+          }
+        });
+      }
+      if (receiptKey) {
         const [prior] = await tx.select().from(activityLog).where(and(
           eq(activityLog.companyId, companyId), eq(activityLog.action, "project.created"),
           sql`${activityLog.details}->>'idempotencyKey' = ${receiptKey}`,
@@ -401,7 +459,7 @@ export function projectRoutes(db: Db) {
           return { project, publication: null, duplicate: true };
         }
       }
-      if (runContext) await projectToolContext(tx as unknown as Db, req.actor, true);
+      if (runContext && !museActor) await projectToolContext(tx as unknown as Db, req.actor, true);
       const service = projectService(tx as unknown as Db);
       const project = repositories ? await service.createWithRepositories(companyId, projectData, repositories) : await service.create(companyId, projectData);
       if (project.visibility === "private") await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
@@ -612,6 +670,7 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    if (!(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       collectProjectWorkspaceCommandPaths(req.body),
@@ -654,6 +713,7 @@ export function projectRoutes(db: Db) {
       const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
       if (!existing) return;
       if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    if (!(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
       assertNoAgentHostWorkspaceCommandMutation(
         req,
         collectProjectWorkspaceCommandPaths(req.body),
@@ -1075,6 +1135,7 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    if (!(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
     const actor = getActorInfo(req);
     const result = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;

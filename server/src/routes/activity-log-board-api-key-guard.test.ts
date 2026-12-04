@@ -89,10 +89,9 @@ function walkScannable(dir: string, out: string[]): void {
   }
 }
 
-/** Resolve a guard-scoped file by basename (the first match in walk order). */
-function pathByBasename(files: string[], base: string): string {
-  const hit = files.find((f) => f.endsWith(`/${base}`));
-  return hit ?? join(files[0], base);
+/** Every guard-scoped file sharing a basename (several modules are named `events.ts`). */
+function contentByBasename(files: string[], base: string): string {
+  return files.filter((f) => f.endsWith(`/${base}`)).map((f) => readFileSync(f, "utf-8")).join("\n");
 }
 
 /**
@@ -126,7 +125,7 @@ const ALLOWLIST: AllowlistEntry[] = [
   { file: "capabilities.ts", action: "mcp.tool_called", actorType: '"user"', reason: "MCP OAuth bearer principal" },
   { file: "events.ts", action: "mcp.event_subscribed", actorType: '"user"', reason: "MCP OAuth bearer principal" },
   { file: "events.ts", action: "mcp.event_unsubscribed", actorType: '"user"', reason: "MCP OAuth bearer principal" },
-  { file: "file-transfers.ts", action: "issue.attachment_added", actorType: '"user"', reason: "MCP OAuth bearer principal" },
+  { file: "file-transfers.ts", action: "issue.attachment_added", actorType: 'session ? "agent" : "user"', reason: "MCP OAuth bearer principal" },
   // MCP connection management admits only session / cloud-tenant board users
   // (routes/public-mcp.ts `realUser`), so a board API key cannot reach it.
   { file: "oauth.ts", action: "mcp.connection_revoked", actorType: '"user"', reason: "session-only management route" },
@@ -138,6 +137,17 @@ const ALLOWLIST: AllowlistEntry[] = [
   // copy these entries to new sites.
   { file: "issue-thread-interactions.ts", action: "`secret.proposal.${outcome.status}`", reason: "known limit: InteractionActor has no boardApiKeyId" },
   { file: "issue-thread-interactions.ts", action: "secret.proposal.rejected", actorType: 'current.resolvedByUserId ? "user" : "system"', reason: "known limit: recordSecretProposalExecutionResult has no actor" },
+// Durable case-handoff delivery replays the actor persisted on the handoff row
+  // (actorType/actorId); the row carries no board key, so the delivering worker
+  // has no request to attribute. The request-time writes pass boardApiKeyId.
+  { file: "case-handoffs.ts", action: "issue.reassigned", actorType: "row.actorType", reason: "request-less durable handoff delivery" },
+  { file: "case-workflows.ts", action: 'row.baseWorkflowDocumentRevisionId ? "issue.document_updated" : "issue.document_created', actorType: "row.actorType", reason: "request-less durable handoff delivery" },
+  // Grok management writes require a session / cloud-tenant user
+  // (routes/grok-bot.ts `companyScope`), so a board API key cannot reach them.
+  { file: "routine.ts", action: "grok.recovery_inspected", actorType: '"user"', reason: "session-only management route" },
+  { file: "routine.ts", action: "grok.routine_configured", actorType: '"user"', reason: "session-only management route" },
+  { file: "routine.ts", action: "grok.delivery_retry_requested", actorType: '"user"', reason: "session-only management route" },
+  { file: "workspace-inspection.ts", action: "grok.workspace_obligation_inspected", actorType: '"user"', reason: "session-only management route" },
 ];
 
 function isAllowlisted(allowlist: AllowlistEntry[], file: string, action: string, actorTypeExpr: string | undefined): boolean {
@@ -365,7 +375,7 @@ describe("board-api-key activity log guard", () => {
   it("allowlist entries reference valid files, actions, and actorType markers", () => {
     const files = collectSourceFiles();
     for (const entry of ALLOWLIST) {
-      const content = readFileSync(pathByBasename(files, entry.file), "utf-8");
+      const content = contentByBasename(files, entry.file);
       // An action written as a template literal keeps its backticks in the entry.
       const escapedAction = entry.action.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const actionPattern = new RegExp(`action\\s*:\\s*(?:["']${escapedAction}["']|${escapedAction})`);

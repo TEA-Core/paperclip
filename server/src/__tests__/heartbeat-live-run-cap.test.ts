@@ -1500,6 +1500,27 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
 
   it("(f) a run ending hands its slot to the oldest waiting run of another agent, without a tick and without claim churn", async () => {
     await seedCompany();
+    // runningB executes for real: upstream's responsible-user authorization needs an active member.
+    await db.insert(authUsers).values({
+      id: "responsible-user",
+      name: "Cap test owner",
+      email: "cap-test-owner@example.com",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "responsible-user",
+      status: "active",
+      membershipRole: "owner",
+    });
+    await ensureHumanRoleDefaultGrants(db, {
+      companyId,
+      principalId: "responsible-user",
+      membershipRole: "owner",
+      grantedByUserId: null,
+    });
     await setCap(10);
     await seedLiveRuns(7);
     const agentA = await seedAgent("A");

@@ -571,7 +571,11 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     const transact = db.transaction.bind(db);
     let raced = false;
     const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof db.transaction>) => {
-      if (!raced) {
+      // Upstream writes each pool-side issue activity row in its own short
+      // transaction (delivery-work notification). The guard's preflight audit
+      // rows open those before the decision transaction; they are not it.
+      const activityWrite = new Error().stack?.includes("persistActivity") ?? false;
+      if (!raced && !activityWrite) {
         raced = true;
         await mutate();
       }
@@ -641,7 +645,9 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     const transact = db.transaction.bind(db);
     let raced = false;
     const spy = vi.spyOn(db, "transaction").mockImplementation((async (...args: Parameters<typeof db.transaction>) => {
-      if (!raced) {
+      // Same as raceAtDecisionTransaction: skip upstream's per-row activity
+      // transactions so the slot is cleared after the preflight read.
+      if (!raced && !(new Error().stack?.includes("persistActivity") ?? false)) {
         raced = true;
         await db.delete(summarySlots).where(eq(summarySlots.generatingIssueId, fixture.issue.id));
       }
@@ -2294,7 +2300,8 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     let raced = false;
     const transact = db.transaction.bind(db);
     const transactionSpy = vi.spyOn(db, "transaction").mockImplementation((async (...args) => {
-      if (!raced) {
+      // Same as raceAtDecisionTransaction: skip upstream's per-row activity transactions.
+      if (!raced && !(new Error().stack?.includes("persistActivity") ?? false)) {
         raced = true;
         await db.update(issues).set({ deliveryRequirement: to })
           .where(eq(issues.id, fixture.issue.id));
@@ -2339,7 +2346,8 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     let raced = false;
     const transact = db.transaction.bind(db);
     const transactionSpy = vi.spyOn(db, "transaction").mockImplementation((async (...args) => {
-      if (!raced) {
+      // Same as raceAtDecisionTransaction: skip upstream's per-row activity transactions.
+      if (!raced && !(new Error().stack?.includes("persistActivity") ?? false)) {
         raced = true;
         // The appended stage is incomplete, so the ladder no longer reads as terminally approved under
         // the locked policy and the locked preflight would otherwise skip its binding check entirely.
