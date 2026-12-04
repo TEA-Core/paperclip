@@ -44,7 +44,10 @@ export async function listIssueStatusBlockerAttention(
     result.set(issueId, {
       state: item.state,
       reason: item.reason,
+      computed: item.computed,
       unresolvedBlockerCount: item.unresolvedBlockerCount,
+      explicitBlockerCount: item.explicitBlockerCount,
+      childBlockerCount: item.childBlockerCount,
       coveredBlockerCount: item.coveredBlockerCount,
       stalledBlockerCount: item.stalledBlockerCount,
       attentionBlockerCount: item.attentionBlockerCount,

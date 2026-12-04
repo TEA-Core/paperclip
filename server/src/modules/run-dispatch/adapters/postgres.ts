@@ -1183,6 +1183,9 @@ export function createPostgresRunDispatchAdapter(
     resultPatch: Record<string, unknown> = {},
     providerDispatchNotStarted = false,
   ): Promise<CancelStaleQueuedRunOutcome> {
+      // Upstream passes the decided issue id; the fork's callers also cancel runs whose context holds no valid
+      // issue id, so it is read back from the run context here (null there).
+      const issueId = canonicalUuid(readNonEmptyString(parseObject(run.contextSnapshot).issueId)) ?? undefined;
       await notifyExecutionRunWork(tx, { companyId: run.companyId, agentId: run.agentId, runId: run.id });
       await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
       await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
@@ -1227,7 +1230,7 @@ export function createPostgresRunDispatchAdapter(
       // this write must not overwrite whatever status won it.
       if (!row) return { outcome: "lost_race" };
 
-      const deferredWakeRequestId = expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
+      const deferredWakeRequestId = issueId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         ? await deferUnstartedUserComment(tx, row, issueId, now) : null;
       // A retry's system receipt still settles when its user's message was
       // saved on the originating user receipt.

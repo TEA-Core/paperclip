@@ -2,7 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { activityLog, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueRelatedWorkSummary } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
-import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import type { issueReferenceService } from "./issue-references.js";
 
 type CommentReferences = Pick<ReturnType<typeof issueReferenceService>,
@@ -41,7 +41,7 @@ export async function completeIssueCommentReceipt(db: Db, references: CommentRef
     ));
     if (!existing) {
       const activity = input.activity(diff);
-      await logActivity(connection, {
+      await logActivityInTransaction(connection, {
         ...activity, companyId: input.companyId, action: "issue.comment_added",
         entityType: "issue", entityId: input.issueId,
         details: { ...activity.details, commentId: input.commentId },

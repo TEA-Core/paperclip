@@ -4,7 +4,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentRuntimeState, issues,
-  budgetReservations, caseHandoffs, costEvents, financeEvents, heartbeatRuns, principalPermissionGrants,
+  budgetReservations, caseHandoffs, principalPermissionGrants,
   decisionQueues, decisionQueueItems, decisionTriage, decisionTriageEvents, decisionRetention,
   mcpOauthGrants, dotAgentBindings, dotRunnerAssignments, museAgentBindings, museCredentials, museRunnerAssignments,
   type Db } from "@paperclipai/db";
@@ -43,16 +43,9 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   if (fastResponseHold) throw conflict("Wait for active fast responses or resolve their unknown charges in Costs before deleting this agent", {
     code: "agent_fast_response_accounting_pending",
   });
-  const agentRuns = sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.agentId} = ${id}`;
-  const [retainedCost] = await tx.select({ id: costEvents.id }).from(costEvents).where(and(
-    eq(costEvents.companyId, companyId), or(eq(costEvents.agentId, id), sql`${costEvents.heartbeatRunId} in (${agentRuns})`),
-  )).limit(1);
-  const [retainedFinance] = await tx.select({ id: financeEvents.id }).from(financeEvents).where(and(
-    eq(financeEvents.companyId, companyId), or(eq(financeEvents.agentId, id), sql`${financeEvents.heartbeatRunId} in (${agentRuns})`),
-  )).limit(1);
-  if (retainedCost || retainedFinance) throw conflict("Cost history requires this agent record. Keep the agent terminated instead of permanently deleting it", {
-    code: "agent_cost_history_retained",
-  });
+  // Upstream refuses a purge while cost/finance history references the agent (#19022): its purge
+  // hard-deletes the agent's runs, which those rows reference. The fork tombstones the agent and
+  // keeps every run and accounting row, so that refusal does not apply here.
   await notifyAttentionRetentionWork(tx, { companyId });
   await notifyExternalConversationSettlement(tx, { companyId });
   await issueThreadInteractionService(tx).cancelPendingForDeletedAddressee(companyId, id);

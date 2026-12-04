@@ -77,6 +77,7 @@ export function githubChatWizardService(
       endpointId: string,
       userId: string,
       input: GitHubAppRegistrationInput,
+      boardApiKeyId?: string | null,
       managementContext?: ConnectionManagementContext,
     ) => Promise<{
       registrationUrl: string;
@@ -266,7 +267,7 @@ export function githubChatWizardService(
         return {
           endpointId: id,
           state: "create",
-          registration: await options.startDirect(id, userId, input, managementContext),
+          registration: await options.startDirect(id, userId, input, boardApiKeyId, managementContext),
         } satisfies GitHubAppWizardState;
       return {
         endpointId: id,
@@ -951,6 +952,7 @@ export function githubChatWizardService(
             },
           },
           userId,
+          boardApiKeyId,
           managementContext,
         );
       await managementContext?.reauthorize();

@@ -86,7 +86,8 @@ export interface AgentHireResponse {
 export interface AgentPermissionUpdate {
   canCreateAgents: boolean;
   canCreateSkills: boolean;
-  canAssignTasks: boolean;
+  /** Omitted leaves task assignment as it is (fork `updateAgentPermissionsSchema`). */
+  canAssignTasks?: boolean;
   trustPreset?: AgentPermissions["trustPreset"];
   authorizationPolicy?: AgentPermissions["authorizationPolicy"];
 }

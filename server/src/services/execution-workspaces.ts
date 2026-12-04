@@ -2490,14 +2490,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       )));
   }
 
-  async function listDeliveryPullRequestReferences(
-    workspace: ExecutionWorkspaceRow,
+  async function listDeliveryPullRequestProducts(
+    workspace: Pick<ExecutionWorkspaceRow, "companyId" | "sourceIssueId">,
   ) {
     const sourceIssueId = workspace.sourceIssueId;
     if (!sourceIssueId) return [];
 
     // A read-only lookup: rebuild it after a transient pooled disconnect.
-    const products = await retryIdempotentDatabaseOperation(() => db
+    return retryIdempotentDatabaseOperation(() => db
       .select({
         id: issueWorkProducts.id,
         url: issueWorkProducts.url,
@@ -2515,6 +2515,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       ))
       .orderBy(desc(issueWorkProducts.updatedAt))
       .limit(100));
+  }
+
+  async function listDeliveryPullRequestReferences(
+    workspace: ExecutionWorkspaceRow,
+  ) {
+    const products = await listDeliveryPullRequestProducts(workspace);
     return products.flatMap(product => extractGitHubPullRequestReferences([
       product.url, product.externalId, product.title, product.summary,
       product.metadata ? JSON.stringify(product.metadata) : null,

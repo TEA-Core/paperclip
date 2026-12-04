@@ -469,7 +469,7 @@ export async function settleCancelledLegacyPreparation(
     }).where(inArray(issueRecoveryActions.id, holds.map(hold => hold.id))).returning({ id: issueRecoveryActions.id }) : [];
     if (resolved.length) {
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId: task.id });
-      await logActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "system",
+      await logActivityInTransaction(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "system",
         action: "issue.recovery_action_resolved", entityType: "issue", entityId: task.id, agentId: run.agentId, runId: run.id,
         details: { reason: "legacy_cancelled_before_adapter", recoveryActionIds: resolved.map(r => r.id) },
       });

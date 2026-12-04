@@ -374,7 +374,6 @@ vi.mock("../activity-log.js", () => ({
   persistActivity: state.persistActivity,
   publishActivity: state.publishActivity,
   // Fork secretService picks its audit writer at construction (SUP-16541).
-  logActivity: async () => null,
   logActivityInTransaction: async () => null,
 }));
 

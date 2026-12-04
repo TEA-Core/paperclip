@@ -149,9 +149,10 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       const selection = await selectHeartbeatEnvironment(db, selectionInput);
       expect(selection).toMatchObject({ providerApiPlacement: { kind: "provider_api", provider: "cursor_cloud", controller: "paperclip" },
         selectedEnvironmentId: null, selectedEnvironmentForConfig: null, executionPolicy: { managedSandboxOnly: true } });
-      input.environment = { ...input.environment, selectedEnvironmentId: selection.selectedEnvironmentId,
-        selectedEnvironmentForConfig: selection.selectedEnvironmentForConfig, environmentResolution: selection.environmentResolution,
-        resolvedInstanceSettings: selection.resolvedInstanceSettings };
+      // The fork's selection result types these fields optional (its deferred-selection branch omits them).
+      input.environment = { ...input.environment, selectedEnvironmentId: selection.selectedEnvironmentId ?? null,
+        selectedEnvironmentForConfig: selection.selectedEnvironmentForConfig ?? null, environmentResolution: selection.environmentResolution!,
+        resolvedInstanceSettings: selection.resolvedInstanceSettings! };
       input.policy.executionPolicy = selection.executionPolicy;
       const acquire = vi.spyOn(input.services.envOrchestrator, "acquireForRun");
       const realize = vi.spyOn(input.services.envOrchestrator, "realizeForRun");

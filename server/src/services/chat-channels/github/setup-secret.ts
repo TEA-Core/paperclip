@@ -61,6 +61,7 @@ export function createGitHubSetupSecret(db: Db, options: GitHubSetupSecretOption
   async function generateSetupSecret(
     endpointId: string,
     actorUserId?: string | null,
+    boardApiKeyId?: string | null,
     managementContext?: ConnectionManagementContext,
   ) {
     await managementContext?.reauthorize();
@@ -138,7 +139,7 @@ export function createGitHubSetupSecret(db: Db, options: GitHubSetupSecretOption
           await credentialLease.assertOwned(tx);
           await writeSetupSecretActivity(tx as unknown as Db, {
             companyId: endpoint.companyId,
-            ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
+            ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board", boardApiKeyId: boardApiKeyId ?? null }),
             action: "chat_endpoint.setup_secret_rotation_started",
             entityType: "tool_connection",
             entityId: endpoint.connectionId,
@@ -266,7 +267,7 @@ export function createGitHubSetupSecret(db: Db, options: GitHubSetupSecretOption
         } catch (error) {
           await writeSetupSecretActivity(db, {
             companyId: endpoint.companyId,
-            ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
+            ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board", boardApiKeyId: boardApiKeyId ?? null }),
             action: "chat_endpoint.setup_secret_rotation_failed",
             entityType: "tool_connection",
             entityId: endpoint.connectionId,
@@ -289,7 +290,7 @@ export function createGitHubSetupSecret(db: Db, options: GitHubSetupSecretOption
           await credentialLease.assertOwned(tx);
             await writeSetupSecretActivity(tx as unknown as Db, {
               companyId: endpoint.companyId,
-              ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
+              ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board", boardApiKeyId: boardApiKeyId ?? null }),
               action: "chat_endpoint.setup_secret_generated",
               entityType: "tool_connection",
               entityId: endpoint.connectionId,

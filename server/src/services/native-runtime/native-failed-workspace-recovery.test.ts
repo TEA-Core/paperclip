@@ -160,7 +160,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const lifecycle = (owner = db) => createHeartbeatLifecycle(owner, {
       ...createHeartbeatRunState(owner), ...createHeartbeatRunPreparation(owner),
       issuesSvc: { addComment: vi.fn(), listReviewAttention: vi.fn() },
-      recovery: { escalateStrandedAssignedIssue: vi.fn() },
+      recovery: { escalateStrandedAssignedIssue: vi.fn(), escalateExhaustedRunLivenessContinuation: vi.fn() },
       companySkills: { completeTestRunForIssue: vi.fn() },
       budgets: { getInvocationBlock: vi.fn(async () => null) },
       treeControlSvc: { getActivePauseHoldGate: vi.fn(async () => null) },

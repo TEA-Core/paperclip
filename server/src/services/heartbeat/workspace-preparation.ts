@@ -1578,7 +1578,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       executionWorkspacesSvc.prepareTaskRepositoriesForAdmission({ companyId: agent.companyId, issueId,
         workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd, agentId: agent.id, runId: run.id,
         responsibleUserId, remoteTarget: executionTarget, remoteLease: activeEnvironmentLease.lease,
-        assertOwned: assertRemotePreparationOwned }));
+        assertOwned: assertRemotePreparationOwned, environmentDriver: selectedEnvironmentForConfig?.driver ?? null }));
     projectRepositoryPaths.push(...repositories.map(repository => repository.relativePath));
     persistedExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, persistedExecutionWorkspace.id);
   }

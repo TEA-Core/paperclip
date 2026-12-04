@@ -343,7 +343,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           source: "board_key",
         };
         if (isCloudManagedInstance() && (access.isInstanceAdmin || access.companyIds.length)) {
-          _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
+          res.once("finish", () => { if (res.statusCode >= 200 && res.statusCode < 400) idleApiActivity.record(); });
         }
         next();
         return;
@@ -538,7 +538,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       source: "agent_key",
     };
     if (isCloudManagedInstance() && req.actor.onBehalfOfMemberships?.length) {
-      _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
+      res.once("finish", () => { if (res.statusCode >= 200 && res.statusCode < 400) idleApiActivity.record(); });
     }
     next();
   };

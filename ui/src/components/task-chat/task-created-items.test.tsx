@@ -16,7 +16,7 @@ describe("task created chat card (BUG-07)", () => {
   it("keeps the presentation fields so the chip matches the task pane", () => {
     const [item] = taskCreatedItems([created({
       status: "blocked",
-      blockerAttention: { state: "covered", reason: "active_child", unresolvedBlockerCount: 1, coveredBlockerCount: 1,
+      blockerAttention: { state: "covered", reason: "active_child", computed: true, explicitBlockerCount: 0, childBlockerCount: 1, unresolvedBlockerCount: 1, coveredBlockerCount: 1,
         attentionBlockerCount: 0, stalledBlockerCount: 0, sampleBlockerIdentifier: "ONB-3", sampleStalledBlockerIdentifier: null },
     })], "parent", "company", new Set());
     const html = renderToStaticMarkup(<TaskChatTaskCreatedCard item={item!} />);

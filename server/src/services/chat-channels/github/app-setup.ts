@@ -78,8 +78,8 @@ type GitHubAppSetupOptions = {
   reconcileProviderResourceRows: ReturnType<typeof createChatResourceReconciliation>["reconcileProviderResourceRows"];
   listResources: ReturnType<typeof createChatResourceReconciliation>["listResources"];
   replaceResources: ReturnType<typeof createChatResourceReconciliation>["replaceResources"];
-  update: (endpointId: string, input: UpdateChatEndpointInput, actorUserId?: string | null, managementContext?: ConnectionManagementContext) => Promise<ChatEndpoint>;
-  configure: (endpointId: string, input: ConfigureChatEndpointInput, actorUserId?: string | null, managementContext?: ConnectionManagementContext) => Promise<ChatEndpoint>;
+  update: (endpointId: string, input: UpdateChatEndpointInput, actorUserId?: string | null, boardApiKeyId?: string | null, managementContext?: ConnectionManagementContext) => Promise<ChatEndpoint>;
+  configure: (endpointId: string, input: ConfigureChatEndpointInput, actorUserId?: string | null, boardApiKeyId?: string | null, managementContext?: ConnectionManagementContext) => Promise<ChatEndpoint>;
   test: ReturnType<typeof createSetupProbes>["test"];
   githubWizardOrigin?: string | null;
   handleWebhook: (publicId: string, provider: "github", request: Request) => Promise<Response>;
@@ -208,8 +208,8 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
     },
     refreshRepositories: refreshGitHubRepositories, resources: listResources, replaceResources,
     configure: async (id, userId, context) => {
-      await update(id, { allowGroupChats: true }, userId, context);
-      return configure(id, { action: "configure" }, userId, context);
+      await update(id, { allowGroupChats: true }, userId, null, context);
+      return configure(id, { action: "configure" }, userId, null, context);
     },
     finish: (id, userId, context) => test(id, { optionalSlackTestForUser: userId }, context),
   });

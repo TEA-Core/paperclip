@@ -26,7 +26,7 @@ const sameStateAcrossViews: Array<{ label: string; state: TaskStatusPresentation
     state: {
       status: "blocked",
       blockerAttention: {
-        state: "covered", reason: "active_child", unresolvedBlockerCount: 1, coveredBlockerCount: 1,
+        state: "covered", reason: "active_child", computed: true, explicitBlockerCount: 0, childBlockerCount: 1, unresolvedBlockerCount: 1, coveredBlockerCount: 1,
         attentionBlockerCount: 0, stalledBlockerCount: 0, sampleBlockerIdentifier: "ONB-3", sampleStalledBlockerIdentifier: null,
       },
     },

@@ -189,7 +189,7 @@ export function decisionRetentionService(
   }
 
   async function materializeSourceState(database: Db, input: { companyId: string; sourceKind: AttentionSourceKind; sourceId: string; authActor: AuthorizationActor; actor: Pick<DecisionMutationActor, "userId"> }) {
-    const tables: Record<AttentionSourceKind, string> = {
+    const tables: Record<Exclude<AttentionSourceKind, "recovery_rate_alert">, string> = {
       approval: "approvals", join_request: "join_requests", decision: "decisions",
       issue_thread_interaction: "issue_thread_interactions", recovery_action: "issue_recovery_actions",
       failed_run: "heartbeat_runs", productivity_review: "issues", blocker_attention: "issues", review: "issues",
@@ -261,6 +261,12 @@ export function decisionRetentionService(
       await decisionRetentionService(database).syncItems(input.companyId, [{
         sourceKind: input.sourceKind, subject: { id: input.sourceId }, activityAt: activityAt.toISOString(),
       }]);
+      return;
+    }
+    // Fork recovery-rate alert: the source id is a computed artifact key, not a stored row, so only a
+    // retention state the attention feed already synced can be kept or archived.
+    if (input.sourceKind === "recovery_rate_alert") {
+      if (!await existingState()) throw notFound("Attention source not found");
       return;
     }
     const activity = input.sourceKind === "failed_run" ? sql`coalesce(finished_at, updated_at, created_at)` : sql`updated_at`;

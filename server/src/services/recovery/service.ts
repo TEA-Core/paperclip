@@ -14222,7 +14222,6 @@ export function recoveryService(
     reconcilePendingReviewRearm,
     reconcileStaleRecoveryActionWakes,
     reconcileExhaustedRecoveryDrain,
-    reconcileActiveRecoveryActions,
     reconcileUnfinalizableWorkspaceBarriers,
     ingestStaleInReviewChildIssues,
     reconcileIssueGraphLiveness,

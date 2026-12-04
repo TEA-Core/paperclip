@@ -65,7 +65,8 @@ describe("recent task persistence", () => {
 
   it("keeps the covered-blocker state so the sidebar shows the same queued glyph as the task pane (BUG-07)", () => {
     const covered = {
-      state: "covered" as const, reason: "active_child" as const, unresolvedBlockerCount: 1, coveredBlockerCount: 1,
+      state: "covered" as const, reason: "active_child" as const, computed: true, unresolvedBlockerCount: 1,
+      explicitBlockerCount: 0, childBlockerCount: 1, coveredBlockerCount: 1,
       attentionBlockerCount: 0, stalledBlockerCount: 0, sampleBlockerIdentifier: "ONB-3", sampleStalledBlockerIdentifier: null,
     };
     const blocked = { ...issue("1"), status: "blocked" as const, updatedAt: new Date(10) };

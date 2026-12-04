@@ -919,7 +919,7 @@ export function createHeartbeatScheduling(
   async function releaseIssueMonitorWithDiagnostic(
     claimed: IssueMonitorDispatchRow,
     input: Pick<Parameters<typeof dispatchClaimedIssueMonitor>[1],
-      "now" | "actorType" | "actorId" | "agentId" | "runId" | "activitySource">,
+      "now" | "actorType" | "actorId" | "boardApiKeyId" | "agentId" | "runId" | "activitySource">,
     diagnostic: { action: "issue.monitor_deferred" | "issue.monitor_dispatch_failed";
       reason: string; blockerCause?: string; httpStatus?: number },
   ) {

@@ -16,7 +16,10 @@ import { StatusIcon } from "./StatusIcon";
 const covered: IssueBlockerAttention = {
   state: "covered",
   reason: "active_child",
+  computed: true,
   unresolvedBlockerCount: 1,
+  explicitBlockerCount: 0,
+  childBlockerCount: 1,
   coveredBlockerCount: 1,
   attentionBlockerCount: 0,
   stalledBlockerCount: 0,
