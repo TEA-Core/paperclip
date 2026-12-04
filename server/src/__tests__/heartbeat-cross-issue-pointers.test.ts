@@ -59,10 +59,10 @@ async function resetDatabase(db: Db) {
       await db.delete(heartbeatRuns);
       await db.delete(agentWakeupRequests);
       await db.delete(issues);
+      await db.delete(executionWorkspaces);
       await db.delete(projectWorkspaces);
       await db.delete(projects);
       await db.delete(agents);
-      await db.delete(executionWorkspaces);
       await db.delete(environments);
       await db.delete(companySkills);
       await db.delete(companies);

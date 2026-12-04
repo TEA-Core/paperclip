@@ -155,7 +155,9 @@ describe("managed runtime start terminality", () => {
         now: () => nowMs,
       }),
     ).rejects.toThrow("Readiness check failed for http://127.0.0.1:45439/: received HTTP 503");
-    expect(probes).toBe(2);
+    // Fork readiness loop (minProbeBudgetMs): a probe with 1ms of budget left is not issued at all,
+    // so the 503 survives without the second, doomed probe upstream admits.
+    expect(probes).toBe(1);
   });
 
   it("hands two concurrent starts distinct ports even when the kernel repeats a candidate", async () => {

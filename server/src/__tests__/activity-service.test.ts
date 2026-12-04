@@ -900,7 +900,8 @@ describeEmbeddedPostgres("activity service", () => {
     const sources = logged.filter(({ query }) =>
       !query.includes("liveness_state") &&
       (query.startsWith('select "id", "created_at" from "heartbeat_runs"') || query.trimStart().startsWith("with linked_ids")));
-    expect(sources).toHaveLength(2);
+    // context-linked, issue-column-linked and activity-linked candidate sources.
+    expect(sources).toHaveLength(3);
     const plans = await Promise.all(sources.map(async ({ query, params }) => {
       const rows = await db.$client.unsafe(`explain ${query}`, params as never[]);
       return rows.map((row) => String(row["QUERY PLAN"]));

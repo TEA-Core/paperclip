@@ -71,6 +71,9 @@ describe("live-event run read boundaries", () => {
         failNextIssueRead = false;
         throw new Error("fixture issue lookup unavailable");
       }
+      // Fork recipient filter (live-event-issue-visibility) resolves a run's issue from its
+      // context snapshot's issueId only; it is not the run-privacy read this test pins.
+      if (query.startsWith('select "context_snapshot" from "heartbeat_runs"')) return;
       if (query.startsWith("select ") && query.includes('from "heartbeat_runs"')) {
         reads.push(query);
         if (failNextRunRead) { failNextRunRead = false; throw new Error("fixture run lookup unavailable"); }

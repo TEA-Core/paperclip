@@ -62188,7 +62188,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await heartbeat.resumeQueuedRuns();
         await heartbeat.drainActiveRunExecutions();
         const [secondRun] = (await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.contextSnapshot?.taskRetryRequestId === secondIntent.id);
-        expect(secondRun).toMatchObject({ status: "failed", error: "board_retry_identity_probe_complete", responsibleUserId: "owner-user" });
+        expect(secondRun).toMatchObject({ status: "failed", error: expect.stringMatching(/^board_retry_identity_probe_complete(?: \(issue: [^)\n]+\))?$/), responsibleUserId: "owner-user" });
         expect(secondIdentities).toEqual([secondRun.id]);
         expect((await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.contextSnapshot?.taskRetryRequestId === secondIntent.id)).toHaveLength(1);
       } finally { secondProbe.mockRestore(); await heartbeat.drainActiveRunExecutions(); }

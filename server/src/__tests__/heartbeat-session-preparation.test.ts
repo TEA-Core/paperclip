@@ -105,15 +105,15 @@ describePostgres("heartbeat session preparation through adapter dispatch", () =>
     } finally { await db.delete(plugins).where(eq(plugins.id, storage.pluginId)); }
   });
 
-  it("starts fresh when effective model configuration changes and persists the reason", async () => {
+  // FORK DIVERGENCE (SUP-13734): a configured-model change alone keeps the task session.
+  it("keeps the task session through a configured-model change (fork SUP-13734)", async () => {
     const f = await seed();
     await execute(f);
     await db.update(agents).set({ adapterConfig: { model: "model-b" } }).where(eq(agents.id, f.agentId));
     const next = await execute(f);
-    expect(next.input.runtime.sessionId).toBeNull();
-    expect(next.input.runtime.sessionParams).toBeNull();
-    expect(next.finished.sessionIdBefore).toBeNull();
-    expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: { reset: true, taskSessionAvailable: true, taskSessionReused: false } } });
+    expect(next.input.runtime.sessionId).toBe("saved-session");
+    expect(next.finished.sessionIdBefore).toBe("saved-session");
+    expect(next.finished.resultJson).toMatchObject({ configFreshness: { session: { reset: false, taskSessionAvailable: true, taskSessionReused: true } } });
   });
 
   it("refreshes tools with a fresh session when the selected adapter cannot refresh on resume", async () => {
