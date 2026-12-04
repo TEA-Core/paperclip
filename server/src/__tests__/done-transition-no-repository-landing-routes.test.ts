@@ -1980,6 +1980,140 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         await refused(fixture, 409, "review_entry_git_refused");
       });
     });
+
+    describe("forge-only first review entry through the default branch (SUP-25006)", () => {
+      // The server-side immutable precondition API for own-Git workspaces: the
+      // proof that the workspace's owed commit delta already landed on the
+      // project default branch is measured from server-held rows and the
+      // trusted forge alone, then rechecked inside the status-write
+      // transaction. Nothing is read from the local clone, so a dirty or
+      // divergent worktree cannot sway the entry.
+
+      function answerForge(onSnapshot?: () => void | Promise<void>) {
+        mockGhFetch.mockImplementation(async (url: string) => {
+          if (/\/git\/matching-refs\/?$/.test(url)) {
+            if (onSnapshot) await onSnapshot();
+            const rows = git(currentOrigin, "show-ref").split("\n").filter(Boolean).map((line) => {
+              const [sha, ref] = line.split(" ");
+              return { ref: ref!, object: { sha: sha!, type: "commit" } };
+            });
+            return new Response(JSON.stringify(rows), { status: 200 });
+          }
+          if (/\/pulls\?/.test(url)) return new Response(JSON.stringify([]), { status: 200 });
+          return compareAgainstOrigin(url);
+        });
+      }
+
+      async function forgeFixture(options: Parameters<typeof reviewFixture>[0] = {}) {
+        const fixture = await reviewFixture(options);
+        fixture.body.reviewEntryPrecondition.kind = "defaultBranchLanding";
+        return fixture;
+      }
+
+      /** One new commit on the card's branch, landed on the default branch too. */
+      function landBranch(fixture: Awaited<ReturnType<typeof reviewFixture>>) {
+        writeFileSync(path.join(fixture.worktree, "records.md"), "recorded\n");
+        git(fixture.worktree, "add", "records.md");
+        git(fixture.worktree, "commit", "-qm", "land the recorded work");
+        git(fixture.worktree, "push", "-q", currentOrigin, "HEAD:refs/heads/main", `HEAD:refs/heads/${fixture.branch}`);
+        return git(fixture.worktree, "rev-parse", "HEAD");
+      }
+
+      async function refusedForge(
+        fixture: Awaited<ReturnType<typeof reviewFixture>>,
+        status: number,
+        code?: string,
+      ) {
+        const response = await request(app).patch(`/api/issues/${fixture.identifier}`).send(fixture.body);
+        expect(response.status, JSON.stringify(response.body)).toBe(status);
+        if (code) expect(response.body.code).toBe(code);
+        expect(await statusOf(fixture.issueId)).toBe("in_progress");
+        await noAcceptedEntry(fixture.issueId);
+        return response;
+      }
+
+      it("admits first entry when the workspace's owed delta is already on the project default branch", async () => {
+        answerForge();
+        const fixture = await forgeFixture();
+        const headSha = landBranch(fixture);
+        // Local clone state is never read: an uncommitted file cannot sway the proof.
+        writeFileSync(path.join(fixture.worktree, "local-only.md"), "unpushed note\n");
+        const response = await request(app).patch(`/api/issues/${fixture.identifier}`).send(fixture.body);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+        expect(response.body).toMatchObject({
+          status: "in_review", assigneeAgentId: fixture.rulerAgentId, completedAt: null,
+        });
+        expect(response.body).toHaveProperty("reviewEntryReceiptId");
+        const baseSha = git(currentOrigin, "rev-parse", "main");
+        const [receipt] = await db.select().from(issueReviewEntryReceipts)
+          .where(eq(issueReviewEntryReceipts.issueId, fixture.issueId));
+        expect(receipt).toMatchObject({
+          id: response.body.reviewEntryReceiptId,
+          rulingRevisionId: fixture.ruling.id, artifactRevisionId: fixture.artifact.id,
+          evidence: {
+            kind: "defaultBranchLanding", ruling: { revisionId: fixture.ruling.id },
+            baseBranch: "main", branch: fixture.branch, baseSha, headSha,
+            snapshotDigest: expect.stringMatching(/^[0-9a-f]{64}$/), noLandingDebt: true,
+          },
+        });
+        expect(await activityRows(fixture.issueId, "issue.review_entry_accepted")).toEqual([{ details: {
+          receiptId: response.body.reviewEntryReceiptId, stageId: fixture.policy.stages[0]!.id,
+          kind: "defaultBranchLanding", baseSha, headSha,
+        } }]);
+      });
+
+      it("refuses first entry when the card's branch carries commits the default branch lacks", async () => {
+        answerForge();
+        const fixture = await forgeFixture();
+        writeFileSync(path.join(fixture.worktree, "records.md"), "unlanded\n");
+        git(fixture.worktree, "add", "records.md");
+        git(fixture.worktree, "commit", "-qm", "work ahead of the default branch");
+        git(fixture.worktree, "push", "-q", currentOrigin, `HEAD:refs/heads/${fixture.branch}`);
+        await refusedForge(fixture, 409, "review_entry_repository_work_owed");
+      });
+
+      it("refuses when the workspace row mutates between the forge measurement and the status write", async () => {
+        const fixture = await forgeFixture();
+        landBranch(fixture);
+        let snapshots = 0;
+        answerForge(async () => {
+          snapshots += 1;
+          if (snapshots === 1) {
+            // prepare already read the workspace row; the status write must
+            // not land the proof against a row that moved in between.
+            await db.update(executionWorkspaces).set({ branchName: `${fixture.branch}-moved` })
+              .where(eq(executionWorkspaces.id, fixture.executionWorkspaceId));
+          }
+        });
+        await refusedForge(fixture, 409, "review_entry_stale");
+      });
+
+      it("refuses when the forge's refs change between the measurement and the in-transaction recheck", async () => {
+        const fixture = await forgeFixture();
+        landBranch(fixture);
+        let snapshots = 0;
+        answerForge(() => {
+          snapshots += 1;
+          if (snapshots === 2) git(currentOrigin, "branch", "interloper", "main");
+        });
+        await refusedForge(fixture, 409, "review_entry_forge_changed");
+      });
+
+      it("admits first entry after the card's branch was merged and deleted on the forge", async () => {
+        answerForge();
+        const fixture = await forgeFixture();
+        const headSha = landBranch(fixture);
+        git(currentOrigin, "update-ref", "-d", `refs/heads/${fixture.branch}`);
+        const response = await request(app).patch(`/api/issues/${fixture.identifier}`).send(fixture.body);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+        // No card-named branch remains: the receipt head is the landed base line.
+        const [receipt] = await db.select().from(issueReviewEntryReceipts)
+          .where(eq(issueReviewEntryReceipts.issueId, fixture.issueId));
+        expect(receipt?.evidence).toMatchObject({ kind: "defaultBranchLanding", headSha });
+        expect(await statusOf(fixture.issueId)).toBe("in_review");
+        expect(await activityCount(fixture.issueId, "issue.review_entry_accepted")).toBe(1);
+      });
+    });
   });
 
   it("closes a record_only issue whose own worktree is empty and whose entry ruling another agent wrote", async () => {

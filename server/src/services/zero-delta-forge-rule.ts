@@ -311,7 +311,13 @@ export async function decideZeroDeltaFromForge(
   card: {
     repo: ForgeRepo;
     baseBranch: string;
-    declaredHead: string;
+    /**
+     * The HEAD commit the caller declares and the rule resolves and covers
+     * against the base line. Null for a forge-only proof (SUP-25006): no
+     * local HEAD is declared, and the receipt head is the card's remote
+     * branch tip or, once that branch is merged and deleted, the base line.
+     */
+    declaredHead: string | null;
     cardBranch: string;
     cardIdentifier: string;
     /**
@@ -367,15 +373,21 @@ export async function decideZeroDeltaFromForge(
     if (cardBranch && !delivered.has(cardBranch.sha)) {
       return { ok: false, reason: `the card's branch ${card.cardBranch} on the remote is not on the base line`, retriable: false };
     }
-    const headSha = await forge.resolveCommit(card.repo, card.declaredHead, budget);
-    if (!headSha) return { ok: false, reason: `HEAD ${card.declaredHead} could not be resolved on the remote`, retriable: false };
-    if (!delivered.has(headSha)) {
-      const ahead = await forge.aheadBy(card.repo, snapshot.baseSha, headSha, budget);
-      if (ahead !== 0) return { ok: false, reason: `HEAD ${headSha} carries ${ahead} commit(s) that the remote base lacks`, retriable: false };
+    let headSha: string | null = null;
+    if (card.declaredHead !== null) {
+      headSha = await forge.resolveCommit(card.repo, card.declaredHead, budget);
+      if (!headSha) return { ok: false, reason: `HEAD ${card.declaredHead} could not be resolved on the remote`, retriable: false };
+      if (!delivered.has(headSha)) {
+        const ahead = await forge.aheadBy(card.repo, snapshot.baseSha, headSha, budget);
+        if (ahead !== 0) return { ok: false, reason: `HEAD ${headSha} carries ${ahead} commit(s) that the remote base lacks`, retriable: false };
+      }
     }
     return {
       ok: true,
-      proof: { snapshotDigest: snapshot.digest, baseSha: snapshot.baseSha, headSha, classified: snapshot.refs.length },
+      proof: {
+        snapshotDigest: snapshot.digest, baseSha: snapshot.baseSha,
+        headSha: headSha ?? cardBranch?.sha ?? snapshot.baseSha, classified: snapshot.refs.length,
+      },
     };
   } catch (err) {
     const retriable = err instanceof ForgeReadError ? err.retriable : true;

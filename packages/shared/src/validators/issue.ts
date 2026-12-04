@@ -1215,8 +1215,13 @@ export const doneTierDeclarationSchema = z.discriminatedUnion("tier", [
 export type DoneTierDeclaration = z.infer<typeof doneTierDeclarationSchema>;
 
 // This is a request to prove first-review admission, never a close declaration.
+// kind "noRepositoryDelivery": the server proves the worktree positively
+// (hardened local Git probe plus the published base). kind
+// "defaultBranchLanding" (SUP-25006): the server proves, from server-held
+// rows and the trusted forge alone, that the workspace's owed commit delta
+// already landed on the project default branch; the local clone is never read.
 const reviewEntryPreconditionSchema = z.object({
-  kind: z.literal("noRepositoryDelivery"),
+  kind: z.enum(["noRepositoryDelivery", "defaultBranchLanding"]),
   expectedStatusVersion: z.number().int().nonnegative(),
   expectedExecutionWorkspaceId: z.string().uuid(),
   expectedExecutionPolicy: z.record(z.string(), z.unknown()).nullable(),
