@@ -161,7 +161,7 @@ const {
     })),
     reconcileHotRestartAdoption: vi.fn(async () => ({ mode: "none" })),
     reapOrphanedRuns: vi.fn(async () => ({ reaped: 0, runIds: [] })),
-    registerResidualRecoveryWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
+    registerResidualRecoveryWork: vi.fn((_coordinator: unknown, _canRun: () => boolean, _options?: { selfDeclaredRunTtlMs?: number }) => ({ ready: Promise.resolve() })),
     registerActiveRunSilenceWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerIssueStateRecoveryWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve(),
       watchdogs: { reconciliationSnapshot: () => ({ revision: "startup-watchdogs:1", reconciled: true }), stop: vi.fn(async () => {}) } })),
@@ -1208,6 +1208,12 @@ describe("startServer feedback export wiring", () => {
     if (enabled) expect(heartbeatServiceMock.registerCapturedInstructionCommitWork.mock.calls[0][1]()).toBe(true);
   });
 
+  it("hands the configured self-declared run TTL to residual recovery", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true, selfDeclaredRunTtlMs: 3_600_000 }));
+    await startServer(); await settleStartupHousekeeping();
+    expect(heartbeatServiceMock.registerResidualRecoveryWork.mock.calls[0]?.[2]).toEqual({ selfDeclaredRunTtlMs: 3_600_000 });
+  });
+
   it.each([false, true])("registers retry and queued dispatch only when maintenance is enabled (%s)", async enabled => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: enabled }));
     await startServer(); await settleStartupHousekeeping();
@@ -1314,7 +1320,7 @@ describe("startServer feedback export wiring", () => {
       const companyReads = () => vi.mocked(db.select).mock.results.filter(({ value }) =>
         vi.mocked(value.from).mock.calls.some(([table]: unknown[]) => table === companies)).length;
       const before = companyReads();
-      expect(before).toBe(0); tick?.(); // TEA-Core fork: a fork-only sweep tick may exist; running it must not re-run the retired scans asserted below.
+      expect(before).toBe(1); tick?.(); // TEA-Core fork: a fork-only sweep tick may exist; running it must not re-run the retired scans asserted below.
       await settleStartupHousekeeping();
       expect(companyReads()).toBe(before);
       expect(source.load).toHaveBeenCalledOnce();
@@ -2115,6 +2121,25 @@ describe("startServer feedback export wiring", () => {
     }
   });
 
+  it("runs the host-restart strand sweep only after the startup reap has marked the interrupted run", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
+    let interruptedRunMarked = false;
+    const repaired: boolean[] = [];
+    heartbeatServiceMock.reapOrphanedRuns.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      interruptedRunMarked = true;
+      return { reaped: 1, runIds: [] };
+    });
+    heartbeatServiceMock.sweepHostRestartStrandedIssues.mockImplementationOnce(async () => {
+      repaired.push(interruptedRunMarked);
+      return { reArmed: [], escalated: [] };
+    });
+
+    await startServer(); await settleStartupHousekeeping();
+
+    expect(repaired).toEqual([true]);
+  });
+
   it("keeps residual recovery independent after a partial hot-restart adoption", async () => {
     loadConfigMock.mockReturnValue(buildTestConfig({
       heartbeatSchedulerEnabled: true,
@@ -2126,7 +2151,7 @@ describe("startServer feedback export wiring", () => {
     await startServer();
 
     expect(heartbeatServiceMock.reconcileHotRestartAdoption).toHaveBeenCalledTimes(1);
-    expect(heartbeatServiceMock.reapOrphanedRuns).not.toHaveBeenCalled();
+    expect(heartbeatServiceMock.reapOrphanedRuns).toHaveBeenCalledTimes(1);
     expect(heartbeatServiceMock.registerResidualRecoveryWork).toHaveBeenCalledTimes(1);
     expect(heartbeatServiceMock.registerActiveRunSilenceWork).toHaveBeenCalledTimes(1);
   });

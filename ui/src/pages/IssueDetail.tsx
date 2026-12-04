@@ -307,6 +307,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { describeError, isTransientError } from "@/api/errors";
+import { retryTransientOnly } from "@/lib/query-client";
 import {
   Sheet,
   SheetContent,
@@ -3884,7 +3885,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryKey: ["issues", "recovery-carrier-park-candidate", issueId],
     queryFn: () => issuesApi.recoveryCarrierParkCandidate(issueId!),
     enabled: !!issueId && canManageTreeControl && !!issue?.originKind?.includes("recovery") && !treeControlState?.activePauseHold,
-    retry: false,
+    retry: retryTransientOnly(0),
   });
   const parkRecoveryCarrier = useMutation({
     mutationFn: (input: ParkRecoveryCarrier) => issuesApi.parkRecoveryCarrier(issueId!, input),
@@ -8583,8 +8584,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               {!activePauseHold && carrierParkCandidate.data ? (
                 <RecoveryCarrierParkForm key={issue.id} candidate={carrierParkCandidate.data}
                   onPark={input => parkRecoveryCarrier.mutate(input)} pending={parkRecoveryCarrier.isPending}
-                  error={parkRecoveryCarrier.error?.message} />
-              ) : carrierParkCandidate.error ? <p role="alert" className="text-sm text-destructive">{carrierParkCandidate.error.message}</p> : null}
+                  error={parkRecoveryCarrier.error ? describeError(parkRecoveryCarrier.error).body : undefined} />
+              ) : carrierParkCandidate.error ? <p role="alert" className="text-sm text-destructive">{describeError(carrierParkCandidate.error).body}</p> : null}
               {resolvedDetailTab === "chat" ? (
                 <WorkspaceBaseRefRecoveryProvider issue={issue} agentMap={agentMap} onRepaired={() => { invalidateIssueDetail(); invalidateIssueCollections(); }}
                   baseRefUnavailableReason={!canManageBoardRuntime ? "You don’t have permission to repair this task’s workspace." : null}

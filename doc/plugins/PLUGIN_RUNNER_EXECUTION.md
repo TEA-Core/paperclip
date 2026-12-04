@@ -215,6 +215,13 @@ Open or unknown delivery for a known commit retains a bounded remote-only retry.
 Missing candidate identity parks until a relevant write or startup recovery.
 Explicit close-readiness and pending lifecycle recovery retain their checks.
 
+In this fork that proof does not set the delivery verdict. For every plugin
+workspace, the automatic sweep archives provider storage only when a
+`pull_request` work product on the source task records the merge
+(`status: "merged"` and a non-blank `metadata.mergedAt`). Otherwise the workspace
+stays active as `delivery is not recorded as merged`, including after a direct
+push that ancestry proves.
+
 A provider may declare `workspaceProvider.recoveryPullRequestVersion: 1`. Core
 can then include `recoveryPullRequest: { number, headSha }` in `inspect` and
 `remove`. This is a narrow recovery hint, not permission to delete. The provider

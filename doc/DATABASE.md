@@ -1324,8 +1324,8 @@ path enforces a project maximum.
 
 Archiving a project changes no charge. Deleting a project with a charge returns
 `409 project_execution_admission_pending`; the foreign key is the backstop.
-Deleting an agent refuses unsettled admissions on its runs and removes settled
-ones, with their sets, together with the runs. Company deletion removes the company's admissions before its runs and
+Purging an agent tombstones it and keeps its runs, so the purge neither refuses
+on nor removes their admissions. Company deletion removes the company's admissions before its runs and
 projects.
 
 The proposed global lock order for the admission transaction is: company row

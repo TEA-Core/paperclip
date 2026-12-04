@@ -3235,11 +3235,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   }
 
   function registerResidualRecoveryWork(coordinator: Parameters<typeof registerLiveRecoveryWork>[1],
-    canRun: () => boolean, enabled: () => Promise<boolean>) {
+    canRun: () => boolean, enabled: () => Promise<boolean>, options: { selfDeclaredRunTtlMs?: number } = {}) {
     return registerLiveRecoveryWork(db, coordinator, {
       native: scope => resumeRetryableNativeProcessSessions(scope),
       question: recoverQuestionCancellationRequests,
-      active: scope => recoverActiveExecutions(scope),
+      active: scope => recoverActiveExecutions(scope, options),
       settled: async scope => {
         if (!scope.runId || activeRunExecutions.has(scope.runId) || runningProcesses.has(scope.runId)
           || adapterExecutionControls.has(scope.runId)) {

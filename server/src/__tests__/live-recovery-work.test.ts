@@ -131,6 +131,16 @@ describe("residual recovery production matrix", () => {
   }
   async function getRun(id: string) { return (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]; }
   async function getLease(id: string) { return (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]; }
+  it("keeps an idle self-declared run alive until the configured TTL rather than the default", async () => {
+    const f = await fixture();
+    const idleSince = new Date(Date.now() - 20 * 60_000);
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,
+      status: "running", invocationSource: "self_declared", startedAt: idleSince, updatedAt: idleSince }).returning();
+    coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    await heartbeat.registerResidualRecoveryWork(coordinator, () => true, { selfDeclaredRunTtlMs: 60 * 60_000 }).ready;
+    expect((await getRun(run.id)).status).toBe("running");
+    expect(coordinator.nextWakeAt()).toBeLessThanOrEqual(idleSince.getTime() + 60 * 60_000);
+  });
   it("leaves configured idle and completed native history without a timer or SQL", async () => {
     const f = await fixture();
     const runs = await db.insert(heartbeatRuns).values(Array.from({ length: 150 }, () => ({ companyId: f.companyId,
