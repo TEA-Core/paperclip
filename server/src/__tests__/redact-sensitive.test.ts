@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   collectSensitiveStringValues,
+  redactErrorLogStrings,
   redactSensitive,
   redactSensitiveValueOccurrences,
   stripSecretBearingUrlParts,
@@ -243,4 +244,105 @@ it("redacts Grok routine URL and key in setup failure logs", () => {
   expect(JSON.stringify(redactSensitive(payload))).not.toContain("canary");
   expect(collectSensitiveStringValues(payload)).toContain(payload.webhookUrl);
   expect(collectSensitiveStringValues(payload)).toContain(payload.webhookKey);
+});
+
+describe("redactErrorLogStrings traversal bounds", () => {
+  const secret = `pcgt_ABCDEF12-ABCD-4ABC-8DEF-ABCDEF123456.${"Z".repeat(43)}`;
+
+  it("bounds a 40-level array DAG without exhausting the logging thread", () => {
+    let reads = 0;
+    let guardTripped = false;
+    let started = 0;
+    let data: unknown = null;
+    for (let level = 0; level < 40; level++) {
+      const child = data;
+      const pair: unknown[] = [];
+      for (const index of [0, 1]) {
+        Object.defineProperty(pair, index, {
+          enumerable: true,
+          get() {
+            // A broken budget would expand 2^40 paths. Abort the fixture rather
+            // than hang the test process; hitting this guard must fail the test.
+            if (++reads > 8192 || performance.now() - started >= 1000) {
+              guardTripped = true;
+              throw new Error("array DAG exceeded the test traversal guard");
+            }
+            return child;
+          },
+        });
+      }
+      data = pair;
+    }
+
+    started = performance.now();
+    const out = redactErrorLogStrings({ type: "Error", message: "tool failed", data });
+    const elapsed = performance.now() - started;
+
+    expect(guardTripped, "the logger must stop before the fixture safety guard").toBe(false);
+    expect(elapsed).toBeLessThan(1000);
+    expect(out).toMatchObject({ type: "Error", message: "tool failed", data: expect.any(Array) });
+    expect(JSON.stringify(out)).toContain("[REDACTED]");
+  });
+
+  it.each([2048, 2049])(
+    "enforces the 2048-node budget on an error with %i mixed nodes",
+    (nodeCount) => {
+      // Root object + data array + 1023 object/array pairs = 2048 nodes.
+      // Core diagnostic strings have independent budgets and consume no nodes.
+      const atLimit = {
+        type: "Error",
+        message: "tool failed",
+        data: Array.from({ length: 1023 }, () => ({ details: [] })),
+      };
+      // A string tail exposes decrement ordering without a container's separate
+      // size preflight masking a one-node overshoot.
+      const input = nodeCount === 2048 ? atLimit : { ...atLimit, after: "tail diagnostic" };
+
+      expect(redactErrorLogStrings(input)).toEqual(
+        nodeCount === 2048 ? atLimit : { ...atLimit, after: "[REDACTED]" },
+      );
+    },
+  );
+
+  it("replaces the subtree immediately beyond the 50-level depth bound", () => {
+    let data: unknown = secret;
+    for (let level = 0; level < 60; level++) data = { nested: data };
+    const out = redactErrorLogStrings({ type: "Error", message: "tool failed", data });
+
+    expect(out).toHaveProperty("type", "Error");
+    // The error is depth zero, so its data field starts at depth one.
+    expect(out).toHaveProperty(`data${".nested".repeat(50)}`, "[REDACTED]");
+  });
+
+  it("replaces a custom object whose keys exceed the character budget", () => {
+    const out = redactErrorLogStrings({
+      type: "Error",
+      message: "tool failed",
+      data: { ["k".repeat(64 * 1024 + 1)]: "diagnostic" },
+      after: "still readable",
+    });
+
+    expect(out).toEqual({
+      type: "Error",
+      message: "tool failed",
+      data: "[REDACTED]",
+      after: "still readable",
+    });
+  });
+
+  it("keeps shared sibling details instead of marking them circular", () => {
+    const shared = { note: secret };
+    const out = redactErrorLogStrings({
+      message: "tool failed",
+      data: { first: shared, second: shared },
+    });
+
+    expect(out).toEqual({
+      message: "tool failed",
+      data: {
+        first: { note: "[REDACTED:secret]" },
+        second: { note: "[REDACTED:secret]" },
+      },
+    });
+  });
 });

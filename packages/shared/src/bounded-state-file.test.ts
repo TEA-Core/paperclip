@@ -5,7 +5,7 @@ import { once } from "node:events";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BoundedStateFileError,
   isSameFileIdentity,
@@ -21,8 +21,12 @@ const moduleUrl = new URL("./bounded-state-file.ts", import.meta.url).href;
 const temporaryRoots: string[] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const root of temporaryRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
+
+/** Permission refusals cannot be observed as root, which bypasses them. */
+const runsAsRoot = typeof process.geteuid === "function" && process.geteuid() === 0;
 
 function makeRoot(): string {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-bounded-state-")));
@@ -133,7 +137,10 @@ try {
     const server = net.createServer().listen(socketPath);
     await once(server, "listening");
     try {
-      for (const candidate of [directory, symlink, dangling, socketPath, "/dev/null"]) {
+      for (const candidate of [symlink, dangling]) {
+        expect(refusalCode(() => readBoundedStateFile(candidate, { trustedRoot: path.dirname(candidate) }))).toBe("symlink");
+      }
+      for (const candidate of [directory, socketPath, "/dev/null"]) {
         const started = performance.now();
         expect(refusalCode(() => readBoundedStateFile(candidate, { trustedRoot: path.dirname(candidate) }))).toBe("not_regular");
         expect(performance.now() - started).toBeLessThan(STARTUP_BUDGET_MS);
@@ -193,7 +200,7 @@ try {
       fs.writeFileSync(other, "{}");
       fs.rmSync(filePath);
       fs.symlinkSync(other, filePath);
-    })).toBe("changed");
+    })).toBe("symlink");
     expect(swapThenRead(() => {
       fs.rmSync(filePath);
       fs.mkdirSync(filePath);
@@ -274,7 +281,9 @@ try {
   });
 
   // Descriptor paths (/proc/self/fd) keep the walk inside the checked
-  // directory; other platforms only get the check before the open.
+  // directory; other platforms only get the check before the open. The swap
+  // runs after the entry checks, a window the pre-walk reader also had: it
+  // reopened the state directory by path there and followed the swapped link.
   it.runIf(process.platform === "linux")("does not follow a state directory swapped for a link after its check", () => {
     const { worktree, otherState, otherContents } = worktreeBesideOtherInstance();
     const stateDirectory = path.join(worktree, ".paperclip");
@@ -286,7 +295,7 @@ try {
     const bytes = readBoundedStateFile(manifestPath, {
       trustedRoot: worktree,
       hooks: {
-        afterDirectoryCheck: () => {
+        afterPathCheck: () => {
           fs.renameSync(stateDirectory, `${stateDirectory}-moved`);
           fs.symlinkSync(otherState, stateDirectory);
         },
@@ -294,6 +303,66 @@ try {
     });
     expect(bytes?.toString("utf8")).not.toBe(otherContents);
     expect(bytes?.toString("utf8")).toBe(ownContents);
+  });
+
+  it("refuses a state directory swapped for a link to itself between its check and its open", () => {
+    const { worktree } = worktreeBesideOtherInstance();
+    const stateDirectory = path.join(worktree, ".paperclip");
+    fs.mkdirSync(stateDirectory);
+    const manifestPath = path.join(stateDirectory, "seed-manifest.json");
+    fs.writeFileSync(manifestPath, "{}");
+
+    // The link names the same directory, so only the no-follow open refuses it.
+    expect(refusalCode(() => readBoundedStateFile(manifestPath, {
+      trustedRoot: worktree,
+      hooks: {
+        beforeDirectoryOpen: () => {
+          fs.renameSync(stateDirectory, `${stateDirectory}-moved`);
+          fs.symlinkSync(`${stateDirectory}-moved`, stateDirectory);
+        },
+      },
+    }))).toBe("parent_symlink");
+  });
+
+  it("refuses a state directory swapped for another real directory between its check and its open", () => {
+    const { worktree, otherState } = worktreeBesideOtherInstance();
+    const stateDirectory = path.join(worktree, ".paperclip");
+    fs.mkdirSync(stateDirectory);
+    const manifestPath = path.join(stateDirectory, "seed-manifest.json");
+    fs.writeFileSync(manifestPath, "{}");
+
+    // No link is involved, so only the identity check refuses it.
+    expect(refusalCode(() => readBoundedStateFile(manifestPath, {
+      trustedRoot: worktree,
+      hooks: {
+        beforeDirectoryOpen: () => {
+          fs.renameSync(stateDirectory, `${stateDirectory}-moved`);
+          fs.renameSync(otherState, stateDirectory);
+        },
+      },
+    }))).toBe("changed");
+  });
+
+  it.skipIf(runsAsRoot)("refuses a search-only state directory with a permission error that names the recovery", () => {
+    const root = makeRoot();
+    const stateDirectory = path.join(root, ".paperclip");
+    fs.mkdirSync(stateDirectory);
+    const manifestPath = path.join(stateDirectory, "seed-manifest.json");
+    fs.writeFileSync(manifestPath, "{}");
+    fs.chmodSync(stateDirectory, 0o100);
+
+    try {
+      readBoundedStateFile(manifestPath, { trustedRoot: root });
+      throw new Error("expected a permission refusal");
+    } catch (error) {
+      expect(error).toBeInstanceOf(BoundedStateFileError);
+      expect((error as BoundedStateFileError).code).toBe("permission_denied");
+      expect((error as Error).message).toContain(manifestPath);
+      expect((error as Error).message).toContain("chmod u+rx");
+      expect((error as Error).message).not.toContain("/proc/self/fd");
+    } finally {
+      fs.chmodSync(stateDirectory, 0o700);
+    }
   });
 
   it("compares file identities exactly beyond 2^53", () => {
@@ -334,9 +403,122 @@ describe("writeStateFileAtomic", () => {
     fs.mkdirSync(directoryTarget);
     fs.writeFileSync(path.join(directoryTarget, "keep"), "");
 
-    expect(() => writeStateFileAtomic(directoryTarget, "{}", { trustedRoot: root })).toThrow();
+    expect(refusalCode(() => writeStateFileAtomic(directoryTarget, "{}", { trustedRoot: root }))).toBe("io_error");
     expect(fs.readdirSync(root)).toEqual(["seed-manifest.json"]);
     expect(fs.readdirSync(directoryTarget)).toEqual(["keep"]);
+  });
+
+  it("replaces a target that is a symlink, a dangling symlink or a hard link without writing through it", () => {
+    const root = makeRoot();
+    const state = path.join(root, "state");
+    fs.mkdirSync(state);
+    const victim = path.join(root, "victim");
+    const victimContents = randomBytes(16).toString("hex");
+    fs.writeFileSync(victim, victimContents);
+    const dangling = path.join(root, "dangling");
+    const target = path.join(state, "seed-skip-no-source");
+
+    for (const plant of [
+      () => fs.symlinkSync(victim, target),
+      () => fs.symlinkSync(dangling, target),
+      () => fs.linkSync(victim, target),
+    ]) {
+      plant();
+      const contents = randomBytes(16).toString("hex");
+      writeStateFileAtomic(target, contents, { trustedRoot: state });
+
+      const stat = fs.lstatSync(target);
+      expect(stat.isFile()).toBe(true);
+      expect(stat.nlink).toBe(1);
+      expect(fs.readFileSync(target, "utf8")).toBe(contents);
+      expect(fs.readFileSync(victim, "utf8")).toBe(victimContents);
+      expect(fs.existsSync(dangling)).toBe(false);
+      expect(fs.readdirSync(state)).toEqual(["seed-skip-no-source"]);
+      fs.unlinkSync(target);
+    }
+  });
+
+  it("reports a directory at its temporary name, keeps it, and releases every descriptor", () => {
+    const root = makeRoot();
+    const filePath = path.join(root, "seed-manifest.json");
+    vi.spyOn(Date, "now").mockReturnValue(36 ** 3);
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const temporaryName = `.seed-manifest.json.${process.pid}.${(36 ** 3).toString(36)}.${(0.5).toString(36).slice(2)}.tmp`;
+    fs.mkdirSync(path.join(root, temporaryName));
+
+    const openDescriptors = () => (process.platform === "linux" ? fs.readdirSync("/proc/self/fd").length : 0);
+    const descriptorsBefore = openDescriptors();
+    try {
+      writeStateFileAtomic(filePath, "{}", { trustedRoot: root });
+      throw new Error("expected the write to be refused");
+    } catch (error) {
+      expect(error).toBeInstanceOf(BoundedStateFileError);
+      expect((error as BoundedStateFileError).code).toBe("io_error");
+      expect((error as Error).message).toContain(filePath);
+      expect((error as Error).message).toContain("EEXIST");
+      expect((error as Error).message).not.toContain("/proc/self/fd");
+    }
+    expect(openDescriptors()).toBe(descriptorsBefore);
+    expect(fs.lstatSync(path.join(root, temporaryName)).isDirectory()).toBe(true);
+    expect(fs.readdirSync(root)).toEqual([temporaryName]);
+  });
+
+  it.skipIf(runsAsRoot)("reports a write failure with the state file path and a permission recovery, never a descriptor path", () => {
+    const root = makeRoot();
+    const stateDirectory = path.join(root, ".paperclip");
+    fs.mkdirSync(stateDirectory);
+    fs.chmodSync(stateDirectory, 0o500);
+    const filePath = path.join(stateDirectory, "seed-manifest.json");
+
+    try {
+      writeStateFileAtomic(filePath, "{}", { trustedRoot: root });
+      throw new Error("expected the write to be refused");
+    } catch (error) {
+      expect(error).toBeInstanceOf(BoundedStateFileError);
+      expect((error as BoundedStateFileError).code).toBe("permission_denied");
+      expect((error as Error).message).toContain(filePath);
+      expect((error as Error).message).toContain("write and search permission");
+      expect((error as Error).message).toContain("chmod u+rwx");
+      expect((error as Error).message).not.toContain("/proc/self/fd");
+    }
+
+    // The advised permission lets the same write through.
+    fs.chmodSync(stateDirectory, fs.statSync(stateDirectory).mode | 0o700);
+    writeStateFileAtomic(filePath, "{}", { trustedRoot: root });
+    expect(readBoundedStateFile(filePath, { trustedRoot: root })?.toString("utf8")).toBe("{}");
+  });
+
+  // The rename names both entries through the walked directory descriptor, so
+  // a state directory swapped for a link after the walk does not redirect the
+  // temporary file or the target into another instance.
+  it.runIf(process.platform === "linux")("renames inside the walked directory when it is swapped for a link before the rename", () => {
+    const { worktree, otherState, otherContents } = worktreeBesideOtherInstance();
+    const stateDirectory = path.join(worktree, ".paperclip");
+    fs.mkdirSync(stateDirectory);
+    const filePath = path.join(stateDirectory, "seed-manifest.json");
+    const ownContents = randomBytes(16).toString("hex");
+    const plantedContents = randomBytes(16).toString("hex");
+    let temporaryName = "";
+
+    writeStateFileAtomic(filePath, ownContents, {
+      trustedRoot: worktree,
+      hooks: {
+        beforeRename: () => {
+          [temporaryName] = fs.readdirSync(stateDirectory).filter((name) => name.endsWith(".tmp"));
+          fs.renameSync(stateDirectory, `${stateDirectory}-moved`);
+          fs.symlinkSync(otherState, stateDirectory);
+          // A same-named temporary file in the other instance, which a rename
+          // by path would move into this worktree or over the other manifest.
+          fs.writeFileSync(path.join(otherState, temporaryName), plantedContents);
+        },
+      },
+    });
+
+    expect(temporaryName).not.toBe("");
+    expect(fs.readdirSync(`${stateDirectory}-moved`)).toEqual(["seed-manifest.json"]);
+    expect(fs.readFileSync(path.join(`${stateDirectory}-moved`, "seed-manifest.json"), "utf8")).toBe(ownContents);
+    expect(fs.readFileSync(path.join(otherState, "seed-manifest.json"), "utf8")).toBe(otherContents);
+    expect(fs.readFileSync(path.join(otherState, temporaryName), "utf8")).toBe(plantedContents);
   });
 
   it("refuses relative paths and a missing private directory", () => {
@@ -383,5 +565,25 @@ describe("resolveWorktreeStateRoot", () => {
     expect(resolveWorktreeStateRoot("/pool/tree/.paperclip/uid-1001/seed-manifest.json")).toBe("/pool/tree");
     expect(resolveWorktreeStateRoot("/home/user/.paperclip/instances/default/seed-manifest.json"))
       .toBe("/home/user/.paperclip/instances/default");
+  });
+
+  it("refuses a root behind a link inside an enclosing .paperclip directory", () => {
+    const { root, worktree } = worktreeBesideOtherInstance();
+    const worktrees = path.join(root, "repo", ".paperclip", "worktrees");
+    fs.mkdirSync(path.join(worktrees, "real", ".paperclip"), { recursive: true });
+    // The default nested layout with real directories keeps its own root.
+    expect(resolveWorktreeStateRoot(path.join(worktrees, "real", ".paperclip", "seed-manifest.json")))
+      .toBe(path.join(worktrees, "real"));
+    expect(resolveWorktreeStateRoot(path.join(worktrees, "real", ".paperclip", "uid-1001", "seed-manifest.json")))
+      .toBe(path.join(worktrees, "real"));
+
+    fs.mkdirSync(path.join(worktree, ".paperclip"));
+    fs.symlinkSync(worktree, path.join(worktrees, "linked"));
+    expect(refusalCode(() => resolveWorktreeStateRoot(path.join(worktrees, "linked", ".paperclip", "seed-manifest.json"))))
+      .toBe("parent_symlink");
+    expect(refusalCode(() => resolveWorktreeStateRoot(path.join(worktrees, "linked", ".paperclip", "uid-1001", "seed-manifest.json"))))
+      .toBe("parent_symlink");
+    expect(() => resolveWorktreeStateRoot(path.join(worktrees, "linked", ".paperclip", "seed-manifest.json")))
+      .toThrow(`${path.join(worktrees, "linked")} is a symbolic link`);
   });
 });
