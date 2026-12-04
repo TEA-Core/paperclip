@@ -187,7 +187,7 @@ describe("external-objects helpers", () => {
   });
 
   it("returns a liveness warning icon only for problem liveness states", () => {
-    expect(externalObjectIconForLiveness("rate_limited")?.displayName ?? "").toMatch(/AlertCircle|CircleAlert|Alert/);
+    expect(externalObjectIconForLiveness("rate_limited")?.displayName ?? "").toMatch(/AlertCircle|CircleAlert|CircleExclamationPoint|Alert/);
     expect(externalObjectIconForLiveness("unreachable")?.displayName ?? "").toMatch(/CloudOff|Cloud/);
     expect(externalObjectIconForLiveness("auth_required")?.displayName ?? "").toMatch(/KeyRound|Key/);
     expect(externalObjectIconForLiveness("fresh")).toBeNull();

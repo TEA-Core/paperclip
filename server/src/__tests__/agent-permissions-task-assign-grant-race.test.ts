@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -84,7 +84,7 @@ describeEmbeddedPostgres("PATCH /agents/:id/permissions false request against a 
     await tempDb?.cleanup();
   });
 
-  it("deletes a tasks:assign grant that another writer commits after the request read none", async () => {
+  it("keeps a concurrent tasks:assign grant writer out of the request's read-to-write window", async () => {
     const nonce = randomUUID().slice(0, 8);
     const [company] = await db
       .insert(companies)
@@ -105,18 +105,30 @@ describeEmbeddedPostgres("PATCH /agents/:id/permissions false request against a 
       })
       .returning();
 
+    // Upstream's connector-runtime triggers (migration 0389) lock the company's
+    // agent rows on every membership or grant write, so a competing grant
+    // writer now waits for this request's agent row lock: it cannot commit
+    // between the request's read and its write, only after the request.
     let competingWriteCommitted = false;
+    let committedInsideWindow: boolean | null = null;
+    let competingWrite: Promise<void> | null = null;
     barrier.beforeUpdatePermissions = async () => {
-      // A grant writer that does not take the agent row lock commits here.
-      await accessService(db).setPrincipalPermission(
+      competingWrite = accessService(db).setPrincipalPermission(
         company!.id,
         "agent",
         agent!.id,
         "tasks:assign",
         true,
         "competing-writer",
-      );
-      competingWriteCommitted = true;
+      ).then(() => { competingWriteCommitted = true; });
+      // Await the writer's real outcome: it either commits (the regression) or
+      // waits on this request's lock, which pg_locks reports as ungranted.
+      for (;;) {
+        if (competingWriteCommitted) break;
+        const waiting = await db.execute(sql`select 1 from pg_locks where not granted limit 1`);
+        if (waiting.length > 0) break;
+      }
+      committedInsideWindow = competingWriteCommitted;
     };
 
     const res = await request(createApp(db))
@@ -124,6 +136,9 @@ describeEmbeddedPostgres("PATCH /agents/:id/permissions false request against a 
       .send({ canCreateAgents: false, canCreateSkills: false, canAssignTasks: false });
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(competingWrite).not.toBeNull();
+    await competingWrite;
+    expect(committedInsideWindow).toBe(false);
     expect(competingWriteCommitted).toBe(true);
     const grants = await db
       .select()
@@ -134,6 +149,7 @@ describeEmbeddedPostgres("PATCH /agents/:id/permissions false request against a 
         eq(principalPermissionGrants.principalId, agent!.id),
         eq(principalPermissionGrants.permissionKey, "tasks:assign"),
       ));
-    expect(grants).toEqual([]);
+    // The writer serialized after the request, so its later grant stands.
+    expect(grants).toHaveLength(1);
   });
 });

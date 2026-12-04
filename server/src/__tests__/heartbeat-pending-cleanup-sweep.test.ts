@@ -1175,7 +1175,9 @@ describeEmbeddedPostgres("heartbeat sweepPendingCleanupLeases", () => {
 
     // Make the sweep itself throw. The lease query rejects with an error that
     // carries a credential-shaped sentinel in both the name and the message. The
-    // reaper's own queries pass through, so only the sweep fails.
+    // reaper's own queries pass through, so only the sweep fails. The sweep reads
+    // whole lease rows (`select()`); the fork reaper's SUP-15842 active-lease
+    // lookup projects `heartbeatRunId` and must pass through as well.
     const sentinel = "Bearer sk-SENTINEL-d4e5f6";
     const realSelect = db.select.bind(db);
     const selectSpy = vi
@@ -1184,7 +1186,7 @@ describeEmbeddedPostgres("heartbeat sweepPendingCleanupLeases", () => {
         const builder = realSelect(...args);
         const realFrom = builder.from.bind(builder);
         (builder as { from: unknown }).from = (table: unknown) => {
-          if (table === environmentLeases) {
+          if (table === environmentLeases && (args as unknown[]).length === 0) {
             const failure = new Error(`sweep query failed: ${sentinel}`);
             failure.name = `SweepQueryError ${sentinel}`;
             (failure as { code?: string }).code = `ESWEEP ${sentinel}`;

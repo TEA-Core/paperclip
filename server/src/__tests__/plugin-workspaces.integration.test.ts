@@ -8,6 +8,7 @@ import {
   executionWorkspaces,
   heartbeatRuns,
   issues,
+  issueWorkProducts,
   plugins,
   pluginCompanySettings,
 } from "@paperclipai/db";
@@ -43,6 +44,19 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     const fixture = (companyId?: string) =>
       createPluginWorkspaceFixture(db, companyId);
+    // Fork SUP-14644 / SUP-20761: the reaper archives provider storage only on a
+    // recorded merged PR (status "merged" + mergedAt); provider ancestry is not a
+    // delivery verdict.
+    const recordMergedPullRequest = (f: { companyId: string; issueId: string }) =>
+      db.insert(issueWorkProducts).values({
+        companyId: f.companyId,
+        issueId: f.issueId,
+        type: "pull_request",
+        provider: "github",
+        title: "Delivery",
+        status: "merged",
+        metadata: { mergedAt: new Date().toISOString(), headSha: "a".repeat(40) },
+      });
     it("uses bounded finalization only for opted-in providers, preserving maintenance inspection", async () => {
       const f = await fixture();
       const workspace = (await preparePluginWorkspace(db, f.workers, f.input))!;
@@ -233,6 +247,7 @@ const support = await getEmbeddedPostgresTestSupport();
         .update(heartbeatRuns)
         .set({ status: "succeeded" })
         .where(eq(heartbeatRuns.id, f.runId));
+      await recordMergedPullRequest(f);
       const call = f.workers.call.bind(f.workers);
       let inspections = 0;
       const workers = {
@@ -506,7 +521,7 @@ const support = await getEmbeddedPostgresTestSupport();
         binding: { workspaceRef: restored.providerRef },
       });
     });
-    it("uses provider inspection for remote workspace display and shares repeated reads", async () => {
+    it("reads remote workspace display from persisted state without host or provider inspection", async () => {
       const f = await fixture();
       const workspace = await preparePluginWorkspace(db, f.workers, f.input);
       await db
@@ -519,15 +534,18 @@ const support = await getEmbeddedPostgresTestSupport();
           throw new Error("Host inspection must not run for provider storage");
         },
       });
+      // Fork: reads expose persisted state (`hydrateWorkspace`); only the
+      // close-readiness endpoint inspects. SUP-14644: without a recorded PR the
+      // verdict is "unknown"; provider ancestry is not a delivery verdict.
       expect(await svc.getById(workspace!.id)).toMatchObject({
-        deliveryState: "merged_by_ancestry",
+        deliveryState: "unknown",
       });
       expect(await svc.getById(workspace!.id)).toMatchObject({
-        deliveryState: "merged_by_ancestry",
+        deliveryState: "unknown",
       });
       expect(
         f.calls.filter((call) => call.operation.kind === "inspect"),
-      ).toHaveLength(1);
+      ).toHaveLength(0);
     });
     it("replays a durable removal after a lost result without inspecting the missing checkout", async () => {
       const f = await fixture();
@@ -755,6 +773,7 @@ const support = await getEmbeddedPostgresTestSupport();
         return result;
       };
       const workspace = await preparePluginWorkspace(db, f.workers, f.input);
+      await recordMergedPullRequest(f);
       await db
         .update(heartbeatRuns)
         .set({ status: "succeeded" })

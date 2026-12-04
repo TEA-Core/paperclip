@@ -1,3 +1,4 @@
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 import { execFileSync } from "node:child_process";
 import { parsePaperclipQuestionResponse } from "@paperclipai/paperclip-runner";
 import { buildMuseSetupInstruction, museReceiverAssets } from "../services/muse-setup.js";
@@ -159,7 +160,7 @@ describe("Muse approval-aware setup",()=>{
 });
 
 describe("finite immutable Muse asset routing", () => {
-  function app() { const value = express(); value.use(museTransportRoutes({} as Db, "https://paperclip.invalid")); return value; }
+  function app() { const value = express(); value.use(museTransportRoutes(makeRouteDbStub() as unknown as Db, "https://paperclip.invalid")); return value; }
   it("serves all nine pinned versions and only their four exact GET paths", async () => {
     const value = app();
     for (const version of [1, 2, 3, 4, 5, 6, 7, 8, 9] as const) {

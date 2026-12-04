@@ -193,7 +193,7 @@ async function loadAppModules() {
   const errorHandlerModule = await vi.importActual<typeof import("../middleware/index.js")>(
     "../middleware/index.js",
   );
-  return [{ agentRoutes: agentRoutesModule.agentRoutes }, { errorHandler: errorHandlerModule.errorHandler }];
+  return [{ agentRoutes: agentRoutesModule.agentRoutes }, { errorHandler: errorHandlerModule.errorHandler }] as const;
 }
 
 async function createApp(actor: Record<string, unknown> = {}) {

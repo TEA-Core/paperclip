@@ -35,9 +35,9 @@ describe("handoff_case input", () => {
     expect(handoffCaseSchema.safeParse({ ...missing, bindIssueId: randomUUID(), expectedIssueStatusVersion: 0 }).success).toBe(false);
     expect(handoffCaseSchema.safeParse({ ...kickoff, bindIssueId: randomUUID(), expectedIssueStatusVersion: 0 }).success).toBe(true);
   });
-  it("accepts initial ordinary task documents and normalizes their keys and escaped line breaks", () => {
+  it("accepts initial ordinary task documents, normalizing keys and preserving body bytes (fork: document bodies are opaque)", () => {
     expect(handoffCaseSchema.parse({ ...kickoff, initialDocuments: [{ key: " Plan ", title: " Brief ", body: "one\\ntwo" }] }))
-      .toMatchObject({ initialDocuments: [{ key: "plan", title: "Brief", body: "one\ntwo" }] });
+      .toMatchObject({ initialDocuments: [{ key: "plan", title: "Brief", body: "one\\ntwo" }] });
   });
   it.each([
     [{ key: "Plan", title: "Plan", body: "a" }, { key: " plan ", title: "Other", body: "b" }],

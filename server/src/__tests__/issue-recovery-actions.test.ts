@@ -3140,6 +3140,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       latestRun: firstLatestRun,
       comment: "Automatic continuation recovery failed.",
     });
+    // The coder is restored to the card before the same cause strands it again: upstream's escalation
+    // precondition refuses a stale snapshot, and a current row must show the coder as the stranded owner.
+    await db.update(issues).set({ status: "in_progress", assigneeAgentId: coderId }).where(eq(issues.id, sourceIssue.id));
     await recovery.escalateStrandedAssignedIssue({
       issue: await currentIssueRow(sourceIssue.id),
       previousStatus: "in_progress",
@@ -6607,6 +6610,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       resolutionNote: "Recovery owner restored the review participant.",
     });
     expect(restored?.id).toBe(first!.id);
+    // Restoring the participant returns the card to its review stage and the participant's seat.
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: coderId }).where(eq(issues.id, sourceIssue.id));
     const [predecessor] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, first!.id));
     return { ...fixture, svc, recovery, escalate, predecessorUpdatedAt: predecessor!.updatedAt };
   }

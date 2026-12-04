@@ -142,7 +142,8 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     await heartbeat.drainActiveRunExecutions();
     expect(call).toHaveBeenCalledWith(pluginId, "environmentDestroyLease", expect.objectContaining({ providerLeaseId: "heartbeat-task-attempt" }));
     expect(call.mock.calls.every(([, method]) => ["workspaceOperation", "environmentAcquireLease", "environmentDestroyLease"].includes(method))).toBe(true);
-    expect(call.mock.calls.filter(([, method]) => method === "workspaceOperation")).toHaveLength(1);
+    // The fork also normalises the branch after a failed run (SUP-11207), which issues a best-effort finalize/inspect operation; only prepare must be single.
+    expect(call.mock.calls.filter(([, method, params]) => method === "workspaceOperation" && params?.operation?.kind === "prepare")).toHaveLength(1);
     expect(adapterExecute).not.toHaveBeenCalled();
     await expect(stat(pluginOnlyCwd)).rejects.toMatchObject({ code: "ENOENT" });
   }, 20_000);

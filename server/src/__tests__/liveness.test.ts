@@ -104,6 +104,7 @@ describe("database-free process liveness", () => {
     expect(route).toBeGreaterThan(source.indexOf("privateHostnameGuard({"));
     expect(route).toBeGreaterThan(source.indexOf("app.use(cloudRuntimeIdentityMiddleware(db))"));
     expect(route).toBeLessThan(source.indexOf("app.use(cloudWarmStandbyMiddleware("));
-    expect(route).toBeLessThan(source.indexOf("actorMiddleware(db,"));
+    // The fork mounts the actor middleware through releaseScopedActor (release-scoped authentication budget).
+    expect(route).toBeLessThan(source.indexOf("releaseScopedActor(db,"));
   });
 });

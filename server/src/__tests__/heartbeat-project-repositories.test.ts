@@ -746,6 +746,8 @@ suite("task project repository provisioning", () => {
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "seed");
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
     await db.insert(companies).values({ id: companyId, name: "Disk headroom", issuePrefix: `D${companyId.slice(0, 6)}`, defaultResponsibleUserId: "responsible-user" });
+    // Upstream task-workspace source access requires the responsible user to be a company member.
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "owner" });
     await db.insert(projects).values({
       id: projectId, companyId, name: "Isolated", status: "in_progress",
       executionWorkspacePolicy: { enabled: true, defaultMode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", baseRef: "HEAD" } },

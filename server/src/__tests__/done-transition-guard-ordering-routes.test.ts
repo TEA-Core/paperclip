@@ -81,12 +81,19 @@ vi.mock("../services/github-fetch.js", () => ({
 
 vi.mock("../services/issues.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/issues.js")>();
+  // Dynamic: vi.mock factories are hoisted above this file's static imports.
+  const { isTransactionHandle } = await import("../services/db-handle.js");
   return {
     ...actual,
     issueService: (db: Db) => {
       const real = actual.issueService(db);
-      realAddCommentRef.current = real.addComment;
-      mockAddComment.mockImplementation(real.addComment);
+      // Only a pool-scoped service may back the shared seam: a transaction-
+      // scoped one (e.g. the review-escalation decision) outlives its
+      // transaction once installed, and its addComment would then reuse it.
+      if (!isTransactionHandle(db)) {
+        realAddCommentRef.current = real.addComment;
+        mockAddComment.mockImplementation(real.addComment);
+      }
       return {
         ...real,
         addComment: mockAddComment,
@@ -2156,6 +2163,8 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         agentId: link === "agentId" ? agentId : null, runId: link === "runId" ? runId : null,
       }).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.delivery_requirement_reclassified")));
       await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, issueId));
+      // Upstream purges only an agent whose termination completed.
+      await db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.id, agentId));
       const deleted = await request(app).delete(`/api/agents/${agentId}`);
       expect(deleted.status, JSON.stringify(deleted.body)).toBe(200);
       const closed = await patch(issueId, { status: "done" });
@@ -2206,8 +2215,8 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.executionWorkspaceId).toBeNull();
         }
         if (cleanup === "project") {
-          // A linked issue's project FK restricts deletion. Exercise the lawful
-          // cascade when only its execution-workspace link still names the project.
+          // A linked issue's project FK restricts deletion, and upstream (0369)
+          // also refuses while an execution workspace still names the project.
           await db.update(issues).set({ projectId: null }).where(eq(issues.id, issueId));
           response = await request(app).delete(`/api/projects/${projectId}`);
         }
@@ -2235,6 +2244,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
           response = await request(app).delete(`/api/issues/${issueId}/documents/cleanup-note`);
         }
         if (cleanup === "retention") await prunePluginLogs(db, 0);
+        else if (cleanup === "project") expect(response?.status, JSON.stringify(response?.body)).toBe(409);
         else if (cleanup !== "workspace detach") expect(response?.status, JSON.stringify(response?.body)).toBe(200);
         if (cleanup === "description" || cleanup === "comment" || cleanup === "document") {
           await vi.waitFor(async () => expect(await mentions(cleanup)).toEqual([]));
@@ -2250,7 +2260,11 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       const { companyId, issueId } = await seedIssue("GONE");
       board();
       await flip(issueId);
-      if (scope === "company") expect((await companyService(db).remove(companyId))?.id).toBe(companyId);
+      if (scope === "company") {
+        // Upstream deletes a company only after its agents' termination completed.
+        await db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.companyId, companyId));
+        expect((await companyService(db).remove(companyId))?.id).toBe(companyId);
+      }
       else {
         const removed = await request(app).delete(`/api/issues/${issueId}`);
         expect(removed.status, JSON.stringify(removed.body)).toBe(200);

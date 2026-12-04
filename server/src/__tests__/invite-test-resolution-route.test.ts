@@ -45,11 +45,10 @@ function createInvite(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function loadAppModules() {
-  return Promise.all([
-    import("../routes/access.js"),
-    import("../middleware/index.js"),
-  ]);
+async function loadAppModules() {
+  const access = await import("../routes/access.js");
+  const middleware = await import("../middleware/index.js");
+  return [access, middleware] as const;
 }
 
 async function createApp(

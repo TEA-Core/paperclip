@@ -69,7 +69,7 @@ export function useEmbeddedPostgres(
 
 export type BoardActor = {
   type: "board";
-  source: string;
+  source: NonNullable<Express.Request["actor"]["source"]>;
   userId: string;
   companyIds: string[];
   memberships: { companyId: string; membershipRole: string; status: string }[];

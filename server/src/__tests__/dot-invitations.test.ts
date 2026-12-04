@@ -1,7 +1,7 @@
-import { logActivity } from "../services/activity-log.js";
+import { logActivityInTransaction } from "../services/activity-log.js";
 vi.mock("../services/activity-log.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../services/activity-log.js")>();
-  return { ...actual, logActivity: vi.fn(actual.logActivity) };
+  return { ...actual, logActivityInTransaction: vi.fn(actual.logActivityInTransaction) };
 });
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -56,12 +56,12 @@ it("atomically resumes one pending invite across retries and never persists a pa
 it("reuses a committed hire when invitation completion must retry", async () => {
   const f = await fixture(true);
   const actual = await vi.importActual<typeof import("../services/activity-log.js")>("../services/activity-log.js");
-  vi.mocked(logActivity).mockImplementation(async (...args) => {
+  vi.mocked(logActivityInTransaction).mockImplementation(async (...args) => {
     if (args[1].action === "agent.hire_created") {
-      vi.mocked(logActivity).mockImplementation(actual.logActivity);
+      vi.mocked(logActivityInTransaction).mockImplementation(actual.logActivityInTransaction);
       throw new Error("Invitation audit unavailable");
     }
-    return actual.logActivity(...args);
+    return actual.logActivityInTransaction(...args);
   });
   const service = dotInvitationService(db);
   await expect(service.create(f.companyId, f.userId)).rejects.toThrow("Invitation audit unavailable");

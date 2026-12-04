@@ -12,7 +12,9 @@ import {
   agentTaskSessions,
   agentWakeupRequests,
   agents,
+  authUsers,
   companies,
+  companyMemberships,
   companySkills,
   costEvents,
   createDb,
@@ -193,13 +195,15 @@ async function resetDatabase(db: Db) {
       await db.delete(issueComments);
       await db.delete(issueRecoveryActions);
       await db.delete(issues);
+      // Upstream made execution_workspaces -> projects RESTRICT, so workspaces go first.
+      await db.delete(executionWorkspaces);
       await db.delete(projectWorkspaces);
       await db.delete(projects);
       await db.delete(agentRuntimeState);
       await db.delete(agents);
-      await db.delete(executionWorkspaces);
       await db.delete(environments);
       await db.delete(companySkills);
+      await db.delete(companyMemberships);
       await db.delete(companies);
       return;
     } catch (error) {
@@ -242,6 +246,14 @@ async function seedSharedWorkspaceTargets(db: Db, repoRoot: string) {
     defaultResponsibleUserId: "responsible-user",
     createdAt: new Date(),
     updatedAt: new Date(),
+  });
+  // Upstream task-workspace source access requires the responsible user to be a company member.
+  await db.insert(authUsers).values({
+    id: "responsible-user", name: "Responsible user", email: "workspace-occupancy@example.test",
+    createdAt: new Date(), updatedAt: new Date(),
+  }).onConflictDoNothing();
+  await db.insert(companyMemberships).values({
+    companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member",
   });
   await db.insert(projects).values({
     id: projectId,

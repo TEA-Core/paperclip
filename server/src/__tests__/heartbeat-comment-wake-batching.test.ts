@@ -2547,6 +2547,7 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
         requireBoardApprovalForNewAgents: false,
         defaultResponsibleUserId: "responsible-user",
       });
+      await grantFixtureWorkspaceAccess(companyId, ["responsible-user", "local-cli-user"]);
 
       await db.insert(agents).values({
         id: agentId,

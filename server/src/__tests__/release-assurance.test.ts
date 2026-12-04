@@ -108,6 +108,7 @@ describeEmbeddedPostgres("release-assurance control plane (shadow mode)", () => 
     appTokenCache.clear();
     await resetLedger();
     await db.delete(issues);
+    await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
     await db.delete(activityLog);

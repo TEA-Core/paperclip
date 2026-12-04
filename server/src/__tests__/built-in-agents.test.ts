@@ -10,9 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
-  heartbeatRuns,
   agentWakeupRequests,
-  routineRuns,
   agentConfigRevisions,
   agents,
   approvals,
@@ -1638,8 +1636,7 @@ describeEmbeddedPostgres("built-in agents", () => {
 
   it("blocks closing a routine issue while a request_confirmation gate is pending", async () => {
     const companyId = await seedCompany();
-    const agentsSvc = agentService(db);
-    await agentsSvc.create(companyId, {
+    await createAgentLifecycle(db).requestHire(companyId, {
       name: "CEO",
       role: "ceo",
       status: "idle",

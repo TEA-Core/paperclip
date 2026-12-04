@@ -37,7 +37,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect([403, 404]).toContain(denied.status);
     expect(await server.db.select().from(executionWorkspaceRepositories).where(eq(executionWorkspaceRepositories.companyId, f.companyId))).toHaveLength(1);
   });
-  it("creates an explicit-workspace child through the authenticated low-trust API without repeating its saved policy", async () => {
+  it("refuses explicit-workspace child creation through the authenticated low-trust API (fork blanket low-trust create denial)", async () => {
     const f = await server.fixture({ connectionScenario: "fresh", disableWakeOnDemand: true });
     const policy = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
       trustBoundary: { mode: "low_trust_review", companyId: f.companyId, rootIssueId: f.issueId, projectIds: [f.projectId] } } };
@@ -53,13 +53,17 @@ const support = await getEmbeddedPostgresTestSupport();
       body: JSON.stringify({ title: `Review child ${randomUUID()}`, parentId, projectId: f.projectId,
         assigneeAgentId: f.agentId, status: "backlog", workspaceSelection: { kind: "existing", workspaceId: workspace.id } }),
     });
-    const response = await create(f.issueId), body = await response.json();
-    expect({ status: response.status, body }).toMatchObject({ status: 201, body: {
-      parentId: f.issueId, executionWorkspaceId: workspace.id,
-      executionPolicy: { authorizationPolicy: { trustBoundary: policy.authorizationPolicy.trustBoundary } },
-    } });
-    const denied = await create(f.blockerId);
-    expect(denied.status).toBe(403);
+    // Fork-only (fold-s3b, captain ruling; doc/LOW-TRUST-PRESETS.md): the fork keeps the
+    // base blanket low-trust refusal on POST /companies/:id/issues that upstream #14870
+    // removed, so the scoped child upstream creates here (201) is refused like the
+    // out-of-scope parent, and no child row is written.
+    for (const parentId of [f.issueId, f.blockerId]) {
+      const response = await create(parentId);
+      expect({ status: response.status, body: await response.json() }).toMatchObject({ status: 403,
+        body: { error: "Low-trust actors cannot use this control-plane surface" } });
+    }
+    expect(await server.db.select().from(issues).where(and(eq(issues.companyId, f.companyId),
+      eq(issues.executionWorkspaceId, workspace.id)))).toHaveLength(1);
   });
   it("inspects an idle admitted workspace, requests a repository, and stages root selection without interrupting", async () => {
     const f = await server.fixture({ conversation: true, disableWakeOnDemand: true });

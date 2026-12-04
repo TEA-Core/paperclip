@@ -192,7 +192,7 @@ describeEmbeddedPostgres("pending approval agent config integrity", () => {
     const companyId = await seedCompany();
     const agentSvc = agentService(db);
     const approvalSvc = approvalService(db);
-    const pending = await agentSvc.create(companyId, {
+    const pending = await createAgentLifecycle(db).requestHire(companyId, {
       name: "Placeholder",
       role: "general",
       title: null,
@@ -235,7 +235,8 @@ describeEmbeddedPostgres("pending approval agent config integrity", () => {
     await approvalSvc.approve(approval.id, "board-user", "Approved requested config");
 
     await expect(agentSvc.getById(pending.id)).resolves.toMatchObject({
-      status: "idle",
+      status: "paused",
+      lifecycleState: "preparing",
       name: "Requested Coder",
       role: "engineer",
       title: "Software Engineer",

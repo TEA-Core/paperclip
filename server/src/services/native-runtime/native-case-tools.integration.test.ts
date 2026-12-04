@@ -221,7 +221,8 @@ describe("native case tools through authenticated production routes", () => {
     expect(saved.documentRevisions.filter(revision => revision.createdByRunId === f.runId))
       .toEqual(expect.arrayContaining([expect.objectContaining({ revisionNumber: 1, createdByAgentId: f.agentId })]));
     const { documentService } = await import("../documents.js");
-    expect(await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "brief")).toMatchObject({ title: "Brief", body: "Objective\nDetails" });
+    // Fork patch dd8348e810: document bodies are opaque and byte-preserving; no escaped-newline decoding.
+    expect(await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "brief")).toMatchObject({ title: "Brief", body: "Objective\\nDetails" });
     expect(await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "workflow"))
       .toMatchObject({ issueId: receipt.taskId, key: "workflow", title: "Workflow", format: "markdown", body: input.workflow_document_text, latestRevisionNumber: 1 });
     expect(await server.db.select().from(caseDocuments).where(eq(caseDocuments.caseId, receipt.caseId))).toHaveLength(0);

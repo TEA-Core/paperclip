@@ -2831,7 +2831,7 @@ describe("effective run session config freshness", () => {
     expect(next.fingerprint).toBe(first.fingerprint);
     expect(nextConfig.env.HOME).toBe("/tmp/ai-next");
     expect(resolveTaskSessionConfigFreshness({
-      hasTaskSession: true, configuredModel: "gpt-5.4-mini",
+      hasTaskSession: true,
       taskSessionParams: sessionParamsWithConfigMetadata(first), configMetadata: next,
     }).reset).toBe(false);
     // Fork divergence (SUP-13734): model selection is excluded from the session
@@ -2942,7 +2942,6 @@ describe("effective run session config freshness", () => {
     expect(
       resolveTaskSessionConfigFreshness({
         hasTaskSession: true,
-        configuredModel: "gpt-5.4-mini",
         taskSessionParams: sessionParamsWithConfigMetadata(base),
         configMetadata: commentOnly,
       }),
@@ -2954,7 +2953,6 @@ describe("effective run session config freshness", () => {
     expect(
       resolveTaskSessionConfigFreshness({
         hasTaskSession: true,
-        configuredModel: "gpt-5.4-mini",
         taskSessionParams: sessionParamsWithConfigMetadata(base),
         configMetadata: workspaceChanged,
       }),
@@ -2993,7 +2991,6 @@ describe("effective run session config freshness", () => {
     expect(
       resolveTaskSessionConfigFreshness({
         hasTaskSession: true,
-        configuredModel: "gpt-5.4-mini",
         taskSessionParams: sessionParamsWithConfigMetadata(base),
         configMetadata: projectTouched,
       }),
@@ -3005,7 +3002,6 @@ describe("effective run session config freshness", () => {
     expect(
       resolveTaskSessionConfigFreshness({
         hasTaskSession: true,
-        configuredModel: "gpt-5.4-mini",
         taskSessionParams: sessionParamsWithConfigMetadata(base),
         configMetadata: policyChanged,
       }),
@@ -3053,7 +3049,6 @@ describe("effective run session config freshness", () => {
     expect(
       resolveTaskSessionConfigFreshness({
         hasTaskSession: true,
-        configuredModel: "gpt-5.4-mini",
         taskSessionParams: sessionParamsWithConfigMetadata(base),
         configMetadata: realized,
       }),

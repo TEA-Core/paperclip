@@ -281,7 +281,10 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     user: { id: userId },
   });
 
-  const identifiersOnly = (action: string, entityType: string, entityId: string) => ({ action, entityType, entityId });
+  // Upstream attaches the actor identity (never details) once the task read check has passed; these fixtures are system-authored.
+  const identifiersOnly = (action: string, entityType: string, entityId: string) => ({
+    action, entityType, entityId, ...(entityType === "issue" ? { actorType: "system", actorId: "system" } : {}),
+  });
 
   it("refuses a scoped agent key at upgrade and sends a reader only activity identifiers", async () => {
     const { company, userId } = await seedCompany(db);
