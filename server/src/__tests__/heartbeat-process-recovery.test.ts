@@ -18965,7 +18965,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       try {
         const initial = await heartbeat.recoverNativeRunsAfterRestart();
         expect(initial.dispositions).toEqual([
-          expect.objectContaining({ kind: "deferred_lock_conflict", runId }),
+          expect.objectContaining({ kind: "awaiting_evidence", runId, reason: "recovery_rows_busy" }),
         ]);
         expect(initial.claims).toEqual([]);
       } finally {
@@ -18997,7 +18997,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       try {
         const initial = await heartbeat.recoverNativeRunsAfterRestart();
         expect(initial.dispositions).toEqual([
-          expect.objectContaining({ kind: "deferred_lock_conflict", runId }),
+          expect.objectContaining({ kind: "awaiting_evidence", reason: "recovery_rows_busy", runId }),
         ]);
         await vi.waitFor(async () => {
           const events = await db.select().from(heartbeatRunEvents)

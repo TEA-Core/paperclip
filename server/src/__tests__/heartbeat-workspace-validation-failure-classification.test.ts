@@ -92,6 +92,9 @@ describeEmbeddedPostgres("heartbeat workspace_validation_failed classification r
   }
 
   afterEach(async () => {
+    // The agent turns error/idle before the run finishes its own settlement
+    // (scratch cleanup, task.run.measured run-log events); wait for it.
+    await heartbeat.drainActiveRunExecutions();
     await db.delete(activityLog);
     await db.delete(environmentLeases);
     await db.delete(issueRelations);

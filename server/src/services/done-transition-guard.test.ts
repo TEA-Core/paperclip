@@ -12116,6 +12116,12 @@ describeEmbeddedPostgres("record_only flip in the close request (SUP-24429)", ()
   }, 60_000);
 
   afterAll(async () => {
+    // The file-wide node:child_process stub above also captures the embedded
+    // database teardown, which removes its data directory through execFile
+    // ("/bin/rm"). An earlier case's git stub never answers that call, so the
+    // cleanup hangs and leaks the directory. Teardown runs the real process.
+    const { execFile: realExecFile } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    mockExecFile.mockImplementation(realExecFile);
     await tempDb?.cleanup();
     if (previousSchedulingSuppression === undefined) {
       delete process.env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS;

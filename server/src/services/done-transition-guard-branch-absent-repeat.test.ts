@@ -120,6 +120,10 @@ describeEmbeddedPostgres("SUP-24557 repeated branch_absent_on_remote guard-skip 
   });
 
   afterAll(async () => {
+    // The file-wide node:child_process stub also captures the embedded database
+    // teardown (upstream removes the data directory through execFile "/bin/rm").
+    const { execFile: realExecFile } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    mockExecFile.mockImplementation(realExecFile);
     await tempDb?.cleanup();
   });
 

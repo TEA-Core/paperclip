@@ -1066,8 +1066,10 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     }
     expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now })).toMatchObject({ outcome: "retry_exhausted" });
     // The fork's stranded sweep dispatches one owner wake (below); keep it off a native
-    // Runner session, which this unit fixture does not provision.
-    await db.update(agents).set({ adapterType: "claude_local", adapterConfig: {} }).where(eq(agents.id, agentId));
+    // Runner session, which this unit fixture does not provision, and off a real
+    // provider: a claude_local wake launches the real Claude agent, and the teardown
+    // drain then waits on it past the hook timeout.
+    await db.update(agents).set({ adapterType: CLAIM_RETRY_TEST_ADAPTER, adapterConfig: {} }).where(eq(agents.id, agentId));
     await heartbeatService(db).reconcileStrandedAssignedIssues();
     // Fork divergence (source-scoped owner wake kept, slice 2c; see the next test): the
     // stranded sweep adds exactly one status_only owner wake beside the 3-run chain.
@@ -1116,6 +1118,9 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     }
     expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now }))
       .toMatchObject({ outcome: "retry_exhausted" });
+    // The sweep dispatches the owner wake; keep it off a real provider (a claude_local
+    // wake launches the real Claude agent and the teardown drain waits on it).
+    await db.update(agents).set({ adapterType: CLAIM_RETRY_TEST_ADAPTER, adapterConfig: {} }).where(eq(agents.id, agentId));
     await heartbeatService(db).reconcileStrandedAssignedIssues();
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     expect(runs).toHaveLength(4);

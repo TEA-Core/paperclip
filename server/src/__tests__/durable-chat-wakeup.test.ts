@@ -971,16 +971,18 @@ describe("durable inbound chat scheduler receipts", () => {
   // the #13275 era; decidePreDrain: legacyExecutionNeedsReconciliation -> released, since #13132),
   // which applies to EVERY legacy run, so nothing executes after the original. That module release
   // is dormant under D9: this fold keeps the fork's in-file releaseIssueExecutionAndPromote live
-  // (operator decision 2026-09-15), which does not consult the hold and queues and executes an
-  // uncounted immediate issue_continuation_needed recovery run. The fold-2c Q2 fence (20494e0e6)
-  // mirrors upstream's exit for chat-owned runs only, which is why the inbound_wakeup cases above
-  // pass unedited. 84a537085 inverted the same class for non-chat runs in
-  // heartbeat-process-recovery.test.ts ('does not bypass unknown process outcomes through immediate
-  // continuation recovery' and siblings). What still holds on the fork: the original run fails
-  // without retry lineage, no chat-owner block is placed, the recovery run carries none of the chat
-  // input, and the execution lock is released. Inverted rather than deleted so the divergence stays
-  // guarded (operator ruling Q2, 2026-09-15). The D9 port must restore upstream's assertions (put
-  // these two cases back in the it.each above) and delete this block.
+  // (operator decision 2026-09-15), which does not consult the hold and still queues an uncounted
+  // immediate issue_continuation_needed recovery run. Fold s3f wired upstream's claim-time
+  // execution gate (run-dispatch cancelStaleQueuedRun -> getExecutionBlocker) into the fork's
+  // claimQueuedRun, so the active hold now cancels that run before it starts
+  // (execution_reconciliation_required) and its wake is skipped: nothing executes after the
+  // original, as upstream. The remaining divergence is the extra never-started recovery run row.
+  // The fold-2c Q2 fence (20494e0e6) mirrors upstream's exit for chat-owned runs only, which is why
+  // the inbound_wakeup cases above pass unedited. What still holds on the fork: the original run
+  // fails without retry lineage, no chat-owner block is placed, the recovery run carries none of
+  // the chat input, and the execution lock is released. Kept rather than deleted so the divergence
+  // stays guarded (operator ruling Q2, 2026-09-15). The D9 port must restore upstream's assertions
+  // (put these two cases back in the it.each above) and delete this block.
   it.each(ownershipFenceScopes.filter(isForkD9LegacyReleaseScope))(
     "Fork divergence (D9 deferred, slice 2c): fences generic recovery by actual original chat ownership ($sourceKind, deferred=$withDeferredInput, pre-provider=$preProvider)",
     async (scope) => {
@@ -1020,7 +1022,9 @@ describe("durable inbound chat scheduler receipts", () => {
       );
       expect(recoveryRuns).toEqual([
         expect.objectContaining({
-          status: "succeeded",
+          status: "cancelled",
+          errorCode: "execution_reconciliation_required",
+          startedAt: null,
           retryOfRunId: original!.id,
           scheduledRetryAttempt: 0,
           contextSnapshot: expect.objectContaining({
@@ -1032,16 +1036,13 @@ describe("durable inbound chat scheduler receipts", () => {
       ]);
       expect(recoveryRuns[0]!.contextSnapshot).not.toHaveProperty("wakeCommentIds");
       expect(recoveryRuns[0]!.contextSnapshot).not.toHaveProperty("chatFailedRunRetry");
-      expect(execute).toHaveBeenCalledTimes(2);
-      expect(execute.mock.calls.map(([input]) => input.runId)).toEqual([
-        original!.id,
-        recoveryRuns[0]!.id,
-      ]);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute.mock.calls.map(([input]) => input.runId)).toEqual([original!.id]);
       const [issue] = await db
         .select()
         .from(issues)
         .where(eq(issues.id, f.issueId));
-      expect(issue).toMatchObject({ status: "done", executionRunId: null });
+      expect(issue).toMatchObject({ status: "in_progress", executionRunId: null });
     },
   );
 
