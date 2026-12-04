@@ -196,7 +196,7 @@ describe("resolveWorkspaceReadiness", () => {
     }
   });
 
-  it("refuses a manifest behind a linked .paperclip directory", async () => {
+  it("labels a manifest behind a linked .paperclip directory, or a linked manifest, as a link refusal", async () => {
     // Another instance's state directory holds a complete manifest; a worktree
     // whose `.paperclip` links to it must not borrow it as readiness evidence.
     const other = createMarkerDir({ "seed-manifest.json": verifiedManifest() });
@@ -207,7 +207,30 @@ describe("resolveWorkspaceReadiness", () => {
       db: readyDb(),
       env: readyGuestEnv(path.join(worktree, ".paperclip", "config.json")),
     });
-    expect(readiness).toMatchObject({ state: "failed", seedState: "failed", failurePhase: "seed_manifest_unreadable" });
+    expect(readiness).toMatchObject({ state: "failed", seedState: "failed", failurePhase: "seed_manifest_linked" });
+
+    const linkedManifest = createMarkerDir();
+    symlinkSync(path.join(other.dir, "seed-manifest.json"), path.join(linkedManifest.dir, "seed-manifest.json"));
+    const linkedManifestReadiness = await resolveWorkspaceReadiness({
+      db: readyDb(),
+      env: readyGuestEnv(linkedManifest.configPath),
+    });
+    expect(linkedManifestReadiness).toMatchObject({ state: "failed", failurePhase: "seed_manifest_linked" });
+  });
+
+  it("labels a worktree behind a linked directory below an enclosing .paperclip as a link refusal", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "paperclip-workspace-readiness-nested-"));
+    tempDirs.push(root);
+    const target = path.join(root, "disk", "branch", ".paperclip");
+    mkdirSync(target, { recursive: true });
+    writeFileSync(path.join(target, "seed-manifest.json"), verifiedManifest(), "utf8");
+    mkdirSync(path.join(root, "repo", ".paperclip"), { recursive: true });
+    symlinkSync(path.join(root, "disk"), path.join(root, "repo", ".paperclip", "worktrees"));
+    const readiness = await resolveWorkspaceReadiness({
+      db: readyDb(),
+      env: readyGuestEnv(path.join(root, "repo", ".paperclip", "worktrees", "branch", ".paperclip", "config.json")),
+    });
+    expect(readiness).toMatchObject({ state: "failed", failurePhase: "seed_manifest_linked" });
   });
 
   it("does not claim the handoff is ready without a signing key", async () => {

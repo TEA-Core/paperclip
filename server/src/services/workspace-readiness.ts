@@ -17,7 +17,11 @@
 
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { readBoundedStateFile, resolveWorktreeStateRoot } from "@paperclipai/shared/bounded-state-file";
+import {
+  isLinkRefusal,
+  readBoundedStateFile,
+  resolveWorktreeStateRoot,
+} from "@paperclipai/shared/bounded-state-file";
 import {
   classifyWorktreeStateManifest,
   isVerifiedWorktreeSeedManifest,
@@ -68,11 +72,17 @@ function readSeedManifestSummary(markerDir: string): SeedManifestSummary {
   let bytes: Buffer | null;
   try {
     bytes = readBoundedStateFile(manifestPath, { trustedRoot: resolveWorktreeStateRoot(manifestPath) });
-  } catch {
+  } catch (error) {
     // A non-regular, oversized, or torn manifest, or one behind a linked state
     // directory, is never a silent "assume seeded"; the bounded reader refuses
-    // it without blocking.
-    return { state: "failed", phase: null, mode: null, failurePhase: "seed_manifest_unreadable" };
+    // it without blocking. A link gets its own phase: it is a redirect to state
+    // this worktree does not own, not a damaged manifest.
+    return {
+      state: "failed",
+      phase: null,
+      mode: null,
+      failurePhase: isLinkRefusal(error) ? "seed_manifest_linked" : "seed_manifest_unreadable",
+    };
   }
   if (bytes !== null) {
     // A v3 manifest is confirmed for this running instance, a revision of this

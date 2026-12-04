@@ -417,6 +417,12 @@ describe("describeWorkspaceReadinessCause", () => {
     ).toBe("No cloned user has an active organization membership.");
   });
 
+  it("names the remedy for a linked directory below an enclosing .paperclip", () => {
+    expect(
+      describeWorkspaceReadinessCause({ reason: "workspace_not_ready", detail: "seed_manifest_linked" }),
+    ).toContain("move that link above the innermost enclosing .paperclip directory, or relocate the state root");
+  });
+
   it("falls back to the reason and finally to null", () => {
     expect(describeWorkspaceReadinessCause({ reason: "runtime_not_running" }))
       .toContain("No healthy runtime service");

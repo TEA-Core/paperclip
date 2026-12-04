@@ -36,6 +36,7 @@ export type BoundedStateFileErrorCode =
   | "unsupported_platform"
   | "parent_invalid"
   | "parent_symlink"
+  | "symlink"
   | "not_regular"
   | "changed"
   | "owner_mismatch"
@@ -43,6 +44,7 @@ export type BoundedStateFileErrorCode =
   | "oversize"
   | "grown"
   | "truncated"
+  | "permission_denied"
   | "io_error";
 
 export class BoundedStateFileError extends Error {
@@ -54,6 +56,15 @@ export class BoundedStateFileError extends Error {
     this.code = code;
   }
 }
+
+/**
+ * Test seams for check/use races. `beforeDirectoryOpen` runs for each
+ * directory below the trusted root after its `lstat` checks and before its
+ * open.
+ */
+type DirectoryWalkHooks = {
+  beforeDirectoryOpen?: (component: string) => void;
+};
 
 export type BoundedStateFileReadOptions = {
   /**
@@ -68,7 +79,7 @@ export type BoundedStateFileReadOptions = {
    * the `lstat` checks and before the open; `afterDescriptorCheck` runs after
    * the `fstat` checks and before the read.
    */
-  hooks?: {
+  hooks?: DirectoryWalkHooks & {
     afterDirectoryCheck?: () => void;
     afterPathCheck?: () => void;
     afterDescriptorCheck?: () => void;
@@ -78,9 +89,59 @@ export type BoundedStateFileReadOptions = {
 export type StateFileWriteOptions = {
   /** Absolute directory the caller trusts; see {@link BoundedStateFileReadOptions.trustedRoot}. */
   trustedRoot: string;
+  /**
+   * Test seams for check/use races. `beforeRename` runs after the temporary
+   * file is written and closed and before it is renamed over the target.
+   */
+  hooks?: DirectoryWalkHooks & {
+    beforeRename?: () => void;
+  };
 };
 
+/**
+ * Whether `error` refuses a state file because the file or a directory below
+ * its trusted root is, or was swapped for, a symbolic link.
+ */
+export function isLinkRefusal(error: unknown): boolean {
+  return error instanceof BoundedStateFileError && (error.code === "parent_symlink" || error.code === "symlink");
+}
+
+const RUN_AS_OWNER = " or run Paperclip as the owner of the state directory.";
+
+const READ_PERMISSION_RECOVERY =
+  "This user needs read and search permission on the state file and on every directory below its trusted state root;"
+  + " search-only directories are refused. Grant that permission (for example `chmod u+rx` on the directory)"
+  + RUN_AS_OWNER;
+
+const WRITE_PERMISSION_RECOVERY =
+  "This user needs write and search permission on the state directory. Grant that permission (for example"
+  + " `chmod u+rwx` on the directory)"
+  + RUN_AS_OWNER;
+
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
+}
+
+/**
+ * The refusal for an unexpected fs error. Only the error code is kept: a raw fs
+ * message names the descriptor path (`/proc/self/fd/<n>/...`) that the walk
+ * used, not the state file the caller asked for.
+ */
+function fsFailure(
+  filePath: string,
+  detail: string,
+  error: unknown,
+  recovery: string = READ_PERMISSION_RECOVERY,
+): BoundedStateFileError {
+  const code = errorCode(error);
+  if (code === "EACCES" || code === "EPERM") {
+    return new BoundedStateFileError("permission_denied", filePath, `${detail}: permission denied. ${recovery}`);
+  }
+  return new BoundedStateFileError("io_error", filePath, `${detail}${code ? ` (${code})` : ""}.`);
+}
+
 const UID_SCOPED_STATE_DIRECTORY = /^uid-\d+$/;
+const STATE_DIRECTORY_NAME = ".paperclip";
 
 /**
  * The trusted root for a worktree state file: the directory that holds
@@ -89,15 +150,52 @@ const UID_SCOPED_STATE_DIRECTORY = /^uid-\d+$/;
  * below the root are then checked, so a `.paperclip` or `uid-<uid>` link to
  * another instance is refused. Any other layout trusts only the file's own
  * directory.
+ *
+ * A root inside an enclosing `.paperclip` (the default
+ * `<repo>/.paperclip/worktrees/<branch>` layout) is accepted only when every
+ * directory between that enclosing `.paperclip` and the root is a real
+ * directory. Otherwise `<repo>/.paperclip/<link>/.paperclip/<file>` would make
+ * a root behind `<link>` trusted, and the reader follows a trusted root.
  */
 export function resolveWorktreeStateRoot(filePath: string): string {
   const stateDirectory = path.dirname(path.resolve(filePath));
-  if (path.basename(stateDirectory) === ".paperclip") return path.dirname(stateDirectory);
   const parent = path.dirname(stateDirectory);
-  if (UID_SCOPED_STATE_DIRECTORY.test(path.basename(stateDirectory)) && path.basename(parent) === ".paperclip") {
-    return path.dirname(parent);
+  let root: string;
+  if (path.basename(stateDirectory) === STATE_DIRECTORY_NAME) {
+    root = parent;
+  } else if (UID_SCOPED_STATE_DIRECTORY.test(path.basename(stateDirectory)) && path.basename(parent) === STATE_DIRECTORY_NAME) {
+    root = path.dirname(parent);
+  } else {
+    return stateDirectory;
   }
-  return stateDirectory;
+  refuseLinkBelowEnclosingStateDirectory(filePath, root);
+  return root;
+}
+
+function refuseLinkBelowEnclosingStateDirectory(filePath: string, root: string): void {
+  const components = root.split(path.sep);
+  const enclosing = components.lastIndexOf(STATE_DIRECTORY_NAME);
+  if (enclosing === -1) return;
+  let current = components.slice(0, enclosing + 1).join(path.sep);
+  for (const component of components.slice(enclosing + 1)) {
+    current = path.join(current, component);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      // A missing directory reads as absent; the walk reports anything else.
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return;
+      throw fsFailure(filePath, "a directory above its trusted state root could not be inspected", error);
+    }
+    if (stat.isSymbolicLink()) {
+      throw new BoundedStateFileError(
+        "parent_symlink",
+        filePath,
+        `${current} is a symbolic link below the enclosing .paperclip directory of its trusted state root.`
+          + " Place the link above that innermost .paperclip directory, or relocate the state root.",
+      );
+    }
+  }
 }
 
 function describeNonRegular(stat: fs.Stats | fs.BigIntStats): string {
@@ -109,8 +207,12 @@ function describeNonRegular(stat: fs.Stats | fs.BigIntStats): string {
   return "it is not a regular file";
 }
 
-function errorCode(error: unknown): string | undefined {
-  return error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
+function closeQuietly(fd: number): void {
+  try {
+    fs.closeSync(fd);
+  } catch {
+    // The descriptor is released either way; the caller reports its own error.
+  }
 }
 
 /**
@@ -183,7 +285,12 @@ function descriptorDirectoryPath(fd: number, stat: fs.BigIntStats): string | nul
  * component at a time. Returns `null` when the root or a directory below it
  * does not exist. The caller owns and must close the returned descriptor.
  */
-function openTrustedDirectory(filePath: string, trustedRoot: string, flags: OpenFlags): TrustedDirectory | null {
+function openTrustedDirectory(
+  filePath: string,
+  trustedRoot: string,
+  flags: OpenFlags,
+  hooks: DirectoryWalkHooks | undefined,
+): TrustedDirectory | null {
   if (typeof trustedRoot !== "string" || !path.isAbsolute(trustedRoot)) {
     throw new BoundedStateFileError("not_absolute", filePath, "its trusted state root must be an absolute path.");
   }
@@ -211,7 +318,7 @@ function openTrustedDirectory(filePath: string, trustedRoot: string, flags: Open
     if (code === "ENOTDIR") {
       throw new BoundedStateFileError("parent_invalid", filePath, "its trusted state root is not a directory.");
     }
-    throw new BoundedStateFileError("io_error", filePath, "its trusted state root could not be opened.");
+    throw fsFailure(filePath, "its trusted state root could not be opened", error);
   }
 
   let owned: number | null = fd;
@@ -228,7 +335,7 @@ function openTrustedDirectory(filePath: string, trustedRoot: string, flags: Open
         componentStat = fs.lstatSync(componentPath, { bigint: true });
       } catch (error) {
         if (errorCode(error) === "ENOENT") return null;
-        throw new BoundedStateFileError("io_error", filePath, "a directory below its trusted state root could not be inspected.");
+        throw fsFailure(filePath, "a directory below its trusted state root could not be inspected", error);
       }
       if (componentStat.isSymbolicLink()) {
         throw new BoundedStateFileError("parent_symlink", filePath, "a directory below its trusted state root is a symbolic link.");
@@ -237,6 +344,7 @@ function openTrustedDirectory(filePath: string, trustedRoot: string, flags: Open
         throw new BoundedStateFileError("parent_invalid", filePath, "a path below its trusted state root is not a directory.");
       }
 
+      hooks?.beforeDirectoryOpen?.(component);
       let next: number;
       try {
         next = fs.openSync(componentPath, directoryFlags | flags.noFollow);
@@ -244,13 +352,23 @@ function openTrustedDirectory(filePath: string, trustedRoot: string, flags: Open
         const code = errorCode(error);
         if (code === "ENOENT") return null;
         if (code === "ELOOP" || code === "ENOTDIR") {
+          // A no-follow directory open of a link fails with ELOOP or, on
+          // Linux, ENOTDIR; the entry tells a swapped-in link from a file.
+          let swappedForLink = code === "ELOOP";
+          try {
+            swappedForLink ||= fs.lstatSync(componentPath).isSymbolicLink();
+          } catch {
+            // Gone again; it was replaced either way.
+          }
           throw new BoundedStateFileError(
-            "changed",
+            swappedForLink ? "parent_symlink" : "changed",
             filePath,
-            "a directory below its trusted state root was replaced while being opened.",
+            swappedForLink
+              ? "a directory below its trusted state root was replaced by a symbolic link while being opened."
+              : "a directory below its trusted state root was replaced while being opened.",
           );
         }
-        throw new BoundedStateFileError("io_error", filePath, "a directory below its trusted state root could not be opened.");
+        throw fsFailure(filePath, "a directory below its trusted state root could not be opened", error);
       }
       fs.closeSync(fd);
       fd = next;
@@ -291,7 +409,7 @@ export function readBoundedStateFile(filePath: string, options: BoundedStateFile
     throw new BoundedStateFileError("not_absolute", filePath, "state file paths must be absolute.");
   }
   const flags = requireNoFollowFlags(filePath);
-  const directory = openTrustedDirectory(filePath, options.trustedRoot, flags);
+  const directory = openTrustedDirectory(filePath, options.trustedRoot, flags, options.hooks);
   if (directory === null) return null;
 
   try {
@@ -305,7 +423,10 @@ export function readBoundedStateFile(filePath: string, options: BoundedStateFile
       pathStat = fs.lstatSync(entryPath, { bigint: true });
     } catch (error) {
       if (errorCode(error) === "ENOENT") return null;
-      throw new BoundedStateFileError("io_error", filePath, "its metadata could not be read.");
+      throw fsFailure(filePath, "its metadata could not be read", error);
+    }
+    if (pathStat.isSymbolicLink()) {
+      throw new BoundedStateFileError("symlink", filePath, "it is a symbolic link.");
     }
     if (!pathStat.isFile()) {
       throw new BoundedStateFileError("not_regular", filePath, `${describeNonRegular(pathStat)}.`);
@@ -319,10 +440,13 @@ export function readBoundedStateFile(filePath: string, options: BoundedStateFile
     } catch (error) {
       const code = errorCode(error);
       if (code === "ENOENT") return null;
-      if (code === "ELOOP" || code === "ENXIO" || code === "EISDIR" || code === "EMLINK") {
+      if (code === "ELOOP") {
+        throw new BoundedStateFileError("symlink", filePath, "it was replaced by a symbolic link while being opened.");
+      }
+      if (code === "ENXIO" || code === "EISDIR" || code === "EMLINK") {
         throw new BoundedStateFileError("changed", filePath, "it was replaced by a non-regular file while being opened.");
       }
-      throw new BoundedStateFileError("io_error", filePath, "it could not be opened.");
+      throw fsFailure(filePath, "it could not be opened", error);
     }
 
     try {
@@ -381,9 +505,11 @@ export function readBoundedStateFile(filePath: string, options: BoundedStateFile
  * exclusive temporary file (mode 0600), fsync, rename over the target, then
  * fsync the directory so the rename itself is durable. The directory is reached
  * through the same trusted-root walk as {@link readBoundedStateFile}, so a
- * linked state directory is refused before anything is written. The temporary
- * file is removed on any failure, so a reader sees either the old or the new
- * contents.
+ * linked state directory is refused before anything is written, and on Linux
+ * the rename names both entries through the walked directory descriptor. The
+ * temporary file this call created is removed on any failure, so a reader sees
+ * either the old or the new contents. Every failure is a
+ * {@link BoundedStateFileError} that names `filePath`, never a descriptor path.
  */
 export function writeStateFileAtomic(
   filePath: string,
@@ -394,7 +520,7 @@ export function writeStateFileAtomic(
     throw new BoundedStateFileError("not_absolute", filePath, "state file paths must be absolute.");
   }
   const flags = requireNoFollowFlags(filePath);
-  const directory = openTrustedDirectory(filePath, options.trustedRoot, flags);
+  const directory = openTrustedDirectory(filePath, options.trustedRoot, flags, options.hooks);
   if (directory === null) {
     throw new BoundedStateFileError("parent_invalid", filePath, "its directory does not exist.");
   }
@@ -405,13 +531,17 @@ export function writeStateFileAtomic(
   const data = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
 
   let fd: number | null = null;
+  let created = false;
   let renamed = false;
+  let step = "its temporary file could not be created";
   try {
     fd = fs.openSync(
       temporaryPath,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | flags.noFollow,
       0o600,
     );
+    created = true;
+    step = "its temporary file could not be written";
     fs.fchmodSync(fd, 0o600);
     let written = 0;
     while (written < data.length) {
@@ -420,12 +550,26 @@ export function writeStateFileAtomic(
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
+    options.hooks?.beforeRename?.();
+    step = "it could not be replaced";
     fs.renameSync(temporaryPath, directory.entry(name));
     renamed = true;
+    step = "its directory could not be synced";
     fs.fsyncSync(directory.fd);
+  } catch (error) {
+    if (error instanceof BoundedStateFileError) throw error;
+    throw fsFailure(filePath, step, error, WRITE_PERMISSION_RECOVERY);
   } finally {
-    if (fd !== null) fs.closeSync(fd);
-    if (!renamed) fs.rmSync(temporaryPath, { force: true });
-    fs.closeSync(directory.fd);
+    if (fd !== null) closeQuietly(fd);
+    // Only a temporary file this call created is removed. Whatever else sits at
+    // that name (an entry planted there, a directory) is left alone.
+    if (created && !renamed) {
+      try {
+        fs.unlinkSync(temporaryPath);
+      } catch {
+        // Already gone; the original failure is the one reported.
+      }
+    }
+    closeQuietly(directory.fd);
   }
 }
