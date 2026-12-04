@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   collectSensitiveStringValues,
   redactErrorLogStrings,
+  redactHttpLogPayload,
   redactSensitive,
   redactSensitiveValueOccurrences,
   stripSecretBearingUrlParts,
@@ -10,6 +11,18 @@ import {
 it("redacts Slack manager grants and sealed OAuth handoffs", () => {
   const result = redactSensitive({ managerToken: "manager-canary", refreshToken: "refresh-canary", sealed: { ct: "sealed-canary" }, handoff: { token: "handoff-canary" }, claim_id: "claim-canary" });
   expect(JSON.stringify(result)).not.toContain("canary");
+});
+
+// Each key is its own consumer-visible contract: the outer key alone must cause
+// redaction, so the values carry no credential-shaped text or sensitive inner key.
+it.each(["handoff", "claim", "claimId"])("redacts the whole %s value in responses and HTTP logs", (key) => {
+  for (const value of ["plain-scalar-canary", { note: "plain-nested-canary", items: ["plain-item-canary"] }]) {
+    const input: Record<string, unknown> = { [key]: value, ordinary: "kept" };
+    for (const out of [redactSensitive(input), redactHttpLogPayload(input)]) {
+      expect(out).toEqual({ [key]: "[REDACTED]", ordinary: "kept" });
+    }
+    expect(input[key]).toBe(value);
+  }
 });
 
 describe("redactSensitive", () => {
