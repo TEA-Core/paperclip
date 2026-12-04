@@ -13,7 +13,7 @@ import { withAccountingTransaction } from "./accounting-transaction.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
 import { createCostEventInTransaction } from "./costs.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { runPromptInjectionProvider, promptInjectionInput, promptInjectionRequestFits, type PromptInjectionProviderOutcome } from "./prompt-injection-provider.js";
 import { providerUsageReceipt } from "./provider-usage.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
@@ -62,7 +62,7 @@ export function promptInjectionPreventionService(db: Db, options: {
     if (!(await connections.membership(companyId, userId))) throw forbidden();
     return (await connections.list(companyId, userId)).filter(row => row.ownership === "shared" && decisionProviderForConnection(row) === "openrouter");
   }
-  async function configure(companyId: string, userId: string, input: UpdatePromptInjectionPrevention) {
+  async function configure(companyId: string, userId: string, input: UpdatePromptInjectionPrevention, boardApiKeyId: string | null = null) {
     const data = updatePromptInjectionPreventionSchema.parse(input);
     await withAccountingTransaction(db, companyId, async (tx, publications) => {
       const [previous] = await tx.select().from(companyPromptInjectionPrevention).where(eq(companyPromptInjectionPrevention.companyId, companyId));
@@ -70,7 +70,7 @@ export function promptInjectionPreventionService(db: Db, options: {
       if (!disabling && data.connectionId && data.grantId) await aiConnectionService(tx).selectPromptInjectionPrevention({ companyId, userId, connectionId: data.connectionId, grantId: data.grantId });
       const values = { ...data, companyId, updatedAt: new Date() };
       await tx.insert(companyPromptInjectionPrevention).values(values).onConflictDoUpdate({ target: companyPromptInjectionPrevention.companyId, set: values });
-      await logActivity(tx, { companyId, actorType: "user", actorId: userId, action: "prompt_injection_prevention.configured", entityType: "company", entityId: companyId, details: data }, publications);
+      await logActivityInTransaction(tx, { companyId, actorType: "user", actorId: userId, boardApiKeyId: boardApiKeyId, action: "prompt_injection_prevention.configured", entityType: "company", entityId: companyId, details: data }, publications);
     });
     return settings(companyId);
   }

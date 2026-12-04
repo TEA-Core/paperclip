@@ -9,7 +9,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 
@@ -71,7 +71,7 @@ export function agentObservabilityService(db: Db) {
 
   return {
     settings: async (companyId: string) => { const row = await getRow(companyId); return row ? settingsDto(row) : null; },
-    configure: async (companyId: string, userId: string, input: UpdateAgentObservabilityRequest) => {
+    configure: async (companyId: string, userId: string, input: UpdateAgentObservabilityRequest, boardApiKeyId: string | null = null) => {
       const data = updateAgentObservabilitySchema.parse(input);
       // Match credential writers: filesystem mutation ownership precedes DB row locks.
       return withAccountHomeSecretMutationLock(undefined, companyId, () => withAccountingTransaction(db, companyId, async (tx, publications) => {
@@ -129,12 +129,12 @@ export function agentObservabilityService(db: Db) {
           capture: data.capture, credentialsSecretId: secretId, headerNames, lastTest: null, updatedAt: new Date() };
         const [row] = await tx.insert(companyObservability).values(values).onConflictDoUpdate({ target: companyObservability.companyId, set: values }).returning();
         if (previous?.credentialsSecretId && previous.credentialsSecretId !== secretId) await secrets.remove(previous.credentialsSecretId);
-        await logActivity(tx, { companyId, actorType: "user", actorId: userId, action: "agent_observability.configured", entityType: "company", entityId: companyId,
+        await logActivityInTransaction(tx, { companyId, actorType: "user", actorId: userId, boardApiKeyId: boardApiKeyId, action: "agent_observability.configured", entityType: "company", entityId: companyId,
           details: { revision: row.revision, enabled: row.enabled, provider: row.destination.provider, capture: row.capture, headerCount: headerNames.length } }, publications);
         return settingsDto(row);
       }));
     },
-    remove: async (companyId: string, userId: string, expectedRevision: string) => withAccountHomeSecretMutationLock(undefined, companyId, () => withAccountingTransaction(db, companyId, async (tx, publications) => {
+    remove: async (companyId: string, userId: string, expectedRevision: string, boardApiKeyId: string | null = null) => withAccountHomeSecretMutationLock(undefined, companyId, () => withAccountingTransaction(db, companyId, async (tx, publications) => {
       const row = await getRow(companyId, tx);
       assertRevision(row, expectedRevision);
       if (!row) throw notFound("Agent observability is not configured");
@@ -142,7 +142,7 @@ export function agentObservabilityService(db: Db) {
       await secrets.syncSecretRefsForTarget(companyId, target, [], { replaceAll: true });
       await tx.delete(companyObservability).where(eq(companyObservability.companyId, companyId));
       if (row.credentialsSecretId) await secrets.remove(row.credentialsSecretId);
-      await logActivity(tx, { companyId, actorType: "user", actorId: userId, action: "agent_observability.removed", entityType: "company", entityId: companyId,
+      await logActivityInTransaction(tx, { companyId, actorType: "user", actorId: userId, boardApiKeyId: boardApiKeyId, action: "agent_observability.removed", entityType: "company", entityId: companyId,
         details: { revision: row.revision } }, publications);
     })),
     resolve: async (companyId: string, options: ResolutionAccess & { forTest?: boolean; expectedRevision?: string; unavailableReason?: AgentObservabilityUnavailableReason } = {}): Promise<ResolvedAgentObservability> => {
@@ -171,10 +171,10 @@ export function agentObservabilityService(db: Db) {
       await db.delete(companyObservability).where(eq(companyObservability.companyId, companyId));
       if (row.credentialsSecretId) await secrets.remove(row.credentialsSecretId);
     },
-    recordTest: async (companyId: string, userId: string, receipt: AgentObservabilityTestReceipt) => withAccountingTransaction(db, companyId, async (tx, publications) => {
+    recordTest: async (companyId: string, userId: string, receipt: AgentObservabilityTestReceipt, boardApiKeyId: string | null = null) => withAccountingTransaction(db, companyId, async (tx, publications) => {
       assertRevision(await getRow(companyId, tx), receipt.revision);
       await tx.update(companyObservability).set({ lastTest: receipt }).where(and(eq(companyObservability.companyId, companyId), eq(companyObservability.revision, receipt.revision)));
-      await logActivity(tx, { companyId, actorType: "user", actorId: userId, action: "agent_observability.tested", entityType: "company", entityId: companyId,
+      await logActivityInTransaction(tx, { companyId, actorType: "user", actorId: userId, boardApiKeyId: boardApiKeyId, action: "agent_observability.tested", entityType: "company", entityId: companyId,
         details: { revision: receipt.revision, status: receipt.status, marker: receipt.marker } }, publications);
       return receipt;
     }),

@@ -2161,7 +2161,18 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     )).for("no key update"));
     if (!task) throw notFound("Task not found");
     const fields = ["executionWorkspaceId", "projectWorkspaceId", "executionWorkspacePreference", "executionWorkspaceSettings"] as const;
-    if (!fields.some(field => input.patch[field] !== undefined && !isDeepStrictEqual(input.patch[field], task[field]))) return {};
+    const changedFields = fields.filter(field => input.patch[field] !== undefined && !isDeepStrictEqual(input.patch[field], task[field]));
+    if (changedFields.length === 0) return {};
+    // Fork SUP-16886: an `agent_default` card resolves to the agent home and never
+    // uses a project workspace, so clearing a stale `projectWorkspaceId` from it
+    // changes no workspace source. That heal stays reachable with bound files and
+    // a live run, and no write re-derives the pair from the selected workspace.
+    const nextPreference = input.patch.executionWorkspacePreference !== undefined
+      ? input.patch.executionWorkspacePreference
+      : task.executionWorkspacePreference;
+    const prefersAgentDefault = nextPreference === "agent_default";
+    if (prefersAgentDefault && changedFields.length === 1 && changedFields[0] === "projectWorkspaceId" &&
+        input.patch.projectWorkspaceId === null) return {};
     if (input.patch.projectWorkspaceId !== undefined && input.patch.projectWorkspaceId !== task.projectWorkspaceId &&
         task.executionWorkspaceId && input.patch.executionWorkspaceId !== null) {
       throw conflict("Task already has bound files; schedule a workspace selection or explicitly clear its binding when changing the source");
@@ -2182,7 +2193,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     if (input.patch.executionWorkspaceId && !selectedWorkspace) throw notFound("Execution workspace not found");
     return { workspaceBindingRevision: task.workspaceBindingRevision + 1,
       workspacePendingSelection: null, workspaceSelection: null,
-      ...(selectedWorkspace ? { projectWorkspaceId: selectedWorkspace.projectWorkspaceId } : {}) };
+      ...(selectedWorkspace ? { projectWorkspaceId: prefersAgentDefault ? null : selectedWorkspace.projectWorkspaceId } : {}) };
   }
 
   const recoveryActionsSvc = issueRecoveryActionService(db);

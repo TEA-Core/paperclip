@@ -318,22 +318,22 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.set("Cache-Control", "no-store");
     res.json(req.body.ownerType === undefined
       ? await service.startGitHubRegistration(endpointId(req), githubUser(req), req.body.name, actorBoardApiKeyId(req))
-      : await service.githubWizard.start(endpointId(req), githubUser(req), req.body));
+      : await service.githubWizard.start(endpointId(req), githubUser(req), req.body, actorBoardApiKeyId(req)));
   });
   router.post("/chat-endpoints/:endpointId/github/registration/restart", validate(z.object({ registrationId: z.string().uuid(), appNotCreated: z.literal(true) }).strict()), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
-    res.json(await service.githubWizard.restartRegistration(endpointId(req), githubUser(req), req.body.registrationId));
+    res.json(await service.githubWizard.restartRegistration(endpointId(req), githubUser(req), req.body.registrationId, actorBoardApiKeyId(req)));
   });
   router.put("/chat-endpoints/:endpointId/github/draft", validate(z.object({ name: z.string().trim().min(1).max(34), ownerType: z.enum(["personal", "organization"]), ownerLogin: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/).optional() }).strict()), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
-    res.json(await service.githubWizard.saveDraft(endpointId(req), githubUser(req), req.body));
+    res.json(await service.githubWizard.saveDraft(endpointId(req), githubUser(req), req.body, actorBoardApiKeyId(req)));
   });
   router.post("/chat-endpoints/:endpointId/github/setup", async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
-    res.json(await service.githubWizard.advance(endpointId(req), githubUser(req)));
+    res.json(await service.githubWizard.advance(endpointId(req), githubUser(req), actorBoardApiKeyId(req)));
   });
   router.post("/chat-endpoints/:endpointId/github/identity/start", async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;

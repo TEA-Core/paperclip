@@ -6664,7 +6664,12 @@ export function issueRoutes(
   // closes (`bindRecordedApprovalClose`, SUP-24233). Only a `done`
   // request with no active stage starts the workflow; a pending or completed
   // state never reads the set, so it pays no query.
-  type DurableApprovalsForDone = { stageIds: string[]; decisions: HeadBoundDecisionRow[] };
+  type DurableApprovalsForDone = {
+    stageIds: string[];
+    decisions: HeadBoundDecisionRow[];
+    /** SUP-14912: stages whose latest decision row is `approved`, whoever decided (the guard's recovery rows). */
+    decisionApprovedStageIds: string[];
+  };
   const loadDurableApprovalsForDone = async (
     executor: Db,
     input: {
@@ -6678,8 +6683,13 @@ export function issueRoutes(
     if (input.requestedStatus !== "done" || !input.policy || input.policy.stages.length === 0) {
       return undefined;
     }
-    const stateStatus = parseIssueExecutionState(input.issue.executionState)?.status;
-    if (stateStatus === "pending" || stateStatus === "completed") return undefined;
+    const parsedState = parseIssueExecutionState(input.issue.executionState);
+    const stateStatus = parsedState?.status;
+    // A `pending` state whose stage pointer no longer resolves has no active stage:
+    // only durable approvals of every stage can let that done through (SUP-14912).
+    const pendingWithoutActiveStage = stateStatus === "pending"
+      && !input.policy.stages.some((stage) => stage.id === parsedState?.currentStageId);
+    if ((stateStatus === "pending" && !pendingWithoutActiveStage) || stateStatus === "completed") return undefined;
     const decisions = await executor
       .select({
         id: issueExecutionDecisions.id,
@@ -6749,7 +6759,11 @@ export function issueRoutes(
           ? { type: "user", userId: input.closer.userId, agentId: null }
           : null,
     });
-    return { stageIds, decisions };
+    return {
+      stageIds,
+      decisions,
+      decisionApprovedStageIds: reliedApprovalStageIds({ policy: input.policy, states: [], decisions }),
+    };
   };
   /** SUP-24054: whether durable approvals hold for every policy stage, so the `done` closes on them. */
   const durableApprovalsCoverPolicy = (
@@ -15711,7 +15725,7 @@ export function issueRoutes(
     }
     const { requestTaskRetry } = await import("../services/task-retry.js");
     const receipt = await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
-      ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source,
+      ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source, boardApiKeyId: getActorInfo(req).boardApiKeyId,
       prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry });
     res.status(receipt.accepted ? 202 : 200).json({ ...receipt, presentation: await taskInterruptionPresentation(db, issue) });
     // The receipt commits before dispatch. Maintenance redelivers it after a
@@ -15730,7 +15744,7 @@ export function issueRoutes(
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
     const { requestWorkspaceRecovery } = await import("../services/workspace-recovery.js");
     const receipt = await requestWorkspaceRecovery({ db, companyId: issue.companyId, issueId: issue.id,
-      ...req.body, actorId: getActorInfo(req).actorId });
+      ...req.body, actorId: getActorInfo(req).actorId, boardApiKeyId: getActorInfo(req).boardApiKeyId });
     res.status(202).json(receipt);
   });
 
@@ -15741,7 +15755,7 @@ export function issueRoutes(
     const decision = await access.decide({ actor: req.actor, action: "runtime:confirm_owner_stop", resource: { type: "company", companyId: issue.companyId } });
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
     const receipt = await resumeNativeWorkspaceAfterOwnerStop({ db, companyId: issue.companyId, issueId: issue.id,
-      ...req.body, actorId: getActorInfo(req).actorId });
+      ...req.body, actorId: getActorInfo(req).actorId, boardApiKeyId: getActorInfo(req).boardApiKeyId });
     res.status(202).json(receipt);
   });
 
@@ -16198,6 +16212,7 @@ export function issueRoutes(
           allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
           commentBody: doneTierResolutionNote,
           decidedStageIds: recoveryDurableApprovals?.stageIds,
+          decisionApprovedStageIds: recoveryDurableApprovals?.decisionApprovedStageIds,
         });
         // This door has no board override: an unproven close is refused. A
         // close that records a decision rests on the other stages' approvals.
@@ -16701,6 +16716,7 @@ export function issueRoutes(
                 requestedStatus: sourceIssueStatus,
               }),
               decidedStageIds: durableApprovals?.stageIds,
+              decisionApprovedStageIds: durableApprovals?.decisionApprovedStageIds,
               decidedStagesHeadSha: recoveryCloseBinding && "proof" in recoveryCloseBinding ? recoveryCloseBinding.proof.headSha : undefined,
             });
             // SUP-24233: a close on recorded approvals re-checks, under the
@@ -22677,6 +22693,7 @@ export function issueRoutes(
         requestedStatus: requestedTransitionStatus,
       }),
       decidedStageIds: durableApprovals?.stageIds,
+      decisionApprovedStageIds: durableApprovals?.decisionApprovedStageIds,
       decidedStagesHeadSha: durableApprovalBinding && "proof" in durableApprovalBinding ? durableApprovalBinding.proof.headSha : undefined,
     });
     const decisionId = transition.decision ? randomUUID() : null;
@@ -24098,7 +24115,27 @@ export function issueRoutes(
       // advances `statusVersion` (database trigger), so a close whose read is
       // older than any status write under the lock refuses instead of landing
       // after that reopen.
-      if (isDoneRequest && !doneSnapshotDeferred && (locked?.statusVersion ?? null) !== (existing.statusVersion ?? null)) {
+      // Upstream 0391 also advances `statusVersion` on an assignee change. Every
+      // row write advances it by at most one, and a status away-and-back takes
+      // two writes, so exactly one advance with the same status and a changed
+      // assignee is that assignment write alone: no status write happened, and
+      // the assignee race stays with the delivery preflight checks.
+      const lockedStatusVersion = locked?.statusVersion ?? null;
+      const readStatusVersion = existing.statusVersion ?? null;
+      const assignmentOnlyAdvance =
+        locked != null &&
+        lockedStatusVersion !== null &&
+        readStatusVersion !== null &&
+        lockedStatusVersion === readStatusVersion + 1 &&
+        locked.status === existing.status &&
+        (locked.assigneeAgentId !== existing.assigneeAgentId ||
+          locked.assigneeUserId !== existing.assigneeUserId);
+      if (
+        isDoneRequest &&
+        !doneSnapshotDeferred &&
+        lockedStatusVersion !== readStatusVersion &&
+        !assignmentOnlyAdvance
+      ) {
         throw conflict(
           "The issue status changed while this close was in flight (for example a reopen); the card was not closed. Re-read the issue before closing it.",
           { code: "done_close_status_conflict", issueId: existing.id },
@@ -29246,6 +29283,7 @@ export function issueRoutes(
       );
       await logActivity(db, {
         companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: "issue.thread_interaction_dismissed", entityType: "issue", entityId: issue.id,
         details: { interactionId: interaction.id, interactionKind: interaction.kind },
       });

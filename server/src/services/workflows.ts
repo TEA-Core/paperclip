@@ -54,7 +54,7 @@ export function workflowService(db: Db) {
             createdByAgentId: actor.type === "agent" ? actor.agentId : null,
             createdByUserId: actor.type === "board" ? actor.userId : null }).returning();
         if (!row) throw notFound("Workflow not found");
-        const { publication } = await persistActivity(tx, { companyId, ...who, runId: actor.runId ?? null,
+        const { publication } = await persistActivity(tx, { companyId, ...who, runId: actor.runId ?? null, boardApiKeyId: actor.source === "board_key" ? actor.keyId ?? null : null,
           action: id ? "workflow.updated" : "workflow.created", entityType: "workflow", entityId: row.id,
           details: { name: row.name, promptChanged: input.prompt !== undefined } });
         return { row, publication };

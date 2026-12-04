@@ -26,7 +26,7 @@ export function museQualificationRoutes(db: Db) {
     const decision = await accessService(db).decide({ actor: req.actor, action: "agent_config:update",
       resource: { type: "agent", companyId, agentId }, scope: { requiresChangeGrant: true } });
     if (!decision.allowed) throw forbidden(decision.explanation);
-    return { companyId, agentId, operatorId: req.actor.userId };
+    return { companyId, agentId, operatorId: req.actor.userId, boardApiKeyId: req.actor.source === "board_key" ? req.actor.keyId ?? null : null };
   }
   router.post(path, async (req, res) => {
     const scope = await operator(req);

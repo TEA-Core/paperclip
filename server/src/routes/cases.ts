@@ -600,6 +600,7 @@ export function caseRoutes(db: Db, storage: StorageService) {
       agentId: input.actor.agentId,
       runId: input.actor.runId,
       agentApiKeyId: input.actor.agentApiKeyId,
+      boardApiKeyId: input.actor.boardApiKeyId,
       action: "case.document_revised",
       entityType: "case",
       entityId: input.caseRow.id,

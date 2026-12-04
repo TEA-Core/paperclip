@@ -337,6 +337,9 @@ const ISSUE_WRITE_ATTRIBUTION_KEYS: ReadonlySet<string> = new Set([
   "actorUserId",
   "boardApiKeyId",
   "expectedUpdatedAt",
+  // Upstream: the authenticated actor every route update carries for
+  // workspace-selection authorization; it sets no issue field.
+  "workspaceSelectionActor",
 ]);
 
 /**

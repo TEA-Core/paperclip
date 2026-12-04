@@ -192,6 +192,9 @@ function benignMachineValue(key: string, value: unknown): boolean {
   if (normalized === "norepositorylanding" && value !== null && typeof value === "object" && !Array.isArray(value)) {
     return (value as Record<string, unknown>).proof === "never_had_execution_workspace";
   }
+  // Upstream's issues.workspace_binding_revision counts binding changes and
+  // starts at 0: only 0 says the card was never bound or re-selected.
+  if (normalized === "workspacebindingrevision") return value === 0 || value === "0";
   if (normalized === "paperclipworkspace" || normalized === "paperclipworkspaces") {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return provablyEmpty(value);
     const record = value as Record<string, unknown>;

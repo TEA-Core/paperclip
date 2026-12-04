@@ -63,6 +63,7 @@ import {
 } from "./chat-github-events.js";
 import { logActivityInTransaction } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { isTransactionHandle } from "./db-handle.js";
 
 type Session = {
   companyId: string;
@@ -459,7 +460,7 @@ export function githubChatReviewService(db: Db, fetchImpl = fetch) {
     parameters: unknown,
     writer: Db | Parameters<Parameters<Db["transaction"]>[0]>[0] = db,
   ): Promise<string> {
-    if (writer === db) return db.transaction(tx => stage(source, operation, payload, key, invocationId, toolName, parameters, tx));
+    if (!isTransactionHandle(writer)) return db.transaction(tx => stage(source, operation, payload, key, invocationId, toolName, parameters, tx));
     const actionKey = `github_publication:${source.issue.id}:${operation}:${hash(key)}`;
     await notifyDeliveryWork(writer, DELIVERY_QUEUES.chatGitHubPublications);
     const values = {

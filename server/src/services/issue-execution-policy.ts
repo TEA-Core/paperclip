@@ -119,6 +119,15 @@ type TransitionInput = {
    * rests on approvals of the head being closed.
    */
   decidedStagesHeadSha?: string | null;
+  /**
+   * SUP-14912: policy stage ids whose latest durable decision row is
+   * `approved`, whoever recorded it (`reliedApprovalStageIds`, the rows the
+   * done-transition guard recovers the ladder from). Read only when a `done`
+   * meets a live cycle whose stage pointer no longer resolves: when every stage
+   * is in this set the review ran, so the `done` reaches the guard instead of
+   * the `unexecuted_review_stage` refusal. Absent counts as empty.
+   */
+  decisionApprovedStageIds?: readonly string[];
 };
 
 export type ReviewEscalationSignal = {
@@ -2011,9 +2020,15 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     // including a board cancellation that deliberately abandons the cycle,
     // keeps the established clear/return-to-executor behavior below, exactly
     // like a bare policy edit with no requested status.
+    // Fork (SUP-14912): when the latest decision row of every current stage is
+    // `approved` (`decisionApprovedStageIds`), the review did run; the done
+    // reaches the done-transition guard, which recovers the ladder from those
+    // rows, and the close binds them to the delivered head (SUP-24233).
     const hasLiveReviewCycle =
       existingState.status === PENDING_STATUS || existingState.status === CHANGES_REQUESTED_STATUS;
-    if (hasLiveReviewCycle && requestedStatus === "done") {
+    const everyStageDurablyApproved = input.policy.stages.length > 0 &&
+      input.policy.stages.every((stage) => (input.decisionApprovedStageIds ?? []).includes(stage.id));
+    if (hasLiveReviewCycle && requestedStatus === "done" && !everyStageDurablyApproved) {
       throw unprocessable(
         "This issue has an unexecuted review stage from a live review cycle. Resolve the review before marking it done.",
         { code: "unexecuted_review_stage" },

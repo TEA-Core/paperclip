@@ -101,7 +101,7 @@ export function projectGitAuthorizationService(db: Db) {
   }
   return {
     read,
-    async set(companyId: string, projectId: string, userId: string, grantId: string | null) {
+    async set(companyId: string, projectId: string, userId: string, grantId: string | null, boardApiKeyId: string | null = null) {
       const publication = await db.transaction(async (tx) => {
         const [row] = await tx
           .select()
@@ -125,6 +125,7 @@ export function projectGitAuthorizationService(db: Db) {
           companyId,
           actorType: "user",
           actorId: userId,
+          boardApiKeyId: boardApiKeyId,
           action: grantId ? "project.git_authorized" : "project.git_authorization_revoked",
           entityType: "project",
           entityId: projectId,

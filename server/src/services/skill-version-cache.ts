@@ -23,7 +23,7 @@ const verifiedSnapshots = new WeakMap<Db, Map<string, ReadonlySet<string>>>();
 /** Hold through publication AND durable run pinning, not just file creation. */
 export async function withSkillVersionCacheLock<T>(db: Db, companyId: string, action: () => Promise<T>, tryOnly = false): Promise<T> {
   const held = locks.getStore() ?? [];
-  if (held.some(lock => lock.db === db && lock.companyId === companyId)) return action();
+  if (held.some(lock => Object.is(lock.db, db) && lock.companyId === companyId)) return action();
   // Preparation uses the ordinary pool for version/pin writes. Borrowing a pool
   // connection for this lock would deadlock installations with a one-slot pool.
   return withDedicatedDbConnection(db, connection => connection.transaction(async tx => {

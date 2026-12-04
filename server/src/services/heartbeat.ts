@@ -3092,10 +3092,23 @@ export function heartbeatService(
           `Run failed: ${message}`,
         );
         await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message });
+        const deferredAt = new Date();
         await setRunStatus(run.id, "cancelled", {
           error: message,
           errorCode: EXECUTION_WORKSPACE_OCCUPIED_FAILURE_CODE,
-          finishedAt: new Date(),
+          finishedAt: deferredAt,
+          // An expected control-plane wait, recorded like upstream's workspace_busy
+          // deferral; without it the cancellation reads as unexpected and every
+          // deferral is reported as a run failure.
+          resultJson: {
+            cancellation: {
+              source: "control_plane",
+              expected: true,
+              initiator: { type: "system" },
+              reason: "Waiting for the occupied execution workspace",
+              recordedAt: deferredAt.toISOString(),
+            },
+          },
         });
         await setWakeupStatus(run.wakeupRequestId, "failed", {
           finishedAt: new Date(),

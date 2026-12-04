@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { isTransactionHandle } from "./db-handle.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
@@ -235,11 +236,16 @@ export async function persistActivity(db: Db, input: LogActivityInput) {
     responsibleUserId,
     details: redactedDetails,
   }).returning({ id: activityLog.id });
+  // On a caller-owned transaction the audit shares the caller's fate: a nested
+  // db.transaction would only open a savepoint, letting a failed insert roll back
+  // alone while a caller that swallows the error still commits its mutation.
   const [activity] = input.entityType === "issue"
-    ? await db.transaction(async tx => {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
-      return insert(tx as unknown as Db);
-    })
+    ? isTransactionHandle(db)
+      ? await notifyDeliveryWork(db, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`).then(() => insert(db))
+      : await db.transaction(async tx => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
+        return insert(tx as unknown as Db);
+      })
     : await insert(db);
 
   const payload = {

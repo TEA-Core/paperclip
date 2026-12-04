@@ -266,6 +266,7 @@ import {
   type RunOutputSilenceSummary,
   type WatchdogDecisionActor,
 } from "../../modules/active-run-watchdog/index.js";
+import { isTransactionHandle } from "../db-handle.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DbOrTransaction = Db | DbTransaction;
@@ -4504,7 +4505,7 @@ export function recoveryService(
         ? null
         : routing.ownerAgentId;
     const now = new Date();
-    const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
+    const actions = isTransactionHandle(database) ? issueRecoveryActionService(database) : recoveryActionsSvc;
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,

@@ -16,7 +16,7 @@ import type {
   GitHubAppCloudState,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import {
   githubBotCredentials,
   githubBotRequest,
@@ -215,6 +215,7 @@ export function githubChatWizardService(
     id: string,
     userId: string,
     input: GitHubAppRegistrationInput,
+    boardApiKeyId: string | null = null,
   ) {
     const bot = await endpoint(id, userId);
     if (bot.botExternalId)
@@ -229,13 +230,13 @@ export function githubChatWizardService(
         throw conflict(
           "Recover the existing App from GitHub settings; its registration cannot safely be repeated.",
         );
-      if (prior.handoff) return advance(id, userId);
+      if (prior.handoff) return advance(id, userId, boardApiKeyId);
       // The direct flow's hashed state cannot be reconstructed. Do not create a duplicate App.
       throw conflict(
         "An App registration is already pending. Complete its open GitHub page, or use existing-App recovery.",
       );
     }
-    await saveDraft(id, userId, input);
+    await saveDraft(id, userId, input, boardApiKeyId);
     // Only a fresh registration may import GitHub's initial selection. Old
     // drafts without this marker retain even an entirely disabled selection.
     if (
@@ -305,10 +306,11 @@ export function githubChatWizardService(
           handoff: { cloudId: nonce(), returnState, redemptionId: nonce() },
         })
         .returning();
-      await logActivity(tx as unknown as Db, {
+      await logActivityInTransaction(tx as unknown as Db, {
         companyId: bot.companyId,
         actorType: "user",
         actorId: userId,
+        boardApiKeyId: boardApiKeyId,
         action: "chat_github.registration_started",
         entityType: "tool_connection",
         entityId: bot.connectionId,
@@ -500,7 +502,7 @@ export function githubChatWizardService(
       session.expiresAt <= new Date() && !session.consumedAt &&
       !session.handoff.manifestClaimId;
   }
-  async function restartRegistration(id: string, userId: string, registrationId: string) {
+  async function restartRegistration(id: string, userId: string, registrationId: string, boardApiKeyId: string | null = null) {
     const bot = await endpoint(id, userId);
     const cloud = connector();
     if (!cloud) throw conflict("Restore Paperclip Cloud enrollment before continuing");
@@ -531,20 +533,21 @@ export function githubChatWizardService(
         expiresAt: new Date(Date.now() + 30 * 60_000),
         handoff: { cloudId: nonce(), returnState, redemptionId: nonce(), renewalOf: prior.id },
       }).returning();
-      await logActivity(tx as unknown as Db, {
-        companyId: bot.companyId, actorType: "user", actorId: userId,
+      await logActivityInTransaction(tx as unknown as Db, {
+        companyId: bot.companyId, actorType: "user", actorId: userId, boardApiKeyId: boardApiKeyId,
         action: "chat_github.registration_restarted", entityType: "tool_connection", entityId: bot.connectionId,
         details: { endpointId: id, registrationId: next!.id, previousRegistrationId: prior.id, appNotCreated: true },
       });
       return next!;
     });
     await setup(bot, { cloudRegistrationId: created.handoff!.cloudId, registrationStatus: "pending", stage: "connect" });
-    return advance(id, userId);
+    return advance(id, userId, boardApiKeyId);
   }
   async function saveDraft(
     id: string,
     userId: string,
     input: GitHubAppRegistrationInput,
+    boardApiKeyId: string | null = null,
   ) {
     const bot = await endpoint(id, userId);
     await db.transaction(async (tx) => {
@@ -569,10 +572,11 @@ export function githubChatWizardService(
           updatedAt: new Date(),
         })
         .where(eq(chatEndpoints.id, id));
-      await logActivity(tx as unknown as Db, {
+      await logActivityInTransaction(tx as unknown as Db, {
         companyId: bot.companyId,
         actorType: "user",
         actorId: userId,
+        boardApiKeyId: boardApiKeyId,
         action: "chat_github.draft_saved",
         entityType: "tool_connection",
         entityId: bot.connectionId,
@@ -581,7 +585,7 @@ export function githubChatWizardService(
     });
     return { saved: true as const };
   }
-  async function repairCloud(id: string, userId: string) {
+  async function repairCloud(id: string, userId: string, boardApiKeyId: string | null = null) {
     const bot = await endpoint(id, userId),
       session = await registration(bot),
       cloud = connector();
@@ -610,6 +614,7 @@ export function githubChatWizardService(
       companyId: bot.companyId,
       actorType: "user",
       actorId: userId,
+      boardApiKeyId: boardApiKeyId,
       action: "chat_github.webhook_repair_started",
       entityType: "tool_connection",
       entityId: bot.connectionId,
@@ -661,6 +666,7 @@ export function githubChatWizardService(
       companyId: bot.companyId,
       actorType: "user",
       actorId: userId,
+      boardApiKeyId: boardApiKeyId,
       action: "chat_github.webhook_repaired",
       entityType: "tool_connection",
       entityId: bot.connectionId,
@@ -670,11 +676,12 @@ export function githubChatWizardService(
   async function advance(
     id: string,
     userId: string,
+    boardApiKeyId: string | null = null,
   ): Promise<GitHubAppWizardState> {
     // Multiple open tabs for this manager share one operation, not concurrent vault writes.
     const key = `${id}:${userId}`;
     if (pending.has(key)) return pending.get(key)!;
-    const work = advanceOnce(id, userId);
+    const work = advanceOnce(id, userId, boardApiKeyId);
     pending.set(key, work);
     try {
       return await work;
@@ -685,6 +692,7 @@ export function githubChatWizardService(
   async function advanceOnce(
     id: string,
     userId: string,
+    boardApiKeyId: string | null = null,
   ): Promise<GitHubAppWizardState> {
     let bot = await endpoint(id, userId);
     if (["paused", "revoked"].includes(bot.status))
@@ -790,7 +798,7 @@ export function githubChatWizardService(
           session.handoff.webhookSecretHash !==
             hash(stored.webhookSecret ?? ""))
       ) {
-        await repairCloud(id, userId);
+        await repairCloud(id, userId, boardApiKeyId);
         bot = await endpoint(id, userId);
       }
       if (session.status !== "completed")

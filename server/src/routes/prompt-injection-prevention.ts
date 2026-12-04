@@ -25,7 +25,7 @@ export function promptInjectionPreventionRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId); assertBoard(req);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden();
-    res.json(await service.configure(companyId, getActorInfo(req).actorId, req.body));
+    res.json(await service.configure(companyId, getActorInfo(req).actorId, req.body, getActorInfo(req).boardApiKeyId));
   });
   router.get("/companies/:companyId/prompt-injection-prevention/models", async (req, res) => {
     const companyId = req.params.companyId as string, userId = getActorInfo(req).actorId;

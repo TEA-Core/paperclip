@@ -46,6 +46,7 @@ import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
 import {
   detachIssuesFromClosedExecutionWorkspace,
   executionWorkspaceService,
+  type TaskWorkspaceBindingPatch,
 } from "./execution-workspaces.js";
 import {
   inheritedExecutionWorkspaceBranchDeclined,
@@ -53,7 +54,7 @@ import {
   resolveEffectiveWorkspaceStrategyType,
   type ParsedExecutionWorkspaceMode,
 } from "./execution-workspace-policy.js";
-import { issueService, isStrictAncestorIssueIdOf } from "./issues.js";
+import { isStrictAncestorIssueIdOf } from "./issues.js";
 import { resolveIssueIdentifierAndDepth } from "./heartbeat/environment-selection.js";
 import { environmentService } from "./environments.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
@@ -253,7 +254,6 @@ export async function provisionIssueExecutionWorkspace(
   const issueId = input.issueId;
   const issueRef = input.issueRef;
 
-  const issuesSvc = issueService(db);
   const executionWorkspacesSvc = executionWorkspaceService(db);
   const environmentsSvc = environmentService(db);
   const workspaceOperationsSvc = workspaceOperationService(db);
@@ -1057,7 +1057,7 @@ export async function provisionIssueExecutionWorkspace(
   const issueProjectWorkspaceIdForBinding = issuePrefersAgentDefault
     ? null
     : resolvedProjectWorkspaceId;
-  const nextIssuePatch: Record<string, unknown> = {};
+  const nextIssuePatch: TaskWorkspaceBindingPatch = {};
   const postAttachIssuePatch: {
     executionWorkspaceId?: string;
     executionWorkspacePreference?: string;
@@ -1099,14 +1099,11 @@ export async function provisionIssueExecutionWorkspace(
       postAttachIssuePatch!.executionWorkspaceSettings = patchedSettings;
     }
     if (Object.keys(nextIssuePatch).length > 0) {
-      // This binding is produced BY the project's own policy, not supplied by an
-      // operator, so it must not trip the allowIssueOverride guard — otherwise an
-      // `allowIssueOverride: false` project could never provision any issue at all
-      // (SUP-13058).
-      // Ported from upstream #13442 (slice 2d): the tenancy guard narrows this UPDATE's WHERE
-      // to the agent's company. The fork extracted this block out of heartbeat.ts, so the fold's
-      // merge could not carry upstream's change here -- it lands in a file neither parent
-      // conflicts on and would otherwise be dropped in silence.
+      // Upstream's run-time binding (`bindTaskWorkspace`, as heartbeat/workspace-preparation
+      // does): the platform's own write, made while this run holds the task, so neither the
+      // operator workspace-selection guard nor the allowIssueOverride guard applies
+      // (SUP-13058). It records the workspace's privacy source, bumps the binding revision
+      // and is scoped to the agent's company (upstream #13442 tenancy guard).
       // NOT ported: upstream also passes `{ bindRuntimeSharedWorkspace: (warmReusableExecutionWorkspace
       // || nativeSharedWorkspace)
       // && workspace.mode === "shared_workspace" }`. That option THROWS `unprocessable` unless the
@@ -1114,11 +1111,7 @@ export async function provisionIssueExecutionWorkspace(
       // executionWorkspaceSettings.mode is "shared_workspace", which the fork's patch path does not
       // guarantee at this point. It only matters when enableIsolatedWorkspaces is OFF (it is ON in
       // prod), so it is deferred to an operator ruling rather than guessed at.
-      await issuesSvc.update(issueId, {
-        ...nextIssuePatch,
-        systemWorkspaceBinding: true,
-        companyGuard: agent.companyId,
-      });
+      await executionWorkspacesSvc.bindTaskWorkspace(agent.companyId, issueId, persistedExecutionWorkspace.id, nextIssuePatch);
       issueExecutionWorkspaceIdForRun = persistedExecutionWorkspace.id;
       issueProjectWorkspaceIdForRun = issueProjectWorkspaceIdForBinding ?? issueProjectWorkspaceIdForRun;
       if (shouldSwitchIssueToExistingWorkspace) {
@@ -1136,7 +1129,7 @@ export async function provisionIssueExecutionWorkspace(
   const bindIssueToRealizedExecutionWorkspace = async (workspace: ExecutionWorkspace | null) => {
     if (!issueId || !workspace || input.skipIssueBinding) return;
     const realizedIssueWorkspaceMode = issueExecutionWorkspaceModeForPersistedWorkspace(workspace.mode);
-    const realizedIssuePatch: Record<string, unknown> = {};
+    const realizedIssuePatch: TaskWorkspaceBindingPatch = {};
     if (issueExecutionWorkspaceIdForRun !== workspace.id) {
       realizedIssuePatch.executionWorkspaceId = workspace.id;
     }
@@ -1155,8 +1148,8 @@ export async function provisionIssueExecutionWorkspace(
       };
     }
     if (Object.keys(realizedIssuePatch).length === 0) return;
-    // Same system-binding marker as the bind above (SUP-13058).
-    await issuesSvc.update(issueId, { ...realizedIssuePatch, systemWorkspaceBinding: true });
+    // Same run-time binding as above (SUP-13058).
+    await executionWorkspacesSvc.bindTaskWorkspace(agent.companyId, issueId, workspace.id, realizedIssuePatch);
     issueExecutionWorkspaceIdForRun = workspace.id;
     issueProjectWorkspaceIdForRun = issueProjectWorkspaceIdForBinding ?? issueProjectWorkspaceIdForRun;
     if (shouldSwitchIssueToExistingWorkspace) {

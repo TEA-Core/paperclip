@@ -2476,6 +2476,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         !stillborn &&
         run.invocationSource !== "self_declared" &&
         !hostRestartMarker &&
+        // An expired legacy controller lease from another boot is restart evidence too: it keeps
+        // `process_lost` (and its restart-interrupted retry) instead of a launch-failure diagnosis.
+        !(run.runtimeMode === "legacy" && run.controllerBootId && run.controllerBootId !== legacyControllerBootId) &&
         !locallyTracked &&
         isDispatchUnlaunchedRun(
           run,

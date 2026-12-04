@@ -196,7 +196,7 @@ export async function retireSupersededTaskRetry(db: Db, input: {
  * transaction never contacts a provider. The normal wake queue owns execution. */
 export async function requestTaskRetry(input: {
   db: Db; companyId: string; issueId: string; actorId: string;
-  idempotencyKey: string; observedRunId: string | null; actorSource?: string;
+  idempotencyKey: string; observedRunId: string | null; actorSource?: string; boardApiKeyId?: string | null;
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
 }) {
@@ -328,6 +328,7 @@ export async function requestTaskRetry(input: {
       }
     }
     await persistActivity(db, { companyId: issue.companyId, actorType: "user", actorId: input.actorId,
+      boardApiKeyId: input.boardApiKeyId ?? null,
       action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,
       details: { requestId: active?.id ?? id, sourceRunId: latest.id, attachedToExistingWork: Boolean(active || busy) } });
     return { requestId: active?.id ?? id, accepted: true, stale: false, observedRunId: latest.id,

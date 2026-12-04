@@ -91,7 +91,7 @@ export async function adoptProjectSkillRepository(db: Db, companyId: string, wor
       ...setup,
     }).where(eq(projectSkillSources.id, binding.id));
     const { publication } = await persistActivity(database, { companyId, actorType: actor.type === 'agent' ? 'agent' : 'user',
-      actorId: actor.agentId ?? actor.userId ?? 'board', agentId: actor.agentId, runId: actor.runId,
+      actorId: actor.agentId ?? actor.userId ?? 'board', boardApiKeyId: actor.source === 'board_key' ? actor.keyId ?? null : null, agentId: actor.agentId, runId: actor.runId,
       action: 'project.skills_import_requested', entityType: 'project', entityId: workspace.projectId, details: { workspaceId, bindingId: binding.id } });
     // Publish only after the transaction completes (caller's route refreshes query state).
     return { bindingId: binding.id, publication };

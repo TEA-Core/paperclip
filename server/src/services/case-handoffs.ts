@@ -67,7 +67,7 @@ async function event(tx: Db, row: CaseHandoffRow, kind: "handoff_requested" | "h
     actorAgentId: who.actorType === "agent" ? who.actorId : null, runId,
     payload: { handoffId: row.id, issueId: row.issueId, phase: row.phase, version: row.version, destinationKind: row.destinationKind,
       fromAgentId: row.fromAgentId, toAgentId: row.toAgentId, workflowTransition: row.workflowTransition } });
-  const saved = await persistActivity(tx, { companyId: row.companyId, ...who,
+  const saved = await persistActivity(tx, { companyId: row.companyId, ...who, boardApiKeyId: actor?.source === "board_key" ? actor.keyId ?? null : null,
     agentId: who.actorType === "agent" ? who.actorId : null, runId, issueId: row.issueId,
     action: `case.${kind}`, entityType: "case", entityId: row.caseId, responsibleUserIdOverride: row.responsibleUserId,
     details: { handoffId: row.id, issueId: row.issueId, phase: row.phase, version: row.version, state: row.state, destinationKind: row.destinationKind,
@@ -475,7 +475,7 @@ export function caseHandoffService(db: Db) {
             actorRunId: source?.id ?? null, actorResponsibleUserId: actor.onBehalfOfUserId ?? actor.userId ?? null,
             workspaceSelectionActor: actor, originRunId: source?.id ?? null, idempotencyKey: `case-handoff:${id}`, allowDuplicate: true,
           }, tx);
-          publications.push((await persistActivity(tx, { companyId, ...who, agentId: actor.type === "agent" ? actor.agentId : null,
+          publications.push((await persistActivity(tx, { companyId, ...who, boardApiKeyId: actor.source === "board_key" ? actor.keyId ?? null : null, agentId: actor.type === "agent" ? actor.agentId : null,
             runId: source?.id ?? null, issueId: issue.id, action: "issue.created", entityType: "issue", entityId: issue.id,
             details: { identifier: issue.identifier, title: issue.title, parentId: issue.parentId,
               assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId, status: issue.status, source: "case_handoff" } })).publication);
@@ -490,7 +490,7 @@ export function caseHandoffService(db: Db) {
               baseRevisionId: null, createdByAgentId: actor.type === "agent" ? actor.agentId : null,
               createdByUserId: actor.type === "board" ? actor.userId ?? null : null, createdByRunId: source?.id ?? null,
               sourceTrust, lockedDocumentStrategy: "conflict" });
-            publications.push((await persistActivity(tx, { companyId, ...who, agentId: actor.type === "agent" ? actor.agentId : null,
+            publications.push((await persistActivity(tx, { companyId, ...who, boardApiKeyId: actor.source === "board_key" ? actor.keyId ?? null : null, agentId: actor.type === "agent" ? actor.agentId : null,
               runId: source?.id ?? null, issueId: issue.id, action: "issue.document_created", entityType: "issue", entityId: issue.id,
               details: { key: saved.document.key, documentId: saved.document.id, title: saved.document.title,
                 format: saved.document.format, revisionNumber: saved.document.latestRevisionNumber, source: "case_handoff" } })).publication);
@@ -579,7 +579,7 @@ export function caseHandoffService(db: Db) {
         if (actor.type === "agent" && actor.runId) await assertAgentRunWriteAllowed(tx as unknown as Db, row.companyId, { agentId: actor.agentId, runId: actor.runId });
         const [updated] = await tx.update(caseHandoffs).set({ nextAttemptAt: new Date(), lastError: null, lastErrorCode: null, updatedAt: new Date() })
           .where(and(eq(caseHandoffs.id, row.id), inArray(caseHandoffs.state, PENDING))).returning();
-        if (updated) publication = (await persistActivity(tx as unknown as Db, { companyId: row.companyId, ...identity(actor),
+        if (updated) publication = (await persistActivity(tx as unknown as Db, { companyId: row.companyId, ...identity(actor), boardApiKeyId: actor.source === "board_key" ? actor.keyId ?? null : null,
           agentId: actor.type === "agent" ? actor.agentId : null, runId: actor.runId, issueId: row.issueId,
           action: "case.handoff_retry_requested", entityType: "case", entityId: row.caseId, details: { handoffId: row.id } })).publication;
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.caseHandoffs, row.id); return updated ?? row;

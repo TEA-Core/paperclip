@@ -5,7 +5,7 @@ import { conflict, forbidden, notFound } from "../errors.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { accessService } from "./access.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 
 export async function readAgentProjectAccess(db: Db, actor: AuthorizationActor, companyId: string, agentId: string): Promise<AgentProjectAccess> {
   const [agent] = await db.select({ permissions: agents.permissions, status: agents.status }).from(agents)
@@ -22,7 +22,7 @@ export async function readAgentProjectAccess(db: Db, actor: AuthorizationActor, 
 }
 
 /** An additive operation under the agent row lock, never a stale policy replacement. */
-export async function addAgentProjectAccess(db: Db, actor: AuthorizationActor, companyId: string, agentId: string, projectIds: string[]) {
+export async function addAgentProjectAccess(db: Db, actor: AuthorizationActor, companyId: string, agentId: string, projectIds: string[], boardApiKeyId: string | null = null) {
   if (actor.type !== "board") throw forbidden("Board access required");
   const publications: ActivityPublication[] = [];
   const result = await db.transaction(async tx => {
@@ -58,7 +58,7 @@ export async function addAgentProjectAccess(db: Db, actor: AuthorizationActor, c
       await tx.update(agents).set({ permissions: { ...agent.permissions, authorizationPolicy: {
         ...policy, trustBoundary: { ...boundary, mode: "low_trust_review", companyId, projectIds: next },
       } }, updatedAt: new Date() }).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
-      await logActivity(transactionDb, { companyId, actorType: "user", actorId: actor.userId ?? "local-board",
+      await logActivityInTransaction(transactionDb, { companyId, actorType: "user", actorId: actor.userId ?? "local-board", boardApiKeyId: boardApiKeyId,
         action: "agent.project_access_added", entityType: "agent", entityId: agentId,
         details: { addedProjectIds: added, trustPreset: "low_trust_review" } }, publications);
     }
