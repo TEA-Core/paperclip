@@ -1345,6 +1345,9 @@ export async function claimNativeRestartRecoveries(input: {
         ...common,
       } satisfies NativeRestartRecoveryClaim;
     }).catch((error: unknown) => {
+      // Fork: a lock conflict takes the fresh-transaction retry below and then
+      // the bounded lock-retry ladder; every other failure is deferred here.
+      if (isRecoveryClaimLockConflict(error)) throw error;
       // The whole candidate transaction rolled back, so this run's state is
       // unchanged and nothing was claimed. Keep the obligation on the existing
       // recovery deadline and continue the batch: one run must not stop

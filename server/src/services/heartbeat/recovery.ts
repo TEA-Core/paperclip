@@ -1082,12 +1082,19 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           disposition.kind === "bootstrap_incomplete",
       );
       for (const disposition of dispositions) {
-        if ((disposition.kind === "awaiting_evidence" || disposition.kind === "blocked") && disposition.retryAt) {
+        // Fork: skip-locked row contention (`recovery_rows_busy`) and a repeated
+        // lock timeout both take the bounded lock-retry ladder, whose cap is
+        // operator-visible, instead of a silent per-second re-dispatch.
+        const lockDeferred = disposition.kind === "deferred_lock_conflict"
+          || (disposition.kind === "awaiting_evidence" && disposition.reason === "recovery_rows_busy");
+        if (!lockDeferred && (disposition.kind === "awaiting_evidence" || disposition.kind === "blocked") && disposition.retryAt) {
           scheduleNativeSessionResumeDispatch(disposition.runId, disposition.retryAt, "restart");
         }
-        if (disposition.kind === "deferred_lock_conflict") {
+        if (lockDeferred) {
           const attempt = options?.lockRetry?.attempt ?? 0;
           if (attempt < MAX_NATIVE_RESTART_RECOVERY_LOCK_RETRIES) {
+            // No ownership decision was made for a locked row. Writing an event
+            // would wait on that same row and defeat the non-blocking startup scan.
             scheduleNativeRestartRecoveryLockRetry(disposition.runId, attempt + 1, intent);
             continue;
           }
@@ -1104,9 +1111,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             "native restart recovery exhausted fast lock retries; periodic retry scheduled, inspect persistent contention",
           );
         }
-        // No ownership decision was made for a locked row. Writing an event
-        // would wait on that same row and defeat the non-blocking startup scan.
-        if (disposition.kind === "awaiting_evidence" && disposition.reason === "recovery_rows_busy") continue;
         if (disposition.kind === "blocked" && disposition.transitionUnchanged) continue;
         // Claims are already committed and must still dispatch, so one failed
         // audit write cannot stop the rest of the batch.
@@ -1124,11 +1128,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           await appendRunEvent(run, {
             eventType: "native.recovery.transition",
             stream: "system",
-            level: disposition.kind === "deferred_lock_conflict" ? "error"
+            level: lockDeferred ? "error"
               : disposition.kind === "blocked" || (disposition.kind === "awaiting_evidence"
               && disposition.reason === NATIVE_RESTART_RECOVERY_FAILED) ? "warn" : "info",
-            message:
-              disposition.kind === "reattach_existing_runner" ||
+            message: lockDeferred
+              ? "Native restart recovery exhausted fast lock retries; periodic retry scheduled, inspect persistent contention"
+              : disposition.kind === "reattach_existing_runner" ||
               disposition.kind === "reattach_remote_runner"
                 ? options?.trigger === "same_run_retry" ? "Reattaching to the existing remote runner to resume this run" : "Recovering the existing native runner process after server restart"
                 : disposition.kind === "resume_dead_runner"
@@ -1141,8 +1146,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                       ? "Native restart recovery is waiting for safe ownership evidence"
                       : disposition.kind === "already_finalized"
                         ? "Native restart recovery found an already-finalized result"
-                        : disposition.kind === "deferred_lock_conflict"
-                          ? "Native restart recovery exhausted fast lock retries; periodic retry scheduled, inspect persistent contention"
                         : disposition.reason === "native_startup_cleanup_pending"
                           ? "Native startup timed out; cancellation and verified cleanup are queued"
                           : "Native restart recovery blocked ambiguous or conflicting ownership",
@@ -1151,13 +1154,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
               recoveryRequestId: isClaim
                 ? disposition.recoveryRequestId
                 : (intent?.recoveryRequestId ?? null),
-              runnerDisposition: disposition.kind,
+              runnerDisposition: lockDeferred ? "deferred_lock_conflict" : disposition.kind,
               ...(isClaim
                 ? {
                     controllerGeneration: disposition.controllerGeneration,
                     providerAttempt: disposition.providerAttempt,
                   }
-                : disposition.kind === "deferred_lock_conflict"
+                : lockDeferred
                   ? { reason: "lock_retry_exhausted", retryAttempts: options?.lockRetry?.attempt ?? 0 }
                   : { reason: disposition.reason }),
               ...(disposition.kind === "reattach_existing_runner"
