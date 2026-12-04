@@ -1719,6 +1719,45 @@ describe("worktree helpers", () => {
     }
   });
 
+  it.each(["symlink", "dangling", "hardlink"] as const)(
+    "replaces a %s skip marker without writing through it when ensure-seeded records the skip",
+    async (kind) => {
+      const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), `paperclip-worktree-linked-skip-${kind}-`));
+      const originalCwd = process.cwd();
+      try {
+        const repoRoot = path.join(tempRoot, "repo");
+        fs.mkdirSync(repoRoot, { recursive: true });
+        process.chdir(repoRoot);
+        await worktreeInitCommand({ seed: false, fromConfig: path.join(tempRoot, "missing.json"), home: path.join(tempRoot, "instances") });
+        const configPath = path.join(fs.realpathSync(repoRoot), ".paperclip/config.json");
+        const markerPath = path.join(repoRoot, ".paperclip/seed-skip-no-source");
+        const outside = path.join(tempRoot, "outside");
+        fs.mkdirSync(outside);
+        const victim = path.join(outside, "victim");
+        const victimBytes = "outside file bytes\n";
+        fs.writeFileSync(victim, victimBytes);
+        const dangling = path.join(outside, "dangling");
+        if (kind === "symlink") fs.symlinkSync(victim, markerPath);
+        if (kind === "dangling") fs.symlinkSync(dangling, markerPath);
+        if (kind === "hardlink") fs.linkSync(victim, markerPath);
+
+        await expect(ensureWorktreeSeeded({ config: configPath, fromConfig: configPath }, { seedDatabase: vi.fn() }))
+          .resolves.toEqual({ seeded: false, reason: "no_source" });
+
+        expect(fs.readFileSync(victim, "utf8")).toBe(victimBytes);
+        expect(fs.statSync(victim).nlink).toBe(1);
+        expect(fs.existsSync(dangling)).toBe(false);
+        const markerStat = fs.lstatSync(markerPath);
+        expect(markerStat.isFile()).toBe(true);
+        expect(markerStat.nlink).toBe(1);
+        expect(JSON.parse(fs.readFileSync(markerPath, "utf8")).reason).toBe("source-config-is-target-config");
+      } finally {
+        process.chdir(originalCwd);
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("persists the current agent jwt secret into the worktree env file", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-worktree-jwt-"));
     const repoRoot = path.join(tempRoot, "repo");
