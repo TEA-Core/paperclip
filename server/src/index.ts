@@ -1,7 +1,7 @@
 /// <reference path="./types/express.d.ts" />
 import { registerNativeCancellationDelivery } from "./services/native-runtime/native-cancellation-delivery.js";
 import { registerNativeRuntimeResponseDelivery } from "./services/native-runtime/native-runtime-response-delivery.js";
-import { attentionRetentionService, registerAttentionRetentionWork } from "./services/attention-retention.js";
+import { attentionRetentionService, createForkAttentionRetentionSweep, registerAttentionRetentionWork } from "./services/attention-retention.js";
 import { registerRoutineExecutionStatusWork } from "./services/routine-execution-status-work.js";
 import { routineExecutionStatusService } from "./services/routine-run-status.js";
 import { registerMergeConfirmationWork } from "./services/merged-pr-confirmation-work.js";
@@ -137,6 +137,7 @@ import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "./middleware/auth.js";
 import {
   feedbackService,
+  attentionService,
   applyManagedEnvironments,
   backfillPrincipalAccessCompatibility,
   backfillLegacyToolOAuthTokens,
@@ -1952,11 +1953,28 @@ async function startServerWithDatabaseTeardown(
           );
         }
 
-        // Orphan reaping is owned by the residual-recovery work registered below;
-        // startup no longer reaps inline. The periodic fork chain still passes
-        // `selfDeclaredRunTtlMs` to `reapOrphanedRuns` for self-declared runs.
-        // B2: repair cards left stranded by the restart, using B1's
-        // resultJson.hostRestart marker on the last run when recovery has set it.
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const result = await timeStartupRecovery("orphan_reaping", () => heartbeat.reapOrphanedRuns({ selfDeclaredRunTtlMs: config.selfDeclaredRunTtlMs }));
+            logger.info(
+              { reaped: result.reaped, runIds: result.runIds },
+              "startup reap of orphaned heartbeat runs complete",
+            );
+            break;
+          } catch (err) {
+            if (attempt < 2) {
+              logger.warn({ err, attempt }, "startup reap failed, retrying");
+            } else {
+              logger.error(
+                { err },
+                "startup reap of orphaned heartbeat runs failed after retry - periodic reaper will serve as degraded backstop",
+              );
+            }
+          }
+        }
+
+        // B2: repair cards left stranded by the restart. Runs after the reap
+        // above so B1's resultJson.hostRestart marker is present on the last run.
         try {
           const strandSweep = await heartbeat.sweepHostRestartStrandedIssues();
           if (strandSweep.reArmed.length > 0 || strandSweep.escalated.length > 0) {
@@ -1968,7 +1986,7 @@ async function startServerWithDatabaseTeardown(
         } catch (err) {
           logger.error(
             { err },
-            "startup host-restart strand sweep failed - periodic recovery will serve as degraded backstop",
+            "startup host-restart strand sweep failed - it runs again on the next startup",
           );
         }
 
@@ -2114,7 +2132,8 @@ async function startServerWithDatabaseTeardown(
     }
 
     if (config.heartbeatSchedulerEnabled) await heartbeat.registerResidualRecoveryWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready;
+      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
+      { selfDeclaredRunTtlMs: config.selfDeclaredRunTtlMs }).ready;
     if (config.heartbeatSchedulerEnabled) await heartbeat.registerActiveRunSilenceWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready;
     if (config.heartbeatSchedulerEnabled) await heartbeat.registerIssueStateRecoveryWork(deliveryWork,
@@ -2202,6 +2221,7 @@ async function startServerWithDatabaseTeardown(
     if (config.heartbeatSchedulerEnabled) await heartbeat.registerStoppedInstructionCollectionWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
 
+    const runForkAttentionRetentionSweep = createForkAttentionRetentionSweep(db as any, attentionService(db as any), retentionExecutor);
     const runStartupHousekeeping = async () => {
       const step = (name: string, work: () => Promise<unknown>) =>
         work().catch((err: unknown) => {
@@ -2242,6 +2262,7 @@ async function startServerWithDatabaseTeardown(
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
       await step("attention_retention", () => registerAttentionRetentionWork(deliveryWork, attentionRetentionService(db as any),
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
+      await step("fork_attention_retention_sweep", runForkAttentionRetentionSweep);
     };
 
     const createHeartbeatSchedulerTick = () => () => {
@@ -2261,6 +2282,9 @@ async function startServerWithDatabaseTeardown(
         scheduleCarrierOrphanJanitor();
         scheduleCarrierStrandedSurface();
         scheduleToastReadabilitySweep();
+        trackHeartbeatSchedulerWork(runForkAttentionRetentionSweep().catch((err: unknown) => {
+          logger.error({ err }, "fork attention retention sweep failed");
+        }));
 
         // SUP-13949: deliberately outside the scheduling-suppression gate below.
         // Quiescing dispatch must not also stop reclaiming the processes of

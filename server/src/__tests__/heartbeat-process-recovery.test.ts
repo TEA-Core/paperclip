@@ -3880,6 +3880,30 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(run?.error).toContain(currentBootId!);
   });
 
+  it("re-arms a card whose legacy run was mid-run once startup recovery reaps then sweeps", async () => {
+    const { issueId, runId } = await seedRunFixture({
+      processPid: 999_999_999,
+      processLossRetryCount: 1,
+      contextSnapshot: { [HOST_BOOT_ID_CONTEXT_KEY]: "boot-previous-host" },
+    });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, [HOST_BOOT_ID_CONTEXT_KEY]: "boot-previous-host" } })
+      .where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ status: "in_review", monitorNextCheckAt: null, monitorAttemptCount: 1, executionState: {
+      status: "idle", currentStageId: null, currentStageIndex: null, currentStageType: null, currentParticipant: null,
+      returnAssignee: null, reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+      monitor: { status: "triggered", nextCheckAt: null, lastTriggeredAt: new Date().toISOString(), attemptCount: 1,
+        notes: null, scheduledBy: "assignee", maxAttempts: 5, clearedAt: null, clearReason: null },
+    } }).where(eq(issues.id, issueId));
+    const heartbeat = heartbeatService(db);
+
+    await heartbeat.reapOrphanedRuns();
+    const report = await heartbeat.sweepHostRestartStrandedIssues();
+
+    expect(report.reArmed).toEqual([issueId]);
+    const [card] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(card?.monitorNextCheckAt).toBeInstanceOf(Date);
+  });
+
   it("does not mark a host restart when the recorded boot id matches the current one", async () => {
     const currentBootId = await resolveHostBootId();
     expect(typeof currentBootId).toBe("string");

@@ -1,8 +1,9 @@
 import { and, eq, getTableColumns, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { agents, decisionRetention, decisions, heartbeatRuns,
+import { agents, companies, decisionRetention, decisions, heartbeatRuns,
   issueApprovals, issueRecoveryActions, issueThreadInteractions, issues, approvals, type Db } from "@paperclipai/db";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { HUMAN_RECOVERY_OWNER_TYPES, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, listFailedRunsWithNewerRun, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
+import type { attentionService } from "./attention.js";
 import { decisionRetentionService, DEFAULT_DECISION_ARCHIVE_DAYS } from "./decision-retention.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -13,6 +14,7 @@ import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
 import type { AttentionRetentionScope } from "./retention-work-notifications.js";
+import { throttledSingleFlight } from "./throttled-single-flight.js";
 
 const archiveDelay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
 const kinds = ["decision", "issue_thread_interaction", "recovery_action", "blocker_attention", "review",
@@ -321,4 +323,19 @@ export function registerAttentionRetentionWork(coordinator: ReturnType<typeof cr
       && (!scope?.issueIds?.length || entry.issueId !== null && scope.issueIds.includes(entry.issueId)),
     load: service.load, check: service.check,
   }, canRun);
+}
+
+export function createForkAttentionRetentionSweep(db: Db, attention: Pick<ReturnType<typeof attentionService>, "list">,
+  retention: Pick<ReturnType<typeof decisionRetentionService>, "autoArchive">) {
+  return throttledSingleFlight(async () => {
+    const activeCompanies = await db.select({ id: companies.id }).from(companies).where(eq(companies.status, "active"));
+    let archived = 0;
+    for (const company of activeCompanies) {
+      const feed = await attention.list(company.id, { includeDismissed: true, all: true, allowUnscopedAll: true });
+      const items = feed.items.filter(item => item.sourceKind === "recovery_rate_alert" || item.sourceKind === "recovery_action"
+        && !(HUMAN_RECOVERY_OWNER_TYPES as readonly unknown[]).includes(item.subject.metadata?.ownerType));
+      archived += await retention.autoArchive({ companyId: company.id, items });
+    }
+    return archived;
+  }, { minIntervalMs: 5 * 60_000 });
 }

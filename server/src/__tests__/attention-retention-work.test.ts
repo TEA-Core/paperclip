@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { subscribeDatabaseWork, authUsers, companyMemberships, agents, approvals, budgetIncidents, budgetPolicies, companies, createDb, applyPendingMigrations, decisionArchiveNotificationOutbox,
   decisionRetention, decisions, costEvents, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueRecoveryActions,
   issueRelations, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import { attentionRetentionService, registerAttentionRetentionWork } from "../services/attention-retention.js";
+import { attentionRetentionService, createForkAttentionRetentionSweep, registerAttentionRetentionWork } from "../services/attention-retention.js";
 import { workspaceOperationService } from "../services/workspace-operations.js";
 import * as workspaceOperationLogs from "../services/workspace-operation-log-store.js";
 import { budgetService, flushBudgetEvaluationWork } from "../services/budgets.js";
@@ -161,6 +161,28 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     expect(ticks.every(count => count > 0)).toBe(true);
     process.stdout.write(JSON.stringify({ baselineStatementsPer30sTick: ticks, treatmentIdle300s: 0 }) + "\n");
     await start(); await quiet();
+  });
+
+  it("auto-archives a stale recovery-rate alert and a stale agent-owned recovery row", async () => {
+    const source = await insertIssue("done"), parked = await insertIssue("in_progress");
+    const alertClock = old().getTime();
+    const lastWeek = new Date(alertClock - 28 * 86_400_000);
+    await db.insert(heartbeatRuns).values(Array.from({ length: 100 }, () => ({ companyId, agentId,
+      invocationSource: "assignment", status: "succeeded", createdAt: lastWeek })));
+    const action = (sourceIssueId: string, values: Partial<typeof issueRecoveryActions.$inferInsert>) => ({ companyId, sourceIssueId,
+      kind: "legacy_execution_requires_reconciliation", status: "resolved", outcome: "restored", ownerType: "agent",
+      ownerAgentId: agentId, cause: "legacy_execution_requires_reconciliation", fingerprint: randomUUID(), evidence: {},
+      nextAction: "recover", createdAt: lastWeek, updatedAt: lastWeek, ...values });
+    const incidents = await Promise.all(Array.from({ length: 8 }, () => insertIssue("done")));
+    await db.insert(issueRecoveryActions).values([source, ...incidents].map(issue => action(issue.id, {})));
+    const [agentOwned] = await db.insert(issueRecoveryActions).values(action(parked.id, { status: "active", outcome: null,
+      cause: "workspace_validation_failed", wakePolicy: { type: "manual_repair_required" }, createdAt: old(), updatedAt: old() })).returning();
+
+    await createForkAttentionRetentionSweep(db, attentionService(db, { now: () => alertClock }), decisionRetentionService(db))();
+
+    const rows = await db.select().from(decisionRetention).where(eq(decisionRetention.companyId, companyId));
+    expect(rows.find(row => row.sourceKind === "recovery_rate_alert")?.archivedAt).toBeInstanceOf(Date);
+    expect((await state("recovery_action", agentOwned!.id))?.archivedAt).toBeInstanceOf(Date);
   });
 
   it("has no recurring SQL when empty or when terminal source history remains", async () => {

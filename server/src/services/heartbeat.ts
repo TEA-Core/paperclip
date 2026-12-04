@@ -4994,9 +4994,10 @@ export function heartbeatService(
     computeTaskDrain,
     applyTaskDrain,
 
-    registerResidualRecoveryWork: (coordinator: Parameters<typeof registerResidualRecoveryOwner>[0], canRun: () => boolean) =>
+    registerResidualRecoveryWork: (coordinator: Parameters<typeof registerResidualRecoveryOwner>[0], canRun: () => boolean,
+      options?: Parameters<typeof registerResidualRecoveryOwner>[3]) =>
       registerResidualRecoveryOwner(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
-        async () => !(await getSchedulingSuppression(true)).suppressed),
+        async () => !(await getSchedulingSuppression(true)).suppressed, options),
     registerActiveRunSilenceWork: (coordinator: Parameters<typeof recovery.registerActiveRunSilenceWork>[0], canRun: () => boolean) =>
       recovery.registerActiveRunSilenceWork(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
         async scope => recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff() }),
