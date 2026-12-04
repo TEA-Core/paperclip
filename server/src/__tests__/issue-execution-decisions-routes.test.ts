@@ -2300,7 +2300,8 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     let raced = false;
     const transact = db.transaction.bind(db);
     const transactionSpy = vi.spyOn(db, "transaction").mockImplementation((async (...args) => {
-      if (!raced) {
+      // Same as raceAtDecisionTransaction: skip upstream's per-row activity transactions.
+      if (!raced && !(new Error().stack?.includes("persistActivity") ?? false)) {
         raced = true;
         await db.update(issues).set({ deliveryRequirement: to })
           .where(eq(issues.id, fixture.issue.id));
@@ -2345,7 +2346,8 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
     let raced = false;
     const transact = db.transaction.bind(db);
     const transactionSpy = vi.spyOn(db, "transaction").mockImplementation((async (...args) => {
-      if (!raced) {
+      // Same as raceAtDecisionTransaction: skip upstream's per-row activity transactions.
+      if (!raced && !(new Error().stack?.includes("persistActivity") ?? false)) {
         raced = true;
         // The appended stage is incomplete, so the ladder no longer reads as terminally approved under
         // the locked policy and the locked preflight would otherwise skip its binding check entirely.

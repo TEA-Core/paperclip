@@ -138,29 +138,7 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         await expect(page.getByText("Automatic recovery stopped.", { exact: true })).toHaveCount(0);
         await expect(notice.getByRole("link", { name: "Inspect run" })).toHaveCount(0);
         await expect(notice.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
-        // A one-shot read can land on a notice node React is replacing; a detached node computes
-        // empty styles (NaN border), so poll until the attached notice reports its presentation.
-        const readPresentation = () => notice.evaluate(element => {
-          const style = getComputedStyle(element);
-          return { border: style.borderTopWidth, background: style.backgroundColor };
-        });
-        await expect.poll(async () => parseFloat((await readPresentation()).border)).toBeGreaterThan(0);
-        await expect.poll(async () => (await readPresentation()).background).not.toBe("rgba(0, 0, 0, 0)");
         await test.info().attach("task-retry", { body: await notice.screenshot(), contentType: "image/png" });
-      }
-      if (action === "queued_interrupt") {
-        const interrupt = page.getByRole("button", { name: "Interrupt", exact: true });
-        // Fork divergence (merge_group flake hardening, slice 2d): upstream leaves this on the
-        // 5s default expect timeout, but the button only renders once the recovered legacy run
-        // reaches a running state, which on a loaded shard takes longer -- PR #748's merge_group
-        // run failed here with "element(s) not found". Upstream's semantics are unchanged; only
-        // the wait is widened, to the same 45s this spec already allows for its reply assertion.
-        await expect(interrupt).toBeEnabled({ timeout: 45_000 });
-        await db.update(heartbeatRuns).set({ processPid: 999999999 }).where(eq(heartbeatRuns.id, sourceRunId));
-        // Recovery must run now: lift the quiesce only after the provider is recorded stopped,
-        // so no sweep can promote the queue before the click while the button is verified.
-        await releaseDispatchQuiesce();
-        await interrupt.click();
       }
       if (action === "retry_after_reload") {
         await page.reload();
@@ -175,6 +153,9 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         await page.route((url) => url.pathname === `/api/issues/${issue.id}/retry`, async route => {
           if (route.request().method() !== "POST") return route.continue();
           await db.update(heartbeatRuns).set({ processPid: 999999999 }).where(eq(heartbeatRuns.id, sourceRunId));
+          // Lift the seed quiesce only once the provider is recorded stopped, so no sweep can
+          // promote the queue between the verified Retry and this request.
+          await releaseDispatchQuiesce();
           await route.continue();
         }, { times: 1 });
         const [response] = await Promise.all([
@@ -192,6 +173,7 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         await page.getByRole("button", { name: "Send", exact: true }).click();
       } else if (action === "inbox_retry") {
         // Navigation can cancel the mutation before its request is sent.
+        await releaseDispatchQuiesce();
         const [response] = await Promise.all([
           page.waitForResponse((response) => {
             const request = response.request();

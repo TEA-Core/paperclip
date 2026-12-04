@@ -839,8 +839,11 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     const f = await fixture();
     await fs.writeFile(path.join(f.cwd, ".git"), `gitdir: ${path.join(f.cwd, "missing-admin")}\n`);
     const result = await f.expire();
+    // Git 2.56.0 changed this gitfile error to "gitfile does not point to a valid repository"
+    // (setup.c read_gitfile_error_die); older Git says "not a git repository".
     expect(result).toMatchObject({ expired: false, skipReason: "inspection_failed",
-      failure: { name: "Error", code: expect.any(String), at: expect.stringMatching(/^at /), stderr: expect.stringContaining("not a git repository") } });
+      failure: { name: "Error", code: expect.any(String), at: expect.stringMatching(/^at /),
+        stderr: expect.stringMatching(/not a git repository|gitfile does not point to a valid repository/) } });
     expect(await exists(f.cwd)).toBe(true);
   });
 

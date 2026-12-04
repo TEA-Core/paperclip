@@ -287,8 +287,8 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     await heartbeat.resumeQueuedRuns();
     const [delivered] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
     expect(delivered.runId).toBeTruthy();
+    expect(await waitForCondition(async () => countExecuteCallsForRun(delivered.runId!) === 1)).toBe(true);
     await heartbeat.waitForRunExecutionDrain(delivered.runId!);
-    expect(countExecuteCallsForRun(delivered.runId!)).toBe(1);
     expect((await heartbeat.getRun(delivered.runId!))?.contextSnapshot).toMatchObject({ wakeCommentIds: [comment.id] });
     await heartbeat.resumeQueuedRuns();
     expect(countExecuteCallsForRun(delivered.runId!)).toBe(1);

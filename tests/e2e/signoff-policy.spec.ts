@@ -44,6 +44,8 @@ interface AgentAuth {
   token: string;
   keyId: string;
   request: APIRequestContext;
+  /** The fixture run stays alive on purpose (the approver), so a running run is settled. */
+  keepsRunLive?: boolean;
 }
 
 interface TestContext {
@@ -313,22 +315,22 @@ async function lockRunIdForAgent(
 
 async function waitForFixtureRun(
   board: APIRequestContext,
-  agentId: string,
+  agent: AgentAuth,
   issueId: string,
   runId: string,
   allowCancelledLock = false,
 ) {
   // Negative authorization cases deliberately invoke a non-participant. Leave
   // their API rejection intact instead of waiting for a run they cannot own.
-  if ((await getIssueRunLockState(board, issueId)).assigneeAgentId !== agentId) return;
+  if ((await getIssueRunLockState(board, issueId)).assigneeAgentId !== agent.agentId) return;
   const waitBudgetMs = wakeupWaitBudgetMs();
   const deadline = Date.now() + waitBudgetMs;
   let status: string | null = null;
   do {
-    const run = await fetchVerifiedRun(board, runId, agentId, issueId);
+    const run = await fetchVerifiedRun(board, runId, agent.agentId, issueId);
     expect(run, "Fixture run must belong to the acting agent and issue").not.toBeNull();
     status = run!.status;
-    if (status === "succeeded") return true;
+    if (status === "succeeded" || (status === "running" && agent.keepsRunLive)) return true;
     if (status === "cancelled" && allowCancelledLock) return false;
     expect(["queued", "running"], `Fixture run ${runId} ended as ${status} (errorCode=${run!.errorCode ?? "unavailable"})`).toContain(status);
     await new Promise((resolve) => setTimeout(resolve, WAKEUP_POLL_INTERVAL_MS));
@@ -355,7 +357,7 @@ async function retryAgentPatchWithCurrentLockOnConflict(
     // run we first invoked. Let that exact verified run settle before PATCH.
     // Recovery can cancel the selected lock while this wait is in flight.
     // Read the current lock again; never PATCH under that cancelled run.
-    if (!(await waitForFixtureRun(board, agent.agentId, issueId, lockedRunId, true))) continue;
+    if (!(await waitForFixtureRun(board, agent, issueId, lockedRunId, true))) continue;
     res = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
       headers: { "X-Paperclip-Run-Id": lockedRunId },
       data: patchData,
@@ -397,7 +399,7 @@ async function agentPatch(
   const runId = await invokeHeartbeat(board, agent.agentId, issueId);
   // The fixture process only prints "done". Let its startup and cleanup settle
   // before a simulated decision reassigns the issue and cancels that process.
-  await waitForFixtureRun(board, agent.agentId, issueId, runId);
+  await waitForFixtureRun(board, agent, issueId, runId);
   const patchWith = (patchRunId: string) =>
     agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
       headers: { "X-Paperclip-Run-Id": patchRunId },
@@ -412,7 +414,7 @@ async function agentPatch(
     // run-lock race — leave it for the caller to assert on.
     if (issueRunLock.assigneeAgentId !== agent.agentId) break;
     const retryRunId = await lockRunIdForAgent(board, agent, issueRunLock, runId);
-    if (!(await waitForFixtureRun(board, agent.agentId, issueId, retryRunId, true))) continue;
+    if (!(await waitForFixtureRun(board, agent, issueId, retryRunId, true))) continue;
     res = await patchWith(await lockRunIdForAgent(board, agent, issueRunLock, runId));
   }
   return res;
@@ -427,7 +429,7 @@ async function agentCheckoutAndPatch(
   patchData: Record<string, unknown>,
 ) {
   const runId = await invokeHeartbeat(board, agent.agentId, issueId);
-  await waitForFixtureRun(board, agent.agentId, issueId, runId);
+  await waitForFixtureRun(board, agent, issueId, runId);
   const directPatchRes = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
     headers: { "X-Paperclip-Run-Id": runId },
     data: patchData,
@@ -579,12 +581,10 @@ async function setupCompany(boardRequest: APIRequestContext): Promise<TestContex
   // approver sends its close from inside a live run, so this run stays alive
   // for the per-test timeout (60_000 ms in tests/e2e/playwright.config.ts) and
   // then exits by itself.
-  const approver = await createAgent(
-    "Approver",
-    "cto",
-    "CTO",
-    "setTimeout(() => process.stdout.write('done\\n'), 60_000)",
-  );
+  const approver: AgentAuth = {
+    ...await createAgent("Approver", "cto", "CTO", "setTimeout(() => process.stdout.write('done\\n'), 60_000)"),
+    keepsRunLive: true,
+  };
 
   return {
     companyId,
