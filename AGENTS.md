@@ -135,7 +135,7 @@ This repo has three separate data paths. Do not confuse them. Match a change to 
 - **The run log** holds rows in the local `heartbeat_run_events` table. The data stays in the instance database. Its paths are:
   - `doc/run-log-events.md`
   - `packages/db/src/schema/heartbeat_run_events.ts`
-  - the append path `appendRunEvent` in `server/src/services/heartbeat.ts`
+  - the append path `appendRunEvent` in `server/src/services/heartbeat/run-lifecycle.ts`
 
 Apply a review level that matches the path:
 

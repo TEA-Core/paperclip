@@ -293,6 +293,8 @@ The route applies the existing company access checks.
 Migration `0353_daily_onslaught.sql` maps the current status of each agent.
 Active execution states become `ready`.
 Paused, pending, and terminated agents retain their current meaning.
+Migration `0413_fork_tombstone_lifecycle_state.sql` then records deleted
+agent tombstones (`status = 'deleted'`) as `terminated`.
 The migration retains each existing pause reason as a hold.
 It does not provision external resources or record a successful harness test.
 Resource backfill is a separate task.

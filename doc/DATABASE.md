@@ -139,7 +139,7 @@ storage.
 Run-context lookups use expression indexes for both `context_snapshot.issueId`
 and `context_snapshot.paperclipIssue.id`. Task creation provenance has its own
 company-scoped expression index that follows the query's native issue ID and
-legacy `issueId`/`taskId`/`taskKey` precedence. Migration 0345 builds the two new
+legacy `issueId`/`taskId`/`taskKey` precedence. Migration 0378 builds the two new
 indexes concurrently and can resume an interrupted build without blocking run
 writes for the full build. The indexes add storage and run-write overhead; they
 do not change task visibility or secret redaction.
@@ -721,11 +721,11 @@ Your Drizzle schema (`packages/db/src/schema/`) stays the same regardless of mod
 ## Migration authoring checklist
 
 Older embedded databases can use `SQL_ASCII`. Test encoding-sensitive SQL on
-both `SQL_ASCII` and UTF-8 databases. Migration `0355` constructs its whitespace
+both `SQL_ASCII` and UTF-8 databases. Migration `0388` constructs its whitespace
 pattern from UTF-8 bytes so legacy databases can compile it, and matches whole
 characters instead of trimming individual bytes. Its shipped hash remains a
 valid migration receipt; otherwise an upgrade could replay its older connector
-triggers over the replacements from `0356`. The encoding migration regression
+triggers over the replacements from `0389`. The encoding migration regression
 checks both selector behavior and preservation of that later trigger definition.
 
 The 0126 issue comment attribution backfill showed the failure mode this checklist is meant to prevent: each batch looked for the next rows with an unindexed predicate, so PostgreSQL repeatedly scanned the same table and the migration became O(n²) as the table grew.
@@ -960,7 +960,7 @@ while deleting a referenced run clears that run pointer without deleting history
 
 The question-history index covers `(company_id, idempotency_key)` for every
 `question-response:` wake state, including failed, cancelled, and skipped
-receipts excluded from the delivery-idempotency fence. Migration `0332` creates
+receipts excluded from the delivery-idempotency fence. Migration `0365` creates
 this nonunique index concurrently through the standard migration executor.
 Apply it with `pnpm db:migrate` on a direct connection before enabling the new
 sleep guard. The executor retries interrupted invalid builds and records history
@@ -1408,7 +1408,7 @@ Removing a project source hides tracking using `company_skill_sources.removed_at
 while retaining its access identity for editable copies and forks. Bindings become
 inactive and refresh leases are invalidated transactionally. Reattachment preserves
 removal; explicit adoption creates or joins an active source with a separate identity.
-Migration 0341 limits repository/ref uniqueness to active sources. Removed sources
+Migration 0374 limits repository/ref uniqueness to active sources. Removed sources
 retain their original project audience; editable forks capture independent retained
 provenance so later attachments cannot expose their local edits. Membership and
 project visibility are still evaluated dynamically.
@@ -1476,7 +1476,7 @@ pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-workspace-prepar
 ```
 
 Workspace-record and workspace-operation `_issuePrivacySources` /
-`_runPrivacySources` metadata and their migration 0313 triggers remain app-data
+`_runPrivacySources` metadata and their migration 0345 triggers remain app-data
 privacy controls. They do not authorize filesystem access. Current run identity,
 selected project policy, acquisition/credential authority, concrete copy identity,
 path containment, and lifecycle serialization remain enforced. Low-trust execution
@@ -1484,7 +1484,7 @@ still suppresses controller provisioning according to the selected environment.
 
 No migration scans or copies existing agent home directories. Keep admitted native descriptors and recovery references until compatible controllers finish their persistence obligations. See [the architecture rollout contract](plans/2026-10-09-task-workspaces.md).
 
-Migration 0341 stores the last scanned Git tree and a durable automatic-refresh
+Migration 0374 stores the last scanned Git tree and a durable automatic-refresh
 work allowance. The allowance starts at 512 MiB, refills at 512 MiB/hour, and
 reserves the existing 128 MiB upper bound before automatic downloads. Completed
 small scans refund unused capacity; interrupted/failed work keeps its bounded
@@ -1517,7 +1517,7 @@ provider work.
 
 ### Agent runtime synchronization journal
 
-Migration 0347 adds the opt-in `agent_runtime` resource stream. Database triggers
+Migration 0380 adds the opt-in `agent_runtime` resource stream. Database triggers
 record content-free configuration invalidations and managed file audit events in
 `resource_lifecycle_events`. They share the mutation transaction and fail the
 mutation if journal insertion fails. An INSERT trigger sends an empty PostgreSQL
@@ -1528,14 +1528,14 @@ pooler. Reconnection scans the durable journal. Existing process-local work
 signals continue to serve other delivery queues. See
 [the plugin contract](plugins/AGENT_RUNTIME_SYNC.md).
 
-Migration 0354 extends this stream to standing connection assignments. Statement
+Migration 0387 extends this stream to standing connection assignments. Statement
 triggers compare the fields returned by the assignment snapshot and coalesce
 company invalidation within the mutation transaction. Agent runtime journaling
 uses ordered `FOR NO KEY UPDATE` locks, which remain compatible with foreign-key
 references while excluding runtime readers' `FOR SHARE` locks. Connector feature
 switches use the same journal; process-start overlays receive a delivery baseline.
 
-Migration 0355 extends connector invalidation to tool definitions and
+Migration 0388 extends connector invalidation to tool definitions and
 configuration. Statement triggers cover applications, connections, catalogs,
 profiles and entries, bindings, policies, and MCP gateways. They ignore health
 bookkeeping and trust-rule usage counters. Profile creation alone does not change
@@ -1543,7 +1543,7 @@ an agent's runtime; its assignment does. Entry changes resolve standing profile
 bindings; policies resolve old and new agent selectors. Both retain scoped
 recipients. Credential-only fields remain outside this migration's coverage.
 
-Migration 0356 adds access, referenced credentials and vaults, and chat/email
+Migration 0389 adds access, referenced credentials and vaults, and chat/email
 endpoint configuration to connector runtime invalidation. Grant and membership
 changes retain company scope. Agent secret bindings and new personal delegations
 use agent scope. Credential values remain outside the journal. Endpoint activity,

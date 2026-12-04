@@ -77,7 +77,7 @@ Consumers can skip rewriting content whose hash already matches.
 
 ## Skills
 
-Migration 0348 invalidates referencing agents when installed skill content,
+Migration 0381 invalidates referencing agents when installed skill content,
 companion files, versions, source bindings, or identities change. Rename checks
 both old and new keys. String selections, structured selections, and supported
 legacy aliases are recognized. Unrelated agents and other companies receive no
@@ -113,7 +113,7 @@ company assignments and assignments for the requested agent. It excludes other
 agents' assignments and has no credential values, grant details, or tool schemas.
 The owning-plugin checks for the runtime reader apply to this field too.
 
-Migration 0354 records committed changes to every stored field used by this
+Migration 0387 records committed changes to every stored field used by this
 snapshot. Agent-targeted installation and profile binding edits invalidate only
 their old and new target agents. Company-targeted assignments invalidate company
 agent runtimes. Project, routine, issue, and gateway bindings are outside this
@@ -141,7 +141,7 @@ authorization. Existing agent and skill invalidations still apply independently.
 
 ## Tool definitions and configuration
 
-Migration 0355 extends runtime invalidation to application and connection
+Migration 0388 extends runtime invalidation to application and connection
 configuration, catalog contents, profile entries, policies, and MCP gateways.
 These changes use the same content-free journal, atomic commit behavior, and
 transaction coalescing. Bulk discovery invalidates once per company per committed
@@ -173,7 +173,7 @@ use their existing authorized readers for tool definitions and configuration.
 
 ## Access, credentials, and endpoints
 
-Migration 0356 adds connection grants, grant audiences and delegations, company
+Migration 0389 adds connection grants, grant audiences and delegations, company
 membership and permissions, secret bindings, chat/email endpoint configuration,
 and referenced credential rotation or revocation. Vault configuration and status
 changes invalidate companies whose connector credentials reference that vault.

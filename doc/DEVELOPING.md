@@ -2789,7 +2789,7 @@ fields return `422`. The guard is optional and applies only to this promotion.
 It does not provide a general conditional lifecycle or execution-control API.
 Assignment changes advance the revision at the database boundary, including
 release, administrative release, and direct service writes. A no-op assignment
-keeps the revision. Migration 0358 adds this trigger without rewriting tasks.
+keeps the revision. Migration 0391 adds this trigger without rewriting tasks.
 
 Persist the original version with the integration's initialization intent so a
 later retry cannot override a person's intervening decision. A caller still needs

@@ -126,8 +126,7 @@ import {
 } from "../budgets.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { allowsIssueInteractionWake, deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
-import { recordNativeTerminalRecoveryIfNeeded } from "../../modules/wake-queue/index.js";
-import { isOperatorStoppedRunRow } from "../../modules/wake-queue/adapters/postgres.js";
+import { isOperatorStoppedRunRow, recordNativeTerminalRecoveryIfNeeded } from "../../modules/wake-queue/index.js";
 // Fold D9: the fork's in-file releaseIssueExecutionAndPromote (below) and its imports.
 import { EXECUTION_RECONCILIATION_CAUSES, ISSUE_DISPOSITION_REPAIR_RETRY_REASON } from "@paperclipai/shared";
 import { activityLog, agents, chatActions, issueRelations } from "@paperclipai/db";

@@ -1373,14 +1373,15 @@ blocker bookkeeping. `assigneeUserId` is guarded, the same as
 allow-list: `status`, `blockedByIssueIds`, `lastStatusDecisionId`,
 `unblockDescriptor`, `companyGuard`. A status-only or blocker-only park still
 passes, and so does the native policy-review cleanup, which writes `status`,
-`lastStatusDecisionId` and `unblockDescriptor` together. The platform's own
-workspace binding, which run provisioning writes with the internal
-`systemWorkspaceBinding` flag, also adds `executionWorkspaceId`,
+`lastStatusDecisionId` and `unblockDescriptor` together. Run provisioning binds
+its workspace through `bindTaskWorkspace`
+(`server/src/services/execution-workspaces.ts`), which writes the issue row
+directly and does not run this guard. For an issue update, the internal
+`systemWorkspaceBinding` flag also adds `executionWorkspaceId`,
 `projectWorkspaceId`, `executionWorkspacePreference`,
 `executionWorkspaceSettings` and `systemWorkspaceBinding` to the allow-list,
-but only when it carries no `assigneeAgentId` and no `assigneeUserId`. Thus a
-review run on a Wiki handoff whose seated agent reviewer is not the canonical
-Maintainer can bind its workspace. A binding write with an assignee key, and a
+but only when it carries no `assigneeAgentId` and no `assigneeUserId`. A
+binding write with an assignee key, and a
 write of those keys without the flag, still runs the guard. Any other key,
 including `priority`, `labelIds`, `hiddenAt`, `parentId`, `billingCode`,
 `requestDepth`, `statusVersion`, and the monitor columns, runs the guard. The
