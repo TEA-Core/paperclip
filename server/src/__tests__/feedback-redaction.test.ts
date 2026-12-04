@@ -69,6 +69,7 @@ describe("feedback redaction", () => {
       "Bearer abcdefghijklmnop",
       "ghp_abcdefghijklmnopqrstuv",
       "sk-abcdefghijklmnopqrstuv",
+      // paperclip:allow-security secret-literal: synthetic fixture, not a credential; this test asserts the redactor removes it
       "postgresql://admin:password@example.com/db",
       "person@example.com",
       "+1 (415) 555-1234",

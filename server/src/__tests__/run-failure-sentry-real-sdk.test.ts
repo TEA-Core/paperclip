@@ -61,7 +61,9 @@ describe.skipIf(!sentryPackage)("run failure context with the real Sentry SDK", 
       stdout: "private-timeout-output-canary",
       stderr: "<html>504 Gateway Time-out private-timeout-credential-canary</html>",
     };
-    const runProcess = vi.fn(async () => processResult);
+    // The adapter probes `--version` before the run and refuses an unknown version.
+    const runProcess = vi.fn(async (_runId: string, _target: unknown, _command: string, args: string[]) =>
+      args[0] === "--version" ? { ...processResult, exitCode: 0, timedOut: false, stdout: "1.0.0", stderr: "" } : processResult);
     vi.stubEnv("XDG_CONFIG_HOME", root);
     vi.stubEnv("SENTRY_DSN_BACKEND", "https://public@example.invalid/1");
     vi.doMock("../peer-version-check.js", () => ({ checkExactPeerVersions: () => ({ ok: true }) }));
@@ -102,7 +104,7 @@ describe.skipIf(!sentryPackage)("run failure context with the real Sentry SDK", 
         executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace" },
       });
       expect(result).toMatchObject({ timedOut: true, exitCode: null, signal: null });
-      expect(runProcess).toHaveBeenCalledTimes(1);
+      expect(runProcess.mock.calls.filter(([, , , args]) => args[0] !== "--version")).toHaveLength(1);
       expect(restore).toHaveBeenCalledTimes(1);
       expect(stop).toHaveBeenCalledTimes(1);
       const resultJson = mergeHeartbeatRunStopMetadata(result.resultJson,
