@@ -147,7 +147,7 @@ describe("native event replay observation evidence", () => {
       const events: PrpEvent[] = fixturePayloads.map((entry, index) => ({
         schema: "paperclip.prp.event.v1", sourceEventId: `fixture:${index + 1}`, sourceSeq: index + 1,
         sourceInstanceId, sourceKind: "runner", runId, normalizedSessionId: sessionId,
-        turnId: "fixture-turn", itemId: "answer", eventType: entry.eventType, payload: entry.payload,
+        turnId: "fixture-turn", itemId: "answer", eventType: entry.eventType as PrpEvent["eventType"], payload: entry.payload,
         schemaVersion: 1, priority: 0, emittedAt: "2026-10-01T00:00:00.000Z",
       }));
       const startedAt = new Date().toISOString();

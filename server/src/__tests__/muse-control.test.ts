@@ -981,7 +981,7 @@ describe("personal Muse control plane",()=>{
     expect((await f.broker.bindingForAgent(f.company.id,f.agent.id))!.cleanup.detectorEvidence).toBeNull();
   });
   it("keeps detector evidence atomic, serialized and exact-replay idempotent",async()=>{
-    const f=await detectorCleanupFixture(),spy=vi.spyOn(activityLogModule,"logActivity").mockRejectedValueOnce(new Error("synthetic audit storage failure"));
+    const f=await detectorCleanupFixture(),spy=vi.spyOn(activityLogModule,"logActivityInTransaction").mockRejectedValueOnce(new Error("synthetic audit storage failure"));
     try{expect((await request(f.app).post(f.path).send(f.input)).status).toBe(500);}finally{spy.mockRestore();}
     let [b]=await db.select().from(bindings).where(eq(bindings.id,f.binding.id));expect(b.revision).toBe(f.binding.revision);expect(b.detectorRemovedAt).toBeNull();expect(b.detectorRemovalRequestedAt).toBeNull();
     const replies=await Promise.all([request(f.app).post(f.path).send(f.input),request(f.app).post(f.path).send(f.input)]);expect(replies.map(r=>r.status)).toEqual([200,200]);expect(replies[0].body).toEqual(replies[1].body);
@@ -2803,8 +2803,8 @@ describe("personal Muse control plane",()=>{
       expect((await inspectMuseConnectionCredential(db,binding,oauthResource)).state).toBe("active");
     });
     it("rolls back consumption and tokens if atomic success evidence cannot persist",async()=>{
-      const f=await oauthFixture(),original=activityLogModule.logActivity,fault=new Error("synthetic diagnostic storage failure");
-      const spy=vi.spyOn(activityLogModule,"logActivity").mockImplementation(async(...args)=>{if(args[1].action===prefix+"succeeded")throw fault;return original(...args);});
+      const f=await oauthFixture(),original=activityLogModule.logActivityInTransaction,fault=new Error("synthetic diagnostic storage failure");
+      const spy=vi.spyOn(activityLogModule,"logActivityInTransaction").mockImplementation(async(...args)=>{if(args[1].action===prefix+"succeeded")throw fault;return original(...args);});
       try {await expect(f.oauth.token(f.tokenInput())).rejects.toBe(fault);}finally{spy.mockRestore();}
       expect((await codeState(f)).consumedAt).toBeNull();expect(await events(f,false)).toHaveLength(0);
       expect(await db.select().from(mcpOauthTokens).where(eq(mcpOauthTokens.grantId,f.binding.grantId!))).toHaveLength(0);
@@ -2818,9 +2818,9 @@ describe("personal Muse control plane",()=>{
       expect(await db.select().from(mcpOauthTokens).where(eq(mcpOauthTokens.grantId,f.binding.grantId!))).toHaveLength(2);
     });
     it("preserves the original public rejection and rolls back partial diagnostic writes on audit failure",async()=>{
-      const f=await oauthFixture(),original=activityLogModule.logActivity;
+      const f=await oauthFixture(),original=activityLogModule.logActivityInTransaction;
       await db.update(mcpOauthRequests).set({expiresAt:new Date(Date.now()-1)}).where(eq(mcpOauthRequests.grantId,f.binding.grantId!));
-      const spy=vi.spyOn(activityLogModule,"logActivity").mockImplementation(async(...args)=>{if(args[1].action===prefix+"rejected_code_expired")throw new Error("synthetic private audit error");return original(...args);});
+      const spy=vi.spyOn(activityLogModule,"logActivityInTransaction").mockImplementation(async(...args)=>{if(args[1].action===prefix+"rejected_code_expired")throw new Error("synthetic private audit error");return original(...args);});
       try {const response=await request(transport()).post("/api/muse/v1/oauth/token").type("form").send({...f.tokenInput(),code_verifier:"z".repeat(43)});expect(response.status).toBe(400);expect(response.body).toEqual(generic);}finally{spy.mockRestore();}
       expect(await events(f)).toHaveLength(0);expect((await codeState(f)).consumedAt).toBeNull();
       expect(await db.select().from(mcpOauthTokens).where(eq(mcpOauthTokens.grantId,f.binding.grantId!))).toHaveLength(0);

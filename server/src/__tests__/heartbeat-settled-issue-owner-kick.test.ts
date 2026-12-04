@@ -8,7 +8,9 @@ import {
   activityLog,
   agents,
   agentWakeupRequests,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRuns,
   issues,
@@ -78,6 +80,7 @@ describeEmbeddedPostgres("heartbeat settled issue kicks the next owner's queue",
     vi.stubEnv("PAPERCLIP_HOME", paperclipHome);
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-settled-owner-kick-");
     db = createDb(tempDb.connectionString);
+    await db.insert(authUsers).values({ id: "responsible-user", name: "Fixture owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() });
     heartbeat = heartbeatService(db, {
       runtimeEnv: { ...process.env, PAPERCLIP_IN_WORKTREE: "false" },
     });
@@ -143,6 +146,9 @@ describeEmbeddedPostgres("heartbeat settled issue kicks the next owner's queue",
       issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       defaultResponsibleUserId: "responsible-user",
       requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member",
     });
     const agentRow = (id: string, name: string, maxConcurrentRuns: number) => ({
       id, companyId, name, role: "engineer", status: "active", adapterType: "codex_local",

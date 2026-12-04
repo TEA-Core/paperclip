@@ -23,7 +23,11 @@ const support = await getEmbeddedPostgresTestSupport();
   async function fixture() {
     const f = await context.fixture();
     const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Review source" }).returning();
-    const policy = { ...f.policy, authorizationPolicy: { ...f.policy.authorizationPolicy,
+    // The fork's issueExecutionPolicySchema is strict, so the create path refuses the
+    // fixture's top-level `trustPreset` (upstream's schema strips it). The low-trust
+    // preset stays inside authorizationPolicy, which is what the trust checks read.
+    const { trustPreset: _topLevelTrustPreset, ...basePolicy } = f.policy;
+    const policy = { ...basePolicy, authorizationPolicy: { ...f.policy.authorizationPolicy,
       trustBoundary: { ...f.policy.authorizationPolicy.trustBoundary, projectIds: [project.id] } } };
     await db.update(projects).set({ executionWorkspacePolicy: policy }).where(eq(projects.id, project.id));
     await db.update(executionWorkspaces).set({ projectId: project.id }).where(eq(executionWorkspaces.id, f.workspace.id));
@@ -47,7 +51,7 @@ const support = await getEmbeddedPostgresTestSupport();
       parentId: f.input.parentId, executionWorkspaceId: f.workspace.id,
     });
   });
-  it("allows a parent run to patch an authorized child's existing workspace settings", async () => {
+  it("lets a parent run patch an authorized child's existing workspace settings up to the fork re-provision guard", async () => {
     const f = await fixture();
     const child = await issueService(db).create(f.companyId, { ...f.input, status: "backlog", responsibleUserId: f.userId });
     const app = express();
@@ -62,12 +66,22 @@ const support = await getEmbeddedPostgresTestSupport();
     const previous = await settings.getExperimental();
     await settings.updateExperimental({ enableIsolatedWorkspaces: true });
     try {
+      // Fork SUP-15543: a settings change on a card pinned to a workspace is an
+      // in-place re-provision that clears the pointer. This projectless child then
+      // has no project and no reusable workspace for a git worktree, so the fork
+      // refuses the write (422) instead of upstream's 200 that kept the pin. The
+      // parent run still passes the route's trust authorization (no 403), and the
+      // refused write leaves the child bound and its settings untouched.
       const response = await request(app).patch(`/api/issues/${child.id}`).set("X-Paperclip-Run-Id", f.runId)
         .send({ executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", baseRef: "main" } } });
-      expect({ status: response.status, body: response.body }).toMatchObject({ status: 200, body: {
-        id: child.id, executionWorkspaceId: f.workspace.id,
-        executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", baseRef: "main" } },
+      expect({ status: response.status, body: response.body }).toMatchObject({ status: 422, body: {
+        code: "workspace_worktree_requires_project",
       } });
+      const [unchanged] = await db.select().from(issues).where(eq(issues.id, child.id));
+      expect(unchanged).toMatchObject({ executionWorkspaceId: f.workspace.id,
+        executionWorkspaceSettings: child.executionWorkspaceSettings });
+      const [pinned] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspace.id));
+      expect(pinned.status).toBe(f.workspace.status);
     } finally {
       await settings.updateExperimental({ enableIsolatedWorkspaces: previous.enableIsolatedWorkspaces });
     }

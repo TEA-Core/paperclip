@@ -1,3 +1,4 @@
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,7 +24,7 @@ function app(type: "board" | "agent" = "board", role = "member") {
     req.actor = type === "board" ? { type: "board", source: "session", userId: "alice", companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: role }] } as typeof req.actor : { type: "agent", agentId: "agent", companyId } as typeof req.actor;
     next();
   });
-  instance.use("/api", costRoutes({} as Db)); instance.use(errorHandler); return instance;
+  instance.use("/api", costRoutes(makeRouteDbStub() as unknown as Db)); instance.use(errorHandler); return instance;
 }
 beforeEach(() => {
   vi.clearAllMocks(); mocks.decide.mockResolvedValue({ allowed: true });

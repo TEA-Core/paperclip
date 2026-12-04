@@ -1,8 +1,16 @@
 import type { Db } from "@paperclipai/db";
 import { describe, expect, it, vi } from "vitest";
 import { createGitHubExternalObjectProvider } from "./github-external-object-provider.js";
-import type { GitHubTokenResult } from "./github-credential.js";
+import { resolveGitHubTokenForRepo, type GitHubTokenResult } from "./github-credential.js";
 import type { ExternalObjectResolveResult } from "./external-objects.js";
+
+// With no `tokenProvider`/`credentialProvider`, the resolver resolves its credential
+// per repository through resolveGitHubTokenForRepo (App installation, then secrets).
+vi.mock("./github-credential.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./github-credential.js")>()),
+  resolveGitHubTokenForRepo: vi.fn(),
+}));
+const resolveForRepo = vi.mocked(resolveGitHubTokenForRepo);
 
 type CapturedRequest = { url: string; init?: RequestInit };
 
@@ -49,12 +57,11 @@ describe("github-external-object-provider", () => {
         secretName: "GITHUB_APP_PRIVATE_KEY",
         installationId: "153736520",
       };
-      const tokenProvider = vi.fn().mockResolvedValue(resolution);
+      resolveForRepo.mockResolvedValue(resolution);
       const mockFetch = makeFetchMock();
 
       const { resolvers } = createGitHubExternalObjectProvider({} as Db, {
         fetch: mockFetch.fetch,
-        tokenProvider,
       });
 
       const pullRequestResolver = resolvers.find((r) => r.objectType === "pull_request")!;
@@ -64,7 +71,7 @@ describe("github-external-object-provider", () => {
       });
 
       expect(result.ok).toBe(true);
-      expect(tokenProvider).toHaveBeenCalledWith("test-company", "owner", "repo");
+      expect(resolveForRepo).toHaveBeenCalledWith(expect.anything(), "test-company", "owner", "repo");
       expect(getAuthHeader(mockFetch.calls[0]?.init)).toBe(`Bearer ${appToken}`);
     });
 
@@ -73,12 +80,11 @@ describe("github-external-object-provider", () => {
         token: null,
         reason: "No GitHub token resolvable for owner/repo",
       };
-      const tokenProvider = vi.fn().mockResolvedValue(failure);
+      resolveForRepo.mockResolvedValue(failure);
       const mockFetch = makeFetchMock();
 
       const { resolvers } = createGitHubExternalObjectProvider({} as Db, {
         fetch: mockFetch.fetch,
-        tokenProvider,
       });
 
       const pullRequestResolver = resolvers.find((r) => r.objectType === "pull_request")!;
@@ -152,19 +158,18 @@ describe("github-external-object-provider", () => {
   });
 
   describe("issue resolver", () => {
-    it("passes owner and repo to tokenProvider for issue objects", async () => {
+    it("passes owner and repo to the repository-scoped token resolver for issue objects", async () => {
       const resolution: GitHubTokenResult = {
         token: "ghs_token",
         scope: "app_installation",
         secretName: "GITHUB_APP_PRIVATE_KEY",
         installationId: "153736520",
       };
-      const tokenProvider = vi.fn().mockResolvedValue(resolution);
+      resolveForRepo.mockResolvedValue(resolution);
       const mockFetch = makeFetchMock();
 
       const { resolvers } = createGitHubExternalObjectProvider({} as Db, {
         fetch: mockFetch.fetch,
-        tokenProvider,
       });
 
       const issueResolver = resolvers.find((r) => r.objectType === "issue")!;
@@ -173,7 +178,7 @@ describe("github-external-object-provider", () => {
         object: makeObject("owner/repo#issues/2"),
       });
 
-      expect(tokenProvider).toHaveBeenCalledWith("test-company", "owner", "repo");
+      expect(resolveForRepo).toHaveBeenCalledWith(expect.anything(), "test-company", "owner", "repo");
     });
   });
 

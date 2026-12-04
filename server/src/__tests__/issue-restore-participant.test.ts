@@ -274,10 +274,11 @@ describeDb("POST /api/issues/:id/restore-participant", () => {
     expect(result.status).toBe(200);
     const after = await snapshot();
     expect(after.assigneeAgentId).toBe(PARTICIPANT);
-    expect({ ...after, assigneeAgentId: before.assigneeAgentId, updatedAt: before.updatedAt }).toEqual(before);
+    expect({ ...after, assigneeAgentId: before.assigneeAgentId, statusVersion: before.statusVersion, updatedAt: before.updatedAt }).toEqual(before);
     expect(after.updatedAt.getTime()).toBeGreaterThan(before.updatedAt.getTime());
     expect(after.executionState).toEqual(pendingState);
-    expect(after.statusVersion).toBe(before.statusVersion); // DB bumps only on status transitions.
+    // Upstream migration 0391: the DB bumps statusVersion on any assignee change, restore included.
+    expect(after.statusVersion).toBe(before.statusVersion + 1);
     expect(await db.select().from(issueExecutionDecisions)).toEqual(decisionsBefore);
     const events = await audit();
     expect(events).toHaveLength(1);
@@ -288,12 +289,12 @@ describeDb("POST /api/issues/:id/restore-participant", () => {
   it("restores an unassigned blocked card without changing its stage", async () => {
     await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, ISSUE));
     const before = await snapshot();
-    expect((await post({ ...body(), expectedAssigneeAgentId: null })).status).toBe(200);
+    expect((await post({ ...body(), expectedAssigneeAgentId: null, expectedStatusVersion: before.statusVersion })).status).toBe(200);
     const after = await snapshot();
     expect(after.assigneeAgentId).toBe(PARTICIPANT);
     expect(after.executionState).toEqual(before.executionState);
     expect(after.status).toBe("blocked");
-    expect(after.statusVersion).toBe(before.statusVersion);
+    expect(after.statusVersion).toBe(before.statusVersion + 1);
   });
 
   it("restores an approval-stage participant without making a decision", async () => {

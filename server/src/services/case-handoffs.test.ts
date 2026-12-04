@@ -347,7 +347,8 @@ describe("durable same-task case handoffs", () => {
     expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(1);
     expect(await db.select().from(documents).where(eq(documents.companyId, f.companyId))).toHaveLength(3);
     expect(await db.select().from(documentRevisions).where(eq(documentRevisions.companyId, f.companyId))).toHaveLength(3);
-    expect((await db.select().from(documents).where(eq(documents.title, "Plan")))[0]).toMatchObject({ latestBody: "Validate\nImplement",
+    // Fork contract: issue document bodies keep literal backslash escapes (upsertIssueDocumentSchema does not decode "\\n").
+    expect((await db.select().from(documents).where(eq(documents.title, "Plan")))[0]).toMatchObject({ latestBody: "Validate\\nImplement",
       latestRevisionNumber: 1 });
     expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "issue.document_created")))).toHaveLength(3);
     await expect(f.service.handoff(f.companyId, board, { ...input,
@@ -1034,27 +1035,43 @@ describe("durable same-task case handoffs", () => {
         finishedAt: new Date(),
       }).where(eq(heartbeatRuns.id, f.runId)).returning();
       await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.engineer));
+      // Fork recovery routing (FOLD 2c): the sweep holds a non-invokable owner for the
+      // no-live-path grace window, then opens a board-owned action without writing status.
+      // Locked escalation blocks the task and routes it to a live recovery owner.
+      await db.update(issues).set({ updatedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(issues.id, f.first.taskId));
       const [observed] = await db.select().from(issues).where(eq(issues.id, f.first.taskId));
       const enqueueWakeup = vi.fn(async () => null);
       const recovery = recoveryService(db, { enqueueWakeup });
       if (mode === "sweep") {
         expect(await recovery.reconcileStrandedAssignedIssues())
-          .toMatchObject({ escalated: 1, issueIds: [f.first.taskId] });
+          .toMatchObject({ noLivePathOwnerUnavailable: 1, issueIds: [f.first.taskId] });
+        expect((await db.select().from(issues).where(eq(issues.id, f.first.taskId)))[0])
+          .toMatchObject({ status: "in_progress", assigneeAgentId: f.engineer, completedAt: null });
       } else {
         expect(await recovery.escalateStrandedAssignedIssue({
           issue: observed!, previousStatus: "in_progress", latestRun: failedRun!,
           comment: "The source stopped before the task completed and its assignee is paused.",
         })).toMatchObject({ id: f.first.taskId, status: "blocked" });
+        const [routed] = await db.select().from(issues).where(eq(issues.id, f.first.taskId));
+        expect(routed).toMatchObject({ status: "blocked", completedAt: null });
+        expect(routed!.assigneeAgentId).not.toBe(f.engineer);
       }
-      expect((await db.select().from(issues).where(eq(issues.id, f.first.taskId)))[0])
-        .toMatchObject({ status: "blocked", assigneeAgentId: f.engineer, completedAt: null });
       expect((await db.select().from(cases).where(eq(cases.id, f.first.caseId)))[0])
         .toMatchObject({ status: "draft", completedAt: null });
+      expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(1);
+      expect(f.q.wakeup).toHaveBeenCalledTimes(1);
+      if (mode === "locked_escalation") {
+        // Fork routing wakes the recovery owner exactly once.
+        expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+        // Fork routing reassigned the task, a newer task decision: the old owner's
+        // terminal intent is superseded and the case stays open.
+        expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, receipt.handoffId)))[0])
+          .toMatchObject({ state: "cancelled", destinationKind: "done", completedAt: null, lastErrorCode: "superseded" });
+        return;
+      }
+      expect(enqueueWakeup).not.toHaveBeenCalled();
       expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, receipt.handoffId)))[0])
         .toMatchObject({ state: "awaiting_completion", destinationKind: "done", completedAt: null });
-      expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(1);
-      expect(enqueueWakeup).not.toHaveBeenCalled();
-      expect(f.q.wakeup).toHaveBeenCalledTimes(1);
 
       // Existing task controls resolve the visible hold. The original intent
       // closes the same case only when ordinary task completion is accepted.

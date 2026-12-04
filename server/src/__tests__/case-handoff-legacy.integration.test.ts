@@ -55,7 +55,7 @@ async function main() {
       body: JSON.stringify({ caseId: workflow.id, taskId: workflow.workIssueId, phase: workflow.phase,
         handoffVersion: workflow.handoffVersion, fields: workflow.fields, runId: process.env.PAPERCLIP_RUN_ID }) });
     const completed = await fetch(base + '/api/issues/' + workflow.workIssueId, { method: 'PATCH', headers,
-      body: JSON.stringify({ status: 'done', comment: 'Verified the assembled process handoff fixture.' }) });
+      body: JSON.stringify({ status: 'done', comment: 'Closed at Tier 2 (live): record-only probe \x60echo ok\x60 target process-fixture observed ' + new Date().toISOString() + ' result: pass exit 0 the recipient observed the persisted case' }) });
     if (!completed.ok) throw new Error('completion failed ' + completed.status + ': ' + await completed.text());
   }
 }
@@ -140,6 +140,9 @@ describe("case handoff through actual legacy process and HTTP boundaries", () =>
       workflow_document_text: "Triage researches the specification and hands the same task to implementation. Implementation saves the observed evidence.",
       toAgentId: triage, phase: "triage", instructions: "Research then hand this same task to implementation",
     });
+    // Fork done-guard: an agent close needs a done-tier declaration. The fixture task has no repository
+    // deliverable, so it is a record_only card closed with the record-only Tier 2 form (see childScript).
+    await db.update(issues).set({ deliveryRequirement: "record_only" }).where(eq(issues.id, initial.taskId));
     for (const [id, role] of [[triage, "triage"], [engineer, "implementation"]] as const) {
       await db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", childScript], timeoutSec: 20, graceSec: 1,
         env: { CASE_TEST_API_URL: api, CASE_TEST_CASE_ID: initial.caseId, CASE_TEST_ROLE: role, CASE_TEST_RECIPIENT_ID: engineer,

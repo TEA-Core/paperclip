@@ -1,3 +1,4 @@
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,7 +24,7 @@ const accountId = "22222222-2222-4222-8222-222222222222";
 function app(type: "board" | "agent" = "board", role = "member") {
   const app = express(); app.use(express.json());
   app.use((req, _res, next) => { req.actor = type === "board" ? { type: "board", source: "session", userId: "alice", companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: role }] } as typeof req.actor : { type: "agent", agentId: "agent", companyId } as typeof req.actor; next(); });
-  app.use("/api", costRoutes({} as Db)); app.use(errorHandler); return app;
+  app.use("/api", costRoutes(makeRouteDbStub() as unknown as Db)); app.use(errorHandler); return app;
 }
 beforeEach(() => { vi.clearAllMocks(); mocks.decide.mockResolvedValue({ allowed: true }); mocks.report.mockResolvedValue({ accounts: [] }); mocks.refresh.mockResolvedValue(undefined); mocks.updatePrice.mockResolvedValue({ id: accountId }); });
 describe("subscription reporting authorization", () => {
@@ -49,7 +50,7 @@ describe("subscription reporting authorization", () => {
     const path = `/api/companies/${companyId}/costs/subscriptions/${accountId}`;
     const data = { expectedRevision: 3, plan: "Pro", amountCents: "2000", currency: "USD", cadence: "month", status: "active" };
     expect((await request(app()).patch(path).send(data)).status).toBe(200);
-    expect(mocks.updatePrice).toHaveBeenCalledWith(companyId, accountId, expect.objectContaining({ expectedRevision: 3, amountCents: "2000.0000000" }), { userId: "alice", canManage: false, readOnly: false });
+    expect(mocks.updatePrice).toHaveBeenCalledWith(companyId, accountId, expect.objectContaining({ expectedRevision: 3, amountCents: "2000.0000000" }), { userId: "alice", boardApiKeyId: null, canManage: false, readOnly: false });
     expect((await request(app()).patch(path).send({ ...data, amountCents: "-1" })).status).toBe(400);
     expect((await request(app()).patch(path).send({ ...data, ownerUserId: "bob" })).status).toBe(400);
     expect((await request(app("agent")).patch(path).send(data)).status).toBe(403);

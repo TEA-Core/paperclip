@@ -40,6 +40,9 @@ import {
   type AdapterExecutionContext,
 } from "../adapters/index.ts";
 import {
+  EXECUTION_WORKSPACE_OCCUPIED_FAILURE_CODE,
+  EXECUTION_WORKSPACE_OCCUPIED_MAX_DEFERRALS,
+  EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON,
   WORKSPACE_BUSY_ERROR_CODE,
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
   WORKSPACE_BUSY_RETRY_BASE_DELAY_MS,
@@ -672,6 +675,14 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     expect(retryRuns).toHaveLength(0);
   });
 
+  // Fork contract: the reused shared execution workspace is a `reuse_existing`
+  // binding, so the fork's execution-workspace occupancy guard (environment
+  // selection, before upstream's sandbox sharing gate) defers the contender while
+  // another issue's run holds the row: cancelled with execution_workspace_occupied,
+  // bounded by EXECUTION_WORKSPACE_OCCUPIED_MAX_DEFERRALS before it provisions a
+  // fresh workspace. Upstream instead defers with workspace_busy (cases 1-2) or
+  // fails at the sandbox gate (cases 3-4); in every case the contender never
+  // overlaps the holder.
   describe("reused shared execution workspace in a sandbox", () => {
     // The holder uses a different project workspace so only the shared execution
     // workspace connects the two runs.
@@ -681,6 +692,27 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       issueWorkspaceSettings: { mode: "shared_workspace" },
       ...input,
     });
+
+    async function expectOccupancyDeferral(fixture: { companyId: string; holderRunId: string }, runId: string) {
+      const finishedRun = await waitForRunToLeaveActiveStates(runId);
+      expect(finishedRun?.status).toBe("cancelled");
+      expect(finishedRun?.errorCode).toBe(EXECUTION_WORKSPACE_OCCUPIED_FAILURE_CODE);
+      expect(finishedRun?.error).toContain(`deferring attempt 1/${EXECUTION_WORKSPACE_OCCUPIED_MAX_DEFERRALS}`);
+      expect(finishedRun?.error).not.toContain("cannot place concurrent agents in one physical shared folder");
+      expect(executedRunIds).not.toContain(runId);
+      const retryRun = await waitForRetryRun(runId);
+      expect(retryRun).toMatchObject({
+        status: "scheduled_retry",
+        scheduledRetryReason: EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON,
+        scheduledRetryAttempt: 1,
+      });
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, fixture.companyId),
+        eq(heartbeatRuns.scheduledRetryReason, WORKSPACE_BUSY_RETRY_REASON),
+      ))).toHaveLength(0);
+      expect((await heartbeat.getRun(fixture.holderRunId))?.status).toBe("running");
+      return retryRun!;
+    }
 
     it("defers instead of failing while a live run holds the workspace", async () => {
       const fixture = await seedInheritedWorkspace();
@@ -693,26 +725,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       );
       expect(run).not.toBeNull();
 
-      const finishedRun = await waitForRunToLeaveActiveStates(run!.id);
-      expect(finishedRun?.status).toBe("cancelled");
-      expect(finishedRun?.errorCode).toBe(WORKSPACE_BUSY_ERROR_CODE);
-      expect(finishedRun?.error).not.toContain("cannot place concurrent agents in one physical shared folder");
-      expect(finishedRun?.resultJson).toMatchObject({
-        executionRecovery: { kind: "workspace_wait", providerWorkStarted: false },
-        cancellation: { reason: "Waiting for the shared execution workspace" },
-        workspaceBusy: {
-          projectWorkspaceId: null,
-          executionWorkspaceId: fixture.sharedExecutionWorkspaceId,
-          holderRunId: fixture.holderRunId,
-          holderIssueId: fixture.holderIssueId,
-          deferralAttempt: 0,
-        },
-      });
-      expect(executedRunIds).not.toContain(run!.id);
-      expect(await waitForRetryRun(run!.id)).toMatchObject({
-        status: "scheduled_retry",
-        scheduledRetryReason: WORKSPACE_BUSY_RETRY_REASON,
-      });
+      await expectOccupancyDeferral(fixture, run!.id);
       await waitForPendingRunFailureReports();
       expect(captureRunFailure.mock.calls.filter(([report]) => report.runId === run!.id)).toHaveLength(0);
       const [issueRow] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, fixture.issueId));
@@ -729,21 +742,19 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
         "system",
       );
       expect(run).not.toBeNull();
-      expect((await waitForRunToLeaveActiveStates(run!.id))?.errorCode).toBe(WORKSPACE_BUSY_ERROR_CODE);
-      const retryRun = await waitForRetryRun(run!.id);
-      expect(retryRun?.status).toBe("scheduled_retry");
+      const retryRun = await expectOccupancyDeferral(fixture, run!.id);
 
       await db
         .update(heartbeatRuns)
         .set({ status: "succeeded", finishedAt: new Date() })
         .where(eq(heartbeatRuns.id, fixture.holderRunId));
-      const afterDue = new Date(new Date(retryRun!.scheduledRetryAt!).getTime() + 1_000);
-      expect((await heartbeat.promoteDueScheduledRetries(afterDue)).runIds).toContain(retryRun!.id);
+      const afterDue = new Date(new Date(retryRun.scheduledRetryAt!).getTime() + 1_000);
+      expect((await heartbeat.promoteDueScheduledRetries(afterDue)).runIds).toContain(retryRun.id);
       await heartbeat.resumeQueuedRuns();
 
-      expect((await waitForRunToLeaveActiveStates(retryRun!.id))?.status).toBe("succeeded");
-      expect(executedRunIds).toContain(retryRun!.id);
-      expect(executedInputs.get(retryRun!.id)?.context.paperclipWorkspace).toMatchObject({
+      expect((await waitForRunToLeaveActiveStates(retryRun.id))?.status).toBe("succeeded");
+      expect(executedRunIds).toContain(retryRun.id);
+      expect(executedInputs.get(retryRun.id)?.context.paperclipWorkspace).toMatchObject({
         cwd: workspaceCwd,
         mode: "shared_workspace",
       });
@@ -754,7 +765,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       expect(issueRow?.executionWorkspaceId).toBe(fixture.sharedExecutionWorkspaceId);
     });
 
-    it("still rejects an explicit allow policy that requires concurrent physical sharing", async () => {
+    it("does not place an explicit allow policy concurrently while the holder is live", async () => {
       const fixture = await seedInheritedWorkspace({
         issueWorkspaceSettings: { mode: "shared_workspace", sharedWorkspaceConcurrency: "allow" },
       });
@@ -766,15 +777,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
         "system",
       );
       expect(run).not.toBeNull();
-
-      const finishedRun = await waitForRunToLeaveActiveStates(run!.id);
-      expect(finishedRun?.status).toBe("failed");
-      expect(finishedRun?.error).toContain("cannot place concurrent agents in one physical shared folder");
-      expect(executedRunIds).not.toContain(run!.id);
-      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, fixture.companyId),
-        eq(heartbeatRuns.scheduledRetryReason, WORKSPACE_BUSY_RETRY_REASON),
-      ))).toHaveLength(0);
+      await expectOccupancyDeferral(fixture, run!.id);
     });
 
     it("neither overlaps nor waits forever on a quiet holder that is still running", async () => {
@@ -789,20 +792,8 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
         "system",
       );
       expect(run).not.toBeNull();
-
-      const finishedRun = await waitForRunToLeaveActiveStates(run!.id);
-      expect(finishedRun?.status).toBe("failed");
-      expect(finishedRun?.errorCode).not.toBe(WORKSPACE_BUSY_ERROR_CODE);
-      expect(finishedRun?.error).toContain(`run ${fixture.holderRunId} still holds this shared execution workspace`);
-      expect(finishedRun?.resultJson).toMatchObject({
-        configurationIncomplete: { reason: "shared_realization_unsupported", holderRunId: fixture.holderRunId, holderStale: true },
-      });
-      expect(executedRunIds).not.toContain(run!.id);
-      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, fixture.companyId),
-        eq(heartbeatRuns.scheduledRetryReason, WORKSPACE_BUSY_RETRY_REASON),
-      ))).toHaveLength(0);
-      expect((await heartbeat.getRun(fixture.holderRunId))?.status).toBe("running");
+      // The wait is bounded by the occupancy deferral budget, not by holder staleness.
+      await expectOccupancyDeferral(fixture, run!.id);
     });
   });
 

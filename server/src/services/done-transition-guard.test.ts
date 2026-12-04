@@ -434,6 +434,13 @@ vi.mock("node:child_process", async (importOriginal) => {
   // exports (ChildProcess); only execFile and spawn are stubbed.
   return { ...actual, execFile: mockExecFile, spawn: spawnFromExecFile(mockExecFile) };
 });
+// Upstream's agent-runner-platform probes `getconf` through execFile at import
+// (top-level await); the bare execFile stub above never calls back, so the
+// import would never settle. Pin the local target as upstream's route tests do.
+vi.mock("../lib/agent-runner-platform.js", () => ({
+  localAgentRunnerTarget: () => ({ driver: "local", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39" }),
+  localPaperclipRunnerSupported: () => true,
+}));
 
 import { ghFetch } from "./github-fetch.js";
 import { resolveGitHubToken } from "./github-credential.js";

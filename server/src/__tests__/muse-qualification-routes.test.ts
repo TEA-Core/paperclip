@@ -1,3 +1,4 @@
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
@@ -17,8 +18,8 @@ const body = { bindingId, qualificationId, generation: 1, expectedRevision: 2 };
 function app(actor: Record<string, unknown> = { type: "board", source: "board_key", userId: "operator", companyIds: [companyId] }) {
   const result = express(); result.use(express.json());
   result.use((req, _res, next) => { Object.assign(req, { actor }); next(); });
-  result.use(museQualificationRoutes({} as Db));
-  result.use(museBoardRoutes({} as Db));
+  result.use(museQualificationRoutes(makeRouteDbStub() as unknown as Db));
+  result.use(museBoardRoutes(makeRouteDbStub() as unknown as Db));
   result.use((error: { status?: number; name?: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(error.status ?? (error.name === "ZodError" ? 400 : 500)).json({ error: "request_rejected" });
   });
@@ -70,7 +71,7 @@ describe("operator-only Muse qualification routes", () => {
     expect(read.status).toBe(200); expect(read.headers["cache-control"]).toBe("no-store");
     expect(mocks.readQualificationEvidence).toHaveBeenCalledWith(companyId, agentId, bindingId, qualificationId);
     expect((await request(app()).delete(path).send({ bindingId, qualificationId })).status).toBe(204);
-    expect(mocks.endQualification).toHaveBeenCalledWith({ companyId, agentId, operatorId: "operator", bindingId, qualificationId });
+    expect(mocks.endQualification).toHaveBeenCalledWith({ companyId, agentId, operatorId: "operator", boardApiKeyId: null, bindingId, qualificationId });
   });
 });
 
@@ -80,7 +81,7 @@ describe("board Muse verification attribution", () => {
   it("passes only the authorized server-derived board caller to verification", async () => {
     const actor = { type: "board", source: "session", userId: "actual-board-caller", companyIds: [companyId] };
     expect((await request(app(actor)).post(verifyPath).send(verifyBody)).status).toBe(200);
-    expect(mocks.verify).toHaveBeenCalledExactlyOnceWith(companyId, agentId, verifyBody, "actual-board-caller");
+    expect(mocks.verify).toHaveBeenCalledExactlyOnceWith(companyId, agentId, verifyBody, "actual-board-caller", null);
     expect(mocks.decide).toHaveBeenCalledWith(expect.objectContaining({ actor, action: "agent_config:update", scope: { requiresChangeGrant: true } }));
   });
   it("rejects caller-supplied audit identity before verification", async () => {

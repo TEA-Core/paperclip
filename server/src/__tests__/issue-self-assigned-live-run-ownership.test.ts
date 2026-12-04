@@ -320,7 +320,15 @@ describeEmbeddedPostgres("SUP-20121 a self-assigning live run keeps its card", (
   });
 
   it("a 1-slot lapse admits the promoted successor while the silent author is still running", async () => {
-    const { writerAgentId, writerRunId, issueId } = await seedHeldCard({ authorStatus: "running" });
+    const { companyId, writerAgentId, writerRunId, issueId } = await seedHeldCard({ authorStatus: "running" });
+    // Upstream workspace-access check runs the successor on behalf of the company's responsible user,
+    // which must exist as an active member for the run to start.
+    await db.insert(authUsers).values({
+      id: "responsible-user", name: "Responsible", email: "responsible@example.com", createdAt: new Date(), updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "operator",
+    });
     const staleAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
     await db.update(heartbeatRuns)
       .set({ startedAt: staleAt, createdAt: staleAt, lastOutputAt: null })

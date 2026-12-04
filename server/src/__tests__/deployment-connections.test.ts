@@ -72,7 +72,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 (support.supported ? describe : describe.skip)("Deployment connector governance", () => {
   let db: ReturnType<typeof createDb>;
   let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  // The fork refuses connection requests for github, supabase and cloudflare by default; this suite exercises the Supabase connector itself.
+  const priorDenylist = process.env.PAPERCLIP_CONNECTION_REQUEST_DENYLIST;
+  const restoreDenylist = () => { if (priorDenylist === undefined) delete process.env.PAPERCLIP_CONNECTION_REQUEST_DENYLIST; else process.env.PAPERCLIP_CONNECTION_REQUEST_DENYLIST = priorDenylist; };
   beforeAll(async () => {
+    process.env.PAPERCLIP_CONNECTION_REQUEST_DENYLIST = "";
     if (external) {
       const url = new URL(external);
       if (process.env.PAPERCLIP_TEST_REUSE_DEPLOYMENT_DATABASE === "1") {
@@ -92,7 +96,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       db = createDb(temp.connectionString);
     }
   }, 30000);
-  afterAll(async () => { await db?.$client.end(); await temp?.cleanup(); });
+  afterAll(async () => { restoreDenylist(); await db?.$client.end(); await temp?.cleanup(); });
 
   async function createCompany() {
     const [company] = await db.insert(companies).values({ name: "Deployment fixture", issuePrefix: `D${randomUUID().slice(0, 6)}` }).returning();
@@ -462,7 +466,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const first = await write(secrets[0]);
       expect(first.status).toBe("completed");
       const [saved] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, first.invocationId));
-      const argumentsHash = saved.argumentsSummary!.sha256;
+      // Builds before full-argument hashing persisted the hash of the display summary, which shows every secret as "[REDACTED]".
+      const argumentsHash = createHash("sha256").update(saved.argumentsSummary!.summary).digest("hex");
       const legacyScope = {
         companyId: saved.companyId, runId: saved.runId, issueId: saved.issueId,
         applicationId: saved.applicationId, connectionId: saved.connectionId,

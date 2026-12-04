@@ -164,16 +164,25 @@ describeEmbeddedPostgres("isolated task directory retention", () => {
 
   it("keeps the directory while the issue is open", async () => {
     const f = await fixture({ closedDaysAgo: null });
-    expect(await f.service().sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedNonTerminalTree: 1 });
+    // Fork scan filter (efd96b9c8d: no git work for live tasks): a row whose source issue
+    // is open is not selected at all, so it is not counted as a non-terminal skip.
+    expect(await f.service().sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedNonTerminalTree: 0 });
     expect(await exists(f.cwd)).toBe(true);
     expect(await f.ledger()).toEqual([]);
   });
 
-  it("does nothing when retention is not configured", async () => {
+  it("does not remove the directory when retention is not configured", async () => {
     const f = await fixture();
     await executionWorkspaceService(db, { gitRestorePoints: restorePoints() }).sweepTerminalWorkspaces();
     expect(await exists(f.cwd)).toBe(true);
-    expect((await f.row()).status).toBe("active");
+    // Fork reaper: a terminal row whose cwd is not a git repository is archived as a
+    // record only (files kept, no retention state, no restore point). Upstream leaves
+    // the row active; the directory survives either way.
+    const row = await f.row();
+    expect(row.status).toBe("archived");
+    expect(row.cleanupReason).toContain("cwd is not a git repository");
+    expect(readTaskDirectoryRetention(row)).toBeNull();
+    expect(await f.ledger()).toEqual([]);
   });
 
   type Consumer = (f: Awaited<ReturnType<typeof fixture>>) => Promise<unknown>;

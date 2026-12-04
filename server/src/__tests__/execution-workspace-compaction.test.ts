@@ -124,7 +124,6 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
 
   function service(options: ExecutionWorkspaceServiceOptions = {}) {
     return executionWorkspaceService(db, {
-      resolvePullRequestDetails: async () => ({ state: "unknown", headRef: null, headSha: null }),
       workspaceReaperCooldownDays: 0,
       workspaceCompactionDelayMs: 0,
       ...options,
@@ -329,6 +328,13 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
     await writeFile(path.join(trashEntry, "0/left-pad/index.js"), "module.exports = 1;\n");
     const twoHoursAgo = new Date(Date.now() - 2 * HOUR_MS);
     await fs.utimes(trashEntry, twoHoursAgo, twoHoursAgo);
+    // Fork SUP-20746: the reaper keeps a worktree whose commits are missing from
+    // every remote, so publish the base branch for the archive to proceed.
+    const remote = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-compaction-remote-")));
+    tempDirs.add(remote);
+    await git(remote, ["init", "--bare"]);
+    await git(seeded.repoRoot, ["remote", "add", "origin", remote]);
+    await git(seeded.repoRoot, ["push", "origin", "main"]);
     const svc = service();
 
     // No cooldown: the startup sweep archives the only workspace in this

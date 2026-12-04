@@ -63,7 +63,8 @@ describe("deletion with retained case handoffs", () => {
 
     expect(await createAgentLifecycle(db).purgeAgent(unrelated!.id)).toMatchObject({ id: unrelated!.id });
 
-    expect(await db.select().from(agents).where(eq(agents.id, unrelated!.id))).toHaveLength(0);
+    // Fork invariant: purge tombstones the agent (status "deleted"), never hard-deletes it.
+    expect(await db.select().from(agents).where(eq(agents.id, unrelated!.id))).toMatchObject([{ status: "deleted" }]);
     expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.handoff.id))).toEqual([f.handoff]);
   });
 });

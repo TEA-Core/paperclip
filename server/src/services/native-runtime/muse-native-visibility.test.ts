@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { LOW_TRUST_REVIEW_PRESET, DEFAULT_TRUST_PRESET } from "@paperclipai/shared";
 import { and, desc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, approvals, authUsers, companies, companyMemberships, createDb, completionContracts, nativeRunResults, workAssessments, statusDecisions, issueApprovals, documents, documentRevisions, externalAgentHolds, heartbeatRuns, instanceUserRoles, issueAccessGrants, issues, issueDocuments, issueThreadInteractions, principalPermissionGrants, projectAccessMembers, projects } from "@paperclipai/db";
+import { agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, createDb, completionContracts, nativeRunResults, workAssessments, statusDecisions, statusDecisionEffects, issueApprovals, documents, documentRevisions, externalAgentHolds, heartbeatRuns, instanceUserRoles, issueAccessGrants, issues, issueDocuments, issueThreadInteractions, principalPermissionGrants, projectAccessMembers, projects } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { approvalReadSqlCondition, authorizationService, canActorReadIssuePrivacy, issueReadSqlCondition, projectReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { claimQueuedNativeReviewRun } from "./native-review-dispatch.js";
@@ -433,8 +433,24 @@ describe("Muse native visibility intersection", () => {
 
   it("applies external admission before a native reviewer changes the issue execution owner", async () => {
     const f = await fixture(), runId = randomUUID();
-    const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "queued", runtimeMode: "native",
-      invocationSource: "assignment", contextSnapshot: { issueId: f.issue.id, nativeReviewInteractionId: randomUUID(), nativeReviewDecisionId: randomUUID() } }).returning();
+    // Fork hardening: claimQueuedNativeReviewRun refuses a review run unless it is bound to the committer's
+    // reviewer wake, so the fixture needs the committer decision chain (not a bare queued run).
+    const contractId = randomUUID(), sourceRunId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID();
+    const decisionId = randomUUID(), interactionId = randomUUID(), wakeId = randomUUID(), issueId = f.issue.id;
+    await db.insert(completionContracts).values({ id: contractId, companyId: f.companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "native-read-fixture", risk: "standard", completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { objective: "Review" }, canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId: f.companyId, agentId: f.agentId, nativeIssueId: issueId, status: "succeeded", runtimeMode: "native", completionContractId: contractId });
+    await db.insert(nativeRunResults).values({ id: resultId, companyId: f.companyId, issueId, runId: sourceRunId, completionContractId: contractId, serverFingerprint: resultId, schemaStatus: "accepted", resultJson: {}, canonicalSha256: resultId });
+    await db.insert(workAssessments).values({ id: assessmentId, companyId: f.companyId, issueId, runId: sourceRunId, contractId, resultId, triggerKind: "native_result", triggerActorCompanyId: f.companyId, priorIssueStatus: "in_progress", priorStatusVersion: 0, policyVersion: "native-read-fixture", assessmentJson: {}, inputDigest: assessmentId });
+    await db.insert(statusDecisions).values({ id: decisionId, companyId: f.companyId, issueId, runId: sourceRunId, assessmentId, decisionVersion: 1, policyVersion: "native-read-fixture", fromStatus: "in_progress", toStatus: "done", reasonCode: "explicit_review", decisionJson: {}, decisionDigest: decisionId, applicationState: "applied" });
+    await db.insert(agentWakeupRequests).values({ id: wakeId, companyId: f.companyId, agentId: f.agentId, source: "automation", triggerDetail: "system",
+      reason: "native_completion_review", status: "queued", requestedByActorType: "system", requestedByActorId: "native-status-committer",
+      idempotencyKey: `native-review:${interactionId}`, payload: { issueId, nativeReviewInteractionId: interactionId, nativeReviewDecisionId: decisionId } });
+    const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "queued", runtimeMode: "native", wakeupRequestId: wakeId,
+      invocationSource: "assignment", contextSnapshot: { issueId, nativeReviewInteractionId: interactionId, nativeReviewDecisionId: decisionId } }).returning();
+    await db.update(agentWakeupRequests).set({ runId }).where(eq(agentWakeupRequests.id, wakeId));
+    await db.insert(statusDecisionEffects).values({ companyId: f.companyId, issueId, decisionId, ordinal: 1, effectKind: "bind_reviewer",
+      targetType: "issue_thread_interaction", targetId: interactionId, idempotencyKey: `native-status:${decisionId}:1`,
+      payload: { interactionId, ownerAgentId: f.agentId, reviewerWakeId: wakeId }, deliveryState: "delivered", deliveredAt: new Date() });
     await db.insert(externalAgentHolds).values({ companyId: f.companyId, agentId: f.agentId, provider: "muse", assignmentId: randomUUID(), bindingId: randomUUID(),
       bindingGeneration: 1, runId: randomUUID(), workerUnknown: false, nativeEffectsUnknown: true });
     await expect(claimQueuedNativeReviewRun(db, { run, claimedAt: new Date(), agentNameKey: "muse", claimValues: { status: "running" } }))

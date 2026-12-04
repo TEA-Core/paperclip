@@ -156,8 +156,8 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(projectWorkspaces);
-    await db.delete(projects);
     await db.delete(executionWorkspaces);
+    await db.delete(projects);
     await db.delete(environments);
     await db.delete(agents);
     await db.delete(companies);
@@ -1565,8 +1565,8 @@ describeEmbeddedPostgres("allowIssueOverride enforcement (SUP-13058)", () => {
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(projectWorkspaces);
-    await db.delete(projects);
     await db.delete(executionWorkspaces);
+    await db.delete(projects);
     await db.delete(environments);
     await db.delete(agents);
     await db.delete(companies);
@@ -2346,8 +2346,8 @@ describeEmbeddedPostgres("inherited execution workspace branch-identity decline 
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(projectWorkspaces);
-    await db.delete(projects);
     await db.delete(executionWorkspaces);
+    await db.delete(projects);
     await db.delete(environments);
     await db.delete(agents);
     await db.delete(companies);

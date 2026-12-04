@@ -9,7 +9,9 @@ import {
   agents,
   agentRuntimeState,
   agentWakeupRequests,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   executionWorkspaces,
   heartbeatRunEvents,
@@ -167,6 +169,21 @@ describeEmbeddedPostgres("recovery reconcileBlockedWithoutBlockers", () => {
       issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       defaultResponsibleUserId: "responsible-user",
       requireBoardApprovalForNewAgents: false,
+    });
+    // Upstream intersects agent task access with the responsible user, who must exist and be an active member.
+    await db.insert(authUsers).values({
+      id: "responsible-user",
+      name: "Responsible user",
+      email: "responsible-user@example.test",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "responsible-user",
+      status: "active",
+      membershipRole: "owner",
     });
     await db.insert(agents).values({
       id: agentId,
@@ -1205,6 +1222,25 @@ describeEmbeddedPostgres("recovery reconcileBlockedWithoutBlockers", () => {
       expect(action?.evidence).toMatchObject({ healAttemptCount: i });
 
       await drainAgentRuns(agentId);
+      // Upstream #13888: the healed owner run ends without a recorded disposition,
+      // so a legacy disposition repair is scheduled 60 s out (a scheduled_retry
+      // run plus its queued wake). The sweep rightly counts that as a live
+      // execution path. This case covers the heal ceiling, so retire the repair.
+      const scheduledRepairs = await db
+        .update(heartbeatRuns)
+        .set({ status: "cancelled", finishedAt: new Date() })
+        .where(and(
+          eq(heartbeatRuns.agentId, agentId),
+          eq(heartbeatRuns.status, "scheduled_retry"),
+          eq(heartbeatRuns.scheduledRetryReason, "issue_disposition_repair"),
+        ))
+        .returning({ id: heartbeatRuns.id });
+      if (scheduledRepairs.length > 0) {
+        await db
+          .update(agentWakeupRequests)
+          .set({ status: "cancelled", finishedAt: new Date() })
+          .where(inArray(agentWakeupRequests.runId, scheduledRepairs.map((run) => run.id)));
+      }
     }
 
     // Sixth pass is at the ceiling: blocked_without_blockers should not heal;
@@ -1228,7 +1264,10 @@ describeEmbeddedPostgres("recovery reconcileBlockedWithoutBlockers", () => {
       .then((rows) => rows[0]);
     expect(escalatedAction?.status).toBe("active");
     expect(escalatedAction?.evidence).toMatchObject({ healAttemptCount: 5 });
-  });
+    // Every heal now dispatches a real owner run plus its disposition repair:
+    // upstream presents each run's summary as an issue comment, which counts as
+    // progress, so the issue rewake throttle no longer absorbs passes 2-5.
+  }, 60_000);
 
   it("flag ON + prior resolved bwob heals + unrelated active action: ceiling reads the resolved bwob count, not 0", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();

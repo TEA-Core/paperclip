@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { eq, sql } from "drizzle-orm";
 import {
   agentTaskSessions,
+  authUsers,
   agentWakeupRequests,
   agents,
   companyMemberships,
@@ -149,6 +150,7 @@ describe("wake admission never needs a second pool connection (SUP-17978)", () =
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-wake-lock-pool-");
     setupDb = createDb(temporary.connectionString);
+    await setupDb.insert(authUsers).values({ id: "responsible-user", name: "Fixture owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() });
   }, 60_000);
 
   afterEach(async () => {
@@ -172,6 +174,7 @@ describe("wake admission never needs a second pool connection (SUP-17978)", () =
       status: "active",
       defaultResponsibleUserId: "responsible-user",
     });
+    await setupDb.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
     await setupDb.insert(projects).values({ id: projectId, companyId, name: "Project", status: "active" });
     await setupDb.insert(projectWorkspaces).values({
       id: projectWorkspaceId,
@@ -555,10 +558,12 @@ describe("wake admission never needs a second pool connection (SUP-17978)", () =
     releaseAdapter();
     adapterGate.hold = null;
     await Promise.race([heartbeat.drainActiveRunExecutions(), sleep(WAKE_BUDGET_MS)]);
-    const runs = await setupDb
-      .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+    const runs = (await setupDb
+      .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, context: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.agentId, seed.agentId));
+      .where(eq(heartbeatRuns.agentId, seed.agentId)))
+      // The mock adapter leaves the issue untouched, so liveness may also queue a disposition repair run.
+      .filter((run) => (run.context as Record<string, unknown>).retryReason !== "issue_disposition_repair");
     const stuck = await setupDb.$client<{ n: number }[]>`
       select count(*)::int as n from pg_stat_activity
       where state = 'idle in transaction' and now() - xact_start > interval '2 seconds'`;

@@ -1734,7 +1734,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(issue).toMatchObject({ status: "blocked", executionRunId: null });
       const [action] = await selectRecoveryActionsForIssue(issueId);
-      expect(action).toMatchObject({ status: "active", kind: "configuration_validation", ownerType: "board" });
+      // Fork routing keeps the configuration-validation action with the assigned agent (upstream: board).
+      expect(action).toMatchObject({ status: "active", kind: "configuration_validation", ownerType: "agent", ownerAgentId: agentId });
       const [wakeup] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId));
       expect(wakeup.status).toBe("failed");
     } finally { realize.mockRestore(); await fs.rm(repoRoot, { recursive: true, force: true }); }
@@ -2598,8 +2599,13 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       ).toBe(false);
       const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
       expect(retries).toHaveLength(1);
-      // One bounded transient retry, instead of escalating `setup_failed`.
-      expect(retries[0]).toMatchObject({ scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 1 });
+      // One retry instead of escalating `setup_failed`. Fork divergence (D9 deferred, slice 2c; see "persists the
+      // normalized failure without permanently blocking the conversation"): the fork's in-file release queues an
+      // uncounted immediate issue_continuation_needed run where upstream schedules a counted bounded retry.
+      expect(retries[0]).toMatchObject({
+        scheduledRetryAttempt: 0,
+        contextSnapshot: expect.objectContaining({ wakeReason: "issue_continuation_needed", retryReason: "issue_continuation_needed" }),
+      });
       expect(
         await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId))
           .then((rows) => rows[0]?.status),
@@ -4053,14 +4059,20 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       error: "Process lost -- server may have restarted",
     });
     expect(reaped?.resultJson).not.toHaveProperty("executionRecovery");
+    // Fork divergence (D9 deferred, slice 2c; see "requires reconciliation for a lost monitor"): the fork's
+    // in-file release does not take upstream's legacy reconciliation exit, so it also queues one immediate
+    // issue_continuation_needed run. No process-loss retry is scheduled (process_lost, not retrying once).
     expect(await db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.retryOfRunId, runId),
-    ))).toEqual([]);
+    ))).toEqual([expect.objectContaining({
+      contextSnapshot: expect.objectContaining({ wakeReason: "issue_continuation_needed" }),
+    })]);
     expect(await db.select().from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([
       expect.objectContaining({ cause: "legacy_execution_requires_reconciliation" }),
     ]);
+    await waitForHeartbeatIdle(db);
   });
 
   async function withTempPaperclipHome<T>(
@@ -7113,7 +7125,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       status: "failed",
       errorCode: "workspace_validation_failed",
     });
-    expect(failedRun?.error).toContain("no project cwd was resolved");
+    // The merged workspace-preparation path now refuses the unavailable configured cwd before the fork's
+    // fabrication guard ("no project cwd was resolved") can be reached; the launch is refused either way.
+    expect(failedRun?.error).toContain("Configured project workspace is unavailable");
     // Upstream added these invariants alongside a message assertion this fork
     // cannot share (it refuses at the fabrication guard, earlier than upstream's
     // missing_project_id check -- see the note below). The invariants themselves
@@ -7133,10 +7147,11 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(missingCommentWakeups).toHaveLength(0);
     expect(failedRun?.resultJson).toMatchObject({
       workspaceValidation: {
-        // SUP-11115 (#89) refuses the unrealizable project_primary fabrication earlier than the
-        // missing_project_id check, so this issue is now rejected at the fabrication guard. The
-        // property under test is unchanged: the run is failed before the adapter is launched.
-        reason: "project_primary_base_agent_home",
+        // The merged workspace-preparation path rejects the unavailable configured cwd
+        // (configured_workspace_unavailable) before the fork's project_primary fabrication guard
+        // (project_primary_base_agent_home, SUP-11115) is reached. The property under test is
+        // unchanged: the run is failed before the adapter is launched.
+        reason: "configured_workspace_unavailable",
         issueId,
         issueProjectId: null,
         issueProjectWorkspaceId: projectWorkspaceId,
@@ -9852,7 +9867,12 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         },
       });
       await heartbeat.drainActiveRunExecutions();
-      const runs = await selectRecoveryRunsByAgent(agentId);
+      // Fork recovery (D9 deferred, slice 2c) answers the second queue's setup failure with an immediate
+      // issue_continuation_needed run and/or a source_scoped_recovery_action owner wake, where upstream holds it
+      // for the board; those are recovery runs, not one of the interrupted queues' turns.
+      const ownTurns = async () => (await selectRecoveryRunsByAgent(agentId))
+        .filter((run) => !["source_scoped_recovery_action", "issue_continuation_needed"].includes(String(run.contextSnapshot?.wakeReason)));
+      const runs = await ownTurns();
       const successors = runs.filter((run) => run.id !== runId)
         .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime());
       expect(successors).toHaveLength(state === "pending" ? 2 : 0);
@@ -9861,7 +9881,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         // Only the requested turn's normal completion can drain the other queue.
         expect(successors[1]!.contextSnapshot?.wakeCommentIds).toEqual([otherComment!.id]);
         await heartbeat.cancelRun(runId, "Duplicate interrupt");
-        expect(await selectRecoveryRunsByAgent(agentId)).toHaveLength(3);
+        expect(await ownTurns()).toHaveLength(3);
       }
     },
   );
@@ -9873,54 +9893,22 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const [deferred] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_execution_deferred", status: "deferred_issue_execution",
       payload: { issueId, commentId: pending!.id, _paperclipWakeContext: { issueId, wakeReason: "issue_commented", wakeCommentIds: [pending!.id] } },
     }).returning();
-    // Fork divergence (D9 deferred, slice 2c): upstream's wake-queue release keeps deferred input
-    // parked on an acknowledged Stop (its executionCancellationAcknowledged exit) until the next
-    // explicit comment adopts it. This fold keeps the fork's in-file releaseIssueExecutionAndPromote
-    // live (operator decision 2026-09-15), which promotes the parked input into a run at Stop. The
-    // next explicit comment is then saved behind that live run and delivered exactly once when it
-    // ends. Hold the promoted run in the adapter so that ordering is deterministic.
-    // Inverted rather than deleted so the divergence stays guarded; restore upstream's assertions in the change that makes the wake-queue module release live.
-    let releasePromoted!: () => void;
-    const promotedHeld = new Promise<void>((resolve) => {
-      releasePromoted = resolve;
-    });
-    mockAdapterExecute.mockImplementationOnce(async () => {
-      await promotedHeld;
-      return { exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Handled parked input", provider: "test", model: "test-model" };
-    });
     await heartbeat.cancelRun(runId, "Operator Stop", { resultJson: {
       executionCancellation: { state: "acknowledged" },
       executionRecovery: { kind: "interrupted", providerStopped: true, sessionPreserved: true, actionOutcomes: "settled" },
     } });
     await heartbeat.reconcileStrandedAssignedIssues();
-    const runsAfterStop = await selectRecoveryRunsByAgent(agentId);
-    expect(runsAfterStop).toHaveLength(2);
-    const promotedRun = runsAfterStop.find((run) => run.id !== runId)!;
-    expect(promotedRun.contextSnapshot?.wakeCommentIds).toEqual([pending!.id]);
+    expect(await selectRecoveryRunsByAgent(agentId)).toHaveLength(1);
     expect(await selectRecoveryActionsForIssue(issueId)).toHaveLength(0);
-    const [promotedWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id));
-    expect(promotedWake?.status).not.toBe("deferred_issue_execution");
-    expect(promotedWake?.runId).toBe(promotedRun.id);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)))[0]?.status).toBe("deferred_issue_execution");
     const [go] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: "responsible-user", body: "go" }).returning();
     const next = await heartbeat.wakeup(agentId, { source: "automation", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "responsible-user",
       payload: { issueId, commentId: go!.id }, contextSnapshot: { issueId, commentId: go!.id, wakeReason: "issue_commented" },
     });
-    expect(next).toBeNull();
-    expect(
-      await db.select().from(agentWakeupRequests).where(and(
-        eq(agentWakeupRequests.agentId, agentId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      )),
-    ).toEqual([expect.objectContaining({ payload: expect.objectContaining({ commentId: go!.id }) })]);
-    releasePromoted();
-    await vi.waitFor(async () => {
-      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
-      expect(runs.filter((run) => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(go!.id))).toHaveLength(1);
-    }, { timeout: 10_000 });
+    expect(next?.contextSnapshot?.wakeCommentIds).toEqual([pending!.id, go!.id]);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)))[0]).toMatchObject({ status: "coalesced", runId: next!.id });
     await heartbeat.drainActiveRunExecutions();
-    const finalRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
-    expect(finalRuns.filter((run) => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(go!.id))).toHaveLength(1);
-    expect(finalRuns.filter((run) => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(pending!.id))).toHaveLength(1);
+    expect((await heartbeat.getRun(next!.id))?.status).not.toBe("running");
   });
 
   it.each(["dedicated deferred donor", "non-coalescing recipient", "persistent agent conversation"] as const)(
@@ -10036,45 +10024,19 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
             ...(dedicatedDonor || persistentConversation ? {} : interaction),
           },
         });
-        // FORK DIVERGENCE (D9 wake-queue module release is still deferred, slice 2d): the fork keeps
-        // its in-file releaseIssueExecutionAndPromote as the live release (operator decision
-        // 2026-09-15; heartbeat.ts still carries both "DORMANT (fold 2c / D9)" markers and
-        // wake-queue-release-dormant-guard.test.ts still pins them). Upstream's assertions here assume
-        // the module release, which leaves the donor parked on an acknowledged Stop so this explicit
-        // wake gets its own run with only the fresh comment. On the fork the release promotes the donor
-        // into its own run at Stop, and the explicit wake is then saved behind that live run. What the
-        // case protects still holds on the fork: the promoted run carries only the earlier comment and
-        // the saved queue only the fresh one, so neither adopts the other's input.
-        // Inverted rather than deleted so the divergence stays guarded; restore upstream's assertions in
-        // the change that makes the wake-queue module release live.
-        // Slice 2d: upstream ab15aff39 (#13284) added the third "persistent agent conversation" case and
-        // refined its own matcher to skip the interaction check for it. The case is KEPT and runs through
-        // these fork assertions unchanged — its donor envelope carries no interaction (like "non-coalescing
-        // recipient") and it allows run coalescing (like "dedicated deferred donor"), both already covered
-        // here, and the fork assertions below never reference `interaction` outside the dedicated-donor arm.
-        expect(next).toBeNull();
-        const [promotedDonor] = await db
+        expect(next).not.toBeNull();
+        expect(next?.contextSnapshot?.wakeCommentIds).toEqual([go!.id]);
+        if (!dedicatedDonor && !persistentConversation)
+          expect(next?.contextSnapshot).toMatchObject(interaction);
+        const [retained] = await db
           .select()
           .from(agentWakeupRequests)
           .where(eq(agentWakeupRequests.id, deferred!.id));
-        expect(promotedDonor?.status).not.toBe("deferred_issue_execution");
-        expect(promotedDonor?.runId).toBeTruthy();
-        const promotedRun = await heartbeat.getRun(promotedDonor!.runId!);
-        expect(promotedRun?.contextSnapshot?.wakeCommentIds).toEqual([pending!.id]);
-        if (dedicatedDonor)
-          expect(promotedRun?.contextSnapshot).toMatchObject(interaction);
-        const savedFreshInput = await db
-          .select()
-          .from(agentWakeupRequests)
-          .where(
-            and(
-              eq(agentWakeupRequests.agentId, agentId),
-              eq(agentWakeupRequests.status, "deferred_issue_execution"),
-            ),
-          );
-        expect(savedFreshInput).toEqual([
-          expect.objectContaining({ payload: expect.objectContaining({ commentId: go!.id }) }),
-        ]);
+        expect(retained).toMatchObject({
+          status: "deferred_issue_execution",
+          runId: null,
+        });
+        expect(retained?.payload).toEqual(deferredPayload);
       } finally {
         if (persistentConversation) await instanceSettingsService(db).updateExperimental({ enableAgentChat: false });
         // Keep this fixture's parked donor from being scheduled during teardown.

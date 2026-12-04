@@ -330,7 +330,10 @@ describeEmbeddedPostgres("git restore point expiration", () => {
       await openIdle(f, 30);
       const worker = executionWorkspaceService(db, { gitCacheExpirationEnabled: true,
         gitRestorePoints: { storage: getStorageService(), terminalDelayMs: 3 * DAY_MS, keyDurable: true, idleMs: null } });
-      expect(await worker.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedNonTerminalTree: 1 });
+      // Fork scan filter (efd96b9c8d: no git work for live tasks): with idle expiry and
+      // re-home off, a row whose source issue is open is not selected at all, so it is not
+      // counted as a non-terminal skip (upstream selects it and counts 1).
+      expect(await worker.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedNonTerminalTree: 0 });
       expect(await worker.nextTerminalWorkspaceSweepAt()).toBeNull();
       expect(await exists(f.cwd)).toBe(true);
     });
@@ -472,13 +475,15 @@ describeEmbeddedPostgres("git restore point expiration", () => {
       expect(await exists(f.cwd)).toBe(true);
     });
 
-    it("keeps the worktree for a child created later that inherits it with reuse_existing", async () => {
+    it("does not bind a child created later to the done source's worktree, so the child does not hold it (fork SUP-11260)", async () => {
+      // Upstream inherits the parent's worktree with reuse_existing here. Fork SUP-11260
+      // declines inheritance from a terminal source workspace (the child gets its own
+      // workspace on its next run), so the later child is not a consumer of this worktree.
       const f = await fixture();
       const created = await issueService(db).create(f.companyId, { parentId: f.issueId, title: "Inherited follow-up", status: "todo" });
-      expect(created).toMatchObject({ executionWorkspaceId: f.workspaceId, executionWorkspacePreference: "reuse_existing" });
-      expect(await f.expire()).toMatchObject({ expired: false, skipReason: "live_or_unresolved_consumer" });
-      expect(await worker().sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedNonTerminalTree: 1 });
-      expect(await exists(f.cwd)).toBe(true);
+      expect(created).toMatchObject({ executionWorkspaceId: null, executionWorkspacePreference: null });
+      expect(await f.expire()).toMatchObject({ expired: true, skipReason: null });
+      expect(await exists(f.cwd)).toBe(false);
     });
 
     it("keeps the worktree while an open child selects it as its existing workspace", async () => {

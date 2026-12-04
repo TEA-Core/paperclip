@@ -516,6 +516,21 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     return request(app).patch(`/api/issues/${identifier}`).send({ status: "done", doneTier });
   }
 
+  /**
+   * Upstream refuses a task's workspace binding change while a run executes
+   * the task ("schedule a workspace selection"). The holder detaches while its
+   * run is admitted but not executing.
+   */
+  async function whileRunNotExecuting<T>(runId: string | null | undefined, work: () => Promise<T>): Promise<T> {
+    if (!runId) throw new Error("expected the holder's run");
+    await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, runId));
+    try {
+      return await work();
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+    }
+  }
+
   async function activityCount(issueId: string, action: string) {
     return db
       .select({ id: activityLog.id })
@@ -4617,14 +4632,16 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
           await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, fixture.issueId));
         }
         asBoard();
+        // Upstream 0369: a project that still names a retained execution
+        // workspace cannot be deleted, so the deletion cannot erase it.
         const removal = await request(app).delete(`/api/projects/${projectId}`);
-        expect(removal.status, JSON.stringify(removal.body)).toBe(200);
-        expect(await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId))).toEqual([]);
-        const [after] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
-          .where(eq(issues.id, fixture.issueId));
-        expect(after!.executionWorkspaceId).toBeNull();
+        expect(removal.status, JSON.stringify(removal.body)).toBe(409);
+        expect(await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+          .where(eq(executionWorkspaces.id, workspaceId))).toEqual([{ id: workspaceId }]);
         currentActor = fixture.actor;
-        await expectRefused(fixture, await close(fixture.identifier), NO_WORKSPACE_REFUSAL);
+        await expectRefused(fixture, await close(fixture.identifier), association === "binding"
+          ? `Tier 1 "no-repository-landing" requires an execution workspace this issue owns in this company.`
+          : NO_WORKSPACE_REFUSAL);
       },
     );
 
@@ -5608,6 +5625,8 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         nativeIssueId: fixture.issueId,
         contextSnapshot: { executionWorkspaceId: randomUUID() },
       });
+      // Upstream purges only an agent whose termination completed.
+      await db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.id, helperId));
       await agentService(db).remove(helperId);
       const res = await close(fixture.identifier);
       expect(res.status, JSON.stringify(res.body)).toBe(422);
@@ -5623,6 +5642,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         authorAgentId: helperId,
         body: "Landed in https://github.com/TEA-Core/records/pull/12",
       });
+      await db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.id, helperId));
       await agentService(db).remove(helperId);
       const res = await close(fixture.identifier);
       expect(res.status, JSON.stringify(res.body)).toBe(422);
@@ -5750,9 +5770,9 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       const fixture = await seed();
       await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
 
-      const detach = await request(app)
+      const detach = await whileRunNotExecuting(fixture.actor.runId, () => request(app)
         .patch(`/api/issues/${fixture.identifier}`)
-        .send({ executionWorkspaceId: null, projectWorkspaceId: null, projectId: null });
+        .send({ executionWorkspaceId: null, projectWorkspaceId: null, projectId: null }));
       expect(detach.status, JSON.stringify(detach.body)).toBe(200);
       const detached = await db.select().from(issues).where(eq(issues.id, fixture.issueId)).then((rows) => rows[0]!);
       expect(detached).toMatchObject({ projectId: null, projectWorkspaceId: null, executionWorkspaceId: null });
@@ -5911,7 +5931,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       const fixture = await seedAdmissible();
       await attachProject(fixture, withProjectWorkspace);
 
-      const stripped = await request(app).patch(`/api/issues/${fixture.identifier}`).send(strip);
+      const stripped = await whileRunNotExecuting(fixture.actor.runId, () => request(app).patch(`/api/issues/${fixture.identifier}`).send(strip));
       expect(stripped.status, JSON.stringify(stripped.body)).toBe(200);
       expect(stripped.body).toMatchObject({ projectId: null, projectWorkspaceId: null, executionWorkspaceId: null });
 

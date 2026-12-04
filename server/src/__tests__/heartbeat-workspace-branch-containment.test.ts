@@ -1061,7 +1061,9 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
       const run = await waitForRunToFinish(heartbeat, seeded.runId);
       await heartbeat.waitForRunExecutionDrain(seeded.runId);
       if (kind === "foreign_company") {
-        expect(run).toMatchObject({ status: "failed", errorCode: "setup_failed", error: "Task workspace access is no longer available" });
+        // Fork SUP-15275: setup-failure messages carry the owning issue's attribution suffix.
+        expect(run).toMatchObject({ status: "failed", errorCode: "setup_failed",
+          error: expect.stringMatching(/^Task workspace access is no longer available \(issue: /) });
       } else {
         expect(run).toMatchObject({ status: "failed", errorCode: "workspace_validation_failed" });
         expect(run?.resultJson).toMatchObject({ workspaceValidation: { reason: "persisted_workspace_source_conflict",
