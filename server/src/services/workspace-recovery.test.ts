@@ -135,6 +135,10 @@ describe("automatic retained workspace recovery", () => {
     if (priorHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = priorHome;
     if (priorInstance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID; else process.env.PAPERCLIP_INSTANCE_ID = priorInstance;
   });
+  // Fork guard (local-encrypted-provider): a master key file that disagrees with
+  // PAPERCLIP_SECRETS_MASTER_KEY refuses to load. Cases here switch keys inside one worker
+  // after earlier cases generated the shared key file, so each key gets its own key-file path.
+  const masterKeyFileFor = (key: string) => path.join(root, `secrets-${key.slice(0, 2)}`, "master.key");
   afterEach(async () => {
     // Discovery is intentionally global and bounded. An unresolved source from
     // an earlier test must not consume the current fixture's recovery page.
@@ -589,6 +593,7 @@ describe("automatic retained workspace recovery", () => {
   it.each(["retained", "removed", "child", "expired-owner", "no-descriptor"])("preserves an old sandbox after storage migration without writing its old host (%s)", async mode => {
     vi.stubEnv("DATABASE_URL", connectionString);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "63".repeat(32));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", masterKeyFileFor("63"));
     const f = await seed("native", mode !== "no-descriptor");
     // The fixture's command runner supports native copyback; the provider
     // snapshot boundary separately needs its real-file syncOut capability.
@@ -1880,6 +1885,7 @@ describe("automatic retained workspace recovery", () => {
     const unavailableCatalog = mode !== "complete" && mode !== "invalid_published_root", withWarning = mode.includes("warning");
     const localStorage = getStorageService();
     const databaseUrl = process.env.DATABASE_URL, masterKey = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+    const masterKeyFile = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
     const experimental = await instanceSettingsService(db).getExperimental();
     let storage: { mockRestore(): void } | undefined;
     const starts = vi.spyOn(agentStarts, "withAgentStartLock");
@@ -1894,6 +1900,7 @@ describe("automatic retained workspace recovery", () => {
     try {
       storage = vi.spyOn(storageBackend, "getStorageService").mockReturnValue({ ...localStorage, provider: "s3" });
       process.env.DATABASE_URL = connectionString; process.env.PAPERCLIP_SECRETS_MASTER_KEY = "63".repeat(32);
+      process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = masterKeyFileFor("63");
       await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true });
       const f = await failedRemotePreparation(mode === "invalid_published_root" ? "raw" : "published");
       if (mode === "complete") await db.update(heartbeatRuns).set({ sessionIdBefore: randomUUID() }).where(eq(heartbeatRuns.id, f.runId));
@@ -2021,9 +2028,10 @@ describe("automatic retained workspace recovery", () => {
       releaseStart!(); await Promise.all([heldStart, explicitResume]);
       await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions();
       const completed = await run(successors[0].id);
+      // Fork contract: failed-run messages carry the owning issue's attribution suffix.
       if (mode === "invalid_published_root") {
         expect(completed).toMatchObject({ status: "failed", runtimeMode: "legacy", errorCode: "setup_failed",
-          error: "remote_workspace_published_path_invalid" });
+          error: `remote_workspace_published_path_invalid (issue: ${f.issueId})` });
         expect(inputs).toHaveLength(0); expect(startTurn).not.toHaveBeenCalled();
         expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, completed.id))).toHaveLength(0);
         expect(await readFile(path.join(f.remote, "saved.txt"), "utf8")).toBe("finished work\n");
@@ -2032,7 +2040,7 @@ describe("automatic retained workspace recovery", () => {
       }
       if (unavailableCatalog) {
         expect(completed).toMatchObject({ status: "failed", errorCode: "setup_failed",
-          error: "Repository access is no longer available; refresh the repository catalog" });
+          error: `Repository access is no longer available; refresh the repository catalog (issue: ${f.issueId})` });
         expect(inputs).toHaveLength(0); expect(startTurn).not.toHaveBeenCalled();
         const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
         expect(await readFile(path.join(workspace.cwd!, "saved.txt"), "utf8")).toBe("finished work\n");
@@ -2053,23 +2061,28 @@ describe("automatic retained workspace recovery", () => {
         recoveryCoordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, canReconcile: () => true, onError: errors });
         recoveryWorker = registerWorkspaceRecoveryWork(db, recoveryCoordinator, runtime, heartbeat.resumeRemoteStopComments);
         await recoveryWorker.ready;
-        const retryIntent = { observedRunId: completed.id, idempotencyKey: randomUUID() };
-        const retry = (await request(app).post(`/api/issues/${f.issueId}/retry`).send(retryIntent).expect(202)).body;
-        const resumed = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
-          sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${retry.requestId}`));
         await expect.poll(async () => await hasVerifiedWorkspaceRepair(db, await run(completed.id)), { timeout: 20_000 }).toBe(true);
-        if (mode === "catalog_unknown_warning" || mode === "catalog_provider_warning") {
-          await heartbeat.resumeTaskRetry(f.companyId, retry.requestId);
-          expect(await resumed()).toHaveLength(0); expect(startTurn).not.toHaveBeenCalled();
-          return;
+        // Fork contract (SUP-15589, heartbeat run-lifecycle D12): `setup_failed`
+        // keeps one automatic bounded retry, so the failed preparation already
+        // has a system-owned successor carrying the user's Retry intent. Upstream
+        // makes `setup_failed` first-strike non-retryable and lets a second user
+        // Retry resume the preserved workspace; here that Retry is stale.
+        const automatic = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+          eq(heartbeatRuns.retryOfRunId, completed.id)));
+        const [scheduled] = await automatic();
+        expect(await automatic()).toHaveLength(1);
+        expect(scheduled).toMatchObject({ agentId: source.agentId, status: "scheduled_retry", scheduledRetryReason: "transient_failure",
+          scheduledRetryAttempt: 1, contextSnapshot: { issueId: f.issueId, previousRunId: completed.id, retryOfRunId: completed.id,
+            taskRetryRequestId: receipt.requestId } });
+        const retryIntent = { observedRunId: completed.id, idempotencyKey: randomUUID() };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          expect((await request(app).post(`/api/issues/${f.issueId}/retry`).send(retryIntent).expect(200)).body).toMatchObject({
+            accepted: false, stale: true, requestId: null, observedRunId: scheduled.id,
+            presentation: { state: "retry_scheduled", responsibility: "system" } });
         }
-        await expect.poll(async () => (await resumed()).length, { timeout: 20_000 }).toBe(1);
-        const [continuation] = await resumed();
-        expect(continuation).toMatchObject({ status: "queued", contextSnapshot: { previousRunId: completed.id,
-          taskRetryRequestId: retry.requestId } });
-        expect(await readFreshWorkspaceReadiness(db, continuation)).toMatchObject({ mode: "resume_preserved_workspace" });
-        expect((await request(app).post(`/api/issues/${f.issueId}/retry`).send(retryIntent).expect(202)).body.requestId).toBe(retry.requestId);
-        expect(await resumed()).toHaveLength(1); expect(startTurn).not.toHaveBeenCalled();
+        await heartbeat.resumeTaskRetry(f.companyId, receipt.requestId);
+        expect((await automatic()).map(item => item.id)).toEqual([scheduled.id]);
+        expect(inputs).toHaveLength(0); expect(startTurn).not.toHaveBeenCalled();
         expect(errors).not.toHaveBeenCalled();
         return;
       }
@@ -2097,6 +2110,8 @@ describe("automatic retained workspace recovery", () => {
         storage?.mockRestore();
         if (databaseUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = databaseUrl;
         if (masterKey === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY; else process.env.PAPERCLIP_SECRETS_MASTER_KEY = masterKey;
+        if (masterKeyFile === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+        else process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = masterKeyFile;
         await instanceSettingsService(db).updateExperimental(experimental);
       }
     }
@@ -3589,6 +3604,7 @@ describe("automatic retained workspace recovery", () => {
     const f = await seed("native", false);
     vi.stubEnv("DATABASE_URL", connectionString);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", masterKeyFileFor("62"));
     try {
       const allocationRoot = await realpath(f.remote);
       const target = { ...targets.get(f.lease.id)!, remoteCwd: allocationRoot };
@@ -3743,12 +3759,16 @@ describe("automatic retained workspace recovery", () => {
     expect(await hasVerifiedWorkspaceRepair(db, await run(f.runId))).toBe(false);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
     await db.update(heartbeatRuns).set({ runnerProfileJson: stopped.runnerProfileJson }).where(eq(heartbeatRuns.id, f.runId));
-    // The audit row and its no-replay hold stay intact for the previous owner.
+    // Fork contract (SUP-16698, recovery/service.ts clearStaleRecoveryReplayHolds,
+    // run by reconcileStrandedAssignedIssues): the sweep rewrites every resolved
+    // `replay: "blocked"` hold to "restored". The audit row stays resolved and
+    // blocked, but its no-replay hold no longer binds the previous owner
+    // (upstream kept `replay: "blocked"` and a repair-free blocker for that owner).
     expect(await action(f.actionId)).toMatchObject({ status: "resolved", outcome: "blocked",
-      evidence: { automaticRecovery: { replay: "blocked" } } });
+      evidence: { automaticRecovery: { replay: "restored" } } });
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, successors[0].id));
     await db.update(issues).set({ assigneeAgentId: previousOwnerId }).where(eq(issues.id, f.issueId));
-    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId, workspaceRepairRequired: false });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
   }, 30_000);
 
   // Shape of a Stop or reassignment that reached a remote native run while its
@@ -3799,9 +3819,11 @@ describe("automatic retained workspace recovery", () => {
     // Exactly once: the queued follow-up is the only turn, and a sweep adds none.
     await heartbeatService(db).reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
     expect((await pendingTurns(f)).map(item => item.id)).toEqual([followUp.id]);
-    // The audit row keeps its no-replay evidence.
+    // Fork contract (SUP-16698): the same sweep's clearStaleRecoveryReplayHolds
+    // rewrites the resolved no-replay hold to "restored"; the audit row stays
+    // resolved and blocked (upstream kept `replay: "blocked"`).
     expect(await action(f.actionId)).toMatchObject({ status: "resolved", outcome: "blocked",
-      evidence: { automaticRecovery: { replay: "blocked" } } });
+      evidence: { automaticRecovery: { replay: "restored" } } });
   }, 30_000);
 
   it("hands a task reassigned before the provider session opened to its new owner once", async () => {
@@ -4810,16 +4832,27 @@ describe("automatic retained workspace recovery", () => {
       const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
       const recover = (database: typeof db) => recoveryService(database, recoveryDependencies).reconcileStrandedAssignedIssues({ issueCreatedAtGte: task.createdAt });
       if (nativeDescriptor) {
+        // Fork contract (SUP-16697, recovery/service.ts reconcileStrandedAssignedIssues):
+        // without the saved wake the task has no execution path, and the
+        // resolved no-replay preservation hold makes the sweep surface that
+        // hold to the board (`execution_hold_unresolved`) instead of retrying
+        // the withheld run (upstream: scheduleRecoveryRetry(queued.id)).
         const rollback = new Error("restore_counterfactual_skipped_wake");
         await expect(db.transaction(async tx => {
           await tx.update(agentWakeupRequests).set({ status: "skipped" }).where(eq(agentWakeupRequests.id, wake.id));
-          await recover(tx as unknown as typeof db);
-          expect(scheduleRecoveryRetry).toHaveBeenCalledWith(queued.id);
+          const counterfactual = await recover(tx as unknown as typeof db);
+          expect(counterfactual.executionHoldSurfaced).toBe(1);
+          expect(counterfactual.issueIds).toContain(f.issueId);
           throw rollback;
         })).rejects.toBe(rollback);
-        scheduleRecoveryRetry.mockClear();
-        await recover(db);
-        expect(scheduleRecoveryRetry).not.toHaveBeenCalledWith(queued.id);
+        // The saved wake is the task's execution path, so the real sweep
+        // neither surfaces the hold nor retries the withheld run. Its fork
+        // SUP-16698 step (clearStaleRecoveryReplayHolds) still rewrites the
+        // resolved preservation hold to `replay: "restored"`.
+        const saved = await recover(db);
+        expect(saved.executionHoldSurfaced).toBe(0);
+        expect(scheduleRecoveryRetry).not.toHaveBeenCalled();
+        expect((await action(f.actionId)).evidence).toMatchObject({ automaticRecovery: { replay: "restored" } });
       }
       expect(queueDeps.executeRun).not.toHaveBeenCalled();
       if (nativeDescriptor) await repair();
@@ -4841,7 +4874,10 @@ describe("automatic retained workspace recovery", () => {
       expect(heldWake.status).toBe("deferred_issue_execution");
       expect(afterWake).toMatchObject({ status: "coalesced", runId: expect.any(String) });
       expect(afterWake.runId).not.toBe(queued.id);
-      expect((await action(f.actionId)).evidence).toMatchObject({ automaticRecovery: { replay: "explicit_user_continuation" } });
+      // Native descriptor: the hold was already "restored" by the fork sweep
+      // above, so the explicit continuation no longer finds it to rewrite.
+      expect((await action(f.actionId)).evidence).toMatchObject({ automaticRecovery: {
+        replay: nativeDescriptor ? "restored" : "explicit_user_continuation" } });
       expect(await run(queued.id)).toMatchObject({ status: "cancelled", errorCode: "execution_reconciliation_required", startedAt: null });
       const successors = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, eq(heartbeatRuns.status, "queued")));

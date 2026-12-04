@@ -6703,7 +6703,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         expect(afterFailure[1]).toMatchObject({ retryOfRunId: runId, scheduledRetryAttempt: 1 });
         // The task is retrying, not blocked: no hold, and the task explains the wait.
         const [waiting] = await db.select().from(issues).where(eq(issues.id, issueId));
-        expect(waiting).toMatchObject({ status: "in_progress", executionRunId: afterFailure[1]!.id });
+        // Fork claim-on-promotion: scheduling the retry releases the lock; the retry claims it when promoted.
+        expect(waiting).toMatchObject({ status: "in_progress", executionRunId: null });
         expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
         expect(await taskInterruptionPresentation(db, waiting!)).toMatchObject({ state: "retry_scheduled", responsibility: "system",
           providerFailure: { httpStatus: 502, phase: "startup", retryability: "transient" } });
@@ -12619,7 +12620,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       return succeeded.length === 3 ? succeeded : null;
     }, 8_000);
     expect(terminalRecoveryRuns).toHaveLength(3);
-    const blockingRun = terminalRecoveryRuns.reduce((latest, row) =>
+    const blockingRun = terminalRecoveryRuns!.reduce((latest, row) =>
       row.createdAt > latest.createdAt ? row : latest
     );
 

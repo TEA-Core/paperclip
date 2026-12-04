@@ -1,6 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
+import { restoreHoldReleasedForCurrentOwnerPredicate } from "../execution-blocker.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
@@ -7757,6 +7758,8 @@ export function recoveryService(
           eq(issueRecoveryActions.status, "resolved"),
           inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
           sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+          // Upstream: a restore hold the current owner already released no longer holds the task.
+          not(restoreHoldReleasedForCurrentOwnerPredicate()),
         ))
         .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id))
         .limit(1)
@@ -12317,6 +12320,7 @@ export function recoveryService(
         eq(issueRecoveryActions.status, "resolved"),
         inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
         sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+        not(restoreHoldReleasedForCurrentOwnerPredicate()),
       ];
       if (opts?.companyId) holdFilters.push(eq(issueRecoveryActions.companyId, opts.companyId));
       const holdRows = await db

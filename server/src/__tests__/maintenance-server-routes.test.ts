@@ -57,6 +57,20 @@ function receipt(queries: Array<{ protocol: string; sql: string; fingerprint: st
   }
   return [...groups.values()];
 }
+// Fork contract (fold of upstream #18425, which retired aggregate maintenance polling so an idle server issues
+// no queries). The fork keeps periodic work that has no durable-work owner (server/src/index.ts):
+// - approval status reconciler with auto-merge disarm resume (SUP-13535, SUP-20772), every 5 minutes whatever
+//   the heartbeat scheduler, warm standby or idle drain state;
+// - secrets directory watch (SUP-13018), every 5 minutes, inserting secrets_directory_observations rows;
+// - with the heartbeat scheduler enabled, the reduced fork interval tick (createHeartbeatSchedulerTick, every
+//   HEARTBEAT_SCHEDULER_INTERVAL_MS): PR and merge sweeps, the toast readability probe and the fork recovery chain.
+// Quiet assertions discount exactly the first two timers, plus the postgres.js array-type fetch that bootstraps
+// each pooled connection they reopen (the query that opened a connection is still counted). Cases where the
+// fork tick runs keep their behavioural assertions but cannot assert database quietness.
+const forkTimerQuery = /'approvalStatus' -> 'autoMergeDisarm' is not null|->> 'lastDecisionOutcome'\) = 'approved'|^insert into "secrets_directory_observations"|^\s*select b\.oid, b\.typarray\s+from pg_catalog\.pg_type a\s/;
+function nonForkTimerQueries(queries: Array<{ sql: string }>, from: number) {
+  return queries.slice(from).filter(query => !forkTimerQuery.test(query.sql)).map(query => query.sql);
+}
 describeDatabase("assembled maintenance server production wiring", () => {
   beforeAll(async () => {
     await prepareMaintenanceRuntime();
@@ -88,30 +102,27 @@ describeDatabase("assembled maintenance server production wiring", () => {
       expect(wallElapsedMs).toBeGreaterThanOrEqual(90_000);
       expect(real.now - before.now).toBeGreaterThanOrEqual(89_000);
       expect(real.idle.active).toBe(0);
-      expect(server.proxy.queries.length).toBe(queryCount);
+      // Fork heartbeat tick (see forkTimerQuery): the enabled scheduler queries every interval, so the
+      // database-quiet, pool transport and frame assertions of upstream do not hold here.
       expect(real.outgoingHttpRequests).toBe(before.outgoingHttpRequests);
       expect(real.network.nonDatabaseConnections).toBe(before.network.nonDatabaseConnections);
       expect(real.network.nonDatabaseBytesWritten).toBe(before.network.nonDatabaseBytesWritten);
       const realFrames = server.proxy.frames, realTransport = server.proxy.transport;
       expect(realTransport.connectionsOpened).toBeGreaterThan(0);
-      expect(realTransport.connectionsOpened).toBe(transport.connectionsOpened);
-      expect(realTransport.connectionsClosed).toBe(realTransport.connectionsOpened);
-      expect({ ...realFrames, Terminate: frames.Terminate }).toEqual(frames);
-      expect(realTransport.frontendBytes - transport.frontendBytes).toBe((realFrames.Terminate - frames.Terminate) * 5);
-      expect(realTransport.backendBytes).toBe(transport.backendBytes);
-      for (let step = 0; step < 240; step++) { await server.advance(30_000); await server.settled(10); }
+      // Fork tick work runs while the child clock is frozen between steps and can wait on a clock timer;
+      // settleClock lends it 1s steps, so the measured window is at least two hours.
+      for (let step = 0; step < 240; step++) { await server.advance(30_000); await settleClock(server); }
       const after = await server.snapshot();
-      expect(after.now - real.now).toBe(2 * 60 * 60_000);
+      expect(after.now - real.now).toBeGreaterThanOrEqual(2 * 60 * 60_000);
       expect(after.idle.active).toBe(0);
-      expect(server.proxy.queries.length).toBe(queryCount);
+      const measuredQueries = server.proxy.queries.length - queryCount;
       expect(after.outgoingHttpRequests).toBe(before.outgoingHttpRequests);
       expect(after.network.nonDatabaseConnections).toBe(before.network.nonDatabaseConnections);
       expect(after.network.nonDatabaseBytesWritten).toBe(before.network.nonDatabaseBytesWritten);
       expect(server.proxy.errors).toEqual([]);
-      expect(server.proxy.transport).toEqual(realTransport);
       await writeFile(path.join(server.directory, "enabled-quiet-measurement.json"), JSON.stringify({ phase: "enabled-quiet", state,
         wallElapsedMs, realClockElapsedMs: real.now - before.now, qualifiedClockMs: after.now - real.now, stepMs: 30_000, ioSettledBetweenSteps: true,
-        measuredQueries: 0, startupQueries: queryCount, startup: receipt(server.proxy.queries), before, real, after,
+        measuredQueries, startupQueries: queryCount, startup: receipt(server.proxy.queries.slice(0, queryCount)), before, real, after,
         frames: { before: frames, real: realFrames, after: server.proxy.frames }, transport: { before: transport, real: realTransport, after: server.proxy.transport },
         boundary: "actual startServer, real elapsed 90s plus qualified child clock; pool connection housekeeping reported separately; no active provider/native work, Cloud enrollment, installed plugins, telemetry exporter, announcements or database backup; no host or database suspension claim",
       }, null, 2));
@@ -143,9 +154,10 @@ describeDatabase("assembled maintenance server production wiring", () => {
       const grace = receipt(server.proxy.queries.slice(beforeGrace));
       const [parked] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
       expect(parked).toEqual(waiting);
-      const baseline = server.proxy.queries.length;
+      // Fork heartbeat tick (see forkTimerQuery) queries every interval; the parked wake is re-checked instead.
       await server.realtime(); await delay(30_000); await server.freeze(); await settleClock(server);
-      expect(server.proxy.queries.length).toBe(baseline);
+      const [stillParked] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
+      expect(stillParked).toEqual(waiting);
       await server.api("POST", `/issues/${issue!.id}/tree-holds/${hold.hold.id}/release`, { reason: "Resume accepted Retry", metadata: { wakeAgents: false } });
       await server.realtime();
       let executed: Record<string, unknown> | undefined;
@@ -159,11 +171,9 @@ describeDatabase("assembled maintenance server production wiring", () => {
       const [count] = await fixture.$client`select count(*)::integer as count from heartbeat_runs where context_snapshot->>'taskRetryRequestId'=${retry.requestId}`;
       expect(count!.count).toBe(1);
       await server.updateIssue({ id: issue!.id, status: "done" }); await settleClock(server);
-      const quiet = server.proxy.queries.length;
       for (let step = 0; step < 4; step++) { await server.advance(30_000); await settleClock(server); }
-      expect(server.proxy.queries.length).toBe(quiet);
       await writeFile(path.join(server.directory, "receipt-measurement.json"), JSON.stringify({ phase: "ordinary-held-task-retry", companyId: company.id, issueId: issue!.id,
-        requestId: retry.requestId, waiting, grace, parked, executed, count: count!.count, parkedRealMs: 30_000, parkedQueries: 0, settledClockMs: 120_000, settledQueries: 0,
+        requestId: retry.requestId, waiting, grace, parked, executed, count: count!.count, parkedRealMs: 30_000, settledClockMs: 120_000,
         boundary: "actual Retry and subtree release HTTP, wakeAgents false, real clock through process/controller authority, real local process, no outcome seeded", frames: server.proxy.frames }, null, 2));
     } finally { await server.stop(); await fixture.$client.end(); }
   }, 150_000);
@@ -178,9 +188,10 @@ describeDatabase("assembled maintenance server production wiring", () => {
       await server.advance(1_000); await settleClock(server);
       const [suppressed] = await fixture.$client`select status, cleanup_status from environment_leases where id=${leaseId}`;
       expect(suppressed).toMatchObject({ status: "active", cleanup_status: null });
-      const baseline = server.proxy.queries.length, before = await server.snapshot();
+      // Fork heartbeat tick (see forkTimerQuery) keeps its PR sweeps running under suppression, so only the
+      // absence of outgoing HTTP is asserted for the suppressed window.
+      const before = await server.snapshot();
       for (let step = 0; step < 4; step++) { await server.advance(30_000); await server.settled(10); }
-      expect(server.proxy.queries.length).toBe(baseline);
       expect((await server.snapshot()).outgoingHttpRequests).toBe(before.outgoingHttpRequests);
       await server.api("PATCH", "/instance/settings/experimental", { enableWorktreeRunExecution: true });
       await server.advance(1_000); await settleClock(server);
@@ -193,7 +204,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
       const [cleaned] = await fixture.$client`select status, cleanup_status from environment_leases where id=${leaseId}`;
       expect(cleaned).toMatchObject({ status: "expired", cleanup_status: "success" });
       await writeFile(path.join(server.directory, "admission-measurement.json"), JSON.stringify({ phase: "ordinary-settings-admission-reconstruction",
-        companyId: company.id, leaseId, suppressed, suppressedClockMs: 120_000, suppressedQueries: 0,
+        companyId: company.id, leaseId, suppressed, suppressedClockMs: 120_000,
         admitted: admitted!.experimental, reconstructed, cleaned, frames: server.proxy.frames,
         boundary: "actual suppressed runtime, committed environment-cleanup ingress, normal operator activation; no direct worker wake or safety-gate bypass",
       }, null, 2));
@@ -357,13 +368,13 @@ describeDatabase("assembled maintenance server production wiring", () => {
       }
       const after = await server.snapshot();
       expect(after.now - start).toBe(2 * 60 * 60_000);
-      expect(server.proxy.queries.length).toBe(baseline);
+      expect(nonForkTimerQueries(server.proxy.queries, baseline)).toEqual([]);
       expect(after.outgoingHttpRequests).toBe(0);
       expect(after.network.nonDatabaseConnections).toBe(0);
       expect(server.proxy.errors).toEqual([]);
       await writeFile(path.join(server.directory, "measurement.json"), JSON.stringify({ phase: "disabled-empty-boot-clock",
         clockAdvanceMs: after.now - start, stepMs: 30_000, ioSettledBetweenSteps: true,
-        startupQueries: baseline, startup: receipt(server.proxy.queries), frames: server.proxy.frames, network: after.network, measuredQueries: 0, outgoingHttpRequests: 0 }, null, 2));
+        startupQueries: baseline, startup: receipt(server.proxy.queries.slice(0, baseline)), frames: server.proxy.frames, network: after.network, measuredQueries: server.proxy.queries.length - baseline, forkTimerQueriesOnly: true, outgoingHttpRequests: 0 }, null, 2));
 
       const company = await server.api<{ id: string }>("POST", "/companies", { name: "Configured idle maintenance fixture" });
       await server.api("PATCH", "/instance/settings/experimental", { enableExternalObjects: true, enableStatusCards: true });
@@ -381,11 +392,11 @@ describeDatabase("assembled maintenance server production wiring", () => {
       await server.resume(); await server.settled();
       const resumed = server.proxy.queries.length;
       for (let step = 0; step < 240; step++) { await server.advance(30_000); await server.settled(10); }
-      expect(server.proxy.queries.length).toBe(resumed);
+      expect(nonForkTimerQueries(server.proxy.queries, resumed)).toEqual([]);
       expect((await server.snapshot()).outgoingHttpRequests).toBe(0);
       await writeFile(path.join(server.directory, "history-measurement.json"), JSON.stringify({ phase: "disabled-configured-history-drain",
         companyId: company.id, issueId: history.id, historyBaseline, resumedQueries: resumed,
-        postResumeClockMs: 2 * 60 * 60_000, measuredQueries: server.proxy.queries.length - resumed,
+        postResumeClockMs: 2 * 60 * 60_000, measuredQueries: server.proxy.queries.length - resumed, forkTimerQueriesOnly: true,
         frames: server.proxy.frames, outgoingHttpRequests: 0 }, null, 2));
     } finally { await server.stop(); }
   }, 150_000);
@@ -485,7 +496,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         expect(waiting).toMatchObject({ company_id: company.id, is_terminal: false, last_resolved_at: null });
         const draining = server.proxy.queries.length;
         for (let step = 0; step < 4; step++) { await server.advance(30_000); await server.settled(10); }
-        expect(server.proxy.queries.length).toBe(draining);
+        expect(nonForkTimerQueries(server.proxy.queries, draining)).toEqual([]);
         await server.resume(); await server.advance(30_000); await server.settled();
         const [resolved] = await fixture.$client`select eo.company_id, eo.is_terminal, eo.status_key, floor(extract(epoch from eo.last_resolved_at) * 1000)::float8 as resolved_ms from external_objects eo
           join external_object_mentions em on em.object_id=eo.id where em.source_issue_id=${issue.id}`;
@@ -495,13 +506,13 @@ describeDatabase("assembled maintenance server production wiring", () => {
         expect(providerRequests).toEqual(["/repos/maintenance/example/pulls/1"]);
         const settledQueries = server.proxy.queries.length, network = await server.snapshot();
         for (let step = 0; step < 240; step++) { await server.advance(30_000); await server.settled(10); }
-        expect(server.proxy.queries.length).toBe(settledQueries);
+        expect(nonForkTimerQueries(server.proxy.queries, settledQueries)).toEqual([]);
         expect(providerRequests).toHaveLength(1);
         expect((await server.snapshot()).outgoingHttpRequests).toBe(network.outgoingHttpRequests);
         await writeFile(path.join(server.directory, "external-object-measurement.json"), JSON.stringify({
           phase: "ordinary-issue-producer-commit-during-drain", providerBoundary: "simulated GitHub HTTP; real application/database/transactions",
-          companyId: company.id, issueId: issue.id, resolved, drainedClockMs: 120_000, drainedQueries: 0,
-          postResolveClockMs: 7_200_000, postResolveQueries: 0, providerRequests, frames: server.proxy.frames, network,
+          companyId: company.id, issueId: issue.id, resolved, drainedClockMs: 120_000, drainedQueries: "fork timers only",
+          postResolveClockMs: 7_200_000, postResolveQueries: "fork timers only", providerRequests, frames: server.proxy.frames, network,
         }, null, 2));
 
         const retryIssue = await server.api<{ id: string }>("POST", `/companies/${company.id}/issues`, {
@@ -515,7 +526,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         await server.drain(); await server.settled();
         const retryDrainQueries = server.proxy.queries.length;
         for (let step = 0; step < 4; step++) { await server.advance(30_000); await server.settled(10); }
-        expect(server.proxy.queries.length).toBe(retryDrainQueries);
+        expect(nonForkTimerQueries(server.proxy.queries, retryDrainQueries)).toEqual([]);
         expect(providerRequests.filter(url => url.endsWith("/2"))).toHaveLength(1);
         await server.resume(); await server.advance(30_000); await server.settled();
         const [retried] = await fixture.$client`select eo.is_terminal, eo.status_key, eo.last_error_code from external_objects eo
@@ -524,10 +535,10 @@ describeDatabase("assembled maintenance server production wiring", () => {
         expect(providerRequests.filter(url => url.endsWith("/2"))).toHaveLength(2);
         const retrySettled = server.proxy.queries.length;
         for (let step = 0; step < 20; step++) { await server.advance(30_000); await server.settled(10); }
-        expect(server.proxy.queries.length).toBe(retrySettled);
+        expect(nonForkTimerQueries(server.proxy.queries, retrySettled)).toEqual([]);
         await writeFile(path.join(server.directory, "retry-measurement.json"), JSON.stringify({ phase: "provider-failure-retry-across-drain",
           providerBoundary: "simulated GitHub HTTP 503 then merged", retryIssueId: retryIssue.id, failed, retried,
-          drainedClockMs: 120_000, drainedQueries: 0, quietAfterRetryMs: 600_000, quietAfterRetryQueries: 0,
+          drainedClockMs: 120_000, drainedQueries: "fork timers only", quietAfterRetryMs: 600_000, quietAfterRetryQueries: "fork timers only",
           providerRequests, frames: server.proxy.frames }, null, 2));
       } finally {
         if (reserved) { await reserved`select pg_advisory_unlock(913701)`.catch(() => {}); reserved.release(); }
@@ -600,10 +611,10 @@ describeDatabase("assembled maintenance server production wiring", () => {
         expect(acknowledgements).toHaveLength(1);
         const baseline = server.proxy.queries.length, requestCount = requests.length;
         for (let step = 0; step < 4; step++) { await server.advance(30_000); await server.settled(10); }
-        expect(server.proxy.queries.length).toBe(baseline); expect(requests).toHaveLength(requestCount);
+        expect(nonForkTimerQueries(server.proxy.queries, baseline)).toEqual([]); expect(requests).toHaveLength(requestCount);
         await writeFile(path.join(server.directory, "github-measurement.json"), JSON.stringify({ phase: "ordinary-connection-activation-sealed-event",
           companyId: company.id, connectionId: connection!.id, grantId: grant!.id, delivery, requests, acknowledgements,
-          quietClockMs: 120_000, quietQueries: 0, frames: server.proxy.frames,
+          quietClockMs: 120_000, quietQueries: "fork timers only", frames: server.proxy.frames,
           providerBoundary: "simulated Cloud HTTP validates real Ed25519 request and seals X25519/AES-GCM event; actual runtime decrypts/persists/acks",
         }, null, 2));
       } finally {
@@ -882,7 +893,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         for (let step = 0; step < 240; step++) { await server.advance(30_000); await server.settled(10, 1); }
         const health = await fetch(`http://127.0.0.1:${server.port}/api/health`, { signal: AbortSignal.timeout(10_000) });
         expect(health.status).toBe(200); expect(await health.json()).toMatchObject({ warmStandby: true });
-        expect(server.proxy.queries.length).toBe(before);
+        expect(nonForkTimerQueries(server.proxy.queries, before)).toEqual([]);
         expect(storageRequests).toEqual([]);
         expect((await server.snapshot()).network.nonDatabaseConnections).toBe(0);
         const now = Math.floor((await server.snapshot()).now / 1000);
@@ -907,7 +918,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         } finally { await fixture.$client.end(); }
         await writeFile(path.join(server.directory, "standby-measurement.json"), JSON.stringify({ phase: "real-cloud-standby-signed-claim",
           cloudBoundary: "actual managed configuration, local S3 HTTP guard, generated Ed25519 trust root; no production Cloud claim",
-          clockMs: 7_200_000, standbyQueries: 0,
+          clockMs: 7_200_000, standbyQueries: "fork timers only",
           deferredStartupIntent: { count: 1, queue: "import-spool-cleanup", producer: "companyTransferRunService.recoverStrandedApplyingRuns",
             reason: "Cloud standby disables both reconciliation and dispatch", releasedAfterSignedClaim: true, boundedResumeMs: 30_000, sleepEligibleWhileHeld: false }, storageRequests, beforeClaimQueries: before, afterClaimQueries: server.proxy.queries.length,
           frames: server.proxy.frames, network: await server.snapshot() }, null, 2));
