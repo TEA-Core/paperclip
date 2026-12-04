@@ -8517,8 +8517,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               {!activePauseHold && carrierParkCandidate.data ? (
                 <RecoveryCarrierParkForm key={issue.id} candidate={carrierParkCandidate.data}
                   onPark={input => parkRecoveryCarrier.mutate(input)} pending={parkRecoveryCarrier.isPending}
-                  error={parkRecoveryCarrier.error?.message} />
-              ) : carrierParkCandidate.error ? <p role="alert" className="text-sm text-destructive">{carrierParkCandidate.error.message}</p> : null}
+                  error={parkRecoveryCarrier.error ? describeError(parkRecoveryCarrier.error).body : undefined} />
+              ) : carrierParkCandidate.error ? <p role="alert" className="text-sm text-destructive">{describeError(carrierParkCandidate.error).body}</p> : null}
               {resolvedDetailTab === "chat" ? (
                 <WorkspaceBaseRefRecoveryProvider issue={issue} agentMap={agentMap} onRepaired={() => { invalidateIssueDetail(); invalidateIssueCollections(); }}
                   baseRefUnavailableReason={!canManageBoardRuntime ? "You don’t have permission to repair this task’s workspace." : null}

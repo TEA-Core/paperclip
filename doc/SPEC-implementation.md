@@ -2065,7 +2065,7 @@ The current app also exposes V1-supporting surfaces for:
   they do not inspect Git. The dedicated close-readiness route derives `deliveryState` as
   `merged_via_pr | merged_by_ancestry | unmerged | unknown` from a live scan. Where the provider has no ancestry
   inspection, automatic cleanup proves the finalized HEAD reached its captured destination through GitHub ancestry or an
-  exact-head merged PR, including squash merges. Recorded PR work products are optional hints. Fresh storage,
+  exact-head merged PR, including squash merges. Recorded PR work products are optional hints to that proof, but the automatic archive of provider storage also needs a [recorded merge](plugins/PLUGIN_RUNNER_EXECUTION.md#workspace-completion-and-maintenance). Fresh storage,
   recoverability, and lifecycle checks remain mandatory. The terminal workspace
   sweep selects terminal source issues in SQL before inspecting Git, and still requires a terminal
   subtree, cooldown, and no active run. A row with a recorded merged pull request also needs a clean
