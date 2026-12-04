@@ -16683,7 +16683,8 @@ export function issueRoutes(
             return { issue: lockedIssue, recoveryAction: workspaceRepairAction, replayed: true, workspaceRepairOnly: true };
           }
           await markExecutionReconciliation(tx as unknown as Db, workspaceRepairAction,
-            executionReconciliation!, actor.actorId, undefined, { workspaceRepairOnly: true });
+            executionReconciliation!, actor.actorId, undefined,
+            { workspaceRepairOnly: true, boardApiKeyId: actor.boardApiKeyId });
           await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: lockedIssue.companyId, issueId: lockedIssue.id });
           const [recoveryAction] = await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored",
             resolutionNote: resolutionNote ?? null, resolvedAt: new Date(), updatedAt: new Date(),
@@ -16968,6 +16969,7 @@ export function issueRoutes(
             chatRetry
               ? { kind: "chat_failed_run_retry", actionId: chatRetry.actionId }
               : undefined,
+            { boardApiKeyId: actor.boardApiKeyId },
           );
         }
         let issue = lockedIssue;
@@ -26108,7 +26110,13 @@ export function issueRoutes(
             },
           });
         } else if (cancelled?.status === "running") {
-          cancellationFailed = true;
+          // Upstream's native stop fence: a still-running native run whose Stop is durably recorded
+          // completes on its own, like native_stop_pending below.
+          if (parseObject(cancelled.resultJson).reassignmentStopRequested === true) {
+            interruptedRunId = cancelled.id;
+          } else {
+            cancellationFailed = true;
+          }
         }
       } catch (err) {
         if (err instanceof HttpError && parseObject(err.details).code === "native_stop_pending") {

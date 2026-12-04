@@ -1990,6 +1990,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return null;
       }
 
+      // Upstream's claim-time execution gate (run-dispatch cancelStaleQueuedRun), wired into the
+      // fork's claim while the rest of its staleness policy stays fork-side (D9): no second
+      // executor may start while the task's execution blocker (for example unrecovered workspace
+      // files) holds. The gate re-checks under the issue and run locks, then withholds the run and
+      // saves its wake for delivery once the blocker clears.
+      if (await getExecutionBlocker(db, run.companyId, issueId, { conversationResetCommentId: deriveCommentId(context, null) })) {
+        const gated = await runDispatch.cancelStaleQueuedRun({
+          runId: run.id,
+          companyId: run.companyId,
+          expectedStatus: "queued",
+        });
+        if (gated.outcome === "cancelled" || gated.outcome === "deferred") {
+          applyRunDispatchPostCommitEffects(gated.postCommitEffects);
+          logger.info(
+            {
+              runId: run.id,
+              issueId,
+              outcome: gated.outcome,
+              errorCode: gated.outcome === "cancelled" ? gated.errorCode : undefined,
+            },
+            "claimQueuedRun: withheld queued run at the execution gate",
+          );
+          return null;
+        }
+        if (gated.outcome === "lost_race") return null;
+      }
+
       const staleness = await evaluateQueuedRunStaleness(run, issueId, context);
       if (staleness.stale) {
         const cancelledRun = await cancelRunForStaleIssue(run, issueId, staleness);

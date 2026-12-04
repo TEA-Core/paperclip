@@ -193,6 +193,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
     version: z.literal(1), sourceAuthorizationPending: z.literal(true),
     failedRunId: z.string().uuid(), issueId: z.string().uuid(), agentId: z.string().uuid(),
     initiatedByUserId: z.string().min(1), taskRetryIntentId: z.string().uuid(),
+    boardApiKeyId: z.string().nullable().optional(),
     taskRetryInput: taskRetryInputSchema.optional(),
     restoreUnstartedInput: z.literal(true).optional(),
   }).strict();
@@ -1404,6 +1405,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
    * The failed run and its canonical Retry remain unchanged history. */
   async function restoreUnstartedRetryInput(tx: DbOrTransaction, input: {
     companyId: string; issueId: string; agentId: string; failedRunId: string; initiatedByUserId: string;
+    boardApiKeyId?: string | null;
     onIdentityContention?: (binding: PendingRetryBinding) => void;
   }) {
     const [run] = await tx.select().from(heartbeatRuns).where(and(
@@ -1469,6 +1471,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       inArray(agentWakeupRequests.id, [...sourceIds, ...queueIds as string[]]),
       ne(agentWakeupRequests.status, "skipped")));
     await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.initiatedByUserId,
+      boardApiKeyId: input.boardApiKeyId ?? null,
       action: "issue.retry_inputs_restored", entityType: "issue", entityId: input.issueId, runId: run.id,
       details: { sourceRetryActionId: source.intent.id, externalRequestIds: sourceIds, boardRequestIds: queueIds } });
     // The old skipped receipts stay unchanged. The certified failed attempt
@@ -1513,6 +1516,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       : pendingRetrySourceSchema.parse({ version: 1, sourceAuthorizationPending: true,
         failedRunId: input.failedRunId, issueId: input.issueId, agentId: input.agentId,
         initiatedByUserId: input.initiatedByUserId, taskRetryIntentId: input.retryIntentId, taskRetryInput,
+        boardApiKeyId: input.boardApiKeyId ?? null,
         ...(pending.restoreUnstartedInput ? { restoreUnstartedInput: true } : {}) });
     const providerActionId = input.retryIntentId
       ? `task-retry:${input.retryIntentId}` : `failed-run-retry:${source!.failedRunId}`;
@@ -1608,6 +1612,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       const restored = input.restoreUnstartedInput ? await restoreUnstartedRetryInput(tx, {
         companyId: action.companyId, issueId: input.issueId, agentId: input.agentId,
         failedRunId: input.failedRunId, initiatedByUserId: input.initiatedByUserId,
+        boardApiKeyId: input.boardApiKeyId ?? null,
       }) : undefined;
       const source = await failedChatRetrySource(tx, { companyId: action.companyId,
         issueId: input.issueId, agentId: input.agentId, failedRunId: input.failedRunId,

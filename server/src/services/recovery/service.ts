@@ -10474,9 +10474,13 @@ export function recoveryService(
         and pending_resume.run_id in (${issues.checkoutRunId}, ${issues.executionRunId})
         and pending_resume.phase = 'retryable_failure'
         and pending_resume.result_id is null)`;
-    const lockRunLive = sql<boolean>`exists (select 1 from ${heartbeatRuns} lock_run
+    // Fork (SUP-20121): a silence-lapse clear targets a holder that is still
+    // `running` by definition; the transaction re-validates its silence, so
+    // only the other lock runs are checked for liveness here.
+    const lockRunLive = (silentRunId: string | null | undefined) => sql<boolean>`exists (select 1 from ${heartbeatRuns} lock_run
       where lock_run.id in (${issues.checkoutRunId}, ${issues.executionRunId})
-        and lock_run.status not in (${sql.join([...TERMINAL_HEARTBEAT_RUN_STATUSES].map(status => sql`${status}`), sql`, `)}))`;
+        and lock_run.status not in (${sql.join([...TERMINAL_HEARTBEAT_RUN_STATUSES].map(status => sql`${status}`), sql`, `)})
+        ${silentRunId ? sql`and lock_run.id <> ${silentRunId}` : sql``})`;
     const pendingResumeRunIds = new Set(referencedRunIds.length === 0 ? [] : (await db
       .select({ runId: nativeRunFinalizations.runId })
       .from(nativeRunFinalizations)
@@ -10577,7 +10581,7 @@ export function recoveryService(
                 : isNull(issues.executionRunId),
               // The reads above can be stale here. A resume claim can return a
               // referenced run to running, and a failure can schedule a resume.
-              not(lockRunLive),
+              not(lockRunLive(silenceClearRunId)),
               taskClosed ? undefined : not(pendingResumeLock),
             ),
           )

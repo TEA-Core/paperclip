@@ -12,6 +12,7 @@ type ResumeActor = {
   agentId?: string | null;
   runId?: string | null;
   agentApiKeyId?: string | null;
+  boardApiKeyId?: string | null;
 };
 
 type Wakeup = (agentId: string, opts: {
@@ -43,7 +44,8 @@ function activity(db: Db, companyId: string, actor: ResumeActor, action: string,
   details: Record<string, unknown>) {
   return logActivity(db, {
     companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId ?? null,
-    runId: actor.runId ?? null, agentApiKeyId: actor.agentApiKeyId ?? null, action,
+    runId: actor.runId ?? null, agentApiKeyId: actor.agentApiKeyId ?? null,
+    boardApiKeyId: actor.boardApiKeyId ?? null, action,
     entityType: "issue", entityId: issueId, details,
   });
 }

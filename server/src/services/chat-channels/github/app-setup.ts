@@ -151,7 +151,7 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
             sql`${chatGitHubRegistrations.handoff} ? 'manifestClaimId'`,
           ));
         }
-        await logActivityInTransaction(tx as unknown as Db, { companyId: record.endpoint.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }), boardApiKeyId: boardApiKeyId ?? null, action: "chat_github.app_connected", entityType: "tool_connection", entityId: record.endpoint.connectionId, details: { endpointId, appId: identity.botExternalId } });
+        await logActivityInTransaction(tx as unknown as Db, { companyId: record.endpoint.companyId, boardApiKeyId: boardApiKeyId ?? null, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }), action: "chat_github.app_connected", entityType: "tool_connection", entityId: record.endpoint.connectionId, details: { endpointId, appId: identity.botExternalId } });
       });
     });
     // Manifest registration can send its ping before the credential exchange

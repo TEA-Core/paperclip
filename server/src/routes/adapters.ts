@@ -21,7 +21,7 @@ import { promisify } from "node:util";
 import { Router } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import { adapterSettingsService } from "../services/adapter-settings.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import {
   listServerAdapters,
   findServerAdapter,
@@ -511,9 +511,10 @@ export function adapterRoutes(options: {
       const actor = getActorInfo(req);
       const companyIds = await tx.select({ id: companies.id }).from(companies);
       for (const company of companyIds) {
-        await logActivity(tx as Db, {
+        await logActivityInTransaction(tx as Db, {
           companyId: company.id,
           ...actor,
+          boardApiKeyId: actor.boardApiKeyId,
           action: "instance.adapter.updated",
           entityType: "instance_settings",
           entityId: "adapter-settings:v1",

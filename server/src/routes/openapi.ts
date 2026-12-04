@@ -1879,6 +1879,19 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "DELETE /api/companies/{companyId}/inbox-dismissals/{itemKey}",
   "GET /api/companies/{companyId}/users/me/inbox-agent-policy",
   "PUT /api/companies/{companyId}/users/me/inbox-agent-policy",
+  // Fold: handler unconditionally calls a board assertion; upstream dropped these from the explicit list.
+  "POST /api/agents/{id}/keys",
+  "POST /api/companies/{companyId}/setup-token-login-sessions/{sessionId}/code",
+  "GET /api/chat-slack/managed/oauth/callback",
+  "GET /api/chat-slack/oauth/callback",
+  "POST /api/companies/import",
+  "POST /api/companies/{companyId}/finance-events",
+  "GET /api/companies/{companyId}/decisions",
+  "POST /api/environments/{environmentId}/custom-image-setup-sessions",
+  "POST /api/companies/{companyId}/folders/ensure-my",
+  "GET /api/companies/{companyId}/inbox/mine",
+  "POST /api/issues/{id}/context/compact",
+  "POST /api/issues/{id}/interactions",
 ]);
 
 const INSTANCE_ADMIN_OPERATIONS = new Set([

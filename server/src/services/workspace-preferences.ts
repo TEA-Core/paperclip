@@ -17,7 +17,7 @@ export function workspacePreferenceService(db: Db) {
   }
   return {
     get,
-    async set(companyId: string, userId: string, enabled: boolean): Promise<WorkspacePreference> {
+    async set(companyId: string, userId: string, enabled: boolean, keyId: string | null = null): Promise<WorkspacePreference> {
       const result = await db.transaction(async tx => {
         const txDb = tx as unknown as Db;
         await tx.insert(userWorkspacePreferences).values({ userId, coordinatorWorkspaceEnabled: enabled, classicWorkspaceEnabled: !enabled })
@@ -26,7 +26,7 @@ export function workspacePreferenceService(db: Db) {
             set: { coordinatorWorkspaceEnabled: enabled, classicWorkspaceEnabled: !enabled, updatedAt: new Date() },
           });
         const { publication } = await persistActivity(txDb, {
-          companyId, actorType: "user", actorId: userId,
+          companyId, actorType: "user", actorId: userId, boardApiKeyId: keyId,
           action: "workspace_preferences.updated", entityType: "user_preference", entityId: userId,
         });
         return { preference: await workspacePreferenceService(txDb).get(userId), publication };

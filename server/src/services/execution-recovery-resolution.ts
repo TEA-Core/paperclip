@@ -182,7 +182,7 @@ export async function markExecutionReconciliation(
   decision: ExecutionReconciliation,
   actorId: string,
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
-  options?: { workspaceRepairOnly?: boolean },
+  options?: { workspaceRepairOnly?: boolean; boardApiKeyId?: string | null },
 ) {
   if (options?.workspaceRepairOnly && (deliveryOwner || !hasRequiredWorkspaceRecovery(action.evidence))) {
     throw conflict("Workspace repair must target the retained source without a continuation owner.");
@@ -278,7 +278,7 @@ export async function markExecutionReconciliation(
       sql`not (${issueRecoveryActions.evidence} ?| array['executionReconciliation', 'workspaceRestoreFailure', 'workspaceRestoreRecovery', 'systemRecovery'])`,
     )).returning({ id: issueRecoveryActions.id });
     if (siblings.length) await persistActivity(tx as unknown as Db, {
-      companyId: action.companyId, actorType: "user", actorId,
+      companyId: action.companyId, actorType: "user", actorId, boardApiKeyId: options?.boardApiKeyId ?? null,
       action: "issue.recovery_action_resolved", entityType: "issue", entityId: action.sourceIssueId,
       details: { reason: "same_source_execution_reconciled", recoveryActionId: action.id,
         coalescedRecoveryActionIds: siblings.map(sibling => sibling.id), runId: decision.runId },

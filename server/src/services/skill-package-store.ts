@@ -42,8 +42,10 @@ export function skillVersionUsesWholePackage(version: Pick<StoredSkillVersion, "
 }
 type ReadScope = { db: Db; descriptors: Map<string, Promise<Descriptor>>; durable: Map<string, Promise<boolean>>; versions: Map<string, StoredSkillVersion> };
 const readScope = new AsyncLocalStorage<ReadScope>();
+// The read cache is keyed by the exact handle it was opened on; this is a cache-key match, not a pool-vs-transaction check.
+function sameScopeHandle(scope: ReadScope | undefined, db: Db): scope is ReadScope { return scope !== undefined && Object.is(scope.db, db); }
 export function withSkillPackageReadScope<T>(db: Db, action: () => Promise<T>): Promise<T> {
-  return readScope.getStore()?.db === db ? action() : readScope.run({ db, descriptors: new Map(), durable: new Map(), versions: new Map() }, action);
+  return sameScopeHandle(readScope.getStore(), db) ? action() : readScope.run({ db, descriptors: new Map(), durable: new Map(), versions: new Map() }, action);
 }
 const flights = new WeakMap<Db, Map<string, Promise<unknown>>>();
 function flight<T>(db: Db, key: string, action: () => Promise<T>): Promise<T> {
@@ -172,14 +174,14 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       return row;
     };
     const context = readScope.getStore();
-    if (context?.db !== db) return load();
+    if (!sameScopeHandle(context, db)) return load();
     const key = `${companyId}:${id}`;
     if (!context.descriptors.has(key)) context.descriptors.set(key, load());
     return context.descriptors.get(key)!;
   }
   async function version(companyId: string, skillId: string, id: string): Promise<StoredSkillVersion | null> {
     const context = readScope.getStore();
-    const cached = context?.db === db ? context.versions.get(`${companyId}:${id}`) : null;
+    const cached = sameScopeHandle(context, db) ? context.versions.get(`${companyId}:${id}`) : null;
     if (cached) return cached.companySkillId === skillId ? cached : null;
     const [row] = await db.select(skillVersionMetadataColumns).from(companySkillVersions).where(and(
       eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId), eq(companySkillVersions.id, id)));
@@ -187,7 +189,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
   }
   async function prefetch(companyId: string, versionIds: string[]) {
     const context = readScope.getStore();
-    if (context?.db !== db || versionIds.length < 2) return;
+    if (!sameScopeHandle(context, db) || versionIds.length < 2) return;
     const rows = await db.select(skillVersionMetadataColumns).from(companySkillVersions).where(and(
       eq(companySkillVersions.companyId, companyId), inArray(companySkillVersions.id, [...new Set(versionIds)])));
     for (const row of rows) context.versions.set(`${companyId}:${row.id}`, row);
@@ -577,7 +579,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     };
     const context = readScope.getStore();
     const key = `${companyId}:${id}`;
-    if (context?.db !== db || validate || cancellation) return action();
+    if (!sameScopeHandle(context, db) || validate || cancellation) return action();
     if (!context.durable.has(key)) context.durable.set(key, action());
     return context.durable.get(key)!;
   }

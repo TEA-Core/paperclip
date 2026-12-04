@@ -13958,6 +13958,9 @@ export function issueService(
                   eq(agentWakeupRequests.companyId, updated.companyId),
                   eq(agentWakeupRequests.status, "deferred_issue_execution"),
                   wakeRequestTargetsIssue(updated.id),
+                  // Upstream deferred receipts: a saved user task Retry waits through
+                  // queue admission, and restoring the task reactivates it.
+                  sql`${agentWakeupRequests.reason} <> 'task_retry'`,
                   sql`not exists (
                     select 1
                     from jsonb_array_elements_text(

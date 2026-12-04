@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
-import { logActivity } from "../activity-log.js";
+import { logActivityInTransaction } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 
 /**
@@ -114,7 +114,7 @@ export async function recordNativeResponsePublicationAttempt(db: Db, input: {
       message: `The accepted final reply could not be published to the task after ${attempts} attempts`,
       payload: { reasonCode: NATIVE_RESPONSE_PUBLICATION_FAILED, attempts, lastReason: input.reason, owner },
     });
-    await logActivity(tx, {
+    await logActivityInTransaction(tx, {
       companyId: input.companyId, actorType: "system", actorId: "native-response-publication",
       action: "issue.response_publication_failed", entityType: "issue", entityId: input.issueId,
       agentId: run.agentId, runId: run.id,

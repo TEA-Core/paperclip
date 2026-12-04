@@ -5,7 +5,7 @@ import { updateWorkspacePreferenceSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { workspacePreferenceService } from "../services/workspace-preferences.js";
-import { assertBoard, hasCompanyAccess } from "./authz.js";
+import { assertBoard, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 export function workspacePreferenceRoutes(db: Db) {
   const router = Router();
@@ -30,7 +30,8 @@ export function workspacePreferenceRoutes(db: Db) {
       throw forbidden("User does not have active company access");
     }
     if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
-    res.json(await svc.set(companyId, req.actor.userId!, req.body.coordinatorWorkspaceEnabled));
+    res.json(await svc.set(companyId, req.actor.userId!, req.body.coordinatorWorkspaceEnabled,
+      getActorInfo(req).boardApiKeyId));
   });
   return router;
 }

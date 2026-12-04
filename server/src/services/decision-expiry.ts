@@ -1,6 +1,6 @@
 import { and, asc, eq, getTableColumns, lte, sql } from "drizzle-orm";
 import { decisions, type Db } from "@paperclipai/db";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { writeDecisionChange } from "./decision-work-notifications.js";
 
 type Decision = typeof decisions.$inferSelect;
@@ -19,7 +19,7 @@ export function decisionExpiryService(db: Db, deliverContinuation: (id: string) 
       }).where(and(eq(decisions.id, decision.id), open,
         reason === "ttl" ? lte(decisions.expiresAt, now) : undefined)).returning();
       if (!row) return null;
-      await logActivity(tx, { companyId: row.companyId, actorType: "system", actorId: "decision-expiry-sweeper",
+      await logActivityInTransaction(tx, { companyId: row.companyId, actorType: "system", actorId: "decision-expiry-sweeper",
         agentId: row.originAgentId, runId: row.originRunId, action: "decision.expired", entityType: "decision",
         entityId: row.id, details: { expiredReason: reason } }, publications);
       return row;

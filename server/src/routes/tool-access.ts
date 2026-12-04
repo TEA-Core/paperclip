@@ -977,6 +977,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_app.connected",
         entityType: "tool_connection",
         entityId: result.connectionId,
@@ -1510,6 +1511,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_app.oauth_access_finalized",
         entityType: "tool_connection",
         entityId: result.connection.id,
@@ -1531,6 +1533,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_app.finished",
       entityType: "tool_connection",
       entityId: result.connection.id,
@@ -1586,6 +1589,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_example.installed",
       entityType: "tool_example",
       entityId: result.example.id,
@@ -1645,6 +1649,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_application.created",
         entityType: "tool_application",
         entityId: application.id,
@@ -1665,6 +1670,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId: application.companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_application.updated",
         entityType: "tool_application",
         entityId: application.id,
@@ -1684,6 +1690,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: application.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_application.deleted",
       entityType: "tool_application",
       entityId: application.id,
@@ -1718,6 +1725,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_connection.created",
         entityType: "tool_connection",
         entityId: connection.id,
@@ -1756,7 +1764,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       if (error instanceof RailwayError) throw new HttpError(error.status, error.message);
       throw error;
     });
-    await logActivity(db, { companyId: connection.companyId, ...connectionRequestActor(req), action: "tool_connection.railway_ssh_updated", entityType: "tool_connection", entityId: connection.id, details: { action: req.body.action, grantId: req.body.grantId, enabled: setup?.enabled ?? false } });
+    await logActivity(db, { companyId: connection.companyId, ...connectionRequestActor(req), boardApiKeyId: getActorInfo(req).boardApiKeyId, action: "tool_connection.railway_ssh_updated", entityType: "tool_connection", entityId: connection.id, details: { action: req.body.action, grantId: req.body.grantId, enabled: setup?.enabled ?? false } });
     res.json(setup);
   });
 
@@ -1818,6 +1826,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId: connection.companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_connection.grant_audience_replaced",
         entityType: "connection_grant",
         entityId: grant.id,
@@ -1845,6 +1854,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: connection.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.grant_added",
       entityType: "connection_grant",
       entityId: grant.id,
@@ -1869,6 +1879,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: connection.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.grant_revoked",
       entityType: "connection_grant",
       entityId: grant.id,
@@ -1894,6 +1905,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: connection.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.grant_delegated",
       entityType: "connection_grant",
       entityId: req.params.grantId as string,
@@ -1922,6 +1934,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: connection.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.grant_delegation_revoked",
       entityType: "connection_grant",
       entityId: grant.id,
@@ -1991,6 +2004,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId: connection.companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_connection.installs_synced",
         entityType: "tool_connection",
         entityId: connection.id,
@@ -2185,6 +2199,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const baseLog = {
       companyId: connection.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.updated",
       entityType: "tool_connection",
       entityId: connection.id,
@@ -2236,6 +2251,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: connection.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.archived",
       entityType: "tool_connection",
       entityId: connection.id,
@@ -2245,6 +2261,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId: applicationAfter.companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_application.archived",
         entityType: "tool_application",
         entityId: applicationAfter.id,
@@ -2278,6 +2295,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId: existing.companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_app.reconnected",
         entityType: "tool_connection",
         entityId: existing.id,
@@ -2295,6 +2313,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.catalog_refresh",
       entityType: "tool_connection",
       entityId: existing.id,
@@ -2353,6 +2372,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_profile.created",
         entityType: "tool_profile",
         entityId: profile.id,
@@ -2385,6 +2405,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId: profile.companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_profile.updated",
         entityType: "tool_profile",
         entityId: profile.id,
@@ -2405,6 +2426,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId: profile.companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_profile.duplicated",
         entityType: "tool_profile",
         entityId: profile.id,
@@ -2429,6 +2451,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_profile.deleted",
       entityType: "tool_profile",
       entityId: existing.id,
@@ -2450,6 +2473,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_profile.new_tools_reviewed",
       entityType: "tool_profile",
       entityId: existing.id,
@@ -2470,6 +2494,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: entry.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_profile_entry.created",
       entityType: "tool_profile_entry",
       entityId: entry.id,
@@ -2486,6 +2511,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: entry.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_profile_entry.updated",
       entityType: "tool_profile_entry",
       entityId: entry.id,
@@ -2502,6 +2528,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: entry.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_profile_entry.deleted",
       entityType: "tool_profile_entry",
       entityId: entry.id,
@@ -2522,6 +2549,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
         await logActivity(db, {
           companyId,
           ...connectionRequestActor(req),
+          boardApiKeyId: getActorInfo(req).boardApiKeyId,
           action: "tool_profile_binding.created",
           entityType: "tool_profile_binding",
           entityId: binding.id,
@@ -2545,6 +2573,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_profile_binding.deleted",
         entityType: "tool_profile",
         entityId: existing.id,
@@ -2610,6 +2639,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_policy.reordered",
       entityType: "tool_policy",
       entityId: companyId,
@@ -2629,6 +2659,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_policy.created",
         entityType: "tool_policy",
         entityId: policy.id,
@@ -2654,6 +2685,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_policy.duplicated",
         entityType: "tool_policy",
         entityId: policy.id,
@@ -2683,6 +2715,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_policy.updated",
         entityType: "tool_policy",
         entityId: policy.id,
@@ -2705,6 +2738,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_policy.deleted",
       entityType: "tool_policy",
       entityId: policy.id,
@@ -2755,6 +2789,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_trust_rule.revoked",
       entityType: "tool_policy",
       entityId: policy.id,

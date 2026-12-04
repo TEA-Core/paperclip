@@ -325,8 +325,8 @@ export function githubChatWizardService(
         .returning();
       await logActivityInTransaction(tx as unknown as Db, {
         companyId: bot.companyId,
-        ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
         boardApiKeyId: boardApiKeyId,
+        ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
         action: "chat_github.registration_started",
         entityType: "tool_connection",
         entityId: bot.connectionId,
@@ -553,7 +553,7 @@ export function githubChatWizardService(
         handoff: { cloudId: nonce(), returnState, redemptionId: nonce(), renewalOf: prior.id },
       }).returning();
       await logActivityInTransaction(tx as unknown as Db, {
-        companyId: bot.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }), boardApiKeyId: boardApiKeyId,
+        companyId: bot.companyId, boardApiKeyId: boardApiKeyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
         action: "chat_github.registration_restarted", entityType: "tool_connection", entityId: bot.connectionId,
         details: { endpointId: id, registrationId: next!.id, previousRegistrationId: prior.id, appNotCreated: true },
       });
@@ -595,8 +595,8 @@ export function githubChatWizardService(
         .where(eq(chatEndpoints.id, id));
       await logActivityInTransaction(tx as unknown as Db, {
         companyId: bot.companyId,
-        ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
         boardApiKeyId: boardApiKeyId,
+        ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
         action: "chat_github.draft_saved",
         entityType: "tool_connection",
         entityId: bot.connectionId,
@@ -633,8 +633,8 @@ export function githubChatWizardService(
       throw conflict("Restore this App's Cloud gateway before continuing");
     await logActivity(db, {
       companyId: bot.companyId,
-      ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
       boardApiKeyId: boardApiKeyId,
+      ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
       action: "chat_github.webhook_repair_started",
       entityType: "tool_connection",
       entityId: bot.connectionId,
@@ -684,8 +684,8 @@ export function githubChatWizardService(
     }
     await logActivity(db, {
       companyId: bot.companyId,
-      ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
       boardApiKeyId: boardApiKeyId,
+      ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
       action: "chat_github.webhook_repaired",
       entityType: "tool_connection",
       entityId: bot.connectionId,

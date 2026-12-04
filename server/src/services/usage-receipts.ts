@@ -19,7 +19,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { knownRunCostCents } from "./budget-exposure.js";
 import { createLiveRunUsageProjection, liveRunUsageCostCents } from "./budget-live-usage.js";
 import { applyCostCorrectionInTransaction } from "./accounting-corrections.js";
-import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, type ActivityPublication } from "./activity-log.js";
 import { createCostEventInTransaction } from "./costs.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 
@@ -349,7 +349,7 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typ
       occurredAt: new Date(late.receivedAt),
     }, publications, undefined, { deferBudgetEvaluation: true });
     Object.assign(previous, growth.usage);
-    await logActivity(tx, { companyId: run.companyId, actorType: "system", actorId: "cost_accounting", action: "cost.late_usage_posted",
+    await logActivityInTransaction(tx, { companyId: run.companyId, actorType: "system", actorId: "cost_accounting", action: "cost.late_usage_posted",
       entityType: "heartbeat_run", entityId: run.id, runId: run.id, agentId: run.agentId,
       details: { receiptId: late.id, attribution: late.lateDelta?.attribution ?? "exact", reportedByRunId: late.lateDelta?.reportedByRunId ?? run.id,
         inputTokens: growth.tokens.inputTokens, cachedInputTokens: growth.tokens.cachedInputTokens, outputTokens: growth.tokens.outputTokens,

@@ -46,7 +46,11 @@ type Outcome = { requested: true; requestId: string } | { requested: false; reas
 export async function requestRestartInterruptedTurnRetry(db: Db, claim: NativeRestartRecoveryClaim): Promise<Outcome> {
   if (claim.kind !== "reattach_remote_runner") return { requested: false, reason: "not_reattachment" };
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, claim.runId));
-  if (!run || run.runtimeMode !== "native" || run.status !== "failed" || !REATTACHMENT_LOST_ERRORS.includes(run.error ?? ""))
+  // Fork: setup-failure messages end in ` (issue: <identifier> <uuid>)`
+  // (`issueAttributionSuffix` in fork-helpers.ts). Remove that one anchored
+  // suffix and nothing else, so only these exact errors still qualify.
+  const persistedError = run?.error?.replace(/ \(issue: [^)\n]+\)$/, "") ?? "";
+  if (!run || run.runtimeMode !== "native" || run.status !== "failed" || !REATTACHMENT_LOST_ERRORS.includes(persistedError))
     return { requested: false, reason: "not_reattachment_loss" };
   const context = run.contextSnapshot ?? {};
   const issueId = run.nativeIssueId ?? run.issueId ?? (typeof context.issueId === "string" ? context.issueId : null);

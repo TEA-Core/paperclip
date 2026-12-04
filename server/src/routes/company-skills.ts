@@ -292,7 +292,8 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         const actor = getActorInfo(req);
         const activity = event(skill, version);
         publication = (await persistActivity(tx as unknown as Db, {
-          companyId, ...actor, entityType: "company_skill", entityId: skill.id, ...activity,
+          companyId, ...actor, boardApiKeyId: actor.boardApiKeyId,
+          entityType: "company_skill", entityId: skill.id, ...activity,
         })).publication;
       },
     };
@@ -1426,7 +1427,8 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
                 receipt = { skillId, path: input.path, versionId: version.id, studioPath: `/skills/studio/${encodeURIComponent(skillId)}` };
                 const activity = await persistActivity(tx as unknown as Db, {
                   companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
-                  runId: actor.runId, agentApiKeyId: actor.agentApiKeyId, issueId: runContext?.issue.id,
+                  runId: actor.runId, agentApiKeyId: actor.agentApiKeyId, boardApiKeyId: actor.boardApiKeyId,
+                  issueId: runContext?.issue.id,
                   action: "company.skill_file_updated", entityType: "company_skill", entityId: skillId,
                   details: { path: input.path, markdown: input.path === "SKILL.md", versionId: version.id,
                     sourceIssueId: runContext?.issue.id ?? null,
@@ -1634,7 +1636,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         }, tx as unknown as Db),
         afterPublish: async (tx, skill) => {
           committed = (await persistActivity(tx as unknown as Db, {
-            companyId, ...getActorInfo(req),
+            companyId, ...getActorInfo(req), boardApiKeyId: getActorInfo(req).boardApiKeyId,
             action: action === "created" ? "company.skill_catalog_installed" : "company.skill_catalog_updated",
             entityType: "company_skill", entityId: skill.id,
             details: { action, catalogId: req.body.catalogSkillId, catalogKey: skill.key,
@@ -1725,7 +1727,8 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     let committed: ActivityPublication | null = null;
     const result = await svc.deleteSkill(companyId, skillId, async (tx, deleted) => {
       for (const skill of deleted) committed = (await persistActivity(tx as unknown as Db, {
-        companyId, ...getActorInfo(req), action: "company.skill_deleted", entityType: "company_skill",
+        companyId, ...getActorInfo(req), boardApiKeyId: getActorInfo(req).boardApiKeyId,
+        action: "company.skill_deleted", entityType: "company_skill",
         entityId: skill.id, details: { slug: skill.slug, name: skill.name },
       })).publication;
     }, async tx => {

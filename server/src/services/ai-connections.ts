@@ -928,6 +928,7 @@ export function aiConnectionService(db: Db) {
       await loginSession?.complete?.(tx as unknown as Db);
       await logActivityInTransaction(tx as unknown as Db, {
         companyId,
+        boardApiKeyId: managementContext?.audit?.boardApiKeyId ?? null,
         ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }),
         action: reconnect
           ? "ai_connection.reconnected"

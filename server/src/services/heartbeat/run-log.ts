@@ -322,6 +322,15 @@ function omitCanonicalImageData(value: unknown): unknown {
   return result;
 }
 
+// Fork (SUP-8631): run-log text is also scanned with redactSecretTokens. Apply it
+// to every string leaf so canonical envelopes get it without regexing encoded JSON.
+function redactCanonicalSecretTokens(value: unknown): unknown {
+  if (typeof value === "string") return redactSecretTokens(value);
+  if (Array.isArray(value)) return value.map(redactCanonicalSecretTokens);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, redactCanonicalSecretTokens(child)]));
+}
+
 /** Only complete envelopes supplied by the durable native exporter use this path.
  * Redact complete JSON values before encoding so quoted secrets cannot damage
  * the record's structure. Image omission uses the existing field/length policy.
@@ -335,7 +344,7 @@ export function redactCanonicalNativeRunLogChunk(chunk: string, options: Canonic
   const projected = redactCurrentUserValue(
     options.redactIdentity(omitCanonicalImageData(envelope)), options.currentUser,
   );
-  return `${JSON.stringify(sanitizeRecord(projected as Record<string, unknown>))}\n`;
+  return `${JSON.stringify(redactCanonicalSecretTokens(sanitizeRecord(projected as Record<string, unknown>)))}\n`;
 }
 
 /** New complete-value forms first; old text projections are computed only when

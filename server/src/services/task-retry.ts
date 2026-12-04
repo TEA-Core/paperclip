@@ -215,7 +215,7 @@ type TaskRetryRequest = {
   /** Paperclip requests the user's Retry itself after a restart lost an unstarted turn. */
   initiatedBy?: "restart_recovery";
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
-    failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
+    failedRunId: string; initiatedByUserId: string; retryIntentId?: string; boardApiKeyId?: string | null }) => Promise<{ actionId: string }>;
 };
 
 const TASK_RETRY_CONTENTION_ATTEMPTS = 10;
@@ -359,7 +359,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
     if (chat && !boardMessageOrigin && !intent.queuedChatRequestId && !active && !busy) {
       if (!input.prepareChatRetry) throw conflict("Retry is unavailable for this connected conversation.");
       intent.chatActionId = (await input.prepareChatRetry(db, { companyId: issue.companyId, issueId: issue.id,
-        agentId: issue.assigneeAgentId, failedRunId: latest.id, initiatedByUserId: input.actorId, retryIntentId: id })).actionId;
+        agentId: issue.assigneeAgentId, failedRunId: latest.id, initiatedByUserId: input.actorId, retryIntentId: id,
+        boardApiKeyId: input.boardApiKeyId ?? null })).actionId;
       await tx.update(agentWakeupRequests).set({ payload: { issueId: issue.id, taskRetry: intent } })
         .where(eq(agentWakeupRequests.id, id));
     }

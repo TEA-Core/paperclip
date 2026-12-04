@@ -57,6 +57,8 @@ export async function callProjectTool(input: {
       // agent; otherwise unresolved blockers make the task blocked.
       status: args.status === "backlog" ? "backlog"
         : Array.isArray(args.blockedByTaskIds) && args.blockedByTaskIds.length ? "blocked" : "todo",
+      // An explicit backlog request is deliberate parking, not an unwoken assignment.
+      parkDeliberately: args.status === "backlog",
       blockedByIssueIds: args.blockedByTaskIds,
       idempotencyKey: `chat-handoff:${input.issueId}:${key}`,
     });

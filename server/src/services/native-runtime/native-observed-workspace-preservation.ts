@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { companies, environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
-import { logActivity } from "../activity-log.js";
+import { logActivityInTransaction } from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
@@ -185,7 +185,7 @@ export async function pinFailedObservedWorkspace(db: Db, companyId: string, runI
       provider: lease.provider!, providerLeaseId: lease.providerLeaseId!, environmentId: lease.environmentId!, workspaceId: workspace.id };
     await tx.update(issueRecoveryActions).set({ evidence: { ...action.evidence, [FIELD]: fence }, updatedAt: new Date() })
       .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, action.id)));
-    await logActivity(tx, { companyId, actorType: "system", actorId: "native-workspace-recovery",
+    await logActivityInTransaction(tx, { companyId, actorType: "system", actorId: "native-workspace-recovery",
       action: "issue.observed_workspace_preservation_pinned", entityType: "issue", entityId: task.id, runId,
       details: { recoveryActionId: action.id, sourceRunId: runId, controllerGeneration: fence.controllerGeneration } });
     return true;
@@ -217,7 +217,7 @@ export async function settleStoppedObservedWorkspace(db: Db, companyId: string, 
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
     await tx.update(issueRecoveryActions).set({ evidence: { ...action!.evidence, [FIELD]: { ...fence, state: "stopped" } }, updatedAt: new Date() })
       .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, action!.id)));
-    await logActivity(tx, { companyId, actorType: "system", actorId: "native-workspace-recovery",
+    await logActivityInTransaction(tx, { companyId, actorType: "system", actorId: "native-workspace-recovery",
       action: "issue.observed_workspace_stop_verified", entityType: "issue", entityId: task.id, runId,
       details: { recoveryActionId: action!.id, sourceRunId: runId, controllerGeneration: fence.controllerGeneration } });
     return true;

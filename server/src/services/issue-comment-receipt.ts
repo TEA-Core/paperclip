@@ -42,7 +42,8 @@ export async function completeIssueCommentReceipt(db: Db, references: CommentRef
     if (!existing) {
       const activity = input.activity(diff);
       await logActivityInTransaction(connection, {
-        ...activity, companyId: input.companyId, action: "issue.comment_added",
+        ...activity, companyId: input.companyId, boardApiKeyId: activity.boardApiKeyId ?? null,
+        action: "issue.comment_added",
         entityType: "issue", entityId: input.issueId,
         details: { ...activity.details, commentId: input.commentId },
       }, publications);

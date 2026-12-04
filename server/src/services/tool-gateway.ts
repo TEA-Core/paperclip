@@ -9309,7 +9309,7 @@ export function createToolGatewayService(
           profileId: gateway.profileId,
         },
       });
-      if (input.managementContext) await logActivity(db, { companyId: input.companyId, ...input.managementContext.audit,
+      if (input.managementContext) await logActivity(db, { companyId: input.companyId, boardApiKeyId: input.managementContext.audit?.boardApiKeyId ?? null, ...input.managementContext.audit,
         action: "tool_gateway.created", entityType: "tool_mcp_gateway", entityId: gateway.id,
         details: { profileId: gateway.profileId } });
       return getGatewayWithTokens(input.companyId, gateway.id);
@@ -9433,7 +9433,7 @@ export function createToolGatewayService(
           })
           .onConflictDoNothing();
       }
-      if (input.managementContext) await logActivity(db, { companyId: input.companyId, ...input.managementContext.audit,
+      if (input.managementContext) await logActivity(db, { companyId: input.companyId, boardApiKeyId: input.managementContext.audit?.boardApiKeyId ?? null, ...input.managementContext.audit,
         action: "tool_gateway.updated", entityType: "tool_mcp_gateway", entityId: updated.id,
         details: { profileId: updated.profileId, status: updated.status } });
       return getGatewayWithTokens(input.companyId, updated.id);
@@ -9516,7 +9516,7 @@ export function createToolGatewayService(
           })
           .returning();
       });
-      if (input.managementContext) await logActivity(db, { companyId: input.companyId, ...input.managementContext.audit,
+      if (input.managementContext) await logActivity(db, { companyId: input.companyId, boardApiKeyId: input.managementContext.audit?.boardApiKeyId ?? null, ...input.managementContext.audit,
         action: "tool_gateway.token_created", entityType: "tool_mcp_gateway", entityId: input.gatewayId,
         details: { tokenId: row.id, subjectType: row.subjectType, allowedActions: row.allowedActions } });
       return { ...toGatewayToken(row), token };
@@ -9546,7 +9546,7 @@ export function createToolGatewayService(
           "MCP gateway token not found",
           "gateway_token_not_found",
         );
-      if (input.managementContext) await logActivity(db, { companyId: input.companyId, ...input.managementContext.audit,
+      if (input.managementContext) await logActivity(db, { companyId: input.companyId, boardApiKeyId: input.managementContext.audit?.boardApiKeyId ?? null, ...input.managementContext.audit,
         action: "tool_gateway.token_revoked", entityType: "tool_mcp_gateway", entityId: row.gatewayId,
         details: { tokenId: row.id } });
       return toGatewayToken(row);
@@ -12298,7 +12298,7 @@ export function createToolGatewayService(
           agentId: input.actor?.agentId ?? null,
           runId,
         });
-        if (input.managementContext) await logActivity(db, { companyId: input.companyId, ...input.managementContext.audit,
+        if (input.managementContext) await logActivity(db, { companyId: input.companyId, boardApiKeyId: input.managementContext.audit?.boardApiKeyId ?? null, ...input.managementContext.audit,
           action: "tool_runtime.stopped", entityType: "tool_runtime_slot", entityId: input.slotId });
         return result;
       } catch (err) {
@@ -12329,7 +12329,7 @@ export function createToolGatewayService(
           agentId: input.actor?.agentId ?? null,
           runId,
         });
-        if (input.managementContext) await logActivity(db, { companyId: input.companyId, ...input.managementContext.audit,
+        if (input.managementContext) await logActivity(db, { companyId: input.companyId, boardApiKeyId: input.managementContext.audit?.boardApiKeyId ?? null, ...input.managementContext.audit,
           action: "tool_runtime.restarted", entityType: "tool_runtime_slot", entityId: input.slotId });
         return result;
       } catch (err) {

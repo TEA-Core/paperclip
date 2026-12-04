@@ -181,7 +181,7 @@ import { isWorkspaceGitScanFailureCode } from "../workspace-git-operation-schedu
 import { isWorkspaceValidationFailedRun, readWorkspaceValidationPayloadFromRun } from "./workspaces.js";
 import { isConfigurationIncompleteFailedRun } from "./run-completion.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
-import { normalizeAgentNameKey } from "./retries.js";
+import { isTransientWorkspacePreparationCode, normalizeAgentNameKey } from "./retries.js";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
@@ -2673,6 +2673,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // D12/SUP-15589 note above PRE_ADAPTER_SETUP_FAILURE_CODES), so they get their own
         // disjunct rather than widening that set.
         isWorkspaceGitScanFailureCode(run.errorCode) ||
+        // Same ownership for upstream's other pre-dispatch preparation codes (remote
+        // workspace prepare/restore, reusable sandbox resume, plugin worker unavailable,
+        // environment provider unavailable, runner revision mismatch): setup schedules
+        // their bounded retry, which is an existing execution path, so this disjunct is
+        // reached only once that budget is exhausted or the retry was refused. Upstream
+        // lists them as non-retryable continuation failures (classifyContinuationFailure).
+        isTransientWorkspacePreparationCode(run.errorCode) ||
         // Fold 2c / D12: first-strike (upstream sourceRequiresExplicitRecovery). Deliberately
         // placed after the suppress / existing-path / monitor / blocker / pause-hold /
         // stranded-origin exits above, which is upstream's evaluation order.
