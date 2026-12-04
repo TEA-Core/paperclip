@@ -1069,7 +1069,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     // in executeRun.
     if (
       !promotionOnly && !options.suppressImmediateRecovery && contextIssueId && recoveryAgent &&
-      run.runtimeMode === "legacy" && runContext.explicitUserContinuation
+      run.runtimeMode === "legacy" && runContext.explicitUserContinuation &&
+      // Upstream decides a first-strike block before it queues a conversation retry, so a
+      // structurally refused run (fold 2c / D12) never gets a bounded retry; it falls through
+      // to the first-strike block below instead of being suppressed.
+      !isNonRetryablePreflightFailedRun(run)
     ) {
       const holdsClaim = ["failed", "timed_out"].includes(run.status) &&
         (await db.select({ id: issues.id }).from(issues).where(and(
@@ -1338,6 +1342,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               .then((rows) => rows[0] ?? null)
           : Promise.resolve(null);
       if ((await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, run)) && (await findChatOwnedRecoverySource())) {
+        return { kind: "released" as const };
+      }
+
+      // A failed saved board-message Retry is chat-owned like the message it replays, but
+      // its wake is a task_retry receipt the chat-action lookup cannot see. Upstream blocks
+      // it on the first failure because `setup_failed` is non-retryable there; the fork keeps
+      // its bounded setup_failed retry for every other run. Replaying the saved message
+      // through generic recovery would bypass its retry authority, and a recovery action would
+      // supersede the failed run the board's next Retry must observe, so release and do nothing.
+      if (
+        parseObject(run.contextSnapshot).boardMessageRetry === true &&
+        (run.status === "failed" || run.status === "timed_out" || run.status === "cancelled")
+      ) {
         return { kind: "released" as const };
       }
 
