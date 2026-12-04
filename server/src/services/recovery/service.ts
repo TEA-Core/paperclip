@@ -3764,7 +3764,11 @@ export function recoveryService(
         lastHeartbeatAt: runStampedLastHeartbeatAt(new Date()),
         updatedAt: new Date(),
       })
-      .where(and(eq(agents.id, run.agentId), notInArray(agents.status, ["paused", "terminated", "deleted"])));
+      .where(and(
+        eq(agents.id, run.agentId),
+        eq(agents.lifecycleState, "ready"),
+        notInArray(agents.status, ["paused", "terminated", "deleted"]),
+      ));
   }
 
   const watchdog = createActiveRunWatchdog(db, {

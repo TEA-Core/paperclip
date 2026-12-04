@@ -25,6 +25,7 @@ import { truncateWithLockRetry } from "./helpers/truncate-with-lock-retry.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { createPostgresWatchdogAdapter } from "../modules/active-run-watchdog/adapters/postgres.js";
 import {
+  ACTIVE_RUN_NO_OUTPUT_TERMINATION_THRESHOLD_MS,
   ACTIVE_RUN_OUTPUT_CONTINUE_REARM_MS,
   ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
   ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
@@ -268,6 +269,26 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, recursive.companyId))).toHaveLength(0);
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["ready", "idle"],
+    ["preparing", "running"],
+    ["terminated", "running"],
+  ] as const)(
+    "after a no-output hard-stop, leaves a %s agent with status %s",
+    async (lifecycleState, expectedStatus) => {
+      const now = new Date("2026-04-22T20:00:00.000Z");
+      const seeded = await seedRunningRun({ now, ageMs: ACTIVE_RUN_NO_OUTPUT_TERMINATION_THRESHOLD_MS + 60_000 });
+      // Above the kernel's pid ceiling, so cleanup never signals a real process.
+      await db.update(heartbeatRuns).set({ processPid: 2_147_483_000 }).where(eq(heartbeatRuns.id, seeded.runId));
+      await db.update(agents).set({ lifecycleState }).where(eq(agents.id, seeded.coderId));
+
+      await expect(createRecovery().recovery.scanTerminableSilentActiveRuns({ now, companyId: seeded.companyId }))
+        .resolves.toMatchObject({ terminated: 1 });
+      const [agent] = await db.select().from(agents).where(eq(agents.id, seeded.coderId));
+      expect(agent?.status).toBe(expectedStatus);
+    },
+  );
 
   it("scopes candidates, readers, and writers to one company", async () => {
     const now = new Date("2026-04-22T20:00:00.000Z");

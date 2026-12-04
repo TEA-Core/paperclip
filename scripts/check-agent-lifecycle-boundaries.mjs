@@ -10,6 +10,8 @@ export function agentLifecycleWriteViolations(source, file = "") {
   for (const alias of new Set(aliases)) {
     for (const match of text.matchAll(new RegExp(`\\.(insert|delete|update)\\(\\s*${alias}\\s*\\)([^;]*)`, "g"))) {
       const [, operation, chain] = match;
+      // The offline fresh-worktree fixture writer seeds an empty instance before any server runs against it.
+      if (operation === "insert" && file === "cli/src/commands/worktree-fresh-init.ts") continue;
       if (operation !== "update") { violations.push(operation === "delete"
         ? "Use the agent lifecycle module to delete an agent"
         : "Use the agent lifecycle module to insert an agent"); continue; }
