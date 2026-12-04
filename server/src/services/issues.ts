@@ -186,6 +186,7 @@ import {
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   resolveProjectDefaultIssueExecutionPolicy,
+  stripMonitorFromExecutionPolicy,
 } from "./issue-execution-policy.js";
 import { isTerminalRecoveryAction as isTerminalRecoveryActionShared } from "./issue-continuation-path.js";
 import {
@@ -11343,6 +11344,8 @@ export function issueService(
         // A bare `reuse_existing` with no id is a request TO inherit, not an
         // override that vetoes inheritance — treating it as an override is what
         // made `inheritExecutionWorkspaceFromIssueId` look swallowed (SUP-10403).
+        // That includes a caller-named `projectWorkspaceId` (upstream #15749's
+        // override): vetoing there turns the request into the unbound-reuse 422.
         const requestsUnboundWorkspaceReuse =
           issueData.executionWorkspacePreference === "reuse_existing" &&
           issueData.executionWorkspaceId === undefined &&
@@ -11350,10 +11353,10 @@ export function issueService(
         let declinedWorkspaceInheritance = false;
         const hasExplicitExecutionWorkspaceOverride =
           (workspaceSelection !== undefined && workspaceSelectionSource === "explicit") ||
-          issueData.projectWorkspaceId !== undefined ||
           (
             !requestsUnboundWorkspaceReuse &&
-            (issueData.executionWorkspaceId !== undefined ||
+            (issueData.projectWorkspaceId !== undefined ||
+              issueData.executionWorkspaceId !== undefined ||
               issueData.executionWorkspacePreference !== undefined ||
               issueData.executionWorkspaceSettings !== undefined)
           );
@@ -11747,6 +11750,9 @@ export function issueService(
         if (executionWorkspacePreference === "agent_default") {
           projectWorkspaceId = null;
           delete issueData.projectWorkspaceId;
+          // The project-default auto-fill above names that same workspace as a typed
+          // project source; agent_default drops it too (SUP-24583).
+          if (workspaceIntent?.source === "project") workspaceIntent = null;
         }
         if (projectWorkspaceId && workspaceSelectionActor) {
           const [readableSource] = await tx.select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId, executionWorkspacePolicy: projects.executionWorkspacePolicy }).from(projectWorkspaces)
@@ -13036,7 +13042,9 @@ export function issueService(
           const policy = normalizeIssueExecutionPolicy(receiptExisting.executionPolicy ?? null);
           const transition = applyIssueExecutionPolicyTransition({
             issue: receiptExisting,
-            policy,
+            // A status-only promotion does not touch the monitor. Strip it so the fork
+            // monitor rule clears an invalid-status monitor instead of refusing the write.
+            policy: stripMonitorFromExecutionPolicy(policy),
             previousPolicy: policy,
             requestedStatus: "todo",
             requestedAssigneePatch: {},

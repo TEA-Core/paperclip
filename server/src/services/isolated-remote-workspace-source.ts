@@ -23,7 +23,7 @@ export async function withIsolatedRepositorySourceLock<T>(db: Db, companyId: str
   action: () => Promise<T>, tryOnly = false): Promise<T> {
   const key = `isolated_repository_source:${companyId}:${issueId}`;
   const held = sourceLocks.getStore() ?? [];
-  if (held.some(lock => lock.db === db && lock.key === key)) return action();
+  if (held.some(lock => Object.is(lock.db, db) && lock.key === key)) return action();
   return withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
     const acquire = tryOnly
       ? sql`pg_try_advisory_xact_lock(hashtextextended(${key}, 0))`

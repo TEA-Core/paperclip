@@ -928,9 +928,9 @@ export function createHeartbeatScheduling(
           sql`coalesce(${activityLog.details}->>'blockerCause', '') = ${diagnostic.blockerCause ?? ""}`,
         )).limit(1);
         if (recent) return;
-        await logActivity(tx as unknown as Db, {
+        await logActivityInTransaction(tx as unknown as Db, {
           companyId: claimed.companyId, actorType: input.actorType, actorId: input.actorId,
-          agentId: input.agentId, runId: input.runId, action: diagnostic.action,
+          boardApiKeyId: input.boardApiKeyId ?? null, agentId: input.agentId, runId: input.runId, action: diagnostic.action,
           entityType: "issue", entityId: claimed.id,
           details: { nextCheckAt: claimed.monitorNextCheckAt!.toISOString(),
             checkedAt: input.now.toISOString(), attemptCount: claimed.monitorAttemptCount ?? 0,

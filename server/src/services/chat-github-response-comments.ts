@@ -14,7 +14,7 @@ import { projectSafeChatPublicationText } from "./chat-publication-projection.js
 import type { GitHubAutomaticPolicyContext } from "./chat-github-review-policy.js";
 import { githubResponseAuthorityFields } from "./chat-channels/github/response-authority-read.js";
 import { githubRunReplyState } from "./chat-run-publications.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { boundRunIssueId } from "./run-task-binding.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
 import { isMainPullResponse, legacyPullResponseMarkers, pullResponseMarker, requestResponseMarker,
@@ -178,7 +178,7 @@ export async function writeGitHubResponseComment(
     await tx.update(chatActions).set({ status: "processed", result: {
       ...receipt, final: input.final || alreadyFinal, versionAt: versionAt.toISOString(),
     }, updatedAt: new Date() }).where(eq(chatActions.id, response.id));
-    await logActivity(tx as unknown as Db, { companyId: source.endpoint.companyId,
+    await logActivityInTransaction(tx as unknown as Db, { companyId: source.endpoint.companyId,
       actorType: "system", actorId: "github-response", action: "chat_github.response_updated",
       entityType: "chat_endpoint", entityId: source.endpoint.id,
       details: { deliveryId: source.delivery.id, final: input.final, ...receipt } });

@@ -55,7 +55,7 @@ import { accessService } from "./access.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { forbidden, unprocessable } from "../errors.js";
 import {
-  logActivity,
+  logActivityInTransaction,
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
@@ -365,6 +365,7 @@ export function fastResponseService(
     companyId: string,
     userId: string,
     input: UpdateFastResponse,
+    boardApiKeyId: string | null = null,
   ) {
     const data = updateFastResponseSchema.parse(input);
     return withAccountingTransaction(
@@ -403,12 +404,13 @@ export function fastResponseService(
             target: companyFastResponses.companyId,
             set: values,
           });
-        await logActivity(
+        await logActivityInTransaction(
           tx,
           {
             companyId,
             actorType: "user",
             actorId: userId,
+            boardApiKeyId: boardApiKeyId,
             action: "fast_response.configured",
             entityType: "company",
             entityId: companyId,
@@ -1000,7 +1002,7 @@ export function fastResponseService(
               publicationStatus: request.endpointId ? "pending" : "published",
             })
             .where(eq(fastResponseRequests.id, request.id));
-          await logActivity(
+          await logActivityInTransaction(
             tx as unknown as Db,
             {
               companyId: request.companyId,

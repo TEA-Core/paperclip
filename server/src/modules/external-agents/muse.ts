@@ -16,7 +16,7 @@ import { updateAgentConfigurationInTransaction } from "../../services/agent-conf
 import { AgentLifecycleConflict, canConfigureAgentConnection } from "../agent-lifecycle/index.js";
 import { createAgentLifecycle } from "../../services/agent-lifecycle.js";
 import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../../services/authorization.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { issueService } from "../../services/issues.js";
 import { resolveCoreTrustPreset } from "../../services/trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy } from "../../services/issue-execution-policy.js";
@@ -121,14 +121,14 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
     await tx.update(mcpOauthGrants).set({revokedAt:new Date()}).where(and(eq(mcpOauthGrants.id,b.grantId),eq(mcpOauthGrants.companyId,b.companyId),eq(mcpOauthGrants.agentId,b.agentId),eq(mcpOauthGrants.userId,b.operatorId)));
     await tx.update(mcpOauthTokens).set({usedAt:new Date(),expiresAt:new Date()}).where(eq(mcpOauthTokens.grantId,b.grantId));
   }
-  async function revokeBinding(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect,operatorId:string,reason:string,actorType:"user"|"system"="user") {
+  async function revokeBinding(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect,operatorId:string,reason:string,actorType:"user"|"system"="user",boardApiKeyId:string|null=null) {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance);
     const runs=await fence(tx,b,reason);
     await tx.update(bindings).set({status:"revoked",revokedAt:new Date(),ticketHash:null,challengeHash:null,cleanupExpiresAt:new Date(Date.now()+MUSE_CLEANUP_TTL_MS),deadlineEnforcedAt:b.deadlineEnforcedAt??(b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()?new Date():null),revision:b.revision+1,updatedAt:new Date()}).where(eq(bindings.id,b.id));
     await tx.update(credentials).set({revokedAt:new Date()}).where(and(eq(credentials.bindingId,b.id),inArray(credentials.kind,["access","refresh","signal"])));
     await tx.update(credentials).set({expiresAt:new Date(Date.now()+MUSE_CLEANUP_TTL_MS)}).where(and(eq(credentials.bindingId,b.id),inArray(credentials.kind,["cleanup","detector_cleanup"]),isNull(credentials.revokedAt)));
     await revokeOAuthAuthority(tx,b);
-    await logActivity(tx as unknown as Db,{companyId:b.companyId,actorType,actorId:operatorId,action:"muse.binding_revoked",entityType:"agent",entityId:b.agentId,details:{bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,source:reason,externalStopConfirmed:false}});
+    await logActivityInTransaction(tx as unknown as Db,{companyId:b.companyId,actorType,actorId:operatorId,boardApiKeyId: boardApiKeyId,action:"muse.binding_revoked",entityType:"agent",entityId:b.agentId,details:{bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,source:reason,externalStopConfirmed:false}});
     return runs;
   }
   const nativeBroker=createNativeExternalBroker<AgentConnectionSubject>(db,"muse",{enabled:identity.enabled,expectedResource:connectionResource,
@@ -158,7 +158,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
   }
   const broker={
     enabled:identity.enabled,
-    async createPairing(input:{companyId:string;agentId:string;operatorId:string;replaceBindingId?:string;expectedRevision?:number}):Promise<MusePairing> {
+    async createPairing(input:{companyId:string;agentId:string;operatorId:string;boardApiKeyId?:string|null;replaceBindingId?:string;expectedRevision?:number}):Promise<MusePairing> {
       if(!await identity.enabled())throw forbidden("Enable Muse and Paperclip Runner before connecting.");
       const ticket=randomBytes(32).toString("base64url"),bindingId=randomUUID();
       // Validate the public assets before changing any existing invitation.
@@ -182,7 +182,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         const [latest]=await tx.select({generation:bindings.generation}).from(bindings).where(and(eq(bindings.companyId,input.companyId),eq(bindings.agentId,input.agentId))).orderBy(desc(bindings.generation)).limit(1);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance);
         const [created]=await tx.insert(bindings).values({id:bindingId,companyId:input.companyId,agentId:input.agentId,operatorId:input.operatorId,generation:(latest?.generation??0)+1,ticketHash:museCredentialHash(ticket),ticketExpiresAt:new Date(Date.now()+MUSE_TICKET_TTL_MS)}).returning();
-        await logActivity(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.operatorId,action:"muse.pairing_created",entityType:"agent",entityId:input.agentId,details:{bindingId:created!.id,generation:created!.generation}});
+        await logActivityInTransaction(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.operatorId,boardApiKeyId:input.boardApiKeyId??null,action:"muse.pairing_created",entityType:"agent",entityId:input.agentId,details:{bindingId:created!.id,generation:created!.generation}});
         await updateAgentConfigurationInTransaction(tx as unknown as Db,agent.id,{adapterConfig:{...agent.adapterConfig,museBindingId:created!.id}},{recordRevision:{createdByUserId:input.operatorId,source:"muse-pairing"}});
         return {binding:created!,replacedRuns};
       }));
@@ -217,7 +217,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
       if((await inspectMuseConnectionCredential(db,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credentials expired or were revoked. Reconnect Muse before dispatching work.");
       return {companyId,agentId,bindingId,bindingGeneration:b.generation,acceptByUnixMs:Date.now()+10*60_000,expiresAtUnixMs:Math.min(Date.now()+2*60*60_000,b.qualificationExpiresAt?.getTime()??Infinity)};
     },
-    async verify(companyId:string,agentId:string,input:{bindingId:string;generation:number;expectedRevision:number},operatorId?:string) {
+    async verify(companyId:string,agentId:string,input:{bindingId:string;generation:number;expectedRevision:number},operatorId?:string,boardApiKeyId:string|null=null) {
       if(!await identity.enabled())throw forbidden("Muse is disabled.");
       const nonce=randomBytes(24).toString("base64url");
       const publications:ActivityPublication[]=[];
@@ -229,17 +229,17 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         const expiry=new Date(Date.now()+10*60_000);
         await tx.update(bindings).set({challengeHash:museCredentialHash(nonce),challengeExpiresAt:expiry,revision:b.revision+1,updatedAt:new Date()}).where(eq(bindings.id,b.id));
         await tx.insert(mailbox).values({companyId,bindingId:b.id,bindingGeneration:b.generation,kind:"readiness_challenge",sourceEventId:`muse-challenge:${randomUUID()}`,references:{nonce}});
-        await logActivity(tx as unknown as Db,{companyId,actorType:operatorId?"user":"system",actorId:operatorId??"muse-runner",agentId, responsibleUserIdOverride:operatorId??b.operatorId,action:"muse.readiness_challenge_created",entityType:"agent",entityId:agentId,details:{bindingId:b.id,generation:b.generation,revision:b.revision+1,authorizingUserId:b.operatorId,expiresAt:expiry.toISOString()}},publications);
+        await logActivityInTransaction(tx as unknown as Db,{companyId,actorType:operatorId?"user":"system",actorId:operatorId??"muse-runner",boardApiKeyId:operatorId?boardApiKeyId:null,agentId, responsibleUserIdOverride:operatorId??b.operatorId,action:"muse.readiness_challenge_created",entityType:"agent",entityId:agentId,details:{bindingId:b.id,generation:b.generation,revision:b.revision+1,authorizingUserId:b.operatorId,expiresAt:expiry.toISOString()}},publications);
         return {bindingId:b.id,generation:b.generation,revision:b.revision+1,expiresAt:expiry.toISOString(),status:"pending" as const};
       }));
       publications.forEach(publishActivity);return result;
     },
-    async revoke(companyId:string,agentId:string,operatorId:string,input?:{bindingId:string;generation:number;expectedRevision:number}) {
+    async revoke(companyId:string,agentId:string,operatorId:string,input?:{bindingId:string;generation:number;expectedRevision:number},boardApiKeyId:string|null=null) {
       const runs=await db.transaction(tx=>withExternalAdmissionGuard(tx,companyId,agentId,async()=>{
         const [b]=await tx.select().from(bindings).where(and(eq(bindings.companyId,companyId),eq(bindings.agentId,agentId),input?eq(bindings.id,input.bindingId):undefined,isNull(bindings.revokedAt))).for("update");
         if(!b)return [];
         if(input&&(b.generation!==input.generation||b.revision!==input.expectedRevision))throw conflict("Connection changed; refresh before disconnecting.");
-        return revokeBinding(tx,b,operatorId,"disconnect");
+        return revokeBinding(tx,b,operatorId,"disconnect","user",boardApiKeyId);
       }));
       await Promise.all(runs.map(async runId=>{await nativeBroker.revokeRun(runId);await(await heartbeat()).cancelRun(runId,"Muse connection revoked");}));
     },
@@ -250,7 +250,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
       }));
       await Promise.all(runs.map(async runId=>{await nativeBroker.revokeRun(runId);await(await heartbeat()).cancelRun(runId,"Muse OAuth authority revoked");}));
     },
-    async attestStop(companyId:string,agentId:string,operatorId:string,input:{boundary:MuseStopBoundary;expectedRevision:number;workerStopped:true}) {
+    async attestStop(companyId:string,agentId:string,operatorId:string,input:{boundary:MuseStopBoundary;expectedRevision:number;workerStopped:true},boardApiKeyId:string|null=null) {
       return db.transaction(tx=>withExternalAdmissionGuard(tx,companyId,agentId,async()=>{
         const boundary=museStopBoundarySchema.parse(input.boundary);
         const [b]=await tx.select().from(bindings).where(and(eq(bindings.id,boundary.bindingId),eq(bindings.companyId,companyId),eq(bindings.agentId,agentId),eq(bindings.generation,boundary.generation))).for("update");
@@ -258,7 +258,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         if(!b||b.revision!==input.expectedRevision||!hold?.stopBoundary||externalOperationDigest("tool",{boundary:hold.stopBoundary})!==externalOperationDigest("tool",{boundary}))throw conflict("Stop boundary changed. Refresh before attesting.");
         await tx.update(holds).set({operatorAttestedAt:new Date(),workerUnknown:false,releasedAt:hold.nativeEffectsUnknown?null:new Date(),updatedAt:new Date()}).where(eq(holds.id,hold.id));
         await tx.update(bindings).set({revision:b.revision+1,updatedAt:new Date()}).where(eq(bindings.id,b.id));
-        await logActivity(tx as unknown as Db,{companyId,actorType:"user",actorId:operatorId,action:"muse.worker_stop_attested",entityType:"agent",entityId:agentId,details:{bindingId:b.id,assignmentId:boundary.assignmentId,stopNonce:boundary.stopNonce,nativeEffectsUnknown:hold.nativeEffectsUnknown,externalStopConfirmed:false}});
+        await logActivityInTransaction(tx as unknown as Db,{companyId,actorType:"user",actorId:operatorId,boardApiKeyId: boardApiKeyId,action:"muse.worker_stop_attested",entityType:"agent",entityId:agentId,details:{bindingId:b.id,assignmentId:boundary.assignmentId,stopNonce:boundary.stopNonce,nativeEffectsUnknown:hold.nativeEffectsUnknown,externalStopConfirmed:false}});
         return {status:"operator_attested",nativeEffectsUnknown:hold.nativeEffectsUnknown,externalStopConfirmed:false};
       }));
     },
@@ -281,7 +281,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         const now=new Date(),observedAt=new Date(input.observation.observedAt);
         if(observedAt<b.revokedAt!||observedAt>now||(b.qualificationExpiresAt&&observedAt<b.qualificationExpiresAt))throw conflict("Use an observation made after revocation and the qualification deadline, not a future observation.");
         await tx.update(bindings).set({detectorRemovalRequestedAt:b.detectorRemovalRequestedAt??now,detectorRemovedAt:now,revision:b.revision+1,updatedAt:now}).where(eq(bindings.id,b.id));
-        await logActivity(tx as unknown as Db,{companyId,actorType:"user",actorId:operatorId,agentId,responsibleUserIdOverride:operatorId,action:"muse.detector_cleanup_attested",entityType:"agent",entityId:agentId,
+        await logActivityInTransaction(tx as unknown as Db,{companyId,actorType:"user",actorId:operatorId,boardApiKeyId:actor.source==="board_key"?actor.keyId??null:null,agentId,responsibleUserIdOverride:operatorId,action:"muse.detector_cleanup_attested",entityType:"agent",entityId:agentId,
           details:{bindingId:b.id,generation:b.generation,qualificationId:b.qualificationId,expectedRevision:input.expectedRevision,revision:b.revision+1,source:"operator_runtime_attestation",hookScript:detectorHook(b),method:input.observation.method,includeDisabled:true,hookId:input.observation.hookId,outcome:input.observation.outcome,observedAt:observedAt.toISOString(),observationSha256:input.observation.sha256,recordedAt:now.toISOString(),inputDigest:digest,externalStopConfirmed:false}},publications);
         return {revision:b.revision+1,evidence:{bindingId:b.id,generation:b.generation,qualificationId:b.qualificationId,hookScript:detectorHook(b),source:"operator_runtime_attestation" as const,recordedAt:now.toISOString(),observedAt:observedAt.toISOString(),operatorId,hookId:input.observation.hookId}};
       }));
@@ -302,7 +302,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         }
       }));
     },
-    async beginQualification(input:{companyId:string;agentId:string;bindingId:string;generation:number;expectedRevision:number;qualificationId:string;expiresAt:Date;operatorId:string}) {
+    async beginQualification(input:{companyId:string;agentId:string;bindingId:string;generation:number;expectedRevision:number;qualificationId:string;expiresAt:Date;operatorId:string;boardApiKeyId?:string|null}) {
       if(input.expiresAt<=new Date()||input.expiresAt.getTime()>Date.now()+24*60*60_000)throw conflict("Qualification requires a bounded future deadline of at most 24 hours.");
       const publications:ActivityPublication[]=[];
       const result=await db.transaction(tx=>withExternalAdmissionGuard(tx,input.companyId,input.agentId,async()=>{
@@ -318,15 +318,15 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         const startedAt=new Date(input.expiresAt.getTime()-24*60*60_000);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance);
         await tx.update(bindings).set({qualificationId:input.qualificationId,qualificationStartedAt:startedAt,qualificationExpiresAt:input.expiresAt,revision:b.revision+1,updatedAt:new Date()}).where(eq(bindings.id,b.id));
-        await logActivity(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.operatorId,agentId:input.agentId,action:"muse.qualification_started",entityType:"agent",entityId:input.agentId,details:{bindingId:b.id,generation:b.generation,revision:b.revision+1,authorizingUserId:b.operatorId,qualificationId:input.qualificationId,startedAt:startedAt.toISOString(),expiresAt:input.expiresAt.toISOString()}},publications);
+        await logActivityInTransaction(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.operatorId,boardApiKeyId:input.boardApiKeyId??null,agentId:input.agentId,action:"muse.qualification_started",entityType:"agent",entityId:input.agentId,details:{bindingId:b.id,generation:b.generation,revision:b.revision+1,authorizingUserId:b.operatorId,qualificationId:input.qualificationId,startedAt:startedAt.toISOString(),expiresAt:input.expiresAt.toISOString()}},publications);
         return {qualificationId:input.qualificationId,startedAt:startedAt.toISOString(),expiresAt:input.expiresAt.toISOString(),revision:b.revision+1};
       }));
       publications.forEach(publishActivity);return result;
     },
-    async endQualification(input:{companyId:string;agentId:string;bindingId:string;qualificationId:string;operatorId:string}) {
+    async endQualification(input:{companyId:string;agentId:string;bindingId:string;qualificationId:string;operatorId:string;boardApiKeyId?:string|null}) {
       const [b]=await db.select().from(bindings).where(and(eq(bindings.id,input.bindingId),eq(bindings.companyId,input.companyId),eq(bindings.agentId,input.agentId),eq(bindings.qualificationId,input.qualificationId)));
       if(!b)throw notFound("Qualification not found.");
-      if(!b.revokedAt)await broker.revoke(input.companyId,input.agentId,input.operatorId,{bindingId:b.id,generation:b.generation,expectedRevision:b.revision});
+      if(!b.revokedAt)await broker.revoke(input.companyId,input.agentId,input.operatorId,{bindingId:b.id,generation:b.generation,expectedRevision:b.revision},input.boardApiKeyId??null);
       await (await import("../../services/muse-receiver.js")).museReceiver(db).flush();
       if(b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date())await db.update(bindings).set({deadlineEnforcedAt:new Date()}).where(and(eq(bindings.id,b.id),eq(bindings.qualificationId,input.qualificationId),isNull(bindings.deadlineEnforcedAt)));
     },
@@ -381,7 +381,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         await db.transaction(async tx => {
           const [ready]=await tx.update(bindings).set({status:"ready",verifiedReplyAt:new Date(),challengeHash:null,challengeExpiresAt:null,revision:b.revision+1,updatedAt:new Date()}).where(and(eq(bindings.id,b.id),eq(bindings.generation,b.generation),eq(bindings.challengeHash,museCredentialHash(c.nonce)),gt(bindings.challengeExpiresAt,new Date()),isNull(bindings.revokedAt))).returning();
           if(!ready)throw conflict("Challenge expired or does not match.");
-          await logActivity(tx as unknown as Db,{companyId:b.companyId,actorType:"agent",actorId:b.agentId,agentId:b.agentId,responsibleUserIdOverride:b.operatorId,action:"muse.background_reply_verified",entityType:"agent",entityId:b.agentId,details:{bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,requestId:c.requestId}},publications);
+          await logActivityInTransaction(tx as unknown as Db,{companyId:b.companyId,actorType:"agent",actorId:b.agentId,agentId:b.agentId,responsibleUserIdOverride:b.operatorId,action:"muse.background_reply_verified",entityType:"agent",entityId:b.agentId,details:{bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,requestId:c.requestId}},publications);
         });
         publications.forEach(publishActivity);
         // The completed challenge changes this hire's verification facts. Clear
@@ -470,7 +470,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         }
         if (!hold.workerReportedAt) {
           await tx.update(holds).set({workerReportedAt:new Date(),updatedAt:new Date()}).where(eq(holds.id,hold.id));
-          await logActivity(tx as unknown as Db,{companyId:s.companyId,actorType:"agent",actorId:s.agentId,agentId:s.agentId,responsibleUserIdOverride:s.authorizingUserId,action:"muse.worker_quiescence_reported",entityType:"agent",entityId:s.agentId,details:{bindingId:s.bindingId,generation:s.generation,authorizingUserId:s.authorizingUserId,requestId:command.requestId,boundary:command.boundary,nativeEffectsUnknown:hold.nativeEffectsUnknown,externalStopConfirmed:false}},publications);
+          await logActivityInTransaction(tx as unknown as Db,{companyId:s.companyId,actorType:"agent",actorId:s.agentId,agentId:s.agentId,responsibleUserIdOverride:s.authorizingUserId,action:"muse.worker_quiescence_reported",entityType:"agent",entityId:s.agentId,details:{bindingId:s.bindingId,generation:s.generation,authorizingUserId:s.authorizingUserId,requestId:command.requestId,boundary:command.boundary,nativeEffectsUnknown:hold.nativeEffectsUnknown,externalStopConfirmed:false}},publications);
         }
         return {status:"worker_reported",externalStopConfirmed:false,nativeEffectsUnknown:hold.nativeEffectsUnknown};
       }));
@@ -494,7 +494,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
         }
         if (removed ? !b.detectorRemovedAt : !b.detectorRemovalRequestedAt) {
           await tx.update(bindings).set({...(removed?{detectorRemovedAt:new Date()}:{detectorRemovalRequestedAt:new Date()}),updatedAt:new Date()}).where(eq(bindings.id,b.id));
-          await logActivity(tx as unknown as Db,{companyId:b.companyId,actorType:"agent",actorId:b.agentId,agentId:b.agentId,responsibleUserIdOverride:b.operatorId,action:removed?"muse.detector_removal_reported":"muse.detector_removal_requested",entityType:"agent",entityId:b.agentId,details:{bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,externalStopConfirmed:false}},publications);
+          await logActivityInTransaction(tx as unknown as Db,{companyId:b.companyId,actorType:"agent",actorId:b.agentId,agentId:b.agentId,responsibleUserIdOverride:b.operatorId,action:removed?"muse.detector_removal_reported":"muse.detector_removal_requested",entityType:"agent",entityId:b.agentId,details:{bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,externalStopConfirmed:false}},publications);
         }
       });
       publications.forEach(publishActivity);
@@ -556,7 +556,7 @@ function createMuseBroker(db:Db, publicOrigin?:string) {
           outcome={status:"created",issueId:issue.id,identifier:issue.identifier};
         }
         await tx.insert(idleReceipts).values({companyId:s.companyId,bindingId:b.id,bindingGeneration:b.generation,requestId:c.requestId,digest,outcome});
-        await logActivity(tx as unknown as Db,{companyId:s.companyId,actorType:"agent",actorId:s.agentId,action:`muse.${c.command}`,entityType:"issue",entityId:String(outcome.issueId),details:{authorizingUserId:s.authorizingUserId,requestId:c.requestId}});
+        await logActivityInTransaction(tx as unknown as Db,{companyId:s.companyId,actorType:"agent",actorId:s.agentId,action:`muse.${c.command}`,entityType:"issue",entityId:String(outcome.issueId),details:{authorizingUserId:s.authorizingUserId,requestId:c.requestId}});
         return outcome;
       });
     });

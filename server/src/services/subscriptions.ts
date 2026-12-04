@@ -2,13 +2,13 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { aiSubscriptions, aiSubscriptionPrices, aiSubscriptionConnections, companySecrets, connectionGrants, toolConnections, type Db } from "@paperclipai/db";
 import { aiConnectionMetadataSchema, normalizeCents, subscriptionPlan, type AiProvider, type UpdateSubscriptionPrice } from "@paperclipai/shared";
 import { conflict, forbidden, notFound } from "../errors.js";
-import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, type ActivityPublication } from "./activity-log.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { subscriptionCredentialIdentity, subscriptionIdentityKey, type SubscriptionIdentity } from "./subscription-identity.js";
 
 type Account = typeof aiSubscriptions.$inferSelect;
 type Price = typeof aiSubscriptionPrices.$inferInsert;
-export interface SubscriptionActor { userId: string; canManage: boolean; readOnly?: boolean }
+export interface SubscriptionActor { userId: string; canManage: boolean; readOnly?: boolean; boardApiKeyId?: string | null }
 export interface SubscriptionConnection {
   companyId: string; connectionId: string; grantId: string; provider: AiProvider;
   name: string; ownerUserId: string | null; credential: string;
@@ -138,7 +138,7 @@ export function subscriptionService(db: Db) {
           ownerUserIds: grant.grant.subjectUserId ? [grant.grant.subjectUserId] : [], shared: grant.grant.kind === "organization", detectedPlan: identity.plan,
         }).returning();
         await tx.insert(aiSubscriptionPrices).values(autoPrice(account, identity.plan, 0));
-        await logActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "subscription_reporting",
+        await logActivityInTransaction(tx, { companyId: input.companyId, actorType: "system", actorId: "subscription_reporting",
           action: "subscription.discovered", entityType: "ai_subscription", entityId: account.id, details: { provider: input.provider } }, publications);
       }
       // The union is independent of discovery order. Credential sharing does
@@ -149,13 +149,13 @@ export function subscriptionService(db: Db) {
       });
       if (ownership.shared !== account.shared || ownership.ownerUserIds.join() !== account.ownerUserIds.join()) {
         [account] = await tx.update(aiSubscriptions).set(ownership).where(eq(aiSubscriptions.id, account.id)).returning();
-        await logActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "subscription_reporting",
+        await logActivityInTransaction(tx, { companyId: input.companyId, actorType: "system", actorId: "subscription_reporting",
           action: "subscription.ownership_updated", entityType: "ai_subscription", entityId: account.id,
           details: { shared: ownership.shared, ownerCount: ownership.ownerUserIds.length } }, publications);
       }
       if (observed && previous && previous.id !== account.id && !previous.identityVerified) {
         await mergeInTransaction(tx, input.companyId, previous, account, true);
-        await logActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "subscription_reporting",
+        await logActivityInTransaction(tx, { companyId: input.companyId, actorType: "system", actorId: "subscription_reporting",
           action: "subscription.linked", entityType: "ai_subscription", entityId: previous.id, details: { targetId: account.id, automatic: true } }, publications);
         // Merging can adopt a user price and advance the revision.
         [account] = await tx.select().from(aiSubscriptions).where(eq(aiSubscriptions.id, account.id));
@@ -190,7 +190,7 @@ export function subscriptionService(db: Db) {
         amountCents: input.amountCents == null ? null : normalizeCents(input.amountCents), currency: input.currency,
         cadence: input.cadence, status: input.status, source: "user" });
       await tx.update(aiSubscriptions).set({ revision }).where(eq(aiSubscriptions.id, id));
-      await logActivity(tx, { companyId, actorType: "user", actorId: actor.userId, action: "subscription.price_updated",
+      await logActivityInTransaction(tx, { companyId, actorType: "user", actorId: actor.userId, boardApiKeyId: actor.boardApiKeyId ?? null, action: "subscription.price_updated",
         entityType: "ai_subscription", entityId: id, details: { revision, status: input.status } }, publications);
       return { id, revision };
     });
@@ -204,7 +204,7 @@ export function subscriptionService(db: Db) {
       if (!canEditSubscription(source, actor) || !canEditSubscription(target, actor)) throw forbidden("You must be able to edit both subscriptions");
       if (source.revision !== expectedRevision || target.revision !== targetRevision) throw conflict("These subscriptions changed. Reload before linking them.");
       const result = await mergeInTransaction(tx, companyId, source, target, false);
-      await logActivity(tx, { companyId, actorType: "user", actorId: actor.userId, action: "subscription.linked", entityType: "ai_subscription", entityId: id, details: { targetId } }, publications);
+      await logActivityInTransaction(tx, { companyId, actorType: "user", actorId: actor.userId, boardApiKeyId: actor.boardApiKeyId ?? null, action: "subscription.linked", entityType: "ai_subscription", entityId: id, details: { targetId } }, publications);
       return { id: result };
     });
   }

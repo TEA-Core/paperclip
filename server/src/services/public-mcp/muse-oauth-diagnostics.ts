@@ -2,7 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { activityLog, mcpOauthGrants, mcpOauthRequests, museAgentBindings, type Db } from "@paperclipai/db";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { logger } from "../../middleware/logger.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "../activity-log.js";
 
 const checks = ["verifier_format", "client_mismatch", "redirect_mismatch", "resource_mismatch", "pkce_mismatch", "code_consumed", "code_expired", "binding_unavailable", "grant_unavailable", "current_authority_unavailable"] as const;
 export type MuseCodeExchangeCheck = typeof checks[number];
@@ -58,7 +58,7 @@ export async function recordMuseCodeSuccess(tx: Db, observation: MuseCodeExchang
   const binding = observation.binding, times = timing(observation, code);
   if (!binding || binding.grantId !== grant.id || binding.companyId !== grant.companyId || binding.agentId !== grant.agentId
     || binding.operatorId !== grant.userId || !times) throw new Error("Muse OAuth exchange diagnostic scope is unavailable");
-  await logActivity(tx, { companyId: binding.companyId, actorType: "system", actorId: "muse-oauth",
+  await logActivityInTransaction(tx, { companyId: binding.companyId, actorType: "system", actorId: "muse-oauth",
     action: "muse.oauth_code_exchange_succeeded", entityType: "agent", entityId: binding.agentId, agentId: binding.agentId,
     responsibleUserIdOverride: grant.userId,
     details: { schemaVersion: 1, bindingId: binding.id, generation: binding.generation, grantId: grant.id, ...times } }, observation.publications);
@@ -101,7 +101,7 @@ export async function recordMuseCodeRejection(db: Db, resource: string, codeHash
           sql`${activityLog.details}->>'bindingId' = ${binding.id}`, sql`${activityLog.details}->>'generation' = ${String(binding.generation)}`,
           sql`${activityLog.details}->>'grantId' = ${currentGrant.id}`)).limit(1);
         if (existing) continue;
-        await logActivity(tx as unknown as Db, { companyId: binding.companyId, actorType: "system", actorId: "muse-oauth", action,
+        await logActivityInTransaction(tx as unknown as Db, { companyId: binding.companyId, actorType: "system", actorId: "muse-oauth", action,
           entityType: "agent", entityId: binding.agentId, agentId: binding.agentId, responsibleUserIdOverride: currentGrant.userId,
           details: { schemaVersion: 1, bindingId: binding.id, generation: binding.generation, grantId: currentGrant.id,
             failedChecks: observation.failedChecks, ...times } }, publications);

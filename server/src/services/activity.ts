@@ -194,12 +194,21 @@ export function activityService(db: Db) {
     const eligible = missingLiveness
       ? and(isNull(heartbeatRuns.livenessState), sql`${heartbeatRuns.status} not in ('queued', 'running')`)
       : undefined;
-    const [contextRuns, activityRuns] = await Promise.all([
+    const [contextRuns, columnRuns, activityRuns] = await Promise.all([
       db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
         .from(heartbeatRuns)
         .where(and(
           eq(heartbeatRuns.companyId, companyId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          eligible,
+        ))
+        .orderBy(desc(heartbeatRuns.createdAt))
+        .limit(limit),
+      db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
+        .from(heartbeatRuns)
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.issueId, issueId),
           eligible,
         ))
         .orderBy(desc(heartbeatRuns.createdAt))
@@ -225,7 +234,7 @@ export function activityService(db: Db) {
         order by r.created_at desc limit ${limit}
       `),
     ]);
-    return [...new Map([...contextRuns, ...activityRuns].map((run) => [
+    return [...new Map([...contextRuns, ...columnRuns, ...activityRuns].map((run) => [
       run.id,
       { id: run.id, createdAt: run.createdAt instanceof Date ? run.createdAt.getTime() : Date.parse(run.createdAt) },
     ])).values()]

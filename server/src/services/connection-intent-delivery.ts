@@ -6,7 +6,7 @@ import { connectionIntentDeliveries, issueThreadInteractions, issues, agentWakeu
 import type { heartbeatService } from "./heartbeat.js";
 import { issueService } from "./issues.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { connectionDeliveryWaitingForResponse, connectionIntentWaitingForResponse } from "./idle-work-proof.js";
 type Heartbeat = ReturnType<typeof heartbeatService>;
 
@@ -175,7 +175,7 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
           const [updated] = await tx.update(issueThreadInteractions).set({ result: { ...card.result,
             connectionId: ready.id }, updatedAt: new Date() }).where(eq(issueThreadInteractions.id, card.id)).returning();
           Object.assign(card, updated);
-          await logActivity(tx as unknown as Db, { companyId: claimed.companyId, actorType: "system", actorId: "connection-reconciliation",
+          await logActivityInTransaction(tx as unknown as Db, { companyId: claimed.companyId, actorType: "system", actorId: "connection-reconciliation",
             action: "issue.thread_interaction_resolved", entityType: "issue", entityId: task.id,
             details: { interactionId, interactionKind: "connection_intent", status: "expired", connectionId: ready.id,
               previousConnectionId, resolutionSource: "existing_connection_refreshed" } }, publications);

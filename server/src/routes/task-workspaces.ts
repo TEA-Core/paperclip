@@ -39,7 +39,7 @@ export function taskWorkspaceRoutes(db: Db) {
     const issue = await task(req, true);
     const result = await workspaces.selectTaskWorkspace({ companyId: issue.companyId, issueId: issue.id, actor: req.actor, ...req.body });
     const actor = getActorInfo(req);
-    await logActivity(db, { companyId: issue.companyId, ...actor, action: "issue.workspace.selection_requested", entityType: "issue", entityId: issue.id, details: { selection: req.body.selection, applies: "next_normal_admission" } });
+    await logActivity(db, { companyId: issue.companyId, ...actor, boardApiKeyId: actor.boardApiKeyId, action: "issue.workspace.selection_requested", entityType: "issue", entityId: issue.id, details: { selection: req.body.selection, applies: "next_normal_admission" } });
     res.json(result);
   });
   router.post("/issues/:id/workspace/repositories", validate(prepareWorkspaceRepositorySchema), async (req, res) => {

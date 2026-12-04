@@ -1,3 +1,4 @@
+import { isIssueReviewPathRecoveryRun } from "../recovery/review-path-recovery.js";
 import { assertTaskRetryConversationAllowed, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
@@ -4112,6 +4113,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           staleRunHandoffFromAgentId: cancelledRun.agentId,
           staleRunHandoffErrorCode: staleness.errorCode,
           [STALE_RUN_HANDOFF_HOPS_KEY]: hops,
+          // The one automatic review-path recovery must not restart through a handoff of its own run.
+          ...(isIssueReviewPathRecoveryRun(previousContext) ? { reviewPathRecoveryAttempt: 1 } : {}),
         },
         idempotencyKey: `stale-run-handoff:${cancelledRun.id}:${handoffAgentId}`,
         requestedByActorType: "system",

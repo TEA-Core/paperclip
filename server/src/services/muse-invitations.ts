@@ -7,7 +7,7 @@ import { approvalService } from "./approvals.js";
 import { accessService } from "./access.js";
 import { agentInstructionsService } from "./agent-instructions.js";
 import { loadDefaultAgentInstructionsBundle } from "./default-agent-instructions.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { museRunnerBroker } from "./muse-runner-broker.js";
 import { notFound, unprocessable } from "../errors.js";
 
@@ -35,7 +35,7 @@ export function museInvitationService(db: Db) {
       const agent = await pending(db, companyId, operatorId);
       return agent ? describe(agent) : null;
     },
-    async create(companyId: string, operatorId: string, input: { name: string; role: string }) {
+    async create(companyId: string, operatorId: string, input: { name: string; role: string }, boardApiKeyId: string | null = null) {
       if (!await museRunnerBroker(db).enabled()) throw unprocessable("Enable Muse and Paperclip Runner in experimental settings.");
       const database = db;
       const lockKey = `paperclip:muse-invitation:${companyId}:${operatorId}`;
@@ -78,10 +78,10 @@ export function museInvitationService(db: Db) {
                 adapterType: created.adapterType, runtimeConfig: created.runtimeConfig, adapterConfig: created.adapterConfig,
               } },
           }) : null);
-          await logActivity(txDb, { companyId, actorType: "user", actorId: operatorId, action: "agent.hire_created",
+          await logActivityInTransaction(txDb, { companyId, actorType: "user", actorId: operatorId, boardApiKeyId: boardApiKeyId, action: "agent.hire_created",
             entityType: "agent", entityId: created.id, details: { name: created.name, role: created.role,
               requiresApproval: !!approval, approvalId: approval?.id ?? null, source: "muse-invitation" } });
-          if (approval) await logActivity(txDb, { companyId, actorType: "user", actorId: operatorId, action: "approval.created",
+          if (approval) await logActivityInTransaction(txDb, { companyId, actorType: "user", actorId: operatorId, boardApiKeyId: boardApiKeyId, action: "approval.created",
             entityType: "approval", entityId: approval.id, details: { type: "hire_agent", agentId: created.id } });
         });
         scheduleAgentLifecycle(db, created.id);

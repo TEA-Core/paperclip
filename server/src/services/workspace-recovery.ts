@@ -30,7 +30,7 @@ const terminal = ["failed", "interrupted", "timed_out", "cancelled", "succeeded"
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
 
 /** Admission records intent only. No request handler runs physical recovery. */
-export async function requestWorkspaceRecovery(input: Source & { db: Db; idempotencyKey: string; actorId: string }) {
+export async function requestWorkspaceRecovery(input: Source & { db: Db; idempotencyKey: string; actorId: string; boardApiKeyId?: string | null }) {
   return input.db.transaction(async tx => {
     const [issue] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
@@ -61,6 +61,7 @@ export async function requestWorkspaceRecovery(input: Source & { db: Db; idempot
       evidence: { ...action.evidence, workspaceRecovery: state, systemRecovery: system }, updatedAt: new Date() })
       .where(eq(issueRecoveryActions.id, action.id));
     await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.actorId,
+      boardApiKeyId: input.boardApiKeyId ?? null,
       action: "issue.workspace_recovery_requested", entityType: "issue", entityId: issue.id, runId: run.id,
       details: { recoveryActionId: action.id, idempotencyKey: input.idempotencyKey,
         ...(previous && previous.generationId !== system.generationId ? { previousGeneration: previous } : {}) } });

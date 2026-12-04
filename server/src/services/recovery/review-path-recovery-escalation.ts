@@ -1,7 +1,7 @@
 import { and, desc, eq, getTableColumns, or, sql } from "drizzle-orm";
 import { agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isWaitingConversation } from "../agent-conversations.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
@@ -115,7 +115,7 @@ export async function escalateExhaustedIssueReviewPathRecovery(
     const comment = await issuesSvc.addComment(issueId, notice.body, {}, {
       authorType: "system", presentation: notice.presentation, metadata: notice.metadata,
     }, tx);
-    await logActivity(tx as unknown as Db, {
+    await logActivityInTransaction(tx as unknown as Db, {
       companyId: run.companyId,
       actorType: "system",
       actorId: "heartbeat",

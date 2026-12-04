@@ -1871,7 +1871,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // upstream's behaviour while execution is held.
         //
         // The D9 port replaces this with the module's rule; delete it in that change.
-        if (noReplayDisposition) break;
+        // Upstream gates on getExecutionBlocker: a historical hold that the blocker no longer
+        // recognizes (e.g. an admission denial recorded as a provider incident) must not stall promotion.
+        if (noReplayDisposition && await getExecutionBlocker(txDb, run.companyId, issue.id)) break;
 
         // A workspace validation failure on a closed card: a promotion would
         // reopen the card onto the same broken workspace, and no later run on
@@ -2789,6 +2791,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
     }
 
+    // The release transaction above clears the execution/checkout locks, so the candidate row it
+    // returned is stale. Recovery's escalation re-checks the row it is handed against the live one.
+    const loadIssueForEscalation = (candidate: typeof issues.$inferSelect) =>
+      db.select().from(issues)
+        .where(and(eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.id)))
+        .limit(1).then((rows) => rows[0] ?? null);
     if (promotionResult?.kind === "blocked") {
       // Fold 2c / D12: a block produced by the first-strike disjunct is a refusal, not a
       // retry exhaustion. Keyed on recoveryCause as well as the code: the review-participant
@@ -2826,8 +2834,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         });
 
       }
+      const freshIssue = await loadIssueForEscalation(promotionResult.issue);
+      if (!freshIssue) return;
       await recovery.escalateStrandedAssignedIssue({
-        issue: promotionResult.issue,
+        issue: freshIssue,
         previousStatus: promotionResult.previousStatus as
           "todo" | "in_progress" | "in_review",
         latestRun: run,
@@ -2849,8 +2859,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
 
     if (promotionResult?.kind === "blocked_recovery_in_place") {
+      const freshIssue = await loadIssueForEscalation(promotionResult.issue);
+      if (!freshIssue) return;
       await recovery.escalateStrandedRecoveryIssueInPlace({
-        issue: promotionResult.issue,
+        issue: freshIssue,
         previousStatus: promotionResult.previousStatus as
           "todo" | "in_progress" | "in_review",
         latestRun: run,

@@ -42,7 +42,7 @@ export function fastResponseRoutes(db: Db) {
     assertBoard(req);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden();
     res.json(
-      await service.configure(companyId, getActorInfo(req).actorId, req.body),
+      await service.configure(companyId, getActorInfo(req).actorId, req.body, getActorInfo(req).boardApiKeyId),
     );
   });
   router.get("/companies/:companyId/fast-response/models", async (req, res) => {

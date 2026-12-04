@@ -1823,6 +1823,7 @@ export function agentRoutes(
       companyId: agent.companyId,
       actorType: actor.actorType,
       actorId: actor.actorId,
+      boardApiKeyId: actor.boardApiKeyId,
       action: "agent.runner_qualification_tested",
       entityType: "agent",
       entityId: agent.id,
@@ -5914,6 +5915,7 @@ export function agentRoutes(
     const actor = getActorInfo(req);
     await logActivity(db, { companyId: agent.companyId, actorType: actor.actorType, actorId: actor.actorId,
       agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
+      boardApiKeyId: actor.boardApiKeyId,
       action: "agent.lifecycle_retried", entityType: "agent", entityId: agent.id });
     res.json(redactAgentRowForResponse(agent));
   });

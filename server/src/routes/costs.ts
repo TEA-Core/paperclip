@@ -93,7 +93,7 @@ export function costRoutes(
   }
 
   async function subscriptionActor(req: Parameters<typeof assertCompanyAccess>[0], companyId: string) {
-    return { ...costReaderActor(req, companyId), canManage: await canManageAiConnections(db, req, companyId) };
+    return { ...costReaderActor(req, companyId), boardApiKeyId: getActorInfo(req).boardApiKeyId, canManage: await canManageAiConnections(db, req, companyId) };
   }
 
   router.get("/companies/:companyId/costs/data-quality", async (req, res) => {

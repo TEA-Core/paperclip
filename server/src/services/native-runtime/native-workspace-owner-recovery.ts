@@ -16,6 +16,7 @@ const changed = () => conflict("The recorded workspace owner is no longer curren
 export async function resumeNativeWorkspaceAfterOwnerStop(input: {
   db: Db; companyId: string; issueId: string; actionId: string; runId: string;
   ownerToken: string; controllerAndCopybackStopped: true; stopEvidence: string; actorId: string;
+  boardApiKeyId?: string | null;
 }) {
   const confirmation = resumeWorkspaceFinalizationSchema.parse({
     actionId: input.actionId, runId: input.runId, ownerToken: input.ownerToken,
@@ -74,7 +75,7 @@ export async function resumeNativeWorkspaceAfterOwnerStop(input: {
       wakePolicy: null, monitorPolicy: null, updatedAt: now,
     }).where(eq(issueRecoveryActions.id, action.id));
     const publication = await persistActivity(tx as unknown as Db, { companyId: input.companyId,
-      actorType: "user", actorId: input.actorId, action: "issue.workspace_owner_stop_confirmed",
+      actorType: "user", actorId: input.actorId, boardApiKeyId: input.boardApiKeyId ?? null, action: "issue.workspace_owner_stop_confirmed",
       entityType: "issue", entityId: input.issueId, runId: input.runId,
       details: { recoveryActionId: input.actionId, ...proof },
     });
