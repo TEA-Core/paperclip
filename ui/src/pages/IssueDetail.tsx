@@ -297,6 +297,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { describeError, isTransientError } from "@/api/errors";
+import { retryTransientOnly } from "@/lib/query-client";
 import {
   Sheet,
   SheetContent,
@@ -3845,7 +3846,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryKey: ["issues", "recovery-carrier-park-candidate", issueId],
     queryFn: () => issuesApi.recoveryCarrierParkCandidate(issueId!),
     enabled: !!issueId && canManageTreeControl && !!issue?.originKind?.includes("recovery") && !treeControlState?.activePauseHold,
-    retry: false,
+    retry: retryTransientOnly(0),
   });
   const parkRecoveryCarrier = useMutation({
     mutationFn: (input: ParkRecoveryCarrier) => issuesApi.parkRecoveryCarrier(issueId!, input),
