@@ -167,6 +167,7 @@ describe("issueRecoveryActionService", () => {
       then(onFulfilled?: (rows: unknown[]) => unknown) { return Promise.resolve([]).then(onFulfilled); } };
     const fakeDb = {
       async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> { return fn(fakeDb); },
+      execute: vi.fn(async () => [{ pendingPreparationContinuation: false }]),
       select: vi.fn(() => query),
       insert: vi.fn(() => ({ values: () => ({ returning: async () => { throw error; } }) })),
     };
@@ -205,6 +206,8 @@ describe("issueRecoveryActionService", () => {
     });
 
     const fakeTx = {
+      async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> { return fn(fakeDb); },
+      execute: vi.fn(async () => [{ pendingPreparationContinuation: false }]),
       select: vi.fn(() => makeSelectQuery(selectResults.shift() ?? [])),
       update: vi.fn(() => ({
         set: vi.fn(() => ({

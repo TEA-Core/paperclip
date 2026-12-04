@@ -1,5 +1,6 @@
 import express from "express";
 import request from "supertest";
+import { getTableName } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const AGENT_ACTOR_ID = "11111111-1111-4111-8111-111111111111";
@@ -163,8 +164,6 @@ function agentActor(): Actor {
   };
 }
 
-// Minimal chainable/thenable db stub: any query resolves to an empty row set.
-// Run containment is mocked because this suite targets assignee invokability.
 function stubDb(): any {
   const query: any = {};
   for (const method of ["select", "from", "where", "innerJoin", "leftJoin", "orderBy", "limit", "groupBy", "for"]) {
@@ -176,6 +175,22 @@ function stubDb(): any {
   // callback against the same empty-row stub so service mocks drive the flow.
   db.transaction = async (fn: (tx: unknown) => Promise<unknown>) => fn(db);
   return db;
+  return { select: () => ({ from: (table: Parameters<typeof getTableName>[0]) => {
+    const name = getTableName(table);
+    if (name !== "issues" && name !== "agents") return query;
+    const rows = async () => name === "issues"
+      ? [await mockIssueService.getById()].filter(Boolean)
+      : Object.entries(agentStatusById).map(([id, status]) => ({ id, status, companyId: "company-1", permissions: null }));
+    const result = {
+      where: () => result,
+      orderBy: () => result,
+      limit: () => result,
+      for: () => result,
+      then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+        rows().then(resolve, reject),
+    };
+    return result;
+  } }) };
 }
 
 function createApp(actor: Actor) {
@@ -274,7 +289,7 @@ describe("issue assignee invokability guard", () => {
       .patch(`/api/issues/${existing.id}`)
       .send({ assigneeAgentId: IDLE_AGENT_ID });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalled();
   });
 
@@ -288,7 +303,7 @@ describe("issue assignee invokability guard", () => {
       .patch(`/api/issues/${existing.id}`)
       .send({ assigneeAgentId: PAUSED_AGENT_ID });
 
-    expect(res.status).toBe(200);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalled();
   });
 });

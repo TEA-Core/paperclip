@@ -192,7 +192,7 @@ export function isValidLocalEncryptedMasterKey(raw: string): boolean {
   return decodeMasterKey(raw) !== null;
 }
 
-function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = process.env): Buffer {
+function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = process.env, options:{readOnly?:boolean}={}): Buffer {
   const envKeyRaw = env.PAPERCLIP_SECRETS_MASTER_KEY;
   const keyPath = resolveMasterKeyFilePath(env);
   enforceKeyPathIsolation(keyPath);
@@ -232,7 +232,9 @@ function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = p
 
 
   if (existsSync(keyPath)) {
-    enforceKeyFilePermissionsBestEffort(keyPath);
+    if(options.readOnly){
+      if((statSync(keyPath).mode&0o077)!==0)throw new Error("Secrets master key permissions are unsafe for inspection");
+    }else enforceKeyFilePermissionsBestEffort(keyPath);
     const raw = readFileSync(keyPath, "utf8");
     const decoded = decodeMasterKey(raw);
     if (!decoded) {
@@ -241,6 +243,7 @@ function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = p
     return decoded;
   }
 
+  if (options.readOnly) throw new Error(`Secrets master key file is missing: ${keyPath}`);
   if (!allowCreate) throw new Error(`Secrets master key file is missing: ${keyPath}`);
   if (process.env.PAPERCLIP_SECRETS_ALLOW_KEY_GENERATION !== "1") {
     throw badRequest(
@@ -270,8 +273,8 @@ function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = p
 }
 
 /** Derive a purpose-specific instance secret without exposing or reusing the vault key. */
-export function deriveLocalEncryptedInstanceSecret(purpose: string, env: LocalEncryptedKeyEnv = process.env, options: { allowCreate?: boolean } = {}): string {
-  return Buffer.from(hkdfSync("sha256", loadOrCreateMasterKey(options.allowCreate ?? true, env), Buffer.alloc(0),
+export function deriveLocalEncryptedInstanceSecret(purpose: string, env: LocalEncryptedKeyEnv = process.env, options: { allowCreate?: boolean;readOnly?:boolean } = {}): string {
+  return Buffer.from(hkdfSync("sha256", loadOrCreateMasterKey(options.readOnly?false:options.allowCreate ?? true, env,{readOnly:options.readOnly}), Buffer.alloc(0),
     `paperclip:instance-secret:v1\0${purpose}`, 32)).toString("base64url");
 }
 
@@ -498,10 +501,11 @@ function resolveLocalEncryptedValue<T>(operation: () => T): T {
 }
 
 /** Reuse one resolved key within a single batch; reload it for the next operation. */
-export function createLocalEncryptedCipher(mode: "read" | "write") {
+export function createLocalEncryptedCipher(mode: "read" | "write",options:{readOnly?:boolean}={}) {
+  if(mode==="write"&&options.readOnly)throw badRequest("Read-only inspection cannot create an encryption writer");
   const masterKey = mode === "write"
     ? loadOrCreateMasterKey()
-    : resolveLocalEncryptedValue(() => loadOrCreateMasterKey(false));
+    : resolveLocalEncryptedValue(() => loadOrCreateMasterKey(false,process.env,options));
   return {
     encrypt(value: string): StoredSecretVersionMaterial {
       return encryptValue(masterKey, value);

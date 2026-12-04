@@ -15,6 +15,7 @@ const mockTreeControlService = vi.hoisted(() => ({
   cancelIssueStatusesForHold: vi.fn(),
   restoreIssueStatusesForHold: vi.fn(),
   getHold: vi.fn(),
+  listTreeIssues: vi.fn(),
   getActivePauseHoldGate: vi.fn(),
   releaseHold: vi.fn(),
   listPauseInterruptedResumeTargets: vi.fn(),
@@ -63,6 +64,8 @@ async function createApp(
   };
   app.use("/api", issueTreeControlRoutes({ select: () => query } as any, { pluginWorkerManager }));
   app.use(reportUnexpectedRouteError("issue-tree-control-routes"));
+  app.use("/api", issueTreeControlRoutes({ select: () => query, selectDistinct: () => query } as any,
+    { pluginWorkerManager }));
   app.use(errorHandler);
   return app;
 }
@@ -74,6 +77,7 @@ describe("issue tree control routes", () => {
     mockReplayBlocks.mockResolvedValue([]);
     mockExecutionBlocker.mockResolvedValue(null);
     mockTreeControlService.getHold.mockResolvedValue(null);
+    mockTreeControlService.listTreeIssues.mockResolvedValue([]);
     mockTreeControlService.getActivePauseHoldGate.mockResolvedValue(null);
     mockIssueService.getById.mockResolvedValue({
       id: "11111111-1111-4111-8111-111111111111",

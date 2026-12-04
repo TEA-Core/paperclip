@@ -1,3 +1,4 @@
+import { mcpCompanyDeletion } from "./public-mcp/company-deletion.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -84,6 +85,7 @@ export async function deleteCompany(db: Db, id: string) {
         const [receipt] = await tx.select({ id: issueReviewEntryReceipts.id }).from(issueReviewEntryReceipts)
           .where(eq(issueReviewEntryReceipts.companyId, id)).limit(1);
         if (receipt) throw reviewEntryReceiptRetained("Company", receipt.id);
+        await mcpCompanyDeletion.deleteCompanyData(tx, id);
         await notifyExternalObjectRefresh(tx, id);
         await notifyIssueRecovery(tx, { companyId: id });
         await notifyChatCompanyConfiguration(tx, id);

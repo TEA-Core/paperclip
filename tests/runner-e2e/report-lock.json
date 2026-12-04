@@ -1,6 +1,6 @@
 {
-  "inputSha256": "99deea820e791c2677acc3229d3c5e66af57d471281528667e9d40bc4dd4e17c",
-  "outputSha256": "99deea820e791c2677acc3229d3c5e66af57d471281528667e9d40bc4dd4e17c",
-  "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "basis": "Fork fold lockfile: the fork side regenerated with pnpm install --lockfile-only after the upstream fold. No correction is needed."
+  "inputSha256": "17625672b08d67bc1d69fd452dfd245508cafe38315a0eedb502ac27cb97e828",
+  "outputSha256": "95768cd5cb240ff86e849a21ecd8bab76d8da78d657e66a638c44e5cdae097a7",
+  "patchSha256": "bdef399c9cf01db5d941acc35287f50a2736c8f1273edb2eb548662db7500ffa",
+  "basis": "Generated with the trusted master lockfile refresh. Review this offline correction and its hashes with the dependency changes."
 }

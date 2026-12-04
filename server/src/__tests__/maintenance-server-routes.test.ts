@@ -170,8 +170,15 @@ describeDatabase("assembled maintenance server production wiring", () => {
       expect(executed, JSON.stringify(executed)).toMatchObject({ status: "succeeded", stdout_excerpt: expect.stringContaining("assembled-receipt-proof") });
       const [count] = await fixture.$client`select count(*)::integer as count from heartbeat_runs where context_snapshot->>'taskRetryRequestId'=${retry.requestId}`;
       expect(count!.count).toBe(1);
+      const quiet = server.proxy.queries.length;
       await server.updateIssue({ id: issue!.id, status: "done" }); await settleClock(server);
       for (let step = 0; step < 4; step++) { await server.advance(30_000); await settleClock(server); }
+      // The controller instance lease may check once more that the boot no longer holds the
+      // run's stamped records, then stops (it renews only while the boot holds work).
+      expect(server.proxy.queries.slice(quiet).filter(query => !query.sql.includes("controller_instances"))).toEqual([]);
+      const leaseIdle = server.proxy.queries.length;
+      for (let step = 0; step < 2; step++) { await server.advance(30_000); await settleClock(server); }
+      expect(server.proxy.queries.length).toBe(leaseIdle);
       await writeFile(path.join(server.directory, "receipt-measurement.json"), JSON.stringify({ phase: "ordinary-held-task-retry", companyId: company.id, issueId: issue!.id,
         requestId: retry.requestId, waiting, grace, parked, executed, count: count!.count, parkedRealMs: 30_000, settledClockMs: 120_000,
         boundary: "actual Retry and subtree release HTTP, wakeAgents false, real clock through process/controller authority, real local process, no outcome seeded", frames: server.proxy.frames }, null, 2));
