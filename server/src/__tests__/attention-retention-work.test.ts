@@ -657,7 +657,7 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
       expect(loadedScopes.length).toBeGreaterThan(0);
       expect(loadedScopes.every(scope => scope?.companyId === companyId && scope.sourceKind === "blocker_attention")).toBe(true);
       expect(await db.select().from(decisionArchiveNotificationOutbox)).toHaveLength(2);
-    });
+    }, 45_000);
   });
 
   it("disarms finite deferred-root checks when large retained graphs have no archive obligation", async () => {

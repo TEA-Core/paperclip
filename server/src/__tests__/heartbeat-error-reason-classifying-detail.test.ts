@@ -69,6 +69,9 @@ describeEmbeddedPostgres("heartbeat agent errorReason carries classifying errorC
   }
 
   afterEach(async () => {
+    // The agent turns error before the run finishes its own settlement
+    // (scratch cleanup, task.run.measured run-log events); wait for it.
+    await heartbeat.drainActiveRunExecutions();
     await db.delete(activityLog);
     await db.delete(environmentLeases);
     await db.delete(issueRelations);

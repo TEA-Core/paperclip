@@ -325,7 +325,11 @@ for (const journey of [
         )
         .toBe("done");
       const replies = await json<Array<{ id: string; body: string; authorAgentId: string | null; createdByRunId: string | null }>>(await request.get(`/api/issues/${issue.id}/comments`));
-      const reply = replies.find(comment => comment.authorAgentId === agent.id)!;
+      // The record-only close (doneTier) also persists an agent-authored "Closed at Tier 2 (live)" comment;
+      // select the agent's actual result reply, not that closure record.
+      const expectedReply = journey === "decline" ? "Review declined" : journey === "failure" ? "Read failed" : "Roadmap";
+      const reply = replies.find(comment => comment.authorAgentId === agent.id && comment.body.includes(expectedReply))!;
+      expect(reply).toBeTruthy();
       expect(reply.createdByRunId).toBeTruthy();
       expect(originatingReview.sourceRunId).toBeTruthy();
       expect(reply.createdByRunId).not.toBe(originatingReview.sourceRunId);

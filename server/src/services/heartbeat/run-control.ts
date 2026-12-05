@@ -1512,6 +1512,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         .limit(1);
       // Paused recipients' wakes stay deferred; skip them on later scans of this loop.
       const preservedWakeIds: string[] = [];
+      // Set when a previous execution still owns its process or lease and the next deferred
+      // wake stays queued for the post-cleanup settle (see the promotion step below).
+      let deferredHeldForExecutionOwner = false;
       while (true) {
         let deferred = await tx
           .select()
@@ -1962,7 +1965,20 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // The D9 port replaces this with the module's rule; delete it in that change.
         // Upstream gates on getExecutionBlocker: a historical hold that the blocker no longer
         // recognizes (e.g. an admission denial recorded as a provider incident) must not stall promotion.
-        if (noReplayDisposition && await getExecutionBlocker(txDb, run.companyId, issue.id)) break;
+        //
+        // Upstream's release also leaves deferred messages intact while a previous execution still
+        // owns its provider process or environment lease (wake-queue releaseIssueExecution: "The
+        // finishing conversation may still own its lease until finally cleanup"). This release runs
+        // at terminalization, before executeRun's finally releases the lease, and the claim-time
+        // execution gate (claimQueuedRun) withholds a run promoted now and drops its unsaved wake.
+        // The wake stays deferred instead; executeRun's post-cleanup settle (heartbeat.ts) delivers
+        // it once ownership is released.
+        const promotionBlocker = await getExecutionBlocker(txDb, run.companyId, issue.id);
+        if (promotionBlocker && noReplayDisposition) break;
+        if (promotionBlocker?.cause === "execution_owner_active") {
+          deferredHeldForExecutionOwner = true;
+          break;
+        }
 
         // A workspace validation failure on a closed card: a promotion would
         // reopen the card onto the same broken workspace, and no later run on
@@ -2310,7 +2326,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         };
       }
 
-      if (promotionOnly) return { kind: "released" as const };
+      // The held wake is this task's next turn, as a promoted run would be, so it also
+      // replaces immediate recovery (upstream releases without either while execution is held).
+      if (promotionOnly || deferredHeldForExecutionOwner) return { kind: "released" as const };
 
       // A failed saved board-message Retry is chat-owned like the message it replays, but
       // its wake is a task_retry receipt the chat-action lookup cannot see. Upstream blocks
