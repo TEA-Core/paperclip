@@ -3198,8 +3198,6 @@ export function recoveryService(
      */
     outcome?: { retryExhausted?: boolean };
   }) {
-    if (await isWakeStaticallyRefused(input.issueId, input.agentId)) return null;
-
     if (input.retryOfRunId) {
       const [predecessor] = await db
         .select(legacyReconciliationRunFields)
@@ -3243,6 +3241,7 @@ export function recoveryService(
         return null;
       }
     }
+    if (await isWakeStaticallyRefused(input.issueId, input.agentId)) return null;
     if (
       input.retryOfRunId &&
       input.source === "issue.productive_terminal_continuation_recovery"
@@ -7096,7 +7095,6 @@ export function recoveryService(
           opts?.issueCreatedAtGte
             ? gte(issues.createdAt, opts.issueCreatedAtGte)
             : undefined,
-          isNull(issues.harnessKind),
           not(
             sql`exists (
               select 1
@@ -9049,13 +9047,10 @@ export function recoveryService(
       result.skipped += activeRecovery.skipped;
       result.issueIds.push(...activeRecovery.issueIds);
 
-      // SUP-16698: a no-replay hold that outlived its action has no clearing event
-      // anywhere else, so clear it here on the same startup + periodic recovery pass
-      // that disposes recovery actions. `reconcileActiveRecoveryActions` above covers
-      // `active`/`escalated`; this covers the already-`resolved` residual.
-      const staleReplayHolds = await clearStaleRecoveryReplayHolds(db);
-      result.staleReplayHoldsCleared += staleReplayHolds.cleared;
-      result.issueIds.push(...staleReplayHolds.issueIds);
+      // SUP-16698's stale-hold clearer (clearStaleRecoveryReplayHolds) is not
+      // run here: upstream's recovery flow keeps a resolved action's no-replay
+      // hold intact, and clearing it on every reconcile breaks that contract.
+      // The exported clearer remains for an explicit periodic caller.
     }
 
     result.issueIds = [...new Set(result.issueIds)];

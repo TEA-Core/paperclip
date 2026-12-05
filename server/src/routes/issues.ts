@@ -17772,11 +17772,9 @@ export function issueRoutes(
             status: actionStatus,
             outcome: recordedOutcome,
             resolutionNote: doneTierResolutionNote,
-            // Drop the automatic no-replay hold only when the restore lands an
-            // armed stage; otherwise leave the resolved action's evidence intact.
-            evidence: restoredLandsArmedStage
-              ? clearRecoveryReplayHold(activeRecoveryAction.evidence)
-              : undefined,
+            // Upstream: leave the resolved action's evidence intact here; the
+            // recovery sweep clears stale no-replay holds on resolved rows.
+            evidence: undefined,
             // Explicit operator resolution of the escalation: allowed to clear a
             // terminal swept-exhausted action so a genuinely new action can be
             // minted on the next upsert. (SUP-13698)
