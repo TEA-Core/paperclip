@@ -3172,11 +3172,7 @@ export function recoveryService(
     return null;
   }
 
-  /** SUP-9858: the shared wake-refusal gate both stranded-recovery dispatch paths consult. */
-  async function wakeRefusalGate(issueId: string, agentId: string) {
-    return isWakeStaticallyRefused(issueId, agentId);
-  }
-
+  /** SUP-9858: the shared wake-refusal gate every stranded-recovery dispatch path consults. */
   async function isWakeStaticallyRefused(issueId: string, agentId: string) {
     const reason = await staticWakeRefusalReason(issueId, agentId);
     if (!reason) return false;
@@ -3278,7 +3274,7 @@ export function recoveryService(
       )
         return null;
     }
-    if (await wakeRefusalGate(input.issueId, input.agentId)) return null;
+    if (await isWakeStaticallyRefused(input.issueId, input.agentId)) return null;
 
     const queued = await deps.enqueueWakeup(input.agentId, {
       source: "automation",
@@ -3347,7 +3343,7 @@ export function recoveryService(
     issue: RecoveryIssue,
     agentId: string,
   ) {
-    if (await wakeRefusalGate(issue.id, agentId)) return null;
+    if (await isWakeStaticallyRefused(issue.id, agentId)) return null;
 
     return deps.enqueueWakeup(agentId, {
       source: "assignment",
@@ -7821,19 +7817,6 @@ export function recoveryService(
         }
       };
 
-      // A person paused this agent (or stopped its run) on purpose. Escalating its
-      // assigned work to `blocked` while the pause lasts fights that decision and
-      // strands the issue after resume; leave it for the resumed agent.
-      if (
-        agent?.status === "paused" &&
-        agent.companyId === issue.companyId &&
-        latestRun?.agentId === agentId &&
-        latestRun.status === "cancelled" &&
-        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
-      ) {
-        result.skipped += 1;
-        return;
-      }
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
@@ -7845,17 +7828,24 @@ export function recoveryService(
         return;
       }
 
-      // Environment-provider waits are exempt from the owner-unavailable
-      // hold: the wait is on the provider, not on the assignee, so the issue
-      // falls through to stranded routing, which rests it on a system-owned
-      // manual-retry action with the source assignee preserved.
+      // Environment-provider waits on the in_progress lane are exempt from
+      // the owner-unavailable hold: the wait is on the provider, not on the
+      // assignee, so the issue falls through to stranded routing, which rests
+      // it on a system-owned manual-retry action with the source assignee
+      // preserved. Only that lane turns this cause into the system-owned
+      // action; other statuses and other agents' runs keep the hold.
       if (
-        ((issue.status !== "in_review" && !agentInvokable) ||
-          (externalPullBoardOnly && !externalPullActiveCard)) &&
-        resolveStrandedRecoveryCause(latestRun) !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+        (issue.status !== "in_review" && !agentInvokable) ||
+        (externalPullBoardOnly && !externalPullActiveCard)
       ) {
-        await openOwnerUnavailableHold();
-        return;
+        const envWaitOnOwnRun =
+          issue.status === "in_progress" &&
+          latestRun?.agentId === agentId &&
+          resolveStrandedRecoveryCause(latestRun) === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+        if (!envWaitOnOwnRun) {
+          await openOwnerUnavailableHold();
+          return;
+        }
       }
 
       if (

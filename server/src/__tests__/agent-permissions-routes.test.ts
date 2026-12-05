@@ -2500,6 +2500,9 @@ describe("agent permission routes", () => {
       canCreateAgents: false,
       ceoHiringDeniedBy: expect.objectContaining({ actorType: "user", actorId: "board-user", at: expect.any(String) }),
     }), { actorAgentId: null });
+    // A CEO already assigns by role, so the unchanged canAssignTasks value is
+    // not merged into the stored permissions here either.
+    expect(mockAgentService.updatePermissions.mock.calls.at(-1)?.[1]).not.toHaveProperty("canAssignTasks");
 
     // The toggle is authoritative: turning it off also removes an explicit agents:create grant.
     expect(mockAccessService.setPrincipalPermission).toHaveBeenCalledWith(companyId, "agent", agentId, "agents:create", false, null);

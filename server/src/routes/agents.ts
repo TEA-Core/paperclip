@@ -5259,7 +5259,7 @@ export function agentRoutes(
       // control shows the effective value; record who and when, so it is told
       // apart from a false saved by other writes. Keep an earlier record.
       const permissionsPatch = existing.role === "ceo" && req.body.canCreateAgents === false
-        ? { ...req.body, [CEO_HIRING_DENIAL_KEY]: ceoHiringDenial(existing.permissions) ?? {
+        ? { ...(changesTaskAssign ? req.body : permissionsWithoutTaskAssign), [CEO_HIRING_DENIAL_KEY]: ceoHiringDenial(existing.permissions) ?? {
             actorType: req.actor.type === "agent" ? "agent" : "user",
             actorId: (req.actor.type === "agent" ? req.actor.agentId : req.actor.userId) ?? null,
             at: new Date().toISOString(),

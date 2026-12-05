@@ -2456,6 +2456,80 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     await expectDecisionAndCertificationShareHead(issueId, MOVED_HEAD_B);
   });
 
+  it("PATCH: a deferred native final approval carries its close effects exactly once", async () => {
+    // The reviewer is a native run holding the task's execution lock, so its
+    // final-stage approval is recorded but the status write is deferred to
+    // its finish report. The decision must still store the certified head,
+    // and the tier close rows written with the approval must not be written
+    // again when the card finally closes.
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("NATIVEDEF");
+    await recordStateHead(issueId, MOVED_HEAD_A);
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    await db.update(heartbeatRuns).set({ runtimeMode: "native" }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, runId);
+    mockUnmergedBranch();
+    // The finish close rests on the recorded approval, so the binding reads
+    // the delivery branch head live; answer that read with the certified head.
+    const unmergedBranchMock = mockGhFetch.getMockImplementation();
+    mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) =>
+      String(url).includes("/git/ref/heads/")
+        ? new Response(JSON.stringify({ object: { sha: MOVED_HEAD_B } }), { status: 200 })
+        : unmergedBranchMock!(url, init));
+    certifiedDelivery.headSha = MOVED_HEAD_B;
+
+    const res = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({
+        status: "done",
+        comment: "Looks good.\n\nkind: review\ndecision: approved",
+        doneTier: {
+          tier: "tier2",
+          probeEvidence:
+            "probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: reviewer probe re-hit the changed endpoint and it no longer regresses",
+        },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    // The status is deferred to the finish report; the card stays in review.
+    expect(await statusOf(issueId)).toBe("in_review");
+    const decisions = await db
+      .select()
+      .from(issueExecutionDecisions)
+      .where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({ outcome: "approved", deliveredHeadSha: MOVED_HEAD_B });
+    expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(1);
+
+    // The later finish closes the card; no second decision, no second tier row.
+    // By finish time the run has reported and ended, the branch has landed,
+    // and the binding reads its live head (the certified head) for the
+    // recorded approval.
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    mockMergedBranch();
+    const mergedBranchMock = mockGhFetch.getMockImplementation();
+    mockGhFetch.mockImplementation(async (url: string, init?: RequestInit) =>
+      String(url).includes("/git/ref/heads/")
+        ? new Response(JSON.stringify({ object: { sha: MOVED_HEAD_B } }), { status: 200 })
+        : mergedBranchMock!(url, init));
+    currentActor = {
+      type: "board",
+      userId: "cloud-user-1",
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+      runId: randomUUID(),
+    };
+    const finish = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "done", comment: "Finish report: closing after the deferred approval." });
+    expect(finish.status, JSON.stringify(finish.body)).toBe(200);
+    expect(await statusOf(issueId)).toBe("done");
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(1);
+    expect(await auditRows(companyId, issueId, "issue.done_transition_tier2_close")).toHaveLength(1);
+  });
+
   it("POST comment: binds the auto-approval to the head the preflight certifies when the head moved", async () => {
     const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D25518C");
     await recordStateHead(issueId, MOVED_HEAD_A);

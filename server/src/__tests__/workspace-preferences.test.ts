@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, companies, createDb, userWorkspacePreferences } from "@paperclipai/db";
+import { activityLog, authUsers, boardApiKeys, companies, createDb, userWorkspacePreferences } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { workspacePreferenceRoutes } from "../routes/workspace-preferences.js";
@@ -68,6 +68,26 @@ if (!support.supported) console.warn(`Workspace preference database tests unavai
     expect(events).toHaveLength(2);
     expect(events.map(event => event.companyId).sort()).toEqual([first, second].sort());
     expect(events.every(event => event.details === null && event.entityType === "user_preference")).toBe(true);
+  });
+
+  it("attributes the audit row to the board API key when the caller uses one", async () => {
+    const companyId = await company(), userId = randomUUID();
+    await db.insert(authUsers).values({
+      id: userId, name: "Board Key User", email: `${userId.slice(0, 8)}@example.com`,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    const [key] = await db.insert(boardApiKeys).values({
+      userId, name: "Preference test key", keyHash: `hash-${randomUUID()}`,
+    }).returning({ id: boardApiKeys.id });
+    const keyActor: Express.Request["actor"] = {
+      type: "board", source: "board_key", userId, keyId: key!.id, companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+    };
+    await request(app(keyActor)).put(url(companyId)).send({ coordinatorWorkspaceEnabled: false }).expect(200);
+    const events = await db.select().from(activityLog)
+      .where(and(eq(activityLog.actorId, userId), eq(activityLog.action, "workspace_preferences.updated")));
+    expect(events).toHaveLength(1);
+    expect(events[0]?.boardApiKeyId).toBe(key!.id);
   });
 
   it("rejects foreign company audit scopes, inactive membership, anonymous/agent callers and identity injection", async () => {

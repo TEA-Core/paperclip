@@ -3,7 +3,7 @@ import { runningProcesses } from "../adapters/index.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -11,6 +11,8 @@ import {
   agentWakeupRequests,
   agents,
   activityLog,
+  authUsers,
+  boardApiKeys,
   companies,
   companyMemberships,
   companySkills,
@@ -665,6 +667,47 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(successor.contextSnapshot).toMatchObject({ ...seeded.context, forceFreshSession: true, previousRunId: seeded.runId });
     await heartbeatService(db).resumeQueuedCommentInterrupt(seeded.companyId, seeded.wakeId);
     expect(await db.select().from(heartbeatRuns)).toHaveLength(3);
+  });
+
+  it("attributes a board-key interrupt to that key on the activity row", async () => {
+    const seeded = await seedResponseQueue();
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, seeded.agentId));
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), errorCode: "process_lost", processPid: process.pid })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, seeded.issueId));
+    await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
+      status: "running", contextSnapshot: { issueId: randomUUID() } });
+    const keyUserId = randomUUID();
+    await db.insert(authUsers).values({
+      id: keyUserId, name: "Board Key User", email: `${keyUserId.slice(0, 8)}@example.com`,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    const [boardKey] = await db.insert(boardApiKeys).values({
+      userId: keyUserId, name: "Interrupt test key", keyHash: `hash-${randomUUID()}`,
+    }).returning({ id: boardApiKeys.id });
+    const keyApp = express();
+    keyApp.use(express.json());
+    keyApp.use((req, _res, next) => {
+      (req as any).actor = {
+        type: "board", source: "board_key", userId: "queue-owner", keyId: boardKey!.id,
+        companyIds: [seeded.companyId],
+        memberships: [{ companyId: seeded.companyId, status: "active", membershipRole: "operator" }],
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    keyApp.use("/api", issueRoutes(db, {} as any, {}));
+    keyApp.use(errorHandler);
+    const queue = await request(keyApp).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);
+    await request(keyApp).post(`/api/issues/${seeded.issueId}/queued-comments/interrupt`)
+      .send({ queueId: seeded.wakeId, targetRunId: null, revision: queue.body.revision }).expect(200);
+    const rows = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, seeded.companyId),
+      eq(activityLog.entityId, seeded.issueId),
+      eq(activityLog.action, "issue.queued_comments_interrupted"),
+    ));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.boardApiKeyId).toBe(boardKey!.id);
   });
 
   it("keeps queued approval content immutable through comment mutation endpoints", async () => {

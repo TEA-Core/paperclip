@@ -1620,6 +1620,29 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
 
+    it("refuses a comment-only PATCH from an agent holding comment access without mutate access", async () => {
+      // Fork closed default (deliberate non-adoption of upstream's
+      // comment-only gate): a comment-only PATCH takes the same issue:mutate
+      // boundary as every other write, so comment access alone is refused.
+      mockIssueService.getById.mockResolvedValue(makeIssue());
+      mockAccessService.decide.mockImplementation(async (input: { action: string }) => ({
+        allowed: input.action !== "issue:mutate",
+        action: input.action,
+        reason: input.action === "issue:mutate" ? "deny_missing_grant" : "allow_explicit_grant",
+        explanation: input.action === "issue:mutate" ? "No mutate grant." : "Allowed by test grant.",
+      }));
+
+      const res = await request(await createApp(peerActor()))
+        .patch(`/api/issues/${issueId}`)
+        .send({ comment: "Comment-only write from a comment-only agent." });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockAccessService.decide).not.toHaveBeenCalledWith(expect.objectContaining({
+        action: "issue:comment",
+      }));
+    });
+
     it("rejects verdict bodies that smuggle a reassignment alongside the verdict", async () => {
       mockIssueService.getById.mockResolvedValue(makeArmedReviewIssue());
 
