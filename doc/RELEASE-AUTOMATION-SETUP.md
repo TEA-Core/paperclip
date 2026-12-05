@@ -492,12 +492,13 @@ See [GitHub cache access restrictions](https://docs.github.com/en/actions/refere
 
 ## Chat integration test shards
 
-Release verification runs the large chat integration file on three independent
-runners. Five other server shards cover every remaining general server file.
-The ordinary local test command and trusted PR workflow keep their complete
-`general-server` group. Each chat case shuts down its services, pauses its own
-still-active endpoints, and retires its active/waiting conversations after
-assertions. This keeps workers in later cases from claiming earlier
+Release verification and this fork's PR workflow run the large chat integration
+file on three independent runners. Their matrices in
+`.github/workflows/release-verify.yml` and `.github/workflows/pr.yml` own how the
+remaining server files are split. The ordinary local test command keeps the
+complete `general-server` group. Each chat case shuts down its services, pauses
+its own still-active endpoints, and retires its active/waiting conversations
+after assertions. This keeps workers in later cases from claiming earlier
 fixtures in the shared test database. Application assertions stay unchanged.
 
 Each chat job collects active tests with Vitest, groups cases by source line,

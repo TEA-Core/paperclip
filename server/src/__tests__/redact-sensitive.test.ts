@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   collectSensitiveStringValues,
   redactErrorLogStrings,
+  redactHttpLogPayload,
   redactSensitive,
   redactSensitiveValueOccurrences,
   stripSecretBearingUrlParts,
@@ -10,6 +11,40 @@ import {
 it("redacts Slack manager grants and sealed OAuth handoffs", () => {
   const result = redactSensitive({ managerToken: "manager-canary", refreshToken: "refresh-canary", sealed: { ct: "sealed-canary" }, handoff: { token: "handoff-canary" }, claim_id: "claim-canary" });
   expect(JSON.stringify(result)).not.toContain("canary");
+});
+
+describe("opaque alias envelopes stay redacted (RA mutants 2-4)", () => {
+  const aliases: Array<{ key: string; variants: string[] }> = [
+    { key: "handoff", variants: ["handoff", "Handoff", "HANDOFF"] },
+    { key: "claim", variants: ["claim", "Claim", "CLAIM"] },
+    { key: "claimid", variants: ["claimid", "ClaimId", "CLAIMID", "ClaimID"] },
+  ];
+  const walkers = { redactSensitive, redactHttpLogPayload };
+  for (const { key, variants } of aliases) {
+    it(`redacts opaque values under ${key} via both walkers`, () => {
+      for (const [walkerName, walker] of Object.entries(walkers)) {
+        for (const variant of variants) {
+          const marker = `local-opaque-${key}-probe`;
+          const shapes: Array<[string, unknown, string]> = [
+            ["scalar", `plain-local-note-${key}`, `plain-local-note-${key}`],
+            ["number", 8675309, "8675309"],
+            ["object", { note: marker, count: 3 }, marker],
+            ["array", [{ note: marker }], marker],
+          ];
+          for (const [shape, value, secret] of shapes) {
+            const input = { [variant]: value, ordinary: 7 };
+            const before = JSON.stringify(input);
+            const out = walker(input) as Record<string, unknown>;
+            const where = `${walkerName}/${variant}/${shape}`;
+            expect(JSON.stringify(out), where).not.toContain(secret);
+            expect(out[variant], where).toBe("[REDACTED]");
+            expect(out.ordinary, where).toBe(7);
+            expect(JSON.stringify(input), where).toBe(before);
+          }
+        }
+      }
+    });
+  }
 });
 
 describe("redactSensitive", () => {

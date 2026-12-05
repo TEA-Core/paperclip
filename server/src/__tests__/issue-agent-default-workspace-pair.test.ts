@@ -201,6 +201,55 @@ describeEmbeddedPostgres("issue create agent_default / projectWorkspaceId pair",
     });
     return { wedgedId, runId };
   }
+  async function seedPlainIssue(
+    companyId: string,
+    input: { parentId?: string; title: string },
+  ) {
+    const [row] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: input.title,
+        status: "todo",
+        priority: "medium",
+        parentId: input.parentId ?? null,
+      })
+      .returning();
+    return row;
+  }
+
+  async function seedPinnedMovableCard(input: {
+    companyId: string;
+    projectId: string;
+    projectWorkspaceId: string;
+    executionWorkspaceId: string;
+    agentId: string;
+    parentId: string;
+  }) {
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: input.companyId,
+      agentId: input.agentId,
+      status: "running",
+    });
+    const cardId = randomUUID();
+    await db.insert(issues).values({
+      id: cardId,
+      companyId: input.companyId,
+      projectId: input.projectId,
+      projectWorkspaceId: input.projectWorkspaceId,
+      executionWorkspaceId: input.executionWorkspaceId,
+      executionRunId: runId,
+      assigneeAgentId: input.agentId,
+      parentId: input.parentId,
+      title: "Pinned movable card",
+      status: "in_progress",
+      priority: "medium",
+    });
+    return { cardId, runId };
+  }
+
 
   it("stores a valid pair when agent_default arrives with an explicit projectWorkspaceId (create + bare blocked PATCH succeeds)", async () => {
     const companyId = await seedCompany();
@@ -307,4 +356,93 @@ describeEmbeddedPostgres("issue create agent_default / projectWorkspaceId pair",
     expect(res.status).toBe(409);
     expect(res.body.code).toBe("issue_workspace_reprovision_run_active");
   });
+  it("does not re-provision when an agent move under a sibling is placed beside it and the parent is unchanged", async () => {
+    const companyId = await seedCompany();
+    const { projectId, projectWorkspaceId, executionWorkspaceId } =
+      await seedProjectWithWorkspace(companyId);
+    const { agentId, token } = await seedAgentWithKey(companyId, "coder-sibling");
+    const root = await seedPlainIssue(companyId, { title: "Root" });
+    const sibling = await seedPlainIssue(companyId, { parentId: root.id, title: "Sibling" });
+    const { cardId, runId } = await seedPinnedMovableCard({
+      companyId,
+      projectId,
+      projectWorkspaceId,
+      executionWorkspaceId,
+      agentId,
+      parentId: root.id,
+    });
+
+    const app = createApp();
+    const res = await request(app)
+      .patch(`/api/issues/${cardId}`)
+      .set("Authorization", `Bearer ${token}`)
+      .set("X-Paperclip-Run-Id", runId)
+      .send({ parentId: sibling.id });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const [stored] = await db.select().from(issues).where(eq(issues.id, cardId));
+    expect(stored.parentId).toBe(root.id);
+    expect(stored.executionWorkspaceId).toBe(executionWorkspaceId);
+  });
+
+  it("does not re-provision when an agent move of a card with children is skipped and the parent is unchanged", async () => {
+    const companyId = await seedCompany();
+    const { projectId, projectWorkspaceId, executionWorkspaceId } =
+      await seedProjectWithWorkspace(companyId);
+    const { agentId, token } = await seedAgentWithKey(companyId, "coder-parent");
+    const root = await seedPlainIssue(companyId, { title: "Root" });
+    const otherRoot = await seedPlainIssue(companyId, { title: "Other root" });
+    const { cardId, runId } = await seedPinnedMovableCard({
+      companyId,
+      projectId,
+      projectWorkspaceId,
+      executionWorkspaceId,
+      agentId,
+      parentId: root.id,
+    });
+    await seedPlainIssue(companyId, { parentId: cardId, title: "Own child" });
+
+    const app = createApp();
+    const res = await request(app)
+      .patch(`/api/issues/${cardId}`)
+      .set("Authorization", `Bearer ${token}`)
+      .set("X-Paperclip-Run-Id", runId)
+      .send({ parentId: otherRoot.id });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const [stored] = await db.select().from(issues).where(eq(issues.id, cardId));
+    expect(stored.parentId).toBe(root.id);
+    expect(stored.executionWorkspaceId).toBe(executionWorkspaceId);
+  });
+
+  it("still refuses a real parent change while a run is active on a pinned card", async () => {
+    const companyId = await seedCompany();
+    const { projectId, projectWorkspaceId, executionWorkspaceId } =
+      await seedProjectWithWorkspace(companyId);
+    const { agentId, token } = await seedAgentWithKey(companyId, "coder-real-move");
+    const root = await seedPlainIssue(companyId, { title: "Root" });
+    const otherRoot = await seedPlainIssue(companyId, { title: "Other root" });
+    const { cardId, runId } = await seedPinnedMovableCard({
+      companyId,
+      projectId,
+      projectWorkspaceId,
+      executionWorkspaceId,
+      agentId,
+      parentId: root.id,
+    });
+
+    const app = createApp();
+    const res = await request(app)
+      .patch(`/api/issues/${cardId}`)
+      .set("Authorization", `Bearer ${token}`)
+      .set("X-Paperclip-Run-Id", runId)
+      .send({ parentId: otherRoot.id });
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("issue_workspace_reprovision_run_active");
+    const [stored] = await db.select().from(issues).where(eq(issues.id, cardId));
+    expect(stored.parentId).toBe(root.id);
+    expect(stored.executionWorkspaceId).toBe(executionWorkspaceId);
+  });
+
 });

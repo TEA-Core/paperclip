@@ -701,6 +701,11 @@ jobs:
             shard_count: 2
           - group: general-workspaces-b
             group_label: workspaces-b
+          # The db project (@paperclipai/db) runs in its own group in
+          # scripts/run-vitest-stable.mjs (general-workspaces-c, as upstream). Without
+          # this lane no PR job ran the db package's tests.
+          - group: general-workspaces-c
+            group_label: workspaces-c
 
     steps:
       - name: Checkout repository
