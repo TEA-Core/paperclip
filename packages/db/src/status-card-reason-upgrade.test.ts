@@ -76,7 +76,10 @@ async function assertFinal(sql: postgres.Sql, row: Awaited<ReturnType<typeof see
 
 describe.skipIf(!support.supported)("status-card reason migration after the published comment migration", () => {
   it.each(["0418", "master0419"] as const)("upgrades from %s without dropping comment uniqueness or read history", async previous => {
-    expect(master.idx).toBe(419);
+    // Upstream pinned its own journal index (419). The fold restamps these migrations onto the
+    // fork's numbering, so read the index from the journal and keep the ordering guarantees.
+    expect(journal.entries[master.idx]?.tag).toBe(master.tag);
+    expect(status.idx).toBe(master.idx + 1);
     expect(status.idx).toBeGreaterThan(master.idx);
     expect(statusSql.trim()).toBe('ALTER TABLE "status_cards" ADD COLUMN "next_eval_reason" text;');
     const db = await database();
