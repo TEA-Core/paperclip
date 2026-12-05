@@ -558,6 +558,41 @@ test("the PR workflow wiring for the native-runner lane holds", () => {
   assert.equal(runnerPackage.scripts["test:typescript:vitest"], "node ./scripts/run-pr-vitest-lane.mjs");
 });
 
+// TEA-Core fork: pr.yml runs general_tests itself (no pr-trusted.yml call) and
+// is named PR, so general-server-without-chat also drops the native-runner
+// suites there. Its server, chat and native-runner lanes must still cover the
+// whole general-server group exactly once.
+test("the fork pr.yml general_tests lanes cover the general-server group exactly once", () => {
+  const workflow = readFileSync(path.join(repoRoot, ".github/workflows/pr.yml"), "utf8");
+  const job = /^ {2}general_tests:\n([\s\S]*?)(?=^ {2}[A-Za-z0-9_-]+:\n)/m.exec(workflow)?.[1];
+  assert.ok(job, "pr.yml must define general_tests");
+  const entries = [...job.matchAll(
+    /^ +- group: (\S+)\n +group_label: [^\n]+(?:\n +shard_index: (\d+)\n +shard_count: (\d+))?/gm,
+  )].map(([, group, index, count]) => ({ group, index, count }));
+  const env = { GITHUB_WORKFLOW: "PR", PAPERCLIP_TEST_DATABASE_URL: "" };
+  const files = [];
+  let chatLane = false;
+  const chatWorkers = [];
+  for (const { group, index, count } of entries.filter(entry => !entry.group.startsWith("general-workspaces-"))) {
+    const result = dryRunJson(["--mode", "general", "--group", group,
+      ...(index === undefined ? [] : ["--shard-index", index, "--shard-count", count])], env);
+    if (group === "general-chat") {
+      chatLane = true;
+      chatWorkers.push(...result.chatVitestShards);
+    } else {
+      files.push(...result.selectedGeneralServerSuites);
+    }
+  }
+  const chatTotal = chatWorkers[0]?.count;
+  assert.deepEqual(chatWorkers.map(({ index }) => index).sort((a, b) => a - b),
+    Array.from({ length: chatTotal }, (_, index) => index), "chat lanes must cover every chat line shard once");
+  assert.ok(chatWorkers.every(({ count }) => count === chatTotal));
+  const covered = [...files, ...(chatLane ? [chatSuitePath] : [])];
+  assert.equal(new Set(covered).size, covered.length, "lanes must not overlap");
+  const full = dryRunJson(["--mode", "general", "--group", "general-server", "--shard-index", "0", "--shard-count", "1"], env);
+  assert.deepEqual(covered.sort(), full.selectedGeneralServerSuites.sort());
+});
+
 const laneWrapper = path.join(repoRoot, "packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs");
 
 function wrapperPlan(args, envOverrides = {}) {

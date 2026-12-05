@@ -266,7 +266,8 @@ async function waitForServer(
   output: { stdout: string[]; stderr: string[] },
 ) {
   const startedAt = Date.now();
-  while (Date.now() - startedAt < SERVER_STARTUP_TIMEOUT_MS) {
+  // A cold `paperclipai run` compiles the server through tsx; CI runners can need over 30 s.
+  while (Date.now() - startedAt < 90_000) {
     if (child.exitCode !== null) {
       throw new Error(
         `paperclipai run exited before healthcheck succeeded.\nstdout:\n${output.stdout.join("")}\nstderr:\n${output.stderr.join("")}`,
@@ -352,8 +353,7 @@ describeEmbeddedPostgres("paperclipai company import/export e2e", () => {
       output,
     );
     expect(new URL(apiBase).port).not.toBe(String(port));
-    // Room for the embedded database start on top of the server budget.
-  }, SERVER_STARTUP_TIMEOUT_MS + 30_000);
+  }, 120_000);
 
   afterAll(async () => {
     await stopServerProcess(serverProcess);

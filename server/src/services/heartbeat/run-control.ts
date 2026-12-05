@@ -63,6 +63,7 @@ import {
 } from "../execution-blocker.js";
 import {
   CONVERSATION_CONTINUATION_POLICY,
+  getConversationOwnershipBlocker,
   runUsedConversationAdapter,
   hasConversationContinuationPolicy,
 } from "../conversation-continuation.js";
@@ -175,7 +176,7 @@ import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { enrichWakeContextSnapshot, hasInteractionContinuationWakeContext } from "./run-preparation.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { findLiveIssueExecutionHolder, listUnlockedIssuesWithDeferredWakesForRun } from "../issue-execution-lease.js";
-import { hasPendingWakeInteraction } from "../recovery/service.js";
+import { classifyContinuationFailure, hasPendingWakeInteraction } from "../recovery/service.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../recovery/pause-hold-guard.js";
 import { isExternalPullAgent } from "../agent-work-delivery.js";
 import { isRetiredExternalChatQuestionSource } from "../question-response-delivery.js";
@@ -1226,6 +1227,34 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // once the pool is full of lock holders and their waiters, never gets one.
       const txDb = tx as unknown as Db;
       const txTreeControlSvc = issueTreeControlService(txDb);
+      // Upstream (wake-queue use-cases `conversation_retry_requested`, snapshot predicate in
+      // wake-queue/adapters/postgres.ts toRunSnapshot): a legacy conversation run that failed,
+      // timed out or was interrupted gets no uncounted immediate successor inside the issue
+      // lock. The successor is the bounded retry scheduled after commit, with the same retry
+      // counter restart and process-loss recovery use; it carries the conversation policy, so
+      // the claim gate defers it while the old executor still holds its lease instead of
+      // cancelling it. Read the persisted row: the caller's copy can predate the stop metadata.
+      // Generic immediate recovery passes its issue id: upstream reaches this rule there only after
+      // isImmediateRecoverySourceBlocked declined the source (sourceRequiresExplicitRecovery:
+      // classifyContinuationFailure(run).kind === "non_retryable", which blocks first). The fork
+      // lets some of those sources (setup_failed: D12/SUP-15589, see PRE_ADAPTER_SETUP_FAILURE_CODES)
+      // through to its one immediate recovery run instead of blocking. Keep that divergence where the
+      // claim gate admits the immediate run, i.e. no conversation run still owns the issue's process or
+      // environment lease; when one does, the gate would cancel it (A1), so the bounded retry stays.
+      // Upstream's review-participant decision does not consult that classifier.
+      const requestsConversationRetry = async (immediateRecoveryIssueId?: string) => {
+        const [row] = await txDb
+          .select({
+            status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, resultJson: heartbeatRuns.resultJson,
+            error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode, livenessState: heartbeatRuns.livenessState,
+          })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+        if (!row || row.runtimeMode !== "legacy" || !hasConversationContinuationPolicy(row.resultJson) ||
+          !["failed", "timed_out", "interrupted"].includes(row.status)) return false;
+        if (!immediateRecoveryIssueId || classifyContinuationFailure({ ...run, ...row }).kind !== "non_retryable") return true;
+        return Boolean(await getConversationOwnershipBlocker(txDb, run.companyId, immediateRecoveryIssueId));
+      };
       // Lock the context issue (if any) AND every issue that still references this run.
       //
       // A single run can hold execution locks on multiple issues: the caller's context
@@ -1536,6 +1565,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         .limit(1);
       // Paused recipients' wakes stay deferred; skip them on later scans of this loop.
       const preservedWakeIds: string[] = [];
+      // Set when a previous execution still owns its process or lease and the next deferred
+      // wake stays queued for the post-cleanup settle (see the promotion step below).
+      let deferredHeldForExecutionOwner = false;
       while (true) {
         let deferred = await tx
           .select()
@@ -1986,7 +2018,20 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // The D9 port replaces this with the module's rule; delete it in that change.
         // Upstream gates on getExecutionBlocker: a historical hold that the blocker no longer
         // recognizes (e.g. an admission denial recorded as a provider incident) must not stall promotion.
-        if (noReplayDisposition && await getExecutionBlocker(txDb, run.companyId, issue.id)) break;
+        //
+        // Upstream's release also leaves deferred messages intact while a previous execution still
+        // owns its provider process or environment lease (wake-queue releaseIssueExecution: "The
+        // finishing conversation may still own its lease until finally cleanup"). This release runs
+        // at terminalization, before executeRun's finally releases the lease, and the claim-time
+        // execution gate (claimQueuedRun) withholds a run promoted now and drops its unsaved wake.
+        // The wake stays deferred instead; executeRun's post-cleanup settle (heartbeat.ts) delivers
+        // it once ownership is released.
+        const promotionBlocker = await getExecutionBlocker(txDb, run.companyId, issue.id);
+        if (promotionBlocker && noReplayDisposition) break;
+        if (promotionBlocker?.cause === "execution_owner_active") {
+          deferredHeldForExecutionOwner = true;
+          break;
+        }
 
         // A workspace validation failure on a closed card: a promotion would
         // reopen the card onto the same broken workspace, and no later run on
@@ -2334,7 +2379,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         };
       }
 
-      if (promotionOnly) return { kind: "released" as const };
+      // The held wake is this task's next turn, as a promoted run would be, so it also
+      // replaces immediate recovery (upstream releases without either while execution is held).
+      if (promotionOnly || deferredHeldForExecutionOwner) return { kind: "released" as const };
 
       // A failed saved board-message Retry is chat-owned like the message it replays, but
       // its wake is a task_retry receipt the chat-action lookup cannot see. Upstream blocks
@@ -2542,6 +2589,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
           };
+        }
+
+        if (await requestsConversationRetry()) {
+          return { kind: "conversation_retry_requested" as const, reviewParticipant: true };
         }
 
         const now = new Date();
@@ -2757,6 +2808,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         };
       }
 
+      if (await requestsConversationRetry(issue.id)) {
+        return { kind: "conversation_retry_requested" as const, reviewParticipant: false };
+      }
+
       const retryReason =
         issue.status === "todo"
           ? "assignment_recovery"
@@ -2930,6 +2985,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       db.select().from(issues)
         .where(and(eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.id)))
         .limit(1).then((rows) => rows[0] ?? null);
+    if (promotionResult?.kind === "conversation_retry_requested") {
+      // Upstream applyWakeQueuePostCommitEffects: schedule from the persisted source row.
+      const source = await getRun(run.id);
+      const agent = source ? await getAgent(source.agentId) : null;
+      if (source && agent && agent.companyId === source.companyId) {
+        await scheduleBoundedRetryForRun(source, agent, promotionResult.reviewParticipant ? {
+          retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
+          wakeReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON,
+        } : undefined);
+      }
+      return;
+    }
     if (promotionResult?.kind === "blocked") {
       // Fold 2c / D12: a block produced by the first-strike disjunct is a refusal, not a
       // retry exhaustion. Keyed on recoveryCause as well as the code: the review-participant

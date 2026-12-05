@@ -339,7 +339,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await vi.advanceTimersByTimeAsync(60_000); await service.sweep();
     expect(service.next()).not.toBeNull(); await service.sweep();
     expect(await memberships()).toHaveLength(101); expect(service.next()).toBeNull();
-  });
+    // Nine failing and recovering sweeps over 101 rows; CI runners need more than the 15 s default.
+  }, 45_000);
 
   it("preserves outage backoff across an empty cursor rollover", async () => {
     const target = await issue(); await product(target.id);

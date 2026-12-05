@@ -132,8 +132,8 @@ test('the transmission projection excludes raw errors, provider IDs, narratives 
 });
 
 test('secret-shaped and unknown metadata cannot cross the reporting boundary', () => {
-  const sentinel = 'sk-proj-syntheticcredentialabcdefghijklmnop';
-  for (const mutation of [{ model: sentinel }, { model: 'gpt-5.6-sol' }, { failureClass: sentinel }, { cleanup: sentinel },
+  const sentinel = 'sk-proj-syntheticcredentialabcdefghijklmnop'; // paperclip:allow-security secret-literal: synthetic sentinel asserting secret-shaped values are rejected
+  for (const mutation of [{ model: sentinel }, { model: 'gpt-6.1-sol' }, { failureClass: sentinel }, { cleanup: sentinel },
     { matcherResults: [{ passed: true, matcher: { kind: sentinel } }] }]) {
     assert.throws(() => projectProductResults(campaign([result(mutation)]), selection([selected]), targetSha),
       error => error.message === 'product_regression_testops_metadata_invalid');
@@ -213,8 +213,8 @@ test('the separated selection, retained-report projection and server verificatio
   await writeFile(path.join(runtime.REPORT_DIR, 'normalized', 'normalized-results.json'), JSON.stringify(campaign()));
   assert.equal(await productTestOps('project', selectionFile, runtime, exec, fetchImpl), 0);
   const unsafeRuntime = { ...runtime, ALLURE_RESULTS: path.join(root, 'unsafe-results'), EXPORT_SUMMARY: path.join(root, 'unsafe-export.json') };
-  for (const mutation of [{ model: 'sk-proj-syntheticcredentialabcdefghijklmnop' },
-    { cleanup: 'sk-proj-syntheticcredentialabcdefghijklmnop' }]) {
+  for (const mutation of [{ model: 'sk-proj-syntheticcredentialabcdefghijklmnop' }, // paperclip:allow-security secret-literal: synthetic sentinel asserting secret-shaped values are rejected
+    { cleanup: 'sk-proj-syntheticcredentialabcdefghijklmnop' }]) { // paperclip:allow-security secret-literal: synthetic sentinel asserting secret-shaped values are rejected
     await writeFile(path.join(runtime.REPORT_DIR, 'normalized', 'normalized-results.json'), JSON.stringify(campaign([result(mutation)])));
     await assert.rejects(productTestOps('project', selectionFile, unsafeRuntime, exec, fetchImpl),
       error => error.message === 'product_regression_testops_metadata_invalid');

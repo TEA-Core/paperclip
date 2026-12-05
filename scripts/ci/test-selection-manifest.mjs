@@ -26,7 +26,7 @@ export function validateSelection(manifest, { head, hash } = {}) {
         assert.ok(project && Array.isArray(files) && files.length > 0);
         for (const file of files) {
           assert.equal(typeof file, "string");
-          assert.ok(/^(ui|server|cli|packages)\//.test(file) && !/[\0\r\n\\:*?\[\]{}]/.test(file)
+          assert.ok(/^(ui|server|cli|packages|scripts)\//.test(file) && !/[\0\r\n\\:*?\[\]{}]/.test(file)
             && !file.split("/").some((part) => ["", ".", ".."].includes(part)), `Invalid selected path: ${file}`);
           const key = `${project}:${file}`;
           assert.ok(!seen.has(key), `Test assigned twice: ${key}`);

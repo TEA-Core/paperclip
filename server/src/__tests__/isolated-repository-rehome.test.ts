@@ -30,7 +30,8 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_ISOLATED_REHOME_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
-describeEmbeddedPostgres("isolated repository source re-home", () => {
+// Every case runs real git and filesystem work that can exceed the 15 s default on CI runners.
+describeEmbeddedPostgres("isolated repository source re-home", { timeout: 45_000 }, () => {
   let db: ReturnType<typeof createDb>;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let root: string;

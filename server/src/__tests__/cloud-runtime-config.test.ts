@@ -36,7 +36,7 @@ function legacyConfig() {
     llm: { provider: "openai", apiKey: "legacy-openai-secret" },
     database: {
       mode: "postgres",
-      connectionString: "postgres://legacy:database-secret@example.test/paperclip",
+      connectionString: "postgres://legacy:database-secret@example.test/paperclip", // paperclip:allow-security secret-literal: fake connection string for a legacy-config fixture on example.test
       backup: { enabled: false, intervalMinutes: 73, retentionDays: 11, dir: "/tmp/legacy-backups" },
     },
     logging: { mode: "cloud", logDir: "/tmp/legacy-logs" },
