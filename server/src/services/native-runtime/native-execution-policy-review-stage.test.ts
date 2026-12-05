@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueThreadInteractions, issueWorkProducts, issues, statusDecisions } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueExecutionDecisions, issueThreadInteractions, issueWorkProducts, issues, statusDecisions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { completionReviewStageEntry } from "../issue-execution-policy.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
@@ -23,6 +23,7 @@ describe.skipIf(!support.supported)("native completion with a configured review 
   afterAll(async () => { await temporary?.cleanup(); });
 
   type Options = { stage?: "user" | "agent"; monitor?: boolean; liveCycleWithRemovedStage?: boolean; unprovenEvidence?: boolean; earlyReview?: boolean;
+    recordedApproval?: "clean" | "failedVerification";
     beforeFinish?: (runId: string, result: PrpStructuredRunResult) => Promise<void> };
   async function finishVerifiedDone(options: Options = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
@@ -31,10 +32,12 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     await db.insert(agents).values([{ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "active" },
       { id: reviewerAgentId, companyId, name: "Reviewer", adapterType: "paperclip_runner", status: "active" }]);
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: reviewerId, status: "active", membershipRole: "operator" });
-    const participant = options.stage === "agent" ? { id: randomUUID(), type: "agent", agentId: reviewerAgentId } : { id: randomUUID(), type: "user", userId: reviewerId };
+    const participant = options.recordedApproval
+      ? { id: randomUUID(), type: "agent", agentId }
+      : options.stage === "agent" ? { id: randomUUID(), type: "agent", agentId: reviewerAgentId } : { id: randomUUID(), type: "user", userId: reviewerId };
     const nextCheckAt = new Date(Date.now() + 3_600_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Build the site", status: "in_progress", assigneeAgentId: agentId,
-      ...(options.stage || options.liveCycleWithRemovedStage ? { executionPolicy: { mode: "normal", commentRequired: true,
+      ...(options.stage || options.recordedApproval || options.liveCycleWithRemovedStage ? { executionPolicy: { mode: "normal", commentRequired: true,
         stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [participant] }],
         ...(options.monitor ? { monitor: { nextCheckAt: nextCheckAt.toISOString(), notes: "Check the deploy.", scheduledBy: "assignee" } } : {}) } } : {}),
       ...(options.monitor ? { monitorNextCheckAt: nextCheckAt } : {}),
@@ -65,6 +68,22 @@ describe.skipIf(!support.supported)("native completion with a configured review 
       evidence: options.unprovenEvidence ? refs.map(ref => ({ ref })) : [{ kind: "work_product", ref: evidenceRef }],
       verification: [options.unprovenEvidence ? { commandOrCheck: "python3 html.parser verification of website.html", status: "passed" }
         : { commandOrCheck: "Site check", status: "passed", artifactRef: evidenceRef }] } as PrpStructuredRunResult;
+    if (options.recordedApproval === "failedVerification") {
+      (result as { verification: unknown }).verification = [{ commandOrCheck: "Site check", status: "failed", artifactRef: evidenceRef }];
+    }
+    if (options.recordedApproval) {
+      // The state the reviewer's deferred PATCH approval leaves behind: the
+      // stage is decided and the workflow completed, the card still in review.
+      const decisionId = randomUUID();
+      await db.update(issues).set({ status: "in_review", executionState: {
+        status: "completed", currentStageId: null, currentStageIndex: 0, currentStageType: "review",
+        currentParticipant: null, returnAssignee: { type: "agent", agentId },
+        completedStageIds: [stageId], lastDecisionId: decisionId, lastDecisionOutcome: "approved",
+      } }).where(eq(issues.id, issueId));
+      await db.insert(issueExecutionDecisions).values({ id: decisionId, companyId, issueId, stageId,
+        stageType: "review", actorAgentId: agentId, outcome: "approved",
+        body: "Approved: verified the site.", createdByRunId: runId });
+    }
     const reported: PrpStructuredRunResult = options.earlyReview ? { ...result, reportedWorkDisposition: "needs_review",
       completionClaim: { ...result.completionClaim, objectiveSatisfied: false,
         criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }] as never,
@@ -87,6 +106,28 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     const r = await finishVerifiedDone();
     expect(r.task.status).toBe("done");
     expect(r.decisions.map(row => row.reasonCode)).toEqual(["completion_contract_satisfied"]);
+  });
+
+  it("closes on the recorded stage approval at finish, with no close effects left behind by the approval", async () => {
+    // Unproven evidence: only the recorded stage approval can complete it.
+    const r = await finishVerifiedDone({ recordedApproval: "clean", unprovenEvidence: true });
+    expect(r.task.status).toBe("done");
+    expect(r.decisions.map(row => row.reasonCode)).toContain("execution_stage_approved");
+    const tierRows = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, r.companyId), eq(activityLog.entityId, r.issueId),
+      eq(activityLog.action, "issue.done_transition_tier2_close"),
+    ));
+    expect(tierRows).toHaveLength(0);
+  });
+
+  it("leaves the card open and writes no close effects when the finish reports failed verification", async () => {
+    const r = await finishVerifiedDone({ recordedApproval: "failedVerification" });
+    expect(r.task.status).not.toBe("done");
+    const tierRows = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, r.companyId), eq(activityLog.entityId, r.issueId),
+      eq(activityLog.action, "issue.done_transition_tier2_close"),
+    ));
+    expect(tierRows).toHaveLength(0);
   });
 
   it("starts the configured human review stage instead of closing verified work", async () => {

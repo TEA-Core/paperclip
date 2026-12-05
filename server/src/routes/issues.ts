@@ -405,6 +405,7 @@ import {
   TIER2_RECORD_ONLY_FORM,
   findMissingAdr072CloseLadderStages,
   resolveDoneTierDeclarationSources,
+  canonicalDeclarationTier,
   DONE_TIER_DUAL_SOURCE_CONFLICT_CODE,
   measureNoRepositoryLandingForClose,
   noRepositoryLandingAuditDetails,
@@ -23925,6 +23926,56 @@ export function issueRoutes(
       delete updateFields.status;
       deferredNativeStageApproval = true;
     }
+    if (deferredNativeStageApproval) {
+      // The deferral records the decision and leaves the close (and its
+      // effects) to the finish report, exactly as upstream. A tier
+      // declaration the reviewer DID send is still evidence for that close:
+      // evaluate it here, and refuse a false or unproven one with its real
+      // code. No declaration is not a refusal — the approval stands on the
+      // decision alone, and no close rows are written at this point.
+      const tierSources = resolveDoneTierDeclarationSources(commentBody, doneTier);
+      if (!tierSources.ok) {
+        await writeDoneTransitionRefusedAuditLog(db, existing, {
+          code: DONE_TIER_DUAL_SOURCE_CONFLICT_CODE,
+          httpStatus: 422,
+          reason: tierSources.conflict.message,
+          runId: actor.runId ?? null,
+          door: "patch",
+          conflicts: tierSources.conflict.conflicts,
+          differingFields: tierSources.conflict.differingFields,
+        });
+        throw unprocessable(tierSources.conflict.message, {
+          code: tierSources.conflict.code,
+          issueId: existing.id,
+          identifier: existing.identifier ?? null,
+          conflicts: tierSources.conflict.conflicts,
+          sources: tierSources.conflict.sources,
+          differingFields: tierSources.conflict.differingFields,
+          remedy: tierSources.conflict.remedy,
+        });
+      }
+      const tierDeclarationPresent = doneTier !== undefined ||
+        (commentBody ?? "").split(/\r?\n/).some((line: string) => canonicalDeclarationTier(line.trim()) !== null);
+      if (tierDeclarationPresent) {
+        const tierResult = await evaluateDoneTierDeclaration(
+          db,
+          existing,
+          tierSources.commentBody,
+          actor.runId ?? null,
+          (issueId) => svc.listComments(issueId, { order: "desc", limit: 100 }),
+          null,
+          actor.agentId ?? null,
+          {},
+        );
+        if (!tierResult.allowed) {
+          throw unprocessable(tierResult.reason, {
+            code: tierResult.code ?? "done_transition_missing_tier_declaration",
+            issueId: existing.id,
+            identifier: existing.identifier ?? null,
+          });
+        }
+      }
+    }
     // A reviewer's final-stage `done` approval of a Wiki handoff keeps the
     // reviewer as assignee, which the Wiki handoff guard refuses. Close the
     // card on the live canonical Maintainer instead (a closed card is not
@@ -24773,15 +24824,7 @@ export function issueRoutes(
       }
     }
 
-    // A deferred native stage approval deleted its status from the write
-    // above so the run keeps its execution lock; the transition still
-    // resolves to done, so the guards below key on that, not on the field.
-    // A deferred native stage approval deleted its status from the write
-    // above so the run keeps its execution lock; the transition still
-    // resolves to done, so the guards below key on that, not on the field.
-    const requestedStatus = typeof updateFields.status === "string"
-      ? updateFields.status
-      : (deferredNativeStageApproval ? "done" : undefined);
+    const requestedStatus = typeof updateFields.status === "string" ? updateFields.status : undefined;
     // Guard on the status the transition actually RESOLVES to, not on the raw request.
     // An execution-policy transition may redirect a requested `done` to `in_review`
     // (approved, but a later stage is still pending) or `in_progress` (changes
@@ -25153,43 +25196,33 @@ export function issueRoutes(
             nextExecutionState: transition.patch.executionState,
           }),
       });
-      // A deferred native approval is not the close itself: the status (and
-      // with it the tier evidence) completes at the run's finish report, so
-      // a missing tier declaration does not refuse the approval. When the
-      // reviewer does declare a tier, the guard outcome below carries its
-      // close rows and debt finalizer with the approval, exactly once.
-      const deferredTierRefusal = deferredNativeStageApproval && !outcome.ok &&
-        (outcome.body as { code?: string } | undefined)?.code === "done_transition_missing_tier_declaration";
-      if (!outcome.ok && !deferredTierRefusal) {
+      if (!outcome.ok) {
         res.status(outcome.status).json(outcome.body);
         return;
       }
-      doneOverrideAccepted = outcome.ok && outcome.overrideAccepted === true;
-      pendingCloseRowAudits = outcome.ok ? outcome.closeRowAudits : [];
-      finalizePatchLandingDebt = outcome.ok ? outcome.finalizeLandingDebt : undefined;
-      patchApprovalStampHeadSha = outcome.ok ? outcome.approvalStampHeadSha : undefined;
-      if (outcome.ok && outcome.noRepositoryLanding === true) {
+      doneOverrideAccepted = outcome.overrideAccepted === true;
+      pendingCloseRowAudits = outcome.closeRowAudits;
+      finalizePatchLandingDebt = outcome.finalizeLandingDebt;
+      patchApprovalStampHeadSha = outcome.approvalStampHeadSha;
+      if (outcome.noRepositoryLanding === true) {
         noRepositoryLandingCloser = closingActor;
         recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
       }
-      if (outcome.ok && outcome.zeroDeltaMeasurement) {
+      if (outcome.zeroDeltaMeasurement) {
         zeroDeltaCloseMeasurement = outcome.zeroDeltaMeasurement;
         recordDeferredGuardSkipDisposition = outcome.recordGuardSkipDisposition;
       }
       if (terminalApprovalNeedsClassificationCheck) {
+        finalDeliveryPrefetch = await prefetchFinalDelivery(finalDeliveryIssue);
         deferFinalDeliveryPrefetch = Boolean(existing.assigneeAgentId && (assigneeWillChange || terminalizingIssue));
         if (deferFinalDeliveryPrefetch) {
           originalDeliveryBinding = await readFinalDeliveryBinding(db, existing);
-        } else {
-          // A deferred preflight snapshots the locked row instead (26230),
-          // so the unlocked snapshot is taken only when it is used here.
-          finalDeliveryPrefetch = await prefetchFinalDelivery(finalDeliveryIssue);
         }
       }
       if (!deferFinalDeliveryPrefetch) {
         await preflightTerminalApproval(finalDeliveryIssue, updateFields, transition.decision, nextExecutionPolicy, {
-          overrideAccepted: outcome.ok && outcome.overrideAccepted === true,
-          zeroDeltaProven: outcome.ok && outcome.zeroDeltaMeasurement != null,
+          overrideAccepted: outcome.overrideAccepted === true,
+          zeroDeltaProven: outcome.zeroDeltaMeasurement != null,
           prefetched: finalDeliveryPrefetch,
         });
       }
@@ -25551,7 +25584,6 @@ export function issueRoutes(
         hasUnexpectedRunLink(afterStop) ||
         (await readFinalDeliveryBinding(db, afterStop)) !== originalDeliveryBinding
       ) {
-
         throw conflict("Card or delivery binding changed before the final delivery preflight; retry the final verdict", {
           code: "approval_final_delivery_preflight_stale",
           reason: "head_moved: card or delivery binding changed before final delivery preflight",
@@ -25673,10 +25705,11 @@ export function issueRoutes(
       const lockedPolicyChangeRequested =
         req.body.reviewPolicy !== undefined
         && req.body.reviewPolicy !== lockedExisting.reviewPolicy;
+      // A deferred native approval is still a review verdict even though
+      // its status write is left to the run's finish report.
       const lockedReviewVerdictRequested =
-        deferredNativeStageApproval ||
-        (lockedExisting.status === "in_review"
-        && (updateFields.status === "done" || updateFields.status === "cancelled"));
+        lockedExisting.status === "in_review"
+        && (updateFields.status === "done" || updateFields.status === "cancelled" || deferredNativeStageApproval);
       if (
         (lockedReviewVerdictRequested || lockedPolicyChangeRequested)
         && lockedExisting.reviewPolicy != null
@@ -25954,10 +25987,8 @@ export function issueRoutes(
             };
           }
           // A close the guard never evaluated (the unlocked read saw `done`) must
-          // not land on a row that is open again under the lock. A deferred
-          // native approval is exempt: its row is open by design until the
-          // run's finish report writes the status.
-          if (effectiveStatus === "done" && !missingApprovalStageGap && !finalizePatchLandingDebt && !deferredNativeStageApproval) {
+          // not land on a row that is open again under the lock.
+          if (effectiveStatus === "done" && !missingApprovalStageGap && !finalizePatchLandingDebt) {
             const locked = await svc.getByIdForUpdate(id, tx);
             if (!locked) return null;
             if (locked.status !== "done") throw conflict("Issue reopened before close; retry.");
@@ -26329,15 +26360,10 @@ export function issueRoutes(
               },
             }, postCommitActivityPublications);
           }
-          // A deferred native stage approval carries its close effects with
-          // the approval: the guard outcome was computed for this close, and
-          // the later finish only writes the status, so the debt finalizer,
-          // the override audit and the tier close rows land here, exactly once.
-          const closeEffectsHere = updated.status === "done" || deferredNativeStageApproval;
-          if (closeEffectsHere) await finalizePatchLandingDebt?.(tx as unknown as Db, updated);
+          if (updated.status === "done") await finalizePatchLandingDebt?.(tx as unknown as Db, updated);
           // SUP-24233: the board override of the delivered-head proof commits
           // with the close it admitted, so the reason is on the card for audit.
-          if (closeEffectsHere && recordedApprovalCloseBinding && "override" in recordedApprovalCloseBinding) {
+          if (updated.status === "done" && recordedApprovalCloseBinding && "override" in recordedApprovalCloseBinding) {
             await logActivityInTransaction(tx as unknown as Db, {
               companyId: updated.companyId, actorType: actor.actorType, actorId: actor.actorId,
               boardApiKeyId: actor.boardApiKeyId,
@@ -26349,7 +26375,7 @@ export function issueRoutes(
           // SUP-23925: the tier1/tier2 close rows commit on THIS transaction,
           // only after the terminal write landed, so a refused or raced close
           // cannot leave an orphan close row behind.
-          if (pendingCloseRowAudits.length > 0 && closeEffectsHere) {
+          if (pendingCloseRowAudits.length > 0 && updated.status === "done") {
             for (const audit of pendingCloseRowAudits) {
               await logActivityInTransactionBestEffort(tx as unknown as Db, audit, postCommitActivityPublications);
             }
@@ -26449,7 +26475,7 @@ export function issueRoutes(
               body: decision.body,
               createdByRunId: actor.runId ?? null,
               ...certifiedExecutionDecisionBinding(existing.executionState, updated.executionState, decisionId),
-              ...(patchApprovalStampHeadSha && closeEffectsHere ? { deliveredHeadSha: patchApprovalStampHeadSha } : {}),
+              ...(patchApprovalStampHeadSha && updated.status === "done" ? { deliveredHeadSha: patchApprovalStampHeadSha } : {}),
             });
             // R20: the hand-off to the stall arbiter commits with the
             // reviewer's decision that triggered it, never without it.

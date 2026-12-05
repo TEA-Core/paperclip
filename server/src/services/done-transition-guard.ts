@@ -291,7 +291,7 @@ export type DoneTierSourceResolution =
   | { ok: true; source: "none" | "comment" | "structured" | "equivalent"; commentBody: string | null }
   | { ok: false; conflict: DoneTierDualSourceConflict };
 
-function canonicalDeclarationTier(trimmedLine: string): DoneTierSourceTier | null {
+export function canonicalDeclarationTier(trimmedLine: string): DoneTierSourceTier | null {
   if (trimmedLine.startsWith(TIER_2_PREFIX)) return "tier2";
   if (trimmedLine.startsWith(TIER_1_PREFIX)) return "tier1";
   if (trimmedLine.startsWith(TIER_0_PREFIX)) return "tier0";
