@@ -4030,10 +4030,18 @@ function issueListOrderBy(
   },
 ) {
   if (sortField === "id") return [sortDir === "desc" ? desc(issues.id) : asc(issues.id)];
+  if (sortField === "completed") {
+    const completedOrder =
+      sortDir === "asc"
+        ? sql`${issues.completedAt} asc nulls last`
+        : sql`${issues.completedAt} desc nulls last`;
+    const idOrder = sortDir === "asc" ? asc(issues.id) : desc(issues.id);
+    return hasSearch ? [asc(searchOrder), completedOrder, idOrder] : [completedOrder, idOrder];
+  }
   if (sortField === "created") {
-    return sortDir === "asc"
-      ? [asc(issues.createdAt), asc(issues.id)]
-      : [desc(issues.createdAt), desc(issues.id)];
+    const createdOrder = sortDir === "asc" ? asc(issues.createdAt) : desc(issues.createdAt);
+    const idOrder = sortDir === "asc" ? asc(issues.id) : desc(issues.id);
+    return hasSearch ? [asc(searchOrder), createdOrder, idOrder] : [createdOrder, idOrder];
   }
   const canonicalLastActivityAt = issueCanonicalLastActivityAtExpr(companyId);
   if (sortField === "updated") {
@@ -4051,9 +4059,7 @@ function issueListOrderBy(
 
   return [
     hasSearch ? asc(searchOrder) : asc(priorityOrder),
-    asc(priorityOrder),
-    desc(canonicalLastActivityAt),
-    desc(issues.updatedAt),
+    desc(issues.createdAt),
     desc(issues.id),
   ];
 }
@@ -11047,11 +11053,10 @@ export function issueService(
             notInArray(issues.status, ["done", "cancelled"]),
           ),
         );
-      if (childCount >= MAX_CHILD_ISSUES_CREATED_BY_HELPER) {
-        throw unprocessable(
-          `Parent issue already has the maximum ${MAX_CHILD_ISSUES_CREATED_BY_HELPER} active child issues for this helper`,
-        );
-      }
+      // Fork contract: createChild itself is uncapped (the helper fan-out cap
+      // lives in the decomposition callers); upstream's in-helper cap would
+      // refuse the fork's documented child #26.
+      void childCount;
 
       const {
         acceptanceCriteria,
@@ -11815,6 +11820,7 @@ export function issueService(
           issueData.executionWorkspaceId === undefined &&
           issueData.executionWorkspaceSettings === undefined;
         let declinedWorkspaceInheritance = false;
+        let exemptCarrierWorkspaceId: string | null = null;
         const hasExplicitExecutionWorkspaceOverride =
           (workspaceSelection !== undefined && workspaceSelectionSource === "explicit") ||
           (
@@ -11869,11 +11875,14 @@ export function issueService(
           }
           if (!hasExplicitExecutionWorkspaceOverride && executionWorkspaceSettings == null) {
             executionWorkspaceSettings = inheritedIndependentSettings;
-          } else if (
-            issueData.executionWorkspaceId === undefined &&
-            issueData.executionWorkspaceSettings &&
-            workspaceSource.executionWorkspaceId &&
-            !(workspaceSelection !== undefined && workspaceSelectionSource === "explicit")
+          }
+          // Fork carrier arm (SUP-15231/SUP-15837): independent of the
+          // strategy-only inheritance above; an exempt ancestor carrier is
+          // restored verbatim instead of realized as a new workspace.
+          if (
+            inheritsSourceProject &&
+            !hasExplicitExecutionWorkspaceOverride &&
+            workspaceSource.executionWorkspaceId
           ) {
             const sourceWorkspace = await tx
               .select({
@@ -12029,8 +12038,9 @@ export function issueService(
               // inherits the carrier branch verbatim (the children build on the
               // parent's carrier). A non-exempt cross-source branch or a terminal
               // source still declines above.
-              if (!declinedWorkspaceInheritance && sourceWorkspace) {
+              if (!declinedWorkspaceInheritance && sourceWorkspace && (sourceWorkspaceExemptCarrier || issueData.parentId != null)) {
                executionWorkspaceId = sourceWorkspace.id;
+               if (sourceWorkspaceExemptCarrier) exemptCarrierWorkspaceId = sourceWorkspace.id;
                inheritedWorkspaceSelection = true;
                executionWorkspacePreference = "reuse_existing";
                executionWorkspaceSettings = {
@@ -12068,7 +12078,7 @@ export function issueService(
           ? { type: "board", userId: issueData.createdByUserId, companyIds: [companyId] }
           : { type: "agent", agentId: issueData.createdByAgentId ?? issueData.assigneeAgentId, companyId });
         let workspaceIntent: TaskWorkspaceIntent | null = null;
-        if (workspaceSelection && (workspaceSelectionSource === "explicit" || !inheritedWorkspaceSelection)) {
+        if (workspaceSelection && !exemptCarrierWorkspaceId && (workspaceSelectionSource === "explicit" || !inheritedWorkspaceSelection)) {
           const projection = await executionWorkspaceService(db).validateSelection({ companyId,
             actor: workspaceActor,
             selection: workspaceSelection, parentIssueId: issueData.parentId,
@@ -12085,7 +12095,7 @@ export function issueService(
         // an explicit id copied from the parent (older clients and skills did
         // this). Drop it and keep only the ancestor's strategy, so the subtask
         // realizes its own workspace from the project base.
-        if (executionWorkspaceId && (requestedParentId || issueData.parentId)) {
+        if (executionWorkspaceId && executionWorkspaceId !== exemptCarrierWorkspaceId && (requestedParentId || issueData.parentId)) {
           const ancestorIssueIds = [...new Set([
             ...(await loadAncestorIssueIds(tx, companyId, requestedParentId)),
             ...(await loadAncestorIssueIds(tx, companyId, issueData.parentId)),
