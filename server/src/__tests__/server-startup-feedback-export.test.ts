@@ -1205,7 +1205,17 @@ describe("startServer feedback export wiring", () => {
     expect(heartbeatServiceMock.registerActiveRunSilenceWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerRunDispatchWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(heartbeatServiceMock.registerDeferredReceiptWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    expect(heartbeatServiceMock.resumeQueuedRuns).not.toHaveBeenCalled();
+    if (enabled) {
+      expect(heartbeatServiceMock.promoteDueScheduledRetries).toHaveBeenCalledTimes(1);
+      expect(heartbeatServiceMock.resumeQueuedRuns).toHaveBeenCalledTimes(1);
+      expect(heartbeatServiceMock.expireStaleQueuedRuns).toHaveBeenCalledTimes(1);
+      expect(heartbeatServiceMock.promoteDueScheduledRetries.mock.invocationCallOrder[0]).toBeLessThan(heartbeatServiceMock.resumeQueuedRuns.mock.invocationCallOrder[0]!);
+      expect(heartbeatServiceMock.resumeQueuedRuns.mock.invocationCallOrder[0]).toBeLessThan(heartbeatServiceMock.expireStaleQueuedRuns.mock.invocationCallOrder[0]!);
+    } else {
+      expect(heartbeatServiceMock.promoteDueScheduledRetries).not.toHaveBeenCalled();
+      expect(heartbeatServiceMock.resumeQueuedRuns).not.toHaveBeenCalled();
+      expect(heartbeatServiceMock.expireStaleQueuedRuns).not.toHaveBeenCalled();
+    }
     if (enabled) {
       const [coordinator, admitted] = heartbeatServiceMock.registerRunDispatchWork.mock.calls[0];
       const app = await createAppMock.mock.results.at(-1)!.value;
@@ -1636,10 +1646,49 @@ describe("startServer feedback export wiring", () => {
       expect(heartbeatServiceMock.sweepStaleIssueLocks).not.toHaveBeenCalled();
       expect(heartbeatServiceMock.scanSilentActiveRuns).not.toHaveBeenCalled();
       expect(heartbeatServiceMock.reconcileCostAccounting).toHaveBeenCalledTimes(1);
-      expect(heartbeatServiceMock.promoteDueScheduledRetries).not.toHaveBeenCalled();
+      // Fork contract: startup and the one periodic tick both promote due retries before expiry.
+      expect(heartbeatServiceMock.promoteDueScheduledRetries).toHaveBeenCalledTimes(2);
       expect(retiredDetector).not.toHaveBeenCalled();
     } finally {
       delete (runtime as Partial<typeof runtime>).reconcileProductivityReviews;
+      setIntervalSpy.mockRestore();
+    }
+  });
+
+  it("orders queued-run recovery before expiry at startup and on the periodic tick", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({
+      heartbeatSchedulerEnabled: true,
+      heartbeatSchedulerIntervalMs: HEARTBEAT_SCHEDULER_INTERVAL_MS,
+    }));
+    let intervalCallback: (() => void) | null = null;
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void, delayMs?: number) => {
+      // Capture only the heartbeat scheduler interval so unrelated startup
+      // timers registered later cannot shadow it.
+      if (delayMs === HEARTBEAT_SCHEDULER_INTERVAL_MS) intervalCallback = callback;
+      return 1 as unknown as ReturnType<typeof setInterval>;
+    }) as typeof setInterval);
+    try {
+      await startServer();
+      await settleStartupHousekeeping();
+      const promote = heartbeatServiceMock.promoteDueScheduledRetries.mock.invocationCallOrder;
+      const resume = heartbeatServiceMock.resumeQueuedRuns.mock.invocationCallOrder;
+      const expire = heartbeatServiceMock.expireStaleQueuedRuns.mock.invocationCallOrder;
+      expect(promote).toHaveLength(1);
+      expect(resume).toHaveLength(1);
+      expect(expire).toHaveLength(1);
+      expect(promote[0]).toBeLessThan(resume[0]!);
+      expect(resume[0]).toBeLessThan(expire[0]!);
+
+      expect(intervalCallback).not.toBeNull();
+      intervalCallback!();
+      await vi.waitFor(() => {
+        expect(heartbeatServiceMock.promoteDueScheduledRetries).toHaveBeenCalledTimes(2);
+        expect(heartbeatServiceMock.resumeQueuedRuns).toHaveBeenCalledTimes(2);
+        expect(heartbeatServiceMock.expireStaleQueuedRuns).toHaveBeenCalledTimes(2);
+      });
+      expect(promote[1]).toBeLessThan(resume[1]!);
+      expect(resume[1]).toBeLessThan(expire[1]!);
+    } finally {
       setIntervalSpy.mockRestore();
     }
   });

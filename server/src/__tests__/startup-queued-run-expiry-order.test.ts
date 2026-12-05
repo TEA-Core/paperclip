@@ -22,15 +22,17 @@ import {
 import { heartbeatService } from "../services/heartbeat.ts";
 
 /**
- * Regression for the startup and periodic ordering in server/src/index.ts:
- * `promoteDueScheduledRetries` and `resumeQueuedRuns` must run before
- * `expireStaleQueuedRuns`, so a claimable queued run older than the 24 h bound
- * is started by the recovery pass instead of being cancelled as
- * `queued_run_expired`. index.ts boots a live server on import, so its call
- * order cannot be unit-asserted directly; this test drives the same three
- * service calls in the same order and asserts the consumer-visible property
- * the ordering protects. The expire-first contrast — the same age bound does
- * cancel a never-started run when no resume ran — is covered by
+ * Service-level property the startup and periodic ordering in server/src/index.ts
+ * protects: a claimable queued run older than the 24 h bound is started by the
+ * recovery pass instead of being cancelled as `queued_run_expired`. The call
+ * order itself — promoteDueScheduledRetries, then resumeQueuedRuns, then
+ * expireStaleQueuedRuns at startup, and resumeQueuedRuns before
+ * expireStaleQueuedRuns on the periodic tick — is asserted via
+ * mock.invocationCallOrder in server-startup-feedback-export.test.ts
+ * ("orders queued-run recovery before expiry at startup and on the periodic tick").
+ * This test drives the same three service calls in that order and asserts the
+ * consumer-visible property. The expire-first contrast — the same age bound
+ * does cancel a never-started run when no resume ran — is covered by
  * heartbeat-queued-run-expiry.test.ts.
  */
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
