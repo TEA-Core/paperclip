@@ -1,4 +1,4 @@
-import { lstat, mkdir, realpath } from "node:fs/promises";
+import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { ExecutionWorkspace } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
@@ -20,6 +20,49 @@ export function shouldUseIsolatedTaskDirectory(input: {
     && !input.projectWorkspaceId
     // Never discard an explicit repository/branch requirement or setup hook.
     && input.workspaceStrategies.every((value) => Object.keys(parseObject(value)).length === 0);
+}
+
+// SUP-26297: the server (group agents) creates these parents for agents that
+// run as a different uid in the same group; 0o700 parents lock the agent out
+// (EACCES). Ancestors under the isolated-workspaces root are group-shared
+// (setgid, group rwx); the per-issue directory itself stays 0o700.
+const GROUP_SHARED_DIRECTORY_MODE = 0o2770;
+
+async function mkdirGroupSharedAncestor(dir: string): Promise<void> {
+  let created = false;
+  try {
+    await mkdir(dir, { mode: GROUP_SHARED_DIRECTORY_MODE });
+    created = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  // mkdir's mode is masked by umask, so pin the mode on dirs this call created.
+  if (created) await chmod(dir, GROUP_SHARED_DIRECTORY_MODE);
+}
+
+/** Create `parent` (the directory above an isolated task cwd), group-sharing ancestors. */
+export async function ensureIsolatedWorkspaceParent(parent: string): Promise<void> {
+  const segments = parent.split(path.sep);
+  const namespaceIndex = segments.findIndex(
+    (segment) => segment === "isolated-workspaces" || segment === "isolated-workspace-attempts",
+  );
+  if (namespaceIndex === -1) {
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    return;
+  }
+  let current = segments.slice(0, namespaceIndex).join(path.sep) || path.sep;
+  for (let index = namespaceIndex; index < segments.length; index += 1) {
+    current = path.join(current, segments[index]!);
+    const isCompanyDirectory = index === namespaceIndex + 1;
+    const isTarget = index === segments.length - 1;
+    if (!isTarget || isCompanyDirectory) {
+      await mkdirGroupSharedAncestor(current);
+    } else {
+      await mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+    }
+  }
 }
 
 /** Stable across turns, separate from project roots and shared agent homes. */
@@ -52,9 +95,12 @@ export async function materializeIsolatedTaskDirectory(input: {
   }
   // A retry is a sibling namespace, never a descendant of the retained root.
   // An old copyback operation must not be able to overwrite its replacement.
-  for (const segment of [namespace, ...identities]) {
+  const segments = [namespace, ...identities];
+  for (const [index, segment] of segments.entries()) {
     cwd = path.join(cwd, segment);
-    if (!input.reuseCwd) await mkdir(cwd, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+    if (!input.reuseCwd && index < segments.length - 1) {
+      await mkdirGroupSharedAncestor(cwd);
+    } else if (!input.reuseCwd) await mkdir(cwd, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
     });
     const stat = await lstat(cwd);

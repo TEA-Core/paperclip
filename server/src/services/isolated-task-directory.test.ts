@@ -1,4 +1,4 @@
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import os from "node:os";
@@ -63,6 +63,31 @@ describe("isolated task directories", () => {
       expect(otherCwd.startsWith(`${cwd}${path.sep}`)).toBe(false);
       expect(await readdir(otherCwd)).toEqual([]);
     }
+  });
+
+  it("creates group-shared ancestors so a different-uid agent in the group can traverse them (SUP-26297)", async () => {
+    const identity = await setup();
+    const instanceRootMode = (await stat(root!)).mode;
+    const cwd = await materializeIsolatedTaskDirectory(identity);
+    const companyDir = path.dirname(cwd);
+    const namespaceDir = path.dirname(companyDir);
+    // Parent and company directories: setgid + group rwx (traversable by the group).
+    for (const dir of [namespaceDir, companyDir]) {
+      const mode = (await stat(dir)).mode & 0o7777;
+      expect(mode, dir).toBe(0o2770);
+    }
+    // The per-issue directory itself stays private (permission bits; a setgid
+    // parent propagates the setgid bit, which only affects group ownership).
+    expect((await stat(cwd)).mode & 0o777).toBe(0o700);
+    // The instance root above the isolated-workspaces root is not re-chmodded.
+    expect((await stat(root!)).mode).toBe(instanceRootMode);
+
+    // A pre-existing company directory is not re-chmodded (only created dirs are pinned).
+    const otherCompany = path.join(namespaceDir, "company-preexisting");
+    await mkdir(otherCompany, { mode: 0o700 });
+    await chmod(otherCompany, 0o700);
+    await materializeIsolatedTaskDirectory({ companyId: "company-preexisting", issueId: "issue-9" });
+    expect((await stat(otherCompany)).mode & 0o7777).toBe(0o700);
   });
 
   it("rejects a symlink to another task's directory", async () => {
