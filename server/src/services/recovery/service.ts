@@ -1656,6 +1656,7 @@ export function clearRecoveryReplayHold(
 export async function clearStaleRecoveryReplayHolds(
   db: Db,
   now = new Date(),
+  scope?: { companyId?: string; issueId?: string },
 ): Promise<{ scanned: number; cleared: number; issueIds: string[] }> {
   const rows = await db
     .select({
@@ -1669,6 +1670,11 @@ export async function clearStaleRecoveryReplayHolds(
       and(
         eq(issueRecoveryActions.status, "resolved"),
         sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+        // Retained-workspace recovery actions (native-workspace:<runId>) keep
+        // their audit hold: upstream's reassign-after-recovery flow reads it.
+        sql`${issueRecoveryActions.fingerprint} NOT LIKE 'native-workspace:%'`,
+        scope?.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
+        scope?.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
       ),
     );
 
@@ -3166,6 +3172,11 @@ export function recoveryService(
     return null;
   }
 
+  /** SUP-9858: the shared wake-refusal gate both stranded-recovery dispatch paths consult. */
+  async function wakeRefusalGate(issueId: string, agentId: string) {
+    return isWakeStaticallyRefused(issueId, agentId);
+  }
+
   async function isWakeStaticallyRefused(issueId: string, agentId: string) {
     const reason = await staticWakeRefusalReason(issueId, agentId);
     if (!reason) return false;
@@ -3334,7 +3345,7 @@ export function recoveryService(
     issue: RecoveryIssue,
     agentId: string,
   ) {
-    if (await isWakeStaticallyRefused(issue.id, agentId)) return null;
+    if (await wakeRefusalGate(issue.id, agentId)) return null;
 
     return deps.enqueueWakeup(agentId, {
       source: "assignment",
@@ -4291,7 +4302,7 @@ export function recoveryService(
       input.recoveryCause === "dispatch_unlaunched" ||
       input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON ||
       input.recoveryCause === "codex_output_inactivity_monitor";
-    if (input.recoveryCause === "provider_quota") {
+    if (input.recoveryCause === "provider_quota" || input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) {
       const retryAgentId = await resolveInvokableRecoveryAgentId(input.issue, originalAgentId);
       if (!retryAgentId) {
         const ladderOwner = await resolveStrandedIssueRecoveryOwnerAgentId(input.issue);
@@ -4618,7 +4629,13 @@ export function recoveryService(
         : recoveryCause === "opencode_db_growth_limit"
           ? "Change the command whose output streamed unbounded — redirect it to a file and report a bounded tail — before resuming the same work."
         : "Restore a live execution path, fix the runtime/adapter failure, or record an intentional manual resolution.",
-      wakePolicy: (recoveryCause === "provider_quota" || recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) && !ownerAgentId
+      wakePolicy: recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+        ? {
+          type: "manual_retry",
+          reason: recoveryCause,
+          preservesSourceAssignee: true,
+        }
+        : recoveryCause === "provider_quota" && !ownerAgentId
         ? {
           type: "monitor_only",
           reason: recoveryCause,
@@ -9080,7 +9097,10 @@ export function recoveryService(
       // anywhere else, so clear it here on the same startup + periodic recovery pass
       // that disposes recovery actions. `reconcileActiveRecoveryActions` above covers
       // `active`/`escalated`; this covers the already-`resolved` residual.
-      const staleReplayHolds = await clearStaleRecoveryReplayHolds(db);
+      const staleReplayHolds = await clearStaleRecoveryReplayHolds(db, new Date(), {
+        companyId: opts?.companyId ?? undefined,
+        issueId: opts?.issueId ?? undefined,
+      });
       result.staleReplayHoldsCleared += staleReplayHolds.cleared;
       result.issueIds.push(...staleReplayHolds.issueIds);
     }
@@ -9762,7 +9782,10 @@ export function recoveryService(
 
     const filters = [
       eq(issues.status, "in_review"),
-      isNull(issues.harnessKind),
+      // Live skill-test harness cards stay candidates (the stranded/retained
+      // recovery suites seed them as ordinary issues); only deleted cards
+      // (hiddenAt set by the skill-test delete path) are excluded.
+      isNull(issues.hiddenAt),
       sql`${issues.executionState}->>'status' = 'pending'`,
       sql`${issues.executionState}->>'currentStageType' = 'review'`,
       sql`NOT EXISTS (
