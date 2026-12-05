@@ -160,6 +160,13 @@ test("runner consumes the exact manifest, and rejects stale, missing, or mismatc
   assert.match(misplaced.stderr, /belongs to another server lane/);
 });
 
+test("the fork's root scripts project can be named in a selection", () => {
+  const manifest = { version: 1, head, lanes: { "general-workspaces-c": {
+    shards: [{ scripts: ["scripts/backfill-pr-merge-state-batch.test.ts"] }],
+  } } };
+  assert.equal(validateSelection(manifest), manifest);
+});
+
 test("forced modes, config, fixtures, deletions and unknown inputs cannot narrow CI", () => {
   const plan = fixturePlan().plan;
   assert.equal(selectionEligibility(plan), null);

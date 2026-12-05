@@ -47,7 +47,7 @@ describe("provider failure boundary", () => {
 
   it("keeps a plain error's own redacted message only when asked", () => {
     const secret = "fixture-launch-secret";
-    const error = new Error(`Claude Code initialization failed for ${secret} with sk-ant-api03-fixtureprivatecredential`);
+    const error = new Error(`Claude Code initialization failed for ${secret} with sk-ant-api03-fixtureprivatecredential`); // paperclip:allow-security secret-literal: synthetic key asserting provider errors are redacted
     expect(acpxProviderFailure(error, "claude", "startup", { ANTHROPIC_API_KEY: secret })).toBeNull();
     const failure = acpxProviderFailure(error, "claude", "startup", { ANTHROPIC_API_KEY: secret }, true);
     expect(failure).toMatchObject({ provider: "anthropic", phase: "startup", category: "unknown",

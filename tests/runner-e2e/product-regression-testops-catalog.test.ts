@@ -72,7 +72,7 @@ it("runs every standing Product regression case through its existing full-stack 
     expect(projected.records[1]!.value.checks).toHaveLength(matcherResults.length);
     expect(projected.records[1]!.value.checks?.map(check => check.passed)).toEqual(matcherResults.map(check => check.passed));
     if (firstTask) {
-      const alias = "gpt-5.6-sol-2026-11-01", secret = "sk-proj-syntheticcredentialabcdefghijklmnop";
+      const alias = "gpt-5.6-sol-2026-11-01", secret = "sk-proj-syntheticcredentialabcdefghijklmnop"; // paperclip:allow-security secret-literal: synthetic sentinel asserting secret-shaped values are rejected
       for (const [configuredModel, observedModels] of [[row.model, [alias]], [null, []], [row.model, [secret]]] as const) {
         const reported = observedModels[0] ?? configuredModel ?? "provider-default (unreported)";
         const output = project({ ...raw, model: reported, firstTask: { ...firstTask, configuredModel, observedModels: [...observedModels] } });
