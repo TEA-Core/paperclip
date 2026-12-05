@@ -4636,6 +4636,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return withAgentStartLock(agentId, () => liveRunCapAdmission.evaluateAgent(agentId, liveRunCapDeferred, async () => {
       const agent = await getAgent(agentId);
       if (!agent) return [];
+      // Shutdown may close admission while the queue scan is in flight; a run
+      // not yet claimed stays queued for the next server (upstream #19238).
+      if (isRunAdmissionClosed()) return [];
       const invokability = await getAgentInvokability(agent);
       if (!invokability.invokable) {
         if (attachSetupRequest) await attachQueuedSetupRequest(agent);

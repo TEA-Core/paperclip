@@ -376,8 +376,9 @@ export function costRoutes(
       const handledFor = await attentionHandledFor(
         db, companyId, { sourceKind: "budget_alert", sourceId: incidentId }, req.actor.userId,
       );
-      const incident = await budgets.resolveIncident(companyId, incidentId, req.body, actorUserId, getActorInfo(req).boardApiKeyId, req.actor.source ?? null, {
+      const incident = await budgets.resolveIncident(companyId, incidentId, req.body, actorUserId, req.actor.source ?? null, {
         activityDetails: attentionHandledDetails(handledFor, req.body.action === "keep_paused" ? "kept_paused" : "limit_raised"),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
       });
       res.json(incident);
     },

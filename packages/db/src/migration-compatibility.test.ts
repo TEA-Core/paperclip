@@ -348,25 +348,25 @@ describe("the shipped migrations", () => {
 
   it("keeps known hazardous migrations out of online_compatible", () => {
     const verdict = (prefix: string) => results.find(({ file }) => file.startsWith(prefix))?.result.compatibility;
-    // 0224 adds a NOT NULL column without a default to a live table.
-    expect(verdict("0224_")).toBe("requires_staging");
-    // 0313 backfills privacy columns in batched loops.
-    expect(verdict("0313_")).not.toBe("online_compatible");
-    // 0466 drops a column the previous release wrote.
-    expect(verdict("0466_")).toBe("requires_staging");
+    // 0236 (upstream 0224) adds a NOT NULL column without a default to a live table.
+    expect(verdict("0236_")).toBe("requires_staging");
+    // 0345 (upstream 0313) backfills privacy columns in batched loops.
+    expect(verdict("0345_")).not.toBe("online_compatible");
+    // 0500 (upstream 0466) drops a column the previous migration in the batch wrote.
+    expect(verdict("0500_")).toBe("requires_staging");
   });
 
   it("finds the migrator's non-transactional list, which holds every CONCURRENTLY migration", () => {
     const listed = parseNonTransactionalMigrations(readFileSync(`${dbDir}src/client.ts`, "utf8"));
-    expect(listed?.has("0313_private_task_access.sql")).toBe(true);
+    expect(listed?.has("0345_private_task_access.sql")).toBe(true);
     expect(results.filter(({ file, result }) => result.usesConcurrently && !listed?.has(file)).map(({ file }) => file)).toEqual([]);
     expect(parseNonTransactionalMigrations("const other = new Set([]);")).toBeNull();
   });
 
   it("classifies the files named on the command line, after the migrations that precede them", () => {
     const run = (...args: string[]) => execFileSync(process.execPath, ["--import", "tsx", "scripts/migration-compatibility.ts", ...args], { cwd: dbDir, encoding: "utf8" });
-    const one = run("src/migrations/0224_unified_adapter_auth_sessions.sql");
-    expect(one).toMatch(/^0224_unified_adapter_auth_sessions\.sql: requires_staging\n/);
+    const one = run("src/migrations/0236_unified_adapter_auth_sessions.sql");
+    expect(one).toMatch(/^0236_unified_adapter_auth_sessions\.sql: requires_staging\n/);
     expect(one).toContain("add_not_null_column_without_default");
     expect(one.match(/^\S+\.sql: /gm)).toHaveLength(1);
     const two = JSON.parse(run("--json", "src/migrations/0502_busy_wendell_rand.sql", "src/migrations/0500_drop_project_environment.sql")) as { fileName: string; compatibility: string }[];

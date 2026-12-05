@@ -259,7 +259,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       run.resultJson?.stopReason === "adapter_failed" &&
       Object.keys(run.resultJson).every(key => ["executionRecovery", ...(workspaceValidation ? ["workspaceValidation"] : []), "stopReason",
         "effectiveTimeoutSec", "timeoutConfigured", "timeoutFired", "timeoutSource", "failureCause"].includes(key));
-    const diagnostic = failedRetry ? retryDiagnostic : workspacePreparation ? persistedError : "reviewed_chat_execution_binding_not_authorized";
+    const diagnostic = failedRetry ? persistedError : workspacePreparation ? persistedError : "reviewed_chat_execution_binding_not_authorized";
     const dispatchOnlyProfile = failedRetry || workspacePreparation;
     if (
       adapterExecutionControls.has(run.id) ||

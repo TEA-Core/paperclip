@@ -1020,15 +1020,11 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       incidentId: string,
       input: BudgetIncidentResolutionInput,
       actorUserId: string,
-      boardApiKeyId?: string | null,
       /** The resolving actor's session source, kept for the continuation Retry. */
-      actorSource?: string | null | { activityDetails?: Record<string, unknown> },
-      optionsArg: { activityDetails?: Record<string, unknown> } = {},
+      actorSource?: string | null,
+      options: { activityDetails?: Record<string, unknown>; boardApiKeyId?: string | null } = {},
     ): Promise<BudgetIncident> => {
-      // Callers pass either (boardApiKeyId, actorSource, options) or the upstream
-      // (actorSource, options) shape; an object in the actorSource slot is options.
-      const options: { activityDetails?: Record<string, unknown> } = typeof actorSource === "object" && actorSource !== null ? actorSource : optionsArg;
-      if (typeof actorSource === "object") actorSource = null;
+      const boardApiKeyId = options.boardApiKeyId ?? null;
       const incident = await db
         .select()
         .from(budgetIncidents)
@@ -1396,14 +1392,12 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
     getInvocationBlock: (companyId: string, agentId: string | null, context?: AdmissionContext) =>
       withBudgetSpan("budget.admission.inspect", () => withAccountingReadSnapshot(db, companyId,
         tx => budgetServiceInTransaction(tx).getInvocationBlock(companyId, agentId, context))),
-    resolveIncident: async (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string, boardApiKeyId?: string | null,
-      actorSource?: string | null | { activityDetails?: Record<string, unknown> }, optionsArg: { activityDetails?: Record<string, unknown> } = {}) => {
-      const options: { activityDetails?: Record<string, unknown> } = typeof actorSource === "object" && actorSource !== null ? actorSource : optionsArg;
-      const resolvedActorSource: string | null = typeof actorSource === "string" ? actorSource : null;
+    resolveIncident: async (companyId: string, incidentId: string, input: BudgetIncidentResolutionInput, actorUserId: string,
+      actorSource?: string | null, options: { activityDetails?: Record<string, unknown>; boardApiKeyId?: string | null } = {}) => {
       const [scope] = await db.select({ scopeType: budgetIncidents.scopeType, scopeId: budgetIncidents.scopeId }).from(budgetIncidents)
         .where(and(eq(budgetIncidents.id, incidentId), eq(budgetIncidents.companyId, companyId)));
       if (!scope) throw notFound("Budget incident not found");
-      return mutate(companyId, service => service.resolveIncident(companyId, incidentId, input, actorUserId, boardApiKeyId, resolvedActorSource, options), scope);
+      return mutate(companyId, service => service.resolveIncident(companyId, incidentId, input, actorUserId, actorSource, options), scope);
     },
   };
 }

@@ -5,6 +5,7 @@ import { getTableName, type SQL } from "drizzle-orm";
 const mockCreateChild = vi.fn();
 
 vi.mock("./issues.js", () => ({
+  executeIssuePostCommitActions: vi.fn(async () => {}),
   issueService: () => ({
     createChild: mockCreateChild,
   }),
@@ -475,7 +476,10 @@ describe("issueThreadInteractionService", () => {
       }),
       // Chat publication fan-out selects { conversation, endpoint } bindings; none exist here.
       select: vi.fn((fields?: Record<string, unknown>) =>
-        createSelectChain(fields && "endpoint" in fields ? [] : [interactionRow])),
+        createSelectChain(fields && "endpoint" in fields ? []
+          : fields && "permissions" in fields
+            ? [{ id: "agent-1", companyId: "company-1", permissions: null }]
+            : [interactionRow])),
       insert: vi.fn(() => ({
         values() {
           return {
