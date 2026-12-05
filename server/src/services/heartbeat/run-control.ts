@@ -63,6 +63,7 @@ import {
 } from "../execution-blocker.js";
 import {
   CONVERSATION_CONTINUATION_POLICY,
+  getConversationOwnershipBlocker,
   runUsedConversationAdapter,
   hasConversationContinuationPolicy,
 } from "../conversation-continuation.js";
@@ -173,7 +174,7 @@ import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { enrichWakeContextSnapshot, hasInteractionContinuationWakeContext } from "./run-preparation.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { findLiveIssueExecutionHolder, listUnlockedIssuesWithDeferredWakesForRun } from "../issue-execution-lease.js";
-import { hasPendingWakeInteraction } from "../recovery/service.js";
+import { classifyContinuationFailure, hasPendingWakeInteraction } from "../recovery/service.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../recovery/pause-hold-guard.js";
 import { isExternalPullAgent } from "../agent-work-delivery.js";
 import { isRetiredExternalChatQuestionSource } from "../question-response-delivery.js";
@@ -1209,14 +1210,26 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // counter restart and process-loss recovery use; it carries the conversation policy, so
       // the claim gate defers it while the old executor still holds its lease instead of
       // cancelling it. Read the persisted row: the caller's copy can predate the stop metadata.
-      const requestsConversationRetry = async () => {
+      // Generic immediate recovery passes its issue id: upstream reaches this rule there only after
+      // isImmediateRecoverySourceBlocked declined the source (sourceRequiresExplicitRecovery:
+      // classifyContinuationFailure(run).kind === "non_retryable", which blocks first). The fork
+      // lets some of those sources (setup_failed: D12/SUP-15589, see PRE_ADAPTER_SETUP_FAILURE_CODES)
+      // through to its one immediate recovery run instead of blocking. Keep that divergence where the
+      // claim gate admits the immediate run, i.e. no conversation run still owns the issue's process or
+      // environment lease; when one does, the gate would cancel it (A1), so the bounded retry stays.
+      // Upstream's review-participant decision does not consult that classifier.
+      const requestsConversationRetry = async (immediateRecoveryIssueId?: string) => {
         const [row] = await txDb
-          .select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, resultJson: heartbeatRuns.resultJson })
+          .select({
+            status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, resultJson: heartbeatRuns.resultJson,
+            error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode, livenessState: heartbeatRuns.livenessState,
+          })
           .from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-        return Boolean(row) && row.runtimeMode === "legacy" &&
-          hasConversationContinuationPolicy(row.resultJson) &&
-          ["failed", "timed_out", "interrupted"].includes(row.status);
+        if (!row || row.runtimeMode !== "legacy" || !hasConversationContinuationPolicy(row.resultJson) ||
+          !["failed", "timed_out", "interrupted"].includes(row.status)) return false;
+        if (!immediateRecoveryIssueId || classifyContinuationFailure({ ...run, ...row }).kind !== "non_retryable") return true;
+        return Boolean(await getConversationOwnershipBlocker(txDb, run.companyId, immediateRecoveryIssueId));
       };
       // Lock the context issue (if any) AND every issue that still references this run.
       //
@@ -2771,7 +2784,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         };
       }
 
-      if (await requestsConversationRetry()) {
+      if (await requestsConversationRetry(issue.id)) {
         return { kind: "conversation_retry_requested" as const, reviewParticipant: false };
       }
 
