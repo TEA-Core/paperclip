@@ -5258,18 +5258,13 @@ export function agentRoutes(
       // Saving a CEO's hiring as off here is the board's restriction, since this
       // control shows the effective value; record who and when, so it is told
       // apart from a false saved by other writes. Keep an earlier record.
-      // Fork: when the hiring flag itself is unchanged, an unrelated update
-      // must not merge task assignment into the stored permissions; keep the
-      // full body (with the CEO denial record) when hiring actually changes.
-      const hiringUnchanged = req.body.canCreateAgents !== undefined &&
-        req.body.canCreateAgents === (existing.permissions.canCreateAgents ?? false);
       const permissionsPatch = existing.role === "ceo" && req.body.canCreateAgents === false
-        ? { ...(hiringUnchanged ? permissionsWithoutTaskAssign : req.body), [CEO_HIRING_DENIAL_KEY]: ceoHiringDenial(existing.permissions) ?? {
+        ? { ...req.body, [CEO_HIRING_DENIAL_KEY]: ceoHiringDenial(existing.permissions) ?? {
             actorType: req.actor.type === "agent" ? "agent" : "user",
             actorId: (req.actor.type === "agent" ? req.actor.agentId : req.actor.userId) ?? null,
             at: new Date().toISOString(),
           } }
-        : (hiringUnchanged ? permissionsWithoutTaskAssign : req.body);
+        : (changesTaskAssign ? req.body : permissionsWithoutTaskAssign);
       const updated = await agentService(txDb).updatePermissions(
         id,
         permissionsPatch,

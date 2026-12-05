@@ -5,6 +5,9 @@ const recoveryResultKeys = [
   "errorFamily", "workspaceValidation", "configurationIncomplete",
   "cancelledByActorType", "retryNotBefore", "transientRetryNotBefore",
   "providerQuotaRetryNotBefore", "finalizationReasonCode",
+  // The pre-dispatch environment-provider classifier reads only this key;
+  // without it an environment-provider failure can never classify as one.
+  "executionRecovery",
 ] as const;
 
 export const recoveryRunResultColumn = sql<Record<string, unknown> | null>`

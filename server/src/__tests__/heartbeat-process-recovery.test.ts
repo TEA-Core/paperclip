@@ -10355,6 +10355,57 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     });
   });
 
+  it("keeps an environment-provider wait on the source assignee instead of waking its manager", async () => {
+    const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      runErrorCode: "environment_provider_unavailable",
+    });
+    const managerId = randomUUID();
+    await db.insert(agents).values(recoveryAgentRow(managerId, companyId, "Recovery CTO", "cto", "idle"));
+    await db
+      .update(agents)
+      .set({ reportsTo: managerId })
+      .where(eq(agents.id, agentId));
+    // The source assignee cannot run right now; before this fork fix the
+    // stranded routing shared provider_quota's manager ladder and woke the
+    // manager as takeover owner for a provider wait it cannot fix.
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    await db
+      .update(issues)
+      .set({ updatedAt: new Date(Date.now() - 30 * 60 * 1000) })
+      .where(eq(issues.id, issueId));
+
+    await heartbeatService(db).reconcileStrandedAssignedIssues();
+
+    const sourceIssue = await selectRecoveryIssueById(issueId);
+    expect(sourceIssue).toMatchObject({ assigneeAgentId: agentId });
+
+    const action = await selectRecoveryActionForIssue(companyId, issueId);
+    expect(action).toMatchObject({
+      status: "active",
+      ownerType: "system",
+      ownerAgentId: null,
+      returnOwnerAgentId: agentId,
+      cause: "environment_provider_unavailable",
+      wakePolicy: expect.objectContaining({
+        type: "manual_retry",
+        preservesSourceAssignee: true,
+      }),
+    });
+
+    const managerWakes = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.agentId, managerId),
+        ),
+      );
+    expect(managerWakes).toHaveLength(0);
+  });
+
   it("keeps a legacy agent-owned recovery action readable without scheduling another takeover wake", async () => {
     const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
       status: "in_progress",

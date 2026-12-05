@@ -3278,6 +3278,8 @@ export function recoveryService(
       )
         return null;
     }
+    if (await wakeRefusalGate(input.issueId, input.agentId)) return null;
+
     const queued = await deps.enqueueWakeup(input.agentId, {
       source: "automation",
       triggerDetail: "system",
@@ -4302,7 +4304,17 @@ export function recoveryService(
       input.recoveryCause === "dispatch_unlaunched" ||
       input.recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON ||
       input.recoveryCause === "codex_output_inactivity_monitor";
-    if (input.recoveryCause === "provider_quota" || input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) {
+    if (input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) {
+      // Environment-provider waits keep the source assignee and never take
+      // the manager ladder: the provider, not a takeover owner, is the fix.
+      const retryAgentId = await resolveInvokableRecoveryAgentId(input.issue, originalAgentId);
+      return {
+        ownerAgentId: null,
+        returnOwnerAgentId: retryAgentId ?? originalAgentId,
+        routingFallbackReason: retryAgentId ? null : "Environment provider unavailable; waiting for the provider with the source assignee preserved.",
+      };
+    }
+    if (input.recoveryCause === "provider_quota") {
       const retryAgentId = await resolveInvokableRecoveryAgentId(input.issue, originalAgentId);
       if (!retryAgentId) {
         const ladderOwner = await resolveStrandedIssueRecoveryOwnerAgentId(input.issue);
@@ -7114,9 +7126,8 @@ export function recoveryService(
           opts?.issueCreatedAtGte
             ? gte(issues.createdAt, opts.issueCreatedAtGte)
             : undefined,
-          // Deleted skill-test harness cards (hiddenAt set) are not recovery
-          // candidates; live harness cards follow upstream's normal path.
-          isNull(issues.hiddenAt),
+          // SUP-18199 baseline: harness cards are not recovery candidates.
+          isNull(issues.harnessKind),
           not(
             sql`exists (
               select 1
@@ -7834,7 +7845,15 @@ export function recoveryService(
         return;
       }
 
-      if ((issue.status !== "in_review" && !agentInvokable) || (externalPullBoardOnly && !externalPullActiveCard)) {
+      // Environment-provider waits are exempt from the owner-unavailable
+      // hold: the wait is on the provider, not on the assignee, so the issue
+      // falls through to stranded routing, which rests it on a system-owned
+      // manual-retry action with the source assignee preserved.
+      if (
+        ((issue.status !== "in_review" && !agentInvokable) ||
+          (externalPullBoardOnly && !externalPullActiveCard)) &&
+        resolveStrandedRecoveryCause(latestRun) !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+      ) {
         await openOwnerUnavailableHold();
         return;
       }
@@ -9782,10 +9801,8 @@ export function recoveryService(
 
     const filters = [
       eq(issues.status, "in_review"),
-      // Live skill-test harness cards stay candidates (the stranded/retained
-      // recovery suites seed them as ordinary issues); only deleted cards
-      // (hiddenAt set by the skill-test delete path) are excluded.
-      isNull(issues.hiddenAt),
+      // SUP-18199 baseline: harness cards are not rearm candidates.
+      isNull(issues.harnessKind),
       sql`${issues.executionState}->>'status' = 'pending'`,
       sql`${issues.executionState}->>'currentStageType' = 'review'`,
       sql`NOT EXISTS (
