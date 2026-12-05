@@ -2010,8 +2010,12 @@ async function startServerWithDatabaseTeardown(
           );
         }
 
-        // Retry promotion and queued-run resume are delivered by the run-dispatch
-        // work registered below; this fork bound only expires never-started runs.
+        await timeStartupRecovery("scheduled_retries", () => heartbeat.promoteDueScheduledRetries());
+        await timeStartupRecovery("queued_runs", () => heartbeat.resumeQueuedRuns());
+        // After resume, so a claimable run starts instead of expiring; before the
+        // stranded-issue reconciler, so a released issue is re-woken this pass.
+        // The run-dispatch work registered below re-drives both on its own cadence;
+        // this ordering is what keeps the fork's age bound from racing a dispatch.
         const expiredQueuedRuns = await heartbeat.expireStaleQueuedRuns();
         if (expiredQueuedRuns.expired > 0 || expiredQueuedRuns.pageCapReached) {
           logger.warn({ ...expiredQueuedRuns }, "startup queued-run age bound expired never-started runs");
@@ -2309,7 +2313,10 @@ async function startServerWithDatabaseTeardown(
           // persisted queued work is still being driven forward.
           runPeriodicRecovery(() => heartbeat
             .reapOrphanedRuns({ staleThresholdMs: 5 * 60 * 1000, selfDeclaredRunTtlMs: config.selfDeclaredRunTtlMs })
+            .then(() => heartbeat.promoteDueScheduledRetries())
             .then(async () => {
+              // After resume, so a claimable run starts instead of expiring (see the startup pass).
+              await heartbeat.resumeQueuedRuns();
               const expiredQueuedRuns = await heartbeat.expireStaleQueuedRuns();
               if (expiredQueuedRuns.expired > 0 || expiredQueuedRuns.pageCapReached) {
                 logger.warn({ ...expiredQueuedRuns }, "periodic queued-run age bound expired never-started runs");

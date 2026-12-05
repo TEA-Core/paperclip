@@ -1541,8 +1541,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         .limit(1);
       // Paused recipients' wakes stay deferred; skip them on later scans of this loop.
       const preservedWakeIds: string[] = [];
-      // Set when a previous execution still owns its process or lease and the next deferred
-      // wake stays queued for the post-cleanup settle (see the promotion step below).
+      // Set when a previous execution still owns its process or lease and a deferred
+      // wake for this run's agent stays queued for the post-cleanup settle.
       let deferredHeldForExecutionOwner = false;
       while (true) {
         let deferred = await tx
@@ -1987,9 +1987,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // fold: 0/12 passes with the loop-head gate, 11/12 with this one, 5/6 with no gate.
         // Everything above has already run for this wake.
         //
-        // `break`, not `continue`: the wake stays deferred, so `continue` re-selects the same row
-        // forever. The remaining deferred wakes stay queued for the next release, which is
-        // upstream's behaviour while execution is held.
+        // `break`, not `continue`, when the held wake is this run's agent: the wake stays
+        // deferred, so `continue` re-selects the same row forever. Another agent's wake is
+        // excluded via preservedWakeIds and the drain continues. Remaining wakes stay queued
+        // for the next release, which is upstream's behaviour while execution is held.
         //
         // The D9 port replaces this with the module's rule; delete it in that change.
         // Upstream gates on getExecutionBlocker: a historical hold that the blocker no longer
@@ -2000,13 +2001,20 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // finishing conversation may still own its lease until finally cleanup"). This release runs
         // at terminalization, before executeRun's finally releases the lease, and the claim-time
         // execution gate (claimQueuedRun) withholds a run promoted now and drops its unsaved wake.
-        // The wake stays deferred instead; executeRun's post-cleanup settle (heartbeat.ts) delivers
-        // it once ownership is released.
+        // The wake stays deferred instead; executeRun's post-cleanup settle (heartbeat.ts)
+        // delivers it once ownership is released. That settle only selects
+        // agentId = run.agentId, so this hold replaces recovery only for that same-agent
+        // wake. Another agent's wake stays deferred (not promoted, not dropped) and does
+        // not end the drain before the conversation-retry / review-participant tail.
         const promotionBlocker = await getExecutionBlocker(txDb, run.companyId, issue.id);
         if (promotionBlocker && noReplayDisposition) break;
         if (promotionBlocker?.cause === "execution_owner_active") {
-          deferredHeldForExecutionOwner = true;
-          break;
+          if (deferred.agentId === run.agentId) {
+            deferredHeldForExecutionOwner = true;
+            break;
+          }
+          preservedWakeIds.push(deferred.id);
+          continue;
         }
 
         // A workspace validation failure on a closed card: a promotion would
@@ -2355,8 +2363,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         };
       }
 
-      // The held wake is this task's next turn, as a promoted run would be, so it also
-      // replaces immediate recovery (upstream releases without either while execution is held).
+      // A same-agent wake held for the post-cleanup settle is this task's next turn, as a
+      // promoted run would be, so it replaces immediate recovery. Another agent's deferred
+      // wake does not.
       if (promotionOnly || deferredHeldForExecutionOwner) return { kind: "released" as const };
 
       // A failed saved board-message Retry is chat-owned like the message it replays, but

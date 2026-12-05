@@ -227,6 +227,7 @@ describeEmbeddedPostgres("legacy conversation turn failure retry", () => {
     errorCode: string;
     policy: boolean;
     claimedAdapterType: string;
+    otherAgentDeferredWake?: boolean;
   }) {
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -317,6 +318,35 @@ describeEmbeddedPostgres("legacy conversation turn failure retry", () => {
         status: "active",
       });
     }
+    let otherAgentId: string | null = null;
+    let otherAgentWakeId: string | null = null;
+    if (input.otherAgentDeferredWake) {
+      otherAgentId = randomUUID();
+      otherAgentWakeId = randomUUID();
+      await db.insert(agents).values({
+        id: otherAgentId,
+        companyId,
+        name: "MentionedAgent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "hermes_local",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { wakeOnDemand: true } },
+        permissions: {},
+      });
+      await db.insert(agentWakeupRequests).values({
+        id: otherAgentWakeId,
+        companyId,
+        agentId: otherAgentId,
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_comment_mentioned",
+        status: "deferred_issue_execution",
+        payload: { issueId },
+        requestedByActorType: "agent",
+        requestedByActorId: agentId,
+      });
+    }
     registerServerAdapter({
       ...originalAdapter,
       execute: vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, summary: "local fixture complete" })),
@@ -339,8 +369,10 @@ describeEmbeddedPostgres("legacy conversation turn failure retry", () => {
     const successors = await db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId),
     ));
-    expect(successors).toHaveLength(1);
-    return { companyId, agentId, issueId, runId, heartbeat, successor: successors[0]! };
+    if (!input.otherAgentDeferredWake) expect(successors).toHaveLength(1);
+    return {
+      companyId, agentId, issueId, runId, heartbeat, successor: successors[0]!, successors, otherAgentId, otherAgentWakeId,
+    };
   }
 
   it("schedules a counted conversation retry when a legacy turn times out", async () => {
@@ -503,5 +535,41 @@ describeEmbeddedPostgres("legacy conversation turn failure retry", () => {
       claimedAdapterType: "hermes_local",
     });
     expectForkContinuation(successor, runId);
+  }, 60_000);
+
+  it("schedules the assignee conversation retry while another agent's deferred wake stays deferred", async () => {
+    const seeded = await releaseSeededLegacyTurn({
+      review: false,
+      held: true,
+      status: "failed",
+      errorCode: "adapter_failed",
+      policy: true,
+      claimedAdapterType: "hermes_local",
+      otherAgentDeferredWake: true,
+    });
+    expect(seeded.successors).toHaveLength(1);
+    const successor = seeded.successors[0]!;
+    expect(successor).toMatchObject({
+      status: "scheduled_retry",
+      scheduledRetryAttempt: 1,
+      retryOfRunId: seeded.runId,
+    });
+    expect(successor.resultJson).toMatchObject({ conversationContinuation: "continue_conversation_v1" });
+    expectAssigneeConversationRetry(successor, seeded.runId);
+    await expectAssigneeWake(successor);
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.otherAgentWakeId!));
+    expect(wake).toMatchObject({
+      id: seeded.otherAgentWakeId,
+      agentId: seeded.otherAgentId,
+      status: "deferred_issue_execution",
+      reason: "issue_comment_mentioned",
+      runId: null,
+      error: null,
+      finishedAt: null,
+    });
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, seeded.companyId),
+      eq(heartbeatRuns.agentId, seeded.otherAgentId!),
+    ))).toEqual([]);
   }, 60_000);
 });

@@ -23454,9 +23454,13 @@ export function issueRoutes(
     {
       const oldPinnedWorkspaceId = existing.executionWorkspaceId ?? null;
       if (oldPinnedWorkspaceId !== null) {
+        // Compare against the parent that will actually be written
+        // (`plannedParentId`), not the requested one: depth placement may
+        // place the move beside the requested parent or skip it entirely,
+        // leaving the parent unchanged, which is not a re-provision.
         const parentChanged =
-          req.body.parentId !== undefined &&
-          (req.body.parentId ?? null) !== (existing.parentId ?? null);
+          plannedParentId !== undefined &&
+          (plannedParentId ?? null) !== (existing.parentId ?? null);
         const preferenceChanged =
           req.body.executionWorkspacePreference !== undefined &&
           (req.body.executionWorkspacePreference ?? null) !== (existing.executionWorkspacePreference ?? null);
