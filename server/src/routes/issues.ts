@@ -405,7 +405,6 @@ import {
   TIER2_RECORD_ONLY_FORM,
   findMissingAdr072CloseLadderStages,
   resolveDoneTierDeclarationSources,
-  canonicalDeclarationTier,
   DONE_TIER_DUAL_SOURCE_CONFLICT_CODE,
   measureNoRepositoryLandingForClose,
   noRepositoryLandingAuditDetails,
@@ -22492,21 +22491,12 @@ export function issueRoutes(
    * Conversation tasks are excluded: a conversation turn settles from its final
    * reply (nativeConversationReplyResult), not from a runner tool, so a reply
    * that moves the conversation to review still settles without the lock.
-   *
-   * The one status-shaped request a run must be able to send is the active
-   * review/approval participant's approval (`status: "done"` with its decision
-   * comment): no runner tool records a stage decision, so refusing it leaves
-   * the stage pending forever. With `allowStageApproval` the guard returns
-   * "defer_final_status" for that request instead of refusing it. The caller
-   * records the decision and keeps the task (and the run's lock) in review;
-   * the run's own paperclip_finish report then sets the final status.
    */
   async function assertNativeRunKeepsOwnExecutionLock(
     req: Request,
-    issue: { companyId: string; status: string; parentId: string | null; assigneeAgentId: string | null; assigneeUserId: string | null; checkoutRunId: string | null; executionRunId: string | null; conversationAgentId?: string | null; conversationUserId?: string | null; executionState?: unknown },
+    issue: { companyId: string; status: string; parentId: string | null; assigneeAgentId: string | null; assigneeUserId: string | null; checkoutRunId: string | null; executionRunId: string | null; conversationAgentId?: string | null; conversationUserId?: string | null },
     requestedStatus: unknown = req.body.status,
-    options: { allowStageApproval?: boolean } = {},
-  ): Promise<"defer_final_status" | undefined> {
+  ) {
     const runId = req.actor.type === "agent" ? req.actor.runId : null;
     if (!runId || !req.actor.agentId || req.actor.agentId !== issue.assigneeAgentId) return;
     if (runId !== issue.executionRunId && runId !== issue.checkoutRunId) return;
@@ -22519,10 +22509,6 @@ export function issueRoutes(
     const run = await heartbeat.getRun(runId);
     if (!run || run.runtimeMode !== "native" || run.status !== "running"
       || run.agentId !== req.actor.agentId || run.companyId !== issue.companyId) return;
-    if (options.allowStageApproval && requestedStatus === "done" && issue.status === "in_review" &&
-        activeExecutionParticipantAgentId(issue) === req.actor.agentId) {
-      return "defer_final_status";
-    }
     // A blocker that the dependency rules reject anyway keeps its specific
     // error; otherwise the run reports the block with paperclip_block.
     if (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length > 0) {
@@ -22531,11 +22517,7 @@ export function issueRoutes(
         blockedByIssueIds: req.body.blockedByIssueIds, parentIssueId: issue.parentId,
       });
     }
-    throw nativeRunStatusReportedByFinish(requestedStatus);
-  }
-
-  function nativeRunStatusReportedByFinish(requestedStatus: unknown) {
-    return conflict(
+    throw conflict(
       "This run owns the task's execution, so it cannot change the task status directly; doing so would end its access to the task before it reports. " +
         "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. " +
         "Use paperclip_block for a blocker. Paperclip sets the task status from that report.",
@@ -22795,7 +22777,7 @@ export function issueRoutes(
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
     if (!existing) return;
     if (!(await assertIssueReadAllowed(req, res, existing))) return;
-    const nativeStageApproval = await assertNativeRunKeepsOwnExecutionLock(req, existing, req.body.status, { allowStageApproval: true });
+    await assertNativeRunKeepsOwnExecutionLock(req, existing);
     if (req.body.expectedStatusVersion !== undefined && (
       existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
     )) {
@@ -23915,67 +23897,6 @@ export function issueRoutes(
       throw unprocessable("Snapshot-guarded policy updates cannot change task status or ownership");
     }
     Object.assign(updateFields, transition.patch);
-    let deferredNativeStageApproval = false;
-    if (nativeStageApproval === "defer_final_status") {
-      // Only the final stage's approval is deferred. Anything else this
-      // request would do keeps the ordinary refusal.
-      const finalApproval = transition.decision?.outcome === "approved" && updateFields.status === "done" &&
-        (transition.patch.assigneeAgentId === undefined || transition.patch.assigneeAgentId === existing.assigneeAgentId) &&
-        transition.patch.assigneeUserId === undefined;
-      if (!finalApproval) throw nativeRunStatusReportedByFinish(req.body.status);
-      delete updateFields.status;
-      deferredNativeStageApproval = true;
-    }
-    if (deferredNativeStageApproval) {
-      // The deferral records the decision and leaves the close (and its
-      // effects) to the finish report, exactly as upstream. A tier
-      // declaration the reviewer DID send is still evidence for that close:
-      // evaluate it here, and refuse a false or unproven one with its real
-      // code. No declaration is not a refusal — the approval stands on the
-      // decision alone, and no close rows are written at this point.
-      const tierSources = resolveDoneTierDeclarationSources(commentBody, doneTier);
-      if (!tierSources.ok) {
-        await writeDoneTransitionRefusedAuditLog(db, existing, {
-          code: DONE_TIER_DUAL_SOURCE_CONFLICT_CODE,
-          httpStatus: 422,
-          reason: tierSources.conflict.message,
-          runId: actor.runId ?? null,
-          door: "patch",
-          conflicts: tierSources.conflict.conflicts,
-          differingFields: tierSources.conflict.differingFields,
-        });
-        throw unprocessable(tierSources.conflict.message, {
-          code: tierSources.conflict.code,
-          issueId: existing.id,
-          identifier: existing.identifier ?? null,
-          conflicts: tierSources.conflict.conflicts,
-          sources: tierSources.conflict.sources,
-          differingFields: tierSources.conflict.differingFields,
-          remedy: tierSources.conflict.remedy,
-        });
-      }
-      const tierDeclarationPresent = doneTier !== undefined ||
-        (commentBody ?? "").split(/\r?\n/).some((line: string) => canonicalDeclarationTier(line.trim()) !== null);
-      if (tierDeclarationPresent) {
-        const tierResult = await evaluateDoneTierDeclaration(
-          db,
-          existing,
-          tierSources.commentBody,
-          actor.runId ?? null,
-          (issueId) => svc.listComments(issueId, { order: "desc", limit: 100 }),
-          null,
-          actor.agentId ?? null,
-          {},
-        );
-        if (!tierResult.allowed) {
-          throw unprocessable(tierResult.reason, {
-            code: tierResult.code ?? "done_transition_missing_tier_declaration",
-            issueId: existing.id,
-            identifier: existing.identifier ?? null,
-          });
-        }
-      }
-    }
     // A reviewer's final-stage `done` approval of a Wiki handoff keeps the
     // reviewer as assignee, which the Wiki handoff guard refuses. Close the
     // card on the live canonical Maintainer instead (a closed card is not
@@ -25705,11 +25626,9 @@ export function issueRoutes(
       const lockedPolicyChangeRequested =
         req.body.reviewPolicy !== undefined
         && req.body.reviewPolicy !== lockedExisting.reviewPolicy;
-      // A deferred native approval is still a review verdict even though
-      // its status write is left to the run's finish report.
       const lockedReviewVerdictRequested =
         lockedExisting.status === "in_review"
-        && (updateFields.status === "done" || updateFields.status === "cancelled" || deferredNativeStageApproval);
+        && (updateFields.status === "done" || updateFields.status === "cancelled");
       if (
         (lockedReviewVerdictRequested || lockedPolicyChangeRequested)
         && lockedExisting.reviewPolicy != null
