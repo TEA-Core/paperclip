@@ -113,14 +113,15 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/native-warm-checkpoint-ownership.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-task-warm.integration.test.ts",
 ];
-// In the PR workflow (pr.yml, the caller of pr-trusted.yml — reusable
-// workflows inherit the caller's GITHUB_WORKFLOW), the last Verify Paperclip
-// Runner vitest shard runs the native-runner group instead, because those
-// lanes restore the shared release-runner-v2 Rust cache (see
+// Under a workflow named PR, general-server-without-chat leaves these suites to
+// the native-runner group. This fork's pr.yml runs that group in its own server
+// (native-runner) lane. Upstream's pr-trusted.yml (reusable workflows inherit
+// the caller's GITHUB_WORKFLOW) runs it in the last Verify Paperclip Runner
+// vitest shard, which restores the shared release-runner-v2 Rust cache (see
 // packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs). Every other
-// caller of the same group keeps the suite in the server shards, so a renamed or
-// unknown workflow degrades to today's slower-but-covered behavior rather
-// than dropping the suite.
+// caller of the same group keeps the suites in the server shards, so a renamed
+// or unknown workflow degrades to today's slower-but-covered behavior rather
+// than dropping them.
 const prWorkflowName = "PR";
 const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === prWorkflowName;
 const withoutChatExcludedSuites = nativeRunnerSuiteRunsInRustCachedLane
