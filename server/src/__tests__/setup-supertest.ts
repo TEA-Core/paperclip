@@ -65,6 +65,14 @@ if (process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE === undefined) {
   process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = path.join(secretsDir, "master.key");
 }
 
+// Upstream route fixtures sign agent-configuration revisions with the decision
+// signing key, which the fork refuses to auto-generate unless allowed. The key
+// file lives beside the throwaway master key above. Suites that verify the
+// deny-by-default behavior explicitly delete this env var.
+if (process.env.PAPERCLIP_DECISION_SIGNING_ALLOW_KEY_GENERATION === undefined) {
+  process.env.PAPERCLIP_DECISION_SIGNING_ALLOW_KEY_GENERATION = "1";
+}
+
 // The automatic Tailscale HTTPS default (PAP-17158) probes for a real host
 // broker socket, so leaving it enabled would make every test that starts a
 // service named `paperclip-dev` behave differently on a broker-capable host

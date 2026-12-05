@@ -1,5 +1,7 @@
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { randomUUID } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -113,6 +115,10 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
       bind: "loopback" as const,
       resolvedDependencyWakeRearmWindowMs: 6 * 60 * 60 * 1000,
       resolvedDependencyWakeRearmMaxCount: 3,
+      // Upstream managed skill content stores bundled skill packages through the
+      // configured storage service on every run's skill preparation.
+      storageProvider: "local_disk" as const,
+      storageLocalDiskBaseDir: path.join(process.env.PAPERCLIP_HOME ?? os.tmpdir(), "liveness-storage"),
     };
   }
 

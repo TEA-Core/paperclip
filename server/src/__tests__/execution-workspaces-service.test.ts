@@ -1,3 +1,4 @@
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import * as localServiceSupervisor from "../services/local-service-supervisor.js";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { execFile } from "node:child_process";
@@ -11,6 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   activityLog,
+  applyPendingMigrations,
   agents,
   companies,
   createDb,
@@ -221,7 +223,8 @@ describe("execution workspace config helpers", () => {
   });
 });
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EXECUTION_WORKSPACES_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
@@ -314,8 +317,10 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
   const tempDirs = new Set<string>();
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-execution-workspaces-service-");
-    db = createDb(tempDb.connectionString);
+    if (externalUrl) await applyPendingMigrations(externalUrl);
+    else tempDb = await startEmbeddedPostgresTestDatabase("paperclip-execution-workspaces-service-");
+    db = createDb(externalUrl ?? tempDb!.connectionString);
+    await resetDatabase();
     svc = executionWorkspaceService(db, {
       // Disable the reaper cooldown for the delivery, terminal, race, and
       // cleanup tests. They assert immediate reaping. The cooldown gets its own
@@ -324,7 +329,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  afterEach(async () => {
+  async function resetDatabase() {
     await db.delete(workspaceRuntimeServices);
     await db.delete(activityLog);
     await db.delete(issueRecoveryActions);
@@ -339,6 +344,10 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
+  }
+
+  afterEach(async () => {
+    await resetDatabase();
 
     for (const dir of tempDirs) {
       await fs.rm(dir, { recursive: true, force: true });
@@ -403,6 +412,11 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     expect(readiness?.deliveryState).toBe("unknown");
     expect(sweep).toMatchObject({ archived: 0, skippedUndelivered: 1 });
     expect(parentWorkspace?.status).toBe("active");
+  });
+
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await tempDb?.cleanup();
   });
 
   // Gives the repo a real remote holding main and the delivery branch, so the
@@ -737,7 +751,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     expect(await service.nextTerminalWorkspaceSweepAt()).toBe(sourceDone.getTime() + 7 * 86_400_000);
   });
 
-  it("does not use cached display Git state to remove a worktree", async () => {
+  it("checks current Git state before removal after a metadata read", async () => {
     const seed = await seedTerminalWorkspace({ mergedPr: true });
     await svc.getById(seed.executionWorkspaceId);
     await fs.writeFile(path.join(seed.worktreePath, "unsaved.txt"), "keep this work\n");
@@ -1158,7 +1172,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     20_000,
   );
 
-  it("reads company-scoped execution configuration without live Git inspection", async () => {
+  it("reads workspace details and company-scoped execution configuration without live Git inspection", async () => {
     const seed = await seedAncestryTerminalWorkspace();
     const service = executionWorkspaceService(db, {
       inspectGitCloseReadiness: async () => { throw new Error("Git inspection unavailable"); },
@@ -1183,10 +1197,11 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     await expect(service.getStoredById(randomUUID(), seed.executionWorkspaceId))
       .rejects.toThrow("Task workspace access is no longer available");
     expect(await service.getStoredById(seed.companyId, randomUUID())).toBeNull();
-    // Fork: reads expose persisted state and never inspect git (efd96b9c8d).
-    expect(await service.getById(seed.executionWorkspaceId)).toMatchObject({
-      id: seed.executionWorkspaceId, deliveryState: "unknown",
+    await expect(service.getById(seed.executionWorkspaceId)).resolves.toMatchObject({
+      id: seed.executionWorkspaceId, deliveryState: "unknown", config,
+      runtimeServices: [{ id: runtimeServiceId, status: "running" }],
     });
+    await expect(service.getCloseReadiness(seed.executionWorkspaceId)).rejects.toThrow("Git inspection unavailable");
   });
 
   it("derives ancestry from the existing comparison and stays unknown for an invalid base", async () => {
@@ -1420,6 +1435,8 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
         .set({ sourceIssueId: openIssueId, updatedAt: new Date(Date.UTC(2020, 0, index + 1)) })
         .where(eq(executionWorkspaces.id, workspaceId));
     }
+    await db.execute(sql`update execution_workspaces set updated_at = updated_at + interval '456 microseconds'
+      where id in (${sql.join(skippedWorkspaceIds.map(id => sql`${id}::uuid`), sql`, `)})`);
     // The eligible workspace is newest, so it sorts after the whole skipped page.
     const eligible = await seedAncestryTerminalWorkspace({ mergedPr: true, updatedAt: new Date(Date.UTC(2020, 0, 9)), publish: true });
 
@@ -3414,7 +3431,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
           commitFailure = error instanceof Error ? error.message : String(error);
         }
         try {
-          await runGit(seeded.worktreePath, ["update-ref", "HEAD", seeded.headSha]);
+          await runGit(seeded.worktreePath, ["update-ref", "HEAD", seeded.headSha!]);
         } catch (error) {
           refUpdateFailure = error instanceof Error ? error.message : String(error);
         }
@@ -4959,7 +4976,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       baseRef: "main",
     });
 
-    let releaseBlockingTransaction: (() => void) | null = null;
+    let releaseBlockingTransaction = null as (() => void) | null;
     const releaseBlockingTransactionPromise = new Promise<void>((resolve) => {
       releaseBlockingTransaction = resolve;
     });
@@ -5121,6 +5138,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
           cwd: worktreePath,
           branchName: "feature/current",
           worktreePath,
+          branchCreatedByRuntime: false,
           warnings: [],
           created: false,
         },
@@ -6032,7 +6050,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     const workspaces = await svc.list(companyId);
     const readyService = workspaces
       .find((workspace) => workspace.id === readyWorkspaceId)
-      ?.runtimeServices.find((service) => service.id === readyServiceId);
+      ?.runtimeServices?.find((service) => service.id === readyServiceId);
     expect(readyService).toMatchObject({
       url: httpsUrl,
       port: 42_010,
@@ -6043,7 +6061,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
 
     const provisioningService = workspaces
       .find((workspace) => workspace.id === provisioningWorkspaceId)
-      ?.runtimeServices.find((service) => service.id === provisioningServiceId);
+      ?.runtimeServices?.find((service) => service.id === provisioningServiceId);
     expect(provisioningService?.url).toBeNull();
     expect(provisioningService?.exposure).toMatchObject({ state: "pending", publicUrl: null });
     expect(JSON.stringify(provisioningService)).not.toContain("http://127.0.0.1:42020");

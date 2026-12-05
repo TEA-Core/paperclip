@@ -22,9 +22,10 @@ import {
   pluginJobRuns,
   plugins,
 } from "@paperclipai/db";
-import { pluginJobStore } from "../services/plugin-job-store.js";
+import { pluginJobStore, type PluginJobStore } from "../services/plugin-job-store.js";
 import { pluginRegistryService } from "../services/plugin-registry.js";
 import { createPluginJobScheduler } from "../services/plugin-job-scheduler.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { deriveInvocationScope } from "../services/plugin-worker-manager.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -47,6 +48,7 @@ function issuePrefix(id: string) {
 describeEmbeddedPostgres("plugin scheduled jobs carry a company scope (SUP-10856)", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let stopScheduler: (() => Promise<void>) | undefined;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-plugin-job-scope-");
@@ -54,6 +56,8 @@ describeEmbeddedPostgres("plugin scheduled jobs carry a company scope (SUP-10856
   }, 20_000);
 
   afterEach(async () => {
+    await stopScheduler?.();
+    stopScheduler = undefined;
     await db.delete(pluginJobRuns);
     await db.delete(pluginJobs);
     await db.delete(pluginCompanySettings);
@@ -64,6 +68,21 @@ describeEmbeddedPostgres("plugin scheduled jobs carry a company scope (SUP-10856
   afterAll(async () => {
     await tempDb?.cleanup();
   });
+
+  // Upstream's scheduler accepts work only after start() registers it with the
+  // delivery-work coordinator; an unstarted scheduler ignores ticks and triggers.
+  async function startScheduler(jobStore: PluginJobStore, call: unknown) {
+    const scheduler = createPluginJobScheduler({
+      db,
+      jobStore,
+      workerManager: { call, isRunning: () => true } as never,
+    });
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, canReconcile: () => true,
+      onError: (error) => { throw error; } });
+    await scheduler.start(coordinator);
+    stopScheduler = async () => { await scheduler.stop(); await coordinator.stop(); };
+    return scheduler;
+  }
 
   async function seedPlugin() {
     const pluginId = randomUUID();
@@ -218,15 +237,12 @@ describeEmbeddedPostgres("plugin scheduled jobs carry a company scope (SUP-10856
     await jobStore.updateRunTimestamps(job!.id, new Date(0), new Date(Date.now() - 60_000));
 
     const call = vi.fn().mockResolvedValue(undefined);
-    const scheduler = createPluginJobScheduler({
-      db,
-      jobStore,
-      workerManager: { call, isRunning: () => true } as never,
-    });
+    const scheduler = await startScheduler(jobStore, call);
 
     await scheduler.tick();
 
-    expect(call).toHaveBeenCalledTimes(1);
+    // Dispatch returns once the run row is reserved; the worker call follows it.
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(1));
     const [calledPluginId, method, params] = call.mock.calls[0]!;
     expect(calledPluginId).toBe(pluginId);
     expect(method).toBe("runJob");
@@ -261,11 +277,7 @@ describeEmbeddedPostgres("plugin scheduled jobs carry a company scope (SUP-10856
       .returning();
 
     const call = vi.fn().mockResolvedValue(undefined);
-    const scheduler = createPluginJobScheduler({
-      db,
-      jobStore,
-      workerManager: { call, isRunning: () => true } as never,
-    });
+    const scheduler = await startScheduler(jobStore, call);
 
     await scheduler.tick();
 
@@ -284,11 +296,7 @@ describeEmbeddedPostgres("plugin scheduled jobs carry a company scope (SUP-10856
       .returning();
 
     const call = vi.fn().mockResolvedValue(undefined);
-    const scheduler = createPluginJobScheduler({
-      db,
-      jobStore,
-      workerManager: { call, isRunning: () => true } as never,
-    });
+    const scheduler = await startScheduler(jobStore, call);
 
     await expect(scheduler.triggerJob(legacy!.id)).rejects.toThrow(/no company scope/);
     expect(call).not.toHaveBeenCalled();

@@ -1198,9 +1198,15 @@ describeDb("POST /api/issues/:id/restore-participant", () => {
           delay(5_000).then(() => null),
         ]);
         expect(completed).not.toBeNull();
-        expect(firstBlocked).toBe(true);
+        // Upstream #18552: restart recovery takes its issue/run rows with SKIP
+        // LOCKED and defers a busy run, so a recovery that meets the held run
+        // row never waits; only a restore-first contender blocks.
+        expect(firstBlocked).toBe(order === "restore-first");
         expect(completed?.[0]).toMatchObject({ status: "fulfilled", value: { status: 409 } });
-        expect(completed?.[1]).toMatchObject({ status: "fulfilled" });
+        expect(completed?.[1]).toMatchObject(order === "restore-first" ? { status: "fulfilled" } : {
+          status: "fulfilled",
+          value: [expect.objectContaining({ kind: "awaiting_evidence", runId: RUN, reason: "recovery_rows_busy" })],
+        });
         expect((await snapshot()).assigneeAgentId).toBe(ASSIGNEE);
         expect(await audit()).toHaveLength(0);
       } finally {

@@ -1,3 +1,4 @@
+import { writePluginJobChange, type PluginJobDatabase } from "./plugin-job-work-notifications.js";
 /**
  * Plugin Job Store — persistence layer for scheduled plugin jobs and their
  * execution history.
@@ -106,12 +107,12 @@ export interface CompleteJobRunInput {
  * });
  * ```
  */
-export function pluginJobStore(db: Db) {
+export function pluginJobStore(db: PluginJobDatabase) {
   // -----------------------------------------------------------------------
   // Internal helpers
   // -----------------------------------------------------------------------
 
-  async function assertPluginExists(pluginId: string): Promise<void> {
+  async function assertPluginExists(db: PluginJobDatabase, pluginId: string): Promise<void> {
     const rows = await db
       .select({ id: plugins.id })
       .from(plugins)
@@ -159,77 +160,80 @@ export function pluginJobStore(db: Db) {
       declarations: PluginJobDeclaration[],
       companyIds: string[],
     ): Promise<void> {
-      await assertPluginExists(pluginId);
+      return writePluginJobChange(db, async db => {
+        await assertPluginExists(db, pluginId);
 
-      // Fetch existing jobs for this plugin
-      const existingJobs = await db
-        .select()
-        .from(pluginJobs)
-        .where(eq(pluginJobs.pluginId, pluginId));
+        // Fetch existing jobs for this plugin
+        const existingJobs = await db
+          .select()
+          .from(pluginJobs)
+          .where(eq(pluginJobs.pluginId, pluginId));
 
-      const rowKey = (companyId: string, jobKey: string) => `${companyId}:${jobKey}`;
+        const rowKey = (companyId: string, jobKey: string) => `${companyId}:${jobKey}`;
 
-      const existingByKey = new Map(
-        existingJobs
-          .filter((j) => j.companyId !== null)
-          .map((j) => [rowKey(j.companyId!, j.jobKey), j]),
-      );
+        const existingByKey = new Map(
+          existingJobs
+            .filter((j) => j.companyId !== null)
+            .map((j) => [rowKey(j.companyId!, j.jobKey), j]),
+        );
 
-      const declaredKeys = new Set<string>();
+        const declaredKeys = new Set<string>();
 
-      // Upsert each declared job, once per enabled company
-      for (const companyId of companyIds) {
-        for (const decl of declarations) {
-          const key = rowKey(companyId, decl.jobKey);
-          declaredKeys.add(key);
+        // Upsert each declared job, once per enabled company
+        for (const companyId of companyIds) {
+          for (const decl of declarations) {
+            const key = rowKey(companyId, decl.jobKey);
+            declaredKeys.add(key);
 
-          const existing = existingByKey.get(key);
-          const schedule = decl.schedule ?? "";
+            const existing = existingByKey.get(key);
+            const schedule = decl.schedule ?? "";
 
-          if (existing) {
-            // Update schedule if it changed; re-activate if it was paused
-            const updates: Record<string, unknown> = {
-              updatedAt: new Date(),
-            };
-            if (existing.schedule !== schedule) {
-              updates.schedule = schedule;
+            if (existing) {
+              // Update schedule if it changed; re-activate if it was paused
+              const updates: Record<string, unknown> = {
+                updatedAt: new Date(),
+              };
+              if (existing.schedule !== schedule) {
+                updates.schedule = schedule;
+                updates.nextRunAt = null;
+              }
+              if (existing.status === "paused") {
+                updates.status = "active";
+              }
+
+              await db
+                .update(pluginJobs)
+                .set(updates)
+                .where(eq(pluginJobs.id, existing.id));
+            } else {
+              // Insert new job
+              await db.insert(pluginJobs).values({
+                pluginId,
+                companyId,
+                jobKey: decl.jobKey,
+                schedule,
+                status: "active",
+              });
             }
-            if (existing.status === "paused") {
-              updates.status = "active";
-            }
-
-            await db
-              .update(pluginJobs)
-              .set(updates)
-              .where(eq(pluginJobs.id, existing.id));
-          } else {
-            // Insert new job
-            await db.insert(pluginJobs).values({
-              pluginId,
-              companyId,
-              jobKey: decl.jobKey,
-              schedule,
-              status: "active",
-            });
           }
         }
-      }
 
-      // Pause rows that no longer correspond to a declared job in an enabled
-      // company. Covers three cases at once: the job was dropped from the
-      // manifest, the company was disabled, and legacy rows with no company.
-      for (const existing of existingJobs) {
-        const stillDeclared =
-          existing.companyId !== null &&
-          declaredKeys.has(rowKey(existing.companyId, existing.jobKey));
+        // Pause rows that no longer correspond to a declared job in an enabled
+        // company. Covers three cases at once: the job was dropped from the
+        // manifest, the company was disabled, and legacy rows with no company.
+        for (const existing of existingJobs) {
+          const stillDeclared =
+            existing.companyId !== null &&
+            declaredKeys.has(rowKey(existing.companyId, existing.jobKey));
 
-        if (!stillDeclared && existing.status !== "paused") {
-          await db
-            .update(pluginJobs)
-            .set({ status: "paused", updatedAt: new Date() })
-            .where(eq(pluginJobs.id, existing.id));
+          if (!stillDeclared && existing.status !== "paused") {
+            await db
+              .update(pluginJobs)
+              .set({ status: "paused", updatedAt: new Date() })
+              .where(eq(pluginJobs.id, existing.id));
+          }
         }
-      }
+      });
     },
 
     /**
@@ -325,10 +329,12 @@ export function pluginJobStore(db: Db) {
       jobId: string,
       status: JobDefinitionStatus,
     ): Promise<void> {
-      await db
-        .update(pluginJobs)
-        .set({ status, updatedAt: new Date() })
-        .where(eq(pluginJobs.id, jobId));
+      return writePluginJobChange(db, async db => {
+        await db
+          .update(pluginJobs)
+          .set({ status, updatedAt: new Date() })
+          .where(eq(pluginJobs.id, jobId));
+      });
     },
 
     /**
@@ -346,14 +352,16 @@ export function pluginJobStore(db: Db) {
       lastRunAt: Date,
       nextRunAt: Date | null,
     ): Promise<void> {
-      await db
-        .update(pluginJobs)
-        .set({
-          lastRunAt,
-          nextRunAt,
-          updatedAt: new Date(),
-        })
-        .where(eq(pluginJobs.id, jobId));
+      return writePluginJobChange(db, async db => {
+        await db
+          .update(pluginJobs)
+          .set({
+            lastRunAt,
+            nextRunAt,
+            updatedAt: new Date(),
+          })
+          .where(eq(pluginJobs.id, jobId));
+      });
     },
 
     /**
@@ -364,9 +372,11 @@ export function pluginJobStore(db: Db) {
      * @param pluginId - UUID of the owning plugin
      */
     async deleteAllJobs(pluginId: string): Promise<void> {
-      await db
-        .delete(pluginJobs)
-        .where(eq(pluginJobs.pluginId, pluginId));
+      return writePluginJobChange(db, async db => {
+        await db
+          .delete(pluginJobs)
+          .where(eq(pluginJobs.pluginId, pluginId));
+      });
     },
 
     // =====================================================================
@@ -386,18 +396,20 @@ export function pluginJobStore(db: Db) {
     async createRun(
       input: CreateJobRunInput,
     ): Promise<typeof pluginJobRuns.$inferSelect> {
-      const rows = await db
-        .insert(pluginJobRuns)
-        .values({
-          jobId: input.jobId,
-          pluginId: input.pluginId,
-          companyId: input.companyId ?? null,
-          trigger: input.trigger,
-          status: "queued",
-        })
-        .returning();
+      return writePluginJobChange(db, async db => {
+        const rows = await db
+          .insert(pluginJobRuns)
+          .values({
+            jobId: input.jobId,
+            pluginId: input.pluginId,
+            companyId: input.companyId ?? null,
+            trigger: input.trigger,
+            status: "queued",
+          })
+          .returning();
 
-      return rows[0]!;
+        return rows[0]!;
+      });
     },
 
     /**
@@ -406,13 +418,15 @@ export function pluginJobStore(db: Db) {
      * @param runId - UUID of the run row
      */
     async markRunning(runId: string): Promise<void> {
-      await db
-        .update(pluginJobRuns)
-        .set({
-          status: "running" as PluginJobRunStatus,
-          startedAt: new Date(),
-        })
-        .where(eq(pluginJobRuns.id, runId));
+      return writePluginJobChange(db, async db => {
+        await db
+          .update(pluginJobRuns)
+          .set({
+            status: "running" as PluginJobRunStatus,
+            startedAt: new Date(),
+          })
+          .where(eq(pluginJobRuns.id, runId));
+      });
     },
 
     /**
@@ -426,15 +440,17 @@ export function pluginJobStore(db: Db) {
       runId: string,
       input: CompleteJobRunInput,
     ): Promise<void> {
-      await db
-        .update(pluginJobRuns)
-        .set({
-          status: input.status,
-          error: input.error ?? null,
-          durationMs: input.durationMs ?? null,
-          finishedAt: new Date(),
-        })
-        .where(eq(pluginJobRuns.id, runId));
+      return writePluginJobChange(db, async db => {
+        await db
+          .update(pluginJobRuns)
+          .set({
+            status: input.status,
+            error: input.error ?? null,
+            durationMs: input.durationMs ?? null,
+            finishedAt: new Date(),
+          })
+          .where(eq(pluginJobRuns.id, runId));
+      });
     },
 
     /**

@@ -1,3 +1,4 @@
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
@@ -10,7 +11,7 @@ import {
   budgetIncidents,
   budgetPolicies,
   companies,
-  createDb,
+  createDb, applyPendingMigrations,
   decisionQueueItems,
   decisionQueues,
   decisionTriage,
@@ -27,6 +28,7 @@ import {
   projects,
 } from "@paperclipai/db";
 import { ATTENTION_SOURCE_KINDS, type AttentionItem, type AttentionSourceKind } from "@paperclipai/shared";
+import { DEFAULT_DECISION_SHELF_DAYS } from "../services/decision-retention.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -36,7 +38,8 @@ import { decisionQueueRoutes } from "../routes/decision-queues.js";
 import type { AuthorizationActor } from "../services/authorization.js";
 import { canReadDecisionSource, decisionQueueService } from "../services/decision-queues.js";
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const external = resolveExternalTestDatabaseUrl("PAPERCLIP_DECISION_QUEUES_TEST_DATABASE_URL");
+const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
@@ -50,8 +53,9 @@ describeEmbeddedPostgres("decision queue routes", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-decision-queues-");
-    db = createDb(tempDb.connectionString);
+    if (external) await applyPendingMigrations(external);
+    else tempDb = await startEmbeddedPostgresTestDatabase("paperclip-decision-queues-");
+    db = createDb(external ?? tempDb!.connectionString);
   }, 30_000);
 
   afterEach(async () => {
@@ -78,6 +82,7 @@ describeEmbeddedPostgres("decision queue routes", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
   });
 
@@ -779,6 +784,18 @@ describeEmbeddedPostgres("decision queue routes", () => {
         } : null,
         project: null,
         workspace: null,
+        expiresAt: null,
+        ruleKey: null,
+        originAgentName: null,
+        queues: [],
+        shelf: false,
+        retentionDays: DEFAULT_DECISION_SHELF_DAYS,
+        keep: false,
+        archivedAt: null,
+        retentionVersion: 0,
+        decideBy: null,
+        decideByAttribution: null,
+        snoozedUntil: null,
         detail: null,
         trainingExampleId: null,
       };
@@ -837,6 +854,36 @@ describeEmbeddedPostgres("decision queue routes", () => {
     })]);
     expect(await db.select().from(decisionQueueItems).where(eq(decisionQueueItems.queueId, questionsQueue.id)))
       .toHaveLength(1);
+  });
+
+  it("batches repeated seed checks and records only new memberships across concurrent reads", async () => {
+    const { companyId } = await seed();
+    const service = decisionQueueService(db);
+    const items = Array.from({ length: 501 }, () => ({ sourceKind: "issue_thread_interaction" as const,
+      sourceId: randomUUID(), issueId: null, interactionKind: "ask_user_questions" }));
+    await service.materializeSeedSources(companyId, items.slice(0, 2));
+    await Promise.all([
+      service.materializeSeedSources(companyId, [...items, items[0]!]),
+      service.materializeSeedSources(companyId, items),
+    ]);
+    const memberships = await db.select().from(decisionQueueItems).where(eq(decisionQueueItems.companyId, companyId));
+    expect(new Set(memberships.map(item => item.sourceId))).toEqual(new Set(items.map(item => item.sourceId)));
+    expect(memberships).toHaveLength(items.length);
+    const events = await db.select().from(decisionTriageEvents).where(and(
+      eq(decisionTriageEvents.companyId, companyId), eq(decisionTriageEvents.action, "queue_item.seeded")));
+    const activity = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, companyId), eq(activityLog.action, "decision_queue_item.seeded")));
+    expect(events).toHaveLength(items.length);
+    expect(activity).toHaveLength(items.length);
+    const queries: string[] = [];
+    const previousDebug = db.$client.options.debug;
+    try {
+      db.$client.options.debug = (_connection, text) => queries.push(text);
+      await service.materializeSeedSources(companyId, items);
+    } finally { db.$client.options.debug = previousDebug; }
+    expect(queries.filter(query => query.startsWith('insert into "decision_queue_items"')).length).toBeLessThan(10);
+    expect(await db.select().from(decisionTriageEvents).where(and(
+      eq(decisionTriageEvents.companyId, companyId), eq(decisionTriageEvents.action, "queue_item.seeded")))).toHaveLength(items.length);
   });
 
   it("records agent decide-by, preserves override history, and exposes the board override attribution", async () => {

@@ -145,6 +145,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
           SHARED: { type: "plain", value: "routine-overrides" },
           ROUTINE_API_KEY: { type: "secret_ref", secretId: secret.id, version: "latest" },
         },
+        variables: [],
       },
       {},
     );
@@ -232,6 +233,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
           env: {
             BAD: { type: "secret_ref", secretId: foreignSecret.id, version: "latest" },
           },
+          variables: [],
         },
         {},
       ),
@@ -265,6 +267,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
         env: {
           DOOMED: { type: "secret_ref", secretId: secret.id, version: "latest" },
         },
+        variables: [],
       },
       {},
     );
@@ -327,6 +330,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
         env: {
           ALPHA: { type: "secret_ref", secretId: secretA.id, version: "latest" },
         },
+        variables: [],
       },
       {},
     );
@@ -386,6 +390,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
         env: {
           LEGACY: { type: "secret_ref", secretId: secret.id, version: "latest" },
         },
+        variables: [],
       },
       {},
     );
@@ -439,6 +444,7 @@ describeEmbedded("PAP-9522 QA: routine secrets end-to-end", () => {
         status: "active",
         concurrencyPolicy: "coalesce_if_active",
         catchUpPolicy: "skip_missed",
+        variables: [],
       },
       {},
     );

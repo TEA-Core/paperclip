@@ -10,6 +10,7 @@ import {
   environmentLeases,
   executionWorkspaceRepositories,
   executionWorkspaceRestorePoints,
+  executionWorkspaceSnapshots,
   executionWorkspaceRuntimeLeases,
   executionWorkspaces,
   externalObjectMentions,
@@ -26,6 +27,7 @@ import {
   nativeRunResults,
   projectWorkspaces,
   toolRuntimeSlots,
+  sandboxCreationOperations,
   workspaceOperations,
   workspaceRuntimeServices,
   type Db,
@@ -4361,7 +4363,7 @@ type NoRepositoryLandingRefusal = Extract<NoRepositoryLandingVerdict, { ok: fals
 
 /** The records checked to establish that a card never had a project, a workspace or a repository deliverable. */
 const NO_WORKSPACE_HISTORY_RECORDS = [
-  "execution_workspaces, workspace_operations, environment_leases, workspace_runtime_services, execution_workspace_runtime_leases, tool_runtime_slots, execution_workspace_repositories, execution_workspace_restore_points (any row tied to the issue)",
+  "execution_workspaces, workspace_operations, environment_leases, workspace_runtime_services, execution_workspace_runtime_leases, tool_runtime_slots, execution_workspace_repositories, execution_workspace_restore_points, sandbox_creation_operations (any row tied to the issue), execution_workspace_snapshots (any row whose source run belongs to the issue)",
   "issue_work_products (only artifact or document, no project or workspace, no repository reference)",
   "heartbeat_runs linked by native_issue_id or whose context names the issue by id or identifier (no project, workspace, repository, branch, worktree or pull request key in context, result_json, usage_json, stdout/stderr excerpts or error), and native_run_results.result_json of the issue",
   "activity_log of the issue (allow-listed actions and changed fields only, no truncated text change, no repository reference, and issue.created records projectId, projectWorkspaceId and description, or, where it does not, the issue's current null project and workspace pointers stand in for the creation snapshot; the creationSnapshot field says which)",
@@ -4386,6 +4388,9 @@ export const NO_WORKSPACE_REFERENCE_TABLES: Readonly<Record<string, string>> = {
   tool_runtime_slots: "issue_id",
   execution_workspace_repositories: "requested_by_issue_id",
   execution_workspace_restore_points: "source_issue_id",
+  // Upstream's snapshot ledger has no issue column; its source run ties it to the issue.
+  execution_workspace_snapshots: "source_run_id",
+  sandbox_creation_operations: "issue_id",
   issue_work_products: "issue_id",
 };
 
@@ -4662,6 +4667,11 @@ async function noWorkspaceHistoryRefusal(
     union all select 1 from ${toolRuntimeSlots} where ${toolRuntimeSlots.companyId} = ${issue.companyId} and ${toolRuntimeSlots.issueId} = ${issue.id}
     union all select 1 from ${executionWorkspaceRepositories} where ${executionWorkspaceRepositories.companyId} = ${issue.companyId} and ${executionWorkspaceRepositories.requestedByIssueId} = ${issue.id}
     union all select 1 from ${executionWorkspaceRestorePoints} where ${executionWorkspaceRestorePoints.companyId} = ${issue.companyId} and ${executionWorkspaceRestorePoints.sourceIssueId} = ${issue.id}
+    union all select 1 from ${sandboxCreationOperations} where ${sandboxCreationOperations.companyId} = ${issue.companyId} and ${sandboxCreationOperations.issueId} = ${issue.id}
+    union all select 1 from ${executionWorkspaceSnapshots} inner join ${heartbeatRuns}
+      on ${heartbeatRuns.id} = ${executionWorkspaceSnapshots.sourceRunId} and ${heartbeatRuns.companyId} = ${executionWorkspaceSnapshots.companyId}
+      where ${executionWorkspaceSnapshots.companyId} = ${issue.companyId}
+        and (${heartbeatRuns.nativeIssueId} = ${issue.id} or ${heartbeatRuns.issueId} = ${issue.id})
     union all select 1 from ${issueWorkProducts} where ${issueWorkProducts.companyId} = ${issue.companyId} and ${issueWorkProducts.issueId} = ${issue.id}
       and (${issueWorkProducts.projectId} is not null or ${issueWorkProducts.executionWorkspaceId} is not null)
     limit 1

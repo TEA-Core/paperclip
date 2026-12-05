@@ -700,7 +700,7 @@ describeEmbeddedPostgres("summary slot service", () => {
       // race can produce. Setting it equal to the write (the prior review's mutated
       // setup) would make the strict `>` false and let the rejected heuristic also
       // pass, so the boundary must sit strictly before the write.
-      const lastWrittenAt = afterFirst.slot.lastGeneratedAt!;
+      const lastWrittenAt = afterFirst.slot!.lastGeneratedAt as Date;
       expect(lastWrittenAt).toBeInstanceOf(Date);
       await db
         .update(issues)

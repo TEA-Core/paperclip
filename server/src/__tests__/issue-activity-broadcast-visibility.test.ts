@@ -282,8 +282,11 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
   });
 
   // Upstream attaches the actor identity (never details) once the task read check has passed; these fixtures are system-authored.
+  // Toast actions also carry the readable task's identifier (upstream #18802); these fixtures have none.
+  const toastActions = new Set(["issue.created", "issue.updated", "issue.comment_added"]);
   const identifiersOnly = (action: string, entityType: string, entityId: string) => ({
     action, entityType, entityId, ...(entityType === "issue" ? { actorType: "system", actorId: "system" } : {}),
+    ...(entityType === "issue" && toastActions.has(action) ? { issueIdentifier: null } : {}),
   });
 
   it("refuses a scoped agent key at upgrade and sends a reader only activity identifiers", async () => {

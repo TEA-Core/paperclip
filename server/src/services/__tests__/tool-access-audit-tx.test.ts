@@ -81,7 +81,9 @@ function makeHandle(options: { isTransaction: boolean }) {
     counterWrites: [],
   };
 
-  const db = {
+  const db: Record<string, unknown> = {
+    // Health writes now run in a (nested) transaction with a health notification; the fake reuses itself.
+    transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback(db),
     select: () => ({
       from: () => ({
         where: () => Promise.resolve([CONNECTION]),

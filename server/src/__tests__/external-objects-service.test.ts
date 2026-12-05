@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   companies,
+  applyPendingMigrations,
   createDb,
   activityLog,
   executionWorkspaces,
@@ -14,6 +16,7 @@ import {
   projects,
 } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -55,7 +58,8 @@ vi.mock("../services/github-fetch.js", () => ({
     hostname === "github.com" ? "https://api.github.com" : `https://${hostname}/api/v3`,
 }));
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EXTERNAL_OBJECTS_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
@@ -286,7 +290,7 @@ describe("GitHub external object provider", () => {
   }
 
   it("detects GitHub pull request and issue URLs before the generic fallback", async () => {
-    const provider = createGitHubExternalObjectProvider({} as any, { tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { tokenProvider: () => null });
     const pr = canonicalizeExternalObjectUrl("https://github.com/Acme/App/pull/42?token=secret#discussion");
     const issue = canonicalizeExternalObjectUrl("https://github.com/Acme/App/issues/7");
     const other = canonicalizeExternalObjectUrl("https://example.com/Acme/App/pull/42");
@@ -349,7 +353,7 @@ describe("GitHub external object provider", () => {
     ],
   ])("resolves a %s pull request snapshot", async (_name, body, expected) => {
     const fetch = vi.fn(async () => response(body));
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -396,7 +400,7 @@ describe("GitHub external object provider", () => {
     ],
   ])("resolves a %s issue snapshot", async (_name, body, expected) => {
     const fetch = vi.fn(async () => response(body));
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "issue")!;
 
     const result = await resolver.resolve({
@@ -443,7 +447,7 @@ describe("GitHub external object provider", () => {
 
   it("does not retry anonymously when no token was configured", async () => {
     const fetch = vi.fn(async () => new Response("{}", { status: 401, headers: { "content-type": "application/json" } }));
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -516,7 +520,7 @@ describe("GitHub external object provider", () => {
   ])("maps %s responses to provider-safe results", async (_name, githubResponse, expected) => {
     const provider = createGitHubExternalObjectProvider({} as any, {
       fetch: async () => githubResponse,
-      tokenProvider: null,
+      tokenProvider: () => null,
     });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
@@ -539,7 +543,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -579,7 +583,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
@@ -639,7 +643,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -665,7 +669,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -693,7 +697,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -741,7 +745,7 @@ describe("GitHub external object provider", () => {
       status: 429,
       headers: { "retry-after": "60" },
     }));
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -894,9 +898,10 @@ describeEmbeddedPostgres("externalObjectService", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-external-objects-");
-    db = createDb(tempDb.connectionString);
-  }, 20_000);
+    if (externalDatabaseUrl) await applyPendingMigrations(externalDatabaseUrl);
+    if (!externalDatabaseUrl) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-external-objects-");
+    db = createDb(externalDatabaseUrl ?? tempDb!.connectionString, { maxConnections: 6 });
+  }, 90_000);
 
   afterEach(async () => {
     await db.delete(activityLog);
@@ -912,8 +917,43 @@ describeEmbeddedPostgres("externalObjectService", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
   });
+
+  async function runRefreshWork(service: ReturnType<typeof externalObjectService>) {
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true,
+      onError: error => errors.push(error) });
+    try {
+      await service.registerRefreshWork(coordinator, () => true).ready;
+      expect(errors).toEqual([]);
+    } finally {
+      await coordinator.stop();
+    }
+  }
+
+  // Upstream retired the `refreshDueObjects*` sweep for coordinator-driven refresh work, which
+  // reads the wall clock. This runs one refresh pass as of `now` (Date only is faked) and returns
+  // the rows the pass changed; errors the work reports fail the test unless `allowErrors`.
+  async function refreshDueAt(service: ReturnType<typeof externalObjectService>, now = new Date(), allowErrors = false) {
+    const snapshot = async () => new Map((await db.select().from(externalObjects)).map((row) => [row.id, row]));
+    const before = await snapshot();
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true,
+      onError: error => errors.push(error) });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    try {
+      await service.registerRefreshWork(coordinator, () => true).ready;
+    } finally {
+      vi.useRealTimers();
+      await coordinator.stop();
+    }
+    const changed = [...(await snapshot()).values()].filter((row) => JSON.stringify(row) !== JSON.stringify(before.get(row.id)));
+    if (!allowErrors) expect(errors).toEqual([]);
+    return changed;
+  }
 
   async function createIssue(companyId = randomUUID()) {
     const issueId = randomUUID();
@@ -1064,9 +1104,9 @@ describeEmbeddedPostgres("externalObjectService", () => {
 
     expect(object.nextRefreshAt).toBeInstanceOf(Date);
 
-    const refreshed = await svc.refreshDueObjects(companyId, 50, new Date(Date.now() + 1_000));
+    await runRefreshWork(svc);
 
-    expect(refreshed).toHaveLength(1);
+    expect((await db.select().from(externalObjects))[0]?.lastResolvedAt).toBeInstanceOf(Date);
     expect(resolve).toHaveBeenCalledTimes(1);
   });
 
@@ -1103,15 +1143,13 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await svc.syncIssue(issueId);
     const object = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
-    const dueRefresh = svc.refreshDueObjects(companyId, 50, new Date(Date.now() + 1_000));
+    const dueRefresh = runRefreshWork(svc);
     await resolverStarted;
     const manualRefresh = svc.refreshObject(object.id, { companyId, force: true });
     finishResolver();
 
-    const [dueResults, manualResult] = await Promise.all([dueRefresh, manualRefresh]);
+    const [, manualResult] = await Promise.all([dueRefresh, manualRefresh]);
 
-    expect(dueResults).toHaveLength(1);
-    expect(dueResults[0]?.refreshed).toBe(true);
     expect(manualResult.refreshed).toBe(true);
     expect(manualResult.object.statusLabel).toBe("Open");
     expect(resolve).toHaveBeenCalledTimes(1);
@@ -1151,14 +1189,12 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await scheduledService.syncIssue(issueId);
     const object = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
-    const dueRefresh = scheduledService.refreshDueObjects(companyId, 50, new Date(Date.now() + 1_000));
+    const dueRefresh = runRefreshWork(scheduledService);
     await resolverStarted;
     const manualRefresh = await manualService.refreshObject(object.id, { companyId, force: true });
     finishResolver();
-    const dueResults = await dueRefresh;
+    await dueRefresh;
 
-    expect(dueResults).toHaveLength(1);
-    expect(dueResults[0]?.refreshed).toBe(true);
     expect(manualRefresh.refreshed).toBe(false);
     expect(manualRefresh.reason).toBe("refresh_in_progress");
     expect(manualRefresh.object).not.toHaveProperty("refreshToken");
@@ -1214,7 +1250,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     const object = await db.select().from(externalObjects).then((rows) => rows[0]!);
     const claimedAt = new Date(Date.now() + 1_000);
 
-    const dueRefresh = scheduledService.refreshDueObjects(companyId, 50, claimedAt);
+    const dueRefresh = runRefreshWork(scheduledService);
     await resolverStarted;
     const replacementResult = await replacementService.refreshObject(object.id, {
       companyId,
@@ -1222,11 +1258,10 @@ describeEmbeddedPostgres("externalObjectService", () => {
       now: new Date(claimedAt.getTime() + 301_000),
     });
     finishResolver();
-    const dueResults = await dueRefresh;
+    await dueRefresh;
     const finalObject = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
     expect(replacementResult.refreshed).toBe(true);
-    expect(dueResults[0]).toMatchObject({ refreshed: false, reason: "refresh_superseded" });
     expect(finalObject.statusLabel).toBe("Closed");
     expect(finalObject.refreshStartedAt).toBeNull();
     expect(finalObject.refreshToken).toBeNull();
@@ -1260,9 +1295,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await svc.syncIssue(active.issueId);
     await svc.syncIssue(paused.issueId);
 
-    const result = await svc.refreshDueObjectsForActiveCompanies(50, new Date(Date.now() + 1_000));
-
-    expect(result).toEqual({ companies: 1, checked: 1, refreshed: 1 });
+    await runRefreshWork(svc);
     expect(resolve).toHaveBeenCalledTimes(1);
     const rows = await db.select().from(externalObjects);
     const activeObject = rows.find((row) => row.companyId === active.companyId);
@@ -1321,16 +1354,15 @@ describeEmbeddedPostgres("externalObjectService", () => {
       .set({ nextRefreshAt: new Date(0) })
       .where(eq(externalObjects.id, object.id));
 
-    const refreshed = await svc.refreshDueObjects(companyId);
+    await runRefreshWork(svc);
 
-    expect(refreshed).toEqual([]);
     expect(resolve).toHaveBeenCalledTimes(1);
   });
 
   it("re-resolves a not_found external object on a backoff instead of leaving it terminal forever (SUP-16283)", async () => {
     const { companyId, issueId } = await createIssue();
     const fetch = notFoundOnVisibleRepoFetch();
-    const svc = externalObjectService(db, { github: { fetch, tokenProvider: null } });
+    const svc = externalObjectService(db, { github: { fetch, tokenProvider: () => null } });
     await svc.syncIssue(issueId);
     const object = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
@@ -1344,9 +1376,9 @@ describeEmbeddedPostgres("externalObjectService", () => {
 
     // A later sweep must re-resolve it even though isTerminal is true.
     fetch.mockImplementation(async () => openPullRequestResponse());
-    const refreshed = await svc.refreshDueObjects(companyId, 50, new Date(Date.now() + 400_000));
+    const refreshed = await refreshDueAt(svc, new Date(Date.now() + 400_000));
     expect(refreshed).toHaveLength(1);
-    expect(refreshed[0]!.refreshed).toBe(true);
+    expect(refreshed[0]!.statusKey).toBe("open");
 
     // Hydrate fully and clear the terminal flag; the transient-404 counter is dropped.
     const hydrated = await db.select().from(externalObjects).then((rows) => rows[0]!);
@@ -1361,7 +1393,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
   it("stops re-reading a genuinely-absent GitHub object after the bounded not_found cap (SUP-16283)", async () => {
     const { companyId, issueId } = await createIssue();
     const fetch = notFoundOnVisibleRepoFetch();
-    const svc = externalObjectService(db, { github: { fetch, tokenProvider: null } });
+    const svc = externalObjectService(db, { github: { fetch, tokenProvider: () => null } });
     await svc.syncIssue(issueId);
     const object = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
@@ -1371,7 +1403,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     let clock = Date.now();
     for (let i = 0; i < 12; i++) {
       clock += 400_000;
-      const results = await svc.refreshDueObjects(companyId, 50, new Date(clock));
+      const results = await refreshDueAt(svc, new Date(clock));
       if (results.length === 0) break;
     }
 
@@ -1382,7 +1414,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     expect(row.isTerminal).toBe(true);
     // Past its budget, the sweep leaves the row alone.
     clock += 400_000;
-    expect(await svc.refreshDueObjects(companyId, 50, new Date(clock))).toEqual([]);
+    expect(await refreshDueAt(svc, new Date(clock))).toEqual([]);
   });
 
   it("clears the not_found poison so the delivery-identity gate recovers once the row hydrates (SUP-16283)", async () => {
@@ -1412,7 +1444,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await db.update(issues).set({ executionWorkspaceId: ewRow!.id }).where(eq(issues.id, issueId));
 
     const fetch = notFoundOnVisibleRepoFetch();
-    const svc = externalObjectService(db, { github: { fetch, tokenProvider: null } });
+    const svc = externalObjectService(db, { github: { fetch, tokenProvider: () => null } });
     await svc.syncIssue(issueId);
     const object = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
@@ -1439,8 +1471,8 @@ describeEmbeddedPostgres("externalObjectService", () => {
 
     // A later sweep re-resolves and hydrates the row (head.ref carries the branch).
     fetch.mockImplementation(async () => openPullRequestResponse());
-    const refreshed = await svc.refreshDueObjects(companyId, 50, new Date(Date.now() + 400_000));
-    expect(refreshed[0]!.refreshed).toBe(true);
+    const refreshed = await refreshDueAt(svc, new Date(Date.now() + 400_000));
+    expect(refreshed[0]!.statusKey).toBe("open");
 
     // The same sequence now resolves to the delivery branch: the gate can arm.
     const hydratedLinked = await resolveLinkedPullRequests(db, companyId, issueId);
@@ -1484,7 +1516,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     let clock = Date.now();
     for (let i = 0; i < 12; i++) {
       clock += 400_000;
-      if ((await svc.refreshDueObjects(companyId, 50, new Date(clock))).length === 0) break;
+      if ((await refreshDueAt(svc, new Date(clock))).length === 0) break;
     }
     const capped = await db.select().from(externalObjects).then((rows) => rows[0]!);
     expect(capped.statusKey).toBe("not_found");
@@ -1493,12 +1525,12 @@ describeEmbeddedPostgres("externalObjectService", () => {
 
     // Inside the recovery interval the sweep leaves the capped row alone.
     clock += 60 * 60 * 1000;
-    expect(await svc.refreshDueObjects(companyId, 50, new Date(clock))).toEqual([]);
+    expect(await refreshDueAt(svc, new Date(clock))).toEqual([]);
 
     // Past the interval the row is selected again: still 404, so it re-probes
     // exactly once and re-arms the slow cadence (no probe storm).
     clock += 6 * 60 * 60 * 1000;
-    const probed = await svc.refreshDueObjects(companyId, 50, new Date(clock));
+    const probed = await refreshDueAt(svc, new Date(clock));
     expect(probed).toHaveLength(1);
     expect(fetch.mock.calls.filter(([url]) => !url.endsWith("/repos/acme/app"))).toHaveLength(6);
     const stillCapped = await db.select().from(externalObjects).then((rows) => rows[0]!);
@@ -1512,11 +1544,10 @@ describeEmbeddedPostgres("externalObjectService", () => {
     // delivery identity merge-arming consumes.
     fetch.mockImplementation(async () => openPullRequestResponse());
     clock = stillCapped.nextRefreshAt!.getTime() + 1_000;
-    const refreshed = await svc.refreshDueObjects(companyId, 50, new Date(clock));
+    const refreshed = await refreshDueAt(svc, new Date(clock));
     expect(refreshed).toHaveLength(1);
-    expect(refreshed[0]!.refreshed).toBe(true);
-    expect(refreshed[0]!.object.isTerminal).toBe(false);
-    expect(refreshed[0]!.object.liveness).toBe("fresh");
+    expect(refreshed[0]!.statusKey).toBe("open");
+    expect(refreshed[0]!.isTerminal).toBe(false);
 
     const hydrated = await db.select().from(externalObjects).then((rows) => rows[0]!);
     expect(hydrated.statusKey).toBe("open");
@@ -1594,7 +1625,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
       },
     ]);
 
-    const refreshed = await svc.refreshDueObjects(companyId, 50, new Date(Date.now() + 1_000));
+    const refreshed = await refreshDueAt(svc, new Date(Date.now() + 1_000));
 
     expect(refreshed).toEqual([]);
     expect(fetch).not.toHaveBeenCalled();
@@ -1612,7 +1643,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await svc.refreshObject(object.id, { companyId, force: true });
 
     fetch.mockImplementation(async () => openPullRequestResponse());
-    await svc.refreshDueObjects(companyId, 50, new Date(Date.now() + 400_000));
+    await refreshDueAt(svc, new Date(Date.now() + 400_000));
     const hydrated = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
     // Canonical flat shape the provider restores on recovery.
@@ -1642,49 +1673,6 @@ describeEmbeddedPostgres("externalObjectService", () => {
       })
       .where(eq(externalObjects.id, object.id));
     expect((await resolveLinkedPullRequests(db, companyId, issueId))[0]!.headRefName).toBe("SUP-16041-delivery");
-  });
-
-  it("refreshes due objects in nextRefreshAt order so the backlog is not starved", async () => {
-    const { companyId, issueId } = await createIssue();
-    const resolve = vi.fn(async () => ({
-      ok: true as const,
-      snapshot: {
-        statusCategory: "open" as const,
-        statusTone: "info" as const,
-        statusKey: "open",
-        statusLabel: "Open",
-        ttlSeconds: 300,
-      },
-    }));
-    const resolver: ExternalObjectResolver = {
-      providerKey: "url",
-      objectType: "link",
-      resolve,
-    };
-    const svc = externalObjectService(db, { resolvers: [resolver], github: false });
-    await svc.syncIssue(issueId);
-
-    const rows = await db.select().from(externalObjects);
-    const [first] = rows;
-    const second = { ...first, id: randomUUID(), externalId: "acme/app#pull/43", sanitizedCanonicalUrl: "https://github.com/acme/app/pull/43", canonicalIdentityHash: "hash43" };
-    const third = { ...first, id: randomUUID(), externalId: "acme/app#pull/44", sanitizedCanonicalUrl: "https://github.com/acme/app/pull/44", canonicalIdentityHash: "hash44" };
-    await db.insert(externalObjects).values([
-      { ...second, nextRefreshAt: new Date(0) },
-      { ...third, nextRefreshAt: new Date(1) },
-    ]);
-    await db
-      .update(externalObjects)
-      .set({ nextRefreshAt: new Date(2) })
-      .where(eq(externalObjects.id, first.id));
-
-    const refreshed = await svc.refreshDueObjects(companyId, 2, new Date(Date.now() + 1_000));
-
-    const refreshedIds = refreshed.map((r) => r.object.id);
-    expect(refreshedIds).toHaveLength(2);
-    expect(refreshedIds).toEqual(
-      expect.arrayContaining([second.id, third.id]),
-    );
-    expect(refreshedIds).not.toContain(first.id);
   });
 
   it("keeps terminal objects fresh-for-display after their refresh window passes", async () => {
@@ -1726,7 +1714,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
   });
 
   it("re-checks previously frozen GitHub not-found objects so they can self-heal", async () => {
-    const { companyId } = await createIssue();
+    const { companyId, issueId } = await createIssue();
     const canonical = canonicalizeExternalObjectUrl("https://github.com/acme/app/pull/42");
     if (!canonical) throw new Error("expected canonical url");
     const inserted = await db.insert(externalObjects).values({
@@ -1767,9 +1755,10 @@ describeEmbeddedPostgres("externalObjectService", () => {
     const svc = externalObjectService(db, { resolvers: [resolver], github: false });
     expect(object.isTerminal).toBe(true);
 
-    const refreshed = await svc.refreshDueObjects(companyId);
-    expect(refreshed).toHaveLength(1);
-    expect(refreshed[0]?.refreshed).toBe(true);
+    const [linked] = await db.select().from(externalObjects).where(eq(externalObjects.companyId, companyId));
+    await db.insert(externalObjectMentions).values({ companyId, sourceIssueId: issueId,
+      sourceKind: "description", objectId: linked!.id });
+    await runRefreshWork(svc);
 
     const updated = await db.select().from(externalObjects).then((rows) => rows[0]!);
     expect(updated.statusLabel).toBe("Open");
@@ -1778,7 +1767,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
   });
 
   it("does not re-check probe-verified GitHub not-found objects past the fork retry budget (deleted references are terminal)", async () => {
-    const { companyId } = await createIssue();
+    const { companyId, issueId } = await createIssue();
     const canonical = canonicalizeExternalObjectUrl("https://github.com/acme/app/issues/42");
     if (!canonical) throw new Error("expected canonical url");
     await db.insert(externalObjects).values({
@@ -1815,14 +1804,16 @@ describeEmbeddedPostgres("externalObjectService", () => {
     };
     const svc = externalObjectService(db, { resolvers: [resolver], github: false });
 
-    const refreshed = await svc.refreshDueObjects(companyId);
+    const [linked] = await db.select().from(externalObjects).where(eq(externalObjects.companyId, companyId));
+    await db.insert(externalObjectMentions).values({ companyId, sourceIssueId: issueId,
+      sourceKind: "description", objectId: linked!.id });
+    await runRefreshWork(svc);
 
-    expect(refreshed).toEqual([]);
     expect(resolver.resolve).not.toHaveBeenCalled();
   });
 
   it("does not re-check terminal objects that are not GitHub not-found verdicts", async () => {
-    const { companyId } = await createIssue();
+    const { companyId, issueId } = await createIssue();
     const canonical = canonicalizeExternalObjectUrl("https://github.com/acme/app/pull/42");
     if (!canonical) throw new Error("expected canonical url");
     await db.insert(externalObjects).values({
@@ -1858,9 +1849,11 @@ describeEmbeddedPostgres("externalObjectService", () => {
     };
     const svc = externalObjectService(db, { resolvers: [resolver], github: false });
 
-    const refreshed = await svc.refreshDueObjects(companyId);
+    const [linked] = await db.select().from(externalObjects).where(eq(externalObjects.companyId, companyId));
+    await db.insert(externalObjectMentions).values({ companyId, sourceIssueId: issueId,
+      sourceKind: "description", objectId: linked!.id });
+    await runRefreshWork(svc);
 
-    expect(refreshed).toEqual([]);
     expect(resolver.resolve).not.toHaveBeenCalled();
   });
 
@@ -1982,7 +1975,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     });
   });
 
-  it("refreshDueObjectsForActiveCompanies refreshes due objects across companies", async () => {
+  it("refreshes due objects across companies in one pass", async () => {
     const first = await createIssue();
     const second = await createIssue();
     const resolve = vi.fn(async () => ({
@@ -2004,21 +1997,22 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await svc.syncIssue(first.issueId);
     await svc.syncIssue(second.issueId);
 
-    const result = await svc.refreshDueObjectsForActiveCompanies(50, new Date(Date.now() + 1_000));
-    expect(result).toEqual({ companies: 2, checked: 2, refreshed: 2 });
+    const result = await refreshDueAt(svc, new Date(Date.now() + 1_000));
+    expect(result).toHaveLength(2);
+    expect(new Set(result.map((row) => row.companyId))).toEqual(new Set([first.companyId, second.companyId]));
     expect(resolve).toHaveBeenCalledTimes(2);
   });
 
-  it("refreshDueObjectsForActiveCompanies returns zero when external objects are disabled", async () => {
+  it("refreshes nothing when external objects are disabled", async () => {
     const { issueId } = await createIssue();
     const svc = externalObjectService(db, { enabled: false });
     await svc.syncIssue(issueId);
 
-    const result = await svc.refreshDueObjectsForActiveCompanies(50);
-    expect(result).toEqual({ companies: 0, checked: 0, refreshed: 0 });
+    const result = await refreshDueAt(svc, new Date(Date.now() + 1_000));
+    expect(result).toEqual([]);
   });
 
-  it("refreshDueObjects survives a throwing object and continues the rest of the company", async () => {
+  it("survives a throwing resolver without aborting the refresh pass", async () => {
     const { companyId, issueId } = await createIssue();
     const resolve = vi.fn(async () => ({
       ok: true as const,
@@ -2042,12 +2036,12 @@ describeEmbeddedPostgres("externalObjectService", () => {
       throw new Error("resolver exploded");
     });
 
-    const results = await svc.refreshDueObjects(companyId, 50);
-    expect(results).toHaveLength(0);
+    const results = await refreshDueAt(svc, new Date(Date.now() + 1_000), true);
+    expect(results.every((row) => row.statusKey !== "open")).toBe(true);
     expect(resolve).toHaveBeenCalledTimes(1);
   });
 
-  it("refreshDueObjectsForActiveCompanies isolates per-company: a throwing company does not abort the tick", async () => {
+  it("isolates per-company: a throwing company does not abort the refresh pass", async () => {
     const first = await createIssue();
     const second = await createIssue();
     const resolve = vi.fn(async () => ({
@@ -2069,35 +2063,34 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await svc.syncIssue(first.issueId);
     await svc.syncIssue(second.issueId);
 
-    const result = await svc.refreshDueObjectsForActiveCompanies(50, new Date(Date.now() + 1_000));
-    expect(result).toEqual({ companies: 2, checked: 2, refreshed: 2 });
+    const result = await refreshDueAt(svc, new Date(Date.now() + 1_000));
+    expect(result).toHaveLength(2);
     expect(resolve).toHaveBeenCalledTimes(2);
 
     await db.update(externalObjects).set({ nextRefreshAt: new Date() });
 
-    resolve.mockReset();
+    resolve.mockClear();
     resolve.mockImplementationOnce(async () => {
       throw new Error("company A threw");
     });
 
-    const result2 = await svc.refreshDueObjectsForActiveCompanies(50, new Date(Date.now() + 1_000));
-    expect(result2.companies).toBe(2);
-    expect(result2.checked).toBe(1);
-    expect(result2.refreshed).toBe(1);
+    const now2 = new Date(Date.now() + 1_000);
+    await refreshDueAt(svc, now2, true);
+    expect(resolve).toHaveBeenCalledTimes(2);
+    const rows2 = await db.select().from(externalObjects);
+    expect(rows2.filter((row) => row.lastResolvedAt?.getTime() === now2.getTime())).toHaveLength(1);
   });
 
-  it("counts checked as examined objects and refreshed as objects actually refreshed", async () => {
+  it("does not schedule objects without a resolver", async () => {
     const first = await createIssue();
     const second = await createIssue();
     const svc = externalObjectService(db, { github: false });
     await svc.syncIssue(first.issueId);
     await svc.syncIssue(second.issueId);
 
-    const result = await svc.refreshDueObjectsForActiveCompanies(50, new Date(Date.now() + 1_000));
+    const result = await refreshDueAt(svc, new Date(Date.now() + 1_000));
 
-    expect(result.companies).toBe(2);
-    expect(result.checked).toBe(2);
-    expect(result.refreshed).toBe(0);
+    expect(result).toEqual([]);
   });
 
   it("surfaces a no_resolver warning and backs off far into the future", async () => {
@@ -2135,7 +2128,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
 
     await svc.refreshObject(object.id, { companyId, force: true });
 
-    const refreshed = await svc.refreshDueObjects(companyId, 50, new Date(Date.now() + 1_000));
+    const refreshed = await refreshDueAt(svc, new Date(Date.now() + 1_000));
     expect(refreshed).toEqual([]);
   });
 

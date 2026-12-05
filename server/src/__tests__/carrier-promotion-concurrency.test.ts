@@ -109,14 +109,9 @@ describeEmbeddedPostgres("carrier promotion concurrency", () => {
 
   it("allows two simultaneous sweeps only one ready mutation and one persisted PR ledger row", async () => {
     const { companyId, parentId } = await seedCarrier();
-    // The test runtime supports withResolvers; this workspace's TS lib target
-    // has not yet included its ES2024 declaration.
-    const deferred = Promise as PromiseConstructor & {
-      withResolvers(): { promise: Promise<void>; resolve(): void };
-    };
-    const firstMutationStarted = deferred.withResolvers();
-    const releaseFirstMutation = deferred.withResolvers();
-    const secondCredentialRequest = deferred.withResolvers();
+    const firstMutationStarted = Promise.withResolvers<void>();
+    const releaseFirstMutation = Promise.withResolvers<void>();
+    const secondCredentialRequest = Promise.withResolvers<void>();
     let credentialRequests = 0;
     mockResolveCandidates.mockImplementation(async () => {
       if (++credentialRequests === 2) secondCredentialRequest.resolve();

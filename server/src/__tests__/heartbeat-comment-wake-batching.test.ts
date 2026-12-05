@@ -1928,6 +1928,9 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
             error: expect.stringMatching(
               /^reviewed_chat_execution_binding_not_authorized( \(issue: .+\))?$/,
             ),
+            resultJson: expect.objectContaining({
+              reviewedChatBinding: { denialReason: "question_response_missing" },
+            }),
             contextSnapshot: expect.objectContaining({
               interactionId: answered.id,
               sourceRunId,

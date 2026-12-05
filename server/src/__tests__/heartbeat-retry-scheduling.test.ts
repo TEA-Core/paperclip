@@ -1017,6 +1017,69 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
+  it.each(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed", "remote_workspace_restore_failed"].flatMap(errorCode =>
+    (["resume", "paused", "Stop", "dependency"] as const).map(action => [errorCode, action] as const)))("bounds %s bootstrap retries across restart and honors %s", async (errorCode, action) => {
+    const { companyId, agentId, issueId, runId, now } = await seedMaxTurnFixture();
+    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } })
+      .where(eq(agents.id, agentId));
+    const resultJson = { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } };
+    await db.update(heartbeatRuns).set({ errorCode, resultJson }).where(eq(heartbeatRuns.id, runId));
+    let predecessor = runId;
+    const retryChainRunIds = [runId];
+    for (const attempt of [1, 2]) {
+      const restarted = heartbeatService(db);
+      const outcomes = await Promise.all([
+        restarted.scheduleBoundedRetry(predecessor, { now, random: () => 0 }),
+        heartbeat.scheduleBoundedRetry(predecessor, { now, random: () => 0 }),
+      ]);
+      expect(outcomes.every(outcome => outcome.outcome === "scheduled")).toBe(true);
+      const children = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, predecessor));
+      expect(children).toHaveLength(1);
+      const child = children[0]!;
+      expect(child).toMatchObject({ status: "scheduled_retry", scheduledRetryAttempt: attempt, scheduledRetryReason: "transient_failure" });
+      // Fork contract (claim on promotion): only explicit-continuation and assignee
+      // subscription-wait retries inherit the task claim; a bootstrap retry releases
+      // the predecessor's execution lock and claims it when promoted for dispatch.
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.executionRunId).toBeNull();
+      if (action !== "resume") {
+        if (action === "paused") await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+        // The board Stop route's cancellation (routes/agents.ts): operator-attributed and
+        // without immediate recovery. A bare control-plane cancel of the unclaimed retry
+        // lets the fork's release queue an issue_continuation_needed run instead.
+        if (action === "Stop") await restarted.cancelRun(child.id, "Cancelled by a board operator", {
+          suppressImmediateRecovery: true, resultJson: { cancelledByActorType: "user", cancelledByUserId: "responsible-user" },
+        });
+        if (action === "dependency") {
+          const [blocker] = await db.insert(issues).values({ companyId, title: "Required dependency", status: "todo" }).returning();
+          await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
+        }
+        const promotion = await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: child.id,
+          now: new Date(now.getTime() + 120_000) });
+        expect(promotion.outcome).not.toBe("promoted");
+        expect((await restarted.getRun(child.id))?.status).toBe("cancelled");
+        return;
+      }
+      predecessor = child.id;
+      retryChainRunIds.push(predecessor);
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode, resultJson, finishedAt: now })
+        .where(eq(heartbeatRuns.id, predecessor));
+    }
+    expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now })).toMatchObject({ outcome: "retry_exhausted" });
+    // The fork's stranded sweep dispatches one owner wake (below); keep it off a native
+    // Runner session, which this unit fixture does not provision, and off a real
+    // provider: a claude_local wake launches the real Claude agent, and the teardown
+    // drain then waits on it past the hook timeout.
+    await db.update(agents).set({ adapterType: CLAIM_RETRY_TEST_ADAPTER, adapterConfig: {} }).where(eq(agents.id, agentId));
+    await heartbeatService(db).reconcileStrandedAssignedIssues();
+    // Fork divergence (source-scoped owner wake kept, slice 2c; see the next test): the
+    // stranded sweep adds exactly one status_only owner wake beside the 3-run chain.
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect(runs).toHaveLength(4);
+    const ownerWakeRuns = runs.filter(run => !retryChainRunIds.includes(run.id));
+    expect(ownerWakeRuns).toEqual([expect.objectContaining({ retryOfRunId: null,
+      contextSnapshot: expect.objectContaining({ wakeReason: "source_scoped_recovery_action", strandedRunId: predecessor }) })]);
+  });
+
   // Fork divergence (source-scoped owner wake kept, slice 2c): upstream #13237 (b1efd65ed) expects
   // exactly three runs because upstream #11961 (f572e0867) deleted
   // enqueueSourceScopedStrandedRecoveryWake. On upstream, the stranded sweep escalates the exhausted
@@ -1055,6 +1118,9 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     }
     expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now }))
       .toMatchObject({ outcome: "retry_exhausted" });
+    // The sweep dispatches the owner wake; keep it off a real provider (a claude_local
+    // wake launches the real Claude agent and the teardown drain waits on it).
+    await db.update(agents).set({ adapterType: CLAIM_RETRY_TEST_ADAPTER, adapterConfig: {} }).where(eq(agents.id, agentId));
     await heartbeatService(db).reconcileStrandedAssignedIssues();
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     expect(runs).toHaveLength(4);

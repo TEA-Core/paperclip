@@ -1,3 +1,4 @@
+import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isTransactionHandle } from "./db-handle.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
@@ -77,6 +78,7 @@ export interface LogActivityInput {
   issueId?: string | null;
   details?: Record<string, unknown> | null;
   responsibleUserIdOverride?: string | null;
+  authorization?: { action: string; operation: string; reason: string };
 }
 
 
@@ -189,7 +191,7 @@ export function publishActivity(publication: ActivityPublication) {
 }
 
 export async function persistActivity(db: Db, input: LogActivityInput) {
-  const redactedDetails = await redactActivityDetails(db, input.details ?? null);
+  const redactedDetails = await redactActivityDetails(db, input.authorization ? { ...input.details, permissionDecision: input.authorization, ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}) } : input.details ?? null);
   const run = await lookupActivityRun(db, input);
   // An issue.updated run id is ownership proof, so only an authenticated run
   // claim is stamped there: an agent JWT is minted for one run, and
@@ -241,9 +243,15 @@ export async function persistActivity(db: Db, input: LogActivityInput) {
   // alone while a caller that swallows the error still commits its mutation.
   const [activity] = input.entityType === "issue"
     ? isTransactionHandle(db)
-      ? await notifyDeliveryWork(db, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`).then(() => insert(db))
+      ? await notifyDeliveryWork(db, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`).then(async () => {
+        if (input.runId && input.action === "issue.updated" && ["done", "cancelled"].includes(String(input.details?.status)))
+          await notifyActiveRunSilence(db, { companyId: input.companyId, runId: input.runId });
+        return insert(db);
+      })
       : await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
+        if (input.runId && input.action === "issue.updated" && ["done", "cancelled"].includes(String(input.details?.status)))
+          await notifyActiveRunSilence(tx, { companyId: input.companyId, runId: input.runId });
         return insert(tx as unknown as Db);
       })
     : await insert(db);

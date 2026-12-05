@@ -78,13 +78,14 @@ describe("canonical instruction revisions", () => {
     await fs.mkdir(path.join(externalRoot, "doctrine"));
     await fs.writeFile(path.join(externalRoot, "doctrine", "mission.md"), "# Mission\n");
     await fs.rm(root, { recursive: true });
+    // The projection reads the persisted agent, not a caller-supplied config: persist the external bundle first.
+    await db.update(agents).set({
+      adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: externalRoot, instructionsEntryFile: "AGENTS.md" },
+    }).where(eq(agents.id, agentId));
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     const previousUmask = process.umask(0o002);
     try {
-      const result = await withAgentsGid(agentsGid!, () => agentInstructionsService(db).updateBundle({
-        ...agent,
-        adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: externalRoot, instructionsEntryFile: "AGENTS.md" },
-      }, { mode: "managed" }));
+      const result = await withAgentsGid(agentsGid!, () => agentInstructionsService(db).updateBundle(agent, { mode: "managed" }));
       expect(result.bundle.rootPath).toBe(root);
       expect((await fs.stat(root)).mode & 0o7777).toBe(0o750);
       expect((await fs.stat(root)).gid).toBe(agentsGid);
@@ -100,12 +101,11 @@ describe("canonical instruction revisions", () => {
   });
   it.skipIf(agentsGid === undefined)("migrates the legacy prompt entry and creates its root without group write under umask 002", async () => {
     await fs.rm(root, { recursive: true });
+    await db.update(agents).set({ adapterConfig: { promptTemplate: "# Legacy prompt" } }).where(eq(agents.id, agentId));
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     const previousUmask = process.umask(0o002);
     try {
-      const result = await withAgentsGid(agentsGid!, () => agentInstructionsService(db).ensureManagedBundle({
-        ...agent, adapterConfig: { promptTemplate: "# Legacy prompt" },
-      }));
+      const result = await withAgentsGid(agentsGid!, () => agentInstructionsService(db).ensureManagedBundle(agent));
       expect(result.state.rootPath).toBe(root);
       expect((await fs.stat(root)).mode & 0o7777).toBe(0o750);
       expect((await fs.stat(root)).gid).toBe(agentsGid);
@@ -149,6 +149,20 @@ describe("canonical instruction revisions", () => {
     } finally {
       process.umask(previousUmask);
     }
+  });
+  it("reads peer instructions with read-only agent and responsible-user grants but denies saves", async () => {
+    await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
+    await db.insert(principalPermissionGrants).values([
+      { companyId, principalType: "user", principalId: userId, permissionKey: "agents:read", scope: { agentIds: [agentId] } },
+      { companyId, principalType: "agent", principalId: actorId, permissionKey: "agents:read", scope: { agentIds: [agentId] } },
+    ]);
+    const first = await base();
+    expect(first.content).toBe(initial);
+    await expect(service.history({ ...target(), entryFile }, actor)).resolves.toMatchObject({ revisions: [] });
+    await expect(save("read access cannot write", first.revision.id)).rejects.toMatchObject({ status: 403 });
+    await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.principalId, userId));
+    await expect(base()).rejects.toMatchObject({ status: 403 });
+    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe(initial);
   });
   it.each(["current", "history", "revision", "diff", "candidates"])("denies peer %s reads without a configuration grant or responsible-user target access", async (operation) => {
     const first = await base();

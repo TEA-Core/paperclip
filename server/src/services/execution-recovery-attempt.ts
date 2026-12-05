@@ -1,3 +1,5 @@
+import { RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
+
 type RetryRun = {
   scheduledRetryAttempt?: number | null;
   scheduledRetryReason?: string | null;
@@ -20,7 +22,13 @@ export interface ExecutionRetryAccounting {
 // failed attempts, so it never spends (or overwrites) the failure budget.
 const WORKSPACE_WAIT_REASONS = ["workspace_busy", "execution_workspace_occupied"];
 // Upstream #14967: a task-pinned AI pool wait is the same kind of resource wait.
-const RESOURCE_WAIT_REASONS = [...WORKSPACE_WAIT_REASONS, "ai_connection_busy", "ai_connection_pool_wait"];
+// Upstream #19326: a stale remote Runner revision wait is a resource wait too.
+const RESOURCE_WAIT_REASONS = [
+  ...WORKSPACE_WAIT_REASONS,
+  "ai_connection_busy",
+  "ai_connection_pool_wait",
+  RUNNER_REVISION_WAIT_RETRY_REASON,
+];
 
 function count(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;

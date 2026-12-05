@@ -27,6 +27,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { truncateWithLockRetry } from "./helpers/truncate-with-lock-retry.js";
+import { companySkillService } from "../services/company-skills.ts";
 import { heartbeatService } from "../services/heartbeat.ts";
 
 // TEA-Core fork (fold 2c, decisions D5/D7): a push-capable run (an issue that mentions the
@@ -187,6 +188,10 @@ describeEmbeddedPostgres("heartbeat push capability host gate (D5/D7)", () => {
       // markdown-only row resolves through its single SKILL.md inventory entry.
       fileInventory: [{ path: "SKILL.md", kind: "skill" }],
     });
+    // Upstream requires a committed version before a non-local skill can execute
+    // ("This installation has no committed version"); snapshot the fixture row.
+    await companySkillService(db).createVersion(companyId, skillId, { label: "fixture" }, null,
+      { fileInventory: [{ path: "SKILL.md", kind: "skill", content: "# GitHub PR workflow\n" }] });
     await db.insert(issues).values({
       id: issueId,
       companyId,

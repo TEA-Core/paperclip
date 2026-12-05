@@ -903,11 +903,13 @@ const postgresSupport = await getEmbeddedPostgresTestSupport();
     await db.update(issues).set({ status: "todo", assigneeAgentId: null }).where(eq(issues.id, issueId));
     const transaction = db.transaction.bind(db);
     // Budget admission checks earlier in the sweep run in their own accounting
-    // transactions. Race only the orphan reassignment, which is the sweep's one
-    // non-accounting transaction and runs after the blocker was selected.
+    // transactions or read snapshots (the merged sweep reads the invocation
+    // block through withAccountingReadSnapshot). Race only the orphan
+    // reassignment, which is the sweep's one non-accounting transaction and runs
+    // after the blocker was selected.
     let reassignmentTransactions = 0;
     const spy = vi.spyOn(db, "transaction").mockImplementation(async (callback, config) => {
-      if (!new Error().stack?.includes("withAccountingTransaction")) {
+      if (!/withAccounting(?:Transaction|ReadSnapshot)\b/.test(new Error().stack ?? "")) {
         reassignmentTransactions += 1;
         await competingDb.update(issues).set({ assigneeAgentId: participantId, executionState: stage })
           .where(eq(issues.id, issueId));

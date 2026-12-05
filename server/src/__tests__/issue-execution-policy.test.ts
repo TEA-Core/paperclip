@@ -225,6 +225,7 @@ describe("assertPatchableExecutionPolicyWrite (SUP-13634)", () => {
         raw: { stages: [] },
         currentPolicy: twoStagePolicy(),
         stagesExplicitlyEmpty: true,
+        stagesKeyAbsent: false,
       }),
     ).toThrowError(HttpError);
     try {
@@ -232,6 +233,7 @@ describe("assertPatchableExecutionPolicyWrite (SUP-13634)", () => {
         raw: { stages: [] },
         currentPolicy: twoStagePolicy(),
         stagesExplicitlyEmpty: true,
+        stagesKeyAbsent: false,
       });
       throw new Error("expected assert to throw");
     } catch (error) {
@@ -247,6 +249,7 @@ describe("assertPatchableExecutionPolicyWrite (SUP-13634)", () => {
         raw: { stages: [] },
         currentPolicy: null,
         stagesExplicitlyEmpty: true,
+        stagesKeyAbsent: false,
       }),
     ).toThrowError("executionPolicy.stages must not be empty");
   });
@@ -257,6 +260,7 @@ describe("assertPatchableExecutionPolicyWrite (SUP-13634)", () => {
         raw: { stages: [], monitor },
         currentPolicy: twoStagePolicy(),
         stagesExplicitlyEmpty: true,
+        stagesKeyAbsent: false,
       }),
     ).toThrowError("executionPolicy.stages must not be empty");
   });
@@ -271,6 +275,7 @@ describe("assertPatchableExecutionPolicyWrite (SUP-13634)", () => {
         raw,
         currentPolicy: twoStagePolicy(),
         stagesExplicitlyEmpty: true,
+        stagesKeyAbsent: false,
       }),
     ).toThrowError("executionPolicy.stages must not be empty");
   });
@@ -291,6 +296,7 @@ describe("assertPatchableExecutionPolicyWrite (SUP-13634)", () => {
         raw: { mode: "normal", commentRequired: true, stages: [], monitor },
         currentPolicy: monitorOnlyPolicy(),
         stagesExplicitlyEmpty: true,
+        stagesKeyAbsent: false,
       }),
     ).not.toThrow();
   });
@@ -305,6 +311,7 @@ describe("assertPatchableExecutionPolicyWrite (SUP-13634)", () => {
         },
         currentPolicy: stored,
         stagesExplicitlyEmpty: true,
+        stagesKeyAbsent: false,
       }),
     ).not.toThrow();
   });
@@ -365,6 +372,7 @@ describe("assertPatchableExecutionPolicyWrite (SUP-13634)", () => {
         raw: { mode: "normal", commentRequired: true, stages: [], monitor },
         currentPolicy: reviewOnlyPolicy(),
         stagesExplicitlyEmpty: true,
+        stagesKeyAbsent: false,
       }),
     ).toThrowError("executionPolicy.stages must not be empty");
   });

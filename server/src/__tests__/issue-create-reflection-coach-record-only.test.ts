@@ -8,6 +8,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  heartbeatRuns,
   issues,
 } from "@paperclipai/db";
 import {
@@ -75,6 +76,10 @@ describeEmbeddedPostgres("reflection-coach create — record_only at creation (S
     wakeup: async () => null,
   } as any;
 
+  // Agent creates must come from a persisted run of that agent (upstream
+  // onboarding-first-task admission), so each seeded agent owns one run.
+  const runIdByAgent = new Map<string, string>();
+
   function createApp(companyId: string, actor: "board" | { agentId: string }) {
     const app = express();
     app.use(express.json());
@@ -94,7 +99,7 @@ describeEmbeddedPostgres("reflection-coach create — record_only at creation (S
               agentId: actor.agentId,
               companyId,
               source: "agent_key",
-              runId: "88888888-8888-4888-8888-888888888888",
+              runId: runIdByAgent.get(actor.agentId),
             };
       next();
     });
@@ -148,6 +153,11 @@ describeEmbeddedPostgres("reflection-coach create — record_only at creation (S
       runtimeConfig: {},
       permissions: {},
     });
+    for (const agentId of [coachAgentId, coderAgentId]) {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running" });
+      runIdByAgent.set(agentId, runId);
+    }
     return { companyId, coachAgentId, coderAgentId };
   }
 
