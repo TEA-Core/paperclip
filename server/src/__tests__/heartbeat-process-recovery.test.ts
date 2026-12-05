@@ -2070,20 +2070,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
 
     expect(run).toMatchObject({ status: "failed", error: "Adapter failed" });
     expect(runtime?.lastError).toBe("Adapter failed");
-    // Fork divergence (D9 deferred, slice 2c): upstream's wake-queue release turns this failed
-    // conversation run into a `conversation_retry_requested` effect, i.e. a counted bounded retry
-    // (scheduledRetryAttempt 1). This fold keeps the fork's in-file releaseIssueExecutionAndPromote
-    // as the live release (operator decision 2026-09-15), which queues an uncounted immediate
-    // issue_continuation_needed recovery run instead. The conversation is still not blocked.
-    // Inverted rather than deleted so the divergence stays guarded; restore upstream's assertions in the change that makes the wake-queue module release live.
-    expect(recoveryRun).toMatchObject({
-      retryOfRunId: runId,
-      scheduledRetryAttempt: 0,
-      contextSnapshot: expect.objectContaining({
-        wakeReason: "issue_continuation_needed",
-        retryReason: "issue_continuation_needed",
-      }),
-    });
+    // Upstream's conversation-retry rule, now applied by the fork's in-file release too: the failed
+    // conversation run gets a counted bounded retry, not an uncounted immediate recovery run.
+    expect(recoveryRun).toMatchObject({ retryOfRunId: runId, scheduledRetryAttempt: 1 });
     expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
     const missingCommentWakeups = await db
       .select({ id: agentWakeupRequests.id })
@@ -2703,13 +2692,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       ).toBe(false);
       const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
       expect(retries).toHaveLength(1);
-      // One retry instead of escalating `setup_failed`. Fork divergence (D9 deferred, slice 2c; see "persists the
-      // normalized failure without permanently blocking the conversation"): the fork's in-file release queues an
-      // uncounted immediate issue_continuation_needed run where upstream schedules a counted bounded retry.
-      expect(retries[0]).toMatchObject({
-        scheduledRetryAttempt: 0,
-        contextSnapshot: expect.objectContaining({ wakeReason: "issue_continuation_needed", retryReason: "issue_continuation_needed" }),
-      });
+      // One bounded transient retry, instead of escalating `setup_failed`.
+      expect(retries[0]).toMatchObject({ scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 1 });
       expect(
         await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId))
           .then((rows) => rows[0]?.status),
@@ -10201,11 +10185,12 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         },
       });
       await heartbeat.drainActiveRunExecutions();
-      // Fork recovery (D9 deferred, slice 2c) answers the second queue's setup failure with an immediate
-      // issue_continuation_needed run and/or a source_scoped_recovery_action owner wake, where upstream holds it
-      // for the board; those are recovery runs, not one of the interrupted queues' turns.
+      // The second queue's turn fails setup here (its author has no company membership). Fork recovery answers
+      // that failure with a retry of the failed turn (a bounded conversation retry carrying `retryOfRunId`) and/or
+      // a source_scoped_recovery_action owner wake, where upstream holds it for the board; those are recovery
+      // runs, not one of the interrupted queues' turns.
       const ownTurns = async () => (await selectRecoveryRunsByAgent(agentId))
-        .filter((run) => !["source_scoped_recovery_action", "issue_continuation_needed"].includes(String(run.contextSnapshot?.wakeReason)));
+        .filter((run) => !run.retryOfRunId && run.contextSnapshot?.wakeReason !== "source_scoped_recovery_action");
       const runs = await ownTurns();
       const successors = runs.filter((run) => run.id !== runId)
         .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime());

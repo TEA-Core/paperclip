@@ -1202,6 +1202,22 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // once the pool is full of lock holders and their waiters, never gets one.
       const txDb = tx as unknown as Db;
       const txTreeControlSvc = issueTreeControlService(txDb);
+      // Upstream (wake-queue use-cases `conversation_retry_requested`, snapshot predicate in
+      // wake-queue/adapters/postgres.ts toRunSnapshot): a legacy conversation run that failed,
+      // timed out or was interrupted gets no uncounted immediate successor inside the issue
+      // lock. The successor is the bounded retry scheduled after commit, with the same retry
+      // counter restart and process-loss recovery use; it carries the conversation policy, so
+      // the claim gate defers it while the old executor still holds its lease instead of
+      // cancelling it. Read the persisted row: the caller's copy can predate the stop metadata.
+      const requestsConversationRetry = async () => {
+        const [row] = await txDb
+          .select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, resultJson: heartbeatRuns.resultJson })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+        return Boolean(row) && row.runtimeMode === "legacy" &&
+          hasConversationContinuationPolicy(row.resultJson) &&
+          ["failed", "timed_out", "interrupted"].includes(row.status);
+      };
       // Lock the context issue (if any) AND every issue that still references this run.
       //
       // A single run can hold execution locks on multiple issues: the caller's context
@@ -2538,6 +2554,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           };
         }
 
+        if (await requestsConversationRetry()) {
+          return { kind: "conversation_retry_requested" as const, reviewParticipant: true };
+        }
+
         const now = new Date();
         const wakeupRequest = await tx
           .insert(agentWakeupRequests)
@@ -2751,6 +2771,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         };
       }
 
+      if (await requestsConversationRetry()) {
+        return { kind: "conversation_retry_requested" as const, reviewParticipant: false };
+      }
+
       const retryReason =
         issue.status === "todo"
           ? "assignment_recovery"
@@ -2924,6 +2948,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       db.select().from(issues)
         .where(and(eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.id)))
         .limit(1).then((rows) => rows[0] ?? null);
+    if (promotionResult?.kind === "conversation_retry_requested") {
+      // Upstream applyWakeQueuePostCommitEffects: schedule from the persisted source row.
+      const source = await getRun(run.id);
+      const agent = source ? await getAgent(source.agentId) : null;
+      if (source && agent && agent.companyId === source.companyId) {
+        await scheduleBoundedRetryForRun(source, agent, promotionResult.reviewParticipant ? {
+          retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
+          wakeReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON,
+        } : undefined);
+      }
+      return;
+    }
     if (promotionResult?.kind === "blocked") {
       // Fold 2c / D12: a block produced by the first-strike disjunct is a refusal, not a
       // retry exhaustion. Keyed on recoveryCause as well as the code: the review-participant

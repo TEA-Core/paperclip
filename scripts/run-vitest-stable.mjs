@@ -608,7 +608,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
       // Surface the whole lane's predicted balance before the shard's own suites
       // start, so the next manifest/shard drift is visible in the PR page instead
       // of surfacing later as an unexplained `verify` failure (SUP-16681 ask 4).
-      if (groupName === generalServerGroupName) {
+      if (groupName === generalServerGroupName || groupName === generalServerWithoutChatGroupName) {
         logGeneralServerShardBalance(files, shardCount, `${groupName} ${shardIndex + 1}/${shardCount}`);
       }
       if (shardFiles.length === 0) {

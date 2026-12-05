@@ -1302,8 +1302,12 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       return { exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Review", provider: "test", model: "test-model" };
     });
     await heartbeat.resumeQueuedRuns();
-    expect(await waitForCondition(async () => countExecuteCallsForRun(fixture.runId) === 1)).toBe(true);
+    // The admission pass claims the reviewer under the agent start lock and registers its
+    // execution before it returns, so draining awaits the adapter call itself. A fixed 3 s
+    // poll raced slow CI runners, where workspace preparation before adapter.execute is slower.
+    expect((await readRunState(fixture.runId))?.status).not.toBe("queued");
     await heartbeat.drainActiveRunExecutions();
+    expect(countExecuteCallsForRun(fixture.runId)).toBe(1);
     expect((await readRunState(fixture.runId))?.status).toBe("succeeded");
     expect((await readRunState(authorRunId))?.status).toBe("running");
     expect(rejectedStatus).toBe(409);
