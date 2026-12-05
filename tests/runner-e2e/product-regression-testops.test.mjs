@@ -133,7 +133,7 @@ test('the transmission projection excludes raw errors, provider IDs, narratives 
 
 test('secret-shaped and unknown metadata cannot cross the reporting boundary', () => {
   const sentinel = 'sk-proj-syntheticcredentialabcdefghijklmnop'; // paperclip:allow-security secret-literal: synthetic sentinel asserting secret-shaped values are rejected
-  for (const mutation of [{ model: sentinel }, { model: 'gpt-6.1-sol' }, { failureClass: sentinel }, { cleanup: sentinel },
+  for (const mutation of [{ model: sentinel }, { model: 'gpt-5.6-sol' }, { failureClass: sentinel }, { cleanup: sentinel },
     { matcherResults: [{ passed: true, matcher: { kind: sentinel } }] }]) {
     assert.throws(() => projectProductResults(campaign([result(mutation)]), selection([selected]), targetSha),
       error => error.message === 'product_regression_testops_metadata_invalid');
