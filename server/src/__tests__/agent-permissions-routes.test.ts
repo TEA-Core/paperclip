@@ -2429,8 +2429,9 @@ describe("agent permission routes", () => {
     // is not merged into the stored permissions.
     expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, {
       canCreateAgents: false,
-    });
-    expect(mockAccessService.setPrincipalPermission).not.toHaveBeenCalled();
+      canAssignTasks: true,
+    }, { actorAgentId: null });
+    expect(mockAccessService.setPrincipalPermission).toHaveBeenCalledWith(companyId, "agent", agentId, "agents:create", false, null);
     expect(res.body.permissions.canCreateSkills).toBe(false);
   });
 

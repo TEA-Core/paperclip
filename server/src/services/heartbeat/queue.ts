@@ -4788,6 +4788,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
       try {
         for (const queuedRun of admissionOrder) {
+          if (isRunAdmissionClosed()) break;
           if (claimedRuns.length >= startSlots) break;
           // A cap-deferred run keeps its per-agent slot in line, so one agent
           // never registers more cap-waiters than it could start.
@@ -4810,7 +4811,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           let claimed: typeof heartbeatRuns.$inferSelect | null;
           try {
-            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects);
+            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations);
           } catch (err) {
             if (isPermanentClaimRejection(err)) {
               rejectedClaims.push({ run: queuedRun, err });

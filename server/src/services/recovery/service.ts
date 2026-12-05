@@ -3225,6 +3225,7 @@ export function recoveryService(
           });
           return null;
         }
+    if (await isWakeStaticallyRefused(input.issueId, input.agentId)) return null;
         if (deps.scheduleRecoveryRetry) {
           const retry = await deps.scheduleRecoveryRetry(predecessor.id);
           if (retry) return retry;
@@ -3241,7 +3242,6 @@ export function recoveryService(
         return null;
       }
     }
-    if (await isWakeStaticallyRefused(input.issueId, input.agentId)) return null;
     if (
       input.retryOfRunId &&
       input.source === "issue.productive_terminal_continuation_recovery"
@@ -4529,7 +4529,7 @@ export function recoveryService(
       // operator, not overwrite the active action of the prior ref.
       supersedeOnIdentityChange: recoveryCause === "configuration_incomplete",
       kind: strandedRecoveryActionKind(recoveryCause),
-      ownerType: recoveryCause === "provider_quota" && !ownerAgentId ? "system" : ownerAgentId ? "agent" : "board",
+      ownerType: (recoveryCause === "provider_quota" || recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) && !ownerAgentId ? "system" : ownerAgentId ? "agent" : "board",
       ownerAgentId,
       previousOwnerAgentId: input.issue.assigneeAgentId,
       returnOwnerAgentId: routing.returnOwnerAgentId,
@@ -4561,7 +4561,7 @@ export function recoveryService(
       // instead, so the marker belongs only on the board fall-through -- an
       // agent takeover is not a no-takeover park. The condition mirrors the
       // `ownerType` ternary above: stamped exactly when it resolves to "board".
-      evidenceOnCreate: !ownerAgentId && recoveryCause !== "provider_quota"
+      evidenceOnCreate: !ownerAgentId && recoveryCause !== "provider_quota" && recoveryCause !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         ? { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY }
         : {},
       nextAction: recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -4572,6 +4572,8 @@ export function recoveryService(
           ? "Retry the original assignee from durable progress; the previous dispatch never registered a child process or environment lease."
         : recoveryCause === "provider_quota"
           ? "Wait for provider quota recovery, then retry the original assignee; do not wake a takeover owner."
+        : recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+          ? "Wait for your environment provider become available and try again."
         : recoveryCause === "codex_output_inactivity_monitor"
           ? "Retry the same agent from durable progress after the output-inactivity termination."
         : recoveryCause === "workspace_validation_failed"
@@ -4616,7 +4618,7 @@ export function recoveryService(
         : recoveryCause === "opencode_db_growth_limit"
           ? "Change the command whose output streamed unbounded — redirect it to a file and report a bounded tail — before resuming the same work."
         : "Restore a live execution path, fix the runtime/adapter failure, or record an intentional manual resolution.",
-      wakePolicy: recoveryCause === "provider_quota" && !ownerAgentId
+      wakePolicy: (recoveryCause === "provider_quota" || recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) && !ownerAgentId
         ? {
           type: "monitor_only",
           reason: recoveryCause,
@@ -7095,6 +7097,9 @@ export function recoveryService(
           opts?.issueCreatedAtGte
             ? gte(issues.createdAt, opts.issueCreatedAtGte)
             : undefined,
+          // Deleted skill-test harness cards (hiddenAt set) are not recovery
+          // candidates; live harness cards follow upstream's normal path.
+          isNull(issues.hiddenAt),
           not(
             sql`exists (
               select 1
@@ -7787,6 +7792,30 @@ export function recoveryService(
           });
         }
       };
+
+      // A person paused this agent (or stopped its run) on purpose. Escalating its
+      // assigned work to `blocked` while the pause lasts fights that decision and
+      // strands the issue after resume; leave it for the resumed agent.
+      if (
+        agent?.status === "paused" &&
+        agent.companyId === issue.companyId &&
+        latestRun?.agentId === agentId &&
+        latestRun.status === "cancelled" &&
+        (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
+      ) {
+        result.skipped += 1;
+        return;
+      }
+      if (
+        agent?.status === "paused" &&
+        agent.companyId === issue.companyId &&
+        agent.lifecycleHolds.includes("manual") &&
+        issue.status === "todo" &&
+        !latestRun
+      ) {
+        result.skipped += 1;
+        return;
+      }
 
       if ((issue.status !== "in_review" && !agentInvokable) || (externalPullBoardOnly && !externalPullActiveCard)) {
         await openOwnerUnavailableHold();
@@ -9047,10 +9076,13 @@ export function recoveryService(
       result.skipped += activeRecovery.skipped;
       result.issueIds.push(...activeRecovery.issueIds);
 
-      // SUP-16698's stale-hold clearer (clearStaleRecoveryReplayHolds) is not
-      // run here: upstream's recovery flow keeps a resolved action's no-replay
-      // hold intact, and clearing it on every reconcile breaks that contract.
-      // The exported clearer remains for an explicit periodic caller.
+      // SUP-16698: a no-replay hold that outlived its action has no clearing event
+      // anywhere else, so clear it here on the same startup + periodic recovery pass
+      // that disposes recovery actions. `reconcileActiveRecoveryActions` above covers
+      // `active`/`escalated`; this covers the already-`resolved` residual.
+      const staleReplayHolds = await clearStaleRecoveryReplayHolds(db);
+      result.staleReplayHoldsCleared += staleReplayHolds.cleared;
+      result.issueIds.push(...staleReplayHolds.issueIds);
     }
 
     result.issueIds = [...new Set(result.issueIds)];
@@ -9681,6 +9713,16 @@ export function recoveryService(
       lastDependencyWakeReArmCapActivityLogAt = reArmCapNow;
     }
 
+    // A stalled child or blocker: tell whoever waits on it, once per stall
+    // (blocker-stall-wakeups.ts). This sweep visits each blocked issue, which
+    // covers a board action already resolved as "blocked".
+    if (!opts?.runId && !opts?.blockerIssueId) {
+      const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup,
+        { companyId: opts?.companyId ?? null, issueId: opts?.issueId ?? null });
+      // Counted with the dependency wakes, so the worker retries a failed one.
+      result.enqueueFailed += stalls.failed;
+      if (stalls.retryAt !== null) opts?.onDeferredDeadline?.(stalls.retryAt);
+    }
     return result;
   }
 

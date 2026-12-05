@@ -2671,6 +2671,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           scope.onDeferredDeadline?.(nativeControllerLeaseExpiresAt.getTime());
         continue;
       }
+      // The stillborn predicate is also suppressed for self-declared runs: a
+      // self-declared run legitimately has no pid, no output and no process start
+      // (the external session drives it), so the stillborn signature would match
+      // every live self-declared run. The TTL is the only liveness signal.
+      if (run.invocationSource === "self_declared" && !isSelfDeclaredRunExpired(run, now, selfDeclaredRunTtlMs)) {
+        if (run.updatedAt) scope.onDeferredDeadline?.(new Date(run.updatedAt).getTime() + selfDeclaredRunTtlMs);
+        continue;
+      }
+
       // The shared prover (Phase 2): a controller of another boot whose
       // recorded process is proven gone holds no lease and needs no age guard.
       const legacyControllerGone = run.runtimeMode === "legacy" && run.controllerBootId !== legacyControllerBootId
@@ -2879,7 +2888,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         ((tracksLegacyLocalChild &&
           (!!run.processPid || !!run.processGroupId)) ||
           restartInterruptedBeforeDispatch ||
-          monitorDispatchLostWithoutFutureWake);
+          monitorDispatchLostWithoutFutureWake ||
+          // Upstream #21019: a conversation run orphaned by a restart, with no
+          // recorded process, still continues through the server-restart bound.
+          (controllerReplaced && conversationContinuationEligible));
       // Upstream #13285 fences an expired legacy controller via revokeExpiredLegacyControllerWithState
       // above. A stillborn run tracked by this process is reaped regardless: the terminal status
       // write below fences its own controller, whose lease renewal requires `status = running`.

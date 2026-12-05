@@ -16,7 +16,7 @@ const REATTACHMENT_LOST_ERRORS = [NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, "native
 
 /** A failure message is one of the closed codes, optionally followed by
  * ": " and bounded diagnostic detail (for example, the archive's exit status). */
-function isReattachmentLoss(error: string | null): boolean {
+export function isReattachmentLoss(error: string | null): boolean {
   return error !== null && REATTACHMENT_LOST_ERRORS.some(code => error === code || error.startsWith(`${code}: `));
 }
 
@@ -134,7 +134,7 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
   // (`issueAttributionSuffix` in fork-helpers.ts). Remove that one anchored
   // suffix and nothing else, so only these exact errors still qualify.
   const persistedError = run?.error?.replace(/ \(issue: [^)\n]+\)$/, "") ?? "";
-  if (!run || run.runtimeMode !== "native" || run.status !== "failed" || !REATTACHMENT_LOST_ERRORS.includes(persistedError))
+  if (!run || run.runtimeMode !== "native" || run.status !== "failed" || !isReattachmentLoss(persistedError))
     return { requested: false, reason: "not_reattachment_loss" };
   const context = run.contextSnapshot ?? {};
   const issueId = run.nativeIssueId ?? run.issueId ?? (typeof context.issueId === "string" ? context.issueId : null);

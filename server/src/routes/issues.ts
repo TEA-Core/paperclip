@@ -17772,9 +17772,11 @@ export function issueRoutes(
             status: actionStatus,
             outcome: recordedOutcome,
             resolutionNote: doneTierResolutionNote,
-            // Upstream: leave the resolved action's evidence intact here; the
-            // recovery sweep clears stale no-replay holds on resolved rows.
-            evidence: undefined,
+            // Drop the automatic no-replay hold only when the restore lands an
+            // armed stage; otherwise leave the resolved action's evidence intact.
+            evidence: restoredLandsArmedStage
+              ? clearRecoveryReplayHold(activeRecoveryAction.evidence)
+              : undefined,
             // Explicit operator resolution of the escalation: allowed to clear a
             // terminal swept-exhausted action so a genuinely new action can be
             // minted on the next upsert. (SUP-13698)
@@ -22792,7 +22794,7 @@ export function issueRoutes(
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
     if (!existing) return;
     if (!(await assertIssueReadAllowed(req, res, existing))) return;
-    await assertNativeRunKeepsOwnExecutionLock(req, existing);
+    const nativeStageApproval = await assertNativeRunKeepsOwnExecutionLock(req, existing, req.body.status, { allowStageApproval: true });
     if (req.body.expectedStatusVersion !== undefined && (
       existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
     )) {
@@ -22839,6 +22841,8 @@ export function issueRoutes(
       actorAgentId != null &&
       isAgentActiveStageVerdictRequest(existing, actorAgentId, req.body);
     healAgentDefaultProjectWorkspacePair(existing, req.body);
+    const commentOnlyUpdate = Boolean(req.body.comment) && Object.keys(req.body).every(key =>
+      ["comment", "commentClientRequestId", "attachmentIds", "onBehalfOfUserId"].includes(key));
     let mutationAccess:
       | boolean
       | { allowed: boolean; reason: string; action: string; explanation: string };
@@ -22869,7 +22873,7 @@ export function issueRoutes(
         // exists for. Policy-restricted, low-trust-boundary,
         // responsible-user-ceiling, and visibility denials fall through and
         // keep the full boundary below.
-        const boundaryDecision = await decideIssueAccess(req, existing, "issue:mutate");
+        const boundaryDecision = await decideIssueAccess(req, existing, commentOnlyUpdate ? "issue:comment" : "issue:mutate");
         if (
           allowActiveStageVerdict &&
           (boundaryDecision.allowed ||
@@ -23019,6 +23023,24 @@ export function issueRoutes(
       durableApprovalCloseOverride,
       ...updateFields
     } = req.body;
+    if (commentBody && req.actor.type === "agent") {
+      await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: req.actor.agentId,
+        operation: "comment", issueId: existing.id, texts: [commentBody] });
+    }
+    await assertAgentInteraction(db, { companyId: existing.companyId,
+      actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null, operation: "mention", issueId: existing.id,
+      texts: [
+        ...(updateFields.title !== undefined && updateFields.title !== existing.title ? [updateFields.title] : []),
+        ...(updateFields.description !== undefined && updateFields.description !== existing.description ? [updateFields.description] : []),
+      ] });
+    if (hiddenAtRaw) {
+      await assertAgentInteraction(db, {
+        companyId: existing.companyId,
+        actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+        operation: "assign",
+        issueId: existing.id,
+      });
+    }
     // Board users move tasks to any depth. An agent move into a child is
     // placed beside it, and an agent move of a task with children is skipped,
     // both with a notice instead of an error.
@@ -23890,6 +23912,17 @@ export function issueRoutes(
       throw unprocessable("Snapshot-guarded policy updates cannot change task status or ownership");
     }
     Object.assign(updateFields, transition.patch);
+    let deferredNativeStageApproval = false;
+    if (nativeStageApproval === "defer_final_status") {
+      // Only the final stage's approval is deferred. Anything else this
+      // request would do keeps the ordinary refusal.
+      const finalApproval = transition.decision?.outcome === "approved" && updateFields.status === "done" &&
+        (transition.patch.assigneeAgentId === undefined || transition.patch.assigneeAgentId === existing.assigneeAgentId) &&
+        transition.patch.assigneeUserId === undefined;
+      if (!finalApproval) throw nativeRunStatusReportedByFinish(req.body.status);
+      delete updateFields.status;
+      deferredNativeStageApproval = true;
+    }
     // A reviewer's final-stage `done` approval of a Wiki handoff keeps the
     // reviewer as assignee, which the Wiki handoff guard refuses. Close the
     // card on the live canonical Maintainer instead (a closed card is not
@@ -25389,17 +25422,34 @@ export function issueRoutes(
             nextAssigneeAgentId === null &&
             typeof nextAssigneeUserId === "string" &&
             req.actor.agentId === existing.assigneeAgentId &&
-            linkedRun.runtimeMode === "legacy" &&
+            (linkedRun.runtimeMode === "legacy" || linkedRun.runtimeMode === "native") &&
             linkedRun.id === req.actor.runId &&
             linkedRun.agentId === req.actor.agentId &&
             linkedRun.companyId === existing.companyId &&
             linkedIssueId === existing.id;
+          // Record the native hand-off on the run before the task changes, so the
+          // run's terminal fence accepts the task it gave away.
+          if (isHumanSelfHandoff && linkedRun.runtimeMode === "native" &&
+              !await recordNativeHumanSelfHandoff(db, { companyId: existing.companyId, runId: linkedRun.id,
+                agentId: linkedRun.agentId, issueId: existing.id, assigneeUserId: nextAssigneeUserId as string })) {
+            throw conflict("The run handing off this task is no longer running it. Read the task again and retry.", {
+              code: "native_self_handoff_run_changed",
+              runId: linkedRun.id,
+            });
+          }
           if (!isIssuingRunStageHandoff && !isAdoptedAuthor && !isHumanSelfHandoff) {
             pendingReassignmentStopRunId = linkedRun.id;
           }
           break;
         }
       }
+    }
+
+    // Upstream: also release a queued outgoing-assignee run (not yet the
+    // execution run) when the assignee changes.
+    if (!pendingReassignmentStopRunId && assigneeWillChange) {
+      const outgoingRun = await resolveQueuedOutgoingAssigneeRun(existing);
+      if (outgoingRun) pendingReassignmentStopRunId = outgoingRun.id;
     }
 
     if (
@@ -25546,8 +25596,15 @@ export function issueRoutes(
     } = { value: null };
     const postCommitActivityPublications: ActivityPublication[] = [];
     const postCommitIssueActions: IssuePostCommitAction[] = [];
+    const checkedExecutionLock = await assertAgentStatusChangeKeepsLiveRunBound(req, existing, {
+      requestedStatus: updateFields.status,
+      assigneeWillChange,
+      stopsGoalOnCompletion: true,
+      refreshLock: true,
+    });
     const issueUpdateData = {
       ...updateFields,
+      ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
       ...(updateFields.parentId !== undefined ? { parentDepthPolicy } : {}),
       ...(expectedParentId !== undefined ? { expectedParentId } : {}),
       workspaceSelectionActor: req.actor,
@@ -25596,8 +25653,9 @@ export function issueRoutes(
         req.body.reviewPolicy !== undefined
         && req.body.reviewPolicy !== lockedExisting.reviewPolicy;
       const lockedReviewVerdictRequested =
-        lockedExisting.status === "in_review"
-        && (updateFields.status === "done" || updateFields.status === "cancelled");
+        deferredNativeStageApproval ||
+        (lockedExisting.status === "in_review"
+        && (updateFields.status === "done" || updateFields.status === "cancelled"));
       if (
         (lockedReviewVerdictRequested || lockedPolicyChangeRequested)
         && lockedExisting.reviewPolicy != null
@@ -25732,7 +25790,9 @@ export function issueRoutes(
         && existing.status !== "in_review"
       )
     );
+    const agentCommentUpdate = Boolean(commentBody && actor.actorType === "agent");
     const shouldUseTransactionalIssueUpdate =
+      agentCommentUpdate ||
       // SUP-23925: a close that passed the done-guard evaluator must commit its
       // tier close rows on the same transaction as the terminal write, so the
       // update is forced onto the transactional path whenever rows are pending.
@@ -25826,6 +25886,10 @@ export function issueRoutes(
       }
       if (shouldUseTransactionalIssueUpdate) {
         issue = await db.transaction(async (tx) => {
+          if (agentCommentUpdate) await assertAgentInteraction(tx, {
+            companyId: existing.companyId, actorAgentId: actor.agentId,
+            operation: "comment", issueId: id, texts: [commentBody], lock: true,
+          });
           let entryProof;
           if (preparedReviewEntry && reviewEntryPrecondition) {
             await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
@@ -28794,7 +28858,7 @@ export function issueRoutes(
         suppressImmediateRecovery: true,
         resultJson: { ...options.resultJson, queuedCommentInterruptQueueId: req.body.queueId },
       });
-      if (!firstTurnRunId) await heartbeat.resumeQueuedCommentInterrupt(issue.companyId, req.body.queueId, { retryCleanup: true });
+      if (!firstTurnRunId) await heartbeat.resumeQueuedCommentInterrupt(issue.companyId, req.body.queueId, { retryCleanup: true, boardApiKeyId: actor.boardApiKeyId });
       await logActivity(db, {
         companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
         boardApiKeyId: actor.boardApiKeyId,

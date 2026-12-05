@@ -33,7 +33,7 @@ export function workspacePreferenceRoutes(db: Db) {
     res.json(await svc.set(companyId, req.actor.userId!, {
       coordinatorWorkspaceEnabled: req.body.coordinatorWorkspaceEnabled,
       timeZone: req.body.timeZone,
-    }));
+    }, getActorInfo(req).boardApiKeyId));
   });
   return router;
 }

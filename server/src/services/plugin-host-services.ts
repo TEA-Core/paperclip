@@ -3595,6 +3595,12 @@ export function buildHostServices(
               ? { ...(issue.executionPolicy as Record<string, unknown>) } : {};
             if (policy) executionPolicy.authorizationPolicy = policy;
             else delete executionPolicy.authorizationPolicy;
+            // SUP-12574: never persist a policy the assigned agent cannot satisfy.
+            assertIssueExecutionPolicySatisfiable({
+              companyId,
+              executionPolicy,
+              assigneeAgentId: issue.assigneeAgentId ?? null,
+            });
             await tx.update(issuesTable).set({ executionPolicy, updatedAt: new Date() })
               .where(and(eq(issuesTable.id, issue.id), eq(issuesTable.companyId, companyId)));
           });

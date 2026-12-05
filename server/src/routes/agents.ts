@@ -5255,10 +5255,26 @@ export function agentRoutes(
         (requestedCanAssignTasks !== projectedAccess.canAssignTasks ||
           (requestedCanAssignTasks === false && hasStoredTaskAssignGrant));
 
+      // Saving a CEO's hiring as off here is the board's restriction, since this
+      // control shows the effective value; record who and when, so it is told
+      // apart from a false saved by other writes. Keep an earlier record.
+      const permissionsPatch = existing.role === "ceo" && req.body.canCreateAgents === false
+        ? { ...req.body, [CEO_HIRING_DENIAL_KEY]: ceoHiringDenial(existing.permissions) ?? {
+            actorType: req.actor.type === "agent" ? "agent" : "user",
+            actorId: (req.actor.type === "agent" ? req.actor.agentId : req.actor.userId) ?? null,
+            at: new Date().toISOString(),
+          } }
+        : req.body;
       const updated = await agentService(txDb).updatePermissions(
         id,
-        changesTaskAssign ? req.body : permissionsWithoutTaskAssign,
+        permissionsPatch,
+        { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null },
       );
+      // The toggle is the visible hiring control: turning it off also removes an
+      // explicit agents:create grant that would otherwise still allow hiring.
+      if (updated && req.body.canCreateAgents === false) {
+        await txAccess.setPrincipalPermission(updated.companyId, "agent", updated.id, "agents:create", false, null);
+      }
       if (!updated) return updated;
       if (!changesTaskAssign) {
         // A false request reaches this point only when it read no stored grant

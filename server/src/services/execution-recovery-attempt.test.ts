@@ -29,6 +29,16 @@ describe("failure attempts across resource waits", () => {
   });
 });
 
+describe("workspace occupancy waits (SUP-9259/SUP-16566)", () => {
+  it("does not charge execution_workspace_occupied waits against the failure budget", () => {
+    const waited = { scheduledRetryReason: "execution_workspace_occupied", scheduledRetryAttempt: 4,
+      contextSnapshot: { failureRetriesBeforeWorkspaceWait: 1 } };
+    expect(executionFailureRetryCount(waited as never)).toBe(1);
+    expect(executionRetryAttemptCount(waited as never, "execution_workspace_occupied")).toBe(4);
+    expect(accountingForScheduledRetry(waited as never, "execution_workspace_occupied", 5).failureRetries).toBe(1);
+  });
+});
+
 describe("persisted independent accounting", () => {
   it.each(["max_turns_continuation", "issue_disposition_repair", "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "runner_revision_wait", "storage_unavailable_wait"])("%s cannot erase prior infrastructure debits or spend more", scheduledRetryReason => {
     expect(executionFailureRetryCount({ scheduledRetryReason, scheduledRetryAttempt: 20,
