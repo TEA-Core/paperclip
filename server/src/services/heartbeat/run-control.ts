@@ -56,7 +56,7 @@ import {
   undeliveredLegacyUserCommentIds,
 } from "../explicit-native-continuation.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
-import { settleInterruptedNativeBootstrap } from "../legacy-execution-recovery.js";
+import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
   executionBlockerPredicate,
   getExecutionBlocker,
@@ -74,7 +74,8 @@ import {
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
 import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
-import { budgetCancellationScopePredicate, pendingBudgetRunCancellationPredicate } from "./budget-cancellation.js";
+import { pendingBudgetRunCancellationPredicate, pendingBudgetRunIdsForScopeQuery } from "./budget-cancellation.js";
+import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
 import { captureException } from "../../sentry.js";
 import { randomUUID } from "node:crypto";
@@ -131,6 +132,7 @@ import {
 } from "../native-runtime/index.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
+import { resumePreservedResultFinalization } from "../preserved-result-finalization.js";
 import { isNativeRunnerOwnershipHeld, nativeManualAdmissionOwnerColumns, nativeRunnerOwnershipNotHeldCondition } from "../native-runtime/native-runner-ownership.js";
 import { readNativeStartupCleanup, acknowledgeNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import {
@@ -250,7 +252,12 @@ async function withBudgetStopDelivery<T>(db: Db, work: () => Promise<T>): Promis
   }
 }
 
+/** `preservePauseDeferred`: the stop comes from a pause, which keeps the
+ * messages it deferred for delivery once the pause lifts. */
+export type StopInvocationOptions = { preservePauseDeferred?: boolean };
+
 /** Cancellation shares executor ownership and delegates lifecycle and admission effects. */
+
 export interface HeartbeatRunControlDependencies extends Pick<ReturnType<typeof createHeartbeatRunState>,
   "getRun" | "getAgent" | "getRunCleanupState" | "getRunExecutionWait" | "resolveSessionBeforeForWakeup">,
   Pick<ReturnType<typeof createHeartbeatLifecycle>,
@@ -654,7 +661,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   async function resumeRemoteStopComments(run: NonNullable<Awaited<ReturnType<typeof getRunExecutionWait>>>, requestId?: string) {
     if (!isHeartbeatRunTerminalStatus(run.status) || adapterExecutionControls.has(run.id)) return;
     let interruptedPreparation = false;
-    if (run.status === "interrupted" && run.runtimeMode === "legacy" &&
+    if (["interrupted", "failed"].includes(run.status) && run.runtimeMode === "legacy" &&
         !run.runtimeModeResolvedAt && run.executionStage === "preparing") {
       const current = await getRun(run.id, { includeExecutionEvidence: true });
       if (current && await isInterruptedNativePreparation(db, current)) {
@@ -698,12 +705,20 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       requestId ? eq(agentWakeupRequests.id, requestId) : undefined,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     )).orderBy(asc(agentWakeupRequests.requestedAt)).limit(50);
-    if (interruptedPreparation && !pending.length && !requestId && !(await getSchedulingSuppression()).suppressed) {
-      const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(and(
-        eq(issues.companyId, run.companyId), eq(issues.id, issueId),
-      ));
-      if (task?.assigneeAgentId === run.agentId && ["todo", "in_progress", "in_review"].includes(task.status)) {
-        await dependencies.scheduleBoundedRetry(run.id);
+    if (interruptedPreparation) {
+      if (pending.length || requestId) await recordInterruptedPreparationContinuation(db, run, "delegated");
+      else {
+        const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(and(
+          eq(issues.companyId, run.companyId), eq(issues.id, issueId),
+        ));
+        if (!(await getSchedulingSuppression()).suppressed && task?.assigneeAgentId === run.agentId &&
+            ["todo", "in_progress", "in_review"].includes(task.status)) {
+          const retry = await dependencies.scheduleBoundedRetry(run.id);
+          await recordInterruptedPreparationContinuation(db, run,
+            retry.outcome === "scheduled" ? retry.run.status === "cancelled" ? "blocked" : "delivered"
+              : retry.outcome === "retry_exhausted" ? "exhausted" : "deferred",
+            retry.outcome === "scheduled" ? retry.run.id : undefined);
+        } else await recordInterruptedPreparationContinuation(db, run, "deferred");
       }
     }
     for (const wake of pending) {
@@ -890,7 +905,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           }, commentIds),
       requestedByActorType: "user", requestedByActorId: actorId,
       ...(interrupted ? { queuedCommentInterruptId: queueId } : { queuedCommentRequestId: queueId }),
-      issueStateGuard: { assigneeAgentId: wake.agentId, statuses: ["todo", "in_progress", "in_review", "blocked"] },
+      issueStateGuard: { assigneeAgentId: wake.agentId,
+        statuses: ["todo", "in_progress", "in_review", "blocked", ...(interrupted ? ["done"] : [])] },
       idempotencyKey: `queued-comment-${interrupted ? "interrupt" : "delivery"}:${queueId}`,
     }, queueId);
   }
@@ -917,6 +933,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         responsibleUserId: intent.actorId },
       issueStateGuard: { assigneeAgentId: wake.agentId, statuses: ["todo", "in_progress", "in_review", "blocked"] },
       idempotencyKey: `task-retry-dispatch:${wake.id}` }, wake.id);
+    // Admission held this Retry because its source run's files are saved and
+    // its accepted result can be applied. Apply it now instead of a new turn.
+    // One key read after admission; the resumption runs only for a held Retry.
+    const [held] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake.id)));
+    if (held?.status === "deferred_issue_execution"
+      && parseObject(held.payload?.executionWait).reason === "finalizing_saved_result")
+      await resumePreservedResultFinalization(db, companyId, intent.sourceRunId);
   }
 
   async function resumeExecutionWaitComments(scope: DeferredReceiptRecoveryOptions = {}) {
@@ -1427,13 +1451,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // A "chat:*" context source or a chat receipt key does not count. With D9 deferred this
       // in-file release is the live path and had no such fence, so a chat-owned failed run got a
       // generic continuation run or promoted separately queued chat input. Two narrow fences
-      // mirror upstream for chat-owned runs ONLY; for any other run the lookup finds no row and
-      // the fork's D9-deferred behaviour is unchanged:
+      // mirror upstream for chat-owned runs; apart from the queue interrupt below, the lookup finds
+      // no row for any other run and the fork's D9-deferred behaviour is unchanged:
       //   1. here, before deferred promotion (upstream's pre-drain order): a chat-owned legacy run
       //      whose provider outcome is unknown releases the lock and does nothing else, as the
       //      module's legacyExecutionNeedsReconciliation exit does. The board reconciliation hold
       //      decides what happens next, and separately queued chat input stays deferred. Upstream
-      //      takes that exit for EVERY legacy run; the fork keeps it chat-owned-only until D9.
+      //      takes that exit for EVERY legacy run; the fork keeps it to chat-owned runs and queue
+      //      interrupts until D9.
       //   2. at shouldBlockImmediately below: any other chat-owned failed run is blocked instead
       //      of receiving generic continuation recovery (upstream sourceRequiresExplicitRecovery).
       // The D9 port replaces both with the module's rules; delete them in that change.
@@ -1452,10 +1477,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               .limit(1)
               .then((rows) => rows[0] ?? null)
           : Promise.resolve(null);
-      if ((await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, run)) && (await findChatOwnedRecoverySource())) {
-        return { kind: "released" as const };
-      }
-
       // Upstream #13275, ported from the dormant wake-queue postgres adapter (fold D9): a legacy
       // queue interrupt authorizes only its original pending queue for the interrupted agent.
       // Replays after dispatch, a discarded queue, or a stale queue id cannot launch other work.
@@ -1463,6 +1484,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         run.runtimeMode !== "native" && run.status === "cancelled"
           ? readNonEmptyString(parseObject(run.resultJson).queuedCommentInterruptQueueId)
           : null;
+      // A queue interrupt takes the same exit: its saved messages stay deferred until
+      // resumeQueuedCommentInterrupt re-enters admission, which waits for the stopped
+      // execution's receipt (for example a preparer that is still unwinding).
+      if ((await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, run)) &&
+          (interruptQueueId || (await findChatOwnedRecoverySource()))) {
+        return { kind: "released" as const };
+      }
+
       // Upstream (wake-queue decidePreDrain), ported for fold D9: an operator stop never promotes
       // old queued work or queues recovery by itself. The next explicit wake adopts those messages
       // atomically when it queues a run. A queue interrupt still releases its own pending queue.
@@ -2838,18 +2867,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         executor: txDb,
       });
       if (!responsibleUserId) {
-        throw new HttpError(
-          422,
-          "Unable to resolve responsible user for recovery heartbeat run",
-          {
-            code: "responsible_user_unresolved",
-            runId: run.id,
-            agentId: recoveryAgent.id,
-            companyId: issue.companyId,
-            issueId: issue.id,
-            wakeReason: recoveryReason,
-          },
-        );
+        // No user can be made responsible (a company with no members):
+        // release the issue without queueing a recovery run instead of
+        // failing the whole release — background sweeps terminalize
+        // orphaned runs for such companies too, and the release writes
+        // above must not roll back with the promotion.
+        const executionHolder = await findLiveIssueExecutionHolder(txDb, issue.companyId, issue.id);
+        const runningHolder = executionHolder?.status === "running" ? executionHolder : null;
+        await tx
+          .update(issues)
+          .set({
+            executionRunId: runningHolder?.runId ?? null,
+            executionAgentNameKey: runningHolder ? null : recoveryAgentNameKey,
+            executionLockedAt: runningHolder?.startedAt ?? null,
+            updatedAt: now,
+          })
+          .where(eq(issues.id, issue.id));
+        return { kind: "queued_recovery" as const, run: null };
       }
       const wakeupRequest = await tx
         .insert(agentWakeupRequests)
@@ -3838,6 +3872,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   async function cancelPendingWakeupsForAgentsInternal(
     agentIds: string[],
     reason: string,
+    options: StopInvocationOptions = {},
   ) {
     const uniqueAgentIds = [...new Set(agentIds)].filter(
       (agentId) => agentId.length > 0,
@@ -3852,6 +3887,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           inArray(agentWakeupRequests.agentId, uniqueAgentIds),
           inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
           isNull(agentWakeupRequests.runId),
+          // A pause is temporary: a message it deferred waits for the pause to
+          // lift (work-intent outbox), so the pause's own stop keeps it.
+          options.preservePauseDeferred ? sql`not (${agentWakeupRequests.status} = 'deferred_issue_execution'
+            and coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') = 'pause_lifted')` : undefined,
         ));
       if (!wakeups.length) return 0;
       for (const companyId of new Set(wakeups.map(row => row.companyId))) {
@@ -3872,6 +3911,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   async function cancelInvocationsForAgentsInternal(
     agentIds: string[],
     reason: string,
+    options: StopInvocationOptions = {},
   ) {
     const uniqueAgentIds = [...new Set(agentIds)].filter(
       (agentId) => agentId.length > 0,
@@ -3883,6 +3923,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const wakeupsCancelled = await cancelPendingWakeupsForAgentsInternal(
       uniqueAgentIds,
       reason,
+      options,
     );
     return {
       agentIds: uniqueAgentIds,
@@ -3944,9 +3985,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     });
     // A later policy change revokes permission to fence new work, not the Stop
     // already committed for older work. Recovery must deliver those intents.
-    const pending = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      pendingBudgetRunCancellationPredicate(), budgetCancellationScopePredicate(scope),
-    ));
+    const pending = await pendingBudgetRunIdsForScopeQuery(db, scope);
     const runIds = [...new Set([...(newlyFenced ?? []), ...pending.map(run => run.id)])];
     if (!runIds.length) return;
     const failures: unknown[] = [];
@@ -3969,6 +4008,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
       }
     }));
+    // A resumed budget owes these runs a continuation once their Stop lands.
+    await notifyBudgetStopsSettled(db, runIds).catch(error =>
+      logger.warn({ err: error, companyId: scope.companyId }, "Budget resume continuation notification deferred"));
     // Drain the batch before rejecting; one failed provider must not prevent
     // the remaining runs from receiving their already-committed Stop.
     if (failures.length) throw new AggregateError(failures, "Budget cancellation delivery remains pending");

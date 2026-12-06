@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, companies, createDb, heartbeatRuns, toolAccessAuditEvents, toolGatewaySessions,
+import { activityLog, agents, authUsers, boardApiKeys, companies, createDb, heartbeatRuns, toolAccessAuditEvents, toolGatewaySessions,
   toolMcpGateways, toolMcpGatewayTokens, toolProfiles } from "@paperclipai/db";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -101,6 +101,18 @@ describe.skipIf(!supported)("gateway credential expiry", () => {
     await settle(2 * 60_000);
     expect(await db.select().from(toolGatewaySessions)).toEqual([]);
     await quiet();
+  });
+
+  it("attributes a token reveal to the revealing board API key", async () => {
+    const keyId = randomUUID();
+    await db.insert(authUsers).values({ id: "board-user", name: "Board", email: "board@example.com", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(boardApiKeys).values({ id: keyId, userId: "board-user", name: "Reveal key", keyHash: `hash-${keyId}` });
+    const pending = await gateway.createPendingRevealGatewayToken({ companyId, gatewayId: namedId,
+      body: { name: "Reveal", clientLabel: "Reveal client", ownerNote: "" } });
+    await gateway.revealNamedGatewayToken({ companyId, tokenId: pending.id, userId: "board-user", boardApiKeyId: keyId });
+    const rows = await db.select().from(activityLog).where(sql`${activityLog.action} = 'tool_gateway.token_revealed'`);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ actorType: "user", actorId: "board-user", boardApiKeyId: keyId });
   });
 
   it.each([

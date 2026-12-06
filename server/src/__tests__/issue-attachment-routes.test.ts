@@ -798,6 +798,7 @@ describe("issue attachment routes", () => {
           originalFilename: "clip.mp4",
         },
       }),
+      null,
     );
   });
 
@@ -846,6 +847,7 @@ describe("issue attachment routes", () => {
         type: "pull_request",
         externalId: "TEA-Core/Trading-Signal-Platform#438",
       }),
+      null,
     );
     // The live delivery path fans the same row out to every descendant.
     expect(mockPrDeliveryService.recordCarrierFanOut).toHaveBeenCalledWith(

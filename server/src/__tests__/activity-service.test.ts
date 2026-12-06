@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agentWakeupRequests,
@@ -543,6 +543,74 @@ describeEmbeddedPostgres("activity service", () => {
     },
   );
 
+  it.each([
+    ["recorded", "40001", "40001"],
+    ["legacy row without the field", undefined, null],
+    ["malformed", 'Failed query: select "secret" from x', null],
+    ["overlong", "X".repeat(81), null],
+    ["boolean", true, null],
+    ["number", 40001, null],
+  ] as const)("projects only a closed-shape failure cause in issue history: %s", async (_case, stored, expected) => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Failure cause", issuePrefix: `F${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Failing runner", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Fail with a cause", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, scopeKind: "issue", status: "failed",
+      errorCode: "adapter_failed", finishedAt: new Date(), contextSnapshot: { issueId }, livenessState: "failed",
+      resultJson: { stopReason: "adapter_failed", ...(stored === undefined ? {} : { failureCause: stored }) } });
+
+    const [row] = await activityService(db).runsForIssue(companyId, issueId);
+    expect(row).toMatchObject({ runId, errorCode: "adapter_failed", failureCause: expected });
+    expect(row!.resultJson).toEqual({ stopReason: "adapter_failed" });
+    expect(JSON.stringify(row)).not.toContain("secret");
+  });
+
+  it("scopes runs to the one issue in the default, limit and selected-run forms", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueA = randomUUID();
+    const issueB = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Scope fixture", issuePrefix: `S${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner", role: "engineer", status: "idle", adapterType: "codex_local" });
+    await db.insert(issues).values([
+      { id: issueA, companyId, title: "Issue A", status: "done", priority: "medium", assigneeAgentId: agentId },
+      { id: issueB, companyId, title: "Issue B", status: "done", priority: "medium", assigneeAgentId: agentId },
+    ]);
+    const runA1 = randomUUID(), runA2 = randomUUID(), runA3 = randomUUID(), runB = randomUUID();
+    const base = { companyId, agentId, status: "succeeded" as const, invocationSource: "assignment" };
+    await db.insert(heartbeatRuns).values([
+      { ...base, id: runA1, issueId: issueA, contextSnapshot: { issueId: issueA }, createdAt: new Date("2026-04-18T10:00:00.000Z") },
+      { ...base, id: runA2, issueId: issueA, contextSnapshot: { issueId: issueA }, createdAt: new Date("2026-04-18T11:00:00.000Z") },
+      { ...base, id: runA3, contextSnapshot: { issueId: issueA }, createdAt: new Date("2026-04-18T12:00:00.000Z") },
+      { ...base, id: runB, issueId: issueB, contextSnapshot: { issueId: issueB }, createdAt: new Date("2026-04-18T13:00:00.000Z") },
+    ]);
+
+    const service = activityService(db);
+    // Default form: only this issue's runs, never the other issue's.
+    expect((await service.runsForIssue(companyId, issueA)).map((run) => run.runId).sort())
+      .toEqual([runA1, runA2, runA3].sort());
+    expect((await service.runsForIssue(companyId, issueB)).map((run) => run.runId)).toEqual([runB]);
+    // Limit form: bounded to the newest runs of this issue.
+    expect((await service.runsForIssue(companyId, issueA, null, 2)).map((run) => run.runId))
+      .toEqual([runA3, runA2]);
+    // Selected form: a run id from another issue is not returned through this one.
+    expect(await service.runsForIssue(companyId, issueA, null, undefined, [runB])).toEqual([]);
+    expect((await service.runsForIssue(companyId, issueA, null, undefined, [runA1])).map((run) => run.runId)).toEqual([runA1]);
+
+    // Selected form, past the recency cap: an older requested run is still
+    // returned; the candidate cap applies only to the unselected forms.
+    const bulkRuns = Array.from({ length: 101 }, (_, index) => ({
+      ...base,
+      id: randomUUID(),
+      issueId: issueA,
+      contextSnapshot: { issueId: issueA },
+      createdAt: new Date(Date.parse("2026-04-19T00:00:00.000Z") + index * 60_000),
+    }));
+    await db.insert(heartbeatRuns).values(bulkRuns);
+    expect((await service.runsForIssue(companyId, issueA)).length).toBe(100);
+    expect((await service.runsForIssue(companyId, issueA, null, undefined, [runA1])).map((run) => run.runId)).toEqual([runA1]);
+  });
+
   it("backfills missing liveness for completed issue runs before returning the ledger", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -951,5 +1019,99 @@ describeEmbeddedPostgres("activity service", () => {
     expect(plan).toContain("activity_log_entity_type_id_idx");
     expect(plan).toMatch(/Index Scan.*heartbeat_runs_pkey/);
     expect(plan).not.toMatch(/Seq Scan on heartbeat_runs/);
+  });
+
+  describe("run liveness backfill", () => {
+    async function seedIssue() {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Backfill", issuePrefix: `B${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}` });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", status: "idle", adapterType: "codex_local" });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Backfill target", status: "done", assigneeAgentId: agentId });
+      return { companyId, agentId, issueId };
+    }
+
+    async function insertMissingRun(companyId: string, agentId: string, contextSnapshot: Record<string, unknown>, status = "succeeded") {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status, contextSnapshot, livenessState: null });
+      return runId;
+    }
+
+    async function livenessOf(runIds: string[]) {
+      const rows = await db.select({ id: heartbeatRuns.id, livenessState: heartbeatRuns.livenessState }).from(heartbeatRuns);
+      return runIds.map((id) => rows.find((row) => row.id === id)?.livenessState ?? null);
+    }
+
+    async function waitForLiveness(service: ActivityService, companyId: string, issueId: string, runIds: string[]) {
+      const deadline = performance.now() + 3_000;
+      while (performance.now() < deadline) {
+        await service.runsForIssue(companyId, issueId);
+        if ((await livenessOf(runIds)).every((state) => state !== null)) {
+          // Let the pass finish its bookkeeping after the last update.
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`Timed out waiting for liveness: ${JSON.stringify(await livenessOf(runIds))}`);
+    }
+
+    it("backfills only this issue's runs, found by context or by issue activity", async () => {
+      const { companyId, agentId, issueId } = await seedIssue();
+      const viaContext = await insertMissingRun(companyId, agentId, { issueId });
+      const viaActivity = await insertMissingRun(companyId, agentId, {}, "failed");
+      await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, action: "issue.updated",
+        entityType: "issue", entityId: issueId, runId: viaActivity });
+      const running = await insertMissingRun(companyId, agentId, { issueId }, "running");
+      const otherIssueRun = await insertMissingRun(companyId, agentId, { issueId: randomUUID() });
+      const other = await seedIssue();
+      const otherCompanyRun = await insertMissingRun(other.companyId, other.agentId, { issueId });
+
+      await waitForLiveness(activityService(db), companyId, issueId, [viaContext, viaActivity]);
+
+      expect(await livenessOf([running, otherIssueRun, otherCompanyRun])).toEqual([null, null, null]);
+    });
+
+    it("does not repeat the lookup for a clean issue until the skip window ends", async () => {
+      const { companyId, agentId, issueId } = await seedIssue();
+      const first = await insertMissingRun(companyId, agentId, { issueId });
+      const service = activityService(db);
+      await waitForLiveness(service, companyId, issueId, [first]);
+
+      const late = await insertMissingRun(companyId, agentId, { issueId });
+      for (let read = 0; read < 3; read++) {
+        await service.runsForIssue(companyId, issueId);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(await livenessOf([late])).toEqual([null]);
+
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 11 * 60_000);
+      try {
+        await waitForLiveness(service, companyId, issueId, [late]);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it("keeps backfilling on later reads while an issue has more than one batch", async () => {
+      const { companyId, agentId, issueId } = await seedIssue();
+      const runIds: string[] = [];
+      for (let index = 0; index < 25; index++) runIds.push(await insertMissingRun(companyId, agentId, { issueId }));
+
+      await waitForLiveness(activityService(db), companyId, issueId, runIds);
+    });
+
+    it("leaves the backfill to the task page when a read skips it", async () => {
+      const { companyId, agentId, issueId } = await seedIssue();
+      const runId = await insertMissingRun(companyId, agentId, { issueId });
+      const service = activityService(db);
+      await service.runsForIssue(companyId, issueId, null, 2, undefined, { skipLivenessBackfill: true });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await livenessOf([runId])).toEqual([null]);
+
+      await waitForLiveness(service, companyId, issueId, [runId]);
+    });
   });
 });

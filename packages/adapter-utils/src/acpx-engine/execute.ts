@@ -54,9 +54,12 @@ import {
   classifyToolDefinitionFailure,
   formatTerminalSessionFailure,
   sanitizeTerminalSessionFailure,
+  typedSessionFailureClientCapabilities,
+  typedTerminalTurnResult,
   type AcpxTerminalSessionFailure,
   type AcpxTerminalSessionFailureDiagnostic,
 } from "./terminal-session-failure.js";
+import { assertNoHostAcpxAuthEnvironment, splitWindowsAgentCommand, stockAcpRuntimeOptions, type AcpxAgentSpawnHooks } from "./stock-runtime-options.js";
 export type { AcpxTerminalSessionFailure } from "./terminal-session-failure.js";
 import type { WorkspaceRestoreFailureCode, WorkspaceRestoreOutcome } from "../workspace-restore-merge.js";
 import type { WorkspaceRestoreDiagnostic } from "../workspace-restore-diagnostics.js";
@@ -123,6 +126,7 @@ import {
   type AcpRuntimeTurnResult,
   type AcpRuntimeUsageBreakdown,
   type AcpRuntimeUsageCost,
+  type SessionAgentOptions,
 } from "acpx/runtime";
 import {
   ACP_TOOL_KINDS,
@@ -411,13 +415,18 @@ function flushChildStderr(state: ChildStderrState) {
   state.pendingLiveLine = "";
 }
 
-
-type PaperclipAcpRuntimeOptions = AcpRuntimeOptions & {
+type PaperclipAcpRuntimeOptions = AcpRuntimeOptions & AcpxAgentSpawnHooks & {
+  /** Fork: lane-scoped uid-drop spawn target (SUP-13504); consumed by the patched acpx spawn path. */
+  agentSpawnTarget?: { command: string; args?: string[] };
+  /** Host-only spawn cwd for the relay proxy lane; dropped before the ACPX runtime where unsupported. */
+  spawnCwd?: string;
+  /** The engine passes a complete, sanitized launch environment; acpx must not merge the server ambient env back in. */
+  inheritProcessEnv?: boolean;
   onAgentSpawn?: (meta: AcpxAgentProcessIdentity) => Promise<void>;
   // Return the current-run parent-context token. It is the `task.run` token
   // during startup and after the turn, and the `agent.turn` token during the
   // turn. A detached exec reads this getter to parent to the live run span. The
-  // real `createAcpRuntime` ignores this optional field.
+  // real runtime factory drops this field before creating the ACPX runtime.
   getRuntimeParentContext?: () => StartupSpanContext | undefined;
 };
 
@@ -2961,11 +2970,16 @@ async function buildRuntime(input: {
   }
   // The relay runs on the host with the sanitized remote launch environment.
   // Its /usr/bin/env node shebang cannot rely on that environment's PATH.
-  const overrideCommand = processSessionBridge?.agentCommand
-    ? [process.execPath, processSessionBridge.agentCommand]
-      .map((part) => JSON.stringify(part.replaceAll("\\", "/"))).join(" ")
+  const relayArgv = processSessionBridge?.agentCommand
+    ? [process.execPath, processSessionBridge.agentCommand].map((part) => part.replaceAll("\\", "/"))
+    : null;
+  const overrideCommand = relayArgv
+    ? relayArgv.map((part) => JSON.stringify(part)).join(" ")
     : agentCommand;
-  const overrides = overrideCommand ? { [acpxAgent]: overrideCommand } : undefined;
+  // ACPX launches only argv arrays on Windows; keep POSIX command identities unchanged.
+  const overrides = overrideCommand
+    ? { [acpxAgent]: process.platform === "win32" ? relayArgv ?? splitWindowsAgentCommand(overrideCommand) : overrideCommand }
+    : undefined;
   const agentRegistry = createAgentRegistry({ overrides });
   const loggedEnv = buildInvocationEnvForLogs(env, {
     runtimeEnv,
@@ -4487,7 +4501,12 @@ function openTurnSpan(
 }
 
 export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
-  const createRuntime = deps.createRuntime ?? createAcpRuntime;
+  const createRuntime = deps.createRuntime
+    ?? ((options: PaperclipAcpRuntimeOptions) => {
+      assertNoHostAcpxAuthEnvironment();
+      const { getRuntimeParentContext: _parentContext, ...acpx } = stockAcpRuntimeOptions(options);
+      return createAcpRuntime(acpx);
+    });
   const now = deps.now ?? (() => Date.now());
   const duplexLossCancelDeadlineMs = deps.duplexLossCancelDeadlineMs ?? ACPX_DUPLEX_LOSS_CANCEL_DEADLINE_MS;
   const stalledToolCheckIntervalMs = deps.stalledToolCheckIntervalMs ?? ACPX_STALLED_TOOL_CHECK_INTERVAL_MS;
@@ -4771,6 +4790,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       // `endSession` step can cancel a running turn before it closes the runtime
       // (the cancel-before-close order). The turn wrapper assigns it in `turnStart`.
       let activeTurn: AcpRuntimeTurn | null = null;
+      // Receives this turn's typed AIR failure, read from its prompt response `_meta`.
+      let activeTurnFailureHandler: (failure: AcpxTerminalSessionFailure) => void = () => {};
       let terminalFailureClassification: AcpxTerminalFailureClassification | null = null;
       let terminalSessionFailure: AcpxTerminalSessionFailureDiagnostic | null = null;
       // How the settlement `endSession` step must release the runtime for the path
@@ -4930,6 +4951,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // target mutable so a later agent respawn records identity on the current
         // heartbeat instead of the run that originally created the runtime.
         processIdentitySink.current = ctx.onSpawn;
+        processIdentitySink.launchEnvironment = prepared.env;
         // The process-session bridge starts its provider inside the sandbox.
         // ACPX observes only the host relay on that lane, so neither its spawn
         // callback nor a cached relay establishes physical provider reuse.
@@ -4944,6 +4966,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         const persistedRuntimeStore = createRuntimeStore({ stateDir: prepared.stateDir });
 
         const runtimeStore = createEphemeralSessionEnvironmentStore(persistedRuntimeStore, prepared.env);
+        const launchSink = processIdentitySink;
         const runtimeOptions: PaperclipAcpRuntimeOptions = {
           cwd: prepared.cwd,
           // Host-only spawn cwd for the relay proxy on the remote process-session
@@ -5044,6 +5067,13 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             }
             return child;
           },
+          // when it spawns the provider child, so the spawn uses exactly it.
+          agentEnvironment: () => launchSink.launchEnvironment ?? {},
+          // ACPX enables Grok's API-key login only when the agent would inherit
+          // XAI_API_KEY; the server's own key must never qualify.
+          agentProcessEnvBlock: ["XAI_API_KEY"],
+          // ACP agents that support it report terminal failures as typed AIR metadata.
+          clientCapabilities: typedSessionFailureClientCapabilities(),
           // Observe permission requests without deciding them: returning
           // undefined leaves the decision to ACPX's permission-mode resolver.
           onPermissionRequest: async (request) => {
@@ -5172,7 +5202,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                       mode: prepared.mode,
                       cwd: prepared.cwd,
                       resumeSessionId,
-                      sessionOptions: { env: prepared.env, envUnset: prepared.envUnset },
+                      sessionOptions: { env: prepared.env, envUnset: prepared.envUnset } as SessionAgentOptions,
                     }),
                   fence: handshakeFence,
                   isTransportLost: isHandshakeTransportLost,
@@ -5210,7 +5240,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                       agent: prepared.acpxAgent,
                       mode: prepared.mode,
                       cwd: prepared.cwd,
-                      sessionOptions: { env: prepared.env, envUnset: prepared.envUnset },
+                      sessionOptions: { env: prepared.env, envUnset: prepared.envUnset } as SessionAgentOptions,
                     }),
                   fence: handshakeFence,
                   isTransportLost: isHandshakeTransportLost,
@@ -5596,6 +5626,15 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // After entering startTurn, a thrown error cannot prove the provider
         // received no work. Only failures before this boundary are free to settle.
         turnDispatchAttempted = true;
+        // Diagnostics are retained even when an adapter has no recovery
+        // classifier. Redact before bounding so partial secrets cannot leak.
+        activeTurnFailureHandler = (failure: AcpxTerminalSessionFailure) => {
+          terminalFailureClassification = classifyToolDefinitionFailure(failure)
+            ?? deps.classifyTerminalSessionFailure?.(failure, new Date(now())) ?? null;
+          terminalSessionFailure = sanitizeTerminalSessionFailure(
+            failure, prepared.env, ctx.authToken, parseObject(ctx.config.env),
+          );
+        };
         const turn = runtime.startTurn({
           handle: sessionHandle,
           text: runPrompt,
@@ -5603,16 +5642,6 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           requestId: ctx.runId,
           timeoutMs: startTimeoutMs,
           signal,
-          // The callback belongs to this turn, including when a runtime is reused.
-          // Diagnostics are retained even when an adapter has no recovery
-          // classifier. Redact before bounding so partial secrets cannot leak.
-          onTerminalSessionFailure: (failure: AcpxTerminalSessionFailure) => {
-            terminalFailureClassification = classifyToolDefinitionFailure(failure)
-              ?? deps.classifyTerminalSessionFailure?.(failure, new Date(now())) ?? null;
-            terminalSessionFailure = sanitizeTerminalSessionFailure(
-              failure, prepared.env, ctx.authToken, parseObject(ctx.config.env),
-            );
-          },
         });
         activeTurn = turn;
         // A latched sandbox duplex-channel loss otherwise has no way to reach
@@ -5806,7 +5835,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // `turn.result` settles only when the agent's provider process
         // returns or rejects; a latched loss that armed the deadline after
         // the event drain already ended must still bound this wait.
-        return await Promise.race([turn.result, lossDeadline.then(cancelDeadlineTerminal)]);
+        // The typed-failure handler belongs to this turn, including when a runtime is reused.
+        const onTerminalSessionFailure = activeTurnFailureHandler;
+        const result = turn.result.then((settled) => typedTerminalTurnResult(settled, onTerminalSessionFailure));
+        return await Promise.race([result, lossDeadline.then(cancelDeadlineTerminal)]);
       };
       const stepTurnFinalize = async (
         input: TurnFinalizeInput<AcpRuntimeTurnResult>,

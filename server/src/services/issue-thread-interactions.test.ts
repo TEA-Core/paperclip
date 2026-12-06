@@ -5,6 +5,7 @@ import { getTableName, type SQL } from "drizzle-orm";
 const mockCreateChild = vi.fn();
 
 vi.mock("./issues.js", () => ({
+  executeIssuePostCommitActions: vi.fn(async () => {}),
   issueService: () => ({
     createChild: mockCreateChild,
   }),
@@ -21,6 +22,9 @@ function createSelectChain(rows: SelectRow[] | ((table: unknown) => SelectRow[])
           return query;
         },
         where() {
+          return query;
+        },
+        orderBy() {
           return query;
         },
         for() {
@@ -64,7 +68,16 @@ function createFakeDb(args: {
     select: vi.fn(() => {
       selectCallCount += 1;
       const rows = selectCallCount === 1 ? [interactionRow] : (args.parentRows ?? []);
-      return createSelectChain(table => getTableName(table as never) === "issues" ? [{ status: "in_progress" }] : rows);
+      return createSelectChain(table => {
+        if (getTableName(table as never) === "issues") return [{
+          id: interactionRow.issueId, companyId: interactionRow.companyId, status: "in_progress",
+          assigneeAgentId: interactionRow.createdByAgentId, conversationAgentId: null,
+        }];
+        if (getTableName(table as never) === "agents") return [{
+          id: interactionRow.createdByAgentId, companyId: interactionRow.companyId, permissions: {},
+        }];
+        return rows;
+      });
     }),
     update: vi.fn((table: unknown) => ({
       set(values: Record<string, unknown>) {
@@ -463,7 +476,10 @@ describe("issueThreadInteractionService", () => {
       }),
       // Chat publication fan-out selects { conversation, endpoint } bindings; none exist here.
       select: vi.fn((fields?: Record<string, unknown>) =>
-        createSelectChain(fields && "endpoint" in fields ? [] : [interactionRow])),
+        createSelectChain(fields && "endpoint" in fields ? []
+          : fields && "permissions" in fields
+            ? [{ id: "agent-1", companyId: "company-1", permissions: null }]
+            : [interactionRow])),
       insert: vi.fn(() => ({
         values() {
           return {

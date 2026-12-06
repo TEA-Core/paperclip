@@ -1,6 +1,7 @@
 import { availableParallelism } from "node:os";
 
 import { configDefaults, defineConfig } from "vitest/config";
+import { retryReporterEnabled } from "./scripts/ci/vitest-retry.mjs";
 
 /**
  * Bound on the GLOBAL worker pool this root config drives.
@@ -83,8 +84,11 @@ export default defineConfig({
     maxWorkers,
     minWorkers: 1,
     reporters: [...configDefaults.reporters,
-      ...(process.env.GITHUB_ACTIONS === "true" ? ["./scripts/ci/test-timing-reporter.mjs"] : []),
-      ...(process.env.PAPERCLIP_CI_PROFILE === "true" ? ["./scripts/ci-profile/vitest-reporter.mjs"] : [])],
+      ...(process.env.GITHUB_ACTIONS === "true"
+        ? ["./scripts/ci/test-timing-reporter.mjs", "./scripts/ci/oversized-test-files.mjs"] : []),
+      ...(process.env.PAPERCLIP_CI_PROFILE === "true" ? ["./scripts/ci-profile/vitest-reporter.mjs"] : []),
+      // PR lanes pass --retry from scripts/run-vitest-stable.mjs; see scripts/ci/vitest-retry.mjs.
+      ...(retryReporterEnabled() ? ["./scripts/ci/retry-reporter.mjs"] : [])],
     projects: [
       "packages/shared",
       "packages/skills-catalog",

@@ -48,8 +48,10 @@ import {
   getReviewLadderStateKey,
 } from "./done-transition-guard.js";
 import { EXECUTION_RECONCILIATION_INTERVAL_MS } from "./execution-control-deadline.js";
+import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { NATIVE_STARTUP_CLEANUP_PENDING, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-runtime/native-startup-cleanup.js";
+import { releaseAbandonedNativeOwners } from "./native-runtime/native-failed-run-owner-release.js";
 
 /**
  * Terminal run states — a run in any of these is not live and cannot be
@@ -911,6 +913,24 @@ export async function reconcileAbandonedExecutionControl(
             }
             return false;
           }
+          if (coordinator && !coordinator.resultId && run.status === "running") {
+            const nativeOwnerLeaseAt = coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now
+              ? coordinator.leaseExpiresAt : null;
+            const sameRunResumeScheduled = coordinator.phase === "retryable_failure" && !coordinator.leaseOwner;
+            const nativeSettlementDue = Boolean(coordinator.controlDeadlineAt && coordinator.controlDeadlineAt <= now);
+            if (!nativeSettlementDue && (nativeOwnerLeaseAt || sameRunResumeScheduled)) {
+              await tx.update(heartbeatRuns).set({ executionControlDeadlineAt: null }).where(eq(heartbeatRuns.id, run.id));
+              return false;
+            }
+            if (nativeOwnerLeaseAt) {
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionFinalization);
+              await tx.update(nativeRunFinalizations).set({ controlDeadlineAt: nativeOwnerLeaseAt })
+                .where(eq(nativeRunFinalizations.runId, run.id));
+              await tx.update(heartbeatRuns).set({ executionControlDeadlineAt: run.executionControlDeadlineAt ? nativeOwnerLeaseAt : null })
+                .where(eq(heartbeatRuns.id, run.id));
+              return false;
+            }
+          }
           await tx
             .update(heartbeatRuns)
             .set({ executionControlDeadlineAt: null })
@@ -952,9 +972,8 @@ export async function reconcileAbandonedExecutionControl(
               .where(eq(heartbeatRuns.id, run.id));
             return false;
           }
-          const cause = "execution_finalization_deadline_exceeded";
-          const nextAction =
-            "Inspect the failed run and verify its provider has stopped. Reconcile any uncertain external action before explicitly continuing this task.";
+          const cause = EXECUTION_FINALIZATION_DEADLINE_EXCEEDED;
+          const nextAction = EXECUTION_FINALIZATION_DEADLINE_MESSAGE;
           // The deadline replaces the run's error code. Keep the earlier
           // diagnosis as its root cause, as the native finalizer does.
           const priorFailureCode = coordinator?.failureCode ?? run.errorCode;
@@ -1082,10 +1101,17 @@ export async function reconcileAbandonedExecutionControl(
       }
     }
   }));
+  // Owners left on runs that already ended outside the native executor have no
+  // control deadline; their expired lease is the due time.
+  const releasedOwners = await releaseAbandonedNativeOwners(db, now).catch((error: unknown) => {
+    logger.warn({ err: error }, "Abandoned native owner release remains pending");
+    return 0;
+  });
   return {
     scanned: due.length,
     surfaced,
     reaped: leaseReaping.reaped,
     summaryTerminalized: summaryReaping.terminalized,
+    releasedOwners,
   };
 }

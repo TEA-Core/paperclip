@@ -2476,8 +2476,11 @@ describeEmbeddedPostgres("recovery reconcileBlockedWithoutBlockers", () => {
       projectId,
       title: "Ordinary child still inherits the live source workspace",
     });
-    expect(ordinaryChild.executionWorkspaceId).toBe(workspaceId);
-    expect(ordinaryChild.executionWorkspacePreference).toBe("reuse_existing");
+    // Upstream #19860: a subtask never binds an ancestor's workspace (two
+    // writers in one folder lose each other's files); it realizes its own
+    // from the project base. Only the ADR-083 carriers stay exempt.
+    expect(ordinaryChild.executionWorkspaceId).toBeNull();
+    expect(ordinaryChild.executionWorkspacePreference).not.toBe("reuse_existing");
 
     const second = await heartbeat.reconcileExhaustedRecoveryDrain();
     expect(second.recoveryIssueMinted).toBe(0);

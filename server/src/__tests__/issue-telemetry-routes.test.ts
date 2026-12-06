@@ -1,5 +1,6 @@
 import express from "express";
 import request from "supertest";
+import { getTableName } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 
@@ -9,6 +10,7 @@ const mockIssueService = vi.hoisted(() => ({
   getWakeableParentAfterChildCompletion: vi.fn(),
   listWakeableBlockedDependents: vi.fn(),
   update: vi.fn(),
+  addComment: vi.fn(async () => ({})),
 }));
 
 const mockAgentService = vi.hoisted(() => ({
@@ -211,23 +213,38 @@ describe("issue telemetry routes", () => {
     mockDbSelectWhere.mockImplementation(() => ({
       for: () => ({
         then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
-          Promise.resolve([{
-            id: "22222222-2222-4222-8222-222222222222",
-            companyId: "company-1",
-            agentId: "agent-1",
-            contextSnapshot: { issueId: "11111111-1111-4111-8111-111111111111" },
-            permissions: null,
-          }]).then(onFulfilled, onRejected),
+          Promise.resolve([{ id: "22222222-2222-4222-8222-222222222222", companyId: "company-1", agentId: "agent-1", contextSnapshot: { issueId: "11111111-1111-4111-8111-111111111111" }, permissions: null }]).then(onFulfilled, onRejected),
       }),
       then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
-        Promise.resolve([{
+        Promise.resolve([{ id: "22222222-2222-4222-8222-222222222222", companyId: "company-1", agentId: "agent-1", contextSnapshot: { issueId: "11111111-1111-4111-8111-111111111111" }, permissions: null }]).then(onFulfilled, onRejected),
+    }));
+    mockDbSelectFrom.mockImplementation(((table: Parameters<typeof getTableName>[0]) => {
+      const tableName = getTableName(table);
+      const rows = tableName === "issues" ? [makeIssue("todo")]
+        : tableName === "agents" ? [{ id: "agent-1", companyId: "company-1", permissions: null }]
+        // merge-arming's linked-PR lookup joins external-object mentions;
+        // these fixtures have no linked PRs.
+        : tableName === "external_object_mentions" || tableName === "external_objects" ? []
+        // The landing-debt probe reads activity_log; no debt rows here.
+        : tableName === "activity_log" ? []
+        : [{
           id: "22222222-2222-4222-8222-222222222222",
           companyId: "company-1",
           agentId: "agent-1",
           contextSnapshot: { issueId: "11111111-1111-4111-8111-111111111111" },
           permissions: null,
-        }]).then(onFulfilled, onRejected),
-    }));
+        }];
+      const query: any = {
+        where: () => query,
+        orderBy: () => query,
+        for: () => query,
+        then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+          Promise.resolve(rows).then(resolve, reject),
+      };
+      query.innerJoin = () => query;
+      query.leftJoin = () => query;
+      return query;
+    }) as never);
     // Keep cold route imports in setup rather than the HTTP assertion timeout.
     await loadAppModules();
   }, 60_000);

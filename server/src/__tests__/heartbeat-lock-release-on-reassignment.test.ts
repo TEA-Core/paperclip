@@ -890,7 +890,17 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
 
       // Pause only execution of the real checkout UPDATE. No query or service
       // result is supplied by this wrapper; PostgreSQL arbitrates both writers.
-      const interceptUpdates = (client: Pick<typeof db, "update">) => {
+      // The checkout stamp now lands in a nested transaction (the agent
+      // interaction assertion's), so the wrapper follows transactions too.
+      const interceptUpdates = (client: Pick<typeof db, "update" | "transaction">) => {
+        const realTransactionOfClient = client.transaction?.bind(client);
+        if (realTransactionOfClient) {
+          client.transaction = ((work: Parameters<typeof db.transaction>[0], config: Parameters<typeof db.transaction>[1]) =>
+            realTransactionOfClient(async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
+              interceptUpdates(tx as Pick<typeof db, "update" | "transaction">);
+              return work(tx);
+            }, config)) as typeof client.transaction;
+        }
         const realUpdate = client.update.bind(client);
         client.update = ((table: Parameters<typeof db.update>[0]) => {
           const builder = realUpdate(table);

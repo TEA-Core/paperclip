@@ -1,3 +1,9 @@
+import { stageSlackFormSubmission } from "../slack/form-session.js";
+import { slackFormSubmissionEvidence } from "../slack/cloud-forms.js";
+import { slackFormOpenContext } from "../slack/cloud-forms.js";
+import { stageSlackFormOpenCallback, confirmSlackFormOpenCallback, isRetryableSlackFormUpdate } from "../slack/form-open-callback.js";
+import { SlackCloudReceiptError } from "../slack/cloud-event.js";
+import type { CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 import { notifyChatEndpointConfiguration } from "../configuration-work-notifications.js";
 import { notifyChatConnectionHealth } from "../connection-health-notifications.js";
 import { slackQuestionFormValidationError } from "../slack/question-forms.js";
@@ -116,6 +122,7 @@ import { createChatConfirmationActions } from "./confirmation-actions.js";
 type ResourceRow = typeof chatEndpointResources.$inferSelect;
 type PrincipalResolution = { principal: typeof chatExternalPrincipals.$inferSelect; userId: string | null; linkedDenied: boolean };
 type InteractionCallbacksOptions = {
+  withCredentialMutationLease?: ReturnType<typeof import("../../chat-credential-mutation-lease.js").chatCredentialMutationLease>;
   heartbeat: import("../../issue-assignment-wakeup.js").IssueAssignmentWakeupDeps;
   CAPABILITIES: Record<ChatProvider, ChatAdapterCapabilities>;
   MAX_ERROR_TEXT: number;
@@ -1005,6 +1012,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       await options.questionFormOpenAuthorizationBarrier?.();
       let providerAttempted = false;
       let attemptActionId: string | null = null;
+      const cloudForm = event.provider === "slack" ? slackFormOpenContext() : undefined;
       try {
         const attemptProviderActionId = event.event.triggerId
           ? `question_form_open_attempt:${createHash("sha256")
@@ -1017,7 +1025,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
               )
               .digest("hex")}`
           : null;
-        const preflight = await db.transaction(async (tx) => {
+        const runPreflight = (lease?: CredentialMutationLeaseGuard) => db.transaction(async (tx) => {
           await requireCurrentExternalActionAuthorization(tx, {
             conversationId: conversation.id,
             endpointId: record.endpoint.id,
@@ -1056,6 +1064,9 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
             })
             .onConflictDoNothing()
             .returning({ id: chatActions.id });
+          if (cloudForm) return stageSlackFormOpenCallback(tx, { context: cloudForm, lease, resolved,
+            companyId: record.endpoint.companyId, endpointId: record.endpoint.id, conversationId: conversation.id,
+            principalId: principal.principal.id, attemptProviderActionId, attemptActionId: attempt?.id ?? null });
           return attempt
             ? {
                 kind: "ready" as const,
@@ -1064,6 +1075,10 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
               }
             : { kind: "duplicate" as const };
         });
+        if (cloudForm && !options.withCredentialMutationLease) throw new SlackCloudReceiptError("form_credential_lease_unavailable", "retry");
+        const preflight = cloudForm
+          ? await options.withCredentialMutationLease!(record.endpoint, lease => runPreflight(lease))
+          : await runPreflight();
         if (preflight.kind === "denied") return deny(safelyKnown);
         if (preflight.kind === "duplicate") {
           if (event.provider === "discord") {
@@ -1116,6 +1131,8 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
           if (event.provider === "discord") return deny(safelyKnown);
           return;
         }
+        if (cloudForm) await db.transaction(tx => confirmSlackFormOpenCallback(tx, { context: cloudForm,
+          companyId: record.endpoint.companyId, endpointId: record.endpoint.id, principalId: principal.principal.id }));
         if (attemptActionId) {
           const [settledAttempt] = await db
             .update(chatActions)
@@ -1142,6 +1159,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
           return deny(safelyKnown);
         }
         if (!providerAttempted) throw error;
+        if (isRetryableSlackFormUpdate(cloudForm, error)) throw error;
         await recordModalOpenFailure(
           record.endpoint,
           event,
@@ -1734,6 +1752,12 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       }
       return { action: "clear" };
     };
+    const persistSlackFormTerminal = async (tx: DbTransaction, resolved: IssueThreadInteraction) => {
+      if (event.provider !== "slack" || !slackFormSubmissionEvidence()) return;
+      await stageSlackFormSubmission(tx, { companyId: record.endpoint.companyId, endpointId: record.endpoint.id,
+        conversationId: conversation.id, principalId: principal.principal.id, authorizedUserId: principal.userId!,
+        runtimeGeneration: runtimeContext.generation, submitReceiptId: loaded.actionRowId, publicationId: originalPublication.id, resolved });
+    };
     if (loaded.status === "processed") {
       if (!isExactProcessedReplay(loaded)) {
         return deny(
@@ -1744,6 +1768,13 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
           },
           loaded.payload,
         );
+      }
+      if (event.provider === "slack" && slackFormSubmissionEvidence()) {
+        await db.transaction(async tx => {
+          await requireCurrentExternalActionAuthorization(tx, { conversationId: conversation.id, endpointId: event.endpointId,
+            expectedUserId: principal.userId!, principalId: principal.principal.id, runtimeContext });
+          await persistSlackFormTerminal(tx, interaction!);
+        });
       }
       if (event.event.relatedThread) {
         await recordCurrentMicrosoftTeamsRoute(
@@ -1895,6 +1926,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
               interactionId: resolved.id,
             });
             if (!completed) throw denialError();
+            await persistSlackFormTerminal(tx, resolved);
             await tx
               .update(chatActions)
               .set({
@@ -1981,6 +2013,12 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
         ).find((candidate) => candidate.id === interaction.id);
         if (!currentInteraction || currentInteraction.status === "pending") {
           return false;
+        }
+        if (event.provider === "slack" && slackFormSubmissionEvidence() && currentInteraction.status === "answered"
+          && currentInteraction.resolvedByUserId === principal.userId) {
+          await requireCurrentExternalActionAuthorization(tx, { conversationId: conversation.id, endpointId: event.endpointId,
+            expectedUserId: principal.userId!, principalId: principal.principal.id, runtimeContext });
+          await persistSlackFormTerminal(tx, currentInteraction);
         }
         await enqueueTerminalIssueInteractionChatPublications(
           tx,

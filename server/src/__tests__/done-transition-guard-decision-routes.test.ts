@@ -747,6 +747,59 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     });
   }
 
+  it("a native reviewer is refused the approval PATCH and can still decide through the comment door", async () => {
+    // Stated fold residual: upstream #20373's deferred native stage approval
+    // is not adopted, so the native run that owns the task gets the finish
+    // refusal on PATCH — and the sanctioned decision path that works on this
+    // fork is the comment door, which decides the stage and closes with the
+    // done-transition guards. No PATCH/finish ping-pong is required.
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("NATLOOP");
+    const runId = await seedRun(companyId, reviewerAgentId, issueId);
+    await db.update(heartbeatRuns).set({ runtimeMode: "native" }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    currentActor = agentActor(companyId, reviewerAgentId, runId);
+    mockUnmergedBranch();
+
+    const refused = await request(app)
+      .patch(`/api/issues/${identifier}`)
+      .send({ status: "done", comment: "Approved: verified the heading and signup action." });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: "done" });
+    expect(await statusOf(issueId)).toBe("in_review");
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
+
+    const branchName = `${identifier}-test-branch`;
+    const headSha = "0123456701234567012345670123456701234567";
+    await seedAuthorizedDeliveryReceipt(companyId, issueId, headSha, branchName, 42);
+    certifiedDelivery.headSha = headSha;
+    mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+    mockResolveSecretValue.mockResolvedValue("test-token");
+    mockGhFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/compare/")) return new Response(JSON.stringify({ ahead_by: 3 }), { status: 200 });
+      if (url.includes("/pulls?")) {
+        return new Response(
+          JSON.stringify([{ number: 42, draft: false, merged: false, merged_at: null, head: { ref: branchName }, title: `${identifier}: fix the thing`, body: null }]),
+          { status: 200 },
+        );
+      }
+      if (url.includes(`/pulls/42`)) return new Response(JSON.stringify({ head: { sha: headSha } }), { status: 200 });
+      if (url.includes("/commits/")) return new Response(JSON.stringify({ sha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" }), { status: 200 });
+      if (url.includes("/statuses/")) return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+      return new Response(JSON.stringify({}), { status: 404 });
+    });
+
+    const decided = await request(app)
+      .post(`/api/issues/${identifier}/comments`)
+      .send({
+        body: "## Review: APPROVED\n\nShip it.\n\nClosed at Tier 2 (live): probe `curl -sf https://tea-core.example/healthz` head 7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19 post-merge: reviewer probe verified the patched path on the PR head.",
+      });
+    expect(decided.status, JSON.stringify(decided.body)).toBe(201);
+    expect(await statusOf(issueId)).toBe("done");
+    const decisions = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({ outcome: "approved" });
+  });
+
   it("PATCH: a final-stage approval on an UNMERGED branch now goes through (decision-carrying carve-out, SUP-13290)", async () => {
     const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview("D13185A");
     currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));

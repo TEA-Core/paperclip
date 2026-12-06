@@ -21,7 +21,8 @@ const DEFAULT_LIVENESS_TIMEOUT_MS = 90_000;
 
 export type RunnerIngressFailureCode =
   | "runner_ingress_unavailable"
-  | "runner_ingress_auth_failed";
+  | "runner_ingress_auth_failed"
+  | "runner_connection_lease_expired";
 
 export class RunnerIngressConnectionError extends Error {
   constructor(
@@ -304,6 +305,8 @@ export interface RunnerPrpOutboundHandle {
   readonly ready: Promise<void>;
   /** Rejects only when active-run recovery has exhausted its fixed budget. */
   readonly failure: Promise<never>;
+  /** Stop liveness and reconnect work, preserving an established receive/ACK path. */
+  quiesce(): void;
   close(): Promise<void>;
 }
 
@@ -336,6 +339,7 @@ export function connectRunnerPrpIngress(input: {
   let readyResolve!: () => void;
   let readyReject!: (error: unknown) => void;
   let readySettled = false;
+  let stopLiveness = () => {};
   const ready = new Promise<void>((resolve, reject) => {
     readyResolve = resolve;
     readyReject = reject;
@@ -354,6 +358,10 @@ export function connectRunnerPrpIngress(input: {
   const loop = (async () => {
     let attempt = 0;
     let recoveryDeadline = startupDeadline;
+    // A runner whose connection lease lapsed exits without another
+    // authenticated frame. Keep the authority's reason so the run log and the
+    // terminal error name it instead of a generic transport loss.
+    let leaseFailureCode: RunnerIngressFailureCode | null = null;
     while (!abort.signal.aborted) {
       try {
         input.onStateChange?.(attempt === 0 ? "connecting" : "reconnecting");
@@ -381,22 +389,32 @@ export function connectRunnerPrpIngress(input: {
             "Runner ingress did not complete PRP authentication before the deadline.",
           );
         }
+        if (abort.signal.aborted) return;
         if (!readySettled) {
           readySettled = true;
           readyResolve();
         }
         input.onStateChange?.("authenticated");
+        if (abort.signal.aborted) return;
         attempt = 0;
-        const stopLiveness = opened.wire.monitorLiveness({
+        leaseFailureCode = null;
+        stopLiveness = opened.wire.monitorLiveness({
           intervalMs: input.livenessIntervalMs ?? DEFAULT_LIVENESS_INTERVAL_MS,
           timeoutMs: input.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS,
         });
+        if (abort.signal.aborted) { stopLiveness(); return; }
         try {
           await socketClosed(opened.wire);
         } finally {
           stopLiveness();
         }
+        if (abort.signal.aborted) return;
         recoveryDeadline = Date.now() + recoveryGraceMs;
+        const leaseFailure = input.authority.connectionLeaseFailure ?? null;
+        if (leaseFailure) {
+          leaseFailureCode = "runner_connection_lease_expired";
+          input.onStateChange?.("reconnecting", leaseFailureCode);
+        }
       } catch (error) {
         // close() owns intentional shutdown. openEndpoint rejects its pending
         // handshake when the abort signal fires, but that cancellation is not
@@ -431,8 +449,16 @@ export function connectRunnerPrpIngress(input: {
           }
         }
         if (Date.now() >= recoveryDeadline) {
+          // A lapsed lease is the root cause even when a later reconnect
+          // fails authentication; keep that failure as the cause.
           const terminal =
-            failure instanceof RunnerIngressConnectionError
+            leaseFailureCode !== null
+              ? new RunnerIngressConnectionError(
+                  leaseFailureCode,
+                  "The runner's connection lease expired before it was renewed.",
+                  { cause: failure },
+                )
+              : failure instanceof RunnerIngressConnectionError
               ? failure
               : new RunnerIngressConnectionError(
                   statusCode === 401 || statusCode === 403
@@ -461,6 +487,11 @@ export function connectRunnerPrpIngress(input: {
   return {
     ready,
     failure,
+    quiesce() {
+      stopLiveness();
+      // Established wires removed their handshake abort listener. Keep their ACK path.
+      abort.abort();
+    },
     async close() {
       abort.abort();
       await Promise.all([...ownedWires].map(closeOwnedWire));

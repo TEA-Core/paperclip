@@ -190,7 +190,7 @@ export function publishActivity(publication: ActivityPublication) {
   } finally { finish(); }
 }
 
-export async function persistActivity(db: Db, input: LogActivityInput) {
+export async function persistActivity(db: Db, input: LogActivityInput, receipt?: { id: string }) {
   const redactedDetails = await redactActivityDetails(db, input.authorization ? { ...input.details, permissionDecision: input.authorization, ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}) } : input.details ?? null);
   const run = await lookupActivityRun(db, input);
   // An issue.updated run id is ownership proof, so only an authenticated run
@@ -226,6 +226,7 @@ export async function persistActivity(db: Db, input: LogActivityInput) {
   // `activity_log_board_api_key_id_board_api_keys_id_fk` foreign key and cost us the whole audit row.
   const boardApiKeyId = isUuidLike(input.boardApiKeyId ?? "") ? input.boardApiKeyId : null;
   const insert = (runner: Db) => runner.insert(activityLog).values({
+    ...(receipt ? { id: receipt.id } : {}),
     companyId: input.companyId,
     actorType: input.actorType,
     actorId: input.actorId,

@@ -1,6 +1,12 @@
 {
   "$comment": "Per-suite wall-clock durations (ms) for the general-server Vitest lane, used by scripts/general-server-shard.mjs. Regenerated 2026-11-29 from three successful TEA-Core/paperclip actions runs of pr.yml: 46235095439 (merge_group, head c9d8039a583034b375b0adce581bfd9324c95637), 46233723288 (pull_request, head 633afe2e744e1a62ecb629b67a33268ef8652a93) and 46232519735 (pull_request, head 38474f38dde41cc43704e9fd3c01bc6fbc2d3c03). Each run's five General tests (server (N/5)) job logs contain 200 suite completions per job (1000 suites, every general-server suite selected at that time). Each per-run weight is the completion timestamp delta from the preceding suite completion, or from the Vitest RUN line for the first suite, so it includes collection, imports, setup and test time with one worker, including skipped-suite overhead. The stored weight is the median of the three per-run weights, which damps one-off noisy-runner outliers. These weights only change assignment, never suite selection. See the source run job logs to repeat the collection. Folded 2026-11 with upstream's refresh: suites only upstream carries take upstream's median per-file cost (scripts/ci/refresh-test-durations.mjs, protected-master Cloud readiness run 41300933157); suites measured here keep this fork's weight. Regenerate with the fork pipeline's logs to replace both.",
   "unit": "ms",
+  "sources": [],
+  "coverage": {
+    "measured": 1580,
+    "withSetup": 1580,
+    "inventory": 1580
+  },
   "durations": {
     "server/scripts/bundle-runtime.test.mjs": 1146,
     "server/scripts/prepare-runner-vendor.test.mjs": 707,
@@ -1561,11 +1567,17 @@
     "server/src/services/tool-discovery-scheduler.test.ts": 194,
     "server/src/services/tool-profile-binding-precedence.test.ts": 168,
     "server/src/services/usage-receipts-read.test.ts": 4001,
-    "server/src/services/vercel-connect.test.ts": 226,
-    "server/src/services/workspace-git-operation-scheduler.test.ts": 1690,
-    "server/src/services/workspace-git-snapshot-streaming.test.ts": 114202,
+    "server/src/services/vercel-connect.test.ts": 163,
+    "server/src/services/workspace-git-operation-scheduler.test.ts": 1674,
+    "server/src/services/workspace-git-snapshot-streaming.test.ts": 30880,
+    "server/src/services/workspace-recovery-admission.test.ts": 66000,
+    "server/src/services/workspace-recovery-preparation-dispatch.test.ts": 101000,
+    "server/src/services/workspace-recovery-preparation-gates.test.ts": 60000,
+    "server/src/services/workspace-recovery-preparation-proof.test.ts": 91000,
+    "server/src/services/workspace-recovery-preparation.test.ts": 136000,
+    "server/src/services/workspace-recovery-retry-copyback.test.ts": 66000,
     "server/src/services/workspace-recovery-source.test.ts": 7319,
-    "server/src/services/workspace-recovery.test.ts": 309441,
+    "server/src/services/workspace-recovery-warm-handoff.test.ts": 116000,
     "server/src/services/workspace-restore-reconciliation.test.ts": 5517,
     "server/src/services/workspace-runtime-exposure-backfill.test.ts": 2929,
     "server/src/services/workspace-runtime-exposure.test.ts": 16327,
@@ -1601,6 +1613,20 @@
           "server/src/services/native-runtime/native-runner-restart-preparation.integration.test.ts": 155000,
           "server/src/services/native-runtime/native-runner-restart-checkpoint-cost.integration.test.ts": 187000,
           "server/src/services/native-runtime/native-runner-restart-diskless.integration.test.ts": 172000
+        }
+      },
+      "server/src/services/workspace-recovery.test.ts": {
+        "sourceRun": 42296943853,
+        "sourceDurationMs": 636000,
+        "apportionedBy": "Local per-file test time for the same tests, averaged over a whole-file run and per-file runs; the predecessor's current CI cost (636s, master runs 42296943853 and 42294279748) is divided in those proportions.",
+        "files": {
+          "server/src/services/workspace-recovery-admission.test.ts": 66000,
+          "server/src/services/workspace-recovery-preparation-dispatch.test.ts": 101000,
+          "server/src/services/workspace-recovery-preparation-gates.test.ts": 60000,
+          "server/src/services/workspace-recovery-preparation-proof.test.ts": 91000,
+          "server/src/services/workspace-recovery-preparation.test.ts": 136000,
+          "server/src/services/workspace-recovery-retry-copyback.test.ts": 66000,
+          "server/src/services/workspace-recovery-warm-handoff.test.ts": 116000
         }
       }
     }

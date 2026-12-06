@@ -921,7 +921,7 @@ jobs:
       - name: Run two-real-uid worktree state partition probe
         run: |
           changed="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
-          if ! printf '%s\n' "$changed" | grep -qE 'dev-runner-worktree\.ts|worktree-config\.ts|provision-worktree\.sh'; then
+          if ! printf '%s\n' "$changed" | grep -qE 'dev-runner-worktree\.ts|worktree-config\.ts|setup-paperclip-worktree\.sh'; then
             echo "No uid-scoped worktree-state files changed on this PR — probe not applicable."
             exit 0
           fi

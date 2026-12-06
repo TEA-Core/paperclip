@@ -12,6 +12,7 @@ import { notifyGitRestorePointWork } from "./git-restore-point-ledger.js";
 import { abandonGitRestorePoint, activateGitRestorePoints, readRestorePointObject, storeSealedRestorePoint } from "./git-restore-point-storage.js";
 import { allocatedBytes, describeGitExpirationFailure, expirationScope, isGitWorkspaceExpirationEligible, type GitExpirationFailure } from "./git-workspace-expiration.js";
 import { IsolatedRepositorySourceBusy, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
+import { ensureIsolatedWorkspaceParent } from "./isolated-task-directory.js";
 import { logActivity } from "./activity-log.js";
 import {
   captureTaskDirectorySnapshot,
@@ -369,7 +370,8 @@ export async function restoreIsolatedTaskDirectory(input: {
   if (!await isIsolatedTaskDirectoryWorkspace(input.workspace)) throw new TaskDirectoryRestoreFailure("task_directory_identity_changed");
   const cwd = input.workspace.cwd!;
   const parent = path.dirname(cwd);
-  await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+  // SUP-26297: group-shared ancestors (see isolated-task-directory.ts).
+  await ensureIsolatedWorkspaceParent(parent);
   if (await fs.realpath(parent) !== parent) throw new TaskDirectoryRestoreFailure("task_directory_identity_changed");
   const ref = validateTaskDirectoryRestorePointRef(state.restorePoint, input.workspace);
   if (await directoryState(cwd) === "present") {

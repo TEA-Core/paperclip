@@ -6,7 +6,7 @@ import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { and, asc, desc, eq, inArray, isNull, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRuns, issueRecoveryActions, issues, workspaceOperations } from "@paperclipai/db";
+import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import type {
   IssueRecoveryAction,
@@ -21,6 +21,7 @@ import { REVIEW_PARTICIPANT_LIVE_WINDOW_MS, participantRanSince } from "./recove
 
 import { isRecoveryActionBoardParked, recoveryActionNotBoardParked } from "./recovery-carrier-park-state.js";
 import { isNativeWorkspaceFinalizationOperationActive } from "./workspace-operations.js";
+import { exhaustedSystemRecoveryAction, readSystemRecovery } from "./system-recovery-state.js";
 
 const ACTIVE_RECOVERY_ACTION_STATUSES = ["active", "escalated"] as const satisfies readonly IssueRecoveryActionStatus[];
 const MAX_UPSERT_RETRIES = 3;
@@ -128,6 +129,14 @@ export type ResolveIssueRecoveryActionInput = {
   boardResolution?: boolean;
 };
 
+/** A spent saved-work recovery is described from its current state. Text saved
+ * by an older release could ask a person to inspect the run's environment. */
+function readModelNextAction(row: IssueRecoveryActionRow): string {
+  const system = readSystemRecovery(row.evidence);
+  return system?.state === "exhausted" && row.evidence?.workspaceRecovery
+    ? exhaustedSystemRecoveryAction(system, row.evidence) : row.nextAction;
+}
+
 function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
   return {
     id: row.id,
@@ -144,7 +153,7 @@ function toReadModel(row: IssueRecoveryActionRow): IssueRecoveryAction {
     cause: row.cause,
     fingerprint: row.fingerprint,
     evidence: row.evidence,
-    nextAction: row.nextAction,
+    nextAction: readModelNextAction(row),
     wakePolicy: row.wakePolicy,
     monitorPolicy: row.monitorPolicy,
     attemptCount: row.attemptCount,
@@ -1250,6 +1259,15 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
       const pending = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
         .where(and(...predicates)).limit(1);
       if (!pending.length) return [];
+      // Resolving another attention releases this issue's preserved Native
+      // waiter to one normal inspection. No recurring monitor or new turn.
+      const [waiter] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId)).where(and(
+          eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.sourceIssueId),
+          eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId),
+          isNotNull(nativeRunFinalizations.leaseOwner), inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted"]),
+        )).limit(1);
+      if (waiter) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionFinalization);
       await notifyIssueRecovery(tx, { companyId: input.companyId });
       await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });

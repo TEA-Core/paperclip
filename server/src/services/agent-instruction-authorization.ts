@@ -36,6 +36,7 @@ export async function resolveInstructionActor(
       type: "board",
       userId: actor.userId,
       source: actor.source,
+      keyId: actor.keyId,
       ignoreInstanceAdmin: actor.ignoreInstanceAdmin,
     };
   }

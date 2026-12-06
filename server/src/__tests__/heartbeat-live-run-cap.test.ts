@@ -17,6 +17,7 @@ import {
   heartbeatRuns,
   instanceSettings,
   issues,
+  runIdentityContexts,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -724,6 +725,18 @@ describeEmbeddedPostgres("SUP-24563 global live-run cap admission", () => {
 
     expect(await statusOf(queued)).toBe("queued");
     expect(await heartbeat.getLiveRunCapStatus()).toMatchObject({ liveRuns: 1 });
+  });
+
+  it("(l2) a workspace-preparation-only run owns no execution identity", async () => {
+    await seedCompany();
+    await setCap(10);
+    const queued = await seedQueuedRun(await seedAgent("PrepOnly"), "human_board");
+
+    await heartbeat.prepareWorkspaceForSelfDeclaredRun(queued);
+
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued));
+    expect(run?.activeIdentityContextId ?? null).toBeNull();
+    expect(await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, queued))).toEqual([]);
   });
 
   // ─── (m) round 2: a corrupt stored setting fails closed ──────────────────

@@ -19,7 +19,7 @@ import path from "node:path";
 // no shim is present), the script falls back to a current-uid install, which is
 // the same code path the fleet takes for the tree it already owns.
 
-const script = new URL("../provision-worktree.sh", import.meta.url).pathname;
+const script = new URL("../setup-paperclip-worktree.sh", import.meta.url).pathname;
 
 const cleanupDirs = [];
 
@@ -212,9 +212,9 @@ function makeScriptWithShim(shimPath) {
   assert.equal(
     source.split(SHIM_PATH_ASSIGNMENT).length - 1,
     1,
-    "provision-worktree.sh must assign the shim path exactly once",
+    "setup-paperclip-worktree.sh must assign the shim path exactly once",
   );
-  const copy = path.join(makeTempDir("paperclip-nm-script-"), "provision-worktree.sh");
+  const copy = path.join(makeTempDir("paperclip-nm-script-"), "setup-paperclip-worktree.sh");
   fs.writeFileSync(copy, source.replace(SHIM_PATH_ASSIGNMENT, `agent_spawn_shim="${shimPath}"`));
   return copy;
 }

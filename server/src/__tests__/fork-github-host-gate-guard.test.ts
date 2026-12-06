@@ -125,6 +125,9 @@ describe("fold decision D1 call-site guard", () => {
       resolveManagedGitHubCredential: {
         "services/git-credentials.ts": 1,
         "services/github-operation-credentials.ts": 1,
+        // Upstream's link preview resolves only the viewer's own connection
+        // for a board read: TOOL-PLANE per D1, never a run's environment.
+        "services/github-link-preview.ts": 1,
         // Upstream's project Git authorization (private project sources) is TOOL-PLANE per D1:
         // the control plane clones with the board-consented project grant; the token is
         // transient and never projected into a run's environment.

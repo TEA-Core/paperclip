@@ -13,12 +13,12 @@ vi.mock("node:child_process", async (importOriginal) =>
   (await import("./helpers/agents-gid.js")).mockAgentsGroupLookup(await importOriginal()));
 
 const agentsGid = assignableAgentsGid();
+import { agentFileStore, snapshotAgentFiles } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { instructionBytes, instructionPath, materializeInstructionBytes, readInstructionBytes } from "../services/agent-instruction-files.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import type { AuthorizationActor } from "../services/authorization.js";
-import { agentFileStore } from "../services/agent-file-store.js";
 import { changeConsentGateService, type ConsumedChangeConsent } from "../services/change-consent-gate.js";
 import { upsertAgentInstructionsFileSchema } from "@paperclipai/shared";
 
@@ -149,6 +149,48 @@ describe("canonical instruction revisions", () => {
     } finally {
       process.umask(previousUmask);
     }
+  });
+  it("checks changed supporting instructions during bulk synchronization without rescanning historical mentions", async () => {
+    const historical = `Existing [@Target](agent://${agentId}) reference`;
+    await fs.writeFile(path.join(root, "NOTES.md"), historical);
+    await base();
+    const sourceDir = path.join(home, `incoming-${randomUUID()}`);
+    await fs.cp(root, sourceDir, { recursive: true });
+    const baseline = await snapshotAgentFiles(root);
+    await db.update(agents).set({ permissions: { interactions: { canMentionAgents: false } } }).where(eq(agents.id, actorId));
+    await fs.writeFile(path.join(sourceDir, "other.md"), "Unrelated instructions");
+    await agentFileStore(db).apply({ ...target(), sourceDir, baseline }, actor);
+    expect(await fs.readFile(path.join(root, "other.md"), "utf8")).toBe("Unrelated instructions");
+    const nextBaseline = await snapshotAgentFiles(root);
+    await fs.writeFile(path.join(sourceDir, "NOTES.md"), `${historical} changed`);
+    await expect(agentFileStore(db).apply({ ...target(), sourceDir, baseline: nextBaseline }, actor))
+      .rejects.toMatchObject({ status: 403, details: { permission: "canMentionAgents" } });
+    expect(await fs.readFile(path.join(root, "NOTES.md"), "utf8")).toBe(historical);
+  });
+  it("exposes recorded creation dates and update dates for root and supporting files", async () => {
+    const files = agentFileStore(db);
+    const instructions = agentInstructionsService(db);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const supporting = "NOTES.md";
+    const created = await files.write({ ...target(), path: supporting, bytes: Buffer.from("first"), baseHash: null }, actor);
+    const first = await instructions.readFile(agent!, supporting);
+    expect(Number.isFinite(Date.parse(first.createdAt!))).toBe(true);
+    expect(first.updatedAt).toBeUndefined();
+    await files.write({ ...target(), path: supporting, bytes: Buffer.from("second"), baseHash: created.contentHash }, actor);
+    // The file-storage pool has two connections. Concurrent locked reads must
+    // reuse their transactions for metadata rather than wait on a third lease.
+    const [updated] = await Promise.all([
+      instructions.readFile(agent!, supporting), instructions.getBundle(agent!),
+      instructions.readFile(agent!, supporting), instructions.getBundle(agent!),
+    ]);
+    expect(updated.createdAt).toBeUndefined();
+    expect(Date.parse(updated.updatedAt!)).toBeGreaterThanOrEqual(Date.parse(first.createdAt!));
+    // The root file uses the revision-compatible API, with the same recorded dates.
+    await fs.unlink(path.join(root, entryFile));
+    const rootCreated = await save("new root", null);
+    expect(await instructions.getFileDates(agent!, entryFile, rootCreated.revision.contentHash)).toHaveProperty("createdAt");
+    const rootUpdated = await save("updated root", rootCreated.revision.id);
+    expect(await instructions.getFileDates(agent!, entryFile, rootUpdated.revision.contentHash)).toHaveProperty("updatedAt");
   });
   it("reads peer instructions with read-only agent and responsible-user grants but denies saves", async () => {
     await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
