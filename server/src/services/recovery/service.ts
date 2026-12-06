@@ -7990,7 +7990,23 @@ export function recoveryService(
             fingerprint: holdFingerprint,
           },
         });
-        return;
+        // A retained successor (queued, or cancelled awaiting its recovery
+        // retry) still needs its stranded recovery below; surfacing the hold
+        // must not strand it. Hold-only issues stop here as before.
+        const [successorRun] = await db
+          .select({ id: heartbeatRuns.id })
+          .from(heartbeatRuns)
+          .where(and(
+            eq(heartbeatRuns.companyId, issue.companyId),
+            inArray(heartbeatRuns.status, ["queued", "cancelled"]),
+            or(
+              eq(heartbeatRuns.issueId, issue.id),
+              eq(heartbeatRuns.nativeIssueId, issue.id),
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+            ),
+          ))
+          .limit(1);
+        if (!successorRun) return;
       }
 
       // A board-owned recovery action is already the durable, human-owned
@@ -8001,7 +8017,11 @@ export function recoveryService(
         issue.companyId,
         issue.id,
       );
-      if (activeRecoveryAction?.ownerType === "board") {
+      // The execution-hold surface above owns no continuation (its wake
+      // policy is null); it must not read as the board-owned continuation
+      // this skip protects.
+      if (activeRecoveryAction?.ownerType === "board"
+        && activeRecoveryAction.cause !== "execution_hold_unresolved") {
         result.skipped += 1;
         return;
       }

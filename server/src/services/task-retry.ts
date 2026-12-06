@@ -299,8 +299,21 @@ function admitTaskRetry(input: TaskRetryRequest) {
       // a Retry is measured against.
       sql`${heartbeatRuns.contextSnapshot}->>'source' is distinct from 'issue_recovery_action'`))
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    // A Retry measured against a run whose bounded retry already produced a
+    // successor is not stale: the click joins that scheduled work below
+    // (attachedToExistingWork), it does not start a second chain.
+    let observedIsAncestor = input.observedRunId === latest.id;
+    if (!observedIsAncestor && input.observedRunId) {
+      let cursor: string | null = latest.retryOfRunId;
+      for (let hops = 0; cursor && hops < 16; hops += 1) {
+        if (cursor === input.observedRunId) { observedIsAncestor = true; break; }
+        const [parent] = await tx.select({ retryOfRunId: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, cursor)));
+        cursor = parent?.retryOfRunId ?? null;
+      }
+    }
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
-        latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
+        latest.agentId !== issue.assigneeAgentId || !observedIsAncestor) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
     let active = (await tx.select().from(agentWakeupRequests).where(and(

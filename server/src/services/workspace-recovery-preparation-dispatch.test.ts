@@ -214,8 +214,10 @@ describe("automatic retained workspace recovery", () => {
         return;
       }
       if (unavailableCatalog) {
+        // Fork: heartbeat failure messages carry the owning issue's
+        // attribution suffix (stack-admin gate attribution).
         expect(completed).toMatchObject({ status: "failed", errorCode: "setup_failed",
-          error: "Repository access is no longer available; refresh the repository catalog" });
+          error: expect.stringContaining("Repository access is no longer available; refresh the repository catalog (issue: ") });
         expect(inputs).toHaveLength(0); expect(startTurn).not.toHaveBeenCalled();
         const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
         expect(await readFile(path.join(workspace.cwd!, "saved.txt"), "utf8")).toBe("finished work\n");
