@@ -62,10 +62,9 @@ async function createApp(
     where: (predicate: unknown) => { mockReplayWhere(predicate); return mockReplayBlocks(); },
     limit: mockReplayBlocks,
   };
-  app.use("/api", issueTreeControlRoutes({ select: () => query } as any, { pluginWorkerManager }));
-  app.use(reportUnexpectedRouteError("issue-tree-control-routes"));
   app.use("/api", issueTreeControlRoutes({ select: () => query, selectDistinct: () => query } as any,
     { pluginWorkerManager }));
+  app.use(reportUnexpectedRouteError("issue-tree-control-routes"));
   app.use(errorHandler);
   return app;
 }
