@@ -3270,7 +3270,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       },
       orphanLease: scope => sweepOrphanedActiveLeases({ ...scope, backoffMs: 5 * 60_000 }),
       shutdown: scope => sweepLegacyShutdownWorkspaceSettlements(db, new Date(), scope),
-      agent: scope => createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() => new Set([...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys()].filter(isUuidLike)), scope),
+      agent: scope => createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(liveRunIds, scope),
       enabled,
     }, canRun);
   }
