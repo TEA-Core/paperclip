@@ -1077,6 +1077,13 @@ export function pluginRoutes(
       return;
     }
 
+    // Fork: a supplied-but-malformed run id (0, false, "") is an
+    // invalid_run_id rejection from canonicalizeUuid, not a missing field;
+    // validate it before the falsy presence check below can swallow it.
+    if (requestedRunContext.runId !== undefined) {
+      canonicalizeUuid(requestedRunContext.runId);
+    }
+
     if (!requestedRunContext.agentId || !requestedRunContext.runId || !requestedRunContext.companyId) {
       res.status(400).json({
         error: '"runContext" must include agentId, runId, and companyId',

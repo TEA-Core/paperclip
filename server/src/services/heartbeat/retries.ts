@@ -85,10 +85,12 @@ import {
   readWorkspaceBusyWait,
   workspaceBusyWaitKey,
   type WorkspaceBusyWait,
+  allowsIssueInteractionWake,
   isNonAssigneeWorkspaceBusyRetry,
   isResolvedInteractionContinuationWakeContext,
   isPreparationWaitRetryReason,
 } from "../../modules/run-dispatch/index.js";
+import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 
 import type { AppendHeartbeatRunEventInput } from "../heartbeat-run-events.js";
 import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -1161,7 +1163,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         // Upstream subscription-wait retries keep the task claim: the assignee's
         // successor must hold the execution lock the cancelled run held.
         const handsLockToAiConnectionRetry =
-          (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) && !!issueId &&
+          (retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON
+            // An assignee's directory-busy deferral keeps the task claim the
+            // same way: the scheduled retry owns execution until promotion.
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON) && !!issueId &&
           !isNonAssigneeWorkspaceBusyRetry(retryReason, contextSnapshot);
         if (handsLockToAiConnectionRetry) {
           // The issue row is locked above. Recheck after the preflight gate so
@@ -1707,8 +1712,20 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (executionRetryAttemptCount(run, AGENT_DIRECTORY_BUSY_RETRY_REASON) >= AGENT_DIRECTORY_BUSY_MAX_DEFERRALS) return false;
     const now = new Date();
     const runContext = parseObject(run.contextSnapshot);
+    // Upstream stamps `aiConnectionNonAssigneeCommentWake` on the run at
+    // claim time (run-dispatch's not-stale path); the fork's claim keeps its
+    // own staleness policy and does not, so derive the same fact here from
+    // the issue's assignee for an interaction wake.
+    const deferralIssueId = readNonEmptyString(runContext.issueId) ?? run.issueId ?? null;
+    const deferralIssueAssignee = deferralIssueId
+      ? await db.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues)
+        .where(and(eq(issues.id, deferralIssueId), eq(issues.companyId, run.companyId)))
+        .then((rows) => rows[0]?.assigneeAgentId ?? null)
+      : null;
     const admittedNonAssignee = parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true
-      || isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, runContext);
+      || isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, runContext)
+      || (allowsIssueInteractionWake(runContext, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
+        && deferralIssueAssignee !== null && deferralIssueAssignee !== run.agentId);
     const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
       error: deferral.message, errorCode: AGENT_DIRECTORY_BUSY_ERROR_CODE, finishedAt: now,
       resultJson: {

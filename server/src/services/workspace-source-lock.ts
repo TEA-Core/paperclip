@@ -150,7 +150,11 @@ export async function retainManagedProjectSource(db: Db, companyId: string, cwd:
 
 export async function workspaceSourceIdentities(companyId: string, cwd: string) {
   cwd = await canonicalRepositoryRoot(cwd);
-  const git = await readWorkspaceGitSourceRoots(cwd, { ancestors: true });
+  // A checkout Git cannot read (e.g. an unreadable `.git`) yields no git
+  // roots here: lock scoping falls back to the path identities, and the
+  // recorded-branch drift guard downstream refuses the start as
+  // checkout_unreadable instead of this scoping read failing the request.
+  const git = await readWorkspaceGitSourceRoots(cwd, { ancestors: true }).catch(() => null);
   const roots = [cwd, ...(git ? [git.root, git.gitDirectory.path, git.commonDirectory.path,
     ...git.objectDirectories.map(directory => directory.path)] : [])];
   const projectIds = new Set<string>(), issueIds = new Set<string>(), unownedPaths: string[] = [];
