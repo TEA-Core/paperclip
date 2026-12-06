@@ -132,6 +132,7 @@ import {
   issueRecoveryActions,
   issueRelations,
   issues,
+  issueThreadInteractions,
   issueWatchdogs,
 } from "@paperclipai/db";
 import {
@@ -2202,6 +2203,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (staleness.defer) return null;
     }
 
+    if (issueId && isResolvedInteractionContinuationWakeContext(context)) {
+      // An answer saved before the task completed is owed delivery: reopen
+      // the settled card for the continuation, as upstream's release does
+      // (wake-queue owedInteractionAnswer), so checkout can proceed.
+      const [settled] = await db.select({ status: issues.status, completedAt: issues.completedAt })
+        .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+      if (settled && (settled.status === "done" || settled.status === "cancelled") && settled.completedAt
+        && typeof context.interactionId === "string" && isUuidLike(context.interactionId)) {
+        const owed = await db.select({ resolvedAt: issueThreadInteractions.resolvedAt })
+          .from(issueThreadInteractions)
+          .where(and(eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.id, context.interactionId)))
+          .then((rows) => Boolean(rows[0]?.resolvedAt && rows[0].resolvedAt.getTime() <= settled.completedAt!.getTime()));
+        if (owed) {
+          await db.update(issues).set({ status: "in_progress", executionState: null, updatedAt: new Date() })
+            .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+        }
+      }
+    }
+
     if (issueId) {
       const holder = await findRunningIssueRunForAgent(run, issueId);
       if (holder) {
@@ -3620,6 +3640,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         assigneeAgentId: issues.assigneeAgentId,
         executionRunId: issues.executionRunId,
         executionState: issues.executionState,
+        completedAt: issues.completedAt,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -3718,12 +3739,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           context,
         })) !== null);
 
+    // An answer saved before the task completed is still owed delivery
+    // (upstream's owedInteractionAnswer): the continuation runs and the
+    // release reopens or keeps the card per its own rules. An answer saved
+    // only after completion stays stale.
+    const answersSettledTask =
+      isResolvedInteractionContinuation &&
+      typeof context.interactionId === "string" &&
+      isUuidLike(context.interactionId) &&
+      (await dbOrTx
+        .select({ resolvedAt: issueThreadInteractions.resolvedAt })
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, run.companyId),
+          eq(issueThreadInteractions.id, context.interactionId),
+        ))
+        .then((rows) => {
+          const resolvedAt = rows[0]?.resolvedAt;
+          return Boolean(resolvedAt && issue.completedAt && resolvedAt.getTime() <= issue.completedAt.getTime());
+        }));
+
     if (
       (isResolvedInteractionContinuation || isConnectionContinuation) &&
       issue.status !== "in_review" &&
       issue.status !== "in_progress" &&
       !startsUnstartedTask &&
-      !answersBlockedTask
+      !answersBlockedTask &&
+      !answersSettledTask
     ) {
       return {
         stale: true,
@@ -4037,7 +4079,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           reason: wakeReason,
           contextSnapshot: context,
         }));
-      if (!resumeIntent && !wakeCommentId && !completedOnboardingReport) {
+      if (!resumeIntent && !wakeCommentId && !completedOnboardingReport && !answersSettledTask) {
         return {
           stale: true,
           errorCode: "issue_terminal_status",

@@ -28,6 +28,7 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issueComments,
+  issueThreadInteractions,
   issueTreeHolds,
   issues,
   nativeRunFinalizations,
@@ -696,6 +697,7 @@ export function createPostgresRunDispatchAdapter(
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
         executionState: issues.executionState,
+        completedAt: issues.completedAt,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
@@ -805,6 +807,11 @@ export function createPostgresRunDispatchAdapter(
           agentId: input.agentId, context })),
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
+      answersSettledTask: Boolean(isResolvedInteractionContinuation
+        && typeof context.interactionId === "string" && isUuidLike(context.interactionId) && issue?.completedAt
+        && await dbOrTx.select({ resolvedAt: issueThreadInteractions.resolvedAt }).from(issueThreadInteractions)
+          .where(and(eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.id, context.interactionId)))
+          .then((rows) => Boolean(rows[0]?.resolvedAt && rows[0].resolvedAt.getTime() <= issue!.completedAt!.getTime()))),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,

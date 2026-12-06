@@ -163,6 +163,8 @@ export type QueuedRunFacts = {
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
+  /** The interaction was answered before the task completed: the answer is still owed delivery. */
+  answersSettledTask?: boolean;
   /** A connection resolution or tool refresh can resume an agent waiting in review. */
   isConnectionContinuation?: boolean;
   isInteractionWake: boolean;
@@ -599,7 +601,8 @@ export function decideQueuedRunStaleness(
       (facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true);
     const earlyStatus = decideIssueStatus({
       status: facts.issueStatus,
-      requiresInProgress: facts.issueStatus !== "in_review" && !startsUnstartedTask && !answersBlockedTask,
+      requiresInProgress: facts.issueStatus !== "in_review" && !startsUnstartedTask && !answersBlockedTask
+        && facts.answersSettledTask !== true,
       terminalBypass: true,
     });
     if (earlyStatus === "not_in_progress") {
@@ -706,7 +709,7 @@ export function decideQueuedRunStaleness(
   const statusOutcome = decideIssueStatus({
     status: facts.issueStatus,
     requiresInProgress,
-    terminalBypass: facts.resumeIntent || facts.wakeCommentIdPresent || (
+    terminalBypass: facts.resumeIntent || facts.wakeCommentIdPresent || facts.answersSettledTask === true || (
       facts.isCompletedOnboardingHandoffWake === true &&
       facts.wakeReason === "issue_children_completed" && facts.issueStatus === "done"
     ),

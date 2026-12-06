@@ -138,7 +138,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // close is the SUP-14913 promotion of a deferred comment wake, which
   // skips the continuation and delivers without reopening.
   let staleQueuedBeforeClose = false;
-  if (issueContext && (issueContext.status === "done" || issueContext.status === "cancelled")) {
+  if (issueContext && (issueContext.status === "done" || issueContext.status === "cancelled")
+    && !readNonEmptyString(context.interactionId)) {
     const [runRow] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
     const completedAt = issueRef
