@@ -2614,6 +2614,10 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
           .then((rows) => rows[0] ?? null);
         return run?.status === "running";
       });
+      // Running records admission. Wait for provider acceptance before
+      // simulating completion by that provider, or startup correctly rejects
+      // the already-closed task before this scenario reaches its follow-up.
+      await waitFor(() => gateway.getAgentPayloads().length === 1);
 
       // The assignee's own approval write-up. It carries the assignee's agent id
       // directly, but its createdByRunId is a run that is NOT the one now finalizing

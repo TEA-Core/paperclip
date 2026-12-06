@@ -74,6 +74,8 @@ export interface IssueWriteDenialContext {
   assigneeLabel?: string | null;
   /** Target issue identifier, e.g. `TASK-482`. */
   issueIdentifier?: string | null;
+  /** Target issue status; a closed card changes the sanctioned path. */
+  issueStatus?: string | null;
   /** Board path of the target issue, e.g. `/TASK/issues/TASK-482`. */
   issuePath?: string | null;
   /** Per-run cross-issue influence cap. */
@@ -169,7 +171,9 @@ export function describeIssueWriteDenial(
         whoCanAct:
           `${assignee}, an org-chain ancestor of the assignee, or a board member.`,
         sanctionedPath:
-          `Ask ${assignee} to act, get mentioned on the task, or ${CHILD_ISSUE_PATH}.`,
+          context.issueStatus === "done" || context.issueStatus === "cancelled"
+            ? `Ask the board to widen visibility for ${actor}.`
+            : `Ask ${assignee} to act, get mentioned on the task, or ${CHILD_ISSUE_PATH}.`,
       };
 
     case "issue_write_actor_class_excluded":

@@ -2233,6 +2233,54 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               return owningAgentId !== null && owningAgentId === assigneeAgentId;
             });
         }
+        // Owed-answer adjudication (upstream wake-queue promoteDeferredWake,
+        // ported to this in-file release per the D9 note in heartbeat.ts): a
+        // person's answer saved while the task was still open is owed input and
+        // promotes below; one saved only after completion is stale, and one
+        // whose unresolved blockers forbid in_progress cannot continue. Both
+        // stale forms cancel the wake here so no run is created for the start
+        // gate to drop.
+        let owedAnswerDelivered = false;
+        if (
+          (issue.status === "done" || issue.status === "cancelled") &&
+          deferredCommentIds.length === 0 &&
+          deferred.agentId === issue.assigneeAgentId &&
+          deferred.requestedByActorType === "user" &&
+          hasInteractionContinuationWakeContext(deferredContextSeed)
+        ) {
+          let owedAnswer: "deliver" | "blocked" | null = null;
+          if (issue.status === "done") {
+            const response = await readQueuedInteractionResponse(txDb, issue.companyId, issue.id, deferred.payload);
+            if (response && !response.toolActionOutcome && response.comment.authorUserId) {
+              const answeredAt = new Date(response.comment.createdAt);
+              if (!issue.completedAt || answeredAt.getTime() <= issue.completedAt.getTime()) {
+                const readiness = (await issuesSvc.listDependencyReadiness(issue.companyId, [issue.id], tx)).get(issue.id);
+                owedAnswer = (readiness?.unresolvedBlockerIssueIds.length ?? 0) > 0 ? "blocked" : "deliver";
+              }
+            }
+          }
+          if (owedAnswer !== "deliver") {
+            await tx
+              .update(agentWakeupRequests)
+              .set({
+                status: "cancelled",
+                finishedAt: new Date(),
+                error: owedAnswer === "blocked"
+                  ? "Queued answer cannot continue a task with unresolved blockers"
+                  : "Deferred execution wake no longer applies to a terminal task",
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(agentWakeupRequests.id, deferred.id),
+                  eq(agentWakeupRequests.status, "deferred_issue_execution"),
+                ),
+              );
+            continue;
+          }
+          owedAnswerDelivered = true;
+        }
+
         // Only human/comment-reopen interactions should revive completed issues;
         // system follow-ups such as retry or cleanup wakes must not reopen closed work.
         // Upstream f1d57863d (#13404) adds one more revival and slice 2d adopts it
@@ -2292,6 +2340,43 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               },
             };
           }
+        }
+
+        // The fork promotes deferred comment wakes onto closed cards (the
+        // SUP-14913 delivery guarantee), so a terminal card alone never
+        // cancels here. The one exception: unresolved blockers forbid the
+        // in_progress a continuation needs, so the promoted run could only
+        // fail at setup; cancel the wake instead of creating that run.
+        const terminalWakeReason =
+          readNonEmptyString(deferredContextSeed.wakeReason) ?? readNonEmptyString(deferred.reason);
+        const terminalWakeIsCommentOnly =
+          !terminalWakeReason ||
+          terminalWakeReason === "issue_commented" ||
+          terminalWakeReason === "issue_reopened_via_comment" ||
+          terminalWakeReason === "issue_comment_mentioned";
+        const terminalContinuationBlocked =
+          (issue.status === "done" || issue.status === "cancelled") &&
+          deferred.agentId === issue.assigneeAgentId &&
+          !shouldReopenDeferredCommentWake &&
+          !owedAnswerDelivered &&
+          (terminalWakeIsCommentOnly || hasInteractionContinuationWakeContext(deferredContextSeed)) &&
+          ((await issuesSvc.listDependencyReadiness(issue.companyId, [issue.id], tx)).get(issue.id)?.unresolvedBlockerIssueIds.length ?? 0) > 0;
+        if (terminalContinuationBlocked) {
+          await tx
+            .update(agentWakeupRequests)
+            .set({
+              status: "cancelled",
+              finishedAt: new Date(),
+              error: "Deferred execution wake no longer applies to a terminal task",
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(agentWakeupRequests.id, deferred.id),
+                eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              ),
+            );
+          continue;
         }
 
         const promotedReason =

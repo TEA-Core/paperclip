@@ -1114,7 +1114,11 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       // Uncharged: the failure budget stays untouched; the first attempt is due at once.
       expect(child!.contextSnapshot?.executionRetryAccounting).toMatchObject({ failureRetries: 0, interruptedPreparations: attempt });
       if (attempt === 1) expect(child!.scheduledRetryAt?.getTime()).toBe(now.getTime());
-      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.executionRunId).toBe(child!.id);
+      // Fork contract (claim on promotion): an interrupted-preparation retry
+      // releases the predecessor's execution lock and claims it on promotion;
+      // only explicit-continuation and assignee subscription-wait retries
+      // inherit the claim at schedule time.
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.executionRunId).toBeNull();
       predecessor = child!.id;
       await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "native", errorCode: "adapter_failed", resultJson, finishedAt: now })
         .where(eq(heartbeatRuns.id, predecessor));
@@ -1148,8 +1152,10 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(children).toHaveLength(1);
     expect(children[0]).toMatchObject({ companyId, agentId, issueId, scopeKind: "issue", status: "scheduled_retry",
       scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure", contextSnapshot });
+    // Fork contract (claim on promotion): the durable retry releases the
+    // predecessor's execution lock and claims it when promoted for dispatch.
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0])
-      .toMatchObject({ status: "in_review", executionRunId: children[0]!.id });
+      .toMatchObject({ status: "in_review", executionRunId: null });
     const [laterComment] = await db.insert(issueComments).values({ companyId, issueId,
       authorType: "user", authorUserId: "responsible-user", body: "A later board follow-up" }).returning();
     await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "system", reason: "issue_commented",
@@ -1163,14 +1169,13 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(laterWakes[0]).toMatchObject({ runId: null, payload: { issueId, commentId: laterComment!.id } });
   });
 
-  it("bounds interrupted conversations across restarts and concurrent scheduling", async () => {
+  it("Fork divergence (source-scoped owner wake kept): bounds interrupted conversations across restarts and concurrent scheduling", async () => {
     const { companyId, agentId, issueId, runId, now } = await seedMaxTurnFixture();
     const resultJson = { conversationContinuation: "continue_conversation_v1" };
     await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted", resultJson })
       .where(eq(heartbeatRuns.id, runId));
     let predecessor = runId;
     const retryChainRunIds = [runId];
-    for (const attempt of [1, 2]) {
     // A restart is not a failure: these continue in the server-restart lane
     // until its window bound, never through the failure budget.
     for (let attempt = 1; attempt <= SERVER_RESTART_RETRY_MAX_ATTEMPTS; attempt += 1) {
@@ -1186,18 +1191,19 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       expect(children[0]!.contextSnapshot?.executionRetryAccounting).toMatchObject({ failureRetries: 0, serverRestarts: attempt });
       predecessor = children[0]!.id;
       retryChainRunIds.push(predecessor);
-      await db.update(heartbeatRuns).set({ status: "interrupted", finishedAt: now, resultJson })
+      await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted", finishedAt: now, resultJson })
         .where(eq(heartbeatRuns.id, predecessor));
     }
     expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now }))
-      .toMatchObject({ outcome: "retry_exhausted" });
+      .toMatchObject({ outcome: "retry_exhausted", maxAttempts: SERVER_RESTART_RETRY_MAX_ATTEMPTS });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+      .toHaveLength(SERVER_RESTART_RETRY_MAX_ATTEMPTS + 1);
     // The sweep dispatches the owner wake; keep it off a real provider (a claude_local
     // wake launches the real Claude agent and the teardown drain waits on it).
     await db.update(agents).set({ adapterType: CLAIM_RETRY_TEST_ADAPTER, adapterConfig: {} }).where(eq(agents.id, agentId));
     await heartbeatService(db).reconcileStrandedAssignedIssues();
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-    expect(runs).toHaveLength(4);
-    const ownerWakeRuns = runs.filter(run => !retryChainRunIds.includes(run.id));
+    const ownerWakeRuns = runs.filter(run => !retryChainRunIds.includes(run.id) && run.retryOfRunId === null);
     expect(ownerWakeRuns).toHaveLength(1);
     const { issueRecoveryActions } = await import("@paperclipai/db");
     const recoveryActions = await db.select().from(issueRecoveryActions)
@@ -1227,19 +1233,6 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       id: ownerWakeRuns[0]!.wakeupRequestId,
       idempotencyKey: `source_scoped_recovery_action:${recoveryActionId}:1`,
     })]);
-      await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted", finishedAt: now, resultJson })
-        .where(eq(heartbeatRuns.id, predecessor));
-    }
-    expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now }))
-      .toMatchObject({ outcome: "retry_exhausted", maxAttempts: SERVER_RESTART_RETRY_MAX_ATTEMPTS });
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
-      .toHaveLength(SERVER_RESTART_RETRY_MAX_ATTEMPTS + 1);
-    // The fixture's clock is long past: on the sweep, that window has closed,
-    // so the chain opens a new window with one continuation, not a loop.
-    await heartbeatService(db).reconcileStrandedAssignedIssues();
-    await heartbeatService(db).reconcileStrandedAssignedIssues();
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, predecessor)))
-      .toEqual([expect.objectContaining({ scheduledRetryReason: "server_restart", scheduledRetryAttempt: 1 })]);
     // Exhaustion leaves the task available to a new explicit request.
     const { getExecutionBlocker } = await import("../services/execution-blocker.js");
     expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
@@ -1260,17 +1253,17 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted", resultJson })
       .where(eq(heartbeatRuns.id, runId));
     let predecessor = runId;
-    for (const attempt of [1, 2]) {
+    for (let attempt = 1; attempt <= SERVER_RESTART_RETRY_MAX_ATTEMPTS; attempt += 1) {
       const scheduled = await heartbeatService(db).scheduleBoundedRetry(predecessor, { now, random: () => 0 });
       expect(scheduled).toMatchObject({ outcome: "scheduled" });
       const [child] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, predecessor));
-      expect(child).toMatchObject({ scheduledRetryAttempt: attempt });
+      expect(child).toMatchObject({ scheduledRetryAttempt: attempt, scheduledRetryReason: "server_restart" });
       predecessor = child!.id;
-      await db.update(heartbeatRuns).set({ status: "interrupted", finishedAt: now, resultJson })
+      await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted", finishedAt: now, resultJson })
         .where(eq(heartbeatRuns.id, predecessor));
     }
     expect(await heartbeatService(db).scheduleBoundedRetry(predecessor, { now }))
-      .toMatchObject({ outcome: "retry_exhausted" });
+      .toMatchObject({ outcome: "retry_exhausted", maxAttempts: SERVER_RESTART_RETRY_MAX_ATTEMPTS });
     const exhaustionEventCount = () =>
       db
         .select({ id: heartbeatRunEvents.id })
@@ -1288,7 +1281,12 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     }
 
     expect(await exhaustionEventCount()).toBe(1);
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(3);
+    // The fixture's clock is long past, so the sweep opens a new server-restart
+    // window with one continuation; it does not re-record exhaustion.
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, predecessor)))
+      .toEqual([expect.objectContaining({ scheduledRetryReason: "server_restart", scheduledRetryAttempt: 1 })]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+      .toHaveLength(SERVER_RESTART_RETRY_MAX_ATTEMPTS + 2);
   });
 
   // Same loop-stopper, other half: record-once, not record-never. When no finalize-time caller
@@ -1301,13 +1299,13 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted", resultJson })
       .where(eq(heartbeatRuns.id, runId));
     let predecessor = runId;
-    for (const attempt of [1, 2]) {
+    for (let attempt = 1; attempt <= SERVER_RESTART_RETRY_MAX_ATTEMPTS; attempt += 1) {
       const scheduled = await heartbeatService(db).scheduleBoundedRetry(predecessor, { now, random: () => 0 });
       expect(scheduled).toMatchObject({ outcome: "scheduled" });
       const [child] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, predecessor));
-      expect(child).toMatchObject({ scheduledRetryAttempt: attempt });
+      expect(child).toMatchObject({ scheduledRetryAttempt: attempt, scheduledRetryReason: "server_restart" });
       predecessor = child!.id;
-      await db.update(heartbeatRuns).set({ status: "interrupted", finishedAt: now, resultJson })
+      await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted", finishedAt: now, resultJson })
         .where(eq(heartbeatRuns.id, predecessor));
     }
     const exhaustionEventCount = () =>
@@ -1322,6 +1320,14 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         .then((rows) => rows.length);
     // No finalize-time exhaustion call: the chain is exhausted but nothing has recorded it yet.
     expect(await exhaustionEventCount()).toBe(0);
+    // The sweep runs on the real clock: keep the chain's server-restart window
+    // open at sweep time so the sweep reaches the spent chain inside its
+    // window instead of opening a new one.
+    const [spent] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, predecessor));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...spent!.contextSnapshot, executionRetryAccounting: {
+      ...(spent!.contextSnapshot?.executionRetryAccounting as Record<string, unknown>),
+      serverRestartWindowStartedAt: new Date().toISOString() } } })
+      .where(eq(heartbeatRuns.id, predecessor));
 
     for (let tick = 0; tick < 3; tick += 1) {
       await heartbeatService(db).reconcileStrandedAssignedIssues();
@@ -1329,7 +1335,8 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
 
     expect(await exhaustionEventCount()).toBe(1);
     expect(await heartbeatService(db).getRetryExhaustedReason(predecessor)).toContain("Bounded retry exhausted");
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(3);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+      .toHaveLength(SERVER_RESTART_RETRY_MAX_ATTEMPTS + 1);
   });
 
   it.each(["dependency", "disabled", "reassigned"])("respects the %s gate for interrupted conversations", async gate => {

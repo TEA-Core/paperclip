@@ -9109,7 +9109,7 @@ export function issueRoutes(
    */
   async function issueWriteDenialLabels(
     req: Request,
-    issue: { identifier?: string | null; assigneeAgentId: string | null },
+    issue: { identifier?: string | null; assigneeAgentId: string | null; status?: string | null },
   ): Promise<IssueWriteDenialContext> {
     const actorAgentId =
       req.actor.type === "agent" ? (req.actor.agentId ?? null) : null;
@@ -9137,6 +9137,7 @@ export function issueRoutes(
         ? (nameById.get(issue.assigneeAgentId) ?? null)
         : null,
       issueIdentifier: issue.identifier ?? null,
+      issueStatus: issue.status ?? null,
       responsibleUserName: null,
     };
   }
@@ -9145,7 +9146,7 @@ export function issueRoutes(
   async function denyIssueWrite(
     req: Request,
     res: Response,
-    issue: { identifier?: string | null; assigneeAgentId: string | null },
+    issue: { identifier?: string | null; assigneeAgentId: string | null; status?: string | null },
     code: IssueWriteDenialCode,
     extraDetails: Record<string, unknown> = {},
   ) {
