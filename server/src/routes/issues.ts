@@ -25866,10 +25866,17 @@ export function issueRoutes(
       }
       if (shouldUseTransactionalIssueUpdate) {
         issue = await db.transaction(async (tx) => {
-          if (agentCommentUpdate) await assertAgentInteraction(tx, {
-            companyId: existing.companyId, actorAgentId: actor.agentId,
-            operation: "comment", issueId: id, texts: [commentBody], lock: true,
-          });
+          if (agentCommentUpdate) {
+            // Take the issue row lock before the interaction policy takes its
+            // own, so the first lock stays the snapshot-compare point the
+            // done-close guard ordering (SUP-12686) is built on; the policy
+            // still runs before any write in this transaction.
+            await svc.getByIdForUpdate(id, tx);
+            await assertAgentInteraction(tx, {
+              companyId: existing.companyId, actorAgentId: actor.agentId,
+              operation: "comment", issueId: id, texts: [commentBody], lock: true,
+            });
+          }
           let entryProof;
           if (preparedReviewEntry && reviewEntryPrecondition) {
             await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);

@@ -6254,12 +6254,13 @@ export function agentRoutes(
   });
 
   router.post("/agents/:id/terminate", async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
     const existing = await getAccessibleAgent(req, res, id);
     if (!existing) {
       return;
     }
+    // Board-only, with the termination-specific denial (not the generic
+    // board assertion) so agent actors get the sanctioned path.
     await assertBoardCanTerminateAgent(req, existing);
 
     const agent = existing.status === "pending_approval"
