@@ -91,4 +91,36 @@ const migrationFile = "0457_agent_config_read_defaults.sql";
       await database.cleanup();
     }
   }, 120_000);
+
+  it("gives no grant to an agent whose only exclusion is the setup lifecycle hold", async () => {
+    // Isolated hold-only fixture: the setup-hold predicate must exclude this
+    // agent on its own (the shared fixture's Setup row is also covered by
+    // its setup pause reason, which would mask a dropped hold predicate).
+    const database = await startEmbeddedPostgresTestDatabase("agent-config-read-hold-only-");
+    const sql = postgres(database.connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const [company] = await sql`INSERT INTO companies (name, issue_prefix) VALUES ('Hold only', 'HO1') RETURNING id`;
+      const holdOnlyId = randomUUID();
+      const standardId = randomUUID();
+      for (const [id, name, holds, pauseReason] of [
+        [holdOnlyId, "Hold only", ["setup"], null],
+        [standardId, "Standard", [], null],
+      ] as const) {
+        await sql`INSERT INTO agents (id, company_id, name, status, lifecycle_state, lifecycle_holds, pause_reason, permissions, metadata)
+          VALUES (${id}, ${company!.id}, ${name}, 'paused', 'paused', ${sql.json(holds)}, ${pauseReason}, ${sql.json({})}, ${sql.json({})})`;
+        await sql`INSERT INTO company_memberships (company_id, principal_type, principal_id, status, membership_role)
+          VALUES (${company!.id}, 'agent', ${id}, 'active', 'member')`;
+      }
+      const content = await readFile(new URL(`./migrations/${migrationFile}`, import.meta.url), "utf8");
+      const hash = createHash("sha256").update(content).digest("hex");
+      await sql`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${hash}`;
+      await applyPendingMigrations(database.connectionString);
+
+      expect(await sql`SELECT id FROM principal_permission_grants WHERE principal_id = ${holdOnlyId} AND permission_key = 'agents:read'`).toHaveLength(0);
+      expect(await sql`SELECT id FROM principal_permission_grants WHERE principal_id = ${standardId} AND permission_key = 'agents:read'`).toHaveLength(1);
+    } finally {
+      await sql.end();
+      await database.cleanup();
+    }
+  }, 120_000);
 });
