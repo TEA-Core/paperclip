@@ -157,7 +157,7 @@ export async function admitExplicitNativeContinuation(input: {
     z.string().guid().safeParse(input.failedRunId).success;
   const decisionResponse = !retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId &&
     !input.queuedCommentRequestId && !commentId && input.reason === "issue_commented" && input.interactionPayload
-    ? await readQueuedInteractionResponse(db, companyId, issueId, input.interactionPayload) : null;
+    ? await readQueuedInteractionResponse(db, companyId, issueId, input.interactionPayload).catch(() => null) : null;
   const decided = decisionResponse && decisionResponse.comment.authorType === "user" &&
     decisionResponse.comment.authorUserId === actorId && !decisionResponse.toolActionOutcome ? decisionResponse : null;
   if (!retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId && !decided && (!commentId || !z.string().guid().safeParse(commentId).success ||
@@ -183,7 +183,7 @@ export async function admitExplicitNativeContinuation(input: {
     sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt'->>'actorId' = ${actorId}`,
   )) : [];
   const response = interruptQueue
-    ? await readQueuedInteractionResponse(db, companyId, issueId, interruptQueue.payload) : decided;
+    ? await readQueuedInteractionResponse(db, companyId, issueId, interruptQueue.payload).catch(() => null) : decided;
   const queuedInterrupt = Boolean(interruptQueue && (response || (commentId &&
     queuedCommentIdsFromWakePayload(interruptQueue.payload).includes(commentId))));
   if (input.queuedCommentInterruptId && !queuedInterrupt) return null;

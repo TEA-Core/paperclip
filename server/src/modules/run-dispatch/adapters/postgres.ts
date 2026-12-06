@@ -203,7 +203,9 @@ const NO_REVIEW_PARTICIPANT: ReviewParticipantFacts = {
 async function readNativeReviewParticipantFacts(db: Db, input: {
   companyId: string; issueId: string; agentId: string; contextSnapshot: unknown;
 }): Promise<ReviewParticipantFacts | null> {
-  const review = await getNativeReviewAssignment(db, input);
+  // A lookup failure must not abort the claim sweep: no review assignment
+  // is read, and the claim revalidates on its own path.
+  const review = await getNativeReviewAssignment(db, input).catch(() => null);
   return review ? {
     isInReview: true, hasParticipant: true, participantIsAgent: true,
     participantAgentId: input.agentId, currentStageType: "native_completion_review",
@@ -811,7 +813,8 @@ export function createPostgresRunDispatchAdapter(
         && typeof context.interactionId === "string" && isUuidLike(context.interactionId) && issue?.completedAt
         && await dbOrTx.select({ resolvedAt: issueThreadInteractions.resolvedAt }).from(issueThreadInteractions)
           .where(and(eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.id, context.interactionId)))
-          .then((rows) => Boolean(rows[0]?.resolvedAt && rows[0].resolvedAt.getTime() <= issue!.completedAt!.getTime()))),
+          .then((rows) => Boolean(rows[0]?.resolvedAt && rows[0].resolvedAt.getTime() <= issue!.completedAt!.getTime()))
+          .catch(() => false)),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,

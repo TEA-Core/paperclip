@@ -2214,7 +2214,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const owed = await db.select({ resolvedAt: issueThreadInteractions.resolvedAt })
           .from(issueThreadInteractions)
           .where(and(eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.id, context.interactionId)))
-          .then((rows) => Boolean(rows[0]?.resolvedAt && rows[0].resolvedAt.getTime() <= settled.completedAt!.getTime()));
+          .then((rows) => Boolean(rows[0]?.resolvedAt && rows[0].resolvedAt.getTime() <= settled.completedAt!.getTime()))
+          .catch(() => false);
         if (owed) {
           await db.update(issues).set({ status: "in_progress", executionState: null, updatedAt: new Date() })
             .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
@@ -3721,7 +3722,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         companyId: run.companyId,
         issueId,
         interactionId: context.interactionId,
-      }));
+      }).catch(() => false));
     const answersBlockedTask =
       issue.status === "blocked" &&
       isResolvedInteractionContinuation &&
@@ -3731,13 +3732,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           issueId,
           agentId: run.agentId,
           context,
-        }))) ||
+        }).catch(() => false))) ||
         (await agentBlockingQuestionState(db, {
           companyId: run.companyId,
           issueId,
           agentId: run.agentId,
           context,
-        })) !== null);
+        }).catch(() => null)) !== null);
 
     // An answer saved before the task completed is still owed delivery
     // (upstream's owedInteractionAnswer): the continuation runs and the
@@ -3757,7 +3758,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .then((rows) => {
           const resolvedAt = rows[0]?.resolvedAt;
           return Boolean(resolvedAt && issue.completedAt && resolvedAt.getTime() <= issue.completedAt.getTime());
-        }));
+        }).catch(() => false));
 
     if (
       (isResolvedInteractionContinuation || isConnectionContinuation) &&
@@ -4709,6 +4710,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let cancellationReason: string | undefined;
 
     return withAgentStartLock(agentId, () => liveRunCapAdmission.evaluateAgent(agentId, liveRunCapDeferred, async () => {
+     try {
       const agent = await getAgent(agentId);
       if (!agent) return [];
       // Shutdown may close admission while the queue scan is in flight; a run
@@ -4928,6 +4930,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
       }
       return claimedRuns;
+     } catch (err) {
+        // One agent's failed claim pass must not abort the sweep; its runs
+        // stay queued for the next pass.
+        logger.error({ err, agentId }, "queued run claim pass failed; leaving runs queued");
+        return [];
+     }
     }))
       .finally(async () => {
         // Dispatch promoted inputs after the agent start lock is released.
@@ -8308,7 +8316,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ? await getNativeReviewAssignment(db, {
               companyId: candidate.companyId, issueId, agentId: candidate.agentId,
               contextSnapshot: wakeContext,
-            })
+            }).catch(() => null)
           : null;
         const onboardingResultReport = targetIssue?.status === "done" && await isCompletedOnboardingHandoffWake(db, {
           companyId: candidate.companyId, issueId, agentId: candidate.agentId,
