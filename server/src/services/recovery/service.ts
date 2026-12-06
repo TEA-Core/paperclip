@@ -7828,36 +7828,6 @@ export function recoveryService(
         return;
       }
 
-      // A never-started task whose assignee is paused by something other
-      // than a person (e.g. budget) has no run to resume into and no
-      // person's pause decision to respect: upstream escalates it at once
-      // instead of parking it in the grace hold below.
-      if (
-        agent?.status === "paused" &&
-        agent.companyId === issue.companyId &&
-        !agent.lifecycleHolds.includes("manual") &&
-        issue.status === "todo" &&
-        !latestRun &&
-        !agentInvokable
-      ) {
-        const updated = await escalateStrandedAssignedIssue({
-          issue,
-          previousStatus: issue.status as StrandedPreviousStatus,
-          latestRun,
-          agentInvokability,
-          comment:
-            "Paperclip cannot safely continue automatic recovery because the original assignee is not invokable. " +
-            "The source assignment is unchanged and the board must choose the next action.",
-        });
-        if (updated) {
-          result.escalated += 1;
-          result.issueIds.push(issue.id);
-        } else {
-          result.skipped += 1;
-        }
-        return;
-      }
-
       // Environment-provider waits on the in_progress lane are exempt from
       // the owner-unavailable hold: the wait is on the provider, not on the
       // assignee, so the issue falls through to stranded routing, which rests
