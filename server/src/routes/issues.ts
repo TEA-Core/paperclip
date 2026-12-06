@@ -25029,7 +25029,38 @@ export function issueRoutes(
         "The issue's execution state is pending on no stage of its execution policy, so this close cannot auto-skip a stage. Re-arm the execution policy, or have the board decide the stage through POST /api/issues/:id/execution-stage/board-decision, before closing the issue.",
         { code: "execution_ladder_unresolvable", issueId: existing.id },
       );
+    const assertLockedReviewPolicyAllowsMutation = async (
+      tx: Parameters<typeof svc.update>[2],
+    ) => {
+      const lockedExisting = await svc.getByIdForUpdate(id, tx);
+      if (!lockedExisting) return false;
+      if (mcpReviewSensitiveMutation) await assertMcpTaskParticipation(tx ?? db, lockedExisting);
+      const lockedPolicyChangeRequested =
+        req.body.reviewPolicy !== undefined
+        && req.body.reviewPolicy !== lockedExisting.reviewPolicy;
+      const lockedReviewVerdictRequested =
+        lockedExisting.status === "in_review"
+        && (updateFields.status === "done" || updateFields.status === "cancelled");
+      if (
+        (lockedReviewVerdictRequested || lockedPolicyChangeRequested)
+        && lockedExisting.reviewPolicy != null
+        && lockedExisting.reviewPolicy !== "anyone"
+      ) {
+        await assertIssueReviewVerdictActorAllowed(tx as unknown as Db, {
+          issue: lockedExisting,
+          actor: { type: actor.actorType, id: actor.actorId },
+          reviewPolicy: lockedExisting.reviewPolicy,
+        });
+      }
+      return true;
+    };
     if (isDoneRequest && !missingApprovalStageGap) {
+      // Reauthorize a terminal verdict (or a policy rewrite) against the
+      // review policy held under the update lock BEFORE the done-transition
+      // guard evaluates: an actor the locked policy excludes gets the 403
+      // here, not the guard's 409. The write transaction re-checks under
+      // its own lock via the call below.
+      await db.transaction((tx) => assertLockedReviewPolicyAllowsMutation(tx));
       const override: DoneTransitionOverride | null =
         req.body.doneTransitionOverride && typeof req.body.doneTransitionOverride === "object"
           ? {
@@ -25623,31 +25654,6 @@ export function issueRoutes(
       return shouldCollectCompletionPublication
         ? svc.update(id, issueUpdateData, db, postCommitActivityPublications)
         : svc.update(id, issueUpdateData);
-    };
-    const assertLockedReviewPolicyAllowsMutation = async (
-      tx: Parameters<typeof svc.update>[2],
-    ) => {
-      const lockedExisting = await svc.getByIdForUpdate(id, tx);
-      if (!lockedExisting) return false;
-      if (mcpReviewSensitiveMutation) await assertMcpTaskParticipation(tx ?? db, lockedExisting);
-      const lockedPolicyChangeRequested =
-        req.body.reviewPolicy !== undefined
-        && req.body.reviewPolicy !== lockedExisting.reviewPolicy;
-      const lockedReviewVerdictRequested =
-        lockedExisting.status === "in_review"
-        && (updateFields.status === "done" || updateFields.status === "cancelled");
-      if (
-        (lockedReviewVerdictRequested || lockedPolicyChangeRequested)
-        && lockedExisting.reviewPolicy != null
-        && lockedExisting.reviewPolicy !== "anyone"
-      ) {
-        await assertIssueReviewVerdictActorAllowed(tx as unknown as Db, {
-          issue: lockedExisting,
-          actor: { type: actor.actorType, id: actor.actorId },
-          reviewPolicy: lockedExisting.reviewPolicy,
-        });
-      }
-      return true;
     };
     const persistReviewTransitionActivity = async (
       tx: Parameters<typeof svc.update>[2],

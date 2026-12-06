@@ -6262,6 +6262,7 @@ export function agentRoutes(
     // Board-only, with the termination-specific denial (not the generic
     // board assertion) so agent actors get the sanctioned path.
     await assertBoardCanTerminateAgent(req, existing);
+    assertBoard(req);
 
     const agent = existing.status === "pending_approval"
       ? (await approvalsSvc.rejectHire(id, req.actor.userId ?? "board"))?.agent
