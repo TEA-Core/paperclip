@@ -916,7 +916,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if ((await getSchedulingSuppression()).suppressed) return;
     const [wake] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, requestId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.reason, "task_retry"),
+      // A Retry admitted while a successor was already busy is recorded as a
+      // coalesced receipt wake; it is still the durable intent this resume
+      // dispatches (admission decides whether the new run queues behind).
+      inArray(agentWakeupRequests.status, ["deferred_issue_execution", "coalesced"]),
+      eq(agentWakeupRequests.reason, "task_retry"),
       eq(agentWakeupRequests.requestedByActorType, "user"),
     ));
     const intent = readTaskRetryIntent(wake?.payload);
