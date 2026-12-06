@@ -1,6 +1,12 @@
 {
   "$comment": "Per-suite wall-clock durations (ms) for the general-server Vitest lane, used by scripts/general-server-shard.mjs. Regenerated 2026-11-29 from three successful TEA-Core/paperclip actions runs of pr.yml: 46235095439 (merge_group, head c9d8039a583034b375b0adce581bfd9324c95637), 46233723288 (pull_request, head 633afe2e744e1a62ecb629b67a33268ef8652a93) and 46232519735 (pull_request, head 38474f38dde41cc43704e9fd3c01bc6fbc2d3c03). Each run's five General tests (server (N/5)) job logs contain 200 suite completions per job (1000 suites, every general-server suite selected at that time). Each per-run weight is the completion timestamp delta from the preceding suite completion, or from the Vitest RUN line for the first suite, so it includes collection, imports, setup and test time with one worker, including skipped-suite overhead. The stored weight is the median of the three per-run weights, which damps one-off noisy-runner outliers. These weights only change assignment, never suite selection. See the source run job logs to repeat the collection. Folded 2026-11 with upstream's refresh: suites only upstream carries take upstream's median per-file cost (scripts/ci/refresh-test-durations.mjs, protected-master Cloud readiness run 41300933157); suites measured here keep this fork's weight. Regenerate with the fork pipeline's logs to replace both.",
   "unit": "ms",
+  "sources": [],
+  "coverage": {
+    "measured": 1580,
+    "withSetup": 1580,
+    "inventory": 1580
+  },
   "durations": {
     "server/scripts/bundle-runtime.test.mjs": 1146,
     "server/scripts/prepare-runner-vendor.test.mjs": 707,
