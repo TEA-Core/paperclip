@@ -170,12 +170,7 @@ function stubDb(): any {
     query[method] = () => query;
   }
   query.then = (resolve: (rows: unknown[]) => unknown) => Promise.resolve(resolve([]));
-  const db: any = { select: () => query };
-  // SUP-23801: assignee changes persist on the transactional path; run the
-  // callback against the same empty-row stub so service mocks drive the flow.
-  db.transaction = async (fn: (tx: unknown) => Promise<unknown>) => fn(db);
-  return db;
-  return { select: () => ({ from: (table: Parameters<typeof getTableName>[0]) => {
+  const db: any = { select: () => ({ from: (table: Parameters<typeof getTableName>[0]) => {
     const name = getTableName(table);
     if (name !== "issues" && name !== "agents") return query;
     const rows = async () => name === "issues"
@@ -191,6 +186,10 @@ function stubDb(): any {
     };
     return result;
   } }) };
+  // SUP-23801: assignee changes persist on the transactional path; run the
+  // callback against this same stub so service mocks drive the flow.
+  db.transaction = async (fn: (tx: unknown) => Promise<unknown>) => fn(db);
+  return db;
 }
 
 function createApp(actor: Actor) {

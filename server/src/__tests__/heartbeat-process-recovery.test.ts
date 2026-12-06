@@ -1114,6 +1114,40 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     // Start alone measures 3-6s locally, before the 5s settle wait.
   }, 30_000);
 
+  it("reconciles stranded agents while version-probe keys share the live-process registry", async () => {
+    const companyId = randomUUID();
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    await seedRecoveryCompany(companyId, issuePrefix);
+    const old = new Date(Date.now() - 60 * 60_000);
+    const protectedAgentId = randomUUID();
+    const protectedRunId = randomUUID();
+    const controlAgentId = randomUUID();
+    const controlRunId = randomUUID();
+    await db.insert(agents).values([
+      { ...recoveryAgentRow(protectedAgentId, companyId, "Protected", "engineer", "running"), updatedAt: old, createdAt: old },
+      { ...recoveryAgentRow(controlAgentId, companyId, "Control", "engineer", "running"), updatedAt: old, createdAt: old },
+    ]);
+    const aliveChild = spawnAliveProcess();
+    childProcesses.add(aliveChild);
+    await db.insert(heartbeatRuns).values([
+      { id: protectedRunId, companyId, agentId: protectedAgentId, invocationSource: "automation", status: "running", processPid: aliveChild.pid ?? null, startedAt: old, updatedAt: new Date(), createdAt: old },
+      { id: controlRunId, companyId, agentId: controlAgentId, invocationSource: "automation", status: "failed", startedAt: old, finishedAt: old, updatedAt: old, createdAt: old },
+    ]);
+    const fakeProcess = { child: {} as never, graceSec: 0, processGroupId: null };
+    runningProcesses.set(protectedRunId, fakeProcess);
+    runningProcesses.set(`${protectedRunId}:opencode-version`, fakeProcess);
+    try {
+      await heartbeatService(db).reapOrphanedRuns({ staleThresholdMs: 0 });
+      const [protectedAgent] = await db.select().from(agents).where(eq(agents.id, protectedAgentId));
+      const [controlAgent] = await db.select().from(agents).where(eq(agents.id, controlAgentId));
+      expect(protectedAgent?.status).toBe("running");
+      expect(controlAgent?.status).toBe("error");
+    } finally {
+      runningProcesses.delete(protectedRunId);
+      runningProcesses.delete(`${protectedRunId}:opencode-version`);
+    }
+  });
+
   async function seedStrandedIssueFixture(input: {
     status: "todo" | "in_progress";
     runStatus: "failed" | "timed_out" | "cancelled" | "succeeded";

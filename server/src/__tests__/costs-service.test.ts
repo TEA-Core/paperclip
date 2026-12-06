@@ -547,10 +547,10 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     expect(reported[0]?.boardApiKeyId).toBe(boardApiKeyId);
   });
 
-  it("marks metered usage with no known price as unpriced in the agent, model and project reports", async () => {
+  it("records a cost receipt whose token counters exceed int32", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
-    const projectId = randomUUID();
+
     await db.insert(companies).values({
       id: companyId,
       name: "Paperclip",
@@ -587,6 +587,18 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     expect(stored?.inputTokens).toBe(2_500_000_000);
     expect(stored?.cachedInputTokens).toBe(3_000_000_000);
     expect(stored?.outputTokens).toBe(2_200_000_000);
+  });
+
+  it("marks metered usage with no known price as unpriced in the agent, model and project reports", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const projectId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
     await db.insert(agents).values({
       id: agentId, companyId, name: "Morgan", role: "engineer", status: "active",
       adapterType: "opencode_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},

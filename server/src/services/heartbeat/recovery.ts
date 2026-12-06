@@ -1,4 +1,5 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
+import { isUuidLike } from "@paperclipai/shared";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
@@ -3241,9 +3242,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     }
 
-    await createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() => new Set([
-      ...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys(),
-    ])).catch(() => {
+    // SUP-26393: the fork registers probe handles such as
+    // '<runId>:opencode-version' as live process keys; only uuid-shaped ids
+    // may enter the settled-work condition, which casts every id to uuid.
+    const liveRunIds = () => new Set([...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys()].filter(isUuidLike));
+    await createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(liveRunIds).catch(() => {
       logger.error({ errorKind: "agent_status_reconciliation_failed" }, "stranded agent status repair failed");
     });
 
@@ -3267,9 +3270,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       },
       orphanLease: scope => sweepOrphanedActiveLeases({ ...scope, backoffMs: 5 * 60_000 }),
       shutdown: scope => sweepLegacyShutdownWorkspaceSettlements(db, new Date(), scope),
-      agent: scope => createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() => new Set([
-        ...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys(),
-      ]), scope),
+      agent: scope => createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() => new Set([...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys()].filter(isUuidLike)), scope),
       enabled,
     }, canRun);
   }

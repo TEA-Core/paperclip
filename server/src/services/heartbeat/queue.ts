@@ -51,6 +51,8 @@ import {
 } from "@paperclipai/shared";
 import { nonIdleSlackIssueCondition } from "../slack-conversation-state.js";
 import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { agentBlockingQuestionState } from "../blocked-question-answer.js";
+import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import {
   isConversation,
   isConversationReset,
@@ -3687,10 +3689,41 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         context.interactionKind === "connection_intent") ||
       context.source === "connection_tools.refreshed";
 
+    // Mirror of the policy module's remaining status exemptions: a saved
+    // human response answering a dependency-blocked or agent-blocking
+    // question is delivered while the issue stays `blocked`, and a question
+    // answer on a never-started task survives `todo`.
+    const startsUnstartedTask =
+      issue.status === "todo" &&
+      isResolvedInteractionContinuation &&
+      (await isUnstartedTaskQuestionAnswer(db, {
+        companyId: run.companyId,
+        issueId,
+        interactionId: context.interactionId,
+      }));
+    const answersBlockedTask =
+      issue.status === "blocked" &&
+      isResolvedInteractionContinuation &&
+      ((context.dependencyBlockedInteraction === true &&
+        (await isVerifiedDependencyInteractionResponse(db, {
+          companyId: run.companyId,
+          issueId,
+          agentId: run.agentId,
+          context,
+        }))) ||
+        (await agentBlockingQuestionState(db, {
+          companyId: run.companyId,
+          issueId,
+          agentId: run.agentId,
+          context,
+        })) !== null);
+
     if (
       (isResolvedInteractionContinuation || isConnectionContinuation) &&
       issue.status !== "in_review" &&
-      issue.status !== "in_progress"
+      issue.status !== "in_progress" &&
+      !startsUnstartedTask &&
+      !answersBlockedTask
     ) {
       return {
         stale: true,

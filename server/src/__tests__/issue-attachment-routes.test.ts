@@ -847,6 +847,7 @@ describe("issue attachment routes", () => {
         type: "pull_request",
         externalId: "TEA-Core/Trading-Signal-Platform#438",
       }),
+      null,
     );
     // The live delivery path fans the same row out to every descendant.
     expect(mockPrDeliveryService.recordCarrierFanOut).toHaveBeenCalledWith(
@@ -950,7 +951,6 @@ describe("issue attachment routes", () => {
         },
       }),
       expect.any(Object),
-      null,
     );
   });
 });
