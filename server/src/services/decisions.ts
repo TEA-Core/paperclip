@@ -475,6 +475,15 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
             ? { allowed: true, reason: "allow_board_direct_route" }
             : { allowed: false, reason: "deny_company_boundary" };
         }
+        const effectComment = effect.type === "cancel_issue_tree" ? effect.reasonComment
+          : "comment" in effect ? effect.comment : undefined;
+        // The reason comment's interaction check runs first: its denial is
+        // the specific signal (which permission was revoked), while the
+        // origin intersection below is the coarser grant check.
+        if (effectComment) await assertAgentInteraction(tx, {
+          companyId: decision.companyId, actorAgentId: decision.originAgentId,
+          operation: "comment", issueId: target.id, texts: [interpolate(effectComment, decision.inputValues ?? {})], lock: true,
+        });
         const deniedOrigin = originAccess.find((access) => !access.allowed);
         if (!userAccess.allowed || deniedOrigin) return finish("failed", "deny_decision_intersection",
           { reason: "deny_decision_intersection", userReason: userAccess.reason, originReason: deniedOrigin?.reason ?? null });
@@ -486,12 +495,6 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
           targetAgentId: assignment?.assigneeAgentId, assigneeUserId: assignment?.assigneeUserId,
           parentIssueId: effect.type === "create_issue" ? effect.draft.parentId ?? target.id : undefined,
           texts: [interpolate(JSON.stringify(effect), decision.inputValues ?? {})], lock: true,
-        });
-        const effectComment = effect.type === "cancel_issue_tree" ? effect.reasonComment
-          : "comment" in effect ? effect.comment : undefined;
-        if (effectComment) await assertAgentInteraction(tx, {
-          companyId: decision.companyId, actorAgentId: decision.originAgentId,
-          operation: "comment", issueId: target.id, texts: [interpolate(effectComment, decision.inputValues ?? {})], lock: true,
         });
         if (effect.type === "cancel_issue_tree") {
           for (const child of referencedIssues.filter(item => item.id !== target.id)) {

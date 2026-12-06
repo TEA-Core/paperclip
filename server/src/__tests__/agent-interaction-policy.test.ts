@@ -126,8 +126,11 @@ describe("agent interaction authorization", () => {
   it("preserves sparse existing records and checks fresh policy even for a reused authorizer", async () => {
     const f = await seed();
     const auth = authorizationService(db);
+    // Fork policy (ALLOW_DEFAULT_OPEN_VISIBLE_ISSUE_WRITE=false): a peer
+    // comment is allowed via the creator path, not upstream's default-open
+    // visible-issue write; the interaction denial below still governs.
     const query = { actor: { type: "agent" as const, agentId: f.actorAgentId, companyId: f.companyId }, action: "issue:comment" as const,
-      resource: { type: "issue" as const, companyId: f.companyId, issueId: f.task.id, assigneeAgentId: f.targetAgentId, assigneeUserId: null, status: "todo" } };
+      resource: { type: "issue" as const, companyId: f.companyId, issueId: f.task.id, assigneeAgentId: f.targetAgentId, assigneeUserId: null, createdByAgentId: f.actorAgentId, status: "todo" } };
     expect((await auth.decide(query)).allowed).toBe(true);
     expect((await db.select().from(agents).where(eq(agents.id, f.actorAgentId)))[0]?.permissions).toEqual({});
     await set(f.targetAgentId, "canReceiveCommentsFromAgents");

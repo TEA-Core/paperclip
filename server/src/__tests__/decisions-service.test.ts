@@ -441,8 +441,12 @@ describePg("decisionService", () => {
     await db.insert(agents).values({ id: peerId, companyId, name: "Recipient", adapterType: "codex_local" });
     await db.update(issues).set({ assigneeAgentId: peerId }).where(eq(issues.id, targetIssueId));
     await db.insert(issues).values({ id: childId, companyId, title: "Child", status: "todo", parentId: targetIssueId });
+    // Fork policy: a peer-assigned target is outside an agent proposer's
+    // write authority at snapshot time (no default-open visible-issue
+    // write), so the board records the decision; the origin agent stays
+    // agentId, whose comment permissions the decide-time check re-reads.
     const created = await service().create({
-      companyId, actor: agentActor(), agentId, runId, title: "Cancel?", body: "Body",
+      companyId, actor: boardActor(), agentId, runId, title: "Cancel?", body: "Body",
       options: [{ id: "yes", label: "Yes", effects: [{ type: "cancel_issue_tree", targetIssueId,
         staleness: "strict", reasonComment: "Agent-authored cancellation reason" }] }],
     });
