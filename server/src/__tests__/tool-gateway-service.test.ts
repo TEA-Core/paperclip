@@ -1482,6 +1482,20 @@ describeEmbeddedPostgres("tool gateway service", () => {
         expect(remoteCall.provider).toHaveBeenCalledOnce();
       });
 
+      it("leaves startedAt unset when a claimed remote action starts unstamped (SUP-23991)", async () => {
+        const remoteCall = providerFixture();
+        const { pending } = await testRequest(remoteCall.provider); await approve(pending);
+        const claim = await claimToolTestApproval(db, pending.id, pending.invocationId);
+        expect(claim).not.toBeNull();
+        // Remote providers stamp startedAt at the dispatch boundary, not at
+        // the claim: an issuer failure after this point must leave it null.
+        expect(await startToolInvocation(db, pending.invocationId, claim!, false)).toBe(true);
+        expect((await db.select().from(toolInvocations).where(eq(toolInvocations.id, pending.invocationId)))[0])
+          .toMatchObject({ status: "executing", approvalState: "approved", startedAt: null });
+        expect(remoteCall.provider).not.toHaveBeenCalled();
+        remoteCall.release();
+      });
+
       it("does not retry an agent provider error as a preparation failure", async () => {
         const provider = vi.fn(async () => { throw new Error("Provider outcome is unknown"); });
         const pending = await agentRequest(provider); await approve(pending);

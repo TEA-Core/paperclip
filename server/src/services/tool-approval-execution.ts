@@ -108,7 +108,7 @@ export async function startToolInvocation(db: Db, invocationId: string, claim?: 
         .where(eq(toolActionRequests.id, request.id));
       return false;
     }
-    await tx.update(toolInvocations).set({ status: "executing", approvalState: "approved", startedAt: now, updatedAt: now,
+    await tx.update(toolInvocations).set({ status: "executing", approvalState: "approved", ...startedAt, updatedAt: now,
       errorCode: null, errorMessage: null })
       .where(eq(toolInvocations.id, invocationId));
     return true;
