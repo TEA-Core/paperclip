@@ -293,7 +293,11 @@ function admitTaskRetry(input: TaskRetryRequest) {
     }
     const [latest] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
       or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`)))
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+      // A source-scoped recovery-action run only delivers the escalation
+      // notice; it is not an execution attempt and must not become the run
+      // a Retry is measured against.
+      sql`${heartbeatRuns.contextSnapshot}->>'source' is distinct from 'issue_recovery_action'`))
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
