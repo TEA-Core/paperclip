@@ -12048,7 +12048,9 @@ export function issueService(
               // inherits the carrier branch verbatim (the children build on the
               // parent's carrier). A non-exempt cross-source branch or a terminal
               // source still declines above.
-              if (!declinedWorkspaceInheritance && sourceWorkspace && (sourceWorkspaceExemptCarrier || issueData.parentId != null)) {
+              if (!declinedWorkspaceInheritance && sourceWorkspace
+                && (sourceWorkspaceExemptCarrier || issueData.parentId != null
+                  || issueData.executionWorkspacePreference === "reuse_existing")) {
                executionWorkspaceId = sourceWorkspace.id;
                if (sourceWorkspaceExemptCarrier) exemptCarrierWorkspaceId = sourceWorkspace.id;
                inheritedWorkspaceSelection = true;
