@@ -1670,8 +1670,8 @@ describeEmbeddedPostgres("built-in agents", () => {
       companyId,
       agentId: coach.id,
       status: "succeeded",
-      triggeredAt: new Date(),
-      completedAt: new Date(),
+      startedAt: new Date(),
+      finishedAt: new Date(),
     });
     await db.insert(issues).values({
       id: routineIssueId,
@@ -1761,8 +1761,8 @@ describeEmbeddedPostgres("built-in agents", () => {
       companyId,
       agentId: coach.id,
       status: "succeeded",
-      triggeredAt: new Date(),
-      completedAt: new Date(),
+      startedAt: new Date(),
+      finishedAt: new Date(),
     });
     await db.insert(issues).values({
       id: routineIssueId,
@@ -1856,8 +1856,8 @@ describeEmbeddedPostgres("built-in agents", () => {
       companyId,
       agentId: coach.id,
       status: "succeeded",
-      triggeredAt: new Date(),
-      completedAt: new Date(),
+      startedAt: new Date(),
+      finishedAt: new Date(),
     });
     await db.insert(issues).values({
       id: routineIssueId,

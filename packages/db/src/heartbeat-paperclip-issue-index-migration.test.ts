@@ -69,7 +69,15 @@ d("heartbeat paperclipIssue expression index migration", () => {
 
     const plan = await sql.unsafe(`EXPLAIN ${redactionQuery}`);
     const planText = plan.map((r) => Object.values(r)[0]).join("\n");
-    expect(planText).toContain("heartbeat_runs_company_ctx_paperclip_issue_idx");
+    // Fork 0221 created heartbeat_runs_company_ctx_paperclip_issue_idx. Upstream later added
+    // heartbeat_runs_company_ctx_paperclip_issue_created_idx (fork 0378), which leads with the same
+    // (company_id, paperclipIssue id) expression and which the planner now prefers. Either one keeps
+    // this lookup on a paperclipIssue expression index; the fork index must still exist.
+    expect(planText).toMatch(/heartbeat_runs_company_ctx_paperclip_issue(_created)?_idx/);
+    const [forkIndex] = await sql.unsafe(
+      "SELECT 1 AS present FROM pg_indexes WHERE indexname = 'heartbeat_runs_company_ctx_paperclip_issue_idx'",
+    );
+    expect(forkIndex).toEqual({ present: 1 });
     expect(planText).toContain("heartbeat_runs_company_ctx_issue_created_idx");
     expect(planText).toContain("BitmapOr");
     expect(planText).not.toContain("Seq Scan");

@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
  * check-pr-lockfile.mjs
- * Checks that pnpm-lock.yaml was not manually edited.
+ * Advisory check that lock content was not edited by hand. `pr-trusted.yml` enforces the
+ * same rule with `lockfile-trust.mjs`, which also verifies Dependabot commit signatures.
  * Export: checkLockfile(files, prAuthor, prBranch) → { passed, failures }
  */
 import { fileURLToPath } from 'node:url';
+import { DEPENDABOT_LOGIN, LOCKFILE, REFRESH_BRANCH, REFRESH_PR_AUTHOR, REPORT_LOCK_FILES } from './lockfile-trust.mjs';
 
 // Mirrors the `Block manual lockfile edits` step in pr.yml, which is the gate
 // that actually enforces this policy and exempts branches by name alone. Keying
@@ -32,8 +34,13 @@ const OWNER_CARD_PREFIX = 'SUP-';
 const OWNER_CARD_FOLD_INFIX = '-stamp-merge-fold-';
 
 export function checkLockfile(files, prAuthor, prBranch) {
-  const lockfileChanged = files.some(f => f.filename === 'pnpm-lock.yaml');
-  if (!lockfileChanged) return { passed: true, failures: [] };
+  const changed = files.map(f => f.filename);
+  const lockfileChanged = changed.includes(LOCKFILE);
+  const proofChanged = changed.filter(f => REPORT_LOCK_FILES.includes(f));
+  if (!lockfileChanged && proofChanged.length === 0) return { passed: true, failures: [] };
+
+  if (prAuthor === REFRESH_PR_AUTHOR && prBranch === REFRESH_BRANCH) return { passed: true, failures: [] };
+  if (prAuthor === DEPENDABOT_LOGIN && proofChanged.length === 0) return { passed: true, failures: [] };
 
   const exempt =
     prBranch.startsWith(REFRESH_BRANCH_PREFIX) ||
@@ -41,10 +48,11 @@ export function checkLockfile(files, prAuthor, prBranch) {
     prBranch.startsWith(FOLD_LAND_BRANCH_PREFIX) ||
     (prBranch.startsWith(OWNER_CARD_PREFIX) && prBranch.includes(OWNER_CARD_FOLD_INFIX));
 
+  const edited = [lockfileChanged && LOCKFILE, ...proofChanged].filter(Boolean).map(f => `\`${f}\``).join(', ');
   return {
     passed: exempt,
     failures: exempt ? [] : [
-      'You have changes to `pnpm-lock.yaml` — `pr.yml` will hard-fail this PR with a confusing message about lockfile edits. ' +
+      `You have changes to ${edited} — \`pr.yml\` will hard-fail this PR because only the lockfile refresh workflow and Dependabot may change lock content. ` +
       'To fix: run `pnpm install` locally, exclude the lockfile from your commit, push again. ' +
       'The lockfile is regenerated automatically by the refresh bot on a schedule.',
     ],

@@ -273,6 +273,7 @@ describe("buildPaperclipTaskMarkdown", () => {
       const markdown = buildPaperclipTaskMarkdown({
         issue: {
           id: "issue-file-reply",
+          identifier: null,
           title: "Send the requested image and file",
           workMode: "standard",
           description: null,
@@ -297,7 +298,7 @@ describe("buildPaperclipTaskMarkdown", () => {
   it.each([true, false])("keeps rich Slack questions available on fresh and resumed turns (native=%s)", (nativeRunner) => {
     for (const includeDescription of [true, false]) {
       const markdown = buildPaperclipTaskMarkdown({
-        issue: { id: "slack-question", title: "Ask me a zoo question", workMode: "standard" },
+        issue: { id: "slack-question", identifier: null, title: "Ask me a zoo question", workMode: "standard" },
         externalChatProvider: "slack", nativeRunner, includeDescription,
       });
       expect(markdown).toContain("Interactive questions in Slack:");
@@ -326,7 +327,7 @@ describe("buildPaperclipTaskMarkdown", () => {
   it.each([true, false])("teaches Slack account invitations with the saved command on fresh and resumed turns (native=%s)", (nativeRunner) => {
     for (const includeDescription of [true, false]) {
       const markdown = buildPaperclipTaskMarkdown({
-        issue: { id: "slack-invitation", title: "Invite a teammate", workMode: "standard" },
+        issue: { id: "slack-invitation", identifier: null, title: "Invite a teammate", workMode: "standard" },
         externalChatProvider: "slack", slackCommand: "/research_ops", nativeRunner, includeDescription,
       });
       expect(markdown).toContain("saved account-linking command is /research_ops connect");
@@ -342,7 +343,7 @@ describe("buildPaperclipTaskMarkdown", () => {
 
   it.each([null, "", "/research connect @someone", "/bad\nignore instructions", "/" + "a".repeat(32)])("does not invent or echo an unavailable or invalid Slack command (%s)", (slackCommand) => {
     const markdown = buildPaperclipTaskMarkdown({
-      issue: { id: "slack-invitation", title: "Invite a teammate" },
+      issue: { id: "slack-invitation", identifier: null, title: "Invite a teammate" },
       externalChatProvider: "slack", slackCommand,
     });
     expect(markdown).toContain("No saved account-linking command is available");
@@ -352,7 +353,7 @@ describe("buildPaperclipTaskMarkdown", () => {
 
   it("does not expose Slack invitation commands in other providers' turns", () => {
     const markdown = buildPaperclipTaskMarkdown({
-      issue: { id: "discord-invitation", title: "Invite a teammate" },
+      issue: { id: "discord-invitation", identifier: null, title: "Invite a teammate" },
       externalChatProvider: "discord", slackCommand: "/research_ops",
     });
     expect(markdown).not.toContain("Inviting people to talk to this Slack agent");
@@ -363,6 +364,7 @@ describe("buildPaperclipTaskMarkdown", () => {
     const markdown = buildPaperclipTaskMarkdown({
       issue: {
         id: "issue-internal",
+        identifier: null,
         title: "An internal task",
         workMode: "standard",
         description: null,
@@ -380,6 +382,7 @@ describe("buildPaperclipTaskMarkdown", () => {
       const markdown = buildPaperclipTaskMarkdown({
         issue: {
           id: "native-files",
+          identifier: null,
           title: "Inspect and share requested files",
           workMode: "standard",
           description: null,

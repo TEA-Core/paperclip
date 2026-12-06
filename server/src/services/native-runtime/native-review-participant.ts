@@ -1,3 +1,5 @@
+import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { notifyAttentionRetentionWork } from "../retention-work-notifications.js";
 import {
   agents,
   agentWakeupRequests,
@@ -424,6 +426,8 @@ export async function claimNativeReviewExecutionLock(db: Db, input: {
         await runIsIssueAuthor(tx as unknown as Db, input.companyId, input.issueId, holder.id)
       ) adoptedAuthorRunId = holder.id;
     }
+    await notifyStatusCardIssueChange(tx, input.companyId);
+    await notifyAttentionRetentionWork(tx, { companyId: input.companyId });
     const claimed = await tx.update(issues).set({
       executionRunId: input.runId,
       checkoutRunId: adoptedAuthorRunId ? null : undefined,

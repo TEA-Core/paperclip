@@ -6,6 +6,7 @@ import {
 } from "@paperclipai/db";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
 import { conflict } from "../errors.js";
 import { recoveryCarrierParkService } from "../services/recovery-carrier-park.js";
@@ -147,6 +148,24 @@ export function issueTreeControlRoutes(
     if (!isUuidLike(holdId)) { res.status(400).json({ error: "Invalid hold ID" }); return; }
     res.json(await recoveryCarrierParkService(db).release(carrier.companyId, carrier.id, holdId, req.body, getActorInfo(req)));
   });
+
+  async function resumePauseInterruptedWork(
+    root: { id: string; companyId: string },
+    holdId: string,
+    actor: ReturnType<typeof getActorInfo>,
+  ) {
+    // A pause Stop is an operator hold. Re-dispatch the work it interrupted
+    // once, under current admission gates; never replay uncertain actions.
+    const hold = await treeControlSvc.getHold(root.companyId, holdId);
+    if (!hold || hold.mode !== "pause") return [];
+    return resumeInterruptedWork(db, {
+      companyId: root.companyId,
+      issueIds: (hold.members ?? []).map((member) => member.issueId),
+      rootIssueId: root.id,
+      actor,
+      wakeup: (agentId, opts) => heartbeat.wakeup(agentId, opts),
+    });
+  }
 
   router.post("/issues/:id/tree-control/preview", validate(previewIssueTreeControlSchema), async (req, res) => {
     assertBoard(req);
@@ -420,6 +439,14 @@ export function issueTreeControlRoutes(
       }
     }
 
+    if (result.hold.mode === "resume") {
+      const wakeFailures: Array<{ issueId: string; message: string }> = [];
+      for (const pauseHoldId of result.resumedPauseHoldIds ?? []) {
+        wakeFailures.push(...await resumePauseInterruptedWork(root, pauseHoldId, actor));
+      }
+      if (wakeFailures.length) result = { ...result, wakeFailures } as typeof result;
+    }
+
     res
       .status(result.hold.mode === "restore" || result.hold.mode === "resume" ? 200 : 201)
       .json(result);
@@ -608,6 +635,11 @@ export function issueTreeControlRoutes(
             ).catch(() => null);
           }
         }
+      }
+
+      // An explicit wake above already covers every executable member.
+      if (hold.mode === "pause" && req.body.metadata?.wakeAgents !== true) {
+        wakeFailures.push(...await resumePauseInterruptedWork(root, hold.id, actor));
       }
 
       res.json({ ...hold, ...(wakeFailures.length ? { wakeFailures } : {}) });

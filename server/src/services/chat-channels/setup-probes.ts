@@ -1,3 +1,5 @@
+import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import type { ConnectionManagementContext } from "../connection-management.js";
 import type { EndpointRow, DbOrTransaction } from "./runtime-types.js";
 
 import { notifyChatEndpointWork } from "../chat-work-notifications.js";
@@ -94,7 +96,8 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
     return { messageReceivedAt: at?.toISOString() ?? null };
   }
 
-  async function test(endpointId: string, finishOptions?: string | { optionalSlackTestForUser: string }) {
+  async function test(endpointId: string, finishOptions?: string | { optionalSlackTestForUser: string }, managementContext?: ConnectionManagementContext) {
+    await managementContext?.reauthorize();
     const initial = await endpointRecord(endpointId);
     if (!initial) throw notFound("Chat endpoint not found");
     return withCredentialMutationLease(
@@ -290,6 +293,7 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
           }
         }
         await options.setupTestActivationBarrier?.();
+        await managementContext?.reauthorize();
         const expectedGeneration = runtimeGeneration(endpoint.setup);
         await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
@@ -299,7 +303,7 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
             )).limit(1).then((rows) => rows[0]);
             if (!linked || !(await lockCurrentPrincipalAuthorization(tx, endpoint, linked.principalId)).allowed) throw forbidden("Your connected account is no longer authorized");
           }
-          await notifyChatEndpointWork(tx, endpoint.connectionId);
+          await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
           const [activated] = await tx
             .update(chatEndpoints)
             .set({
@@ -329,6 +333,7 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
               code: "chat_endpoint_test_superseded",
             });
           }
+          await notifyChatConnectionHealth(tx, endpoint);
           await tx
             .update(toolConnections)
             .set({
@@ -342,7 +347,7 @@ export function createSetupProbes(db: Db, options: SetupProbesOptions) {
             })
             .where(eq(toolConnections.id, endpoint.connectionId));
           if (optionalSlackTest) await logActivityInTransaction(tx as unknown as Db, {
-            companyId: endpoint.companyId, actorType: "user", actorId: optionalSlackTestUserId!,
+            companyId: endpoint.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: optionalSlackTestUserId! }),
             boardApiKeyId: null,
             action: "chat.setup_completed", entityType: "chat_endpoint", entityId: endpointId,
             details: { conversationTestOptional: true },

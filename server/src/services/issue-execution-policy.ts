@@ -657,7 +657,8 @@ export function normalizeIssueExecutionPolicy(
     !authorizationPolicy &&
     !returnAssigneeAgentId &&
     !baseRef &&
-    parsed.data.maxReviewRounds == null
+    parsed.data.maxReviewRounds == null &&
+    !parsed.data.requiredQualityReview
   ) {
     // SUP-17459: an explicitly-provided policy with no stages is "no ladder",
     // distinct from a null policy (which inherits the project default at
@@ -678,6 +679,7 @@ export function normalizeIssueExecutionPolicy(
     commentRequired: true,
     stages,
     ...(returnAssigneeAgentId ? { returnAssigneeAgentId } : {}),
+    ...(parsed.data.requiredQualityReview ? { requiredQualityReview: parsed.data.requiredQualityReview } : {}),
     ...(monitor ? { monitor } : {}),
     ...(reviewPreset ? { reviewPreset } : {}),
     ...(authorizationPolicy ? { authorizationPolicy } : {}),

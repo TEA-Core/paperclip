@@ -186,6 +186,14 @@ async function createApp(
   const rowsForTable = (table: object): unknown[] => {
     const name = (table as Record<symbol, unknown>)[Symbol.for("drizzle:Name")];
     if (typeof name === "string" && name in tableRows) return tableRows[name];
+    // Upstream reads pending finalization in one SQL query over a VALUES source
+    // (listPendingFinalizeBlockerIssueIds). The stub answers it with the blockers
+    // whose configured workspace_finalize operation is still running.
+    if (typeof name !== "string") {
+      return (tableRows.workspace_operations ?? [])
+        .filter((row) => row.phase === "workspace_finalize" && row.status === "running")
+        .map((row) => ({ id: row.issueId }));
+    }
     return [];
   };
   const routeDb = {
@@ -200,6 +208,7 @@ async function createApp(
       };
       const query: Record<string, unknown> = {};
       query.innerJoin = vi.fn(() => query);
+      query.leftJoin = vi.fn(() => query);
       query.where = vi.fn((condition: unknown) => {
         if (tableName === "issues") rows = applyIssueStatusPredicates(rows, condition);
         return whereResult;

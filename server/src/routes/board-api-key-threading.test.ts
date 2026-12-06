@@ -26,6 +26,13 @@ const CONNECTION = "44444444-4444-4444-8444-444444444444";
 const settings = vi.hoisted(() => ({ getExperimental: vi.fn() }));
 vi.mock("../services/instance-settings.js", () => ({ instanceSettingsService: () => settings }));
 
+// Board-key threading is under test, not connection-management authorization
+// (it runs against a real Db). The guard becomes a pass-through.
+vi.mock("./connection-management-authz.js", async () => ({
+  ...(await vi.importActual<typeof import("./connection-management-authz.js")>("./connection-management-authz.js")),
+  connectionManagementGuard: () => () => (_req: unknown, _res: unknown, next: () => void) => next(),
+}));
+
 // The route layer is under test, not the request schemas.
 vi.mock("../middleware/validate.js", () => ({
   validate: () => (_req: unknown, _res: unknown, next: () => void) => next(),

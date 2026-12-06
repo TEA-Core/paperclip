@@ -75,19 +75,26 @@ function registerClient(key: string, client: RegisteredPostgresClient): void {
  * client that outlives the cluster it points at can crash the process (a
  * reserved connection's deferred write firing after the socket is gone).
  * Swallows individual `end()` errors so one bad client cannot block the rest.
+ * An owned database on a shared test host must select database scope instead;
+ * its teardown cannot close another fixture's clients on that host.
  */
-export async function closeRegisteredClients(url: string): Promise<void> {
-  const key = hostPortKey(url);
+export async function closeRegisteredClients(url: string, options?: { scope: "database" }): Promise<void> {
+  const key = hostPortKeyOrNull(url);
+  if (key === null) return;
+  const database = options?.scope === "database" ? decodeURIComponent(new URL(url).pathname.slice(1)) : undefined;
+  if (database === "") throw new Error("Database-scoped teardown requires an explicit database name");
   const refs = clientsByHostPort.get(key);
   if (!refs) return;
 
-  clientsByHostPort.delete(key);
   const clients: RegisteredPostgresClient[] = [];
   for (const ref of refs) {
-    clientFinalizer.unregister(ref);
     const client = ref.deref();
+    if (client && database !== undefined && client.options.database !== database) continue;
+    refs.delete(ref);
+    clientFinalizer.unregister(ref);
     if (client) clients.push(client);
   }
+  if (refs.size === 0) clientsByHostPort.delete(key);
 
   await Promise.all(clients.map((client) => client.end({ timeout: 1 }).catch(() => {})));
 }
@@ -289,6 +296,53 @@ export async function closeLivenessDb(db: Db, timeoutSeconds: number): Promise<v
   await livenessDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
 }
 
+// Control checkpoints must not occupy the request or lease-renewal pools
+// during an aligned burst. Share at most three lazy connections per owner.
+const checkpointDbFactories = new WeakMap<object, () => Db>();
+const checkpointDbs = new WeakMap<object, Db>();
+const CHECKPOINT_POOL_MAX_CONNECTIONS = 3;
+const closedCheckpointOwners = new WeakSet<object>();
+
+/** The bounded controller checkpoint pool; transactions and test doubles keep
+ * their existing database when they have no owning client factory. */
+export function checkpointDb(db: Db): Db {
+  const existing = checkpointDbs.get(db);
+  if (existing) return existing;
+  const factory = checkpointDbFactories.get(db);
+  if (!factory) return db;
+  if (closedCheckpointOwners.has(db)) throw new Error("checkpoint_pool_closed");
+  const created = factory();
+  checkpointDbs.set(db, created);
+  return created;
+}
+
+/** Fence lazy creation immediately, and keep any ended pool cached. */
+export async function closeCheckpointDb(db: Db, timeoutSeconds: number): Promise<void> {
+  closedCheckpointOwners.add(db);
+  await checkpointDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+}
+
+// Managed file publication holds an agent lock while transferring bytes. A
+// stalled object store must not consume request or controller-renewal capacity.
+const fileStorageDbFactories = new WeakMap<object, () => Db>();
+const fileStorageDbs = new WeakMap<object, Db>();
+const closedFileStorageOwners = new WeakSet<object>();
+export function fileStorageDb(db: Db): Db {
+  const existing = fileStorageDbs.get(db);
+  if (existing) return existing;
+  const factory = fileStorageDbFactories.get(db);
+  if (!factory) return db; // Preserve the caller's transaction/savepoint.
+  if (closedFileStorageOwners.has(db)) throw new Error("file_storage_pool_closed");
+  const created = factory();
+  fileStorageDbs.set(db, created);
+  fileStorageDbs.set(created, created);
+  return created;
+}
+export async function closeFileStorageDb(db: Db, timeoutSeconds: number): Promise<void> {
+  closedFileStorageOwners.add(db);
+  await fileStorageDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+}
+
 export function createDb(url: string, options?: DatabaseClientOptions) {
   const resolved = resolveDatabaseClientOptions(options ?? databaseClientOptionsFromEnv());
   return createDbClient(url, resolved);
@@ -312,6 +366,12 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     ...resolved, maxConnections: LIVENESS_POOL_MAX_CONNECTIONS, applicationName: "paperclip-controller-lease",
   }, db));
   scopeOrigins.set(db, { url, options: resolved });
+  checkpointDbFactories.set(db, () => createDbClient(url, {
+    ...resolved, maxConnections: CHECKPOINT_POOL_MAX_CONNECTIONS, applicationName: "paperclip-runner-checkpoint",
+  }, db));
+  fileStorageDbFactories.set(db, () => createDbClient(url, {
+    ...resolved, maxConnections: 2, applicationName: "paperclip-file-storage",
+  }, db));
   return db;
 }
 
@@ -650,6 +710,42 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0365_little_night_nurse.sql",
   "0378_luxuriant_carmella_unuscione.sql",
   "0402_late_logan.sql",
+  "0415_mean_scream.sql",
+  "0416_narrow_the_executioner.sql",
+  "0419_open_madame_web.sql",
+  "0420_steady_epoch.sql",
+  "0421_boring_professor_monster.sql",
+  "0422_ambitious_micromax.sql",
+  "0423_brave_hulk.sql",
+  "0424_salty_killraven.sql",
+  "0425_third_roulette.sql",
+  "0426_small_frightful_four.sql",
+  "0427_open_grandmaster.sql",
+  "0429_tranquil_firestar.sql",
+  "0430_tan_paladin.sql",
+  "0431_known_madrox.sql",
+  "0432_yielding_random.sql",
+  "0433_ambitious_onslaught.sql",
+  "0434_absent_phantom_reporter.sql",
+  "0435_yummy_ultimates.sql",
+  "0436_ancient_malice.sql",
+  "0437_natural_cerise.sql",
+  "0440_zippy_war_machine.sql",
+  "0441_greedy_star_brand.sql",
+  "0442_short_red_skull.sql",
+  "0443_uneven_zuras.sql",
+  "0444_freezing_kinsey_walden.sql",
+  "0445_real_scrambler.sql",
+  "0446_tearful_squadron_supreme.sql",
+  "0447_tired_kronos.sql",
+  "0448_closed_edwin_jarvis.sql",
+  "0453_slippery_impossible_man.sql",
+  "0466_strong_mole_man.sql",
+  "0469_premium_puff_adder.sql",
+
+
+  "0418_funny_adam_warlock.sql",
+  "0417_tool_review_company_expiry.sql",
 ]);
 
 async function applyPendingMigrationsManually(

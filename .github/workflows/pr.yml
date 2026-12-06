@@ -630,34 +630,61 @@ jobs:
           # warns at 80% of the cap (see GENERAL_SERVER_SHARD_CAP_MINUTES above
           # and scripts/run-vitest-stable.mjs) so the next drift is caught here,
           # not at the cap.
-          - group: general-server
+          #
+          # 2026-12 fold: the upstream fold grew chat-channels.integration.test.ts
+          # to 1949 cases, 28.8m alone inside server (1/7) (PR run 47454642850),
+          # so server (1/7) hit the 30m cap on every run. Ported upstream's
+          # pr-trusted.yml split: the server lanes run general-server-without-chat
+          # and the chat suite runs line-sharded in its own chat (k/3) lanes
+          # (two isolated workers each, scripts/run-vitest-stable.mjs). Under this
+          # workflow (name: PR) general-server-without-chat also leaves out the
+          # cargo-building native-runner suites, which upstream runs in its
+          # Rust-cached Verify Paperclip Runner lane; this workflow has no such
+          # lane, so they run in the single server (native-runner) lane below.
+          # Together the lanes cover the former general-server group exactly once
+          # (scripts/__tests__/run-vitest-stable-shard.test.mjs).
+          - group: general-server-without-chat
             group_label: server (1/7)
             shard_index: 0
             shard_count: 7
-          - group: general-server
+          - group: general-server-without-chat
             group_label: server (2/7)
             shard_index: 1
             shard_count: 7
-          - group: general-server
+          - group: general-server-without-chat
             group_label: server (3/7)
             shard_index: 2
             shard_count: 7
-          - group: general-server
+          - group: general-server-without-chat
             group_label: server (4/7)
             shard_index: 3
             shard_count: 7
-          - group: general-server
+          - group: general-server-without-chat
             group_label: server (5/7)
             shard_index: 4
             shard_count: 7
-          - group: general-server
+          - group: general-server-without-chat
             group_label: server (6/7)
             shard_index: 5
             shard_count: 7
-          - group: general-server
+          - group: general-server-without-chat
             group_label: server (7/7)
             shard_index: 6
             shard_count: 7
+          - group: general-server-native-runner
+            group_label: server (native-runner)
+          - group: general-chat
+            group_label: chat (1/3)
+            shard_index: 0
+            shard_count: 3
+          - group: general-chat
+            group_label: chat (2/3)
+            shard_index: 1
+            shard_count: 3
+          - group: general-chat
+            group_label: chat (3/3)
+            shard_index: 2
+            shard_count: 3
           # workspaces-a was the slowest check in the fully-green PR run
           # 31371439296 (2026-08-10) at 319s, with the ui project's single
           # vitest invocation accounting for ~224s and the paperclipai CLI
@@ -674,6 +701,11 @@ jobs:
             shard_count: 2
           - group: general-workspaces-b
             group_label: workspaces-b
+          # The db project (@paperclipai/db) runs in its own group in
+          # scripts/run-vitest-stable.mjs (general-workspaces-c, as upstream). Without
+          # this lane no PR job ran the db package's tests.
+          - group: general-workspaces-c
+            group_label: workspaces-c
 
     steps:
       - name: Checkout repository

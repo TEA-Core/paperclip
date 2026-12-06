@@ -1,8 +1,11 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
-import os from "node:os";
+import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, mkdirSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import os, { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveSecretsKeyDir } from "../home-paths.js";
+import { resolveDecisionSigningSecret, signDecisionSpec, verifyDecisionSpec } from "./decision-signing.js";
 
 const tmpDir = path.join(os.tmpdir(), `paperclip-decision-signing-test-${randomUUID()}`);
 
@@ -227,5 +230,36 @@ describe("decision-signing", () => {
       expect(result).not.toBeNull();
       expect(result!.count).toBe(0);
     });
+  });
+});
+
+describe("decision-signing key migration", () => {
+  let home: string;
+  beforeEach(async () => {
+    home = await mkdtemp(path.join(tmpdir(), "decision-migration-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", "");
+    // Fork: the generated key lives beside the master key (SUP-12234), whose
+    // default is /etc/paperclip/secrets, outside PAPERCLIP_HOME. Point the
+    // master key into the temp home so the key this suite generates is removable.
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", path.join(home, "secrets", "master.key"));
+  });
+  afterEach(async () => { vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); });
+  it("does not manufacture a replacement key when the legacy volume is missing", () => {
+    const key = path.join(resolveSecretsKeyDir(), "decision-signing.key");
+    expect(() => resolveDecisionSigningSecret({ allowCreate: false })).toThrow();
+    expect(existsSync(key)).toBe(false);
+  });
+  it("preserves decision signatures after the original key moves to environment storage", async () => {
+    // Fork default-deny gate (SUP-13017): first-time generation needs the opt-in.
+    vi.stubEnv("PAPERCLIP_DECISION_SIGNING_ALLOW_KEY_GENERATION", "1");
+    const original = resolveDecisionSigningSecret();
+    const spec = { action: "approve", id: "retained-decision" };
+    const signature = signDecisionSpec(spec);
+    expect(resolveDecisionSigningSecret({ allowCreate: false })).toBe(original);
+    await rm(home, { recursive: true, force: true });
+    vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", original);
+    expect(resolveDecisionSigningSecret({ allowCreate: false })).toBe(original);
+    expect(verifyDecisionSpec(spec, signature)).toEqual({ ok: true });
   });
 });

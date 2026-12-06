@@ -1,6 +1,7 @@
 import path from "node:path";
 import { resolveDefaultConfigPath } from "./home-paths.js";
 import { currentBootEnvPlan, findAncestorConfig } from "@paperclipai/shared/boot-env";
+import { isCloudManagedInstance } from "./services/cloud-instance.js";
 
 const PAPERCLIP_ENV_FILENAME = ".env";
 
@@ -10,6 +11,7 @@ export function resolvePaperclipConfigPath(overridePath?: string): string {
   const plan = currentBootEnvPlan();
   if (plan) return plan.configPath;
   if (process.env.PAPERCLIP_CONFIG) return path.resolve(process.env.PAPERCLIP_CONFIG);
+  if (isCloudManagedInstance()) return resolveDefaultConfigPath();
   return findAncestorConfig(process.cwd()) ?? resolveDefaultConfigPath();
 }
 

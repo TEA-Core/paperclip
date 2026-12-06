@@ -3,9 +3,10 @@ import { appendWithByteCap, MAX_EXCERPT_BYTES, parseObject } from "../../adapter
 import {
   redactCurrentUserText,
   redactCurrentUserValue,
+  redactSecretTokens,
   type CurrentUserRedactionOptions,
 } from "../../log-redaction.js";
-import { redactEventPayload, redactSensitiveText } from "../../redaction.js";
+import { redactEventPayload, redactSensitiveText, sanitizeRecord } from "../../redaction.js";
 
 const MAX_PERSISTED_LOG_CHUNK_CHARS = 64 * 1024;
 const MAX_RUN_EVENT_PAYLOAD_STRING_CHARS = 16 * 1024;
@@ -300,3 +301,68 @@ export function compactRunLogChunk(
   return `${normalized.slice(0, headChars)}${marker}${normalized.slice(normalized.length - tailChars)}`;
 }
 
+
+interface CanonicalNativeLogRedaction {
+  redactIdentity: <T>(value: T) => T;
+  currentUser: CurrentUserRedactionOptions;
+}
+
+function omitCanonicalImageData(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(omitCanonicalImageData);
+  if (!value || typeof value !== "object") return value;
+  const object = value as Record<string, unknown>;
+  const result = Object.fromEntries(Object.entries(object).map(([key, child]) =>
+    [key, omitCanonicalImageData(child)]));
+  const source = object.source as Record<string, unknown> | undefined;
+  if (object.type === "image" && source?.type === "base64" &&
+    typeof source.data === "string" && /^[A-Za-z0-9+/=]{1024,}$/.test(source.data)) {
+    result.source = { ...(result.source as Record<string, unknown>),
+      data: `[omitted base64 image data: ${source.data.length} chars]` };
+  }
+  return result;
+}
+
+// Fork (SUP-8631): run-log text is also scanned with redactSecretTokens. Apply it
+// to every string leaf so canonical envelopes get it without regexing encoded JSON.
+function redactCanonicalSecretTokens(value: unknown): unknown {
+  if (typeof value === "string") return redactSecretTokens(value);
+  if (Array.isArray(value)) return value.map(redactCanonicalSecretTokens);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, redactCanonicalSecretTokens(child)]));
+}
+
+/** Only complete envelopes supplied by the durable native exporter use this path.
+ * Redact complete JSON values before encoding so quoted secrets cannot damage
+ * the record's structure. Image omission uses the existing field/length policy.
+ * The object writer separately bounds the complete encoded outer record.
+ */
+export function redactCanonicalNativeRunLogChunk(chunk: string, options: CanonicalNativeLogRedaction) {
+  const envelope = JSON.parse(chunk);
+  if (envelope?.type !== "paperclip.prp.event" || !envelope.event ||
+    typeof envelope.event !== "object" || Array.isArray(envelope.event))
+    throw new Error("invalid_canonical_native_run_log_envelope");
+  const projected = redactCurrentUserValue(
+    options.redactIdentity(omitCanonicalImageData(envelope)), options.currentUser,
+  );
+  return `${JSON.stringify(redactCanonicalSecretTokens(sanitizeRecord(projected as Record<string, unknown>)))}\n`;
+}
+
+/** New complete-value forms first; old text projections are computed only when
+ * an archive needs them. An old malformed projection never repairs evidence.
+ */
+export function* canonicalNativeRunLogRedactionForms(chunk: string, options: CanonicalNativeLogRedaction) {
+  for (const enabled of [false, true])
+    yield redactCanonicalNativeRunLogChunk(chunk, {
+      ...options, currentUser: { ...options.currentUser, enabled },
+    });
+  for (const enabled of [false, true]) {
+    const textForm = compactRunLogChunk(redactCurrentUserText(options.redactIdentity(chunk), {
+      ...options.currentUser, enabled,
+    }), Number.MAX_SAFE_INTEGER);
+    yield textForm;
+    // Fork (SUP-8631): the fork's text path also applied redactSecretTokens, so
+    // archives it wrote carry that projection too.
+    const forkTextForm = redactSecretTokens(textForm);
+    if (forkTextForm !== textForm) yield forkTextForm;
+  }
+}

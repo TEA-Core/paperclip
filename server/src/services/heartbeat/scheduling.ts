@@ -1,3 +1,6 @@
+import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import {
   agentWakeupRequests,
@@ -65,6 +68,7 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
+import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
 import type { budgetService } from "../budgets.js";
@@ -78,11 +82,11 @@ type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 
 export interface HeartbeatSchedulingDependencies
   extends Pick<HeartbeatRetryDependencies, "getRun" | "getAgent" | "getWorktreeExecutionCutoff" | "getAgentInvokability">,
-    Pick<HeartbeatQueue, "enqueueWakeup" | "parseHeartbeatPolicy" | "claimDueTimerHeartbeat" | "timerBaselineMs">,
+    Pick<HeartbeatQueue, "enqueueWakeup" | "parseHeartbeatPolicy" | "nextTimerHeartbeatAt" | "claimDueTimerHeartbeat" | "timerBaselineMs">,
     Pick<RunPreparation, "toAgentOrgRow" | "groupAgentOrgRowsByCompany"> {
   issuesSvc: Pick<ReturnType<typeof issueService>, "listReviewAttention" | "create">;
   scheduleBoundedRetryForRun: ReturnType<typeof createHeartbeatRetries>["scheduleBoundedRetryForRun"];
-  getSchedulingSuppression: () => Promise<{ suppressed: boolean }>;
+  getSchedulingSuppression: (fresh?: boolean) => Promise<{ suppressed: boolean }>;
   budgets: Pick<ReturnType<typeof budgetService>, "getInvocationBlock">;
 }
 
@@ -154,6 +158,7 @@ export function createHeartbeatScheduling(
     toAgentOrgRow,
     groupAgentOrgRowsByCompany,
     parseHeartbeatPolicy,
+    nextTimerHeartbeatAt,
     claimDueTimerHeartbeat,
     budgets,
     getAgentInvokability,
@@ -506,6 +511,8 @@ export function createHeartbeatScheduling(
             status: "todo",
             priority: "high",
             parentId: input.claimed.id,
+            // Recovery work is structural system machinery tied to the stranded task.
+            parentDepthPolicy: "allow_nested",
             projectId: input.claimed.projectId,
             goalId: input.claimed.goalId,
             assigneeAgentId: recoveryAssigneeAgentId,
@@ -805,6 +812,7 @@ export function createHeartbeatScheduling(
           activitySource: input.activitySource,
         });
 
+        await notifyIssueReviewState(tx, { companyId: input.claimed.companyId, issueId: input.claimed.id });
         const cleared = await tx
           .update(issues)
           .set({
@@ -861,10 +869,14 @@ export function createHeartbeatScheduling(
       if (err instanceof IssueMonitorRearmedDuringRecovery) {
         return { outcome: "skipped" as const, reason: "monitor_rearmed" };
       }
-      await db
-        .update(issues)
-        .set({ monitorWakeRequestedAt: null, updatedAt: new Date() })
-        .where(eq(issues.id, input.claimed.id));
+      await db.transaction(async (tx) => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        await notifyStatusCardIssueChange(tx, input.claimed.companyId);
+        await tx
+          .update(issues)
+          .set({ monitorWakeRequestedAt: null, updatedAt: new Date() })
+          .where(eq(issues.id, input.claimed.id));
+      });
       // Unlike a normal fire, which clears on a client error, a recovery refused with a
       // client error defers: the monitor stays armed and a later tick retries. Permanent
       // owner refusals are handled inside the recovery and complete the clear instead.
@@ -906,13 +918,16 @@ export function createHeartbeatScheduling(
 
   async function releaseIssueMonitorWithDiagnostic(
     claimed: IssueMonitorDispatchRow,
-    input: Parameters<typeof dispatchClaimedIssueMonitor>[1],
+    input: Pick<Parameters<typeof dispatchClaimedIssueMonitor>[1],
+      "now" | "actorType" | "actorId" | "boardApiKeyId" | "agentId" | "runId" | "activitySource">,
     diagnostic: { action: "issue.monitor_deferred" | "issue.monitor_dispatch_failed";
       reason: string; blockerCause?: string; httpStatus?: number },
   ) {
     const publications: ActivityPublication[] = [];
     try {
       await db.transaction(async (tx) => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        await notifyStatusCardIssueChange(tx, claimed.companyId);
         const released = await tx.update(issues)
           .set({ monitorWakeRequestedAt: null, updatedAt: input.now })
           .where(issueMonitorClaimCondition(claimed)).returning({ id: issues.id });
@@ -944,8 +959,12 @@ export function createHeartbeatScheduling(
     } catch (err) {
       // Diagnostics are optional. Release the original claim even if audit storage
       // failed, and never clobber a monitor that was replaced in the meantime.
-      await db.update(issues).set({ monitorWakeRequestedAt: null, updatedAt: input.now })
-        .where(issueMonitorClaimCondition(claimed));
+      await db.transaction(async tx => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        await notifyStatusCardIssueChange(tx, claimed.companyId);
+        await tx.update(issues).set({ monitorWakeRequestedAt: null, updatedAt: input.now })
+          .where(issueMonitorClaimCondition(claimed));
+      });
       logger.warn({ err, issueId: claimed.id }, "issue monitor diagnostic could not be recorded");
     }
   }
@@ -1143,8 +1162,10 @@ export function createHeartbeatScheduling(
         }
       }
 
-      const consumed = await db
-        .update(issues)
+      const consumed = await db.transaction(async tx => {
+        await notifyStatusCardIssueChange(tx, claimed.companyId);
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        return tx.update(issues)
         .set({
           ...monitorOnlyDispatchPatch(buildIssueMonitorTriggeredPatch({
             issue: claimed,
@@ -1155,7 +1176,8 @@ export function createHeartbeatScheduling(
         })
         .where(issueMonitorClaimCondition(claimed))
         .returning({ id: issues.id });
-      if (consumed.length === 0) return { outcome: "skipped" as const, reason: "monitor_replaced" };
+      });
+      if (consumed.length === 0) return { outcome: "triggered" as const };
 
       await logActivity(db, {
         companyId: claimed.companyId,
@@ -1182,7 +1204,9 @@ export function createHeartbeatScheduling(
     } catch (err) {
       if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
         if (input.clearOnClientError) {
-          await db
+          await db.transaction(async tx => {
+            await notifyIssueReviewState(tx, { companyId: claimed.companyId, issueId: claimed.id });
+            await tx
             .update(issues)
             .set({
               ...monitorOnlyDispatchPatch(buildIssueMonitorClearedPatch({
@@ -1194,6 +1218,7 @@ export function createHeartbeatScheduling(
               updatedAt: new Date(),
             })
             .where(issueMonitorClaimCondition(claimed));
+          });
 
           await logActivity(db, {
             companyId: claimed.companyId,
@@ -1273,12 +1298,22 @@ export function createHeartbeatScheduling(
     if (!issue.assigneeAgentId || issue.assigneeUserId) {
       throw conflict("Issue monitor requires an agent assignee");
     }
-    if (!["in_progress", "in_review", "blocked"].includes(issue.status)) {
+    if (issue.status === "blocked" && actorType === "user" &&
+      normalizeIssueExecutionPolicy(issue.executionPolicy ?? null)?.monitor?.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME) {
+      // Quota recovery schedules a bounded retry directly, rather than using
+      // ordinary wake admission. It must not consume a blocked task's monitor.
+      throw conflict("Resume this task before checking provider usage.", { code: "blocked_quota_monitor" });
+    }
+    // Fork: monitors also run on blocked tasks (ISSUE_MONITOR_DISPATCH_STATUSES), for
+    // scheduled ticks and manual checks alike.
+    if (!(ISSUE_MONITOR_DISPATCH_STATUSES as readonly string[]).includes(issue.status)) {
       throw conflict("Issue monitor can only run while the issue is in progress, in review, or blocked");
     }
 
     const staleClaimThreshold = new Date(now.getTime() - 5 * 60 * 1000);
     const claimed = await db.transaction(async (tx) => {
+      await notifyStatusCardIssueChange(tx, issue.companyId);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       const [updated] = await tx
         .update(issues)
         .set({
@@ -1292,7 +1327,7 @@ export function createHeartbeatScheduling(
             sql`${issues.monitorNextCheckAt} is not null`,
             isNull(issues.assigneeUserId),
             sql`${issues.assigneeAgentId} is not null`,
-            inArray(issues.status, ["in_progress", "in_review", "blocked"]),
+            inArray(issues.status, [...ISSUE_MONITOR_DISPATCH_STATUSES]),
             or(
               isNull(issues.monitorWakeRequestedAt),
               lt(issues.monitorWakeRequestedAt, staleClaimThreshold),
@@ -1379,24 +1414,28 @@ export function createHeartbeatScheduling(
       // window in which a re-arm can install a new monitorNextCheckAt, policy
       // and state. A stale clear would delete that schedule and write back the
       // old snapshot (SUP-24186). Zero rows means the re-arm won; leave it.
-      const cleared = await db
-        .update(issues)
-        .set({
-          ...buildIssueMonitorClearedPatch({
-            issue: claimed,
-            policy,
-            clearReason: "invalid_assignee",
-            clearedAt: input.now,
-          }),
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(issues.id, claimed.id),
-            eq(issues.monitorNextCheckAt, claimed.monitorNextCheckAt),
-          ),
-        )
-        .returning({ id: issues.id });
+      const scheduledAt = claimed.monitorNextCheckAt;
+      const cleared = await db.transaction(async (tx) => {
+        await notifyIssueReviewState(tx, { companyId: claimed.companyId, issueId: claimed.id });
+        return tx
+          .update(issues)
+          .set({
+            ...buildIssueMonitorClearedPatch({
+              issue: claimed,
+              policy,
+              clearReason: "invalid_assignee",
+              clearedAt: input.now,
+            }),
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(issues.id, claimed.id),
+              eq(issues.monitorNextCheckAt, scheduledAt),
+            ),
+          )
+          .returning({ id: issues.id });
+      });
 
       if (cleared.length === 0) {
         return { outcome: "skipped" as const, reason: "monitor_rearmed" };
@@ -1441,10 +1480,14 @@ export function createHeartbeatScheduling(
       }
       return { outcome: "skipped" as const, reason: "invalid_assignee" };
     } catch (err) {
-      await db
-        .update(issues)
-        .set({ monitorWakeRequestedAt: null, updatedAt: new Date() })
-        .where(eq(issues.id, claimed.id));
+      await db.transaction(async (tx) => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        await notifyStatusCardIssueChange(tx, claimed.companyId);
+        await tx
+          .update(issues)
+          .set({ monitorWakeRequestedAt: null, updatedAt: new Date() })
+          .where(eq(issues.id, claimed.id));
+      });
       throw err;
     }
   }
@@ -1501,6 +1544,20 @@ export function createHeartbeatScheduling(
   // holds a transaction-scoped advisory lock on a fixed key, so an overlapping
   // tick (the scheduler interval has no in-flight guard) skips the scan instead
   // of racing the NOT EXISTS check and writing a duplicate row.
+  function unreportedUnfireableIssueMonitorSql() {
+    return sql`not exists (
+              select 1 from ${activityLog}
+              where ${activityLog.companyId} = ${issues.companyId}
+                and ${activityLog.entityType} = 'issue'
+                and ${activityLog.entityId} = ${issues.id}::text
+                and ${activityLog.action} = ${ISSUE_MONITOR_UNFIREABLE_ACTION}
+                and ${activityLog.details}->>'nextCheckAt' = to_char(
+                  date_trunc('milliseconds', ${issues.monitorNextCheckAt}) at time zone 'UTC',
+                  'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+                )
+            )`;
+  }
+
   async function reportUnfireableDueIssueMonitors(now: Date) {
     const publications: ActivityPublication[] = [];
     const reported = await db.transaction(async (tx) => {
@@ -1519,17 +1576,7 @@ export function createHeartbeatScheduling(
             sql`${issues.monitorNextCheckAt} is not null`,
             lte(issues.monitorNextCheckAt, now),
             sql`not (${issueMonitorEligibleSql()})`,
-            sql`not exists (
-              select 1 from ${activityLog}
-              where ${activityLog.companyId} = ${issues.companyId}
-                and ${activityLog.entityType} = 'issue'
-                and ${activityLog.entityId} = ${issues.id}::text
-                and ${activityLog.action} = ${ISSUE_MONITOR_UNFIREABLE_ACTION}
-                and ${activityLog.details}->>'nextCheckAt' = to_char(
-                  date_trunc('milliseconds', ${issues.monitorNextCheckAt}) at time zone 'UTC',
-                  'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
-                )
-            )`,
+            unreportedUnfireableIssueMonitorSql(),
           ),
         )
         .orderBy(asc(issues.monitorNextCheckAt), asc(issues.updatedAt))
@@ -1591,7 +1638,7 @@ export function createHeartbeatScheduling(
     return reported;
   }
 
-  async function tickDueIssueMonitors(now = new Date()) {
+  async function tickDueIssueMonitors(now: Date, canContinue: () => boolean) {
     const fireable = issueMonitorFireableSql(now);
     const dueMonitors = await db
       .select(issueMonitorDispatchColumns)
@@ -1605,7 +1652,10 @@ export function createHeartbeatScheduling(
     let skipped = 0;
 
     for (const due of dueMonitors) {
+      if (!canContinue()) break;
       const claimed = await db.transaction(async (tx) => {
+        await notifyStatusCardIssueChange(tx, due.companyId);
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         const [updated] = await tx
           .update(issues)
           .set({
@@ -1618,6 +1668,7 @@ export function createHeartbeatScheduling(
       });
 
       if (!claimed) continue;
+      if (!canContinue()) break;
 
       try {
         const result = claimed.assigneeAgentId
@@ -1657,6 +1708,31 @@ export function createHeartbeatScheduling(
     };
   }
 
+  async function tickIssueMonitors(now = new Date(), canContinue: () => boolean = () => true) {
+    if (!canContinue() || (await getSchedulingSuppression(true)).suppressed) {
+      return { checked: 0, triggered: 0, skipped: 0 };
+    }
+    return tickDueIssueMonitors(now, canContinue);
+  }
+
+  // Fork: the deadline follows the fork's dispatch eligibility (blocked tasks and
+  // unassigned `wake_owner` monitors fire too), and a due unfireable schedule that
+  // was not reported yet (SUP-25400) is due now so the tick records it.
+  async function nextIssueMonitorAt(): Promise<number | null> {
+    if ((await getSchedulingSuppression(true)).suppressed) return null;
+    const [row] = await db.select({ at: sql<string | null>`min(greatest(${issues.monitorNextCheckAt},
+      ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond'))` })
+      .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
+      .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
+        sql`${issues.monitorNextCheckAt} is not null`, issueMonitorEligibleSql()));
+    const [unfireable] = await db.select({ at: sql<string | null>`min(${issues.monitorNextCheckAt})` })
+      .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
+      .where(and(eq(companies.status, "active"), sql`${issues.monitorNextCheckAt} is not null`,
+        sql`not (${issueMonitorEligibleSql()})`, unreportedUnfireableIssueMonitorSql()));
+    const deadlines = [row?.at, unfireable?.at].filter((at): at is string => at != null)
+      .map(at => new Date(at).getTime());
+    return deadlines.length ? Math.min(...deadlines) : null;
+  }
 
   async function recoverActiveSessionGoals() {
     if ((await getSchedulingSuppression()).suppressed) {
@@ -1819,93 +1895,109 @@ export function createHeartbeatScheduling(
     return { scanned: pending.length, enqueued, alreadyQueued, invalid };
   }
 
-  async function tickTimers(now = new Date()) {
-      if ((await getSchedulingSuppression()).suppressed) {
-        return {
-          checked: 0,
-          enqueued: 0,
-          skipped: 0,
-        };
-      }
-      const cutoff = await getWorktreeExecutionCutoff();
+  async function eligibleTimerAgents() {
+    const cutoff = await getWorktreeExecutionCutoff();
 
-      const allAgents = await db
-        .select({ ...getTableColumns(agents) })
-        .from(agents)
-        .innerJoin(companies, eq(companies.id, agents.companyId))
-        .where(eq(companies.status, "active"));
-      const agentsByCompany = groupAgentOrgRowsByCompany(
-        allAgents.map(toAgentOrgRow),
+    const allAgents = await db
+      .select({ ...getTableColumns(agents) })
+      .from(agents)
+      .innerJoin(companies, eq(companies.id, agents.companyId))
+      .where(eq(companies.status, "active"));
+    const agentsByCompany = groupAgentOrgRowsByCompany(
+      allAgents.map(toAgentOrgRow),
+    );
+    const eligible: Array<{ agent: typeof agents.$inferSelect; intervalSec: number }> = [];
+
+    for (const agent of allAgents) {
+      const invokability = evaluateAgentInvokability(
+        toAgentOrgRow(agent),
+        agentsByCompany.get(agent.companyId) ?? [],
       );
-      let checked = 0;
-      let enqueued = 0;
-      let skipped = 0;
+      if (!invokability.invokable) continue;
+      if (!supportsUnscopedTimerHeartbeat(agent)) continue;
+      const policy = parseHeartbeatPolicy(agent);
+      if (!policy.enabled || policy.intervalSec <= 0) continue;
 
-      for (const agent of allAgents) {
-        const invokability = evaluateAgentInvokability(
-          toAgentOrgRow(agent),
-          agentsByCompany.get(agent.companyId) ?? [],
-        );
-        if (!invokability.invokable) continue;
-        const policy = parseHeartbeatPolicy(agent);
-        if (!policy.enabled || policy.intervalSec <= 0) continue;
-
-        if (cutoff) {
-          const eligibleIssue = await db
-            .select({ id: issues.id })
-            .from(issues)
-            .where(
-              and(
-                eq(issues.companyId, agent.companyId),
-                eq(issues.assigneeAgentId, agent.id),
-                inArray(issues.status, ["todo", "in_progress"]),
-                gte(issues.createdAt, cutoff),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null);
-          if (!eligibleIssue) continue;
-        }
-
-        checked += 1;
-        const elapsedMs = now.getTime() - timerBaselineMs(agent);
-        if (elapsedMs < policy.intervalSec * 1000) continue;
-        const timerClaim = await claimDueTimerHeartbeat(
-          agent,
-          now,
-          policy.intervalSec,
-        );
-        if (!timerClaim) continue;
-
-        const run = await enqueueWakeup(agent.id, {
-          source: "timer",
-          triggerDetail: "system",
-          reason: "heartbeat_timer",
-          requestedByActorType: "system",
-          requestedByActorId: "heartbeat_scheduler",
-          contextSnapshot: {
-            source: "scheduler",
-            reason: "interval_elapsed",
-            now: now.toISOString(),
-            timerClaimWasFirstHeartbeat: timerClaim.wasFirstHeartbeat,
-          },
-        });
-        if (run) enqueued += 1;
-        else skipped += 1;
+      if (cutoff) {
+        const eligibleIssue = await db
+          .select({ id: issues.id })
+          .from(issues)
+          .where(
+            and(
+              eq(issues.companyId, agent.companyId),
+              eq(issues.assigneeAgentId, agent.id),
+              inArray(issues.status, ["todo", "in_progress"]),
+              gte(issues.createdAt, cutoff),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+        if (!eligibleIssue) continue;
       }
 
-      const issueMonitors = await tickDueIssueMonitors(now);
-
-      return {
-        checked: checked + issueMonitors.checked,
-        enqueued: enqueued + issueMonitors.triggered,
-        skipped: skipped + issueMonitors.skipped,
-      };
+      eligible.push({ agent, intervalSec: policy.intervalSec });
     }
+    return eligible;
+  }
+
+  // Fork: an external_pull agent's `lastHeartbeatAt` is its own check-in, so its
+  // timer runs from the metadata claim (`timerBaselineMs`) instead.
+  async function timerHeartbeatDeadline(agent: typeof agents.$inferSelect, intervalSec: number, now: Date) {
+    const deadline = await nextTimerHeartbeatAt(agent, now);
+    if (deadline === null) return null;
+    const checkInDueAt = new Date(agent.lastHeartbeatAt ?? agent.createdAt).getTime() + intervalSec * 1000;
+    const dueAt = timerBaselineMs(agent) + intervalSec * 1000;
+    // A daily cap defers the deadline past the due time; keep that deferral.
+    return deadline > checkInDueAt ? Math.max(deadline, dueAt) : dueAt;
+  }
+
+  async function nextAgentTimerAt(now = new Date()): Promise<number | null> {
+    if ((await getSchedulingSuppression(true)).suppressed) return null;
+    let next: number | null = null;
+    for (const { agent, intervalSec } of await eligibleTimerAgents()) {
+      const deadline = await timerHeartbeatDeadline(agent, intervalSec, now);
+      if (deadline !== null) next = next === null ? deadline : Math.min(next, deadline);
+    }
+    return next;
+  }
+
+  async function tickAgentTimers(now = new Date(), canContinue: () => boolean = () => true) {
+    if (!canContinue() || (await getSchedulingSuppression(true)).suppressed) return { checked: 0, enqueued: 0, skipped: 0 };
+    let checked = 0, enqueued = 0, skipped = 0;
+    for (const { agent, intervalSec } of await eligibleTimerAgents()) {
+      if (!canContinue()) break;
+      checked++;
+      const deadline = await timerHeartbeatDeadline(agent, intervalSec, now);
+      if (deadline === null || deadline > now.getTime()) continue;
+      if (!canContinue()) break;
+      const timerClaim = await claimDueTimerHeartbeat(agent, now, intervalSec);
+      if (!timerClaim) continue;
+      const run = await enqueueWakeup(agent.id, {
+        source: "timer", triggerDetail: "system", reason: "heartbeat_timer",
+        requestedByActorType: "system", requestedByActorId: "heartbeat_scheduler",
+        contextSnapshot: { source: "scheduler", reason: "interval_elapsed", now: now.toISOString(),
+          timerClaimWasFirstHeartbeat: timerClaim.wasFirstHeartbeat },
+      });
+      if (run) enqueued++; else skipped++;
+    }
+    return { checked, enqueued, skipped };
+  }
+
+
+  async function tickTimers(now = new Date()) {
+    const timers = await tickAgentTimers(now);
+    const monitors = await tickIssueMonitors(now);
+    return { checked: timers.checked + monitors.checked,
+      enqueued: timers.enqueued + monitors.triggered, skipped: timers.skipped + monitors.skipped };
+  }
 
   return {
     triggerIssueMonitor,
     tickTimers,
+    tickAgentTimers,
+    nextAgentTimerAt,
+    tickIssueMonitors,
+    nextIssueMonitorAt,
     recoverActiveSessionGoals,
     recoverPendingSessionGoalActions,
   };

@@ -1,3 +1,8 @@
+// Load the done-transition guard before anything that reaches the mocked
+// github-credential module first: github-credential -> secrets -> adapters ->
+// ... -> done-transition-guard is a cycle, and a guard first evaluated inside
+// the mock factory's importOriginal() binds the real resolveGitHubToken.
+import "../services/done-transition-guard.js";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
