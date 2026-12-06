@@ -4695,8 +4695,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     agentId: string,
     startOptions: { fromAdmissionDrive?: boolean } | boolean = {},
   ) {
-    const attachSetupRequest = startOptions === true;
     const fromAdmissionDrive = typeof startOptions === "object" && startOptions.fromAdmissionDrive === true;
+    // The admission drive is the recovery path that restores inline setup
+    // cards for retained queued turns; attach the setup request there too.
+    const attachSetupRequest = startOptions === true || fromAdmissionDrive;
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return [];
     const cutoff = await getWorktreeExecutionCutoff();
     // Cancelled after the start lock is released: cancelRunInternal promotes the

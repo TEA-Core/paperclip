@@ -904,7 +904,10 @@ describe("managed AI connections", () => {
       create trigger hold_receiver_save before insert on company_secret_versions for each row execute function hold_receiver_save();`));
     let exchanges = 0;
     const provider = createServer((req, res) => {
-      exchanges++; req.resume();
+      // Only the token exchange (a POST) counts; stray health probes (GET)
+      // against the ephemeral port are not exchanges.
+      if (req.method === "POST") exchanges++;
+      req.resume();
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ access_token: "unsaved-process", refresh_token: "replacement-process" }));
     });
@@ -2253,7 +2256,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       const transactionalService = aiConnectionService(tx as unknown as Db);
       const before = await transactionalService.list(orderedCompanyId, userId);
       expect(before.map(({ id, grantId }) => ({ id, grantId }))).toEqual(expected);
-      const migration = await readFile(new URL("../../../packages/db/src/migrations/0276_hard_mandroid.sql", import.meta.url), "utf8");
+      // Fork restamp: upstream 0276_hard_mandroid is fork 0293 (byte-identical).
+      const migration = await readFile(new URL("../../../packages/db/src/migrations/0293_hard_mandroid.sql", import.meta.url), "utf8");
       for (const statement of migration.split("--> statement-breakpoint").filter(value => value.trim())) await tx.execute(sql.raw(statement));
       expect(await transactionalService.list(orderedCompanyId, userId)).toEqual(before);
     });

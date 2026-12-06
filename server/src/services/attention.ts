@@ -2801,8 +2801,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           viewCounts.archived += 1;
           continue;
         }
-        if (isNewToday(item, now) || isDecideNow(item, now)
-          || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending")) {
+        if (audienceMatchesView(item.audience, "mine", options.userId)
+          && (isNewToday(item, now) || isDecideNow(item, now)
+            || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending"))) {
           sharedDeskBadgeCount += 1;
         }
         for (const countedView of ATTENTION_PERSONAL_VIEWS) {
