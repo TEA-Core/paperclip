@@ -2774,7 +2774,7 @@ describe("IssueProperties", () => {
 
   it("searches the server for parent candidates so a lower-priority match past the default page stays selectable", async () => {
     const onUpdate = vi.fn();
-    // The default list is priority-first and caps at 500 rows, so a low-priority
+    // The default list is newest-first (SUP-20750) and caps at 500 rows, so a
     // match past that cap never enters the client list. Model that gap: the default
     // page returns only a high-priority candidate, and the server search with `q`
     // returns the low-priority match that the default page hides.

@@ -4017,13 +4017,11 @@ function issueListOrderBy(
   companyId: string,
   {
     hasSearch,
-    priorityOrder,
     searchOrder,
     sortField,
     sortDir,
   }: {
     hasSearch: boolean;
-    priorityOrder: SQL;
     searchOrder: SQL;
     sortField?: IssueFilters["sortField"];
     sortDir?: IssueFilters["sortDir"];
@@ -4057,8 +4055,11 @@ function issueListOrderBy(
       : [activityOrder, updatedOrder, idOrder];
   }
 
+  // SUP-20750: the default order is newest first; priority-first paging is
+  // not stable under offset paging (upstream b0ca00541's priority default
+  // is deliberately not adopted).
   return [
-    hasSearch ? asc(searchOrder) : asc(priorityOrder),
+    hasSearch ? asc(searchOrder) : desc(issues.createdAt),
     desc(issues.createdAt),
     desc(issues.id),
   ];
@@ -9710,12 +9711,10 @@ export function issueService(
         description: sql<string | null>`NULL`,
         descriptionTruncated: sql<boolean>`false`,
       } : issueListSelect;
-      const priorityOrder = sql`CASE ${issues.priority} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
       const orderBy = [
         ...(filters?.oneChildPerParent ? [asc(issues.parentId)] : []),
         ...issueListOrderBy(companyId, {
           hasSearch,
-          priorityOrder,
           searchOrder,
           sortField: filters?.sortField,
           sortDir: filters?.sortDir,

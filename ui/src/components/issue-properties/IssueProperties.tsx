@@ -2159,8 +2159,8 @@ export function IssueProperties({
   );
   const parentSearchActive = normalizedParentSearch.length > 0;
   // When the user types, search on the server. The default list caps at 500 rows
-  // and sorts priority-first, so a medium-priority or low-priority match past that
-  // cap never enters the client list. A server query with `q` still finds it.
+  // (newest first, SUP-20750), so an older match past that cap never enters the
+  // client list. A server query with `q` still finds it.
   const parentSourceIssues = parentSearchActive ? searchedParentIssues : allIssues;
   const parentOptions = (parentSourceIssues ?? [])
     .filter((candidate) => candidate.id !== issue.id)
