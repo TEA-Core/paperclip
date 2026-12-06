@@ -9,6 +9,7 @@ import {
   agents,
   approvals,
   authUsers,
+  boardApiKeys,
   companies,
   companyMemberships,
   createDb,
@@ -576,5 +577,33 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ actorType: "user", actorId: SCOTT, entityType: "issue", entityId: routineTask });
     expect(entries[0]?.details).toMatchObject({ sourceKind: "issue_thread_interaction", sourceId: poolCard, claimedByUserId: SCOTT });
+  });
+
+  it("attributes a claim made by a board API key to that key", async () => {
+    const { companyId, workerId } = await seedCompany("CLK", true);
+    const routineTask = await insertIssue({ companyId, createdByAgentId: workerId, originKind: "routine_execution" });
+    const poolCard = await insertConfirmation({ companyId, issueId: routineTask, workerId });
+    const keyId = randomUUID();
+    await db.insert(authUsers).values({ id: SCOTT, name: "Scott", email: "scott@example.com", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(boardApiKeys).values({ id: keyId, userId: SCOTT, name: "Claim key", keyHash: `hash-${keyId}` });
+
+    function app(actor: Record<string, unknown>) {
+      const testApp = express();
+      testApp.use(express.json());
+      testApp.use((req, _res, next) => {
+        (req as any).actor = actor;
+        next();
+      });
+      testApp.use("/api", attentionRoutes(db));
+      testApp.use(errorHandler);
+      return testApp;
+    }
+    const keyed = { type: "board", source: "board_key", userId: SCOTT, keyId, companyIds: [companyId], isInstanceAdmin: false };
+    await request(app(keyed)).post(`/api/companies/${companyId}/attention/issue_thread_interaction/${poolCard}/claim`).expect(200);
+
+    const entries = await db.select().from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "attention.claimed")));
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.boardApiKeyId).toBe(keyId);
   });
 });

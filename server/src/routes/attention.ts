@@ -175,6 +175,7 @@ export function attentionRoutes(
         actorId: actor.actorId,
         agentId: actor.agentId,
         runId: actor.runId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: "attention.claimed",
         entityType: "issue",
         entityId: claim.issueId,
@@ -239,9 +240,9 @@ export function attentionRoutes(
               handledFor,
             });
           } else if (target.sourceKind === "approval") {
-            await cancelApprovalAndNotify({ db, heartbeat, approvalId: sourceId, userId, reason, handledFor });
+            await cancelApprovalAndNotify({ db, heartbeat, approvalId: sourceId, userId, reason, handledFor, boardApiKeyId: getActorInfo(req).boardApiKeyId });
           } else {
-            await decisions.cancel(sourceId, { actorType: "user", actorId: userId }, {
+            await decisions.cancel(sourceId, { actorType: "user", actorId: userId, boardApiKeyId: getActorInfo(req).boardApiKeyId }, {
               reason,
               activityDetails: attentionHandledDetails(handledFor, "withdrawn", { reason }),
             });
@@ -274,6 +275,7 @@ export function attentionRoutes(
         actorId: actor.actorId,
         agentId: actor.agentId,
         runId: actor.runId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: "attention.closed",
         entityType: issueId ? "issue" : "company",
         entityId: issueId ?? companyId,
@@ -312,6 +314,7 @@ export function attentionRoutes(
           actorId: actor.actorId,
           agentId: actor.agentId,
           runId: actor.runId,
+          boardApiKeyId: actor.boardApiKeyId,
           action: "attention.transferred",
           entityType: "issue",
           entityId: transfer.issueId,

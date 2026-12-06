@@ -17,7 +17,7 @@ import type { NativeRunIdentity, NativeSession, PrpEvent } from "@paperclipai/pa
 import { randomUUID } from "node:crypto";
 import * as controllerProcess from "../services/controller-process-identity.js";
 import { and, eq, sql } from "drizzle-orm";
-import { activityLog, agents, environments, createDb, agentWakeupRequests, authUsers, budgetReservations, companyMemberships, completionContracts, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
+import { activityLog, agents, environments, createDb, agentWakeupRequests, authUsers, boardApiKeys, budgetReservations, companyMemberships, completionContracts, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { describe, expect, it, vi } from "vitest";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
@@ -824,6 +824,24 @@ describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shut
         expect((await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].status).toBe("running");
         expect(await f.db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, f.runId))).toEqual([]);
       } finally { probe.restore(); unknown?.mockRestore(); }
+    }, 60_000);
+
+    it("attributes a controller stop confirmation to the confirming board API key", async () => {
+      const f = await seedClaim("CLAIM-CONTROLLER-KEY", "expired", "foreign-process-space");
+      const [before] = await f.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+      await requestNativeControllerStopConfirmation(f.db, before);
+      const [action] = await f.db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.sourceIssueId, f.issueId), eq(issueRecoveryActions.status, "active")));
+      const keyId = randomUUID();
+      await f.db.insert(authUsers).values({ id: "board-user", name: "Board", email: "board@example.invalid", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+      await f.db.insert(boardApiKeys).values({ id: keyId, userId: "board-user", name: "Confirm key", keyHash: `hash-${keyId}` });
+      await expect(confirmNativeControllerStopped({ db: f.db, companyId: fixture.current.companyId,
+        issueId: f.issueId, runId: f.runId, actionId: action.id, actorId: "board-user", boardApiKeyId: keyId,
+        stopEvidence: "The original controller stopped; provider effects have not been contained." }))
+        .resolves.toEqual({ runId: f.runId, status: "queued" });
+      const [entry] = await f.db.select().from(activityLog).where(and(
+        eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.native_controller_stop_confirmed")));
+      expect(entry).toMatchObject({ actorType: "user", actorId: "board-user", boardApiKeyId: keyId });
     }, 60_000);
 
     it("keeps a real controller-only attestation from authorizing an in-flight claim", async () => {

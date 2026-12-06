@@ -37,7 +37,7 @@ export async function requestNativeControllerStopConfirmation(tx: Db, coordinato
 /** Board attestation. It marks only the exact recorded controller as stopped;
  * restart recovery then takes over through its normal path. */
 export async function confirmNativeControllerStopped(input: {
-  db: Db; companyId: string; issueId: string; actionId: string; runId: string; stopEvidence: string; actorId: string;
+  db: Db; companyId: string; issueId: string; actionId: string; runId: string; stopEvidence: string; actorId: string; boardApiKeyId?: string | null;
 }) {
   const confirmation = confirmNativeControllerStoppedSchema.parse({
     actionId: input.actionId, runId: input.runId, stopEvidence: input.stopEvidence,
@@ -116,7 +116,7 @@ export async function confirmNativeControllerStopped(input: {
       const { remoteProcess } = await readNativeRemoteExecutionOwnership(tx, { run, issueId: task.id });
       await surfaceNativeControllerNamespaceAttention(tx, { run, coordinator: updated, expiryEpoch: expiry.epoch, remoteProcess });
     }
-    const publication = await persistActivity(tx, { companyId: input.companyId, actorType: "user", actorId: input.actorId,
+    const publication = await persistActivity(tx, { companyId: input.companyId, actorType: "user", actorId: input.actorId, boardApiKeyId: input.boardApiKeyId ?? null,
       action: "issue.native_controller_stop_confirmed", entityType: "issue", entityId: input.issueId, runId: input.runId,
       details: { recoveryActionId: input.actionId, ...proof } });
     return { publication };

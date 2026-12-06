@@ -506,7 +506,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           "gateway_token_requires_person");
       }
       await assertBoardPermission(req, companyId, "tools:admin");
-      res.json(await toolGateway.revealNamedGatewayToken({ companyId, tokenId: req.params.tokenId as string, userId: req.actor.userId }));
+      res.json(await toolGateway.revealNamedGatewayToken({ companyId, tokenId: req.params.tokenId as string, userId: req.actor.userId, boardApiKeyId: getActorInfo(req).boardApiKeyId }));
     } catch (err) {
       sendGatewayError(res, err);
     }

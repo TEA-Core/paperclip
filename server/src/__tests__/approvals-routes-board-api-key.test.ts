@@ -197,6 +197,20 @@ describeEmbeddedPostgres("approval routes board API key attribution", () => {
     expect(String(readRow!.boardApiKeyId)).not.toContain("REDACTED");
   });
 
+  it("attributes a board-key approval cancel (approval.cancelled)", async () => {
+    const approvalId = await createApproval({ token: "board-key-a-token" });
+
+    const res = await request(app)
+      .post(`/approvals/${approvalId}/cancel`)
+      .set("Authorization", ["Bearer", "board-key-a-token"].join(" "))
+      .send({ reason: "superseded" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+    const [cancelled] = await findActivityRows("approval.cancelled", approvalId);
+    expect(cancelled).toBeTruthy();
+    expect(cancelled!.boardApiKeyId).toBe(keyA);
+  });
+
   it("attributes a board-key approval decision (approval.approved) and its requester-wakeup row", async () => {
     const approvalId = await createApproval({
       token: "board-key-a-token",

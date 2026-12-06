@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, createDb,
+import { activityLog, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb,
   principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { agentCommentaryRoutes } from "../routes/agent-commentary.js";
@@ -78,6 +78,21 @@ describe("Board agent permission grants", () => {
     expect(audit).toHaveLength(2);
     expect(audit.map(row => row.details)).toEqual(expect.arrayContaining([grant, { ...grant, enabled: false }]));
     expect(audit.every(row => row.actorId === f.userId && row.companyId === f.companyId)).toBe(true);
+  });
+
+  it("attributes a grant made by a board API key to that key", async () => {
+    const f = await seed();
+    const keyId = randomUUID();
+    await db.insert(boardApiKeys).values({ id: keyId, userId: f.userId, name: "Grant key", keyHash: `hash-${keyId}` });
+    const keyed = app({ type: "board", source: "board_key", userId: f.userId, keyId, companyIds: [f.companyId],
+      memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }] });
+    await request(keyed).patch(path(f)).send(grant).expect(200);
+    const rows = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, f.companyId), eq(activityLog.action, "agent.permission_grant_updated"),
+      eq(activityLog.entityId, f.agentId),
+    ));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.boardApiKeyId).toBe(keyId);
   });
 
   it("denies agent self-grants, foreign-company owners, and users without permission-management authority", async () => {

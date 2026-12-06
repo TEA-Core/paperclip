@@ -6,7 +6,7 @@ import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
-import { assertAuthenticated, assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+import { assertAuthenticated, assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 export function agentPermissionGrantRoutes(db: Db) {
   const router = Router();
@@ -59,6 +59,7 @@ export function agentPermissionGrantRoutes(db: Db) {
       }
       await logActivity(txDb, {
         companyId: agent.companyId, actorType: "user", actorId: req.actor.userId ?? "board",
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "agent.permission_grant_updated", entityType: "agent", entityId: agent.id,
         details: { permissionKey, enabled },
       }, publications);

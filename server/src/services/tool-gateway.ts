@@ -9720,6 +9720,7 @@ export function createToolGatewayService(
       companyId: string;
       tokenId: string;
       userId: string;
+      boardApiKeyId?: string | null;
     }): Promise<ToolMcpGatewayTokenCreated> {
       const [existing] = await db.select().from(toolMcpGatewayTokens).where(and(
         eq(toolMcpGatewayTokens.companyId, input.companyId),
@@ -9752,7 +9753,7 @@ export function createToolGatewayService(
           ))
           .returning();
         if (!updated) throw new ToolGatewayHttpError(409, "This token's value was already shown once. Issue a new token to get a new value.", "gateway_token_already_revealed");
-        await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.userId,
+        await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.userId, boardApiKeyId: input.boardApiKeyId ?? null,
           action: "tool_gateway.token_revealed", entityType: "tool_mcp_gateway", entityId: updated.gatewayId,
           details: { tokenId: updated.id } }, publications);
         return updated;

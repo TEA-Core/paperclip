@@ -3472,6 +3472,7 @@ export async function withdrawIssueThreadInteractionAndNotify(input: {
     agentId: actor.agentId,
     runId: actor.runId,
     agentApiKeyId: actor.agentApiKeyId,
+    boardApiKeyId: actor.boardApiKeyId,
     action: "issue.thread_interaction_withdrawn",
     entityType: "issue",
     entityId: issue.id,
@@ -16487,6 +16488,7 @@ export function issueRoutes(
       : null;
     if (scheduledRetry) {
       await logActivity(db, { companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: "issue.scheduled_retry_retry_now", entityType: "issue", entityId: issue.id,
         agentId: scheduledRetry.scheduledRetry?.agentId ?? issue.assigneeAgentId ?? null,
         runId: scheduledRetry.scheduledRetry?.runId ?? scheduledRetryRunId ?? null,
@@ -16572,7 +16574,7 @@ export function issueRoutes(
     const decision = await access.decide({ actor: req.actor, action: "runtime:confirm_owner_stop", resource: { type: "company", companyId: issue.companyId } });
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
     const receipt = await confirmNativeControllerStopped({ db, companyId: issue.companyId, issueId: issue.id,
-      ...req.body, actorId: getActorInfo(req).actorId });
+      ...req.body, actorId: getActorInfo(req).actorId, boardApiKeyId: getActorInfo(req).boardApiKeyId });
     res.status(202).json(receipt);
   });
 
@@ -16583,7 +16585,7 @@ export function issueRoutes(
     const decision = await access.decide({ actor: req.actor, action: "runtime:confirm_owner_stop", resource: { type: "company", companyId: issue.companyId } });
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
     const receipt = await confirmOwnerGone({ db, kinds: OWNABLE_KINDS, companyId: issue.companyId, issueId: issue.id,
-      ...req.body, actorId: getActorInfo(req).actorId });
+      ...req.body, actorId: getActorInfo(req).actorId, boardApiKeyId: getActorInfo(req).boardApiKeyId });
     res.status(202).json(receipt);
   });
 

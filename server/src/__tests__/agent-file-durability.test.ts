@@ -347,6 +347,18 @@ describe("durable agent file authority", () => {
     expect(await fs.readFile(path.join(root, "y.txt"), "utf8")).toBe("y-edited");
   });
 
+  it("attributes a file write made by a board API key to that key", async () => {
+    const { authUsers, boardApiKeys, activityLog } = await import("@paperclipai/db");
+    const keyId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Board", email: "board@example.com", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(boardApiKeys).values({ id: keyId, userId, name: "Files key", keyHash: `hash-${keyId}` });
+    const keyedActor = () => ({ type: "board" as const, userId, source: "board_key" as const, keyId });
+    await store().write({ companyId, agentId, path: "AGENTS.md", bytes: Buffer.from("Keyed"), baseHash: null }, keyedActor());
+    const rows = await db.select().from(activityLog).where(eq(activityLog.action, "agent.files_updated"));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.boardApiKeyId).toBe(keyId);
+  });
+
   it("restores the committed head after SQL rollback and rejects corrupted object bytes", async () => {
     await store().write({ companyId, agentId, path: "AGENTS.md", bytes: Buffer.from("Committed"), baseHash: null }, actor());
     await expect(db.transaction(async tx => {

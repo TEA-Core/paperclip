@@ -15,7 +15,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, createDb, closeFileStorageDb, principalPermissionGrants,
+import { activityLog, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, closeFileStorageDb, principalPermissionGrants,
   issues, issueComments, toolApplications, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileBindings, toolMcpGateways,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { AGENT_INTERACTION_PERMISSION_KEYS, resolveAgentInteractionPermissions } from "@paperclipai/shared";
@@ -68,6 +68,20 @@ describe("individual agent interaction permissions", () => {
   }
   const path = (f: Fixture) => `/api/agents/${f.agentId}/interaction-permissions`;
   const read = (f: Fixture) => db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0]!);
+
+  it("attributes a permission change made by a board API key to that key", async () => {
+    const f = await seed();
+    const keyId = randomUUID();
+    await db.insert(boardApiKeys).values({ id: keyId, userId: f.userId, name: "Permissions key", keyHash: `hash-${keyId}` });
+    const keyed = { ...board(f), source: "board_key" as const, keyId };
+    await request(app(keyed)).patch(path(f)).send({ canReceiveCommentsFromAgents: false }).expect(200);
+    const rows = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, f.companyId), eq(activityLog.action, "agent.interaction_permissions_updated"),
+      eq(activityLog.entityId, f.agentId),
+    ));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.boardApiKeyId).toBe(keyId);
+  });
 
   it("resolves absent settings without writing defaults, changes only supplied keys, and removes overrides with null", async () => {
     const f = await seed(), api = app(board(f));

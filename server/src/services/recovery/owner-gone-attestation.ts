@@ -93,7 +93,7 @@ export async function recordVersionAttestations(db: Db, kindId: string,
 /** Board attestation for exactly the record recovery asked about. Recovery then settles it on its normal path. */
 export async function confirmOwnerGone(input: {
   db: Db; kinds: readonly OwnableKind[]; companyId: string; issueId: string;
-  actionId: string; recordId: string; stopEvidence: string; actorId: string; recordVersion?: string;
+  actionId: string; recordId: string; stopEvidence: string; actorId: string; boardApiKeyId?: string | null; recordVersion?: string;
 }) {
   const confirmation = confirmOwnerGoneSchema.parse({
     actionId: input.actionId, recordId: input.recordId, stopEvidence: input.stopEvidence,
@@ -127,7 +127,7 @@ export async function confirmOwnerGone(input: {
       nextAction: released ? "The resource was already released. No confirmation was needed."
         : "The previous server was confirmed stopped. Recovery releases the resource.",
     }).where(eq(issueRecoveryActions.id, action.id));
-    const publication = await persistActivity(tx, { companyId: input.companyId, actorType: "user", actorId: input.actorId,
+    const publication = await persistActivity(tx, { companyId: input.companyId, actorType: "user", actorId: input.actorId, boardApiKeyId: input.boardApiKeyId ?? null,
       action: "issue.ownership_owner_gone_confirmed", entityType: "issue", entityId: input.issueId,
       runId: typeof action.evidence?.runId === "string" ? action.evidence.runId : undefined,
       details: { recoveryActionId: input.actionId, kind: kind.id, recordId: input.recordId, outcome: attestation, ...proof } });

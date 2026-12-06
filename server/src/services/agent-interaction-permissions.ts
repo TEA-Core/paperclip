@@ -53,6 +53,7 @@ export async function updateAgentInteractionPermissions(db: Db, actor: Authoriza
     else delete permissions.interactions;
     await tx.update(agents).set({ permissions, updatedAt: new Date() }).where(eq(agents.id, agentId));
     await logActivity(transactionDb, { companyId, actorType: "user", actorId: actor.userId ?? "local-board",
+      boardApiKeyId: actor.source === "board_key" ? actor.keyId ?? null : null,
       action: "agent.interaction_permissions_updated", entityType: "agent", entityId: agentId,
       details: { before, after: overrides } }, publications);
     return state({ ...agent, permissions });

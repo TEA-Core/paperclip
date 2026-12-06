@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns,
+  activityLog, agents, authUsers, boardApiKeys, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns,
   issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -55,12 +55,15 @@ describe("board confirmation that an unrecorded owner stopped", () => {
     await pass();
     expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))).toHaveLength(1);
 
+    const keyId = randomUUID();
+    await db.insert(authUsers).values({ id: "board-user", name: "Board", email: "board@example.com", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(boardApiKeys).values({ id: keyId, userId: "board-user", name: "Confirm key", keyHash: `hash-${keyId}` });
     await expect(confirmOwnerGone({ db, kinds: OWNABLE_KINDS, companyId, issueId, actionId: action!.id, recordId: leaseId,
-      stopEvidence, actorId: "board-user", recordVersion: action!.evidence.recordUpdatedAt as string })).resolves.toEqual({ recordId: leaseId, status: "queued" });
+      stopEvidence, actorId: "board-user", boardApiKeyId: keyId, recordVersion: action!.evidence.recordUpdatedAt as string })).resolves.toEqual({ recordId: leaseId, status: "queued" });
     expect(await actionFor(issueId)).toMatchObject({ status: "resolved", evidence: { ownerGone: { actorId: "board-user", stopEvidence } } });
     const [entry] = await db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
       eq(activityLog.action, "issue.ownership_owner_gone_confirmed")));
-    expect(entry).toMatchObject({ actorType: "user", actorId: "board-user", runId,
+    expect(entry).toMatchObject({ actorType: "user", actorId: "board-user", boardApiKeyId: keyId, runId,
       details: expect.objectContaining({ kind: KIND, recordId: leaseId, stopEvidence }) });
 
     expect(await pass()).toMatchObject({ settled: 1, reasons: { operator_attested: 1 } });

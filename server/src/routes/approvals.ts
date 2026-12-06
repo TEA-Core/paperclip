@@ -174,11 +174,13 @@ export async function cancelApprovalAndNotify(input: {
   heartbeat: ReturnType<typeof heartbeatService>;
   approvalId: string;
   userId: string;
+  boardApiKeyId?: string | null;
   reason?: string | null;
   /** Who the card was for, read before the cancel (PAP-749 plan §6). Omitted: read here. */
   handledFor?: AttentionHandledFor | null;
 }) {
   const { db, heartbeat, userId } = input;
+  const boardApiKeyId = input.boardApiKeyId ?? null;
   const svc = approvalService(db);
   const existing = await svc.getById(input.approvalId);
   if (!existing) throw notFound("Approval not found");
@@ -213,6 +215,7 @@ export async function cancelApprovalAndNotify(input: {
     companyId: approval.companyId,
     actorType: "user",
     actorId: userId,
+    boardApiKeyId,
     action: "approval.cancelled",
     entityType: "approval",
     entityId: approval.id,
@@ -261,6 +264,7 @@ export async function cancelApprovalAndNotify(input: {
         companyId: approval.companyId,
         actorType: "user",
         actorId: userId,
+        boardApiKeyId,
         action: "approval.requester_wakeup_queued",
         entityType: "approval",
         entityId: approval.id,
@@ -275,6 +279,7 @@ export async function cancelApprovalAndNotify(input: {
         companyId: approval.companyId,
         actorType: "user",
         actorId: userId,
+        boardApiKeyId,
         action: "approval.requester_wakeup_failed",
         entityType: "approval",
         entityId: approval.id,
@@ -297,7 +302,7 @@ export async function cancelApprovalAndNotify(input: {
       ? { agentId: approval.requestedByAgentId, issueId: primaryIssueId }
       : null,
     requestedByUserId: userId,
-    boardApiKeyId: null,
+    boardApiKeyId,
   });
   return { approval, issueId: primaryIssueId };
 }
@@ -738,6 +743,7 @@ export function approvalRoutes(
     }
     const { approval } = await cancelApprovalAndNotify({
       db, heartbeat, approvalId: id, userId: req.actor.userId, reason: req.body.reason,
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
     });
     res.json(redactApprovalPayload(approval));
   });
