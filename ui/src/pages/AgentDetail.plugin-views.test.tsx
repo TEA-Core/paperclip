@@ -12,6 +12,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentDetail } from "./AgentDetail";
 import { parseAgentDetailView } from "./agent-detail-navigation";
+import { DialogProvider } from "../context/DialogContext";
 
 const AGENT_ID = "11111111-2222-4333-8444-555555555555";
 
@@ -215,14 +216,16 @@ async function renderAt(path: string) {
   await act(async () => {
     root.render(
       <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={[path]} useTransitions={false}>
-          <LocationProbe />
-          <Routes>
-            <Route path="/:companyPrefix/agents/:agentId/overview" element={<p data-testid="overview-landing">overview</p>} />
-            <Route path="/:companyPrefix/agents/:agentId/:tab" element={<AgentDetail />} />
-            <Route path="/:companyPrefix/agents/:agentId/runs/:runId" element={<AgentDetail />} />
-          </Routes>
-        </MemoryRouter>
+        <DialogProvider>
+          <MemoryRouter initialEntries={[path]} useTransitions={false}>
+            <LocationProbe />
+            <Routes>
+              <Route path="/:companyPrefix/agents/:agentId/overview" element={<p data-testid="overview-landing">overview</p>} />
+              <Route path="/:companyPrefix/agents/:agentId/:tab" element={<AgentDetail />} />
+              <Route path="/:companyPrefix/agents/:agentId/runs/:runId" element={<AgentDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </DialogProvider>
       </QueryClientProvider>,
     );
   });
