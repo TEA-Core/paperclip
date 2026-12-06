@@ -17434,7 +17434,7 @@ describe("runnerd provider runtime wiring", () => {
     const execute = vi.fn(async (request: { args: string[] }) => ({ exitCode: archiving(request) && mode === "failed" ? 1 : 0,
       stdout: "",
       stderr: archiving(request) && mode === "failed"
-        ? "mv: cannot remove '/runtime/sessions/digest/runner': Directory not empty\nGH_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789" : "",
+        ? "mv: cannot remove '/runtime/sessions/digest/runner': Directory not empty\nGH_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789" : "", // paperclip:allow-security secret-literal: synthetic token; redaction fixture
       timedOut: archiving(request) && mode === "timeout" }));
     const backend = await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: "archive-controller",
       runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: "environment",
@@ -17461,7 +17461,7 @@ describe("runnerd provider runtime wiring", () => {
       if (mode === "failed") {
         expect(failure.message).toContain("exit=1 timedOut=false");
         expect(failure.message).toContain("cannot remove '/runtime/sessions/digest/runner': Directory not empty");
-        expect(failure.message).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+        expect(failure.message).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789"); // paperclip:allow-security secret-literal: synthetic token; redaction assertion
       } else {
         expect(failure.message).toContain("timedOut=true");
       }

@@ -238,10 +238,10 @@ describe("setup command failure presentation (CF1)", () => {
 
   it("bounds the output tail and strips credentials from the command", () => {
     const noisy = { ...setupRun, resultJson: { setupCommandFailure: { step: "workspace_provision",
-      command: "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789 ./setup.sh --password hunter22", exitCode: 1,
+      command: "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789 ./setup.sh --password hunter22", exitCode: 1, // paperclip:allow-security secret-literal: synthetic token; redaction fixture
       output: `${"x".repeat(5_000)}\nfinal line` } } };
     const failure = projectTaskInterruption(issue, { run: noisy, agent, paused: false, approval: false })?.setupFailure;
-    expect(failure?.command).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+    expect(failure?.command).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789"); // paperclip:allow-security secret-literal: synthetic token; redaction assertion
     expect(failure?.command).not.toContain("hunter22");
     expect(failure?.output?.length).toBeLessThanOrEqual(300);
     expect(failure?.output).toMatch(/final line$/);

@@ -68,7 +68,7 @@ it("protects an exact private value even when equal to a public schema symbol", 
   expect((await scanner.audit()).observations[0]!.classification).toBe("private_exact");
 });
 it("keeps direct token shapes unconditional inside declarations", async () => {
-  const scanner = createSdkArtifactScanner(root, [], await fixture()); expect(await scanner.scan(file, Buffer.from(declaration+'declare const privateValue:"sk-ABCDEFGHIJKLMNOPQRSTUVWX123456789";'))).toBe(false);
+  const scanner = createSdkArtifactScanner(root, [], await fixture()); expect(await scanner.scan(file, Buffer.from(declaration+'declare const privateValue:"sk-ABCDEFGHIJKLMNOPQRSTUVWX123456789";'))).toBe(false); // paperclip:allow-security secret-literal: synthetic key; scanner fixture
   expect((await scanner.audit()).observations.some(row => row.classification === "direct_token")).toBe(true);
 });
 it.each([
@@ -79,7 +79,7 @@ it.each([
   declaration.replace("z.ZodString", "typeof privateValue"),
   declaration+'declare namespace z {}',
   declaration.replace("<z.ZodString>", "</* synthetic context */z.ZodString>"),
-  'const daytona_api_key="syntheticCredentialValue123456789";',
+  'const daytona_api_key="syntheticCredentialValue123456789";', // paperclip:allow-security secret-entropy: synthetic value; scanner fixture
   '// daytona_api_key: syntheticCredentialValue123456789',
   declaration.slice(0, -2),
 ])("keeps unknown/literal/initializer/comment/shadow/parse evidence strict", async text => {

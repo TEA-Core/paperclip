@@ -247,7 +247,7 @@ describe("diagnostic environment secret selection", () => {
   });
 
   it("extracts encoded URL passwords and deduplicates selected values", () => {
-    const url = "postgres://user:private%20password@db.test/database";
+    const url = "postgres://user:private%20password@db.test/database"; // paperclip:allow-security secret-literal: fake URL; redaction fixture
     expect(new Set(collectDiagnosticEnvironmentSecrets({ DATABASE_URL: url, PASSWORD: "private password" })))
       .toEqual(new Set([url, "private%20password", "private password"]));
   });
