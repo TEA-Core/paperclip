@@ -2,7 +2,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
-import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -229,6 +229,14 @@ export function activityService(db: Db) {
     const eligible = missingLiveness
       ? and(isNull(heartbeatRuns.livenessState), sql`${heartbeatRuns.status} not in ('queued', 'running')`)
       : undefined;
+    // On a conversation, only runs of the conversation itself are candidates:
+    // a run from another task that merely logged activity on it must not
+    // spend the recency cap and then be filtered out by the caller's clause.
+    const [conversation] = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), isNotNull(issues.conversationAgentId)))
+      .limit(1);
     const [contextRuns, columnRuns, activityRuns] = await Promise.all([
       db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
         .from(heartbeatRuns)
@@ -264,6 +272,8 @@ export function activityService(db: Db) {
           where ${heartbeatRuns.id} = a.run_id and ${heartbeatRuns.companyId} = ${companyId}
             ${missingLiveness ? sql`and ${isNull(heartbeatRuns.livenessState)}
               and ${heartbeatRuns.status} not in ('queued', 'running')` : sql``}
+            ${conversation ? sql`and coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+              ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId}` : sql``}
           offset 0
         ) r
         order by r.created_at desc limit ${limit}
@@ -527,8 +537,14 @@ export function activityService(db: Db) {
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
-      const selectedIds = await issueRunIds(companyId, issueId, limit ?? ISSUE_RUN_LIMIT);
-      if (selectedIds.length === 0) return [];
+      // The selected form scopes by the requested ids directly: a recency
+      // cap over the newest candidates must not silently drop an older
+      // requested run. The default and limit forms take the bounded
+      // per-issue candidate list, whose sources are issue-scoped already.
+      const selectedIds = selectedRunIds?.length
+        ? null
+        : await issueRunIds(companyId, issueId, limit ?? ISSUE_RUN_LIMIT);
+      if (selectedIds && selectedIds.length === 0) return [];
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
@@ -580,12 +596,21 @@ export function activityService(db: Db) {
         )
         .where(and(
           eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.id, selectedIds),
+          ...(selectedIds ? [inArray(heartbeatRuns.id, selectedIds)] : []),
           sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
             and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
             or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
               ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
           ...(selectedRunIds ? [inArray(heartbeatRuns.id, selectedRunIds)] : []),
+          // The selected form has no candidate list, so the requested ids
+          // still have to belong to this issue (column, context or activity).
+          ...(selectedRunIds ? [sql`(coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+              ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId}
+            or exists (select 1 from ${activityLog}
+              where ${activityLog.companyId} = ${companyId}
+                and ${activityLog.entityType} = 'issue'
+                and ${activityLog.entityId} = ${issueId}
+                and ${activityLog.runId} = ${heartbeatRuns.id}))`] : []),
         ))
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
       const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));

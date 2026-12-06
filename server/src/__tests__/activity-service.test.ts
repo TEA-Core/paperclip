@@ -596,6 +596,19 @@ describeEmbeddedPostgres("activity service", () => {
     // Selected form: a run id from another issue is not returned through this one.
     expect(await service.runsForIssue(companyId, issueA, null, undefined, [runB])).toEqual([]);
     expect((await service.runsForIssue(companyId, issueA, null, undefined, [runA1])).map((run) => run.runId)).toEqual([runA1]);
+
+    // Selected form, past the recency cap: an older requested run is still
+    // returned; the candidate cap applies only to the unselected forms.
+    const bulkRuns = Array.from({ length: 101 }, (_, index) => ({
+      ...base,
+      id: randomUUID(),
+      issueId: issueA,
+      contextSnapshot: { issueId: issueA },
+      createdAt: new Date(Date.parse("2026-04-19T00:00:00.000Z") + index * 60_000),
+    }));
+    await db.insert(heartbeatRuns).values(bulkRuns);
+    expect((await service.runsForIssue(companyId, issueA)).length).toBe(100);
+    expect((await service.runsForIssue(companyId, issueA, null, undefined, [runA1])).map((run) => run.runId)).toEqual([runA1]);
   });
 
   it("backfills missing liveness for completed issue runs before returning the ledger", async () => {
