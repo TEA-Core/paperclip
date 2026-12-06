@@ -244,14 +244,18 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
     expect(topLevel.executionWorkspaceId).toBeNull();
     expect(topLevel.projectWorkspaceId).toBe(fixture.projectWorkspaceId);
 
-    // An explicit existing workspace for an unrelated top-level task is still honoured.
-    const explicit = await issueService(db).create(fixture.companyId, {
+    // Fork SUP-14139: an explicit bind to a workspace sourced by another
+    // issue is refused at write time (cross-source binds wedged both
+    // issues at checkout), where upstream honours the explicit reuse.
+    await expect(issueService(db).create(fixture.companyId, {
       projectId: fixture.projectId,
       executionWorkspaceId: fixture.parentWorkspaceId,
       executionWorkspacePreference: "reuse_existing",
       title: "Explicit reuse",
+    })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "workspace_cross_source_binding", executionWorkspaceId: fixture.parentWorkspaceId },
     });
-    expect(explicit.executionWorkspaceId).toBe(fixture.parentWorkspaceId);
   });
 
   describe("old-release children bound to the parent's workspace", () => {

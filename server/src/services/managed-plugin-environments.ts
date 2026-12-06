@@ -26,7 +26,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companies, environments } from "@paperclipai/db";
 import type { PluginEnvironmentConfig } from "@paperclipai/shared";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, logActivityInTransaction} from "./activity-log.js";
 import { normalizeEnvironmentConfig } from "./environment-config.js";
 import { validatePluginEnvironmentDriverConfig } from "./plugin-environment-driver.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -106,7 +106,7 @@ async function logForEveryCompany(
 ): Promise<void> {
   const companyIds = await tx.select({ id: companies.id }).from(companies).then((rows) => rows.map((row) => row.id));
   for (const companyId of companyIds) {
-    await logActivity(tx, {
+    await logActivityInTransaction(tx, {
       companyId,
       actorType: "system",
       actorId: "managed-environment-reconciler",

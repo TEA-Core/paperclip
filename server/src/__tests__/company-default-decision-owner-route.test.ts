@@ -1,6 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const mockCompanyService = vi.hoisted(() => ({
   list: vi.fn(),
@@ -67,17 +68,15 @@ function createCompany() {
 }
 
 async function createApp(actor: Record<string, unknown>) {
-  const [{ companyRoutes }, { errorHandler }] = await Promise.all([
-    vi.importActual<typeof import("../routes/companies.js")>("../routes/companies.js"),
-    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-  ]);
+  const { companyRoutes } = await vi.importActual<typeof import("../routes/companies.js")>("../routes/companies.js");
+  const { errorHandler } = await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js");
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     (req as any).actor = actor;
     next();
   });
-  app.use("/api/companies", companyRoutes({} as any));
+  app.use("/api/companies", companyRoutes(makeRouteDbStub() as any));
   app.use(errorHandler);
   return app;
 }

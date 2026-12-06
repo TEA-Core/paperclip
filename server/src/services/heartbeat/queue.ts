@@ -170,7 +170,7 @@ import {
   isThrottleCandidateIssueRewake,
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
-import { logActivity, logActivityInTransaction, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivity, logActivityInTransaction, publishActivity, type ActivityPublication, logActivityInTransactionBestEffort} from "../activity-log.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   findExistingIssueBlockersResolvedWakeForReadyState,
@@ -7521,7 +7521,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const reopened = await issuesSvc.updateForCompany(issue.id, issue.companyId,
               { status: "todo", executionState: null }, tx, issueActivityPublications, issuePostCommitActions);
             if (!reopened) throw conflict("The task changed before its saved message could start");
-            await logActivity(tx as unknown as Db, {
+            await logActivityInTransactionBestEffort(tx as unknown as Db, {
               companyId: issue.companyId, actorType: "user", actorId: opts.requestedByActorId!,
               action: "issue.updated", entityType: "issue", entityId: issue.id,
               details: { status: "todo", previousStatus: "done", source: "queued_comment_send", queueId: opts.queuedCommentInterruptId },

@@ -9,7 +9,7 @@ import { agentTaskSessions, companySkillRepositorySnapshots, companySkillVersion
 import type { StorageService } from "../../storage/types.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, logActivityInTransactionBestEffort} from "../activity-log.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { verifyFileManifest, type FileManifestEntry } from "../file-manifest-cache.js";
 import { skillPackageStore } from "../skill-package-store.js";
@@ -770,7 +770,7 @@ async function preserveWebEvidence(db: Db, input: Scope & {
     if ((existing == null ? null : digest(existing)) !== previousDigest) fail();
     await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...current.anchor.runnerProfileJson, [KEY]: receipt } })
       .where(and(eq(heartbeatRuns.id, current.anchor.id), eq(heartbeatRuns.companyId, input.companyId)));
-    await logActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "native-harness-preservation",
+    await logActivityInTransactionBestEffort(tx, { companyId: input.companyId, actorType: "system", actorId: "native-harness-preservation",
       action: "native_harness_filesystem_independence_verified", entityType: "heartbeat_run", entityId: current.anchor.id,
       agentId: current.anchor.agentId, runId: current.anchor.id, details: { scopeDigest: input.scopeDigest, sourceRunId: current.source.id,
         sourceCapabilityFingerprint: receipt.sourceCapabilityFingerprint, factsDigest: receipt.factsDigest, coverage: "web_evidence",
@@ -836,7 +836,7 @@ export async function preserveNativeHarnessFilesystemIndependence(db: Db, input:
     if ((existing == null ? null : digest(existing)) !== previousDigest) fail();
     await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...current.anchor.runnerProfileJson, [KEY]: receipt } })
       .where(and(eq(heartbeatRuns.id, current.anchor.id), eq(heartbeatRuns.companyId, input.companyId)));
-    await logActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "native-harness-preservation",
+    await logActivityInTransactionBestEffort(tx, { companyId: input.companyId, actorType: "system", actorId: "native-harness-preservation",
       action: "native_harness_filesystem_independence_verified", entityType: "heartbeat_run", entityId: current.anchor.id,
       agentId: current.anchor.agentId, runId: current.anchor.id, details: { scopeDigest: input.scopeDigest,
         sourceRunId: current.source.id, sourceCapabilityFingerprint: receipt.sourceCapabilityFingerprint, factsDigest: receipt.factsDigest,

@@ -2867,18 +2867,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         executor: txDb,
       });
       if (!responsibleUserId) {
-        throw new HttpError(
-          422,
-          "Unable to resolve responsible user for recovery heartbeat run",
-          {
-            code: "responsible_user_unresolved",
-            runId: run.id,
-            agentId: recoveryAgent.id,
-            companyId: issue.companyId,
-            issueId: issue.id,
-            wakeReason: recoveryReason,
-          },
-        );
+        // No user can be made responsible (a company with no members):
+        // release the issue without queueing a recovery run instead of
+        // failing the whole release — background sweeps terminalize
+        // orphaned runs for such companies too, and the release writes
+        // above must not roll back with the promotion.
+        const executionHolder = await findLiveIssueExecutionHolder(txDb, issue.companyId, issue.id);
+        const runningHolder = executionHolder?.status === "running" ? executionHolder : null;
+        await tx
+          .update(issues)
+          .set({
+            executionRunId: runningHolder?.runId ?? null,
+            executionAgentNameKey: runningHolder ? null : recoveryAgentNameKey,
+            executionLockedAt: runningHolder?.startedAt ?? null,
+            updatedAt: now,
+          })
+          .where(eq(issues.id, issue.id));
+        return { kind: "queued_recovery" as const, run: null };
       }
       const wakeupRequest = await tx
         .insert(agentWakeupRequests)

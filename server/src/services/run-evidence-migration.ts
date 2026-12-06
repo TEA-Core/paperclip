@@ -24,7 +24,7 @@ import {
   nativeRunLogSourceWhere,
 } from "./native-runtime/native-run-log-export.js";
 import { inspectNativeLogArchiveSource, withNativeLogArchiveSource } from "./native-runtime/native-log-archive-source.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, logActivityInTransactionBestEffort} from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 
 const SETTLED = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
@@ -293,7 +293,7 @@ export async function migrateRunEvidence(
               await source.assertUnchanged();
               const result = await publish(tx);
               if (!result.length) throw new Error("migration_publication_conflict");
-              await logActivity(tx, { companyId: run.companyId, actorType: "system", actorId: "run-evidence-migration",
+              await logActivityInTransactionBestEffort(tx, { companyId: run.companyId, actorType: "system", actorId: "run-evidence-migration",
                 action: "run.historical_log_archived", entityType: "heartbeat_run", entityId: run.id,
                 agentId: run.agentId, runId: run.id, details: { bytes: offset, sha256: digest, sourceFence } }, publications);
               return result;

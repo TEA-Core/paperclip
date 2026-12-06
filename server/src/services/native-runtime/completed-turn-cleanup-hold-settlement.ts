@@ -1,7 +1,7 @@
 import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
-import { logActivity } from "../activity-log.js";
+import { logActivity, logActivityInTransactionBestEffort} from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { issueService } from "../issues.js";
 import { logger } from "../../middleware/logger.js";
@@ -143,7 +143,7 @@ export async function settleCompletedTurnCleanupHolds(db: Db, record: InProgress
     }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, coordinator.issueId),
       settleableHoldCondition(coordinator.runId))).returning({ id: issueRecoveryActions.id });
     if (holds.length) {
-      await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "system",
+      await logActivityInTransactionBestEffort(tx as unknown as Db, { companyId, actorType: "system", actorId: "system",
         action: "issue.recovery_action_resolved", entityType: "issue", entityId: coordinator.issueId,
         agentId: run.agentId, runId: coordinator.runId,
         details: { reason: "native_completed_turn_cleanup_settled", recoveryActionIds: holds.map(hold => hold.id),
@@ -236,7 +236,7 @@ async function decideBlockedStatus(tx: Db, input: { companyId: string; now: Date
   if (decision !== "released") return true;
   await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
     blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
-  await logActivity(tx, { companyId, actorType: "system", actorId: "system", action: "issue.updated",
+  await logActivityInTransactionBestEffort(tx, { companyId, actorType: "system", actorId: "system", action: "issue.updated",
     entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
     details: { status: "todo", previousStatus: "blocked", reason: "native_completed_turn_cleanup_continued",
       recoveryActionId: owner!.id, continuation: continuationHoldId ? "recorded" : "saved_input", _previous: { status: "blocked" } } });

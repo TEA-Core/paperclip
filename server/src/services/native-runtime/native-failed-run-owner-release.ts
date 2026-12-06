@@ -9,7 +9,7 @@ import { activityLog, environmentLeases, heartbeatRuns, issueRecoveryActions, is
 import { logger } from "../../middleware/logger.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { proveOwnerGone, type LocalOwnerStamp } from "../owner-proof.js";
-import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivity, persistActivity, publishActivity, type ActivityPublication, logActivityInTransactionBestEffort} from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
@@ -332,7 +332,7 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
     for (const use of fallbacks) {
       await recordLegacyHostFallbackProof(tx, run, { allowed: true, reason: use.reason, legacyHostFallback: true }, use.source);
     }
-    await logActivity(tx, {
+    await logActivityInTransactionBestEffort(tx, {
       companyId: run.companyId, actorType: "system", actorId: ACTOR_ID,
       action: "native.failed_run_owner_released", entityType: "heartbeat_run", entityId: run.id,
       agentId: run.agentId, runId: run.id, issueId: coordinator.issueId,

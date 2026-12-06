@@ -143,7 +143,7 @@ import type {
   PluginToolDispatcher,
 } from "./plugin-tool-dispatcher.js";
 import { pluginRegistryService } from "./plugin-registry.js";
-import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput, logActivityInTransaction} from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { connectionGrantCredentialRef, resolveConnectionGrantSecret } from "./connection-credentials.js";
 import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, normalizeRailwayToolName, RAILWAY_API_URL, RAILWAY_TOOL_PREFIX, RailwayError } from "./railway.js";
@@ -9753,7 +9753,7 @@ export function createToolGatewayService(
           ))
           .returning();
         if (!updated) throw new ToolGatewayHttpError(409, "This token's value was already shown once. Issue a new token to get a new value.", "gateway_token_already_revealed");
-        await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.userId, boardApiKeyId: input.boardApiKeyId ?? null,
+        await logActivityInTransaction(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.userId, boardApiKeyId: input.boardApiKeyId ?? null,
           action: "tool_gateway.token_revealed", entityType: "tool_mcp_gateway", entityId: updated.gatewayId,
           details: { tokenId: updated.id } }, publications);
         return updated;

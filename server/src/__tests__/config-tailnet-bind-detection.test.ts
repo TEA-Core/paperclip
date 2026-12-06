@@ -37,10 +37,8 @@ function writeServerConfig(server: Record<string, unknown>) {
 
 async function importFreshConfigModules() {
   vi.resetModules();
-  const [{ loadConfig }, { getStorageService }] = await Promise.all([
-    import("../config.js"),
-    import("../storage/index.js"),
-  ]);
+  const { loadConfig } = await import("../config.js");
+  const { getStorageService } = await import("../storage/index.js");
   return { loadConfig, getStorageService };
 }
 

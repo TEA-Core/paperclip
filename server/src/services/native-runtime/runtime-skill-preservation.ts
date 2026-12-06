@@ -11,7 +11,7 @@ import { skillPackageStore, withSkillPackageReadScope } from "../skill-package-s
 import { assertSkillSnapshotPath, snapshotFile, skillSnapshotHash } from "../skill-snapshot.js";
 import { ensureSkillCacheDirectory, skillRunNeedsFilesSql } from "../skill-version-cache.js";
 import { verifyFileManifest } from "../file-manifest-cache.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, logActivityInTransactionBestEffort} from "../activity-log.js";
 import { withRuntimeAssetUse } from "./runtime-asset-retention.js";
 import { admittedRuntimeSkills, hasUnversionedRuntimeSkillInputSql, readRuntimeSkillPreservation,
   RUNTIME_SKILL_PRESERVATION_KEY, RUNTIME_SKILL_PRESERVATION_SCHEMA, sameRuntimeSkill,
@@ -165,7 +165,7 @@ export async function preserveRuntimeSkillAssets(db: Db, input: { companyId: str
     await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...current.runnerProfileJson,
       [RUNTIME_SKILL_PRESERVATION_KEY]: { schema: RUNTIME_SKILL_PRESERVATION_SCHEMA, inputDigest: admitted.inputDigest,
         bindingDigest: admitted.bindingDigest, assets } } }).where(where);
-    await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "runtime-skill-preservation",
+    await logActivityInTransactionBestEffort(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "runtime-skill-preservation",
       action: "native_runtime_skill_assets_preserved", entityType: "heartbeat_run", entityId: input.runId,
       agentId: source.agentId, runId: input.runId, details: { inputDigest: admitted.inputDigest, assets: assets.length } }, publications);
   });

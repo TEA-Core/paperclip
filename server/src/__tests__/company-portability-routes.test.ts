@@ -1267,7 +1267,15 @@ describe("company portability routes", () => {
     expect(mockCompanyPortabilityService.importBundle).toHaveBeenCalledWith(
       { ...importRequest, pauseAutomations: true },
       null,
-      { mode: "agent_safe", sourceCompanyId: companyId, pauseAutomations: true, allowExternalPullWorkDelivery: false },
+      {
+        mode: "agent_safe",
+        actorAgentId: ceoAgentId,
+        actorAgentCompanyId: companyId,
+        sourceCompanyId: companyId,
+        pauseAutomations: true,
+        allowExternalPullWorkDelivery: false,
+        assertCanCreateAgents: expect.any(Function),
+      },
     );
   });
 
@@ -1294,7 +1302,7 @@ describe("company portability routes", () => {
       .send(importRequest);
     expect(mockCompanyPortabilityService.importBundle.mock.calls.at(-1)?.[2]).toMatchObject({
       allowExternalPullWorkDelivery: true,
-      mode: "agent_safe", sourceCompanyId: companyId, actorAgentId: ceoAgentId, actorAgentCompanyId: companyId, pauseAutomations: true, assertCanCreateAgents: expect.any(Function),
+      mode: "agent_safe", sourceCompanyId: companyId, actorAgentId: null, actorAgentCompanyId: null, pauseAutomations: false,
     });
   });
 

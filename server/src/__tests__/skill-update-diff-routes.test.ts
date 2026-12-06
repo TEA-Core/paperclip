@@ -2,6 +2,7 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 const INSTALLED = "a".repeat(40);
 const LATEST = "b".repeat(40);
@@ -32,10 +33,8 @@ const trackedSource = {
 
 describe("GET /companies/:companyId/skills/:skillId/update-diff", () => {
   const routeModules = hoistModuleGraph(registerModuleMocks, async () => {
-    const [{ companySkillRoutes }, { errorHandler }] = await Promise.all([
-      vi.importActual<typeof import("../routes/company-skills.js")>("../routes/company-skills.js"),
-      vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-    ]);
+    const { companySkillRoutes } = await vi.importActual<typeof import("../routes/company-skills.js")>("../routes/company-skills.js");
+    const { errorHandler } = await vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js");
     return { companySkillRoutes, errorHandler };
   });
 
@@ -43,7 +42,7 @@ describe("GET /companies/:companyId/skills/:skillId/update-diff", () => {
     const { companySkillRoutes, errorHandler } = routeModules.value;
     const server = express();
     server.use((req, _res, next) => { (req as any).actor = actor; next(); });
-    server.use("/api", companySkillRoutes({} as never));
+    server.use("/api", companySkillRoutes(makeRouteDbStub() as never));
     server.use(errorHandler);
     return server;
   }

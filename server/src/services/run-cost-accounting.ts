@@ -6,7 +6,7 @@ import { budgetReservations, agents, environmentLeases, heartbeatRunEvents, hear
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import { conflict } from "../errors.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityInTransactionBestEffort} from "./activity-log.js";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "./native-runtime/native-runner-recovery-contract.js";
 import { createCostEventInTransaction } from "./costs.js";
 import { settleChargedImageReceiptsInTransaction } from "./native-runtime/generate-image-tool.js";
@@ -426,7 +426,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
         ...(observedCostUsd ? { costUsdExact: observedCostUsd, cacheAdjustedCostUsd: null } : {}),
       })}::jsonb` } : {}),
     }).where(eq(heartbeatRuns.id, run.id));
-    if (closureTimedOut) await logActivity(tx, { companyId: run.companyId, actorType: "system", actorId: "cost_accounting",
+    if (closureTimedOut) await logActivityInTransactionBestEffort(tx, { companyId: run.companyId, actorType: "system", actorId: "cost_accounting",
       action: "cost.accounting_closure_timed_out", entityType: "heartbeat_run", entityId: run.id, runId: run.id, agentId: run.agentId,
       details: { reason: captureFailed
         ? "Usage capture failed, so the final usage can never be confirmed; the run's known usage was recorded as a lower bound, or as unpriced when it had no price."

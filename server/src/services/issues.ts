@@ -11874,6 +11874,17 @@ export function issueService(
           }
           if (!hasExplicitExecutionWorkspaceOverride && executionWorkspaceSettings == null) {
             executionWorkspaceSettings = inheritedIndependentSettings;
+          } else if (
+            issueData.executionWorkspaceId === undefined &&
+            issueData.executionWorkspaceSettings &&
+            !(workspaceSelection !== undefined && workspaceSelectionSource === "explicit")
+          ) {
+            // A caller that names only a mode keeps the inherited base ref,
+            // branch template, commands and runtime for that mode.
+            executionWorkspaceSettings = mergeExplicitWorkspaceSettings(
+              inheritedIndependentSettings,
+              executionWorkspaceSettings,
+            );
           }
           // Fork carrier arm (SUP-15231/SUP-15837): independent of the
           // strategy-only inheritance above; an exempt ancestor carrier is
@@ -12067,12 +12078,6 @@ export function issueService(
           // survive into the row.
           delete issueData.executionWorkspacePreference;
         }
-        // SUP-14139: an explicit executionWorkspaceId names the row outright. A
-        // cross-source bind is refused here, at write time, instead of surfacing
-        // as an undecidable checkout at run time.
-        if (issueData.executionWorkspaceId) {
-          await assertExecutionWorkspaceBindingCoherent(companyId, issueData.executionWorkspaceId, null, tx);
-        }
         const workspaceActor: AuthorizationActor = workspaceSelectionActor ?? (issueData.createdByUserId
           ? { type: "board", userId: issueData.createdByUserId, companyIds: [companyId] }
           : { type: "agent", agentId: issueData.createdByAgentId ?? issueData.assigneeAgentId, companyId });
@@ -12108,6 +12113,14 @@ export function issueService(
             );
             if (workspaceIntent?.selection.kind === "existing") workspaceIntent = null;
           }
+        }
+        // SUP-14139: an explicit executionWorkspaceId names the row outright. A
+        // cross-source bind is refused here, at write time, instead of surfacing
+        // as an undecidable checkout at run time. A named bind the ancestor
+        // drop above already discarded never reaches the row, so only a
+        // surviving named bind is refused.
+        if (issueData.executionWorkspaceId && executionWorkspaceId === issueData.executionWorkspaceId) {
+          await assertExecutionWorkspaceBindingCoherent(companyId, issueData.executionWorkspaceId, null, tx);
         }
         if (executionWorkspaceId) {
           const workspace = await assertValidExecutionWorkspace(companyId, null, executionWorkspaceId, tx);

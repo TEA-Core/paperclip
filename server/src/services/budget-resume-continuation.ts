@@ -2,7 +2,7 @@ import { and, asc, eq, gt, inArray, isNull, lte, notInArray, or, sql } from "dri
 import { agents, budgetResumeClaims, heartbeatRuns, type Db } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, logActivityInTransactionBestEffort} from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { budgetCancellationScopePredicate } from "./heartbeat/budget-cancellation.js";
 import { AGENT_LIFECYCLE_STOP_REASON } from "./governance-pause-stop.js";
@@ -262,7 +262,7 @@ async function settle(db: Db, run: PendingRow, expectedClaimedAt: Date | null, o
       next: { state: outcome.state, settledAt: new Date(),
         ...(outcome.reason ? { reason: outcome.reason } : {}),
         ...(outcome.requestId !== undefined ? { requestId: outcome.requestId } : {}) } })) return false;
-    await logActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "user", actorId: claim.actorUserId,
+    await logActivityInTransactionBestEffort(tx as unknown as Db, { companyId: run.companyId, actorType: "user", actorId: claim.actorUserId,
       action: outcome.state === "delivered" ? "budget.cancelled_work_continued" : "budget.cancelled_work_not_continued",
       entityType: "issue", entityId: run.issueId!,
       details: { budgetIncidentId: claim.incidentId, interruptedRunId: run.id,

@@ -1924,7 +1924,7 @@ async function completeOnboardingTaskMovedToChat(
   const updated = await svc.update(task.id, { status: "done", actorAgentId: input.agentId }, tx,
     input.postCommitActivityPublications, input.postCommitIssueActions);
   if (!updated) return;
-  await logActivity(tx, {
+  await logActivityInTransaction(tx, {
     companyId: input.companyId,
     actorType: "agent",
     actorId: input.agentId,

@@ -25,7 +25,7 @@ import { pinNativeProviderArtifactsForBackup, releaseRetiredNativeProviderArtifa
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import type { SettledControllerArchiveOwner } from "./native-controller-archive-source.js";
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, logActivityInTransactionBestEffort} from "../activity-log.js";
 
 const SCHEMA = "paperclip.native-harness-object.v1";
 type Binding = { companyId: string; scopeDigest: string; id: string };
@@ -280,13 +280,13 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       await tx.update(nativeHarnessBackups).set({ status: "current", updatedAt: new Date() })
         .where(and(eq(nativeHarnessBackups.id, ref.id), eq(nativeHarnessBackups.status, "pending")));
       if ("kind" in input.owner && input.owner.kind === "settled_native_harness_backup") {
-        await logActivity(tx as unknown as Db, { companyId: input.owner.companyId, actorType: "system", actorId: "native-harness-preservation",
+        await logActivityInTransactionBestEffort(tx as unknown as Db, { companyId: input.owner.companyId, actorType: "system", actorId: "native-harness-preservation",
           action: "native_harness_backup_preserved", entityType: "heartbeat_run", entityId: input.owner.runId,
           agentId: input.owner.agentId, runId: input.owner.runId,
           details: { scopeDigest: ref.scopeDigest, manifestSha256, backupId: ref.id, originalFilesRetained: true } }, publications);
       }
       if ("kind" in input.owner && input.owner.kind === "settled_controller_archive" && input.owner.filesystemIndependence) {
-        await logActivity(tx as unknown as Db, { companyId: input.owner.companyId, actorType: "system", actorId: "native-harness-preservation",
+        await logActivityInTransactionBestEffort(tx as unknown as Db, { companyId: input.owner.companyId, actorType: "system", actorId: "native-harness-preservation",
           action: "native_controller_source_evidence_preserved", entityType: "heartbeat_run", entityId: input.owner.runId,
           agentId: input.owner.agentId, runId: input.owner.runId, details: { scopeDigest: ref.scopeDigest, manifestSha256,
             backupId: ref.id, sourceCapabilityFingerprint: input.owner.filesystemIndependence.source.fingerprint } }, publications);

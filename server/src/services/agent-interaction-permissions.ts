@@ -8,7 +8,7 @@ import {
 import { conflict, forbidden, notFound } from "../errors.js";
 import { accessService } from "./access.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, logActivityInTransaction} from "./activity-log.js";
 
 function state(agent: { id: string; companyId: string; permissions: Record<string, unknown> }): AgentInteractionPermissionsState {
   const parsed = agentInteractionPermissionsSchema.safeParse(agent.permissions.interactions ?? {});
@@ -52,7 +52,7 @@ export async function updateAgentInteractionPermissions(db: Db, actor: Authoriza
     if (Object.keys(overrides).length) permissions.interactions = overrides;
     else delete permissions.interactions;
     await tx.update(agents).set({ permissions, updatedAt: new Date() }).where(eq(agents.id, agentId));
-    await logActivity(transactionDb, { companyId, actorType: "user", actorId: actor.userId ?? "local-board",
+    await logActivityInTransaction(transactionDb, { companyId, actorType: "user", actorId: actor.userId ?? "local-board",
       boardApiKeyId: actor.source === "board_key" ? actor.keyId ?? null : null,
       action: "agent.interaction_permissions_updated", entityType: "agent", entityId: agentId,
       details: { before, after: overrides } }, publications);
