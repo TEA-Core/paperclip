@@ -16,7 +16,7 @@ const PROJECT_ENVIRONMENT_OVERLAP = {
   dropFile: "0500_drop_project_environment.sql",
   dropSha256: "07ca1c666c6471fdb9ce7a0a5fb31bf1a074138466fa8daae50b53199b8e0d7c",
   repairFile: "0501_fair_human_torch.sql",
-  repairSha256: "50ce0eb2567570b098bea1de92fe6a220d139e4ba83438195fbbad1be51e31a1",
+  repairSha256: "871d6438a1f6184a9a17122a4d340020f0d3ecd7a2ddd248fb6677ebb7f913de",
 } as const;
 
 function createUtilitySql(url: string) {
