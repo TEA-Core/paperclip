@@ -1203,6 +1203,17 @@ export function createHeartbeatScheduling(
       return { outcome: "triggered" as const };
     } catch (err) {
       if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
+        // An issue with no resolvable responsible user is not a dispatch
+        // refusal the monitor caused: keep the monitor armed (diagnostic
+        // release) instead of consuming it, so a later tick can retry once
+        // the issue has an owner.
+        if ((err.details as { code?: string } | undefined)?.code === "responsible_user_unresolved") {
+          await releaseIssueMonitorWithDiagnostic(claimed, input, {
+            action: "issue.monitor_dispatch_failed", reason: "responsible_user_unresolved",
+            httpStatus: err.status,
+          });
+          return { outcome: "skipped" as const, reason: "responsible_user_unresolved" };
+        }
         if (input.clearOnClientError) {
           await db.transaction(async tx => {
             await notifyIssueReviewState(tx, { companyId: claimed.companyId, issueId: claimed.id });

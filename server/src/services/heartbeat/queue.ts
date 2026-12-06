@@ -4710,6 +4710,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const deferredPostCommitEffects: WakeQueuePostCommitEffect[] = [];
     const deferredCancellations: Array<() => Promise<void>> = [];
     let cancellationReason: string | undefined;
+    // A claim failure that is neither a permanent nor a deferrable rejection
+    // (a failed claim write, not a refused claim) must surface to the caller
+    // instead of being settled by the per-agent sweep guard below.
+    let claimFailure: unknown;
 
     return withAgentStartLock(agentId, () => liveRunCapAdmission.evaluateAgent(agentId, liveRunCapDeferred, async () => {
      try {
@@ -4896,7 +4900,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               rejectedClaims.push({ run: queuedRun, err });
               continue;
             }
-            if (!isDeferrableClaimRejection(err)) throw err;
+            if (!isDeferrableClaimRejection(err)) { claimFailure ??= err; throw err; }
             logger.warn(
               { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
               "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
@@ -4933,6 +4937,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return claimedRuns;
      } catch (err) {
+        if (claimFailure !== undefined) throw claimFailure;
         // One agent's failed claim pass must not abort the sweep; its runs
         // stay queued for the next pass.
         logger.error({ err, agentId }, "queued run claim pass failed; leaving runs queued");

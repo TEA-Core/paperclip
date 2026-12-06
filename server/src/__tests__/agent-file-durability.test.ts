@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { beforeAll, beforeEach, afterEach, afterAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { agents, agentConfigRevisions, agentFileRoots, agentInstructionWorkingCopies, authUsers, companies, companyMemberships, principalPermissionGrants, heartbeatRuns, createDb, closeFileStorageDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, adoptAgentFiles, fileHash, snapshotAgentFiles } from "../services/agent-file-store.js";
@@ -354,7 +354,10 @@ describe("durable agent file authority", () => {
     await db.insert(boardApiKeys).values({ id: keyId, userId, name: "Files key", keyHash: `hash-${keyId}` });
     const keyedActor = () => ({ type: "board" as const, userId, source: "board_key" as const, keyId });
     await store().write({ companyId, agentId, path: "AGENTS.md", bytes: Buffer.from("Keyed"), baseHash: null }, keyedActor());
-    const rows = await db.select().from(activityLog).where(eq(activityLog.action, "agent.files_updated"));
+    const rows = await db.select().from(activityLog).where(and(
+      eq(activityLog.action, "agent.files_updated"),
+      eq(activityLog.companyId, companyId),
+    ));
     expect(rows).toHaveLength(1);
     expect(rows[0]?.boardApiKeyId).toBe(keyId);
   });

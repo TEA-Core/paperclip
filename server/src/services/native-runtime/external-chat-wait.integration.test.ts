@@ -1325,6 +1325,9 @@ describe("native external-chat response wait", () => {
       predecessorId = child.id;
     }
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, child!.id));
+    // Claim-on-promotion: dispatching the retry hands it the issue claim.
+    // The status flip above skips dispatch, so record that claim here.
+    await db.update(issues).set({ executionRunId: child!.id }).where(eq(issues.id, fixture.issueId));
     return { fixture, child: child!, binding: { ...fixture, runId: child!.id }, context: structuredClone(child!.contextSnapshot!) };
   }
 
