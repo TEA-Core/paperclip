@@ -1396,6 +1396,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
 
       if (!issue) return null;
+      const issueCreatedByAgentId = issue.createdByAgentId;
       if (issue.executionRunId && issue.executionRunId !== run.id) return null;
       // SUP-20121: a promotion-only visit (author-finish linked cards, a
       // lock-clear hook, the stale-lock sweep) must not promote a held wake
@@ -2217,6 +2218,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             deferredComments.length > 0 &&
             deferredComments.every((comment) => {
               if (comment.createdByRunId === run.id) return true;
+              // A comment by the agent that created (delegated) the task is
+              // its own write-up for reopen purposes: it never revives the
+              // card it delegated and closed.
+              if (typeof comment.authorAgentId === "string" && comment.authorAgentId.length > 0
+                && issueCreatedByAgentId && comment.authorAgentId === issueCreatedByAgentId) return true;
               if (!assigneeAgentId) return false;
               if (typeof comment.authorAgentId === "string" && comment.authorAgentId.length > 0) {
                 return comment.authorAgentId === assigneeAgentId;
