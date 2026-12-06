@@ -225,7 +225,7 @@ jobs:
           git add tests/runner-e2e/source-sdk-public-inputs.json
           git commit --amend --no-edit
           node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check
-          git push --force origin "$BRANCH"
+          git -c credential.helper="!$PUSH_CREDENTIAL_HELPER" push --force origin "$BRANCH"
 
           # Only reuse an open PR from this repository owner, not a fork with the same branch name.
           pr_url="$(
@@ -285,10 +285,15 @@ jobs:
           - [x] Generated lock and matching report proof included
           - [x] Release-age gate decides between bot merge and maintainer review
           PR_BODY
-            pr_url="$(gh pr create \
+            if ! gh pr create \
               --head "$BRANCH" \
               --title "chore(lockfile): refresh pnpm lockfiles" \
-              --body-file "$pr_body_file")"
+              --body-file "$pr_body_file" > "$RUNNER_TEMP/pr-create.out"; then
+              echo "::error title=Lockfile PR not created::Failed to open a PR for pushed branch '${BRANCH}'. Open it manually with: ${PR_CMD}"
+              echo "pr_url=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            pr_url="$(cat "$RUNNER_TEMP/pr-create.out")"
             echo "Created new PR: $pr_url"
           else
             echo "PR already exists: $pr_url"
