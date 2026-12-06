@@ -450,7 +450,7 @@ describe("issue execution policy routes", () => {
     }));
     mockDbSelectFrom.mockImplementation((table) => {
       const name = getTableName(table as Parameters<typeof getTableName>[0]);
-      if (name !== "issues" && name !== "agents") return { where: mockDbSelectWhere };
+      if (name !== "issues" && name !== "agents") return { where: mockDbSelectWhere, innerJoin: () => dbChainNode([]) };
       return { where: (condition: SQL) => {
         const ids = [...new Set(new PgDialect().sqlToQuery(condition).params
           .filter((value): value is string => typeof value === "string" && value !== "company-1"))];
