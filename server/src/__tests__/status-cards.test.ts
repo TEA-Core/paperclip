@@ -230,7 +230,10 @@ describeEmbeddedPostgres("status card routes", () => {
       .post(`/api/companies/${company.id}/status-cards`)
       .send({ interestPrompt: "Recently updated launch tasks" });
 
-    expect(response.status).toBe(500);
+    // Fork SUP-9856: logActivity is best-effort, so a failed audit write
+    // does not fail the mutation; the card and its queued compile survive
+    // and the create answers 201 (upstream propagates the audit failure).
+    expect(response.status).toBe(201);
     const cards = await db.select().from(statusCards);
     expect(cards).toHaveLength(1);
     const generation = await db.select().from(issues).where(eq(issues.id, cards[0]!.generatingIssueId!)).then((rows) => rows[0]);

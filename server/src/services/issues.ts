@@ -12048,11 +12048,14 @@ export function issueService(
               // inherits the carrier branch verbatim (the children build on the
               // parent's carrier). A non-exempt cross-source branch or a terminal
               // source still declines above.
+              // An explicit workspace selection (e.g. task_directory) beats
+              // carrier inheritance: the caller named where this task works.
+              const carrierExemptHere = sourceWorkspaceExemptCarrier && workspaceSelection === undefined;
               if (!declinedWorkspaceInheritance && sourceWorkspace
-                && (sourceWorkspaceExemptCarrier || issueData.parentId != null
+                && (carrierExemptHere || issueData.parentId != null
                   || issueData.executionWorkspacePreference === "reuse_existing")) {
                executionWorkspaceId = sourceWorkspace.id;
-               if (sourceWorkspaceExemptCarrier) exemptCarrierWorkspaceId = sourceWorkspace.id;
+               if (carrierExemptHere) exemptCarrierWorkspaceId = sourceWorkspace.id;
                inheritedWorkspaceSelection = true;
                executionWorkspacePreference = "reuse_existing";
                executionWorkspaceSettings = {
