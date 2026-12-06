@@ -141,7 +141,8 @@ import {
 } from "../budgets.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { allowsIssueInteractionWake, deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
-import { isOperatorStoppedRunRow, recordNativeTerminalRecoveryIfNeeded } from "../../modules/wake-queue/index.js";
+import { isOperatorStoppedRunRow, recordNativeTerminalRecoveryIfNeeded, QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
+import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 // Fold D9: the fork's in-file releaseIssueExecutionAndPromote (below) and its imports.
 import { EXECUTION_RECONCILIATION_CAUSES, ISSUE_DISPOSITION_REPAIR_RETRY_REASON } from "@paperclipai/shared";
 import { activityLog, agents, chatActions, issueRelations } from "@paperclipai/db";
@@ -1912,7 +1913,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }
 
         const deferredIsSelfLoop = deferred.agentId === run.agentId;
-        if (deferredIsSelfLoop) {
+        // A deferred wake carrying a saved user comment is new input by
+        // definition; the enqueue-time gate already exempts user comment
+        // wakes from this throttle, so the promotion gate must not dampen
+        // them either (the comment may have no activity-log row yet).
+        const deferredCarriesUserComment = deferredIsUserWake
+          && queuedCommentIdsFromWakePayload(deferred.payload).length > 0;
+        if (deferredIsSelfLoop && !deferredCarriesUserComment) {
           const promotionNow = new Date();
           const recentTerminalRuns = await tx
             .select({
@@ -2005,6 +2012,30 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               );
               continue;
             }
+          }
+        }
+
+        // Per-comment consumption (work-intent invariant 4): a completed run
+        // that already received the wake's saved comments — as its wake input
+        // or as task history — consumed them; cancel the wake instead of
+        // delivering the message a second time.
+        const promotionCommentIds = queuedCommentIdsFromWakePayload(deferred.payload);
+        if (promotionCommentIds.length > 0) {
+          const delivered = await deliveredQueuedCommentIds(tx, {
+            companyId: issue.companyId, issueId: issue.id, agentId: deferred.agentId,
+            commentIds: promotionCommentIds.filter(isUuidLike),
+          });
+          if (delivered.size > 0 && promotionCommentIds.every((id) => delivered.has(id))) {
+            await tx
+              .update(agentWakeupRequests)
+              .set({
+                status: "cancelled",
+                finishedAt: new Date(),
+                error: QUEUED_MESSAGES_DELIVERED_REASON,
+                updatedAt: new Date(),
+              })
+              .where(eq(agentWakeupRequests.id, deferred.id));
+            continue;
           }
         }
 
