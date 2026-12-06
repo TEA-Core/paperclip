@@ -2748,6 +2748,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         run.invocationSource !== "self_declared" &&
         !hostRestartMarker &&
         !(run.runtimeMode === "legacy" && run.controllerBootId && run.controllerBootId !== legacyControllerBootId) &&
+        // A legacy controller of this boot whose lease lapsed is settled by the
+        // controller-lease path (retry before dispatch, hold after), not as a launch failure.
+        !(run.runtimeMode === "legacy" && run.controllerBootId && run.controllerLeaseExpiresAt &&
+          new Date(run.controllerLeaseExpiresAt).getTime() <= now.getTime()) &&
         !locallyTracked &&
         isDispatchUnlaunchedRun(
           run,

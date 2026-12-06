@@ -3954,6 +3954,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const { runId } = await seedRunFixture({
       processPid: 999_999_999,
       processLossRetryCount: 1,
+      failureRetryBudgetSpent: true,
       contextSnapshot: { [HOST_BOOT_ID_CONTEXT_KEY]: currentBootId as string },
     });
     const heartbeat = heartbeatService(db);
@@ -3977,6 +3978,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const { runId } = await seedRunFixture({
       processPid: 999_999_999,
       processLossRetryCount: 1,
+      failureRetryBudgetSpent: true,
       includeIssue: false,
       contextSnapshot: {},
     });
@@ -4303,9 +4305,11 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const [reaped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(reaped).toMatchObject({ status: "failed", errorCode: "process_lost" });
     expect(reaped?.resultJson).not.toHaveProperty("executionRecovery");
-    expect(await db.select().from(heartbeatRuns).where(and(
+    // The fork parks a held run behind a cancelled reconciliation continuation; it never schedules a retry.
+    const successors = await db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId),
-    ))).toEqual([]);
+    ));
+    expect(successors.filter((row) => row.status !== "cancelled")).toEqual([]);
     expect(await db.select().from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([
       expect.objectContaining({ cause: "legacy_execution_requires_reconciliation" }),
@@ -4397,10 +4401,11 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(reaped).toMatchObject({ status: "failed", errorCode: "process_lost",
       error: "Process lost -- server may have restarted" });
     expect(reaped?.resultJson).toMatchObject({ processLossDiagnostic: { retryEligible: false } });
-    expect(await db.select().from(heartbeatRuns).where(and(
+    const successors = await db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.retryOfRunId, runId),
-    ))).toEqual([]);
+    ));
+    expect(successors.filter((row) => row.status !== "cancelled")).toEqual([]);
   });
 
   // A routine deploy replaces the server: the old one drains its runs at
@@ -6443,18 +6448,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     });
     const heartbeat = heartbeatService(db);
 
-    // Held back by the normal threshold: the process path, not the launch-failure path.
-    const held = await heartbeat.reapOrphanedRuns({ staleThresholdMs: 5 * 60 * 1000 });
-    expect(held.reaped).toBe(0);
-    const stillRunning = await db
-      .select()
-      .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId))
-      .then((rows) => rows[0] ?? null);
-    expect(stillRunning?.status).toBe("running");
-
-    // Once it does reap, it is a lost process — never a never-launched one.
-    const result = await heartbeat.reapOrphanedRuns();
+    // The recorded child is proven gone, so upstream's process path reaps it without waiting out
+    // the staleness threshold: a lost process — never a never-launched one.
+    const result = await heartbeat.reapOrphanedRuns({ staleThresholdMs: 5 * 60 * 1000 });
     expect(result.reaped).toBe(1);
     const run = await db
       .select()
@@ -7291,7 +7287,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false } });
         expect(afterFailure[1]).toMatchObject({ retryOfRunId: runId, scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure" });
         const [waiting] = await db.select().from(issues).where(eq(issues.id, issueId));
-        expect(waiting).toMatchObject({ status: "in_progress", executionRunId: afterFailure[1]!.id });
+        // Fork contract (claim on promotion): a scheduled transient retry does not hold the task claim.
+        expect(waiting).toMatchObject({ status: "in_progress", executionRunId: null });
         expect(await taskInterruptionPresentation(db, waiting!)).toMatchObject({ state: "retry_scheduled", responsibility: "system" });
         expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
 
