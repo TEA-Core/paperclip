@@ -2970,54 +2970,58 @@ export function heartbeatService(
             issueContext,
             routineEnvContext,
           }));
-      const identityContext = await timePreparation("run_identity", () => initializeRunIdentity(db, {
-        companyId: agent.companyId,
-        runId: run.id,
-        responsibleUserId,
-        interactionId: readNonEmptyString(context.interactionId),
-        issueId,
-        messageIds:
-          (run.retryOfRunId || context.retryOfRunId) && !isFailedChatRunRetry
-            ? []
-            : queuedCommentIdsFromRunContext(context).length
-              ? queuedCommentIdsFromRunContext(context)
-              : Array.isArray(context.wakeCommentIds)
-                ? context.wakeCommentIds.filter(
-                    (id): id is string => typeof id === "string",
-                  )
-                : wakeCommentId
-                  ? [wakeCommentId]
-                  : [],
-        parentContextId:
-          run.retryOfRunId || context.retryOfRunId
-            ? null
-            : (readNonEmptyString(context.originIdentityContextId) ??
-              (run.triggerDetail === "manual" || context.parentRunId
-                ? null
-                : (issueContext?.continuationIdentityContextId ??
-                  issueContext?.originIdentityContextId))),
-        parentRunId:
-          run.retryOfRunId ??
-          readNonEmptyString(context.retryOfRunId) ??
-          readNonEmptyString(context.parentRunId),
-        cause:
-          readNonEmptyString(context.executionIdentityCause) ??
-          readNonEmptyString(context.wakeReason) ??
-          "dispatch",
-      }));
-      // Initialization has persisted the active context, including an explicit
-      // absence of identity inherited from an automatic continuation.
-      responsibleUserId = identityContext.responsibleUserId;
+      // Fork: a workspace-preparation-only (self-declared) run owns no
+      // execution identity; it only provisions the workspace.
+      if (!runOptions.workspacePreparationOnly) {
+        const identityContext = await timePreparation("run_identity", () => initializeRunIdentity(db, {
+          companyId: agent.companyId,
+          runId: run.id,
+          responsibleUserId,
+          interactionId: readNonEmptyString(context.interactionId),
+          issueId,
+          messageIds:
+            (run.retryOfRunId || context.retryOfRunId) && !isFailedChatRunRetry
+              ? []
+              : queuedCommentIdsFromRunContext(context).length
+                ? queuedCommentIdsFromRunContext(context)
+                : Array.isArray(context.wakeCommentIds)
+                  ? context.wakeCommentIds.filter(
+                      (id): id is string => typeof id === "string",
+                    )
+                  : wakeCommentId
+                    ? [wakeCommentId]
+                    : [],
+          parentContextId:
+            run.retryOfRunId || context.retryOfRunId
+              ? null
+              : (readNonEmptyString(context.originIdentityContextId) ??
+                (run.triggerDetail === "manual" || context.parentRunId
+                  ? null
+                  : (issueContext?.continuationIdentityContextId ??
+                    issueContext?.originIdentityContextId))),
+          parentRunId:
+            run.retryOfRunId ??
+            readNonEmptyString(context.retryOfRunId) ??
+            readNonEmptyString(context.parentRunId),
+          cause:
+            readNonEmptyString(context.executionIdentityCause) ??
+            readNonEmptyString(context.wakeReason) ??
+            "dispatch",
+        }));
+        // Initialization has persisted the active context, including an explicit
+        // absence of identity inherited from an automatic continuation.
+        responsibleUserId = identityContext.responsibleUserId;
+        run = {
+          ...run,
+          activeIdentityContextId: identityContext.id,
+          responsibleUserId,
+        };
+      }
       if (issueId && freshWorkspace?.mode === "fresh_isolated_workspace") {
         const fallback = freshWorkspace;
         freshWorkspace = await timePreparation("workspace_verification", () =>
           verifyRetryWorkspace(db, options.pluginWorkerManager, run, issueId, responsibleUserId, fallback));
       }
-      run = {
-        ...run,
-        activeIdentityContextId: identityContext.id,
-        responsibleUserId,
-      };
       context.executionIdentityRunId = run.id;
       if (
         responsibleUserId &&

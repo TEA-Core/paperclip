@@ -39,8 +39,6 @@ vi.mock("./SidebarNavItem", () => ({
   SidebarNavItem: ({ to, label }: { to: string; label: string }) => <a href={to}>{label}</a>,
 }));
 
-vi.mock("@/plugins/slots", () => ({ usePluginSlots: () => ({ slots: [{ pluginKey: "test.plugin", id: "insights", displayName: "Insights" }, { pluginKey: "example.computer", id: "desktop", displayName: "Desktop", agentEnvironmentDriver: "tasks" }] }) }));
-
 describe("AgentContextualSidebar", () => {
   afterEach(() => {
     pluginDetailSlots.value = [];
@@ -117,6 +115,7 @@ describe("AgentContextualSidebar", () => {
 });
 
 it.each(["computer", "local"])("offers environment-specific navigation only for the configured %s agent", environmentId => {
+  pluginDetailSlots.value = [{ pluginKey: "test.plugin", id: "insights", displayName: "Insights" }, { pluginKey: "example.computer", id: "desktop", displayName: "Desktop", agentEnvironmentDriver: "tasks" }];
   const client = new QueryClient();
   client.setQueryData([...queryKeys.agents.detail("agent-1"), "company-1"], { id: "agent-1", companyId: "company-1", defaultEnvironmentId: environmentId });
   client.setQueryData(queryKeys.environments.list("company-1"), [{ id: "computer", driver: "plugin", config: {}, pluginDriver: { pluginKey: "example.computer", driverKey: "tasks" } }]);

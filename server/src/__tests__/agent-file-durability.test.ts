@@ -8,7 +8,7 @@ import { beforeAll, beforeEach, afterEach, afterAll, describe, expect, it, vi } 
 import { eq } from "drizzle-orm";
 import { agents, agentConfigRevisions, agentFileRoots, agentInstructionWorkingCopies, authUsers, companies, companyMemberships, principalPermissionGrants, heartbeatRuns, createDb, closeFileStorageDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { agentFileStore, adoptAgentFiles, fileHash } from "../services/agent-file-store.js";
+import { agentFileStore, adoptAgentFiles, fileHash, snapshotAgentFiles } from "../services/agent-file-store.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "../services/agent-file-durability.js";
 import { materializeInstructionBytes } from "../services/agent-instruction-files.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
@@ -321,6 +321,30 @@ describe("durable agent file authority", () => {
     await expect(store().read(companyId, agentId, "AGENTS.md", actor()))
       .rejects.toMatchObject({ status: 503, details: { code: "AGENT_FILES_MIGRATION_REQUIRED" } });
     expect(await db.select().from(agentFileRoots).where(eq(agentFileRoots.agentId, agentId))).toEqual([]);
+  });
+
+  it("does not revert another run's edit when a staged copy only changed file modes", async () => {
+    await store().write({ companyId, agentId, path: "AGENTS.md", bytes: Buffer.from("Entry"), baseHash: null }, actor());
+    await store().write({ companyId, agentId, path: "x.txt", bytes: Buffer.from("x-original"), baseHash: null }, actor());
+    await store().write({ companyId, agentId, path: "y.txt", bytes: Buffer.from("y-original"), baseHash: null }, actor());
+    const baseline = await snapshotAgentFiles(root);
+    // Run A stages the folder: only x.txt's mode changes there; y.txt is edited.
+    const stageDir = await fs.mkdtemp(path.join(home, "stage-"));
+    await fs.cp(root, stageDir, { recursive: true });
+    await fs.chmod(path.join(stageDir, "x.txt"), 0o640);
+    await fs.writeFile(path.join(stageDir, "y.txt"), "y-edited");
+    const staged = await snapshotAgentFiles(stageDir);
+    // The collector passes the mode-normalized snapshot: x.txt keeps its
+    // canonical entry, so the mode-only difference is not a change.
+    const snapshot: Awaited<ReturnType<typeof snapshotAgentFiles>> = {
+      ...staged,
+      entries: new Map([...staged.entries].map(([name, entry]) => [name, name === "x.txt" ? baseline.entries.get(name)! : entry])),
+    };
+    // Run B edits x.txt canonically before A's copy is applied.
+    await fs.writeFile(path.join(root, "x.txt"), "x-from-other-run");
+    await store().apply({ companyId, agentId, sourceDir: stageDir, baseline, snapshot }, actor());
+    expect(await fs.readFile(path.join(root, "x.txt"), "utf8")).toBe("x-from-other-run");
+    expect(await fs.readFile(path.join(root, "y.txt"), "utf8")).toBe("y-edited");
   });
 
   it("restores the committed head after SQL rollback and rejects corrupted object bytes", async () => {

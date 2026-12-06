@@ -565,6 +565,39 @@ describeEmbeddedPostgres("activity service", () => {
     expect(JSON.stringify(row)).not.toContain("secret");
   });
 
+  it("scopes runs to the one issue in the default, limit and selected-run forms", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueA = randomUUID();
+    const issueB = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Scope fixture", issuePrefix: `S${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Runner", role: "engineer", status: "idle", adapterType: "codex_local" });
+    await db.insert(issues).values([
+      { id: issueA, companyId, title: "Issue A", status: "done", priority: "medium", assigneeAgentId: agentId },
+      { id: issueB, companyId, title: "Issue B", status: "done", priority: "medium", assigneeAgentId: agentId },
+    ]);
+    const runA1 = randomUUID(), runA2 = randomUUID(), runA3 = randomUUID(), runB = randomUUID();
+    const base = { companyId, agentId, status: "succeeded" as const, invocationSource: "assignment" };
+    await db.insert(heartbeatRuns).values([
+      { ...base, id: runA1, issueId: issueA, contextSnapshot: { issueId: issueA }, createdAt: new Date("2026-04-18T10:00:00.000Z") },
+      { ...base, id: runA2, issueId: issueA, contextSnapshot: { issueId: issueA }, createdAt: new Date("2026-04-18T11:00:00.000Z") },
+      { ...base, id: runA3, contextSnapshot: { issueId: issueA }, createdAt: new Date("2026-04-18T12:00:00.000Z") },
+      { ...base, id: runB, issueId: issueB, contextSnapshot: { issueId: issueB }, createdAt: new Date("2026-04-18T13:00:00.000Z") },
+    ]);
+
+    const service = activityService(db);
+    // Default form: only this issue's runs, never the other issue's.
+    expect((await service.runsForIssue(companyId, issueA)).map((run) => run.runId).sort())
+      .toEqual([runA1, runA2, runA3].sort());
+    expect((await service.runsForIssue(companyId, issueB)).map((run) => run.runId)).toEqual([runB]);
+    // Limit form: bounded to the newest runs of this issue.
+    expect((await service.runsForIssue(companyId, issueA, null, 2)).map((run) => run.runId))
+      .toEqual([runA3, runA2]);
+    // Selected form: a run id from another issue is not returned through this one.
+    expect(await service.runsForIssue(companyId, issueA, null, undefined, [runB])).toEqual([]);
+    expect((await service.runsForIssue(companyId, issueA, null, undefined, [runA1])).map((run) => run.runId)).toEqual([runA1]);
+  });
+
   it("backfills missing liveness for completed issue runs before returning the ledger", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

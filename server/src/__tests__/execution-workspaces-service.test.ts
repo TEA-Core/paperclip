@@ -8120,6 +8120,18 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       await expect(fs.readFile(path.join(seeded.worktreePath, "scratch.txt"), "utf8")).resolves.toBe("untracked\n");
     }, 20_000);
 
+    it("archives a git_worktree row whose directory is not a repository instead of skipping it forever", async () => {
+      const seeded = await seedTerminalWorkspace();
+      // The worktree directory survives but is no longer a git repository.
+      await fs.rm(path.join(seeded.worktreePath, ".git"), { recursive: true, force: true });
+      const sweep = await freshSweep().sweepTerminalWorkspaces();
+      expect(sweep).toMatchObject({ archived: 1, cleanupFailed: 0 });
+      expect(await workspaceStatus(seeded.executionWorkspaceId)).toEqual({
+        status: "archived",
+        cleanupReason: "issue_terminal | cwd is not a git repository",
+      });
+    }, 20_000);
+
     it("archives a non-git cwd and a missing cwd without calling git", async () => {
       const nonGit = await seedTerminalWorkspace();
       const plainDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-default-"));

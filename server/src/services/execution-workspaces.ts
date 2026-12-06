@@ -5249,32 +5249,35 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             || (recoveryPullRequest && (freshProof.evidence.kind !== "merged_pr" || freshProof.evidence.number !== recoveryPullRequest.number)))
             throw conflict("Workspace delivery could not be confirmed before removal");
         } : undefined;
-        const workspacePath = readNullableString(workspace.providerRef) ?? readNullableString(workspace.cwd);
-        const createdByRuntime = workspace.providerType === "git_worktree"
-          ? isRuntimeOwnedGitBranch(workspace.metadata)
-          : workspace.metadata?.createdByRuntime === true;
-        const readinessKey = workspace.providerType === "plugin" ? `plugin:${workspace.id}:${readExecutionWorkspaceLifecycleGeneration(workspace.metadata)}` : workspacePath
-          ? JSON.stringify([workspace.companyId, workspacePath, workspace.baseRef, workspace.branchName, createdByRuntime])
-          : `workspace:${workspace.id}`;
-        let inspection = readinessByWorkingTree.get(readinessKey);
-        if (!inspection) {
-          inspection = inspectWorkspace(toExecutionWorkspace(workspace), { readOnly: dryRun }, recoveryPullRequest);
-          readinessByWorkingTree.set(readinessKey, inspection);
-        }
-        const inspected = await inspection;
-        const { statusInspectionSucceeded } = inspected;
-        git = inspected.git;
-        if (!statusInspectionSucceeded) {
-          if (remoteWorkspace) terminalWorkspaceDeadlines.delete(workspace.id);
-          if ("failure" in inspected) await backOffTerminalWorkspace(workspace, inspected.failure);
-          result.skippedUndelivered += 1;
-          continue;
-        }
-        if (workspace.metadata?.[TERMINAL_WORKSPACE_RETRY_KEY] !== undefined) {
-          await settleTerminalWorkspaceRetry(workspace);
-          const metadata = { ...workspace.metadata };
-          delete metadata[TERMINAL_WORKSPACE_RETRY_KEY];
-          workspace = { ...workspace, metadata };
+        if (!archiveWithoutGit && !sharedSession) {
+          const workspacePath = readNullableString(workspace.providerRef) ?? readNullableString(workspace.cwd);
+          const createdByRuntime = workspace.providerType === "git_worktree"
+            ? isRuntimeOwnedGitBranch(workspace.metadata)
+            : workspace.metadata?.createdByRuntime === true;
+          const readinessKey = workspace.providerType === "plugin" ? `plugin:${workspace.id}:${readExecutionWorkspaceLifecycleGeneration(workspace.metadata)}` : workspacePath
+            ? JSON.stringify([workspace.companyId, workspacePath, workspace.baseRef, workspace.branchName, createdByRuntime])
+            : `workspace:${workspace.id}`;
+          let inspection = readinessByWorkingTree.get(readinessKey);
+          if (!inspection) {
+            inspection = inspectWorkspace(toExecutionWorkspace(workspace), { readOnly: dryRun }, recoveryPullRequest);
+            readinessByWorkingTree.set(readinessKey, inspection);
+          }
+          const inspected = await inspection;
+          const { statusInspectionSucceeded } = inspected;
+          git = inspected.git;
+          if (!statusInspectionSucceeded) {
+            if (remoteWorkspace) terminalWorkspaceDeadlines.delete(workspace.id);
+            if ("failure" in inspected) await backOffTerminalWorkspace(workspace, inspected.failure);
+            keep(workspace, "git status could not be verified", "skippedUndelivered", "skippedGitUnverified");
+            continue;
+          }
+          defaultBranchCheckSkipped = "defaultBranchCheckSkipped" in inspected && inspected.defaultBranchCheckSkipped === true;
+          if (workspace.metadata?.[TERMINAL_WORKSPACE_RETRY_KEY] !== undefined) {
+            await settleTerminalWorkspaceRetry(workspace);
+            const metadata = { ...workspace.metadata };
+            delete metadata[TERMINAL_WORKSPACE_RETRY_KEY];
+            workspace = { ...workspace, metadata };
+          }
         }
         if (deliveryCandidate && (git?.headSha !== deliveryCandidate.headSha || git.branchName !== workspace.branchName
           || (await workspaceDeliveryCandidate(workspace))?.operationId !== deliveryCandidate.operationId)) {

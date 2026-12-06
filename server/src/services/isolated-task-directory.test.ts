@@ -65,17 +65,24 @@ describe("isolated task directories", () => {
     }
   });
 
-  it("creates group-shared ancestors so a different-uid agent in the group can traverse them (SUP-26297)", async () => {
+  it("creates traversal-only ancestors so a different-uid agent in the group can reach its issue directory (SUP-26297)", async () => {
     const identity = await setup();
     const instanceRootMode = (await stat(root!)).mode;
     const cwd = await materializeIsolatedTaskDirectory(identity);
     const companyDir = path.dirname(cwd);
     const namespaceDir = path.dirname(companyDir);
-    // Parent and company directories: setgid + group rwx (traversable by the group).
+    // Parent and company directories: setgid + owner rwx + group execute
+    // only. The group can traverse to its own issue directory but cannot
+    // list, rename or replace another task's directory through them.
     for (const dir of [namespaceDir, companyDir]) {
       const mode = (await stat(dir)).mode & 0o7777;
-      expect(mode, dir).toBe(0o2770);
+      expect(mode, dir).toBe(0o2710);
+      expect(mode & 0o040, dir).toBe(0);
+      expect(mode & 0o020, dir).toBe(0);
+      expect(mode & 0o010, dir).toBe(0o010);
     }
+    // The issue directory itself is reachable under those ancestors.
+    expect((await stat(cwd)).isDirectory()).toBe(true);
     // The per-issue directory itself stays private (permission bits; a setgid
     // parent propagates the setgid bit, which only affects group ownership).
     expect((await stat(cwd)).mode & 0o777).toBe(0o700);

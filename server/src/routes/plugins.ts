@@ -1092,6 +1092,8 @@ export function pluginRoutes(
     // A run can have no project. Plugins then get an empty projectId, the same
     // value the tool gateway sends, so both paths give plugins one contract.
     const runContext: ToolRunContext = { ...requestedRunContext, projectId: requestedProjectId ?? "" };
+    runContext.runId = canonicalizeUuid(runContext.runId)!;
+    const actorRunId = req.actor.type === "agent" ? canonicalizeUuid(req.actor.runId) : null;
 
     assertCompanyAccess(req, runContext.companyId);
     const scopeError = await validateToolRunContextScope(runContext);
@@ -1107,7 +1109,7 @@ export function pluginRoutes(
             type: "agent",
             agentId: req.actor.agentId,
             companyId: req.actor.companyId,
-            runId: runContext.runId,
+            runId: actorRunId,
           },
           tool,
           parameters: parameters ?? {},

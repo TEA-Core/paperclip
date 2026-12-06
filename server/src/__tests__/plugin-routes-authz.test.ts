@@ -52,6 +52,7 @@ async function createApp(
     jobDeps?: unknown;
     toolDeps?: unknown;
     bridgeDeps?: unknown;
+    toolGatewayDeps?: unknown;
     captureJsonContext?: (context: unknown, body: unknown) => void;
   } = {},
 ) {
@@ -86,6 +87,7 @@ async function createApp(
     undefined,
     routeOverrides.toolDeps as never,
     routeOverrides.bridgeDeps as never,
+    routeOverrides.toolGatewayDeps as never,
   ));
   app.use(reportUnexpectedRouteError("plugin-routes-authz"));
   app.use(errorHandler);
@@ -628,6 +630,47 @@ describe("plugin tool and bridge authz", () => {
       expect(res.status, label).toBe(403);
       expect(executeTool).not.toHaveBeenCalled();
     }
+  });
+
+  it("refuses a gateway tool execution whose runContext names another of the agent's runs", async () => {
+    const { ToolGatewayHttpError } = await import("../services/tool-gateway.js");
+    const otherRun = "88888888-8888-4888-8888-888888888888";
+    const executePluginTool = vi.fn(async (input: { actor: { runId: string | null }; runContext: { runId: string } }) => {
+      // The gateway's own actor_run_mismatch contract.
+      if (input.actor.runId !== input.runContext.runId) {
+        throw new ToolGatewayHttpError(403, "actor run mismatch", "actor_run_mismatch");
+      }
+      return { content: "ok" };
+    });
+    const { app } = await createApp(agentActor(), {}, {
+      db: createSelectQueueDb([
+        [{ companyId: companyA }],
+        [{ companyId: companyA, agentId: agentA }],
+        [{ companyId: companyA }],
+      ]),
+      toolDeps: {
+        toolDispatcher: {
+          listToolsForAgent: vi.fn(),
+          getTool: vi.fn(() => ({ name: "paperclip.example:search" })),
+          executeTool: vi.fn(),
+        },
+      },
+      toolGatewayDeps: { toolGateway: { executePluginTool } },
+    });
+
+    const res = await request(app)
+      .post("/api/plugins/tools/execute")
+      .send({
+        tool: "paperclip.example:search",
+        parameters: {},
+        runContext: { agentId: agentA, runId: otherRun, companyId: companyA, projectId: projectA },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.reasonCode).toBe("actor_run_mismatch");
+    // The gateway must see the authenticated actor's run, not the client's.
+    expect(executePluginTool.mock.calls[0]?.[0].actor.runId).toBe(runA);
+    expect(executePluginTool.mock.calls[0]?.[0].runContext.runId).toBe(otherRun);
   });
 
   it("allows tool execution when agent, run, and project all belong to runContext.companyId", async () => {

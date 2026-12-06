@@ -2733,8 +2733,32 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // released while its child may still work.
       const legacyProcessProof = !nativeRun && (checksPersistedChildLiveness || run.processPid != null || run.processGroupId != null)
         ? await proveRunProcessGone(run, "legacy_run_process") : null;
-      // Apply staleness threshold to avoid false positives
-      if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
+      const runContext = parseObject(run.contextSnapshot);
+      const hostRestartMarker = detectHostRestart({
+        recordedBootId: readNonEmptyString(runContext[HOST_BOOT_ID_CONTEXT_KEY]),
+        currentBootId: currentHostBootId,
+        detectedAt: now.toISOString(),
+      });
+      // SUP-16549: native runs are excluded here as they are from `stillborn`; the legacy reaper
+      // holds no dispatch_unlaunched termination authority over them.
+      const dispatchUnlaunched =
+        !nativeRun &&
+        !stillborn &&
+        run.invocationSource !== "self_declared" &&
+        !hostRestartMarker &&
+        !(run.runtimeMode === "legacy" && run.controllerBootId && run.controllerBootId !== legacyControllerBootId) &&
+        !locallyTracked &&
+        isDispatchUnlaunchedRun(
+          run,
+          activeLeaseRunIds.has(run.id),
+          now,
+          dispatchUnlaunchedGraceMs,
+        );
+
+      // Apply staleness threshold to avoid false positives. Stillborn and
+      // never-launched runs are already identified above and must not wait
+      // out the full threshold (SUP-9551, SUP-15842).
+      if (!stillborn && !dispatchUnlaunched && staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
         const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
         if (now.getTime() - refTime < staleThresholdMs) {
           scope.onDeferredDeadline?.(refTime + staleThresholdMs);
@@ -2804,26 +2828,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // signalled nor reaped. Taking upstream's policy: the flag stays so the stillborn
       // evidence shape below is unchanged, but nothing is signalled from this path.
       const descendantOnlyCleanup = false;
-
-      const runContext = parseObject(run.contextSnapshot);
-      const hostRestartMarker = detectHostRestart({
-        recordedBootId: readNonEmptyString(runContext[HOST_BOOT_ID_CONTEXT_KEY]),
-        currentBootId: currentHostBootId,
-        detectedAt: now.toISOString(),
-      });
-      const dispatchUnlaunched =
-        !nativeRun &&
-        !stillborn &&
-        run.invocationSource !== "self_declared" &&
-        !hostRestartMarker &&
-        !(run.runtimeMode === "legacy" && run.controllerBootId && run.controllerBootId !== legacyControllerBootId) &&
-        !locallyTracked &&
-        isDispatchUnlaunchedRun(
-          run,
-          activeLeaseRunIds.has(run.id),
-          now,
-          dispatchUnlaunchedGraceMs,
-        );
 
       const monitorIssueId = readNonEmptyString(runContext.issueId);
       const monitorNextCheckAt = monitorIssueId

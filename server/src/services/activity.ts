@@ -527,6 +527,8 @@ export function activityService(db: Db) {
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
+      const selectedIds = await issueRunIds(companyId, issueId, limit ?? ISSUE_RUN_LIMIT);
+      if (selectedIds.length === 0) return [];
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
@@ -578,6 +580,7 @@ export function activityService(db: Db) {
         )
         .where(and(
           eq(heartbeatRuns.companyId, companyId),
+          inArray(heartbeatRuns.id, selectedIds),
           sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
             and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
             or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
@@ -585,7 +588,7 @@ export function activityService(db: Db) {
           ...(selectedRunIds ? [inArray(heartbeatRuns.id, selectedRunIds)] : []),
         ))
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
-      const runs = await runsQuery;
+      const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));
 
       if (runs.length === 0) return runs;
       const runIds = runs.map((run) => run.runId);

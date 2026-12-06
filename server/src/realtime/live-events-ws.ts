@@ -414,7 +414,12 @@ export function setupLiveEventsWebSocketServer(
       return null;
     }
     const delivery = createLiveEventDelivery({ socket, authorize: async (event, reads) => {
-      const visible = await visibleEvent(event, reads);
+      // Upstream's read checks run first; the fork's per-recipient issue
+      // visibility filter then withholds issue content this subscriber
+      // cannot read. A failed lookup or filter error withholds the event
+      // (onError logs it) rather than sending it.
+      const permitted = await visibleEvent(event, reads);
+      const visible = permitted ? await visibleLiveEvent(permitted) : null;
       if (!visible || visible.type !== "heartbeat.run.event") return visible;
       const payload = visible.payload.payload;
       if (!payload || typeof payload !== "object" || Array.isArray(payload) || !("prpEvent" in payload)) return visible;
