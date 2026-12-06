@@ -12481,6 +12481,23 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(wakes).toHaveLength(0);
   });
 
+  it.each([
+    { label: "a non-manual (budget) hold escalates a never-started todo at once", holds: ["budget"], expectEscalated: 1, expectSkipped: 0 },
+    { label: "a pause with no holds keeps the grace hold", holds: [] as string[], expectEscalated: 0, expectSkipped: 1 },
+    { label: "a manual hold is left alone", holds: ["manual"], expectEscalated: 0, expectSkipped: 1 },
+    { label: "manual plus budget holds are left alone", holds: ["manual", "budget"], expectEscalated: 0, expectSkipped: 1 },
+  ])("paused never-started todo, fresh issue: $label", async ({ holds, expectEscalated, expectSkipped }) => {
+    const { agentId, issueId } = await seedAssignedTodoNoRunFixture({ agentStatus: "paused" });
+    await db.update(agents).set({ lifecycleHolds: holds }).where(eq(agents.id, agentId));
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.escalated).toBe(expectEscalated);
+    expect(result.skipped).toBe(expectSkipped);
+    expect(result.issueIds.includes(issueId)).toBe(expectEscalated === 1);
+    const issue = await selectRecoveryIssueById(issueId);
+    expect(issue).toMatchObject({ assigneeAgentId: agentId });
+  });
+
   it("re-enqueues assigned todo work when the last issue run died and no wake remains", async () => {
     const { companyId, agentId, issueId, runId } =
       await seedStrandedIssueFixture({
