@@ -1451,13 +1451,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // A "chat:*" context source or a chat receipt key does not count. With D9 deferred this
       // in-file release is the live path and had no such fence, so a chat-owned failed run got a
       // generic continuation run or promoted separately queued chat input. Two narrow fences
-      // mirror upstream for chat-owned runs ONLY; for any other run the lookup finds no row and
-      // the fork's D9-deferred behaviour is unchanged:
+      // mirror upstream for chat-owned runs; apart from the queue interrupt below, the lookup finds
+      // no row for any other run and the fork's D9-deferred behaviour is unchanged:
       //   1. here, before deferred promotion (upstream's pre-drain order): a chat-owned legacy run
       //      whose provider outcome is unknown releases the lock and does nothing else, as the
       //      module's legacyExecutionNeedsReconciliation exit does. The board reconciliation hold
       //      decides what happens next, and separately queued chat input stays deferred. Upstream
-      //      takes that exit for EVERY legacy run; the fork keeps it chat-owned-only until D9.
+      //      takes that exit for EVERY legacy run; the fork keeps it to chat-owned runs and queue
+      //      interrupts until D9.
       //   2. at shouldBlockImmediately below: any other chat-owned failed run is blocked instead
       //      of receiving generic continuation recovery (upstream sourceRequiresExplicitRecovery).
       // The D9 port replaces both with the module's rules; delete them in that change.
@@ -1476,10 +1477,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               .limit(1)
               .then((rows) => rows[0] ?? null)
           : Promise.resolve(null);
-      if ((await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, run)) && (await findChatOwnedRecoverySource())) {
-        return { kind: "released" as const };
-      }
-
       // Upstream #13275, ported from the dormant wake-queue postgres adapter (fold D9): a legacy
       // queue interrupt authorizes only its original pending queue for the interrupted agent.
       // Replays after dispatch, a discarded queue, or a stale queue id cannot launch other work.
@@ -1487,6 +1484,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         run.runtimeMode !== "native" && run.status === "cancelled"
           ? readNonEmptyString(parseObject(run.resultJson).queuedCommentInterruptQueueId)
           : null;
+      // A queue interrupt takes the same exit: its saved messages stay deferred until
+      // resumeQueuedCommentInterrupt re-enters admission, which waits for the stopped
+      // execution's receipt (for example a preparer that is still unwinding).
+      if ((await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, run)) &&
+          (interruptQueueId || (await findChatOwnedRecoverySource()))) {
+        return { kind: "released" as const };
+      }
+
       // Upstream (wake-queue decidePreDrain), ported for fold D9: an operator stop never promotes
       // old queued work or queues recovery by itself. The next explicit wake adopts those messages
       // atomically when it queues a run. A queue interrupt still releases its own pending queue.

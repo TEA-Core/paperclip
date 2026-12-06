@@ -12,7 +12,7 @@ export type WorkspaceGitSourceRoots = {
 const invalid = () => new Error("workspace_git_source_unproven");
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const entry = (target: string) => fs.lstat(target, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-  if (error.code === "ENOENT") return null;
+  if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
   throw error;
 });
 
