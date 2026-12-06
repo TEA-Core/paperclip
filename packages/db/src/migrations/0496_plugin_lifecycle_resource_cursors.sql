@@ -1,3 +1,4 @@
+-- paperclip:migration-compat online_compatible: creates a new table the previous release never touches and fills it with a read-only INSERT ... SELECT over resource_lifecycle_events (no lock on source writes); the previous release keeps writing acknowledgments it ignores.
 CREATE TABLE "plugin_lifecycle_resource_cursors" (
 	"plugin_id" uuid NOT NULL,
 	"company_id" uuid NOT NULL,

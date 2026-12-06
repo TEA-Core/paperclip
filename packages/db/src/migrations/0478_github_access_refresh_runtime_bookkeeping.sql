@@ -1,3 +1,4 @@
+-- paperclip:migration-compat online_compatible: replaces a trigger function body only to ignore more provider-bookkeeping columns; no schema change, and the previous release only sees fewer runtime-revision bumps.
 -- A GitHub access refresh (scheduled health checks and continuity renewal)
 -- rewrites the grant's access fence, refresh time, and webhook binding debt even
 -- when the installation and repository view is unchanged. Those fields are

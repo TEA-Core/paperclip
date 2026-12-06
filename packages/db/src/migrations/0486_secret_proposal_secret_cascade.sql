@@ -1,3 +1,4 @@
+-- paperclip:migration-compat online_compatible: swaps the secret_id foreign key on the small company_secret_proposals table to ON DELETE cascade inside one transaction; the previous release's inserts and deletes remain valid under it.
 ALTER TABLE "company_secret_proposals" DROP CONSTRAINT IF EXISTS "company_secret_proposals_secret_id_company_secrets_id_fk";
 --> statement-breakpoint
 ALTER TABLE "company_secret_proposals" ADD CONSTRAINT "company_secret_proposals_secret_id_company_secrets_id_fk" FOREIGN KEY ("secret_id") REFERENCES "public"."company_secrets"("id") ON DELETE cascade ON UPDATE no action;

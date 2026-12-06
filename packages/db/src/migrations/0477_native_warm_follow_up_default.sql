@@ -1,3 +1,4 @@
+-- paperclip:migration-compat online_compatible: one-shot UPDATE of the small agents table (one row per agent, jsonb key removal); the previous release treats an absent lifecycleMode as the product default, so it keeps working.
 -- Native Codex, OpenCode and Claude agents stored lifecycleMode = 'per_turn'
 -- because agent creation wrote the old default. Clear it so the agent follows
 -- the product default (warm for local Codex and OpenCode; per-turn elsewhere,
