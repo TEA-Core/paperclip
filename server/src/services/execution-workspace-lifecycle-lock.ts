@@ -23,8 +23,11 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
 ): Promise<T> {
   const [source] = await db.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
     providerType: executionWorkspaces.providerType, sourceIssueId: executionWorkspaces.sourceIssueId, cwd: executionWorkspaces.cwd, providerRef: executionWorkspaces.providerRef }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+  // An unreadable source (e.g. a chmod-000 `.git`) yields no roots for lock
+  // scoping; the drift guard downstream decides the operation's fate.
+  const emptyIdentities = { projectIds: [] as string[], issueIds: [] as string[], unownedPaths: [] as string[], git: null };
   const sourceRoots = source ? await Promise.all(localWorkspaceSourcePaths(source)
-    .map(cwd => workspaceSourceIdentities(source.companyId, cwd))) : [];
+    .map(cwd => workspaceSourceIdentities(source.companyId, cwd).catch(() => emptyIdentities))) : [];
   const projectIds = [...new Set([...sourceRoots.flatMap(root => root.projectIds),
     source && ["local_fs", "git_worktree"].includes(source.providerType) ? source.projectId : null,
   ].filter((id): id is string => Boolean(id)))].sort();
@@ -38,7 +41,7 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
         const [fresh] = await tx.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
           providerType: executionWorkspaces.providerType, sourceIssueId: executionWorkspaces.sourceIssueId, cwd: executionWorkspaces.cwd, providerRef: executionWorkspaces.providerRef }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
         const freshRoots = fresh ? await Promise.all(localWorkspaceSourcePaths(fresh)
-          .map(cwd => workspaceSourceIdentities(fresh.companyId, cwd))) : [];
+          .map(cwd => workspaceSourceIdentities(fresh.companyId, cwd).catch(() => emptyIdentities))) : [];
         if (!fresh || fresh.companyId !== source.companyId || fresh.projectId !== source.projectId
           || fresh.providerType !== source.providerType || fresh.sourceIssueId !== source.sourceIssueId || !isDeepStrictEqual(freshRoots, sourceRoots)) {
           throw new Error("workspace_source_scope_changed");

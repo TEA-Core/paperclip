@@ -10925,11 +10925,14 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
   // through this one rollback: release the port claims, and remove the broker
   // exposure with its persisted row marked stopped instead of "starting".
   try {
+    // The recorded-branch drift guard speaks first: for an unreadable or
+    // drifted checkout its 409 (checkout_unreadable / branch drift) is the
+    // answer, not the source-held assertion's failure on the same read.
+    await assertSpawnCheckoutBranch();
     if (input.db) await assertCurrentWorkspaceSourceHeld(serviceCwd);
     await ensureServerWorkspaceLinksCurrent(serviceCwd, {
       onLog: input.onLog,
     });
-    await assertSpawnCheckoutBranch();
   } catch (error) {
     releasePortReservation(reservedPort);
     releasePortReservation(claimedIdentityPort);
@@ -12129,7 +12132,12 @@ async function withRuntimeServiceSourceLocks<T>(input: {
     resolveRuntimeServiceReuseIdentity({ ...input, service, scopeType: "project_workspace", scopeId: input.workspace.workspaceId }).serviceCwd)];
   const projectIds: string[] = [], issueIds: string[] = [];
   for (const cwd of new Set(paths)) {
-    const identities = await workspaceSourceIdentities(input.agent.companyId, cwd);
+    // A checkout Git cannot read (e.g. an unreadable `.git`) yields no lock
+    // identities here; the recorded-branch drift guard downstream refuses
+    // the start as checkout_unreadable instead of this scoping read
+    // failing the request. Other identity reads keep propagating.
+    const identities = await workspaceSourceIdentities(input.agent.companyId, cwd)
+      .catch(() => ({ projectIds: [] as string[], issueIds: [] as string[] }));
     projectIds.push(...identities.projectIds);
     issueIds.push(...identities.issueIds);
   }
