@@ -3101,6 +3101,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   let settledProcessesDiscovered = false;
 
+  // SUP-26393: the fork registers probe handles such as
+  // '<runId>:opencode-version' as live process keys; only uuid-shaped ids
+  // may enter the settled-work condition, which casts every id to uuid.
+  const liveRunIds = () => new Set([...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys()].filter(isUuidLike));
   async function reapOrphanedRuns(opts?: { staleThresholdMs?: number; stillbornTtlMs?: number; selfDeclaredRunTtlMs?: number; dispatchUnlaunchedGraceMs?: number; skipNativeStatusWakeIntents?: boolean; skipScheduledRetryCancellation?: boolean; skipCapturedInstructionCommit?: boolean; skipInstructionDirectoryCleanup?: boolean; skipStoppedInstructionCollection?: boolean; skipCancelledWorkspacePreservation?: boolean; skipObsoletePolicyReviews?: boolean; skipAutomaticCompletionReviews?: boolean; skipUnsafeWorkspaceExports?: boolean; skipNativePendingEffects?: boolean; skipNativeResponsePresentation?: boolean; skipNativeReviewResponse?: boolean; skipNativeStatusReassessment?: boolean; skipRetainedNativeSessionCleanup?: boolean; skipNativeWorkspaceFinalization?: boolean; skipNativeResultCommit?: boolean; skipNativeRunProjection?: boolean; skipNativeRecoveryNotices?: boolean; skipExternalConversationSettlement?: boolean; skipExternalAgentSettlement?: boolean; skipNativeEnvironmentSettlement?: boolean }) {
     if (!opts?.skipCancelledWorkspacePreservation) await preserveCancelledNativeWorkspaces(db);
     const staleThresholdMs = opts?.staleThresholdMs ?? 0;
@@ -3242,10 +3246,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     }
 
-    // SUP-26393: the fork registers probe handles such as
-    // '<runId>:opencode-version' as live process keys; only uuid-shaped ids
-    // may enter the settled-work condition, which casts every id to uuid.
-    const liveRunIds = () => new Set([...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys()].filter(isUuidLike));
     await createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(liveRunIds).catch(() => {
       logger.error({ errorKind: "agent_status_reconciliation_failed" }, "stranded agent status repair failed");
     });
