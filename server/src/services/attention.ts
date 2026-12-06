@@ -539,6 +539,7 @@ function isNewToday(item: AttentionItem, now: number) {
   return ts > 0 && ts >= startOfUtcDay(now);
 }
 
+
 function compareAttentionItems(left: AttentionItem, right: AttentionItem) {
   const timeDiff = timestamp(right.activityAt) - timestamp(left.activityAt);
   if (timeDiff !== 0) return timeDiff;
@@ -2791,6 +2792,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       // or snoozed; the Archived tab counts exactly those (plan §3). Only For
       // you is the badge. Each obligation counts once, as its lead (Rule 11).
       const viewCounts: AttentionViewCounts = { mine: 0, unassigned: 0, company: 0, archived: 0, all: 0 };
+      let sharedDeskBadgeCount = 0;
       for (const item of enrichedItems) {
         if (obligationLeadOf(item) !== item) continue;
         if (item.archivedAt) continue;
@@ -2798,6 +2800,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         if (hiddenForViewer(item)) {
           viewCounts.archived += 1;
           continue;
+        }
+        if (isNewToday(item, now) || isDecideNow(item, now)
+          || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending")) {
+          sharedDeskBadgeCount += 1;
         }
         for (const countedView of ATTENTION_PERSONAL_VIEWS) {
           if (countedView === "archived") continue;
@@ -2807,12 +2813,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       const summary: AttentionSummary = {
         companyId, generatedAt: new Date().toISOString(), totalCount: visibleItems.length,
-        // Desk badge: distinct items that surfaced today, carry an explicit
-        // decide-by deadline due today/past, or are still-pending thread
-        // interactions (counted regardless of arrival day, because agents cannot
-        // set `decideBy`; SUP-24337).
-        deskBadgeCount: visibleItems.filter(item => isNewToday(item, now) || isDecideNow(item, now)
-          || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending")).length,
+        deskBadgeCount: sharedDeskBadgeCount,
         viewCounts,
         countsBySourceKind,
       };
@@ -2893,9 +2894,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         companyId,
         generatedAt: new Date().toISOString(),
         totalCount: rankedItems.length,
-        // The badge is the "For you" count. It has no day boundary: an open
-        // card stays in it until a person answers it.
-        deskBadgeCount: viewCounts.mine,
+        deskBadgeCount: sharedDeskBadgeCount,
         viewCounts,
         nextCursor,
         countsBySourceKind,

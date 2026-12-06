@@ -2426,13 +2426,20 @@ describeEmbeddedPostgres("attention service", () => {
       sort: "decide",
       limit: 20,
     });
-    // The badge is this person's "For you" count (PAP-749 Rule 5), with no day
-    // boundary; the whole page fits under limit:20 so items == rankedItems.
+    // Fork SUP-24337 badge rule (upstream PAP-749 counts the whole "For you"
+    // view): surfaced today, decide-by due today, or a pending interaction.
+    // The whole page fits under limit:20 so items == rankedItems.
+    const startOfToday = new Date(now);
+    startOfToday.setUTCHours(0, 0, 0, 0);
     const expectedBadge = feed.items.filter(
-      (item) => item.audience.kind === "user" && item.audience.userId === "board-user",
+      (item) => new Date(item.createdAt).getTime() >= startOfToday.getTime()
+        || item.decideBy === "today"
+        || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending"),
     ).length;
     expect(feed.deskBadgeCount).toBe(expectedBadge);
-    expect(feed.viewCounts.mine).toBe(expectedBadge);
+    expect(feed.viewCounts.mine).toBe(feed.items.filter(
+      (item) => item.audience.kind === "user" && item.audience.userId === "board-user",
+    ).length);
     expect(feed.items.some((item) => item.subject.id === snoozedId)).toBe(false);
     expect(feed.items.slice(0, 3).map((item) => item.subject.id)).toEqual([
       expiringSoonId,
