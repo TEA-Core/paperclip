@@ -1095,6 +1095,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           companyId,
           actorType: "user",
           actorId: actorUserId,
+          boardApiKeyId: boardApiKeyId ?? null,
           action: "budget.cancelled_work_resume_requested",
           entityType: "budget_incident",
           entityId: incident.id,

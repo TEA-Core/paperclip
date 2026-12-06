@@ -22,12 +22,14 @@ export function shouldUseIsolatedTaskDirectory(input: {
     && input.workspaceStrategies.every((value) => Object.keys(parseObject(value)).length === 0);
 }
 
-// SUP-26297: the server (group agents) creates these parents for agents that
-// run as a different uid in the same group; 0o700 parents lock the agent out
-// (EACCES). Ancestors under the isolated-workspaces root grant the group
-// traversal only (setgid, owner rwx, group --x: no group read or write, so
-// another task's directory cannot be listed, renamed or replaced through
-// them); the per-issue directory itself stays 0o700.
+// SUP-26297 (fork patch, not part of the upstream fold; ruling: main,
+// 2026-12-05, corr sup26297-ruling): the server (group agents) creates these
+// parents for agents that run as a different uid in the same group; 0o700
+// parents lock the agent out (EACCES). Ancestors under the
+// isolated-workspaces root grant the group traversal only (setgid, owner
+// rwx, group --x: no group read or write, so another task's directory
+// cannot be listed, renamed or replaced through them); the per-issue
+// directory itself stays 0o700.
 const GROUP_SHARED_DIRECTORY_MODE = 0o2710;
 
 async function mkdirGroupSharedAncestor(dir: string): Promise<void> {

@@ -248,6 +248,33 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       .toMatchObject({ status: "resolved", resolvedAt: expect.any(Date) });
   });
 
+  it("attributes both resolve activity rows to the board API key that resolved the incident", async () => {
+    const { companyId, agentId, projectId } = await createBudgetFixture();
+    const boardApiKeyId = randomUUID();
+    const [policy] = await db.insert(budgetPolicies).values({ companyId, scopeType: "project", scopeId: projectId,
+      windowKind: "calendar_month_utc", amount: 100 }).returning();
+    const now = new Date();
+    const [incident] = await db.insert(budgetIncidents).values({ companyId, policyId: policy.id, scopeType: "project", scopeId: projectId,
+      metric: "billed_cents", windowKind: "calendar_month_utc",
+      windowStart: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
+      windowEnd: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)),
+      thresholdType: "hard", amountLimit: 100, amountObserved: 125 }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, projectId, title: "Cancelled by the stop" }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, scopeKind: "issue", issueId: issue.id, status: "cancelled",
+      resultJson: { budgetAdmissionStop: { scopeType: "project", scopeId: projectId, reason: "budget_hard_stop" },
+        cancellation: { reason: "budget_hard_stop" } } });
+
+    await budgetService(db).resolveIncident(companyId, incident.id,
+      { action: "raise_budget_and_resume", amount: 175 }, "board-user", "session", { boardApiKeyId });
+
+    const activityCalls = mockLogActivity.mock.calls.map(([, input]) => input);
+    for (const action of ["budget.cancelled_work_resume_requested", "budget.incident_resolved"]) {
+      expect(activityCalls.filter((call) => call.action === action)).toEqual([
+        expect.objectContaining({ boardApiKeyId }),
+      ]);
+    }
+  });
+
   it("rejects another company's agent or project before allowing a no-policy invocation", async () => {
     const own = await createBudgetFixture();
     const other = await createBudgetFixture();
