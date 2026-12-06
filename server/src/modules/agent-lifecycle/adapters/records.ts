@@ -64,7 +64,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         await effects.initializeHire(txDb, created, options);
         if (!options?.setupOnly && status !== "pending_approval" && status !== "terminated"
           && created.budgetMonthlyCents > 0 && options?.initialBudgetPolicyUserId) {
-          await effects.setAgentBudget(txDb, publications, companyId, created.id, created.budgetMonthlyCents, options.initialBudgetPolicyUserId);
+          await effects.setAgentBudget(txDb, publications, companyId, created.id, created.budgetMonthlyCents, options.initialBudgetPolicyUserId, undefined, options.createdByBoardApiKeyId ?? null);
         }
         if (!options?.setupOnly && created.status !== "pending_approval" && created.status !== "terminated") {
           await effects.recordCreation(txDb, companyId, created.id);

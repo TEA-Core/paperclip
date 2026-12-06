@@ -19,7 +19,7 @@ import { errorHandler } from "../../../middleware/error-handler.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, approvals, projects, issues, heartbeatRuns, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
+import { agents, approvals, projects, issues, heartbeatRuns, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, authUsers, boardApiKeys, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, startAgentLifecycle } from "../../../services/agent-lifecycle.js";
@@ -362,6 +362,15 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, agent.id))).toMatchObject([{ amount: 5000 }]);
     const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "budget.policy_upserted")));
     expect(audit).toMatchObject([{ actorType: "user", actorId: "operator-user", agentId: null }]);
+  });
+
+  it("attributes the immediate hire budget to the creating board API key", async () => {
+    const boardApiKeyId = randomUUID();
+    await db.insert(authUsers).values({ id: "operator-user", name: "Operator", email: "operator@example.com", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(boardApiKeys).values({ id: boardApiKeyId, userId: "operator-user", name: "Hire key", keyHash: `hash-${boardApiKeyId}` });
+    await createAgentLifecycle(db).requestHire(companyId, { name: "Keyed hire", adapterType: "process", budgetMonthlyCents: 5000 }, { createdByUserId: "operator-user", initialBudgetPolicyUserId: "operator-user", createdByBoardApiKeyId: boardApiKeyId });
+    const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "budget.policy_upserted")));
+    expect(audit).toMatchObject([{ actorType: "user", actorId: "operator-user", boardApiKeyId }]);
   });
 
   it("preserves trusted no-user provisioning without inventing initial board authority", async () => {

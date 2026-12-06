@@ -3447,7 +3447,18 @@ export function issueThreadInteractionService(
               ),
             ),
           )).limit(1);
-        const closing = otherPending.length === 0 && issueContext.status === "in_review";
+        // A task whose configured review stage has not run cannot be closed by
+        // this card (for example an early review of unfinished work): the
+        // answer resumes the worker, whose finished work then enters that stage.
+        const configuredReviewPending = completionReviewStageEntry({
+          status: issueContext.status, assigneeAgentId: issueContext.assigneeAgentId, assigneeUserId: issueContext.assigneeUserId,
+          executionPolicy: issueContext.executionPolicy as Record<string, unknown> | null,
+          executionState: issueContext.executionState as Record<string, unknown> | null,
+        }, issueContext.assigneeAgentId ?? "").kind !== "none";
+        // The landing-debt gate guards a close; when the configured stage is
+        // still to run the answer only resumes the worker (status todo), so
+        // no proof or note is demanded for a close that will not happen.
+        const closing = otherPending.length === 0 && issueContext.status === "in_review" && !configuredReviewPending;
         // Read debt before the done write: that write's audit would otherwise
         // settle legacy rows through the read-side cutoff.
         const owedDebt = closing ? await tx.select({
@@ -3478,14 +3489,6 @@ export function issueThreadInteractionService(
         }
         // Each explicit reviewer must be able to answer independently. Completing
         // on the first answer would cancel the other pending decisions.
-        // A task whose configured review stage has not run cannot be closed by
-        // this card (for example an early review of unfinished work): the
-        // answer resumes the worker, whose finished work then enters that stage.
-        const configuredReviewPending = completionReviewStageEntry({
-          status: issueContext.status, assigneeAgentId: issueContext.assigneeAgentId, assigneeUserId: issueContext.assigneeUserId,
-          executionPolicy: issueContext.executionPolicy as Record<string, unknown> | null,
-          executionState: issueContext.executionState as Record<string, unknown> | null,
-        }, issueContext.assigneeAgentId ?? "").kind !== "none";
         const completedIssue = otherPending.length > 0 || issueContext.status !== "in_review" ? null : await issueService(db).update(
           args.issue.id,
           {

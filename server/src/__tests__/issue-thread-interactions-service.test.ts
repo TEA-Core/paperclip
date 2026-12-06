@@ -376,6 +376,43 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(row?.status).toBe("in_review");
   });
 
+  it("does not demand landing proof when the configured review stage has not run", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Native review debt, configured stage pending");
+    const stageId = randomUUID();
+    const participant = { id: randomUUID(), type: "user" as const, userId: "local-board" };
+    await db.update(issues).set({
+      status: "in_review",
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [{ id: stageId, order: 0, type: "review", label: "Review", participants: [participant] }] },
+      executionState: { status: "pending", currentStageId: stageId, currentStageType: "review", currentParticipant: participant },
+    }).where(eq(issues.id, issueId));
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "system",
+      actorId: "test",
+      action: "issue.delivery_requirement_reclassified",
+      entityType: "issue",
+      entityId: issueId,
+      details: { landingCheckOwed: true },
+    });
+    const created = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      continuationPolicy: "wake_assignee",
+      payload: {
+        version: 1,
+        prompt: "Approve completion?",
+        target: { type: "custom", key: "native_completion_review", revisionId: "decision-1" },
+      },
+    }, { userId: "local-board" });
+
+    // The answer resumes the worker (status todo); it is not a close, so the
+    // landing-debt gate must not demand proof or a note for it.
+    await interactionsSvc.acceptInteraction({ id: issueId, companyId, goalId: null, projectId: null }, created.id, {}, {
+      userId: "local-board",
+    });
+    const [row] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(row?.status).toBe("todo");
+  });
+
   describe("native completion review accept on a card with unpaid landing debt", () => {
     async function seedDebtReview() {
       const { companyId, issueId } = await seedConfirmationIssue("Native review debt actors");
