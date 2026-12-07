@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { companies, createDb, summarySlots } from "@paperclipai/db";
+import { companies, createDb, issues, summarySlots } from "@paperclipai/db";
 import { createSummarySlotRefreshSweepService } from "../services/summary-slot-refresh-sweep.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -75,6 +75,51 @@ describeEmbeddedPostgres("summary slot refresh sweep: per-class staleness (SUP-2
     expect(result.candidates).toBe(1);
     expect(mockGenerate).toHaveBeenCalledTimes(1);
     expect(mockGenerate.mock.calls[0]![0]).toMatchObject({ scopeKind: "workspaces_overview" });
+  });
+
+  it("clears a stale 'generating' slot pinned behind a blocked issue without throwing (SUP-26393)", async () => {
+    await db.delete(summarySlots);
+    await db.delete(issues);
+    mockGenerate.mockClear();
+    const issueId = randomUUID();
+    const staleAt = new Date(now.getTime() - 2 * HOUR_MS);
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Wedged generation",
+      status: "blocked",
+      createdAt: staleAt,
+      updatedAt: staleAt,
+    });
+    await db.insert(summarySlots).values({
+      companyId,
+      scopeKind: "workspaces_overview",
+      scopeId: null,
+      slotKey: "header",
+      status: "generating",
+      generatingIssueId: issueId,
+      createdAt: staleAt,
+      updatedAt: staleAt,
+    });
+    mockGenerate.mockResolvedValue({
+      slot: { status: "generating" },
+      generatingIssue: { id: "issue-fresh", status: "todo", assigneeAgentId: null },
+      alreadyGenerating: false,
+    });
+    const service = createSummarySlotRefreshSweepService(db, { now: () => now, sweepIntervalMs: 0 });
+
+    const result = await service.sweep();
+
+    expect(result.candidates).toBe(1);
+    expect(result.claimed).toBe(1);
+    expect(result.failed).toBe(0);
+    // The compare-and-set clear ran against real Postgres: the stale link is
+    // gone and the slot is idle again (the mocked generate writes nothing).
+    const slot = await db
+      .select({ status: summarySlots.status, generatingIssueId: summarySlots.generatingIssueId })
+      .from(summarySlots)
+      .then((rows) => rows[0]);
+    expect(slot).toEqual({ status: "idle", generatingIssueId: null });
   });
 
   it("still refreshes a project slot older than 24h and skips an overview slot under 12h", async () => {

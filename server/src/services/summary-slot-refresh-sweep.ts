@@ -524,7 +524,7 @@ export function createSummarySlotRefreshSweepService(
               SELECT 1
               FROM issues
               WHERE id = ${candidate.generatingIssueId}
-                AND updated_at > ${observedUpdatedAt}
+                AND updated_at > ${observedUpdatedAt.toISOString()}::timestamptz
             )`
           : undefined;
 
