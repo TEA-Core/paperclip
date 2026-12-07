@@ -360,7 +360,15 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
 
     const all = await list(companyId, SCOTT, "all");
     expect(all.viewCounts.mine).toBe(2);
-    expect(all.deskBadgeCount).toBe(2);
+    // Fork SUP-24337 badge rule (upstream PAP-749 counts the whole "For you"
+    // view): surfaced today, decide-by due today, or a pending interaction,
+    // whatever the card's audience.
+    const badgeStartOfToday = new Date(); badgeStartOfToday.setUTCHours(0, 0, 0, 0);
+    expect(all.deskBadgeCount).toBe(all.items.filter(
+      (item) => new Date(item.createdAt).getTime() >= badgeStartOfToday.getTime()
+        || item.decideBy === "today"
+        || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending"),
+    ).length);
     expect(all.viewCounts.unassigned).toBe(1);
     expect(all.viewCounts.company).toBeGreaterThanOrEqual(1);
     // Everyone (PAP-768) counts every person's current cards; it is never the badge.
@@ -371,7 +379,10 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
     for (const view of ["mine", "unassigned", "company"] as const) {
       expect((await list(companyId, SCOTT, view)).viewCounts).toEqual(all.viewCounts);
     }
-    expect((await list(companyId, DOTTA, "all")).deskBadgeCount).toBe(1);
+    // Fork badge rule (above): the badge is one shared count over the whole
+    // desk, so it is the same number for Dotta as for Scott.
+    const dottaAll = await list(companyId, DOTTA, "all");
+    expect(dottaAll.deskBadgeCount).toBe(all.deskBadgeCount);
 
     // A personally hidden card leaves the badge; the other person's count is unchanged.
     const scottItem = (await list(companyId, SCOTT, "mine")).items.find((item) => item.subject.id === scottCard)!;
@@ -379,7 +390,12 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
       companyId, userId: SCOTT, itemKey: scottItem.dismissalKey, kind: "dismiss", fingerprint: scottItem.changeFingerprint,
     });
     const afterDismiss = await attentionService(db).list(companyId, { userId: SCOTT, includeDismissed: true });
-    expect(afterDismiss.deskBadgeCount).toBe(1);
+    const liveAfterDismiss = await list(companyId, SCOTT, "all");
+    expect(afterDismiss.deskBadgeCount).toBe(liveAfterDismiss.items.filter(
+      (item) => new Date(item.createdAt).getTime() >= badgeStartOfToday.getTime()
+        || item.decideBy === "today"
+        || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending"),
+    ).length);
     expect(afterDismiss.viewCounts.mine).toBe(1);
   });
 
@@ -417,9 +433,15 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
     expect(archived.totalCount).toBe(3);
     expect(archived.receipts).toBeUndefined();
 
-    // The tab count is the Archived list; the badge is still only current For you cards.
+    // The tab count is the Archived list; the badge is still the shared desk count.
     expect(archived.viewCounts).toMatchObject({ mine: 3, unassigned: 0, archived: 3 });
-    expect(archived.deskBadgeCount).toBe(3);
+    const badgeStartOfToday2 = new Date(); badgeStartOfToday2.setUTCHours(0, 0, 0, 0);
+    const liveForArchivedBadge = await list(companyId, SCOTT, "all");
+    expect(archived.deskBadgeCount).toBe(liveForArchivedBadge.items.filter(
+      (item) => new Date(item.createdAt).getTime() >= badgeStartOfToday2.getTime()
+        || item.decideBy === "today"
+        || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending"),
+    ).length);
     for (const view of ["mine", "unassigned", "company", "all"] as const) {
       expect((await list(companyId, SCOTT, view)).viewCounts).toEqual(archived.viewCounts);
     }
