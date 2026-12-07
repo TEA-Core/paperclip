@@ -7260,7 +7260,7 @@ export function createToolGatewayService(
         })
         .returning();
     });
-    if (input.managementContext) await logActivity(db, { companyId: input.companyId, ...input.managementContext.audit,
+    if (input.managementContext) await logActivity(db, { companyId: input.companyId, boardApiKeyId: input.managementContext.audit?.boardApiKeyId ?? null, ...input.managementContext.audit,
       action: "tool_gateway.token_created", entityType: "tool_mcp_gateway", entityId: input.gatewayId,
       details: { tokenId: row.id, subjectType: row.subjectType, allowedActions: row.allowedActions, ...(pendingReveal ? { pendingReveal } : {}) } });
   return { row, token };

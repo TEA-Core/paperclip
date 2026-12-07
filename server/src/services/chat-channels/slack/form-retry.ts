@@ -81,7 +81,7 @@ export async function retrySlackFormAcknowledgement(db: Db, input: { companyId: 
     if (updated.length !== 1) throw conflict("Provider work changed before retry was committed");
     return { actionId: row.id, state: "scheduled" as const };
   });
-  if (result.state === "scheduled") await logActivity(db, { ...input.management.audit, companyId: input.companyId, action: "chat_provider_work.retry_requested",
+  if (result.state === "scheduled") await logActivity(db, { boardApiKeyId: input.management.audit.boardApiKeyId ?? null, ...input.management.audit, companyId: input.companyId, action: "chat_provider_work.retry_requested",
     entityType: "tool_connection", entityId: input.management.resource.connectionId ?? input.endpointId, details: { endpointId: input.endpointId, actionId: input.actionId } });
   return result;
 }

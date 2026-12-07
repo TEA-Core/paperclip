@@ -157,7 +157,7 @@ async function confirmRetainedCopybackOwnerStop(tx: Db, input: {
     updatedAt: now,
   }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, action.id)));
   const publication = await persistActivity(tx, { companyId: input.companyId,
-    actorType: "user", actorId: input.actorId, action: "issue.workspace_owner_stop_confirmed",
+    actorType: "user", actorId: input.actorId, boardApiKeyId: null, action: "issue.workspace_owner_stop_confirmed",
     entityType: "issue", entityId: input.issueId, runId: run.id,
     details: { recoveryActionId: action.id, ...proof },
   });

@@ -16553,7 +16553,7 @@ export function issueRoutes(
       if (error instanceof UnidentifiedRunnerStopRefusedError) throw conflict(error.message, { code: error.code });
       throw error;
     }
-    await logActivity(db, { companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+    await logActivity(db, { companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, boardApiKeyId: actor.boardApiKeyId,
       action: "issue.run_stop_confirmed", entityType: "issue", entityId: issue.id, runId: receipt.runId,
       details: { runId: receipt.runId, alreadyStopped: receipt.alreadyStopped, stopEvidence: req.body.stopEvidence } });
     const { promoteDeferredWorkIntents } = await import("../services/work-intent-outbox.js");

@@ -1937,7 +1937,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           runId: opts.explicitRetry.runId, details: { attempt: attempts + 1, reason: opts.explicitRetry.reason ?? "retry_failed_run" },
         });
         else if (opts?.environmentRetry) await logActivity(db, {
-          companyId: row.companyId, actorType: "user", actorId: opts.environmentRetry.actorId,
+          companyId: row.companyId, actorType: "user", actorId: opts.environmentRetry.actorId, boardApiKeyId: null,
           action: "environment_lease.cleanup_retried", entityType: "environment_lease", entityId: row.id,
           runId: row.heartbeatRunId ?? undefined, details: { attempt: attempts + 1, reason: "environment_deleted" },
         });

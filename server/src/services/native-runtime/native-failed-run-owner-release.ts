@@ -323,7 +323,7 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
       await notifyNativeStatusReassessment(tx, scope);
       // Durable activity only: this call may be a savepoint of board resolution,
       // so publishing a live event here would precede the outer commit.
-      await persistActivity(tx, { companyId: run.companyId, actorType: "user", actorId: release.actorId,
+      await persistActivity(tx, { companyId: run.companyId, actorType: "user", actorId: release.actorId, boardApiKeyId: null,
         action: "native.controller_containment_recorded", entityType: "heartbeat_run", entityId: run.id,
         agentId: run.agentId, runId: run.id, details: { recoveryActionId: release.actionId,
           authorityDigest: release.authorityDigest, replay: "not_authorized" } });

@@ -355,7 +355,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
         source: "on_demand", triggerDetail: "manual", reason: "task_retry", idempotencyKey: key,
         requestedByActorType: "user", requestedByActorId: input.actorId, ...settled,
         payload: { issueId: issue.id, taskRetry: finalizeIntent } });
-      await persistActivity(db, { companyId: issue.companyId, ...automaticRetryActor(input),
+      await persistActivity(db, { companyId: issue.companyId, ...automaticRetryActor(input), boardApiKeyId: input.boardApiKeyId ?? null,
         action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,
         details: { requestId: canonicalId ?? finalizeId, sourceRunId: latest.id, attachedToExistingWork: Boolean(canonicalId),
           strategy: "finalize_result",

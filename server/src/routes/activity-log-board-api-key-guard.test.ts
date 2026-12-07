@@ -230,7 +230,13 @@ function topLevelProps(code: string, text: string, openIdx: number): ParsedObjec
       if (sm) spreadVars.push(sm[1]);
       continue;
     }
-    if (colon < 0) continue;
+    if (colon < 0) {
+      // Shorthand property (`boardApiKeyId,`): it passes the value at runtime
+      // exactly like the explicit form, so it satisfies the requirement.
+      const shorthand = segCode.match(/^[\"']?([A-Za-z_$][\w$]*)[\"']?$/);
+      if (shorthand) props.push({ key: shorthand[1], value: shorthand[1] });
+      continue;
+    }
     const keyTok = code.slice(s, colon).trim();
     const keyMatch = keyTok.match(/^["']?([A-Za-z_$][\w$]*)["']?$/);
     if (!keyMatch) continue;
