@@ -107,7 +107,10 @@ describe("automatic retained workspace recovery", () => {
 
   it.each(["retained_history", "ordinary_followup", "retired_followup"])("restores the newest recovered tick bytes after a later workspace selection: %s", async kind => {
     vi.stubEnv("DATABASE_URL", connectionString);
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
+    // No master-key stub: the fork refuses to start when an env key disagrees
+    // with an existing master key file, and earlier tests in this file have
+    // already auto-generated that file. The ambient suite key stays consistent
+    // for this test's snapshot save and load.
     try {
       const f = await failedRemotePreparation();
       const tickLog = Array.from({ length: 12 }, (_, i) => `2026-11-06T07:${String(21 + i).padStart(2, "0")}:00Z\n`).join("");
