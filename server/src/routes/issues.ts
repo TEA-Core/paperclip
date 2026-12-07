@@ -22576,7 +22576,12 @@ export function issueRoutes(
       executionRunId: current.executionRunId ?? null,
       checkoutRunId: current.checkoutRunId ?? null,
     };
-    const actorRunId = req.actor.runId?.trim() || null;
+    // A header-less agent key carries no run id; resolve the same
+    // self-declared checkout fallback the run-cap path uses (SUP-12232),
+    // otherwise this guard refuses exactly the lock holder it exists for.
+    const actorRunId = req.actor.runId?.trim()
+      || await resolveSelfDeclaredRunIdForIssue(req.actor.agentId, lock.checkoutRunId)
+      || null;
     const lockRunIds = [...new Set([lock.executionRunId, lock.checkoutRunId])]
       .filter((runId): runId is string => Boolean(runId) && runId !== actorRunId);
     for (const runId of lockRunIds) {
@@ -25063,6 +25068,17 @@ export function issueRoutes(
       // transaction here would also move the final-delivery prefetch race
       // (the binding compare must stay inside the write transaction).
       await assertLockedReviewPolicyAllowsMutation(db as unknown as Parameters<typeof svc.update>[2]);
+      // A status change that would detach another agent's live run is
+      // refused before the done-transition guard evaluates tier evidence;
+      // the write transaction re-checks under the row lock below.
+      if (req.actor.type === "agent") {
+        await assertAgentStatusChangeKeepsLiveRunBound(req, existing, {
+          requestedStatus: updateFields.status,
+          assigneeWillChange,
+          stopsGoalOnCompletion: false,
+          refreshLock: false,
+        });
+      }
       const override: DoneTransitionOverride | null =
         req.body.doneTransitionOverride && typeof req.body.doneTransitionOverride === "object"
           ? {

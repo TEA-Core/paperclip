@@ -490,6 +490,11 @@ function createRunContextDb(
     }
     if (keys.includes("contextSnapshot")) return runRows;
     if (keys.includes("agentCompanyId")) return runRows;
+    // The interaction policy reads every involved agent in one query; the
+    // scenario has both the owner and the peer/watchdog agent.
+    if (keys.length === 3 && keys.includes("id") && keys.includes("companyId") && keys.includes("permissions")) {
+      return [ownerAgentId, peerAgentId].map(id => ({ id, companyId, permissions: {} }));
+    }
     if (keys.length === 0) {
       const issue = await mockIssueService.getById(issueId);
       return issue ? [issue] : [];
@@ -2114,6 +2119,7 @@ describe("agent issue mutation checkout ownership", () => {
           changedFiles: 3,
         }),
       }),
+      ownerAgentId,
     );
   });
 
@@ -2136,6 +2142,7 @@ describe("agent issue mutation checkout ownership", () => {
         authorUserId: "board-user",
         authorAgentId: null,
       }),
+      null,
     );
   });
 
@@ -2158,6 +2165,7 @@ describe("agent issue mutation checkout ownership", () => {
         authorUserId: null,
         authorAgentId: ownerAgentId,
       }),
+      ownerAgentId,
     );
   });
 
@@ -2169,7 +2177,7 @@ describe("agent issue mutation checkout ownership", () => {
     if (method === "post") {
       await request(app).post(`/api/issues/${issueId}/work-products`)
         .send({ type: "pull_request", provider: "github", title: "PR 42", ...link }).expect(201);
-      expect(mockWorkProductService.createForIssue).toHaveBeenCalledWith(issueId, companyId, expect.objectContaining(runAuthor));
+      expect(mockWorkProductService.createForIssue).toHaveBeenCalledWith(issueId, companyId, expect.objectContaining(runAuthor), null);
     } else {
       await request(app).patch("/api/work-products/product-1").send(link).expect(200);
       expect(mockWorkProductService.update).toHaveBeenCalledWith("product-1", link, runAuthor);
@@ -2217,6 +2225,7 @@ describe("agent issue mutation checkout ownership", () => {
       expect.objectContaining({
         metadata: expect.objectContaining({ additions: 11, deletions: 3, changedFiles: 2 }),
       }),
+      ownerAgentId,
     );
   });
 
