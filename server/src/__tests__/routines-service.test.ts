@@ -313,6 +313,36 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(f.wakeups).toEqual([]);
   });
 
+  it("judges a cross-company revision author in their own company at creation (N02)", async () => {
+    const f = await seedFixture();
+    const otherCompanyId = randomUUID();
+    const foreignAuthorId = randomUUID();
+    await db.insert(companies).values({
+      id: otherCompanyId, name: "Foreign", issuePrefix: `F${otherCompanyId.slice(0, 6)}`,
+    });
+    await db.insert(agents).values({
+      id: foreignAuthorId, companyId: otherCompanyId, name: "Foreign author", status: "active", adapterType: "process",
+    });
+    // The foreign author writes the revision the dispatch will derive its
+    // interaction actor from.
+    await f.svc.update(f.routine.id, { description: "Foreign-authored instructions" }, {
+      agentId: foreignAuthorId, agentCompanyId: otherCompanyId,
+    });
+    // Revoke the author in their OWN company after the dispatch precheck:
+    // creation must still find and judge that row. If the propagated actor
+    // company were dropped, creation would look in the routine's company,
+    // miss the author entirely, and fail as "not found" instead of denied.
+    interactionHook.afterNextCall = async () => {
+      await db.update(agents)
+        .set({ permissions: { interactions: { canAssignTasksToAgents: false } } })
+        .where(eq(agents.id, foreignAuthorId));
+    };
+    const run = dispatchedRun(await f.svc.runRoutine(f.routine.id, { source: "api" }, {}));
+    expect(run.status).toBe("failed");
+    expect(run.failureReason).toContain("canAssignTasksToAgents");
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toEqual([]);
+  });
+
   it("lets only a person choose an unauthenticated public webhook trigger", async () => {
     const f = await seedFixture();
     const webhook = { kind: "webhook", enabled: true, replayWindowSec: 300 } as const;

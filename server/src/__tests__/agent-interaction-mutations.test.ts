@@ -342,18 +342,25 @@ describe("agent interaction mutation boundaries", () => {
       await barrier;
       return created;
     });
-    await asserted;
     let updateSettled = false;
-    const update = db
-      .update(agents)
-      .set({ permissions: { interactions: { canAssignTasksToAgents: false } } })
-      .where(eq(agents.id, f.sender))
-      .then(() => { updateSettled = true; });
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
-    expect(updateSettled).toBe(false);
-    releaseBarrier();
-    await creation;
-    await update;
+    try {
+      await asserted;
+      const update = db
+        .update(agents)
+        .set({ permissions: { interactions: { canAssignTasksToAgents: false } } })
+        .where(eq(agents.id, f.sender))
+        .then(() => { updateSettled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      expect(updateSettled).toBe(false);
+      releaseBarrier();
+      await creation;
+      await update;
+    } finally {
+      // Never leak the held transaction (or its row locks) on a failed
+      // assertion: releasing the barrier lets it commit and close.
+      releaseBarrier();
+      await creation.catch(() => undefined);
+    }
     expect(updateSettled).toBe(true);
     const rows = await db.select().from(issues).where(eq(issues.companyId, f.companyId));
     expect(rows.map((row) => row.title)).toContain("Locked assertion window");
