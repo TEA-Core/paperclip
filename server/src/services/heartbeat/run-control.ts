@@ -1554,7 +1554,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
       // Upstream (wake-queue lockIssueExecution): a concurrent queued,
       // running or scheduled successor still owns the next turn, so this
-      // release creates no terminal-recovery incident for the issue.
+      // release creates no terminal-recovery incident for the issue. The
+      // guard only skips that record; the rest of the release (lock
+      // re-assertion and wake promotion behind the holder) still runs.
+      let hasConcurrentSuccessor = false;
       if (!promotionOnly) {
         const [successor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, run.companyId),
@@ -1567,9 +1570,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               SELECT source.created_at, source.id FROM heartbeat_runs source
               WHERE source.company_id = ${run.companyId} AND source.id = ${run.id})` : undefined),
         )).limit(1);
-        if (successor) return { kind: "released" as const };
+        hasConcurrentSuccessor = Boolean(successor);
       }
-      if (!promotionOnly && await recordNativeTerminalRecoveryIfNeeded(txDb, run, issue, new Date())) {
+      if (!promotionOnly && !hasConcurrentSuccessor && await recordNativeTerminalRecoveryIfNeeded(txDb, run, issue, new Date())) {
         return { kind: "released" as const };
       }
 

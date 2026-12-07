@@ -1352,12 +1352,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
       for (const agentId of agentIds) {
-        // The sweep must not abort on one agent's claim failure: its runs stay
-        // queued for the next pass (upstream sweep contract). Direct callers of
-        // startNextQueuedRunForAgent still see the failure surface.
-        await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true }).catch((err) => {
-          logger.error({ err, agentId }, "queued run claim pass failed; leaving runs queued");
-        });
+        await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true });
       }
       return;
     }
@@ -1372,9 +1367,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .sort((left, right) => compareLiveRunCapPrecedence(left, right, Date.now()))
       .map((candidate) => candidate.agentId);
     for (const agentId of new Set([...exemptAgentIds, ...countedAgentIds])) {
-      await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true }).catch((err) => {
-        logger.error({ err, agentId }, "queued run claim pass failed; leaving runs queued");
-      });
+      await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true });
     }
   }
 
@@ -1861,7 +1854,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     deferredCancellations?: Array<() => Promise<void>>,
   ) {
     if (run.status !== "queued") return run;
-    const interactionDelivery = await recheckQueuedRunInteractions(db, run);
+    // A failed interaction *lookup* leaves this run queued for the next pass;
+    // it must not abort the whole sweep. Write failures later in the claim
+    // still surface to the caller.
+    const interactionDelivery = await recheckQueuedRunInteractions(db, run).catch((err) => {
+      logger.warn({ err, runId: run.id }, "queued run interaction recheck failed; leaving run queued");
+      return null;
+    });
+    if (!interactionDelivery) return null;
     if (interactionDelivery.run.status !== "queued") return null;
     run = { ...run, contextSnapshot: interactionDelivery.run.contextSnapshot,
       resultJson: interactionDelivery.run.resultJson, updatedAt: interactionDelivery.run.updatedAt };
