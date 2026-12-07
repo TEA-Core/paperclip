@@ -622,12 +622,23 @@ export async function admitExplicitNativeContinuation(input: {
   const executedSources = sources.filter(run => run.runtimeMode === "native" || run.errorCode !== "execution_reconciliation_required" || run.startedAt);
   if (!executedSources.length || (retry && !sources.some(run => run.id === input.failedRunId)) ||
       (taskRetry && !sources.some(run => run.id === taskRetry.sourceRunId))) return null;
-  const [active] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const actives = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, retryOfRunId: heartbeatRuns.retryOfRunId,
+    retryOfRunIdFromContext: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}->>'retryOfRunId', ${heartbeatRuns.contextSnapshot}->>'previousRunId')` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),
     or(eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
     inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
     ne(heartbeatRuns.id, input.successorRunId),
-  )).limit(1);
+  ));
+  // A scheduled successor is an automatic attempt this explicit continuation
+  // replaces (admission retires the source's own chain), not live work to
+  // wait for: it has not started, and the issue execution lock still
+  // serializes whichever run is claimed first.
+  let active: { id: string } | undefined;
+  for (const candidate of actives) {
+    if (candidate.status === "scheduled_retry") continue;
+    active = candidate;
+    break;
+  }
   if (active) return blocked("execution_active", "Waiting for the current run. Your message is saved.");
   const previous = taskRetry ? sources.find(run => run.id === taskRetry.sourceRunId)!
     : executedSources.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0]!;

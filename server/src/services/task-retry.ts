@@ -199,12 +199,16 @@ async function readBoardMessageRetrySource(db: Db, input: {
 export async function retireSupersededTaskRetry(db: Db, input: {
   companyId: string; issueId: string; requestId: string; sourceRunId: string;
 }) {
-  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
+  // An automatic scheduled successor in the same chain does not supersede a
+  // user's durable Retry intent: the click replaces that chain (admission
+  // retires the scheduled run), it is not retired by it.
+  if (latest?.status === "scheduled_retry") return false;
   const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
     inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
@@ -364,7 +368,23 @@ function admitTaskRetry(input: TaskRetryRequest) {
       return { requestId: canonicalId ?? finalizeId, accepted: true, stale: false, observedRunId: latest.id,
         chatActionId: undefined, ...(finalizing ? { finalizeRunId: latest.id } : {}) };
     }
-    const busy = ["queued", "running", "scheduled_retry"].includes(latest.status);
+    let busy = ["queued", "running", "scheduled_retry"].includes(latest.status);
+    // A user's deliberate Retry supersedes the automatic bounded chain it was
+    // measured against: a scheduled successor of that same chain is not busy
+    // work the click joins, it is the attempt the click replaces. Retire it
+    // here so the new intent is recorded as deferred work the recovery path
+    // can dispatch, not coalesced into a run nobody resumes.
+    if (busy && latest.status === "scheduled_retry" && observedIsAncestor) {
+      const [retired] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
+        error: "Superseded by a user's Retry", errorCode: "task_retry_superseded", updatedAt: new Date() })
+        .where(and(eq(heartbeatRuns.id, latest.id), eq(heartbeatRuns.status, "scheduled_retry"))).returning({ id: heartbeatRuns.id });
+      if (retired) {
+        if (latest.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "skipped",
+          error: "task_retry_superseded", finishedAt: new Date(), updatedAt: new Date() })
+          .where(eq(agentWakeupRequests.id, latest.wakeupRequestId));
+        busy = false;
+      }
+    }
     if (!busy) {
       await preserveTaskRemoteWorkspaceWriter(db, issue.companyId, issue.id);
       // Historical deadline failures can predate their preservation record.

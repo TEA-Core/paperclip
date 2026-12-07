@@ -1186,7 +1186,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // Upstream decides a first-strike block before it queues a conversation retry, so a
       // structurally refused run (fold 2c / D12) never gets a bounded retry; it falls through
       // to the first-strike block below instead of being suppressed.
-      !isNonRetryablePreflightFailedRun(run)
+      !isNonRetryablePreflightFailedRun(run) &&
+      classifyContinuationFailure(run).kind !== "non_retryable"
     ) {
       const holdsClaim = ["failed", "timed_out"].includes(run.status) &&
         (await db.select({ id: issues.id }).from(issues).where(and(
