@@ -2951,6 +2951,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // placed after the suppress / existing-path / monitor / blocker / pause-hold /
         // stranded-origin exits above, which is upstream's evaluation order.
         nonRetryablePreflightFailure ||
+        // Upstream's predicate is classifyContinuationFailure(run).kind ===
+        // "non_retryable" (wake-queue isImmediateRecoverySourceBlocked); the
+        // code-set disjunct above is the fork's narrower first-strike list, so
+        // a structurally refused setup failure (e.g. a genuine repository
+        // catalog denial recorded as setup_failed) must block here too rather
+        // than queue a generic assignment-recovery successor.
+        classifyContinuationFailure(run).kind === "non_retryable" ||
         // Fold 2c / Q2: upstream's chat-owner disjunct of the same predicate. Its
         // chat_failed_run_retry_not_authorized disjunct is already in the D12 code set.
         chatOwnedRecoverySource ||

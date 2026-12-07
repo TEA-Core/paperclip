@@ -79,6 +79,13 @@ if [[ -e "$source_config_path" ]]; then
     exit 1
   fi
   have_source_config=1
+  # An empty object carries no seed information at all; treat it like an
+  # absent source (self-contained provisioning below) instead of feeding it
+  # to `worktree init --from-config`, which rightly rejects it as invalid.
+  if [[ "$(tr -d '[:space:]' < "$source_config_path")" == "{}" ]]; then
+    echo "Registered Paperclip seed source config is empty; provisioning a self-contained isolated worktree config without a seed source." >&2
+    have_source_config=0
+  fi
   canonical_source_dir="$(cd "$(dirname "$source_config_path")" && pwd -P)"
   if [[ "$canonical_source_dir/config.json" != "$source_config_path" ]]; then
     echo "Registered Paperclip seed source config uses a symlink alias: $source_config_path" >&2
@@ -162,10 +169,16 @@ ensure_base_cli_healthy() {
 }
 
 run_isolated_worktree_init() {
+  # With no seed source there is nothing to clone from; init a fresh
+  # self-contained config instead of naming an absent source file.
+  local from_config_args=()
+  if [[ "$have_source_config" -eq 1 ]]; then
+    from_config_args=(--from-config "$source_config_path")
+  fi
   if ensure_base_cli_healthy; then
     (
       cd "$worktree_cwd" &&
-        node "$base_cli_runner_path" "$base_cli_entry_path" worktree init --force --no-seed --seed-mode minimal --name "$worktree_name" --instance "$worktree_instance_id" --from-config "$source_config_path"
+        node "$base_cli_runner_path" "$base_cli_entry_path" worktree init --force --no-seed --seed-mode minimal --name "$worktree_name" --instance "$worktree_instance_id" "${from_config_args[@]}"
     )
     return
   fi
@@ -173,7 +186,7 @@ run_isolated_worktree_init() {
   if command -v pnpm >/dev/null 2>&1 && pnpm paperclipai --help >/dev/null 2>&1; then
     (
       cd "$worktree_cwd" &&
-        pnpm paperclipai worktree init --force --no-seed --seed-mode minimal --name "$worktree_name" --instance "$worktree_instance_id" --from-config "$source_config_path"
+        pnpm paperclipai worktree init --force --no-seed --seed-mode minimal --name "$worktree_name" --instance "$worktree_instance_id" "${from_config_args[@]}"
     )
     return
   fi
@@ -181,7 +194,7 @@ run_isolated_worktree_init() {
   if command -v paperclipai >/dev/null 2>&1; then
     (
       cd "$worktree_cwd" &&
-        paperclipai worktree init --force --no-seed --seed-mode minimal --name "$worktree_name" --instance "$worktree_instance_id" --from-config "$source_config_path"
+        paperclipai worktree init --force --no-seed --seed-mode minimal --name "$worktree_name" --instance "$worktree_instance_id" "${from_config_args[@]}"
     )
     return
   fi

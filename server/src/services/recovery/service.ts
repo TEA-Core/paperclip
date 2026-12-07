@@ -8116,7 +8116,11 @@ export function recoveryService(
       // start or continuation; it is not a reason to escalate. Leave the task
       // as it is: settling accounting wakes this recovery again, which then
       // admits it. A reached hard stop still goes to the board.
-      if (budgetBlock && !(await isBoardOwnedBudgetBlock(db, issue.companyId, budgetBlock))) {
+      // A pending review participant who is budget-paused cannot be waited
+      // out: the board must restore or replace the participant, so that case
+      // falls through to the participant escalation below instead of skipping.
+      if (budgetBlock && !(await isBoardOwnedBudgetBlock(db, issue.companyId, budgetBlock))
+        && !(issue.status === "in_review" && participantAgentId && pendingExecutionState)) {
         result.skipped += 1;
         return;
       }
