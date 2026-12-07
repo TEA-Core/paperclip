@@ -25058,9 +25058,11 @@ export function issueRoutes(
       // Reauthorize a terminal verdict (or a policy rewrite) against the
       // review policy held under the update lock BEFORE the done-transition
       // guard evaluates: an actor the locked policy excludes gets the 403
-      // here, not the guard's 409. The write transaction re-checks under
-      // its own lock via the call below.
-      await db.transaction((tx) => assertLockedReviewPolicyAllowsMutation(tx));
+      // here, not the guard's 409. Unlocked on purpose: the write
+      // transaction re-checks under its own lock via the call below, and a
+      // transaction here would also move the final-delivery prefetch race
+      // (the binding compare must stay inside the write transaction).
+      await assertLockedReviewPolicyAllowsMutation(db as unknown as Parameters<typeof svc.update>[2]);
       const override: DoneTransitionOverride | null =
         req.body.doneTransitionOverride && typeof req.body.doneTransitionOverride === "object"
           ? {
