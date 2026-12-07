@@ -56,13 +56,12 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     )).orderBy(asc(environmentLeases.id)).for("update");
     const historicalWorkspaceSource = { schema: "paperclip.historical-workspace-source.v1", runId: run.id,
       leaseIds: retained.map(lease => lease.id) };
-    // The retained leases carry the restore descriptor in their metadata even
-    // when the run row itself never received the resultJson stamp; the action
-    // evidence must name it or the hold does not gate dispatch (writer check).
-    const leaseRestoreRecovery = retained.map(lease => lease.metadata?.workspaceRestoreRecovery as Record<string, unknown> | undefined)
-      .find(recovery => recovery?.schema === "paperclip.workspace-restore-recovery.v1" && recovery?.runId === run.id);
+    // The retained leases are the restore sources even when neither the run
+    // row nor the lease metadata received the restore descriptor stamp; the
+    // action evidence must name them or the hold does not gate dispatch
+    // (writer check in inspectWorkspaceRecoverySource).
     const workspaceRestoreRecovery = current.resultJson?.workspaceRestoreRecovery
-      ?? (leaseRestoreRecovery ? { schema: leaseRestoreRecovery.schema, leaseIds: retained.map(lease => lease.id) } : undefined);
+      ?? (retained.length ? { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: retained.map(lease => lease.id) } : undefined);
     const action = existing ?? (await tx.insert(issueRecoveryActions).values({
       companyId: run.companyId, sourceIssueId: issue.id, kind: "active_run_watchdog", ownerType: "system",
       returnOwnerAgentId: run.agentId,
