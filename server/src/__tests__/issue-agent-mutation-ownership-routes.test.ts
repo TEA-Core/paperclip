@@ -5048,12 +5048,12 @@ describe("agent issue mutation checkout ownership", () => {
     it.each(["board", "agent_key", "other_run", "native", "other_issue", "other_agent", "other_company"])(
       "still requires a stop after a %s reassignment commits", async scenario => {
         let actor: Record<string, unknown> = { ...ownerActor(), source: "agent_jwt" };
-        if (scenario === "board" || scenario === "native_board") actor = boardActor();
+        if (scenario === "board") actor = boardActor();
         if (scenario === "agent_key") actor = ownerActor();
         const run = {
           ...runningRun,
           ...(scenario === "other_run" ? { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } : {}),
-          ...(scenario === "native_board" ? { runtimeMode: "native" } : {}),
+          ...(scenario === "native" ? { runtimeMode: "native" } : {}),
           ...(scenario === "other_issue" ? { contextSnapshot: { issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } } : {}),
           ...(scenario === "other_agent" ? { agentId: peerAgentId } : {}),
           ...(scenario === "other_company" ? { companyId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } : {}),
@@ -5068,7 +5068,10 @@ describe("agent issue mutation checkout ownership", () => {
         // other_agent: the linked run is not the outgoing assignee's. other_issue:
         // this fixture's db reports the run as the card's author, and the SUP-20121
         // adopted-author exemption spares an author bound to another issue.
-        if (scenario === "other_agent" || scenario === "other_issue") {
+        // native: upstream's recorded self-handoff fence supersedes the deferred
+        // stop for a native run handing its own task to a person (the fence is
+        // asserted by the persists-handoff tests above).
+        if (scenario === "other_agent" || scenario === "other_issue" || scenario === "native") {
           expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
           return;
         }
@@ -5344,8 +5347,9 @@ describe("agent issue mutation checkout ownership", () => {
     });
 
     it("does not intercept a native run handing its task to a human", async () => {
-      // The fork stops the outgoing run after the handoff commits (#1148,
-      // SUP-23801); confirm that stop so no cancel_failed row is recorded.
+      // Upstream's recorded self-handoff fence supersedes the fork's deferred
+      // stop for a native run handing its own task to a person: the fence is
+      // recorded and the run finishes its turn (no cancel).
       mockHeartbeatService.cancelRun.mockResolvedValue({ ...nativeRun, status: "cancelled" });
       const handoff = { assigneeAgentId: null, assigneeUserId: "board-user", status: "in_review" };
 
@@ -5356,8 +5360,6 @@ describe("agent issue mutation checkout ownership", () => {
       expect(res.body).toMatchObject(handoff);
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
       expect(mockIssueService.update).toHaveBeenCalledTimes(1);
-      expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0])
-        .toBeGreaterThan(mockIssueService.update.mock.invocationCallOrder[0]!);
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject(handoff);
     });
 
