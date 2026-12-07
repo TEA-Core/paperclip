@@ -60,6 +60,16 @@ describe("durable task Retry admission", () => {
     });
   });
 
+  it("reports the latest run as stale when the caller observed no run (N07)", async () => {
+    // A latest run exists; a null observed id is not its ancestor, so the
+    // answer names that run instead of dereferencing or accepting.
+    const input = await seed();
+    const result = await requestTaskRetry({ ...input, observedRunId: null, idempotencyKey: randomUUID() });
+    expect(result).toEqual({
+      requestId: null, accepted: false, stale: true, observedRunId: input.observedRunId, chatActionId: undefined,
+    });
+  });
+
   it.each(["valid", "wrong_run", "wrong_actor", "wrong_source", "wrong_generation", "unadmitted", "missing_authorization"])(
     "dispatches a preparation Retry with no recovery-action row only from its exact admitted receipt: %s", async state => {
       const input = await seed();

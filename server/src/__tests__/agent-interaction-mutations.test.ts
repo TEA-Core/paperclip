@@ -277,6 +277,88 @@ describe("agent interaction mutation boundaries", () => {
     expect((await db.select().from(companies).where(eq(companies.id, f.companyId)))[0].issueCounter).toBe(before.issueCounter);
   });
 
+  it("does not satisfy the interaction check with an actor from another company (N02)", async () => {
+    const f = await seed();
+    const otherCompanyId = randomUUID();
+    const foreignAgentId = randomUUID();
+    await db.insert(companies).values({ id: otherCompanyId, name: "Other", issuePrefix: `O${otherCompanyId.slice(0, 6)}` });
+    await db.insert(agents).values({
+      id: foreignAgentId, companyId: otherCompanyId, name: "Foreign", adapterType: "process", status: "idle", permissions: {},
+    });
+    // The actor id exists, but only in the other company; company scoping in
+    // the interaction check must not let it satisfy this company's create.
+    await expect(issueService(db).create(f.companyId, {
+      title: "Foreign actor",
+      assigneeAgentId: f.recipient,
+      createdByAgentId: null,
+      interactionActorAgentId: foreignAgentId,
+      status: "todo",
+    })).rejects.toMatchObject({ status: 404 });
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(1);
+  });
+
+  it("keeps createdByAgentId as the default interaction actor unless an explicit override suppresses it (N04)", async () => {
+    const f = await seed();
+    await restrict(f.recipient, { canReceiveAssignmentsFromAgents: false });
+    // Omitted override: the audit creator is judged and refused.
+    await expect(issueService(db).create(f.companyId, {
+      title: "Default actor",
+      createdByAgentId: f.sender,
+      assigneeAgentId: f.recipient,
+      status: "todo",
+    })).rejects.toMatchObject(denied("canReceiveAssignmentsFromAgents"));
+    // Explicit null override: no interaction actor is judged, so the same
+    // create succeeds even though the audit creator would be refused.
+    const created = await issueService(db).create(f.companyId, {
+      title: "Suppressed actor",
+      createdByAgentId: f.sender,
+      interactionActorAgentId: null,
+      assigneeAgentId: f.recipient,
+      status: "todo",
+    });
+    expect(created.title).toBe("Suppressed actor");
+  });
+
+  it("holds the interaction assertion's row locks until the issue-create commit (N05)", async () => {
+    const f = await seed();
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => { releaseBarrier = resolve; });
+    let assertionDone!: () => void;
+    const asserted = new Promise<void>((resolve) => { assertionDone = resolve; });
+    // Run the create inside a caller-owned transaction and hold that
+    // transaction open after its interaction assertion has run: while it is
+    // held, a permission UPDATE on the actor from another connection must
+    // block on the assertion's row locks. With the assertion's lock removed
+    // the update slips through in the gap, and this test fails.
+    const creation = db.transaction(async (tx) => {
+      const created = await issueService(db).create(f.companyId, {
+        title: "Locked assertion window",
+        assigneeAgentId: f.recipient,
+        createdByAgentId: null,
+        interactionActorAgentId: f.sender,
+        status: "todo",
+      }, tx);
+      assertionDone();
+      await barrier;
+      return created;
+    });
+    await asserted;
+    let updateSettled = false;
+    const update = db
+      .update(agents)
+      .set({ permissions: { interactions: { canAssignTasksToAgents: false } } })
+      .where(eq(agents.id, f.sender))
+      .then(() => { updateSettled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(updateSettled).toBe(false);
+    releaseBarrier();
+    await creation;
+    await update;
+    expect(updateSettled).toBe(true);
+    const rows = await db.select().from(issues).where(eq(issues.companyId, f.companyId));
+    expect(rows.map((row) => row.title)).toContain("Locked assertion window");
+  });
+
   it("waits for company accounting before locking actors during task creation", async () => {
     const f = await seed();
     let creation: Promise<unknown> | undefined;
