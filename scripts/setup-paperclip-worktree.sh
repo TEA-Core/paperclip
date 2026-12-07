@@ -79,13 +79,6 @@ if [[ -e "$source_config_path" ]]; then
     exit 1
   fi
   have_source_config=1
-  # An empty object carries no seed information at all; treat it like an
-  # absent source (self-contained provisioning below) instead of feeding it
-  # to `worktree init --from-config`, which rightly rejects it as invalid.
-  if [[ "$(tr -d '[:space:]' < "$source_config_path")" == "{}" ]]; then
-    echo "Registered Paperclip seed source config is empty; provisioning a self-contained isolated worktree config without a seed source." >&2
-    have_source_config=0
-  fi
   canonical_source_dir="$(cd "$(dirname "$source_config_path")" && pwd -P)"
   if [[ "$canonical_source_dir/config.json" != "$source_config_path" ]]; then
     echo "Registered Paperclip seed source config uses a symlink alias: $source_config_path" >&2
