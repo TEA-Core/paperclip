@@ -1187,7 +1187,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // structurally refused run (fold 2c / D12) never gets a bounded retry; it falls through
       // to the first-strike block below instead of being suppressed.
       !isNonRetryablePreflightFailedRun(run) &&
-      classifyContinuationFailure(run).kind !== "non_retryable"
+      run.errorCode !== "repository_catalog_unavailable" &&
+      !(run.error?.startsWith("Repository access is no longer available") ?? false)
     ) {
       const holdsClaim = ["failed", "timed_out"].includes(run.status) &&
         (await db.select({ id: issues.id }).from(issues).where(and(
@@ -2952,13 +2953,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // placed after the suppress / existing-path / monitor / blocker / pause-hold /
         // stranded-origin exits above, which is upstream's evaluation order.
         nonRetryablePreflightFailure ||
-        // Upstream's predicate is classifyContinuationFailure(run).kind ===
-        // "non_retryable" (wake-queue isImmediateRecoverySourceBlocked); the
-        // code-set disjunct above is the fork's narrower first-strike list, so
-        // a structurally refused setup failure (e.g. a genuine repository
-        // catalog denial recorded as setup_failed) must block here too rather
-        // than queue a generic assignment-recovery successor.
-        classifyContinuationFailure(run).kind === "non_retryable" ||
+        // A genuine repository catalog denial is recorded as setup_failed but
+        // is structurally refused (upstream's wake-queue predicate blocks it
+        // first-strike): it must not queue a generic assignment-recovery
+        // successor. Generic pre-adapter setup failures keep the fork's
+        // SUP-15589 bound instead (one queued immediate recovery).
+        run.errorCode === "repository_catalog_unavailable" ||
+        (run.error?.startsWith("Repository access is no longer available") ?? false) ||
         // Fold 2c / Q2: upstream's chat-owner disjunct of the same predicate. Its
         // chat_failed_run_retry_not_authorized disjunct is already in the D12 code set.
         chatOwnedRecoverySource ||

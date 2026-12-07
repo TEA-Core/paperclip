@@ -374,7 +374,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
     // work the click joins, it is the attempt the click replaces. Retire it
     // here so the new intent is recorded as deferred work the recovery path
     // can dispatch, not coalesced into a run nobody resumes.
-    if (busy && latest.status === "scheduled_retry" && observedIsAncestor) {
+    if (busy && latest.status === "scheduled_retry" && observedIsAncestor && latest.id !== input.observedRunId) {
       const [retired] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
         error: "Superseded by a user's Retry", errorCode: "task_retry_superseded", updatedAt: new Date() })
         .where(and(eq(heartbeatRuns.id, latest.id), eq(heartbeatRuns.status, "scheduled_retry"))).returning({ id: heartbeatRuns.id });
