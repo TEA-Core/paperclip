@@ -205,8 +205,10 @@ describe("automatic retained workspace recovery", () => {
       await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions();
       const completed = await run(successors[0].id);
       if (mode === "invalid_published_root") {
+        // Fork: heartbeat failure messages carry the owning issue's
+        // attribution suffix (stack-admin gate attribution).
         expect(completed).toMatchObject({ status: "failed", runtimeMode: "legacy", errorCode: "setup_failed",
-          error: "remote_workspace_published_path_invalid" });
+          error: expect.stringContaining("remote_workspace_published_path_invalid (issue: ") });
         expect(inputs).toHaveLength(0); expect(startTurn).not.toHaveBeenCalled();
         expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, completed.id))).toHaveLength(0);
         expect(await readFile(path.join(f.remote, "saved.txt"), "utf8")).toBe("finished work\n");

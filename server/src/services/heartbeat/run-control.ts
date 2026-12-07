@@ -1550,6 +1550,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       ) {
         return { kind: "released" as const };
       }
+      // Upstream (wake-queue lockIssueExecution): a concurrent queued,
+      // running or scheduled successor still owns the next turn, so this
+      // release creates no terminal-recovery incident for the issue.
+      if (!promotionOnly) {
+        const [successor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, run.companyId),
+          options.resumeStrandedQueue ? undefined : eq(heartbeatRuns.agentId, run.agentId),
+          options.resumeStrandedQueue ? undefined : sql`${heartbeatRuns.id} <> ${run.id}`,
+          or(eq(heartbeatRuns.nativeIssueId, issue.id),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+          or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+            options.resumeStrandedQueue ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (
+              SELECT source.created_at, source.id FROM heartbeat_runs source
+              WHERE source.company_id = ${run.companyId} AND source.id = ${run.id})` : undefined),
+        )).limit(1);
+        if (successor) return { kind: "released" as const };
+      }
       if (!promotionOnly && await recordNativeTerminalRecoveryIfNeeded(txDb, run, issue, new Date())) {
         return { kind: "released" as const };
       }

@@ -230,11 +230,10 @@ describeEmbeddedPostgres("heartbeat native remote preparation failure retention"
       expect(readyAllocation).toHaveBeenCalledOnce();
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
       const [lostTask] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      // Fork: the recorded failure carries both the stage detail and the
+      // owning issue's attribution suffix.
       expect(run).toMatchObject({ status: "failed",
-        error: "native_remote_recovery_lease_mismatch" + issueAttributionSuffix(f.issueId, lostTask.identifier) });
-      // The run records which check failed: the provider no longer resumes the lease.
-      expect(run).toMatchObject({ status: "failed",
-        error: "native_remote_recovery_lease_mismatch: stage=environment_resume field=lease" });
+        error: "native_remote_recovery_lease_mismatch: stage=environment_resume field=lease" + issueAttributionSuffix(f.issueId, lostTask.identifier) });
       const retryKey = `task-retry:restart-interrupted-turn:${f.runId}`;
       await vi.waitFor(async () => {
         const retries = await db.select().from(agentWakeupRequests).where(and(

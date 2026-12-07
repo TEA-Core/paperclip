@@ -50,12 +50,19 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     const [active] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);
-    const retained = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    const retained = await tx.select({ id: environmentLeases.id, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
       eq(environmentLeases.issueId, issue.id), eq(environmentLeases.leasePolicy, "retain_on_failure"),
     )).orderBy(asc(environmentLeases.id)).for("update");
     const historicalWorkspaceSource = { schema: "paperclip.historical-workspace-source.v1", runId: run.id,
       leaseIds: retained.map(lease => lease.id) };
+    // The retained leases carry the restore descriptor in their metadata even
+    // when the run row itself never received the resultJson stamp; the action
+    // evidence must name it or the hold does not gate dispatch (writer check).
+    const leaseRestoreRecovery = retained.map(lease => lease.metadata?.workspaceRestoreRecovery as Record<string, unknown> | undefined)
+      .find(recovery => recovery?.schema === "paperclip.workspace-restore-recovery.v1" && recovery?.runId === run.id);
+    const workspaceRestoreRecovery = current.resultJson?.workspaceRestoreRecovery
+      ?? (leaseRestoreRecovery ? { schema: leaseRestoreRecovery.schema, leaseIds: retained.map(lease => lease.id) } : undefined);
     const action = existing ?? (await tx.insert(issueRecoveryActions).values({
       companyId: run.companyId, sourceIssueId: issue.id, kind: "active_run_watchdog", ownerType: "system",
       returnOwnerAgentId: run.agentId,
@@ -66,12 +73,12 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
       status: active || ["done", "cancelled"].includes(issue.status) ? "resolved" : "active",
       outcome: active ? "blocked" : null,
       nextAction: "Paperclip owns preservation of this historical source.",
-      evidence: { runId: run.id, workspaceRestoreRecovery: current.resultJson?.workspaceRestoreRecovery,
+      evidence: { runId: run.id, workspaceRestoreRecovery,
         workspaceRestoreFailure: current.resultJson?.workspaceRestoreFailure, historicalWorkspaceSource,
         automaticRecovery: { replay: "blocked" } },
     }).returning())[0];
-    if (existing && !existing.evidence.historicalWorkspaceSource) await tx.update(issueRecoveryActions).set({
-      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ historicalWorkspaceSource })}::jsonb`,
+    if (existing && (!existing.evidence.historicalWorkspaceSource || (workspaceRestoreRecovery && !existing.evidence.workspaceRestoreRecovery))) await tx.update(issueRecoveryActions).set({
+      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ historicalWorkspaceSource, ...(workspaceRestoreRecovery && !existing.evidence.workspaceRestoreRecovery ? { workspaceRestoreRecovery } : {}) })}::jsonb`,
     }).where(eq(issueRecoveryActions.id, action.id));
     await adoptSystemRecovery(tx as unknown as Db, { companyId: run.companyId, issueId: issue.id, runId: run.id, actionId: action.id });
     const adoption = { policyVersion: 1, actionId: action.id };

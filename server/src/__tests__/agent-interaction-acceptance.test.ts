@@ -87,7 +87,13 @@ it("configures each control with the CLI against the assembled app and enforces 
         : key.includes("Comment") ? await api(`/issues/${peer!.id}/comments`, { body: "Prohibited reply" })
         : key.includes("Edit") ? await api(`/issues/${peer!.id}`, { title: "Prohibited edit" }, "PATCH")
         : await api(`/agents/${recipient}`, { capabilities: "Prohibited configuration" }, "PATCH");
-      expect(response, key).toMatchObject({ status: 403, body: { details: { code: "agent_interaction_denied", permission: key } } });
+      // Fork: visible-issue writes are closed by default
+      // (ALLOW_DEFAULT_OPEN_VISIBLE_ISSUE_WRITE=false), so an edit of a peer
+      // task is refused at the grant boundary (issue_write_no_grant) before
+      // the interaction-permission check can name canEditOtherTasks.
+      expect(response, key).toMatchObject(key.includes("Edit")
+        ? { status: 403, body: { details: { code: "issue_write_no_grant" } } }
+        : { status: 403, body: { details: { code: "agent_interaction_denied", permission: key } } });
       expect(await snapshot(), key).toEqual(before);
       expect((await cli(policyAgent, { [key]: null })).overrides).toEqual({});
     }
