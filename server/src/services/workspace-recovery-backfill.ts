@@ -56,12 +56,10 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     )).orderBy(asc(environmentLeases.id)).for("update");
     const historicalWorkspaceSource = { schema: "paperclip.historical-workspace-source.v1", runId: run.id,
       leaseIds: retained.map(lease => lease.id) };
-    // The retained leases are the restore sources even when neither the run
-    // row nor the lease metadata received the restore descriptor stamp; the
-    // action evidence must name them or the hold does not gate dispatch
-    // (writer check in inspectWorkspaceRecoverySource).
-    const workspaceRestoreRecovery = current.resultJson?.workspaceRestoreRecovery
-      ?? (retained.length ? { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: retained.map(lease => lease.id) } : undefined);
+    // Evidence carries the restore descriptor only when the run row itself
+    // recorded it; synthesizing it from lease rows would make the watchdog
+    // hold branches (which require its absence) uninspectable.
+    const workspaceRestoreRecovery = current.resultJson?.workspaceRestoreRecovery;
     const action = existing ?? (await tx.insert(issueRecoveryActions).values({
       companyId: run.companyId, sourceIssueId: issue.id, kind: "active_run_watchdog", ownerType: "system",
       returnOwnerAgentId: run.agentId,
@@ -76,8 +74,8 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
         workspaceRestoreFailure: current.resultJson?.workspaceRestoreFailure, historicalWorkspaceSource,
         automaticRecovery: { replay: "blocked" } },
     }).returning())[0];
-    if (existing && (!existing.evidence.historicalWorkspaceSource || (workspaceRestoreRecovery && !existing.evidence.workspaceRestoreRecovery))) await tx.update(issueRecoveryActions).set({
-      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ historicalWorkspaceSource, ...(workspaceRestoreRecovery && !existing.evidence.workspaceRestoreRecovery ? { workspaceRestoreRecovery } : {}) })}::jsonb`,
+    if (existing && !existing.evidence.historicalWorkspaceSource) await tx.update(issueRecoveryActions).set({
+      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ historicalWorkspaceSource })}::jsonb`,
     }).where(eq(issueRecoveryActions.id, action.id));
     await adoptSystemRecovery(tx as unknown as Db, { companyId: run.companyId, issueId: issue.id, runId: run.id, actionId: action.id });
     const adoption = { policyVersion: 1, actionId: action.id };
