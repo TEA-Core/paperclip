@@ -18,6 +18,9 @@ const mockLogActivity = vi.hoisted(() => vi.fn());
 vi.mock("./activity-log.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("./activity-log.js")>(),
   logActivity: mockLogActivity,
+  // The fork settles budget-resume claims through the transactional
+  // best-effort audit call; route it to the same spy.
+  logActivityInTransactionBestEffort: mockLogActivity,
 }));
 
 const support = await getEmbeddedPostgresTestSupport();

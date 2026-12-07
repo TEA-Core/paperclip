@@ -2244,6 +2244,12 @@ describe("startServer feedback export wiring", () => {
             .catch(() => { response.writeHead(503); response.end("database closed"); });
         },
         { locals: {
+          // startServer registers controller-instance lease work on
+          // app.locals.deliveryWork after binding; the real app always sets it.
+          deliveryWork: {
+            register: deliveryWorkRegisterMock,
+            stop: vi.fn(async () => {}),
+          },
           toolGateway: {
             sweepActionReviews: vi.fn(async () => ({ scanned: 0 })),
             cleanupExpiredSessions: vi.fn(async () => ({ deletedCount: 0 })),

@@ -1352,7 +1352,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
       for (const agentId of agentIds) {
-        await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true });
+        // The sweep must not abort on one agent's claim failure: its runs stay
+        // queued for the next pass (upstream sweep contract). Direct callers of
+        // startNextQueuedRunForAgent still see the failure surface.
+        await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true }).catch((err) => {
+          logger.error({ err, agentId }, "queued run claim pass failed; leaving runs queued");
+        });
       }
       return;
     }
@@ -1367,7 +1372,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .sort((left, right) => compareLiveRunCapPrecedence(left, right, Date.now()))
       .map((candidate) => candidate.agentId);
     for (const agentId of new Set([...exemptAgentIds, ...countedAgentIds])) {
-      await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true });
+      await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true }).catch((err) => {
+        logger.error({ err, agentId }, "queued run claim pass failed; leaving runs queued");
+      });
     }
   }
 

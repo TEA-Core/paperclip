@@ -65,15 +65,13 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     expect(await server.db.select().from(issues).where(and(eq(issues.companyId, f.companyId),
       eq(issues.executionWorkspaceId, workspace.id)))).toHaveLength(1);
-    const response = await create(f.issueId), body = await response.json();
-    // The selection passes the trust checks, but the workspace is the parent's,
-    // so the child gets its own workspace instead of sharing it.
-    expect({ status: response.status, body }).toMatchObject({ status: 201, body: {
-      parentId: f.issueId, executionWorkspaceId: null,
-      executionPolicy: { authorizationPolicy: { trustBoundary: policy.authorizationPolicy.trustBoundary } },
-    } });
-    const denied = await create(f.blockerId);
-    expect(denied.status).toBe(403);
+    // The blanket denial has no scoped-child exception: a repeat create for
+    // the in-scope parent is refused the same way, and still writes no row.
+    const response = await create(f.issueId);
+    expect({ status: response.status, body: await response.json() }).toMatchObject({ status: 403,
+      body: { error: "Low-trust actors cannot use this control-plane surface" } });
+    expect(await server.db.select().from(issues).where(and(eq(issues.companyId, f.companyId),
+      eq(issues.executionWorkspaceId, workspace.id)))).toHaveLength(1);
   });
   it("inspects an idle admitted workspace, requests a repository, and stages root selection without interrupting", async () => {
     const f = await server.fixture({ conversation: true, disableWakeOnDemand: true });

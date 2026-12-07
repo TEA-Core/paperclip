@@ -402,7 +402,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const lifecycle = createLifecycleCommands(db, { ...effects, setAgentBudget });
     await expect(lifecycle.requestHire(companyId, { name: "Budget rollback", adapterType: "process", budgetMonthlyCents: 5000 }, { createdByUserId: "operator-user", initialBudgetPolicyUserId: "operator-user" }))
       .rejects.toThrow("Initial budget failed");
-    expect(setAgentBudget).toHaveBeenCalledWith(expect.anything(), expect.any(Array), companyId, expect.any(String), 5000, "operator-user");
+    // The fork's setAgentBudget also carries the optional active flag and the
+    // board API key attribution (both unset for this hire).
+    expect(setAgentBudget).toHaveBeenCalledWith(expect.anything(), expect.any(Array), companyId, expect.any(String), 5000, "operator-user", undefined, null);
     expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
     expect(await db.select().from(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId))).toHaveLength(0);
     expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.companyId, companyId))).toHaveLength(0);

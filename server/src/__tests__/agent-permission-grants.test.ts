@@ -133,7 +133,10 @@ describe("Board agent permission grants", () => {
 
   it("rolls back the grant if its audit record cannot be saved", async () => {
     const f = await seed();
-    const failure = vi.spyOn(activityLogging, "logActivity").mockRejectedValueOnce(new Error("Audit storage unavailable"));
+    // The fork writes the audit row inside the grant transaction
+    // (logActivityInTransaction with board-key attribution), so that is the
+    // call whose failure must roll the grant back.
+    const failure = vi.spyOn(activityLogging, "logActivityInTransaction").mockRejectedValueOnce(new Error("Audit storage unavailable"));
     try {
       expect((await request(owner(f)).patch(path(f)).send(grant)).status).toBe(500);
       expect(await grants(f)).toEqual([]);
