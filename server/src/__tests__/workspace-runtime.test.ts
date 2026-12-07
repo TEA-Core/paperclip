@@ -2071,7 +2071,11 @@ describe("realizeExecutionWorkspace", () => {
       expect(workspace.strategy).toBe("git_worktree");
       expect(workspace.created).toBe(true);
       expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(workspace.branchName);
-      for (const file of ["config.json", ".env", "seed-manifest.json", "seed-pending", "seed-complete"]) {
+      // Fork: without a local seed instance the provisioner writes a
+      // self-contained isolated config into the worktree (config.json/.env
+      // may exist); upstream #14810's config-less plain checkout is not
+      // taken. No seed state may be written and the ambient home stays empty.
+      for (const file of ["seed-manifest.json", "seed-pending", "seed-complete"]) {
         expect(existsSync(path.join(workspace.cwd, ".paperclip", file))).toBe(false);
       }
       expect(await fs.readdir(paperclipHome)).toEqual([]);
