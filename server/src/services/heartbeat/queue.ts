@@ -6679,20 +6679,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           const cancelStaleScheduledRetry = async (
             scheduledRun: typeof heartbeatRuns.$inferSelect,
+            supersededByUserRetry = false,
           ) => {
             const issueCancelled = issue.status === "cancelled";
             if (
               scheduledRun.status !== "scheduled_retry" ||
-              (scheduledRun.agentId === issue.assigneeAgentId &&
+              (!supersededByUserRetry &&
+                scheduledRun.agentId === issue.assigneeAgentId &&
                 !issueCancelled)
             ) {
               return false;
             }
 
             const now = new Date();
-            const reason = issueCancelled
-              ? "Cancelled because the issue was cancelled before the scheduled retry became due"
-              : "Cancelled because the issue was reassigned before the scheduled retry became due";
+            const reason = supersededByUserRetry
+              ? "Superseded by a user's Retry"
+              : issueCancelled
+                ? "Cancelled because the issue was cancelled before the scheduled retry became due"
+                : "Cancelled because the issue was reassigned before the scheduled retry became due";
             await notifyInstructionCollection(tx, { companyId: scheduledRun.companyId, runId: scheduledRun.id });
             await notifyExternalAgentSettlement(tx, { companyId: scheduledRun.companyId, runId: scheduledRun.id });
             await notifyCancelledWorkspacePreservation(tx, { companyId: scheduledRun.companyId, runId: scheduledRun.id });
@@ -6705,9 +6709,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 status: "cancelled",
                 finishedAt: now,
                 error: reason,
-                errorCode: issueCancelled
-                  ? "issue_cancelled"
-                  : "issue_reassigned",
+                errorCode: supersededByUserRetry
+                  ? "task_retry_superseded"
+                  : issueCancelled
+                    ? "issue_cancelled"
+                    : "issue_reassigned",
                 updatedAt: now,
               })
               .where(
@@ -6765,9 +6771,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eventType: "lifecycle",
               stream: "system",
               level: "warn",
-              message: issueCancelled
-                ? "Scheduled retry cancelled because issue was cancelled before it became due"
-                : "Scheduled retry cancelled because issue ownership changed before it became due",
+              message: supersededByUserRetry
+                ? "Scheduled retry superseded by a user's Retry"
+                : issueCancelled
+                  ? "Scheduled retry cancelled because issue was cancelled before it became due"
+                  : "Scheduled retry cancelled because issue ownership changed before it became due",
               payload: {
                 issueId: issue.id,
                 issueStatus: issue.status,
@@ -7249,6 +7257,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 },
               });
               return { kind: "skipped" as const };
+            }
+          }
+
+          if (activeExecutionRun) {
+            // A durable user Retry supersedes an automatic workspace-busy
+            // scheduled successor in the same chain. Retire that unstarted
+            // successor so admission creates the Retry's own continuation
+            // instead of folding the click into automatic work.
+            if (
+              opts.taskRetryRequestId &&
+              activeExecutionRun.status === "scheduled_retry" &&
+              readNonEmptyString(parseObject(activeExecutionRun.contextSnapshot).retryReason) === "workspace_busy" &&
+              (await cancelStaleScheduledRetry(activeExecutionRun, true))
+            ) {
+              activeExecutionRun = null;
             }
           }
 
