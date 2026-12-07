@@ -2688,7 +2688,10 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
 
   if (input.policy?.monitor) {
     if (invalidReason) {
-      if (invalidReason !== "done" && invalidReason !== "cancelled") {
+      // Upstream: only an explicit monitor update is refused for an invalid
+      // state; a stage/status transition that merely makes the monitor
+      // unschedulable clears it instead of rejecting the whole transition.
+      if (input.monitorExplicitlyUpdated) {
         throw unprocessable(MONITOR_INVALID_MESSAGE);
       }
       patch.executionPolicy = stripMonitorFromExecutionPolicy(input.policy);

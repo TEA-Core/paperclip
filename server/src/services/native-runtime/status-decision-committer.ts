@@ -2378,6 +2378,10 @@ export async function commitNativeStatusDecision(input: {
         input.issueId,
         {
           ...(reviewStage?.kind === "starts" ? reviewStage.patch : {}),
+          // Starting the configured stage is a workflow-controlled assignee
+          // write (the stage selects its active participant), not a
+          // request-level reassignment the assignee review gate refuses.
+          ...(reviewStage?.kind === "starts" ? { workflowControlledAssignment: true } : {}),
           status: input.decision.toStatus,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,

@@ -33,6 +33,7 @@ import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuati
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
+import { nativeRunHandedOffTask } from "./native-runtime/native-human-self-handoff.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -14047,8 +14048,18 @@ export function issueService(
                 return runIsIssueAuthor(tx as Db, receiptExisting.companyId, id, holder.runId);
               })()
             : false;
+          // A holder that recorded handing this task to the incoming person
+          // has relinquished it: its own write must not keep the lock.
+          const holderHandedOff = holder && patch.assigneeUserId
+            ? nativeRunHandedOffTask(
+                (await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+                  .where(eq(heartbeatRuns.id, holder.runId)))[0]?.resultJson,
+                { id, assigneeAgentId: null, assigneeUserId: patch.assigneeUserId },
+              )
+            : false;
           if (
             !adoptedAuthorHold &&
+            !holderHandedOff &&
             holder?.status === "running" &&
             (holder.runId === receiptExisting.executionRunId || holder.runId === receiptExisting.checkoutRunId)
           ) {
