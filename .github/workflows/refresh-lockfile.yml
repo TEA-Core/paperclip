@@ -173,71 +173,6 @@ jobs:
           PR_BODY=$(cat <<EOF
           ## Thinking Path
 
-          > - Paperclip is the open source app people use to manage AI agents for work.
-          > - The Refresh Lockfile workflow keeps dependency lockfiles aligned with patch changes.
-          > - This generated pull request carries the lockfile update for the target branch.
-
-          ## Linked Issues or Issue Description
-
-          This is an automated lockfile refresh. It changes only pnpm-lock.yaml and the matching eval report lock proof after dependencies changed on the target branch.
-
-          ## What Changed
-
-          - Refreshed pnpm-lock.yaml and the report lock proof.
-
-          ## Verification
-
-          - The workflow checks that no unexpected files changed.
-
-          ## Risks
-
-          Low risk. This pull request contains only generated lockfile metadata.
-
-          ## Model Used
-
-          None — workflow-generated.
-
-          Paperclip-Approved-Waiver: automated lockfile refresh, no Paperclip card (SUP-13629)
-          EOF
-          )
-
-          # The exact command a human runs to open the PR by hand. Emitted in the
-          # ::error:: remediation below so the pushed branch is never left unpointed.
-          PR_CMD="gh pr create --head \"${BRANCH}\" --base \"${BASE_REF}\" --title \"chore(lockfile): refresh pnpm-lock.yaml for ${BASE_REF}\" --body \"${PR_BODY}\""
-
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error title=Lockfile push not performed::No bot token (TEA_CORE_APP_PRIVATE_KEY) is available, so the branch update was NOT pushed: a push we could not bind to the app installation token would create runs held at action_required. Generate the token, push, and open the PR manually: ${PR_CMD}" >&2
-            echo "pr_url=" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-          PUSH_CREDENTIAL_HELPER="$(mktemp)"
-          trap 'rm -f "$PUSH_CREDENTIAL_HELPER"' EXIT
-          printf '#!/bin/sh\nprintf "username=x-access-token\\npassword=%%s\\n" "$GH_TOKEN"\n' > "$PUSH_CREDENTIAL_HELPER"
-          chmod 700 "$PUSH_CREDENTIAL_HELPER"
-          git checkout -B "$BRANCH"
-          git add $LOCKFILES tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch
-          git commit -m "chore(lockfile): refresh pnpm lockfiles"
-          # The SDK public source proof pins the committed lock blob and the
-          # report-lock output hash. This PR merges without CI, so resync those
-          # pins from the commit above and check them before pushing (#20615).
-          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --write
-          git add tests/runner-e2e/source-sdk-public-inputs.json
-          git commit --amend --no-edit
-          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check
-          git -c credential.helper="!$PUSH_CREDENTIAL_HELPER" push --force origin "$BRANCH"
-
-          # Only reuse an open PR from this repository owner, not a fork with the same branch name.
-          pr_url="$(
-            gh pr list --state open --head "$BRANCH" --json url,headRepositoryOwner \
-              --jq ".[] | select(.headRepositoryOwner.login == \"$REPO_OWNER\") | .url" |
-            head -n 1
-          )"
-          if [ -z "$pr_url" ]; then
-            pr_body_file="$RUNNER_TEMP/lockfile-pr-body.md"
-            cat > "$pr_body_file" <<'PR_BODY'
-          ## Thinking Path
-
           > - Paperclip uses a dependency lock for reproducible builds.
           > - Dependency changes on master need matching lock entries.
           > - Paid eval reports also pin a reviewed offline correction.
@@ -284,11 +219,49 @@ jobs:
           - [x] Thinking path and problem description included
           - [x] Generated lock and matching report proof included
           - [x] Release-age gate decides between bot merge and maintainer review
-          PR_BODY
+
+          Paperclip-Approved-Waiver: automated lockfile refresh, no Paperclip card (SUP-13629)
+          EOF
+          )
+
+          # The exact command a human runs to open the PR by hand. Emitted in the
+          # ::error:: remediation below so the pushed branch is never left unpointed.
+          PR_CMD="gh pr create --head \"${BRANCH}\" --base \"${BASE_REF}\" --title \"chore(lockfile): refresh pnpm-lock.yaml for ${BASE_REF}\" --body \"${PR_BODY}\""
+
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error title=Lockfile push not performed::No bot token (TEA_CORE_APP_PRIVATE_KEY) is available, so the branch update was NOT pushed: a push we could not bind to the app installation token would create runs held at action_required. Generate the token, push, and open the PR manually: ${PR_CMD}" >&2
+            echo "pr_url=" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          PUSH_CREDENTIAL_HELPER="$(mktemp)"
+          trap 'rm -f "$PUSH_CREDENTIAL_HELPER"' EXIT
+          printf '#!/bin/sh\nprintf "username=x-access-token\\npassword=%%s\\n" "$GH_TOKEN"\n' > "$PUSH_CREDENTIAL_HELPER"
+          chmod 700 "$PUSH_CREDENTIAL_HELPER"
+          git checkout -B "$BRANCH"
+          git add $LOCKFILES tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch
+          git commit -m "chore(lockfile): refresh pnpm lockfiles"
+          # The SDK public source proof pins the committed lock blob and the
+          # report-lock output hash. This PR merges without CI, so resync those
+          # pins from the commit above and check them before pushing (#20615).
+          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --write
+          git add tests/runner-e2e/source-sdk-public-inputs.json
+          git commit --amend --no-edit
+          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check
+          git -c credential.helper="!$PUSH_CREDENTIAL_HELPER" push --force origin "$BRANCH"
+
+          # Only reuse an open PR from this repository owner, not a fork with the same branch name.
+          pr_url="$(
+            gh pr list --state open --head "$BRANCH" --json url,headRepositoryOwner \
+              --jq ".[] | select(.headRepositoryOwner.login == \"$REPO_OWNER\") | .url" |
+            head -n 1
+          )"
+          if [ -z "$pr_url" ]; then
             if ! gh pr create \
               --head "$BRANCH" \
-              --title "chore(lockfile): refresh pnpm lockfiles" \
-              --body-file "$pr_body_file" > "$RUNNER_TEMP/pr-create.out"; then
+              --base "$BASE_REF" \
+              --title "chore(lockfile): refresh pnpm-lock.yaml for ${BASE_REF}" \
+              --body "$PR_BODY" > "$RUNNER_TEMP/pr-create.out"; then
               echo "::error title=Lockfile PR not created::Failed to open a PR for pushed branch '${BRANCH}'. Open it manually with: ${PR_CMD}"
               echo "pr_url=" >> "$GITHUB_OUTPUT"
               exit 0
