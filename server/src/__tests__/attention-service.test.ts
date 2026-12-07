@@ -2297,7 +2297,10 @@ describeEmbeddedPostgres("attention service", () => {
       createdAt: yesterday,
       updatedAt: yesterday,
     });
-    const pendingIssueId = await insertIssue({ companyId, identifier: "ADB-1", title: "Pending", status: "in_progress" });
+    // The pending confirmation is addressed to the board user, so it is a
+    // current For-you card: upstream's PAP-749 badge counts it regardless of
+    // its arrival day (the fork's SUP-24337 day-boundary problem).
+    const pendingIssueId = await insertIssue({ companyId, identifier: "ADB-1", title: "Pending", status: "in_progress", assigneeUserId: "board-user" });
     const decidedIssueId = await insertIssue({ companyId, identifier: "ADB-2", title: "Decided", status: "in_progress" });
     await db.insert(issueThreadInteractions).values([
       interactionRow(pendingIssueId, "pending", "Still pending"),
@@ -2426,15 +2429,10 @@ describeEmbeddedPostgres("attention service", () => {
       sort: "decide",
       limit: 20,
     });
-    // Fork SUP-24337 badge rule (upstream PAP-749 counts the whole "For you"
-    // view): surfaced today, decide-by due today, or a pending interaction.
+    // Upstream PAP-749 badge: the viewer's current For-you cards.
     // The whole page fits under limit:20 so items == rankedItems.
-    const startOfToday = new Date(now);
-    startOfToday.setUTCHours(0, 0, 0, 0);
     const expectedBadge = feed.items.filter(
-      (item) => new Date(item.createdAt).getTime() >= startOfToday.getTime()
-        || item.decideBy === "today"
-        || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending"),
+      (item) => item.audience.kind === "user" && item.audience.userId === "board-user",
     ).length;
     expect(feed.deskBadgeCount).toBe(expectedBadge);
     expect(feed.viewCounts.mine).toBe(feed.items.filter(

@@ -2792,7 +2792,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       // or snoozed; the Archived tab counts exactly those (plan §3). Only For
       // you is the badge. Each obligation counts once, as its lead (Rule 11).
       const viewCounts: AttentionViewCounts = { mine: 0, unassigned: 0, company: 0, archived: 0, all: 0 };
-      let sharedDeskBadgeCount = 0;
       for (const item of enrichedItems) {
         if (obligationLeadOf(item) !== item) continue;
         if (item.archivedAt) continue;
@@ -2801,17 +2800,16 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           viewCounts.archived += 1;
           continue;
         }
-        // Fork SUP-24337 badge rule: surfaced today, decide-by due today, or
-        // a pending interaction — regardless of the card's audience view.
-        if (isNewToday(item, now) || isDecideNow(item, now)
-          || (item.sourceKind === "issue_thread_interaction" && item.subject.status === "pending")) {
-          sharedDeskBadgeCount += 1;
-        }
         for (const countedView of ATTENTION_PERSONAL_VIEWS) {
           if (countedView === "archived") continue;
           if (audienceMatchesView(item.audience, countedView, options.userId)) viewCounts[countedView] += 1;
         }
       }
+      // Upstream PAP-749 badge: the viewer's current For-you cards, with no
+      // day boundary. It subsumes the fork's SUP-24337 fix (a pending
+      // confirmation no longer falls off the badge the day after creation,
+      // because an open For-you card stays counted).
+      const sharedDeskBadgeCount = viewCounts.mine;
 
       const summary: AttentionSummary = {
         companyId, generatedAt: new Date().toISOString(), totalCount: visibleItems.length,
