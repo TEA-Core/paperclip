@@ -19,7 +19,7 @@ describe("createExternalReviewWaitReader", () => {
     expect(list.mock.calls.map(([, companyId, issueIds]) => [companyId, issueIds])).toEqual([
       ["company", ["a", "b"]], ["company", ["c"]],
     ]);
-    expect(list.mock.calls.every(([database]) => database === db)).toBe(true);
+    expect(list.mock.calls.every(([database]) => Object.is(database, db))).toBe(true);
   });
 
   it("rejects every caller that waits on a failed read", async () => {

@@ -8,8 +8,18 @@ import { readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 
 type SourceTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
-type SourceLockScope = { db: Db; companyId: string; keys: Set<string>; transaction: SourceTransaction; active: boolean };
+type SourceLockScope = { db: Db; dbToken: symbol; companyId: string; keys: Set<string>; transaction: SourceTransaction; active: boolean };
 const sourceLocks = new AsyncLocalStorage<SourceLockScope>();
+// Scope membership is handle identity, not transaction classification: each
+// db handle gets one opaque token, and a nested call joins the ambient scope
+// only when its handle carries the same token (never `=== db`; see
+// server/src/__tests__/no-tx-identity-discriminator.test.ts).
+const dbScopeTokens = new WeakMap<object, symbol>();
+function dbScopeToken(db: Db): symbol {
+  let token = dbScopeTokens.get(db);
+  if (!token) { token = Symbol("workspace-source-lock-scope"); dbScopeTokens.set(db, token); }
+  return token;
+}
 export class IsolatedRepositorySourceBusy extends Error {}
 export type WorkspaceSourceLockWait = { waitMs: number; signal?: AbortSignal };
 
@@ -87,7 +97,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
   ])].sort();
   if (keys.length > 128) throw new Error("workspace_source_scope_limit");
   const held = heldScope();
-  if (wait && held?.db === db) throw new Error("workspace_source_wait_requires_independent_scope");
+  if (wait && held?.dbToken === dbScopeToken(db)) throw new Error("workspace_source_wait_requires_independent_scope");
   const acquire = async (scope: SourceLockScope, nonblocking: boolean) => {
     for (const key of keys) {
       if (scope.keys.has(key)) continue;
@@ -98,7 +108,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
       scope.keys.add(key);
     }
   };
-  if (held?.db === db) {
+  if (held?.dbToken === dbScopeToken(db)) {
     if (new Set([...held.keys, ...keys]).size > 128) throw new Error("workspace_source_scope_limit");
     if (held.companyId !== input.companyId) throw new Error("workspace_source_company_mismatch");
     const onlyProjectKeys = keys.filter(key => !held.keys.has(key)).every(key => key.startsWith("managed_project_source:"));
@@ -107,7 +117,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     return action(held.transaction);
   }
   return withDedicatedDbConnection(db, connection => connection.transaction(async transaction => {
-    const scope: SourceLockScope = { db, companyId: input.companyId, transaction, keys: new Set<string>(), active: true };
+    const scope: SourceLockScope = { db, dbToken: dbScopeToken(db), companyId: input.companyId, transaction, keys: new Set<string>(), active: true };
     try {
       if (wait) {
         await acquireQueuedSourceLocks(db, transaction, keys, wait);
@@ -144,7 +154,7 @@ export async function isolatedTaskSourceIdentity(companyId: string, cwd: string)
 export async function retainManagedProjectSource(db: Db, companyId: string, cwd: string): Promise<void> {
   const projectId = await managedProjectSourceIdentity(companyId, cwd);
   if (!projectId) return;
-  if (heldScope()?.db !== db) throw new Error("workspace_source_admission_scope_required");
+  if (heldScope()?.dbToken !== dbScopeToken(db)) throw new Error("workspace_source_admission_scope_required");
   await withWorkspaceSourceLocks(db, { companyId, projectIds: [projectId] }, async () => undefined, true);
 }
 
