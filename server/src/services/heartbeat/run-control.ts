@@ -143,6 +143,7 @@ import { terminateLocalService } from "../local-service-supervisor.js";
 import { allowsIssueInteractionWake, deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { isOperatorStoppedRunRow, recordNativeTerminalRecoveryIfNeeded, QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
+import { isDependencyResolvedWakePayload } from "../issue-dependency-wakeups.js";
 // Fold D9: the fork's in-file releaseIssueExecutionAndPromote (below) and its imports.
 import { EXECUTION_RECONCILIATION_CAUSES, ISSUE_DISPOSITION_REPAIR_RETRY_REASON } from "@paperclipai/shared";
 import { activityLog, agents, chatActions, issueRelations } from "@paperclipai/db";
@@ -1885,7 +1886,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // dispatch path relies on (issuesSvc listDependencyReadiness) — so a
         // promotion is drained precisely when a fresh dispatch would be
         // suppressed, and a board/operator (user) wake always reaches the agent.
-        if (issue.status === "blocked" && !deferredIsUserWake && !deferredIsInteractionWake) {
+        // Dependency-resolved wakes are the re-check itself: upstream promotes
+        // them and lets the dispatch gate cancel the created run with
+        // issue_dependencies_blocked, keeping the run linked to the receipt.
+        if (issue.status === "blocked" && !deferredIsUserWake && !deferredIsInteractionWake &&
+          !isDependencyResolvedWakePayload(deferred.payload)) {
           const readinessMap = await issuesSvc.listDependencyReadiness(run.companyId, [issue.id], tx);
           const unresolvedBlockerCount = readinessMap.get(issue.id)?.unresolvedBlockerCount ?? 0;
           if (unresolvedBlockerCount > 0) {
@@ -2366,6 +2371,36 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           (terminalWakeIsCommentOnly || hasInteractionContinuationWakeContext(deferredContextSeed)) &&
           ((await issuesSvc.listDependencyReadiness(issue.companyId, [issue.id], tx)).get(issue.id)?.unresolvedBlockerIssueIds.length ?? 0) > 0;
         if (terminalContinuationBlocked) {
+          await tx
+            .update(agentWakeupRequests)
+            .set({
+              status: "cancelled",
+              finishedAt: new Date(),
+              error: "Deferred execution wake no longer applies to a terminal task",
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(agentWakeupRequests.id, deferred.id),
+                eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              ),
+            );
+          continue;
+        }
+
+        // Upstream's terminal gate for non-comment wakes: a dependency or
+        // system wake with no saved comments and no interaction continuation
+        // cannot revive a terminal task. Cancel it here instead of creating
+        // a run the start gate would only cancel, marking the receipt skipped.
+        if (
+          (issue.status === "done" || issue.status === "cancelled") &&
+          deferred.agentId === issue.assigneeAgentId &&
+          !shouldReopenDeferredCommentWake &&
+          !owedAnswerDelivered &&
+          deferredCommentIds.length === 0 &&
+          queuedCommentIds.length === 0 &&
+          !hasInteractionContinuationWakeContext(deferredContextSeed)
+        ) {
           await tx
             .update(agentWakeupRequests)
             .set({

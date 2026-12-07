@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetBootEnvForTests } from "@paperclipai/shared/boot-env";
 
 const DETECTED_TAILNET_ADDRESS = "100.64.0.7";
 
@@ -43,6 +44,8 @@ async function importFreshConfigModules() {
 }
 
 beforeEach(() => {
+  // The fork pins the config path in the boot-env plan at config.ts import; drop it so the per-test PAPERCLIP_CONFIG below is honoured.
+  resetBootEnvForTests();
   home = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-config-tailnet-"));
   configPath = path.join(home, "config.json");
   vi.stubEnv("PAPERCLIP_HOME", home);
