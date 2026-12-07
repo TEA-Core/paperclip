@@ -1300,15 +1300,16 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
     blockedIssueId: string,
     agentId: string,
     wakeAgents: boolean,
+    opts: { mode?: string; status?: string; releasedAt?: Date; rootIssueId?: string } = {},
   ) {
     const holdId = randomUUID();
     await db.insert(issueTreeHolds).values({
       id: holdId,
       companyId,
-      rootIssueId: blockedIssueId,
-      mode: "pause",
-      status: "released",
-      releasedAt: new Date(),
+      rootIssueId: opts.rootIssueId ?? blockedIssueId,
+      mode: opts.mode ?? "pause",
+      status: opts.status ?? "released",
+      releasedAt: opts.releasedAt ?? new Date(),
       releaseMetadata: { wakeAgents },
     });
     await db.insert(issueTreeHoldMembers).values({
@@ -1362,6 +1363,73 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
       .from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.agentId, agentId));
     expect(wakes.length).toBeGreaterThan(0);
+  });
+
+  it("honours the LATEST release when an earlier release requested the wake (M02)", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, true, {
+      releasedAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    });
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false, {
+      releasedAt: new Date(Date.now() - 60 * 60 * 1000),
+    });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerHealed).toBe(0);
+    expect(result.healed).toBe(0);
+    const wakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakes).toHaveLength(0);
+  });
+
+  it("does not let a declined release from a previous blocked cycle suppress the heal (M03)", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false, {
+      releasedAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    });
+    // The issue entered its current blocked cycle after that release.
+    await db
+      .update(issues)
+      .set({ blockedTransitionAt: new Date(Date.now() - 60 * 60 * 1000) })
+      .where(eq(issues.id, blockedIssueId));
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerHealed).toBe(1);
+    expect(result.healed).toBe(1);
+  });
+
+  it("is not suppressed by a released hold of the wrong mode (M05)", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false, { mode: "cancel" });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerHealed).toBe(1);
+    expect(result.healed).toBe(1);
+  });
+
+  it("is not suppressed by a hold that was never released (M06)", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    const otherRootId = randomUUID();
+    await db.insert(issues).values({
+      id: otherRootId, companyId, title: "Unrelated root", status: "todo",
+    });
+    // Rooted at an unrelated issue so the active-pause gate does not apply;
+    // only the declined-wake helper's released-status restriction keeps
+    // this unreleased hold from suppressing the heal.
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false, {
+      status: "active",
+      rootIssueId: otherRootId,
+    });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerHealed).toBe(1);
+    expect(result.healed).toBe(1);
   });
 
   it("skips a zero-blocker heal while a future monitor owns the next execution check", async () => {

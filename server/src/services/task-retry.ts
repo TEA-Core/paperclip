@@ -305,9 +305,14 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     // A Retry measured against a run whose bounded retry already produced a
     // successor is not stale: the click joins that scheduled work below
-    // (attachedToExistingWork), it does not start a second chain.
-    let observedIsAncestor = input.observedRunId === latest.id;
-    if (!observedIsAncestor && input.observedRunId) {
+    // (attachedToExistingWork), it does not start a second chain. The
+    // empty-history case is guarded before any read of the latest run: a
+    // task with no execution history is simply stale, never a crash.
+    let observedIsAncestor = false;
+    if (latest && input.observedRunId) {
+      observedIsAncestor = input.observedRunId === latest.id;
+    }
+    if (latest && !observedIsAncestor && input.observedRunId) {
       let cursor: string | null = latest.retryOfRunId;
       for (let hops = 0; cursor && hops < 16; hops += 1) {
         if (cursor === input.observedRunId) { observedIsAncestor = true; break; }

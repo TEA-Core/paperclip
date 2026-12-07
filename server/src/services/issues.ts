@@ -2355,6 +2355,16 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   watchdog?: { agentId: string; instructions?: string | null } | null;
   watchdogActorRunId?: string | null;
   actorRunId?: string | null;
+  /**
+   * Internal only: the agent whose interaction permissions the create must
+   * recheck (with row locks) inside its own transaction, when that agent is
+   * not the audit creator. Routine dispatch derives it from the revision
+   * author for api/schedule runs, whose createdByAgentId stays null (the
+   * audit actor is the system); without it the locked recheck would see no
+   * actor and let a revoked author create work.
+   */
+  interactionActorAgentId?: string | null;
+  interactionActorCompanyId?: string;
   actorResponsibleUserId?: string | null;
   /** Board API key of the creating board user, for audit rows written inside create. */
   actorBoardApiKeyId?: string | null;
@@ -11582,8 +11592,15 @@ export function issueService(
         executionPolicySeatRules = "enforce",
         parentDepthPolicy = "flatten",
         expectedParentId,
+        interactionActorAgentId,
+        interactionActorCompanyId,
         ...issueData
       } = data;
+      // The actor the interaction recheck judges: the separately propagated
+      // interaction actor when the caller supplies one, else the audit creator.
+      const createInteractionActorId = interactionActorAgentId !== undefined
+        ? interactionActorAgentId
+        : issueData.createdByAgentId;
       // The parent the caller asked for. It still drives provenance, privacy and
       // workspace inheritance when the depth policy places the task elsewhere.
       const requestedParentId = issueData.parentId ?? null;
@@ -11655,7 +11672,8 @@ export function issueService(
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
         await assertAgentInteraction(tx as unknown as Db, {
-          companyId, actorAgentId: issueData.createdByAgentId,
+          companyId, actorAgentId: createInteractionActorId,
+          actorCompanyId: interactionActorCompanyId,
           operation: "assign", targetAgentId: issueData.assigneeAgentId,
           assigneeUserId: issueData.assigneeUserId, parentIssueId: requestedParentId,
           texts: [resolvedTitle, issueData.description ?? "", initialPlan ?? ""], lock: true,
@@ -11672,7 +11690,8 @@ export function issueService(
         parentAdjustment = parentResolution.adjustment;
         issueData.parentId = parentResolution.effectiveParentId;
         if (issueData.parentId && issueData.parentId !== requestedParentId) {
-          await assertAgentInteraction(tx, { companyId, actorAgentId: issueData.createdByAgentId,
+          await assertAgentInteraction(tx, { companyId, actorAgentId: createInteractionActorId,
+            actorCompanyId: interactionActorCompanyId,
             operation: "edit", issueId: issueData.parentId, lock: true });
         }
         await assertParentInCompany(tx, companyId, issueData.parentId);

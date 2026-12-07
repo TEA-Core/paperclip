@@ -2412,6 +2412,13 @@ export function routineService(
             priority: input.routine.priority,
             assigneeAgentId,
             createdByAgentId: input.source === "manual" ? input.actor?.agentId ?? null : null,
+            // The interaction actor the dispatch precheck derived (revision
+            // author for api/schedule) is judged again, under row locks,
+            // inside the create transaction; audit attribution above stays
+            // as-is. Passing it separately keeps the recheck from seeing a
+            // null actor for non-manual dispatch.
+            interactionActorAgentId,
+            interactionActorCompanyId,
             createdByUserId: manualRunnerUserId,
             responsibleUserId,
             trustExplicitResponsibleUserId: true,

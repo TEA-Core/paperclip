@@ -1148,6 +1148,42 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     }
   });
 
+  it("keeps an agent protected by a plain-uuid process registration alone, while a probe key protects no one (M08)", async () => {
+    const companyId = randomUUID();
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    await seedRecoveryCompany(companyId, issuePrefix);
+    const old = new Date(Date.now() - 60 * 60_000);
+    const protectedAgentId = randomUUID();
+    const protectedRunId = randomUUID();
+    const controlAgentId = randomUUID();
+    const controlRunId = randomUUID();
+    await db.insert(agents).values([
+      { ...recoveryAgentRow(protectedAgentId, companyId, "Registry protected", "engineer", "running"), updatedAt: old, createdAt: old },
+      { ...recoveryAgentRow(controlAgentId, companyId, "Probe only", "engineer", "running"), updatedAt: old, createdAt: old },
+    ]);
+    // Neither latest run is live in the database (both failed): only the
+    // process registry can keep the protected agent out of the stranded
+    // repair. The control's run is registered solely under a probe key,
+    // which must not protect it.
+    await db.insert(heartbeatRuns).values([
+      { id: protectedRunId, companyId, agentId: protectedAgentId, invocationSource: "automation", status: "failed", startedAt: old, finishedAt: old, updatedAt: old, createdAt: old },
+      { id: controlRunId, companyId, agentId: controlAgentId, invocationSource: "automation", status: "failed", startedAt: old, finishedAt: old, updatedAt: old, createdAt: old },
+    ]);
+    const fakeProcess = { child: {} as never, graceSec: 0, processGroupId: null };
+    runningProcesses.set(protectedRunId, fakeProcess);
+    runningProcesses.set(`${controlRunId}:opencode-version`, fakeProcess);
+    try {
+      await heartbeatService(db).reapOrphanedRuns({ staleThresholdMs: 0 });
+      const [protectedAgent] = await db.select().from(agents).where(eq(agents.id, protectedAgentId));
+      const [controlAgent] = await db.select().from(agents).where(eq(agents.id, controlAgentId));
+      expect(protectedAgent?.status).toBe("running");
+      expect(controlAgent?.status).toBe("error");
+    } finally {
+      runningProcesses.delete(protectedRunId);
+      runningProcesses.delete(`${controlRunId}:opencode-version`);
+    }
+  });
+
   async function seedStrandedIssueFixture(input: {
     status: "todo" | "in_progress";
     runStatus: "failed" | "timed_out" | "cancelled" | "succeeded";

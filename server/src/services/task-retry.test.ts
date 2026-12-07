@@ -43,6 +43,23 @@ describe("durable task Retry admission", () => {
       contextSnapshot: { issueId }, finishedAt: new Date() });
     return { db, companyId, issueId, actorId: "board", observedRunId: runId, idempotencyKey: randomUUID() };
   }
+  it("returns a stale result, not a crash, when the task has no execution history", async () => {
+    // RA case: blocked task, idle assignee, no heartbeat rows at all. The
+    // latest-run guard must be established before its id is read.
+    const companyId = randomUUID(), issueId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Retry empty", issuePrefix: `T${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "idle" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Never ran", status: "blocked", assigneeAgentId: agentId });
+
+    const result = await requestTaskRetry({
+      db, companyId, issueId, actorId: "board", observedRunId: null, idempotencyKey: randomUUID(),
+    });
+
+    expect(result).toEqual({
+      requestId: null, accepted: false, stale: true, observedRunId: null, chatActionId: undefined,
+    });
+  });
+
   it.each(["valid", "wrong_run", "wrong_actor", "wrong_source", "wrong_generation", "unadmitted", "missing_authorization"])(
     "dispatches a preparation Retry with no recovery-action row only from its exact admitted receipt: %s", async state => {
       const input = await seed();

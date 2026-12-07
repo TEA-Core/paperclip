@@ -66,6 +66,32 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+// Interleaving hook for the interaction-policy boundary: a test arms
+// `afterNextCall` to run a write (for example revoking the author's
+// permission) in the gap between the dispatch's nonlocking precheck and
+// the locked recheck inside issue creation. All other calls delegate to
+// the real implementation unchanged.
+const interactionHook = vi.hoisted(() => ({
+  afterNextCall: null as null | (() => Promise<void>),
+}));
+vi.mock("../services/agent-interaction-policy.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/agent-interaction-policy.ts")>();
+  return {
+    ...actual,
+    assertAgentInteraction: async (
+      ...args: Parameters<typeof actual.assertAgentInteraction>
+    ) => {
+      const result = await actual.assertAgentInteraction(...args);
+      if (interactionHook.afterNextCall) {
+        const hook = interactionHook.afterNextCall;
+        interactionHook.afterNextCall = null;
+        await hook();
+      }
+      return result;
+    },
+  };
+});
+
 // The service returns the database row, which is what `evaluateActivityGate` takes.
 function activityGateRow(routine: Routine) {
   return routine as typeof routines.$inferSelect;
@@ -266,6 +292,24 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await expect(f.svc.runRoutine(f.routine.id, { source: "api" }, {})).rejects.toMatchObject({ status: 403,
       details: expect.objectContaining({ permission: "canAssignTasksToAgents", actorAgentId: editorId }) });
     expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, f.routine.id))).toEqual([]);
+    expect(f.wakeups).toEqual([]);
+  });
+
+  it("refuses an api dispatch when the revision author's permission is revoked between the precheck and creation", async () => {
+    const f = await seedFixture();
+    const editorId = randomUUID();
+    await db.insert(agents).values({ id: editorId, companyId: f.companyId, name: "Editor", status: "active", adapterType: "process" });
+    await f.svc.update(f.routine.id, { description: "Agent-authored instructions" }, { agentId: editorId });
+    // The author may still assign when the dispatch derives and prechecks
+    // them; revoke in the gap before the create transaction rechecks under
+    // its row locks. Without the actor propagated into creation, the locked
+    // recheck sees no actor and the revoked author still creates the card.
+    interactionHook.afterNextCall = async () => {
+      await db.update(agents).set({ permissions: { interactions: { canAssignTasksToAgents: false } } }).where(eq(agents.id, editorId));
+    };
+    const run = dispatchedRun(await f.svc.runRoutine(f.routine.id, { source: "api" }, {}));
+    expect(run.status).toBe("failed");
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toEqual([]);
     expect(f.wakeups).toEqual([]);
   });
 
