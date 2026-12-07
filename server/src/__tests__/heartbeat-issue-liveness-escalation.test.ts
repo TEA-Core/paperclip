@@ -1295,6 +1295,75 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
     });
   });
 
+  async function seedReleasedPauseHold(
+    companyId: string,
+    blockedIssueId: string,
+    agentId: string,
+    wakeAgents: boolean,
+  ) {
+    const holdId = randomUUID();
+    await db.insert(issueTreeHolds).values({
+      id: holdId,
+      companyId,
+      rootIssueId: blockedIssueId,
+      mode: "pause",
+      status: "released",
+      releasedAt: new Date(),
+      releaseMetadata: { wakeAgents },
+    });
+    await db.insert(issueTreeHoldMembers).values({
+      companyId,
+      holdId,
+      issueId: blockedIssueId,
+      issueTitle: "Synthetic zero-blocker blocked issue",
+      issueStatus: "blocked",
+      assigneeAgentId: agentId,
+    });
+  }
+
+  it("skips a zero-blocker heal when the latest tree-hold release declined the wake", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false);
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerObserved).toBe(1);
+    expect(result.zeroBlockerHealed).toBe(0);
+    expect(result.healed).toBe(0);
+    expect(result.issueIds).toEqual([]);
+
+    const wakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakes).toHaveLength(0);
+
+    const issue = await db
+      .select({ status: issues.status })
+      .from(issues)
+      .where(eq(issues.id, blockedIssueId))
+      .then((rows) => rows[0]);
+    expect(issue?.status).toBe("blocked");
+  });
+
+  it("still heals a zero-blocker issue whose latest tree-hold release requested the wake", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, true);
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerObserved).toBe(1);
+    expect(result.zeroBlockerHealed).toBe(1);
+    expect(result.healed).toBe(1);
+    expect(result.issueIds).toEqual([blockedIssueId]);
+
+    const wakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakes.length).toBeGreaterThan(0);
+  });
+
   it("skips a zero-blocker heal while a future monitor owns the next execution check", async () => {
     const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
     const monitorNextCheckAt = new Date(Date.now() + 60 * 60 * 1000);

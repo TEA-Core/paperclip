@@ -106,6 +106,7 @@ import {
   issueWatchdogs,
   issueRelations,
   issueThreadInteractions,
+  issueTreeHoldMembers,
   issueTreeHolds,
   issueLabels,
   issues,
@@ -2296,6 +2297,42 @@ export function recoveryService(
         eq(workspaceOperations.status, "succeeded"), gt(workspaceOperations.finishedAt, blockedTransitionAt)))
       .limit(1);
     return newlyFinalizedBlocker.length === 0;
+  }
+
+  // An operator who resumed a pause without waking ("unpaused but will not
+  // start", upstream #13232) recorded that choice on the release: the resume
+  // dialog always sends `metadata.wakeAgents`, and `false` is a deliberate
+  // decline, not an absence. The zero-blocker heal honours the LATEST such
+  // release for the issue's current blocked cycle and stays out of the way;
+  // any other release (wake requested, or none recorded) leaves the heal
+  // unchanged. A release from before the current blocked cycle began does
+  // not govern it.
+  async function latestTreeHoldReleaseDeclinedWake(
+    companyId: string,
+    issueId: string,
+    blockedTransitionAt: Date | null,
+  ) {
+    const [hold] = await db
+      .select({
+        releasedAt: issueTreeHolds.releasedAt,
+        releaseMetadata: issueTreeHolds.releaseMetadata,
+      })
+      .from(issueTreeHoldMembers)
+      .innerJoin(issueTreeHolds, eq(issueTreeHolds.id, issueTreeHoldMembers.holdId))
+      .where(
+        and(
+          eq(issueTreeHoldMembers.companyId, companyId),
+          eq(issueTreeHoldMembers.issueId, issueId),
+          eq(issueTreeHoldMembers.skipped, false),
+          eq(issueTreeHolds.mode, "pause"),
+          eq(issueTreeHolds.status, "released"),
+        ),
+      )
+      .orderBy(desc(issueTreeHolds.releasedAt))
+      .limit(1);
+    if (!hold || hold.releaseMetadata?.wakeAgents !== false) return false;
+    if (blockedTransitionAt && hold.releasedAt && hold.releasedAt < blockedTransitionAt) return false;
+    return true;
   }
 
   // "Live" means the action can still re-arm the issue on its own. An action
@@ -9385,6 +9422,14 @@ export function recoveryService(
         // still runs once the sweep has given up.
         if (zeroBlockerHeal && (await hasActiveOrEscalatedRecoveryAction(companyId, candidate.id))) {
           result.zeroBlockerActiveRecoverySkipped += 1;
+          continue;
+        }
+
+        // The operator's latest tree-hold release for this issue declined
+        // the wake ("unpaused but will not start"); the heal must not
+        // override that explicit resume decision.
+        if (zeroBlockerHeal && (await latestTreeHoldReleaseDeclinedWake(companyId, candidate.id, candidate.blockedTransitionAt))) {
+          result.pauseHoldSkipped += 1;
           continue;
         }
 
