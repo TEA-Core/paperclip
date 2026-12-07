@@ -1101,9 +1101,15 @@ export function createWakeAdmissionWriter(): WakeAdmissionWriter {
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
       }).where(and(eq(agentWakeupRequests.id, primary.id), eq(agentWakeupRequests.companyId, input.companyId),
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
+      // A user's Retry that coalesces into its issue's scheduled successor
+      // is a retry-now click: promote that successor to queued instead of
+      // leaving it on the automatic countdown.
+      const promoteScheduledRetryNow = current.status === "scheduled_retry"
+        && typeof input.mergedContextSnapshot.taskRetryRequestId === "string";
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: input.mergedContextSnapshot, updatedAt: now })
+        .set({ contextSnapshot: input.mergedContextSnapshot,
+          ...(promoteScheduledRetryNow ? { status: "queued" as const, scheduledRetryAt: now } : {}), updatedAt: now })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),

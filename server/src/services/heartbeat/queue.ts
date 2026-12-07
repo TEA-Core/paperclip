@@ -7903,10 +7903,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       );
       let snapshotFailure: Parameters<typeof buildContextSnapshotWriteFailureEvent>[0] | undefined;
       const persistCoalescedWake = async (executor: Db) => {
+        // A user's Retry that coalesces into its issue's scheduled successor
+        // is a retry-now click: promote that successor to queued instead of
+        // leaving it on the automatic countdown (same outcome the scheduled
+        // retry routes report as "promoted").
+        const promoteScheduledRetryNow = coalescedTargetRun.status === "scheduled_retry" && Boolean(opts.taskRetryRequestId);
         const writeSnapshot = (runner: Db) => runner
           .update(heartbeatRuns)
           .set({
             contextSnapshot: boundContextSnapshot(mergedContextSnapshot),
+            ...(promoteScheduledRetryNow ? { status: "queued" as const, scheduledRetryAt: new Date() } : {}),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
