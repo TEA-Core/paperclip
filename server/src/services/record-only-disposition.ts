@@ -5,7 +5,6 @@ import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { readPullRequestWorkProductLinks, unpaidLandingDebt } from "./done-transition-guard.js";
 import { acquireExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
-import { bumpExecutionWorkspaceLifecycleGeneration } from "./execution-workspaces.js";
 import { findLiveIssueExecutionHolder } from "./issue-execution-lease.js";
 import { executeIssuePostCommitActions, issueService, type IssuePostCommitAction } from "./issues.js";
 import { resolveLinkedPullRequestsWithState } from "./merge-arming.js";
@@ -15,6 +14,7 @@ export async function recordOnlyDisposition(
   subject: { id: string; companyId: string; executionWorkspaceId: string | null },
   input: RecordOnlyDisposition,
   actor: { userId: string; boardApiKeyId: string | null; privileged: boolean },
+  relayStop: boolean,
 ) {
   const publications: ActivityPublication[] = [];
   const actions: IssuePostCommitAction[] = [];
@@ -91,13 +91,6 @@ export async function recordOnlyDisposition(
     const comment = await svc.addComment(issue.id,
       `Board record-only disposition: ${input.disposition}\n\nReason: ${input.reason}\n\nThis is a board disposition, not repository delivery or tier evidence.`,
       { userId: actor.userId }, { authorType: "user", boardApiKeyId: actor.boardApiKeyId }, tx);
-    if (workspace && !workspace.closedAt) {
-      const now = new Date();
-      await tx.update(executionWorkspaces).set({
-        status: "archived", closedAt: now, updatedAt: now,
-        metadata: bumpExecutionWorkspaceLifecycleGeneration(workspace.metadata),
-      }).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, issue.companyId)));
-    }
     const attribution = {
       companyId: issue.companyId, actorType: "user" as const, actorId: actor.userId,
       boardApiKeyId: actor.boardApiKeyId, entityType: "issue", entityId: issue.id,
@@ -115,7 +108,8 @@ export async function recordOnlyDisposition(
         skipReason: "board_actor_bypass", decisionCarried: false,
       },
     }, publications);
-    return updated;
+    const stopRelay = relayStop ? await svc.addStopRelayCommentIfNeeded(updated, tx) : null;
+    return { issue: updated, stopRelay };
   });
   for (const publication of publications) publishActivity(publication);
   await executeIssuePostCommitActions(db, actions);

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +32,7 @@ import {
   issueComments,
   issueDocuments,
   issueExecutionDecisions,
+  issueRelations,
   issueDeliveryReceipts,
   issues,
   issueReviewEntryReceipts,
@@ -52,6 +53,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { agentService } from "../services/agents.js";
 import { issueRoutes } from "../routes/issues.js";
+import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { projectRoutes } from "../routes/projects.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { setPluginEventBus } from "../services/activity-log.js";
@@ -89,6 +91,34 @@ const mockResolveSecretValue = vi.hoisted(() => vi.fn());
 const mockGhFetch = vi.hoisted(() => vi.fn());
 const mockEvaluateDoneTierDeclaration = vi.hoisted(() => vi.fn());
 const mockDeliveryGuard = vi.hoisted(() => vi.fn());
+const wakeupSpy = vi.hoisted(() => vi.fn());
+const sandboxDestroySpy = vi.hoisted(() => vi.fn());
+vi.mock("../services/heartbeat.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat.js")>();
+  return {
+    ...actual,
+    heartbeatService: (...args: Parameters<typeof actual.heartbeatService>) => {
+      const service = actual.heartbeatService(...args);
+      return { ...service, wakeup: (...call: Parameters<typeof service.wakeup>) => {
+        wakeupSpy(...call);
+        return service.wakeup(...call);
+      } };
+    },
+  };
+});
+vi.mock("../services/environment-runtime.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/environment-runtime.js")>();
+  return {
+    ...actual,
+    environmentRuntimeService: (...args: Parameters<typeof actual.environmentRuntimeService>) => {
+      const service = actual.environmentRuntimeService(...args);
+      return { ...service, destroyReusableSandboxLeases: (input: Parameters<typeof service.destroyReusableSandboxLeases>[0]) => {
+        sandboxDestroySpy(input);
+        return service.destroyReusableSandboxLeases(input);
+      } };
+    },
+  };
+});
 const realEvaluateDoneTierDeclarationRef = vi.hoisted(() => ({
   current: null as typeof evaluateDoneTierDeclaration | null,
 }));
@@ -281,6 +311,8 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
 
   beforeEach(() => {
     mockDeliveryGuard.mockClear();
+    wakeupSpy.mockClear();
+    sandboxDestroySpy.mockClear();
     repositoryAnswer = { status: 200, defaultBranch: "main" };
     mockGhFetch.mockReset();
     mockGhFetch.mockImplementation(async (url: string) => compareAgainstOrigin(url));
@@ -592,7 +624,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       };
     }
 
-    it.each(["close_record_only", "cancel_record_only"])("commits %s with its reason, audit, workspace closure and census", async disposition => {
+    it.each(["close_record_only", "cancel_record_only"])("commits %s with its reason, audit, open workspace and census", async disposition => {
       const fixture = await dispositionFixture();
       const response = await dispose(fixture, { ...fixture.body, disposition, reason: `  ${reason}  ` });
       expect(response.status, JSON.stringify(response.body)).toBe(200);
@@ -603,8 +635,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         deliveryRequirement: "record_only", executionPolicy: fixture.policy, executionState: null,
       });
       expect(saved.issue[0]![status === "done" ? "completedAt" : "cancelledAt"]).toBeInstanceOf(Date);
-      expect(saved.workspace[0]).toMatchObject({ status: "archived", metadata: { lifecycleGeneration: 1 } });
-      expect(saved.workspace[0]!.closedAt).toBeInstanceOf(Date);
+      expect(saved.workspace[0]).toMatchObject({ status: "active", closedAt: null });
       expect(saved.comments).toHaveLength(1);
       expect(saved.comments[0]).toMatchObject({ authorUserId: "cloud-user-1" });
       expect(saved.comments[0]!.body).toContain(`${disposition}\n\nReason: ${reason}`);
@@ -693,7 +724,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       }
     });
 
-    it("rolls back status, comment, workspace and census when the disposition audit fails", async () => {
+    it("rolls back status, comment and census when the disposition audit fails", async () => {
       const fixture = await dispositionFixture();
       const before = await snapshot(fixture);
       await db.execute(sql`create function test_refuse_record_disposition_audit() returns trigger language plpgsql as $$
@@ -757,6 +788,73 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         expect(response.status, JSON.stringify(response.body)).toBe(200);
       } else expect([409, 422], JSON.stringify(normal.body)).toContain(normal.status);
       if (kind !== "clean") expect(await snapshot(fixture)).toEqual(before);
+    });
+
+    it.each([
+      ["close_record_only", "done", false], ["cancel_record_only", "cancelled", false],
+      ["close_record_only", "done", true], ["cancel_record_only", "cancelled", true],
+    ] as const)("leaves the %s workspace to the same terminal sweep as an ordinary %s close (reclaim %s)", async (disposition, status, reclaim) => {
+      const outcome = async (kind: "ordinary" | "disposition") => {
+        const fixture = await dispositionFixture();
+        const serviceId = randomUUID();
+        await db.insert(workspaceRuntimeServices).values({
+          id: serviceId, companyId: fixture.companyId, projectId: fixture.projectId,
+          executionWorkspaceId: fixture.executionWorkspaceId, issueId: fixture.issueId,
+          scopeType: "execution_workspace", scopeId: fixture.executionWorkspaceId, serviceName: "report",
+          status: "running", lifecycle: "shared", provider: "local_process",
+        });
+        const state = async () => {
+          const [workspace] = await db.select().from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, fixture.executionWorkspaceId));
+          const [service] = await db.select().from(workspaceRuntimeServices).where(eq(workspaceRuntimeServices.id, serviceId));
+          return {
+            status: workspace!.status, closed: workspace!.closedAt !== null, cleanupReason: workspace!.cleanupReason,
+            service: service!.status, worktree: existsSync(fixture.worktree),
+          };
+        };
+        if (kind === "disposition") {
+          expect((await dispose(fixture, { ...fixture.body, disposition })).status).toBe(200);
+        } else {
+          await db.update(issues).set({ executionPolicy: null }).where(eq(issues.id, fixture.issueId));
+          await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+          const response = await request(app).patch(`/api/issues/${fixture.identifier}`)
+            .set("x-test-actor", JSON.stringify(fixture.board)).send({ status });
+          expect(response.status, JSON.stringify(response.body)).toBe(200);
+        }
+        const beforeSweep = await state();
+        await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0, reclaimCleanWorktrees: reclaim })
+          .sweepTerminalWorkspaces();
+        return { beforeSweep, afterSweep: await state() };
+      };
+      const ordinary = await outcome("ordinary");
+      const disposed = await outcome("disposition");
+      expect(disposed).toEqual(ordinary);
+      expect(disposed.beforeSweep).toMatchObject({ status: "active", closed: false, service: "running", worktree: true });
+      expect(disposed.afterSweep).toMatchObject({
+        status: "archived", closed: true, service: reclaim ? "stopped" : "running", worktree: !reclaim,
+      });
+    });
+
+    it.each(["close_record_only", "cancel_record_only"])("runs the terminal-close wakes and sandbox teardown after %s", async disposition => {
+      const fixture = await dispositionFixture();
+      const [parent, dependent] = await db.insert(issues).values(["Parent", "Dependent"].map((title, index) => ({
+        companyId: fixture.companyId, identifier: `${fixture.identifier}-${index}`, title,
+        status: index === 0 ? "in_progress" : "blocked", priority: "medium", assigneeAgentId: fixture.rulerAgentId,
+      }))).returning();
+      await db.update(issues).set({ parentId: parent!.id }).where(eq(issues.id, fixture.issueId));
+      await db.insert(issueRelations).values({
+        companyId: fixture.companyId, issueId: fixture.issueId, relatedIssueId: dependent!.id, type: "blocks",
+      });
+      const response = await dispose(fixture, { ...fixture.body, disposition });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      const woken = wakeupSpy.mock.calls.map(([, wake]) => `${wake.reason}:${wake.payload.issueId}`).sort();
+      expect(woken).toEqual([
+        ...(disposition === "close_record_only" ? [`issue_blockers_resolved:${dependent!.id}`] : []),
+        `issue_children_completed:${parent!.id}`,
+      ]);
+      expect(sandboxDestroySpy).toHaveBeenCalledWith(expect.objectContaining({
+        companyId: fixture.companyId, issueId: fixture.issueId, executionWorkspaceId: fixture.executionWorkspaceId,
+      }));
     });
 
     it.each(["todo", "blocked"])("disposes an open %s card", async status => {
