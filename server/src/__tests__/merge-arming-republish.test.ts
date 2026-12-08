@@ -4207,13 +4207,13 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
       const started = Date.now();
 
       // compensationMs is the separate clock for writing the outcome row on
-      // a fresh scoped connection. Under shard load that connection plus
-      // insert cannot reliably finish in 200ms, which made auditRecorded
-      // flake to false; the 300ms total deadline under test is unchanged.
-      const res = await request(deadlineApp({ totalMs: 300, compensationMs: 10000, fetchMs: 100 }))
+      // a fresh scoped connection. The CI failure was auditRecorded being
+      // false, not elapsed time: under shard load that write could not finish
+      // within 200ms.
+      const res = await request(deadlineApp({ totalMs: 300, compensationMs: 2000, fetchMs: 100 }))
         .post(`/api/issues/${issueId}/merge-arming/release`).send({ headSha: HEAD_SHA, reason: RELEASE_REASON });
 
-      expect(Date.now() - started).toBeLessThan(15000);
+      expect(Date.now() - started).toBeLessThan(3000);
       expect(res.status).toBe(409);
       expect(res.body.outcome).toBe("failed");
       expect(res.body.message).toContain("deadline");
