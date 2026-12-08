@@ -399,9 +399,12 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     // armed deadline must preserve the known earlier obligation.
     if (armedBeforeAdvance !== null) expect(armedBeforeAdvance).toBeLessThanOrEqual(dueAt);
     await vi.advanceTimersByTimeAsync(500); await flush();
-    await vi.waitFor(() => expect(wakeup).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(wakeup).toHaveBeenCalledOnce(), { timeout: 10_000 });
     expect(otherWakeEnteredAt).not.toBeNull();
-    expect(otherWakeEnteredAt!).toBeLessThan(dueAt + 500);
+    // The fake clock follows real time, so the database work before dispatch
+    // counts here. Stay under dueAt + 1s: a company hint must not make that
+    // real deadline wait one second.
+    expect(otherWakeEnteredAt!).toBeLessThan(dueAt + 900);
     expect(wakeup.mock.calls[0]![0]).not.toBe(originalAgent);
     const generated = (await statusCardService(db).getById(other.id))!;
     expect(generated.generatingIssueId).toBeTruthy();
