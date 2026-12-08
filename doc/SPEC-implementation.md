@@ -640,14 +640,16 @@ Unpaid landing debt, delivery receipts, linked repository work, active runs or a
 stale status version refuse without changing the card. This route never changes
 the delivery requirement and never discharges landing debt.
 
-The status (`done` or `cancelled`), reason comment and disposition audit commit
-together. Shared or borrowed workspaces refuse. The card's own isolated execution
+The status (`done` or `cancelled`), reason comment, the ordinary `issue.updated`
+activity and the disposition audit commit together. A pending execution stage state
+is cleared and a scheduled monitor is cleared as on a terminal close. Shared or borrowed workspaces refuse. The card's own isolated execution
 workspace follows the ordinary terminal-close lifecycle: the route leaves the row
 open for the terminal workspace sweep, which archives it after its usual cooldown
 and safety checks. As after an ordinary close of a clean worktree with no pull
 request, services are stopped and the worktree removed only when clean-worktree
 reclaim is enabled; otherwise the archive keeps both. Reusable sandbox leases and parent and dependent
-wakes also behave as after an ordinary terminal close. The audit records
+wakes, recovery actions, routine runs and agent goals also behave as after an
+ordinary terminal close. The audit records
 the actor, reason, workspace and before/after status versions; done dispositions
 also enter the existing board-bypass tier census. The board's disposition does
 not create a review decision, repository delivery or tier evidence. It does not

@@ -32,6 +32,10 @@ import {
   issueComments,
   issueDocuments,
   issueExecutionDecisions,
+  issueInboxArchives,
+  issueRecoveryActions,
+  routineRuns,
+  routines,
   issueRelations,
   issueDeliveryReceipts,
   issues,
@@ -724,16 +728,18 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       }
     });
 
-    it("rolls back status, comment and census when the disposition audit fails", async () => {
+    it.each([
+      "issue.updated", "issue.record_only_disposition", "issue.done_tier_declaration_skipped",
+    ])("rolls back status, comment, workspace and every activity when %s fails", async action => {
       const fixture = await dispositionFixture();
       const before = await snapshot(fixture);
       await db.execute(sql`create function test_refuse_record_disposition_audit() returns trigger language plpgsql as $$
         begin
-          if new.action = 'issue.record_only_disposition' then raise exception 'disposition audit refused'; end if;
+          if new.action = TG_ARGV[0] then raise exception 'disposition audit refused'; end if;
           return new;
         end $$`);
       await db.execute(sql`create trigger refuse_record_disposition_audit before insert on activity_log
-        for each row execute function test_refuse_record_disposition_audit()`);
+        for each row execute function test_refuse_record_disposition_audit(${sql.raw(`'${action}'`)})`);
       try {
         expect((await dispose(fixture)).status).toBe(500);
         expect(await snapshot(fixture)).toEqual(before);
@@ -855,6 +861,77 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       expect(sandboxDestroySpy).toHaveBeenCalledWith(expect.objectContaining({
         companyId: fixture.companyId, issueId: fixture.issueId, executionWorkspaceId: fixture.executionWorkspaceId,
       }));
+    });
+
+    it.each([
+      ["close_record_only", "done"], ["cancel_record_only", "cancelled"],
+    ])("publishes the ordinary issue.updated row for %s", async (disposition, status) => {
+      const fixture = await dispositionFixture();
+      const archivedAt = new Date(Date.now() - 1_000);
+      await db.insert(issueInboxArchives).values({
+        companyId: fixture.companyId, issueId: fixture.issueId, userId: "cloud-user-1", archivedAt,
+      });
+      const inbox = async () => (await issueService(db).list(fixture.companyId, { inboxArchivedByUserId: "cloud-user-1" }))
+        .map(row => row.id);
+      expect(await inbox()).not.toContain(fixture.issueId);
+      const events: unknown[] = [];
+      deletionEventBus.forPlugin(`test.disposition-${fixture.issueId}`)
+        .subscribe("issue.updated", { companyId: fixture.companyId }, async event => { events.push(event); });
+
+      expect((await dispose(fixture, { ...fixture.body, disposition })).status).toBe(200);
+
+      const rows = await db.select().from(activityLog).where(and(
+        eq(activityLog.entityId, fixture.issueId), eq(activityLog.action, "issue.updated"),
+      ));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ actorType: "user", actorId: "cloud-user-1", details: {
+        status, identifier: fixture.identifier, _previous: { status: "in_progress" },
+        changes: { status: { from: "in_progress", to: status } },
+      } });
+      await vi.waitFor(() => expect(events).toEqual([expect.objectContaining({
+        eventType: "issue.updated", entityId: fixture.issueId, actorId: "cloud-user-1",
+        payload: expect.objectContaining({ status, _previous: expect.objectContaining({ status: "in_progress" }) }),
+      })]));
+      await db.update(issueInboxArchives).set({ archivedAt }).where(eq(issueInboxArchives.issueId, fixture.issueId));
+      expect((await inbox()).includes(fixture.issueId)).toBe(status === "done");
+    });
+
+    it("clears the monitor, pending stage and recovery action and finishes the routine run", async () => {
+      const fixture = await dispositionFixture();
+      const nextCheckAt = new Date(Date.now() + 3_600_000);
+      const [routine] = await db.insert(routines).values({ companyId: fixture.companyId, title: "Report" }).returning();
+      const [run] = await db.insert(routineRuns).values({
+        companyId: fixture.companyId, routineId: routine!.id, source: "manual",
+        status: "issue_created", linkedIssueId: fixture.issueId,
+      }).returning();
+      const stage = (fixture.policy.stages as { id: string }[])[0]!;
+      const [issue] = await db.update(issues).set({
+        originKind: "routine_execution", originRunId: run!.id, monitorNextCheckAt: nextCheckAt,
+        executionPolicy: { ...fixture.policy, monitor: { nextCheckAt: nextCheckAt.toISOString(), scheduledBy: "board" } },
+        executionState: {
+          status: "pending", currentStageId: stage.id, currentStageIndex: 0, currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: fixture.rulerAgentId, userId: null },
+          returnAssignee: { type: "agent", agentId: fixture.closerAgentId, userId: null },
+          completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+        },
+      }).where(eq(issues.id, fixture.issueId)).returning();
+      const [action] = await db.insert(issueRecoveryActions).values({
+        companyId: fixture.companyId, sourceIssueId: fixture.issueId, kind: "missing_disposition",
+        ownerAgentId: fixture.closerAgentId, cause: "missing_disposition", fingerprint: randomUUID(),
+        nextAction: "Record a disposition.",
+      }).returning();
+
+      const response = await dispose(fixture, { ...fixture.body, expectedStatusVersion: issue!.statusVersion });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+
+      const [saved] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+      expect(saved).toMatchObject({ status: "done", monitorNextCheckAt: null });
+      expect(saved!.executionPolicy).not.toHaveProperty("monitor");
+      expect(saved!.executionState?.status).not.toBe("pending");
+      const [resolved] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id));
+      expect(resolved!.status).toBe("cancelled");
+      const [finished] = await db.select().from(routineRuns).where(eq(routineRuns.id, run!.id));
+      expect(finished!.status).toBe("completed");
     });
 
     it.each(["todo", "blocked"])("disposes an open %s card", async status => {

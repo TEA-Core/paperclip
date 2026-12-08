@@ -6,14 +6,15 @@ import { logActivityInTransaction, publishActivity, type ActivityPublication } f
 import { readPullRequestWorkProductLinks, unpaidLandingDebt } from "./done-transition-guard.js";
 import { acquireExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { findLiveIssueExecutionHolder } from "./issue-execution-lease.js";
-import { executeIssuePostCommitActions, issueService, type IssuePostCommitAction } from "./issues.js";
+import { applyIssueMonitorPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "./issue-execution-policy.js";
+import { executeIssuePostCommitActions, issueService, recordedLostFutureMonitorCheck, type IssuePostCommitAction } from "./issues.js";
 import { resolveLinkedPullRequestsWithState } from "./merge-arming.js";
 
 export async function recordOnlyDisposition(
   db: Db,
   subject: { id: string; companyId: string; executionWorkspaceId: string | null },
   input: RecordOnlyDisposition,
-  actor: { userId: string; boardApiKeyId: string | null; privileged: boolean },
+  actor: { userId: string; boardApiKeyId: string | null; privileged: boolean; authorizationReason: string },
   relayStop: boolean,
 ) {
   const publications: ActivityPublication[] = [];
@@ -84,8 +85,15 @@ export async function recordOnlyDisposition(
       if (otherIssue) throw conflict("Another open card uses this execution workspace.");
     }
     const status = input.disposition === "close_record_only" ? "done" : "cancelled";
+    const policy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
+    const stateCleanup = parseIssueExecutionState(issue.executionState)?.status === "pending" ? { executionState: null } : {};
+    const { patch: monitorPatch } = applyIssueMonitorPolicyTransition({
+      issue: { ...issue, ...stateCleanup }, policy, previousPolicy: policy, requestedStatus: status,
+      requestedAssigneePatch: {}, actor: { userId: actor.userId },
+    });
+    const updateFields = { status, ...stateCleanup, ...monitorPatch };
     const updated = await svc.update(issue.id, {
-      status, actorUserId: actor.userId, boardApiKeyId: actor.boardApiKeyId, companyGuard: issue.companyId,
+      ...updateFields, actorUserId: actor.userId, boardApiKeyId: actor.boardApiKeyId, companyGuard: issue.companyId,
     }, tx, publications, actions);
     if (!updated) throw notFound("Issue not found");
     const comment = await svc.addComment(issue.id,
@@ -95,6 +103,21 @@ export async function recordOnlyDisposition(
       companyId: issue.companyId, actorType: "user" as const, actorId: actor.userId,
       boardApiKeyId: actor.boardApiKeyId, entityType: "issue", entityId: issue.id,
     };
+    const changes = updated.changes ?? {};
+    await logActivityInTransaction(transaction, {
+      ...attribution, action: "issue.updated", details: {
+        ...updateFields, identifier: updated.identifier, authorizationReason: actor.authorizationReason, changes,
+        _previous: Object.fromEntries(Object.entries(changes).map(([key, change]) => [key, change.from])),
+      },
+    }, publications);
+    if (issue.monitorNextCheckAt && !updated.monitorNextCheckAt && !recordedLostFutureMonitorCheck(updated)) {
+      await logActivityInTransaction(transaction, {
+        ...attribution, action: "issue.monitor_cleared", details: {
+          identifier: updated.identifier, previousNextCheckAt: issue.monitorNextCheckAt.toISOString(),
+          reason: status, notes: issue.monitorNotes,
+        },
+      }, publications);
+    }
     await logActivityInTransaction(transaction, {
       ...attribution, action: "issue.record_only_disposition", details: {
         disposition: input.disposition, reason: input.reason, actorUserId: actor.userId,
@@ -109,7 +132,7 @@ export async function recordOnlyDisposition(
       },
     }, publications);
     const stopRelay = relayStop ? await svc.addStopRelayCommentIfNeeded(updated, tx) : null;
-    return { issue: updated, stopRelay };
+    return { issue: updated, previousStatus: issue.status, commentId: comment.id, stopRelay };
   });
   for (const publication of publications) publishActivity(publication);
   await executeIssuePostCommitActions(db, actions);
