@@ -127,6 +127,7 @@ describeEmbeddedPostgres("approval-arming refusal on a closing transition (SUP-1
   }, 60_000);
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 5 });
     await tempDb?.cleanup();
     delete process.env.PAPERCLIP_DATABASE_RESTORE_IN_PROGRESS;
   });
