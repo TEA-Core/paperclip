@@ -475,7 +475,14 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).not.toBe(holderRunId);
   });
 
-  it("retains a checkout-only saved handoff without borrowing header cancellation authority", async () => {
+  it.each([
+    ["without contention", 0, "40P01", false],
+    ["after one deadlock", 1, "40P01", false],
+    ["after two deadlocks", 2, "40P01", false],
+    ["after exhausted deadlocks", 3, "40P01", false],
+    ["after a non-retryable failure", 1, "P0001", false],
+    ["behind a competing issue writer", 0, "40P01", true],
+  ] as const)("retains a checkout-only saved handoff without borrowing header cancellation authority %s", async (_label, failures, code, holdRow) => {
     const { coderAgentId, reviewerAgentId, issueId, holderRunId, client } =
       await seedStageHandoff(() => ({ issueId: randomUUID(), wakeReason: "issue_assigned" }));
     await db.update(issues).set({
@@ -502,11 +509,73 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
     ));
     expect(deferred).toMatchObject({ status: "deferred_issue_execution", runId: null });
-    await heartbeat.cancelRun(holderRunId, "The legacy issuer stopped", { suppressImmediateRecovery: true });
-    const [promoted] = await db.select().from(agentWakeupRequests)
-      .where(eq(agentWakeupRequests.id, deferred!.id));
-    expect(promoted).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
-    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBe(promoted.runId);
+    if (failures) {
+      await db.execute(sql.raw("CREATE SEQUENCE test_checkout_promotion_faults"));
+      await db.execute(sql.raw(`CREATE FUNCTION test_checkout_promotion_failure() RETURNS trigger
+        LANGUAGE plpgsql AS $$ BEGIN
+          IF NEW.context_snapshot->>'issueId' = '${issueId}'
+            AND nextval('test_checkout_promotion_faults') <= ${failures} THEN
+            RAISE EXCEPTION USING ERRCODE = '${code}', MESSAGE = 'test promotion transaction failure';
+          END IF;
+          RETURN NEW;
+        END $$`));
+      await db.execute(sql.raw(`CREATE TRIGGER test_checkout_promotion_failure BEFORE INSERT ON heartbeat_runs
+        FOR EACH ROW EXECUTE FUNCTION test_checkout_promotion_failure()`));
+    }
+    const barrier = new EventEmitter();
+    const entered = once(barrier, "entered");
+    const writer = holdRow ? db.transaction(async tx => {
+      await tx.execute(sql`SELECT id FROM issues WHERE id = ${issueId} FOR UPDATE`);
+      const released = once(barrier, "release");
+      barrier.emit("entered");
+      await released;
+    }) : null;
+    if (writer) await entered;
+    try {
+      const cancellation = heartbeat.cancelRun(holderRunId, "The legacy issuer stopped", { suppressImmediateRecovery: true });
+      if (writer) {
+        try {
+          await vi.waitFor(async () => {
+            const waiting = await db.execute(sql`SELECT pid FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'
+                AND query LIKE '%issues%'`);
+            expect(waiting.length).toBeGreaterThan(0);
+          }, { timeout: 10_000 });
+        } finally {
+          barrier.emit("release");
+          await writer;
+          await cancellation;
+        }
+      }
+      await cancellation;
+      expect((await heartbeat.getRun(holderRunId))?.status).toBe("cancelled");
+      const [promoted] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, deferred!.id));
+      const shouldPromote = failures < 3 && code === "40P01";
+      expect(promoted).toMatchObject(shouldPromote
+        ? { status: "queued", reason: "issue_execution_promoted" }
+        : { status: "deferred_issue_execution", reason: "issue_execution_deferred", runId: null });
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBe(promoted.runId);
+      const successors = await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.agentId, reviewerAgentId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+      ));
+      expect(successors).toEqual(shouldPromote
+        ? [expect.objectContaining({ id: promoted.runId, status: "queued" })]
+        : []);
+      if (failures) {
+        const [fault] = await db.execute(sql`SELECT last_value::int AS attempts FROM test_checkout_promotion_faults`);
+        expect(fault.attempts).toBe(code === "40P01" ? Math.min(failures + 1, 3) : 1);
+      }
+    } finally {
+      barrier.emit("release");
+      await writer;
+      if (failures) {
+        await db.execute(sql.raw("DROP TRIGGER test_checkout_promotion_failure ON heartbeat_runs"));
+        await db.execute(sql.raw("DROP FUNCTION test_checkout_promotion_failure()"));
+        await db.execute(sql.raw("DROP SEQUENCE test_checkout_promotion_faults"));
+      }
+    }
   });
 
   // A resolved issuer without matching issue context still gets the normal
