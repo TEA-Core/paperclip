@@ -27,12 +27,9 @@ for (const mobile of [false, true]) test(`Mine retains Inbox behavior inside Tas
       title: "Unread personal task", status: "todo", assigneeAgentId: agent.id,
     } }));
     const read = await json(await request.post(`/api/companies/${company.id}/issues`, { data: { title: "Read personal task", status: "todo" } }));
-    await expect.poll(async () => {
-      const comments = await json(await request.get(`/api/issues/${unread.id}/comments`));
-      return comments.some((comment: { authorAgentId: string | null }) => comment.authorAgentId === agent.id);
-    }, { timeout: 30_000 }).toBe(true);
-    await json(await request.post(`/api/agents/${agent.id}/pause`, { data: {} }));
-    await json(await request.patch(`/api/issues/${unread.id}`, { data: { assigneeAgentId: null } }));
+    // The fixture comments and parks the task in backlog. Once its runs settle,
+    // no later agent comment can mark the task unread again.
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${unread.id}`))).status, { timeout: 30_000 }).toBe("backlog");
     await expect.poll(async () => {
       const runs = await json(await request.get(`/api/companies/${company.id}/heartbeat-runs?agentId=${agent.id}`));
       return runs.filter((run: { status: string }) => ["queued", "running", "scheduled_retry"].includes(run.status));
