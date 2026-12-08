@@ -1492,11 +1492,30 @@ export function createHeartbeatScheduling(
     }
   }
 
+  // fork-specific: a blocked self-park — a usable unblockDescriptor (non-blank
+  // action) whose explicit `{ agentId }` owner is the issue's current assignee
+  // agent. The firstmate_external facade parks cards this way; the park is
+  // deliberate and names its own unblock path, so a scheduled monitor must not
+  // re-wake the same agent into the park. Mirrors `isSelfOwnedDescriptorPark`
+  // in recovery/service.ts. A descriptor with no/other/board/user owner, or a
+  // blank action, is not a self-park and keeps its monitor.
+  function issueMonitorSelfParkSql() {
+    return and(
+      eq(issues.status, "blocked"),
+      sql`${issues.unblockDescriptor} is not null`,
+      sql`btrim(coalesce(${issues.unblockDescriptor}->>'action', '')) <> ''`,
+      sql`jsonb_typeof(${issues.unblockDescriptor}->'owner') = 'object'`,
+      sql`(${issues.unblockDescriptor}->'owner'->>'agentId' = ${issues.assigneeAgentId}::text) is true`,
+    )!;
+  }
+
   // Dispatch eligibility for a scheduled monitor, independent of time and of
   // an in-flight claim: no human assignee, an agent assignee or the default
   // `wake_owner` policy, and a dispatchable status. `tickDueIssueMonitors` and
   // the unfireable scan both derive from this one predicate so the two stay
-  // exact complements.
+  // complements, except that a deliberate self-park (above) is excluded from
+  // both: it never fires and is not reported as unfireable. No data write: the
+  // schedule stays armed and fires again if the park ends.
   function issueMonitorEligibleSql() {
     return and(
       isNull(issues.assigneeUserId),
@@ -1505,6 +1524,7 @@ export function createHeartbeatScheduling(
         sql`coalesce(${issues.executionPolicy}->'monitor'->>'recoveryPolicy', 'wake_owner') = 'wake_owner'`,
       ),
       inArray(issues.status, [...ISSUE_MONITOR_DISPATCH_STATUSES]),
+      sql`not (${issueMonitorSelfParkSql()})`,
     )!;
   }
 
@@ -1536,7 +1556,8 @@ export function createHeartbeatScheduling(
   // `issue.monitor_unfireable` row per due schedule so the loss is visible in
   // the issue activity API. Detection only: the monitor stays armed and no wake
   // is routed. A due, eligible monitor that only fails the claim check is an
-  // in-flight wake and is not reported.
+  // in-flight wake and is not reported. A blocked self-park is excluded here
+  // too: its silence is deliberate, not a lost monitor.
   //
   // A row whose `details.nextCheckAt` equals the current `monitorNextCheckAt`
   // marks that schedule as reported; a re-arm to another time is reported again
@@ -1576,6 +1597,7 @@ export function createHeartbeatScheduling(
             sql`${issues.monitorNextCheckAt} is not null`,
             lte(issues.monitorNextCheckAt, now),
             sql`not (${issueMonitorEligibleSql()})`,
+            sql`not (${issueMonitorSelfParkSql()})`,
             unreportedUnfireableIssueMonitorSql(),
           ),
         )
@@ -1728,7 +1750,7 @@ export function createHeartbeatScheduling(
     const [unfireable] = await db.select({ at: sql<string | null>`min(${issues.monitorNextCheckAt})` })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
       .where(and(eq(companies.status, "active"), sql`${issues.monitorNextCheckAt} is not null`,
-        sql`not (${issueMonitorEligibleSql()})`, unreportedUnfireableIssueMonitorSql()));
+        sql`not (${issueMonitorEligibleSql()})`, sql`not (${issueMonitorSelfParkSql()})`, unreportedUnfireableIssueMonitorSql()));
     const deadlines = [row?.at, unfireable?.at].filter((at): at is string => at != null)
       .map(at => new Date(at).getTime());
     return deadlines.length ? Math.min(...deadlines) : null;

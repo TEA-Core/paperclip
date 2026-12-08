@@ -335,6 +335,59 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(activity).not.toContain("issue.monitor_unfireable");
   });
 
+  // fork-specific: a self-owned descriptor park (firstmate_external facade)
+  // is a deliberate park by the assignee; its armed monitor must not re-wake it.
+  it("does not fire a due monitor for a blocked self-parked issue", async () => {
+    const { issueId, agentId, nextCheckAt } = await seedFixture({ issueStatus: "blocked" });
+    await db.update(issues).set({
+      unblockDescriptor: { owner: { agentId }, action: "Resume once the external reply lands" },
+    }).where(eq(issues.id, issueId));
+    const heartbeat = heartbeatService(db);
+
+    expect(await heartbeat.nextIssueMonitorAt()).toBeNull();
+    const result = await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"));
+
+    expect(result).toMatchObject({ checked: 0, triggered: 0 });
+    expect((await db.select().from(agentWakeupRequests)).filter((wake) => wake.reason === "issue_monitor_due")).toHaveLength(0);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    // No data write: the schedule stays armed and fires again if the park ends.
+    expect(issue.monitorNextCheckAt).toEqual(nextCheckAt);
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+    expect(activity.map((row) => row.action)).not.toContain("issue.monitor_unfireable");
+    expect(activity.map((row) => row.action)).not.toContain("issue.monitor_triggered");
+  });
+
+  it("still fires a due monitor for a blocked issue with no unblock descriptor", async () => {
+    const { issueId, agentId } = await seedFixture({ issueStatus: "blocked" });
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"));
+
+    expect(result.triggered).toBe(1);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)))
+      .filter((wake) => wake.reason === "issue_monitor_due")).toHaveLength(1);
+    expect(issueId).toBeTruthy();
+  });
+
+  it.each([
+    ["a descriptor owned by another agent", (agentId: string) => ({ owner: { agentId: randomUUID() }, action: "Peer agent must act" })],
+    ["a board-owned descriptor", () => ({ owner: "board" as const, action: "Board must act" })],
+    ["a user-owned descriptor", () => ({ owner: { userId: randomUUID() }, action: "A user must act" })],
+    ["a self-owned descriptor with a blank action", (agentId: string) => ({ owner: { agentId }, action: "  " })],
+  ])("still fires a due monitor for a blocked issue with %s", async (_label, makeDescriptor) => {
+    const { issueId, agentId } = await seedFixture({ issueStatus: "blocked" });
+    await db.update(issues).set({
+      unblockDescriptor: makeDescriptor(agentId) as typeof issues.$inferInsert.unblockDescriptor,
+    }).where(eq(issues.id, issueId));
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"));
+
+    expect(result.triggered).toBe(1);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)))
+      .filter((wake) => wake.reason === "issue_monitor_due")).toHaveLength(1);
+  });
+
   it("preserves a due monitor through native execution and dispatches once after release", async () => {
     const { companyId, issueId, agentId, nextCheckAt } = await seedFixture();
     const runId = randomUUID();
