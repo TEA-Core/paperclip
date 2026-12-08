@@ -4323,12 +4323,6 @@ export function agentRoutes(
         limit: ISSUE_LIST_DEFAULT_LIMIT,
       }),
     ]);
-    const merged = new Map<string, (typeof assigneeRows)[number]>();
-    for (const row of assigneeRows) merged.set(row.id, row);
-    for (const row of reviewRows) {
-      if (!merged.has(row.id)) merged.set(row.id, row);
-    }
-    const rows = [...merged.values()];
     const rows = await issuesSvc.list(req.actor.companyId, {
       readCondition: await issueReadSqlCondition(db, req.actor),
       assigneeAgentId: req.actor.agentId,

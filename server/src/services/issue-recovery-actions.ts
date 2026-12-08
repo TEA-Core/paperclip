@@ -1070,7 +1070,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
           // Only suppress when the cited run really is the issue's latest run.
           if (latestIssueRunId != null && latestIssueRunId === staleRunId) {
             const [escalated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
-              await notifyIssueRecovery(tx, { companyId: input.companyId });
+              await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
               await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
               await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
               return tx
@@ -1119,7 +1119,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
           // signal. Mint the same terminal board-facing shape, just without the
           // stale-run citation.
           const [escalated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
-            await notifyIssueRecovery(tx, { companyId: input.companyId });
+            await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
             await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
             await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
             return tx
@@ -1188,10 +1188,6 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
         ))
         .returning();
       }, { companyId: input.companyId });
-          .insert(issueRecoveryActions)
-          .values(buildInsertValues(input, ownerType, now))
-          .returning();
-      }, { companyId: input.companyId, issueId: input.sourceIssueId });
       return toReadModel(created!);
     } catch (error) {
       if (!isUniqueRecoveryActionConflict(error)) throw error;

@@ -2898,8 +2898,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
       // The shared prover (Phase 2): a controller of another boot whose
       // recorded process is proven gone holds no lease and needs no age guard.
-      const legacyControllerGone = run.runtimeMode === "legacy" && run.controllerBootId !== legacyControllerBootId
-        && await legacyControllerProvenGone(run);
       // Upstream #13285: a legacy run whose controller lease is still live belongs to that
       // controller, possibly another container during an overlapping deployment. A stillborn run
       // tracked by THIS process keeps the fork's bypass (SUP-9551): its executor renews the lease
@@ -2908,7 +2906,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // activeRunExecutions, so a stillborn run with a live lease that is NOT tracked here is
       // renewed by another live controller, which reaps it itself through this same bypass.
       const stillbornLocal = stillborn && locallyTracked;
-      const legacyLease = stillbornLocal ? null : await liveLegacyControllerExpiresAt(db, run);
       const legacyControllerProof = run.runtimeMode === "legacy" && run.controllerBootId !== legacyControllerBootId
         ? await proveLegacyController(run) : null;
       const legacyControllerGone = legacyControllerProof?.verdict === "gone";
@@ -3075,8 +3072,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         readNonEmptyString(runContext.wakeReason) === "issue_monitor_due" &&
         monitorNextCheckAt !== undefined &&
         (!monitorNextCheckAt || monitorNextCheckAt.getTime() <= now.getTime());
-      const revokedState = await revokeExpiredLegacyControllerWithState(db, run);
-      if (!revokedState && !stillbornLocal) continue;
       const reclaimPortablePreparation = priorBootSetupExpired && adapterType === "paperclip_runner" && run.scopeKind === "issue" && run.issueId
         ? portableTaskPreparationLeaseId(db, run) : undefined;
       const revokedState = await revokeExpiredLegacyControllerWithState(db, run, reclaimPortablePreparation);
@@ -3196,7 +3191,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           processGroupId: run.processGroupId ?? null,
         }
         : null;
-      const baseMessage = buildProcessLossMessage(settledRun);
       const processLossDiagnostic = buildProcessLossDiagnostic({
         run: settledRun,
         nowMs: Date.now(),
@@ -3338,7 +3332,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
       await finalizeAgentStatus(run.agentId, "failed", baseMessage, {
         errorCode: reapErrorCode,
-        wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
         wasFirstHeartbeat: timerClaimWasFirstHeartbeat(settledRun),
       });
       await startNextQueuedRunForAgent(run.agentId);

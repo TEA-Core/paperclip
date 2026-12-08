@@ -369,9 +369,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         // into a workspace validation failure that masks the real reason the run failed.
         const enforceFinalizeBranchValidity = status === "succeeded";
         try {
-          const branchInspection = await inspectFinalizeWorkspaceBranch();
-        if (status === "succeeded") {
-          const branchInspection = await inspectFinalizeWorkspaceBranch(workspaceRecord, plan);
+          const branchInspection = await inspectFinalizeWorkspaceBranch(persistedExecutionWorkspace, pluginWorkspaceFinalizationPlan);
           if (branchInspection) {
             let inspection = branchInspection.inspection;
             const initialManagedGitWorktreeBranch =
@@ -743,7 +741,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
               managedAiCredentialHome: managedAiRuntime ? String((managedAiRuntime.config.env as Record<string, unknown>).CODEX_HOME) : undefined,
-              dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && parseObject(resolvedConfig).dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
               runnerEnvironment: {

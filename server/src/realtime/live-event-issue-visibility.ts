@@ -39,6 +39,7 @@ const LIVE_EVENT_ISSUE_SCOPE: Record<LiveEventType, "none" | "activity" | "run" 
   "heartbeat.run.queued": "none",
   "heartbeat.run.status": "run",
   "heartbeat.run.progress": "run",
+  "heartbeat.run.tool_progress": "run",
   "heartbeat.run.event": "run",
   "heartbeat.run.log": "run",
   "heartbeat.run.activity": "run",

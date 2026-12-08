@@ -29,7 +29,7 @@ import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@pap
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
 import { localAgentProcessBoundary, type LocalAgentProcessBoundary } from "./local-agent-process-boundary.js";
-import { resolveRequestRunIdentity } from "../services/run-identity.js";
+import { captureRunIdentity, resolveRequestRunIdentity } from "../services/run-identity.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -113,6 +113,26 @@ const responsibleUserMembershipsStatement = preparedStatement(db => responsibleU
   companyId: sql.placeholder("companyId"),
   userId: sql.placeholder("userId"),
 }).prepare("responsible_user_memberships"));
+
+async function resolveLegacyRunResponsibleUserId(
+  db: Db,
+  input: { companyId: string; agentId: string; runId: string },
+) {
+  if (!isUuidLike(input.runId)) return null;
+  const run = await db
+    .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.id, input.runId),
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.agentId, input.agentId),
+      ),
+    )
+    .then((rows) => rows[0] ?? null);
+  return normalizeOptionalString(run?.responsibleUserId);
+}
+
 
 export async function loadResponsibleUserMemberships(
   db: Db,
@@ -246,10 +266,6 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       if (clockExpired()) return;
       (rawNext as (e?: unknown) => void)(err);
     };
-  const localBoundary = opts.deploymentMode === "local_trusted"
-    ? opts.localAgentProcessBoundary === undefined ? localAgentProcessBoundary() : opts.localAgentProcessBoundary
-    : null;
-  const authenticate: RequestHandler = async (req, _res, next) => {
     req.actor =
       opts.deploymentMode === "local_trusted"
         ? {
@@ -334,10 +350,6 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           return;
         }
       }
-      if (req.actor.source === "local_implicit"
-        && !(await localBoundary?.grantsImplicitBoard(req.socket))) {
-        req.actor = { type: "none", source: "none" };
-      }
       if (runIdHeader) req.actor.runId = runIdHeader;
       next();
       return;
@@ -349,8 +361,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    const verifiedClaims = verifyLocalAgentJwt(token);
-    const boardKey = verifiedClaims ? null : await boardAuth.findBoardApiKeyByToken(token);
+    const boardKey = await boardAuth.findBoardApiKeyByToken(token);
     if (boardKey) {
       if (boardKey.scope === "read_only" && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         next(forbidden("read_only board API key cannot perform write operations"));
@@ -380,20 +391,25 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       }
     }
 
-    const key = verifiedClaims ? null : await db
+    const tokenHash = hashToken(token);
+    const key = await db
       .select()
       .from(agentApiKeys)
-      .where(and(eq(agentApiKeys.keyHash, hashToken(token)), isNull(agentApiKeys.revokedAt)))
+      .where(and(eq(agentApiKeys.keyHash, tokenHash), isNull(agentApiKeys.revokedAt)))
       .then((rows) => rows[0] ?? null);
 
     if (!key) {
-      const claims = verifiedClaims;
+      const claims = verifyLocalAgentJwt(token);
       if (!claims) {
         next(unauthorized(invalidAgentTokenMessage(token)));
         return;
       }
 
-      const agentRecord = await loadAgentAuthentication(db, claims.sub);
+      const agentRecord = await db
+        .select()
+        .from(agents)
+        .where(eq(agents.id, claims.sub))
+        .then((rows) => rows[0] ?? null);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
         next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -442,17 +458,14 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;
         res.status(403).json({ error: conversation ? "This conversation turn was cancelled" : "This run was cancelled",
-        if (agentRunSupersededByFreshContinuation(identityRun)) {
-          _res.status(403).json({ error: "A newer run continues this task. End the turn.", code: "agent_run_superseded" });
-          return;
-        }
-        _res.status(403).json({ error: conversation ? "This conversation turn was cancelled" : "This run was cancelled",
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
         return;
       }
-      if (identityRun) {
-        Object.assign(identityRun, await resolveRequestRunIdentity(db,
-          { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
+      if (identityRun?.activeIdentityContextId && identityRun.status === "running") {
+        const captured = await captureRunIdentity(db, { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id },
+          { readScope: "request_authentication" });
+        identityRun.activeIdentityContextId = captured.context?.id ?? null;
+        identityRun.responsibleUserId = captured.context?.responsibleUserId ?? null;
       }
       if (claims.authorizing_user_id) {
         // This signed projection exists only for internal native tools. Recheck
@@ -481,9 +494,11 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ? identityRun.responsibleUserId
         : claims.responsible_user_id !== undefined
         ? normalizeOptionalString(claims.responsible_user_id)
-        : isUuidLike(claims.run_id)
-        ? normalizeOptionalString(identityRun?.responsibleUserId)
-        : null;
+        : await resolveLegacyRunResponsibleUserId(db, {
+            companyId: claims.company_id,
+            agentId: claims.sub,
+            runId: claims.run_id,
+          });
       const onBehalfOfMemberships = await loadResponsibleUserMemberships(db, {
         companyId: claims.company_id,
         userId: onBehalfOfUserId,
@@ -511,7 +526,11 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       .set({ lastUsedAt: new Date() })
       .where(eq(agentApiKeys.id, key.id));
 
-    const agentRecord = await loadAgentAuthentication(db, key.agentId);
+    const agentRecord = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, key.agentId))
+      .then((rows) => rows[0] ?? null);
 
     if (!agentRecord || agentRecord.companyId !== key.companyId) {
       next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));

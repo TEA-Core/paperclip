@@ -3713,8 +3713,26 @@ export function stripPaperclipSessionMetadataFromSessionParams(
 // pass the model as an independent per-run flag), so routine model swaps must
 // preserve it. Genuine config drift (adapter, instructions, secrets,
 // envBindings, runtimeSkills, workspace) still resets via the category diff.
+function readConfiguredModelFromSessionParams(
+  sessionParams: Record<string, unknown> | null | undefined,
+) {
+  return readNonEmptyString(sessionParams?.[SESSION_CONFIGURED_MODEL_KEY]);
+}
+
+export function shouldResetTaskSessionForModelChange(input: {
+  configuredModel?: string | null;
+  taskSessionParams: Record<string, unknown> | null | undefined;
+}) {
+  const { configuredModel, taskSessionParams } = input;
+  if (!configuredModel || !taskSessionParams) return false;
+  const sessionModel = readConfiguredModelFromSessionParams(taskSessionParams);
+  return !!sessionModel && sessionModel !== configuredModel;
+}
+
+
 export function resolveTaskSessionConfigFreshness(input: {
   hasTaskSession: boolean;
+  configuredModel?: string | null;
   taskSessionParams: Record<string, unknown> | null | undefined;
   configMetadata: EffectiveRunSessionConfigMetadata | null;
   compatibleConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
@@ -3732,7 +3750,21 @@ export function resolveTaskSessionConfigFreshness(input: {
   }
 
   const reasons: string[] = [];
-  const storedConfig = readConfigFingerprintFromSessionParams(input.taskSessionParams);
+  const storedConfig = readConfigFingerprintFromSessionParams(
+    input.taskSessionParams,
+  );
+  const taskSessionConfiguredModel = readConfiguredModelFromSessionParams(
+    input.taskSessionParams,
+  );
+  const modelChangedSinceTaskSession = shouldResetTaskSessionForModelChange({
+    configuredModel: input.configuredModel ?? null,
+    taskSessionParams: input.taskSessionParams,
+  });
+  if (modelChangedSinceTaskSession && taskSessionConfiguredModel) {
+    reasons.push(
+      `configured model changed from "${taskSessionConfiguredModel}" to "${input.configuredModel}"`,
+    );
+  }
 
   let changedCategories: EffectiveRunSessionConfigCategory[] = [];
   if (input.configMetadata) {

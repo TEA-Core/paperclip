@@ -1,7 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import { access } from "node:fs/promises";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
-import { restoreHoldReleasedForCurrentOwnerPredicate } from "../execution-blocker.js";
+import { restoreHoldReleasedForCurrentOwnerPredicate, getExecutionBlocker } from "../execution-blocker.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
@@ -42,8 +42,7 @@ import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
   LEGACY_DISPOSITION_REPAIR_INSTRUCTION, type LegacyDispositionEpisode,
 } from "./legacy-continuation.js";
-import { CONTROLLER_LEASE_LOST_FAILURE_CODE, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
-import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyControllerBootId, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
+import { CONTROLLER_LEASE_LOST_FAILURE_CODE, liveLegacyControllerExpiresAt, hasLiveLegacyController, legacyControllerBootId } from "../legacy-controller-lease.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
 // `instanceSettingsService` is NOT re-imported here: the fork already imports it
 // further down this same import block (upstream's copy would duplicate it).
@@ -178,7 +177,7 @@ import {
   OWNER_LIVE_HOLD_RECOVERY_KINDS,
   issueRecoveryActionService,
 } from "../issue-recovery-actions.js";
-import { issueRecoveryActionService, SOURCE_TERMINAL_RESOLUTION } from "../issue-recovery-actions.js";
+import { SOURCE_TERMINAL_RESOLUTION } from "../issue-recovery-actions.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../native-runtime/native-workspace-finalization-recovery-state.js";
@@ -221,7 +220,7 @@ import {
   findExistingIssueBlockersResolvedWakeForAnyKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
 } from "../issue-dependency-wakeups.js";
-import { evaluateAgentInvokabilityFromDb, type AgentInvokability } from "../agent-invokability.js";
+import { evaluateAgentInvokabilityFromDb, type AgentInvokability, type AgentOrgRow } from "../agent-invokability.js";
 import { isHeartbeatWakeOnDemandEnabled, parseHeartbeatPolicy } from "../heartbeat-policy.js";
 // SUP-15552: shared with the heartbeat skip write path. Imported from the
 // standalone classification module, not from heartbeat.ts, which imports THIS
@@ -231,9 +230,7 @@ import {
   readWakeIssueIdFromPayload,
 } from "../wake-skip-classification.js";
 import { getRunLogStore } from "../run-log-store.js";
-import { evaluateAgentInvokabilityFromDb, type AgentOrgRow } from "../agent-invokability.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
-import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import {
   DEFAULT_MAX_SUCCESSFUL_RUN_HANDOFF_ATTEMPTS,
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
@@ -287,7 +284,6 @@ import {
   isStrandedIssueRecoveryOriginKind,
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
-import { getExecutionBlocker } from "../execution-blocker.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, resolveCanonicalWikiMaintainerAgentId, wikiHandoffWriteWouldViolate } from "../issue-assignee-review-gate.js";
@@ -873,7 +869,7 @@ function assignedWorkSweepOwnsFailedRun(
 ) {
   return Boolean(latestRun && (issue.status === "todo" || issue.status === "in_progress") && !issue.assigneeUserId
     && issue.assigneeAgentId === agentId && latestRun.agentId === agentId
-    && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() <= STRANDED_CONTINUATION_MAX_AGE_MS
+    && Date.now() - new Date(latestRun.finishedAt ?? latestRun.createdAt ?? 0).getTime() <= STRANDED_CONTINUATION_MAX_AGE_MS
     && canContinueRecoveryRunAutomatically({ status: latestRun.status, errorCode: latestRun.errorCode, error: latestRun.error,
       retryOfRunId: latestRun.retryOfRunId ?? null, scheduledRetryReason: latestRun.scheduledRetryReason ?? null,
       contextSnapshot: latestRun.contextSnapshot as Record<string, unknown> | null, runnerProfileJson: latestRun.runnerProfileJson }));
@@ -2009,8 +2005,6 @@ export function recoveryService(
       episodeId: string;
     },
     runner: Db = db,
-  async function isAgentInvokable(
-    agent: AgentOrgRow | null | undefined,
   ) {
     const reasonPrefix = `external_pull_recovery_notice:${input.reason}:`;
     const episodePrefix = `${reasonPrefix}${input.issue.status}:${input.issue.assigneeAgentId ?? "none"}:`;
@@ -2055,12 +2049,15 @@ export function recoveryService(
     );
   }
 
-  async function getAgentInvokability(agent: typeof agents.$inferSelect | null | undefined, runner: Db = db): Promise<AgentInvokability> {
+  async function getAgentInvokability(agent: AgentOrgRow | null | undefined, runner: Db = db): Promise<AgentInvokability> {
     return evaluateAgentInvokabilityFromDb(runner, agent);
   }
 
-  async function isAgentInvokable(agent: typeof agents.$inferSelect | null | undefined, runner: Db = db) {
-    return (await getAgentInvokability(agent, runner)).invokable;
+  async function isAgentInvokable(
+    agent: AgentOrgRow | null | undefined,
+    _runner?: Db,
+  ) {
+    return (await evaluateAgentInvokabilityFromDb(db, agent)).invokable;
   }
 
   // SUP-17884 C2 liveness read: the agent's K most recent wake-request outcomes,
@@ -2239,32 +2236,6 @@ export function recoveryService(
   }
 
   async function hasOccupiedExecutionWorkspace(
-  /** When a terminal legacy run's executor is still finishing it, the time to
-   * look again; null when nothing settles it any more. In this process that is
-   * a live execution; another process proves it with its unexpired controller
-   * lease, which it clears once settlement (retry scheduling, claim release)
-   * is done. This process's own lease without a live execution is stale. */
-  async function terminalRunSettlingUntil(companyId: string, runId: string,
-    known?: { runtimeMode?: string | null; controllerBootId?: string | null }): Promise<Date | null> {
-    if (deps.liveRunExecutions?.has(runId)) return new Date(Date.now() + 30_000);
-    if (known?.runtimeMode !== undefined && (known.runtimeMode !== "legacy" || !known.controllerBootId
-      || known.controllerBootId === legacyControllerBootId)) return null;
-    const [run] = await db.select({ leaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
-        eq(heartbeatRuns.runtimeMode, "legacy"), sql`${heartbeatRuns.controllerBootId} is not null`,
-        sql`${heartbeatRuns.controllerBootId} <> ${legacyControllerBootId}`,
-        sql`${heartbeatRuns.controllerLeaseExpiresAt} > now()`));
-    return run?.leaseExpiresAt ?? null;
-  }
-
-  async function failedRunOwnsPreparationRetry(companyId: string, runId: string): Promise<boolean> {
-    if (!deps.ownsPreparationRetry || !deps.scheduleRecoveryRetry) return false;
-    const [run] = await db.select().from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-    return Boolean(run && deps.ownsPreparationRetry(run));
-  }
-
-  async function hasActiveExecutionPath(
     companyId: string,
     executionWorkspaceId: string,
     excludingIssueId: string,
@@ -2307,6 +2278,30 @@ export function recoveryService(
       ))
       .limit(1)
       .then((rows) => Boolean(rows[0]));
+  }
+  /** When a terminal legacy run's executor is still finishing it, the time to
+   * look again; null when nothing settles it any more. In this process that is
+   * a live execution; another process proves it with its unexpired controller
+   * lease, which it clears once settlement (retry scheduling, claim release)
+   * is done. This process's own lease without a live execution is stale. */
+  async function terminalRunSettlingUntil(companyId: string, runId: string,
+    known?: { runtimeMode?: string | null; controllerBootId?: string | null }): Promise<Date | null> {
+    if (deps.liveRunExecutions?.has(runId)) return new Date(Date.now() + 30_000);
+    if (known?.runtimeMode !== undefined && (known.runtimeMode !== "legacy" || !known.controllerBootId
+      || known.controllerBootId === legacyControllerBootId)) return null;
+    const [run] = await db.select({ leaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
+        eq(heartbeatRuns.runtimeMode, "legacy"), sql`${heartbeatRuns.controllerBootId} is not null`,
+        sql`${heartbeatRuns.controllerBootId} <> ${legacyControllerBootId}`,
+        sql`${heartbeatRuns.controllerLeaseExpiresAt} > now()`));
+    return run?.leaseExpiresAt ?? null;
+  }
+
+  async function failedRunOwnsPreparationRetry(companyId: string, runId: string): Promise<boolean> {
+    if (!deps.ownsPreparationRetry || !deps.scheduleRecoveryRetry) return false;
+    const [run] = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    return Boolean(run && deps.ownsPreparationRetry(run));
   }
 
   async function hasActiveExecutionPath(
@@ -4738,6 +4733,8 @@ export function recoveryService(
           SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON)
         ? null
         : routing.ownerAgentId;
+    const isProviderQuotaWait = recoveryCause === "provider_quota";
+    const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
     const now = new Date();
     const actions = isTransactionHandle(database) ? issueRecoveryActionService(database) : recoveryActionsSvc;
     const action = await actions.upsertSourceScoped({
@@ -4784,64 +4781,6 @@ export function recoveryService(
       evidenceOnCreate: !ownerAgentId && recoveryCause !== "provider_quota" && recoveryCause !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         ? { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY }
         : {},
-      nextAction: recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
-        ? "Choose and record a valid issue disposition without copying transcript content."
-        : recoveryCause === "process_lost"
-          ? "Retry the original assignee from durable progress without redoing completed steps."
-        : recoveryCause === "dispatch_unlaunched"
-          ? "Retry the original assignee from durable progress; the previous dispatch never registered a child process or environment lease."
-        : recoveryCause === "provider_quota"
-          ? "Wait for provider quota recovery, then retry the original assignee; do not wake a takeover owner."
-        : recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-          ? "Wait for your environment provider become available and try again."
-        : recoveryCause === "codex_output_inactivity_monitor"
-          ? "Retry the same agent from durable progress after the output-inactivity termination."
-        : recoveryCause === "workspace_validation_failed"
-          ? readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_branch_incoherence"
-            ? "Repair the source issue git worktree branch incoherence, or choose a new execution workspace, before resuming adapter execution."
-            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_live_contention"
-              ? "Wait for the other workspace's live run on this git worktree or branch to finish; recovery retries the original assignee afterwards."
-            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_fetch_failed"
-              ? "Recovery retries fetching the recorded branch from origin; if it keeps failing, check that origin is reachable and its credentials are valid."
-            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_switch_failed"
-              ? "Recovery retries switching the persisted git worktree to its recorded branch after a git command failed (for example a held index.lock); if it keeps failing, check the worktree's git state."
-            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_repair_busy"
-              ? "Recovery retries the workspace repair after the git index lock is released and the workspace's runtime services stop; if it keeps failing, stop them or remove a stale index.lock."
-            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_repointed"
-              ? "Check out or merge the recorded branch in the persisted git worktree, or reset the issue to a new execution workspace, then resolve this recovery action or comment on the issue to resume."
-            : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_base_materialization_failed"
-              ? "Repair the project workspace repository URL or clone access, or configure a local checkout cwd, before resuming adapter execution."
-            : !isNonRetryableWorkspaceValidation(readWorkspaceValidationPayload(input.latestRun))
-              ? "Recovery retries this workspace check because a git command could not run or read the worktree; if it keeps failing, repair the source issue git checkout."
-              : "Repair the source issue workspace link, project workspace cwd, or git checkout, then resolve this recovery action or comment on the issue to resume."
-        : recoveryCause === "configuration_incomplete"
-          // Upstream #12957 also reports a not-ready sandbox-provider plugin as
-          // `configuration_incomplete`. Binding a secret cannot clear that, so name the
-          // plugin remedy for it and keep the fork's secret-binding copy for every other
-          // configuration_incomplete cause (asserted by the SUP secret-binding tests).
-          // Upstream #13247 adds an unavailable AI Connection (`ai_connection_unavailable`).
-          // Nightly v2026.1027.0 adds `workspace_base_ref_unresolved` and a restricted
-          // workspace source; binding a secret cannot clear those either.
-          ? readConfigurationIncompletePayload(input.latestRun)?.reason === "workspace_base_ref_unresolved"
-            ? "Check the starting branch and repository access, then repair the task’s branch and retry the original assignee."
-          : readConfigurationIncompletePayload(input.latestRun)?.reason === "ai_connection_unavailable"
-            ? "Reconnect the selected AI account or choose an available connection, then continue the task."
-          : readConfigurationIncompletePayload(input.latestRun)?.reason === RESTRICTED_WORKSPACE_SOURCE_REASON
-            ? "Retry the task."
-          : readConfigurationIncompletePayload(input.latestRun)?.reason === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON
-            ? `The sandbox provider plugin named in the run failure is not ready; ${sandboxProviderPluginRemedy(
-                readNonEmptyString(readConfigurationIncompletePayload(input.latestRun)?.pluginStatus) ?? "error",
-              )}, then resume adapter execution.`
-            : "Bind the missing secret(s) named in the run failure to the agent/project/routine env before resuming adapter execution."
-        : recoveryCause === "execution_review_participant_recovery"
-          ? "Repair the failed review participant path, restore the source issue to in_review with a live reviewer, or record an intentional manual resolution."
-        : recoveryCause === "opencode_db_growth_limit"
-          ? "Change the command whose output streamed unbounded — redirect it to a file and report a bounded tail — before resuming the same work."
-        : "Restore a live execution path, fix the runtime/adapter failure, or record an intentional manual resolution.",
-      wakePolicy: recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-      evidenceOnCreate: isProviderQuotaWait || isEnvironmentProviderWait
-        ? {}
-        : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction:
         recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work."
@@ -4887,7 +4826,7 @@ export function recoveryService(
           reason: recoveryCause,
           preservesSourceAssignee: true,
         }
-        : recoveryCause === "provider_quota" && !ownerAgentId
+        : (recoveryCause as string) === "provider_quota" && !ownerAgentId
         ? {
           type: "monitor_only",
           reason: recoveryCause,
@@ -5831,8 +5770,6 @@ export function recoveryService(
               currentIssue.status === "done" ||
               currentIssue.status === "cancelled"
             ) return null;
-            await notifyScheduledRetryDispatch(tx, { companyId: input.issue.companyId });
-          scheduledRun = await db.transaction(async (tx) => {
             await notifyScheduledRetryDispatch(tx, { companyId: input.issue.companyId, issueId: input.issue.id });
             const wakeup = await tx
               .insert(agentWakeupRequests)
@@ -7538,7 +7475,7 @@ export function recoveryService(
       // Upstream #13809: settle an answered Slack conversation before recovery treats
       // it as stranded. Kept inside the per-issue isolation wrapper so one refused
       // settlement cannot abort the rest of the sweep.
-      if (handledIssueIds.has(issue.id)) continue;
+      if (handledIssueIds.has(issue.id)) return;
       if (issue.originKind === "chat_channel") {
         if (opts?.skipExternalConversationSettlement) {
 
@@ -7938,7 +7875,7 @@ export function recoveryService(
       if (settlingUntil) {
         opts?.onDeferredDeadline?.(settlingUntil.getTime());
         result.skipped += 1;
-        continue;
+        return;
       }
       if (latestRun?.agentId === agentId && isInteractionDeliveryDeniedRun(latestRun)) {
         result.skipped += 1;
@@ -8004,7 +7941,6 @@ export function recoveryService(
           details: {},
           invalidOrgChain: false,
         };
-      const agentInvokable = agentInvokability.invokable;
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
@@ -8036,6 +7972,9 @@ export function recoveryService(
         ? participantLatestRunForRecovery
         : latestRun;
       if (hasPendingRecoveryMonitor(issue, monitorRun, recoveryNow)) {
+        result.skipped += 1;
+        return;
+      }
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
@@ -8251,7 +8190,7 @@ export function recoveryService(
       }
       if (issue.status !== "in_review" && latestRun && !isTerminalIssueRun(latestRun)) {
         result.skipped += 1;
-        continue;
+        return;
       }
 
       if (await hasPendingWakeInteraction(db, issue.companyId, issue.id)) {
@@ -8739,8 +8678,6 @@ export function recoveryService(
                 `${consecutive} consecutive continuation wakes were cancelled while waiting on review. ` +
                 "Moving the issue to `blocked` so the missing execution path is visible for intervention.",
               agentInvokability: agentInvokability,
-                `Paperclip stopped trying to continue this task after ${consecutive} attempts in a row were cancelled ` +
-                "while it waited for review. Press Retry to start it again.",
             });
             if (updated) {
               result.escalated += 1;
@@ -9097,20 +9034,12 @@ export function recoveryService(
         if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
           if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
             result.skipped += 1;
-            continue;
+            return;
           }
           const updated = await escalateStrandedAssignedIssue({
             issue,
             previousStatus: "todo",
             latestRun,
-            notice: {
-              body:
-                "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
-                "but it still has no live execution path. " +
-                "Moving it to `blocked` so it is visible for intervention.",
-              title: "No live execution path",
-              tone: "danger",
-            },
             agentInvokability: agentInvokability,
             notice: buildNoRunningExecutionNoticeSeed({ status: "todo" }),
           });
@@ -9156,14 +9085,6 @@ export function recoveryService(
             previousStatus: "todo",
             latestRun,
             boardEscalation: true,
-            notice: {
-              body:
-                "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
-                "but the bounded retry budget is spent and it still has no live execution path. " +
-                "Moving it to `blocked` so it is visible for intervention.",
-              title: "No live execution path",
-              tone: "danger",
-            },
             notice: buildNoRunningExecutionNoticeSeed({ status: "todo" }),
           });
           if (updated) {
@@ -9370,7 +9291,6 @@ export function recoveryService(
           return;
         }
 
-        if (classification.kind === "non_retryable") {
           const databaseGrowthLimit =
             classification.errorCode === OPENCODE_DB_GROWTH_LIMIT_ERROR_CODE;
         // A failed run that stopped before provider work with a transient
@@ -9386,7 +9306,7 @@ export function recoveryService(
         const sweepOwnsFailure = !preparationRetry && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId);
         if (classification.kind === "non_retryable" && sweepOwnsFailure) {
           result.skipped += 1;
-          continue;
+          return;
         }
         if (classification.kind === "non_retryable" && !preparationRetry) {
           const updated = await escalateStrandedAssignedIssue({
@@ -9396,27 +9316,6 @@ export function recoveryService(
             ...(databaseGrowthLimit ? { recoveryCause: "opencode_db_growth_limit" as const } : {}),
             // The growth-limit case gets the remediation spelled out: without it
             // the next owner reads "non-retryable" and re-runs the same command.
-            notice: databaseGrowthLimit
-              ? {
-                body:
-                  "Paperclip terminated this issue's run because its OpenCode database grew past the " +
-                  "per-run budget. That is caused by a command whose output streams faster than the " +
-                  "database can absorb it — each output chunk is written as a full snapshot — so " +
-                  "retrying the same work would run the same command and fail the same way. " +
-                  "Moving it to `blocked` so the offending command can be " +
-                  "changed before resuming: redirect long or chatty command output to a file and " +
-                  "report a bounded slice of it (`cmd > /tmp/run.log 2>&1; tail -100 /tmp/run.log`).",
-                title: "OpenCode database growth limit",
-                tone: "danger",
-              }
-              : {
-                body:
-                  "Paperclip detected a non-retryable failure on this issue's continuation run " +
-                  `(\`${classification.errorCode}\`). Skipping automatic retries and moving it to \`blocked\` ` +
-                  "so it is visible for intervention.",
-                title: "Continuation failed",
-                tone: "danger",
-              },
             agentInvokability: agentInvokability,
             notice: nonRetryableContinuationNotice(),
           });
@@ -9441,7 +9340,6 @@ export function recoveryService(
         // (consecutive === 1) still gets its one free retry; once the same errorCode
         // has repeated with zero progress (consecutive >= 2) -- or the latest run was
         // already a continuation retry -- the cap applies.
-        if (didAutomaticRecoveryFail(latestRun, "issue_continuation_needed") || consecutive >= 2) {
         if (!preparationRetry && didAutomaticRecoveryFail(latestRun, "issue_continuation_needed")) {
           const { consecutive, latestFinishedAt } =
             await summarizeRecentContinuationRetries(
@@ -9452,21 +9350,13 @@ export function recoveryService(
             );
           if (consecutive >= classification.maxAttempts && sweepOwnsFailure) {
             result.skipped += 1;
-            continue;
+            return;
           }
           if (consecutive >= classification.maxAttempts) {
             const updated = await escalateStrandedAssignedIssue({
               issue,
               previousStatus: "in_progress",
               latestRun,
-              notice: {
-                body:
-                  "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live " +
-                  `execution disappeared, but it still has no live execution path${attemptCopy}. ` +
-                  "Moving it to `blocked` so it is visible for intervention.",
-                title: "No live execution path",
-                tone: "danger",
-              },
               agentInvokability: agentInvokability,
               notice: buildNoRunningExecutionNoticeSeed({ status: "in_progress", attempts: consecutive }),
             });
@@ -9527,14 +9417,6 @@ export function recoveryService(
           previousStatus: "in_progress",
           latestRun,
           boardEscalation: true,
-          notice: {
-            body:
-              "Paperclip retried this issue's run after it ended without finishing, but the bounded retry budget " +
-              "is spent and it still has no live execution path. " +
-              "Moving it to `blocked` so it is visible for intervention.",
-            title: "No live execution path",
-            tone: "danger",
-          },
           notice: recoveryOutcome.retryExhausted ? buildNoRunningExecutionNoticeSeed({ status: "in_progress" })
             : recoveryOutcome.continuationRefused ? CONTINUATION_REFUSED_NOTICE
             : nonRetryableContinuationNotice(),

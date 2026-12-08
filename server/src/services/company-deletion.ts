@@ -78,7 +78,6 @@ export async function deleteCompany(db: Db, id: string) {
   // delete policy) and blocks this delete; answer 409, not a bare 500. Any other
   // foreign-key failure keeps its existing behavior.
   const deleted = await withAccountHomeSecretMutationLock(undefined, id, () => db.transaction(async (tx) => {
-  const deleted = await withAccountHomeSecretMutationLock(undefined, id, () => db.transaction(async (tx) => {
         // Exclude accounting writers before taking child locks. KEY SHARE must
         // remain compatible: native writers can already hold a child row while
         // saving a company-scoped result. FOR UPDATE would deadlock that save.

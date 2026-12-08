@@ -1135,7 +1135,6 @@ export function createWakeAdmissionWriter(): WakeAdmissionWriter {
         .update(heartbeatRuns)
         .set({ contextSnapshot: input.mergedContextSnapshot,
           ...(promoteScheduledRetryNow ? { status: "queued" as const, scheduledRetryAt: now } : {}), updatedAt: now })
-        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),

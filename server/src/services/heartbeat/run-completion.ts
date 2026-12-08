@@ -495,7 +495,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // both exit 0 with no error message. `truncationVerdict` carries the reason so the failure is
     // distinguishable from a generic `adapter_failed` during triage.
     let truncationVerdict: RunTruncationVerdict | null = null;
-    const latestRun = await getRun(run.id);
     const latestRun = await getRun(run.id, { unsafeFullResultJson: true });
     if (isHeartbeatRunTerminalStatus(latestRun?.status)) {
       outcome = latestRun.status;

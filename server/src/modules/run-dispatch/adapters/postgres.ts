@@ -1378,7 +1378,7 @@ export function createPostgresRunDispatchAdapter(
             eq(issues.executionRunId, row.id),
           ),
         );
-      if (decision.errorCode === "issue_assignee_changed") {
+      if (decision.errorCode === "issue_assignee_changed" && issueId) {
         await notifyDeferredWakesForIssue(tx, { companyId: row.companyId, issueId });
       }
 
@@ -1614,8 +1614,7 @@ export function createPostgresRunDispatchAdapter(
         const deferred = await deferRetryForCleanupInTx(tx, run, issueId, input.now, executionBlocker);
         if (deferred) return deferred;
       }
-      return cancelStaleRunInTx(tx, run, decision, input.expectedStatus, input.now);
-      const cancelled = await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now);
+      const cancelled = await cancelStaleRunInTx(tx, run, decision as { stale: true; reason: string; errorCode: QueuedRunStalenessErrorCode; details: Record<string, unknown> }, input.expectedStatus, input.now);
       if (cancelled.outcome === "cancelled" && executionBlocker) await settleOlderRunHold(tx, run, issueId, executionBlocker, input.now);
       return cancelled;
     };

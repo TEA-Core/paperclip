@@ -381,6 +381,7 @@ import {
   classifyIssueGraphLiveness,
   createIssueReviewPathClassifier,
   type IssueGraphLivenessInput,
+  type IssueLivenessIssueInput,
   type IssueLivenessFinding,
 } from "./recovery/issue-graph-liveness.js";
 import { USER_COMMENT_SUPERSEDABLE_INTERACTION_KINDS } from "./issue-interaction-kinds.js";
@@ -5395,9 +5396,6 @@ async function readIssueBlockerAttentionBatch(
         attentionMap.set(root.id, createIssueBlockerAttention({ computed: true, carrierPark }));
         continue;
       }
-      if (allEdges.length > 0) {
-        const terminalSampleNode = allEdges[0];
-        attentionMap.set(root.id, createIssueBlockerAttention({
       if (activeIssueIds.has(root.id)) {
         attentionMap.set(
           root.id,
@@ -5405,9 +5403,9 @@ async function readIssueBlockerAttentionBatch(
         );
         continue;
       }
-      attentionMap.set(
-        root.id,
-        createIssueBlockerAttention({
+      if (allEdges.length > 0) {
+        const terminalSampleNode = allEdges[0];
+        attentionMap.set(root.id, createIssueBlockerAttention({
           state: "needs_attention",
           reason: "attention_required",
           computed: true,
@@ -5940,15 +5938,6 @@ async function listIssueReviewAttentionMap(
   );
 
   const reviewIdSet = new Set(reviewIds);
-  const recoveryPaths = [
-    ...(recoveryActionRows as Array<{
-      id: string;
-      companyId: string;
-      issueId: string;
-      status: string;
-      createdAt: Date;
-    }>),
-  ];
   for (const recovery of recoveryIssueRows as Array<{
     id: string;
     companyId: string;
@@ -6071,24 +6060,12 @@ async function listIssueReviewAttentionMap(
   );
 
   for (const issue of reviewIssues) {
-    const pathFacts = classifyIssueReviewPaths(livenessInput, livenessInput.issues.find((entry) => entry.id === issue.id)!);
-    const holdUserId = escalatedHoldUserId(issue);
+    const pathFacts = createIssueReviewPathClassifier(livenessInput)(issue as unknown as IssueLivenessIssueInput);
+    const holdUserId = escalatedHoldUserId(issue as IssueRow);
     const maintainedPathFacts = holdUserId
       ? pathFacts.filter((path) => path.userId !== holdUserId)
       : pathFacts;
     const paths: IssueReviewAttentionPath[] = maintainedPathFacts.map((path) => {
-      const interactionAudience = path.kind === "interaction" && path.ref
-        ? interactionAudienceById.get(path.ref) ?? null
-        : null;
-      const candidateAgentId = interactionAudience?.addresseeAgentId ?? issue.assigneeAgentId;
-      const interactionResponderAgentId = interactionAudience
-        && candidateAgentId
-        && issueThreadInteractionAttentionAgentAllowed({
-  // One index of the agents and paths for every review of the request.
-  const reviewPathsOf = createIssueReviewPathClassifier(livenessInput);
-  for (const [reviewIndex, issue] of reviewIssues.entries()) {
-    const pathFacts = reviewPathsOf(livenessInput.issues[reviewIndex]!);
-    const paths: IssueReviewAttentionPath[] = pathFacts.map((path) => {
       const interactionAudience =
         path.kind === "interaction" && path.ref
           ? (interactionAudienceById.get(path.ref) ?? null)
@@ -16240,7 +16217,6 @@ export function issueService(
       // Upstream still calls redactCurrentUserText directly; keep the fork's stricter
       // wrapper. Both the insert below and the clientRequestId replay comparison read
       // this same value, so the idempotency check stays consistent.
-      const redactedBody = redactIssueCommentBody(body, currentUserRedactionOptions);
       // An agent's link on a made-up host (https://paperclip.local/...) does
       // not open; its board or API route does. The run-presentation check above
       // still compares the text the agent wrote.
@@ -16251,7 +16227,7 @@ export function issueService(
           ownOrigin: instancePublicOrigin(),
         })
         : body;
-      const redactedBody = redactCurrentUserText(linkedBody, currentUserRedactionOptions);
+      const redactedBody = redactIssueCommentBody(linkedBody, currentUserRedactionOptions);
       if (actor.userId && options?.clientRequestId) {
         const [existing] = await dbOrTx.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
           eq(issueComments.authorUserId, actor.userId), eq(issueComments.clientRequestId, options.clientRequestId)));

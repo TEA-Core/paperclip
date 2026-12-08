@@ -26,21 +26,9 @@ import {
   prepareAdapterExecutionTargetRuntime,
   overrideAdapterExecutionTargetRemoteCwd,
 } from "@paperclipai/adapter-utils/execution-target";
-import {
-  discoverOpenCodeModels,
-  ensureOpenCodeModelConfiguredAndAvailable,
-  requireOpenCodeModelId,
-  verifyOpenCodeCliVersion,
-} from "./models.js";
-import { verifyRemoteOpenCodeCliVersion } from "./execute.js";
+import { discoverOpenCodeModels, ensureOpenCodeModelConfiguredAndAvailable, requireOpenCodeModelId } from "./models.js";
 import { openCodeErrorStatusCodes, parseOpenCodeJsonl } from "./parse.js";
-import { OPENCODE_V2_CLI_VERSION, SANDBOX_INSTALL_COMMAND } from "../index.js";
-import {
-  isOpenCodeV2CliVersion,
-  openCodeVersionProbeRefusal,
-  probeOpenCodeCliVersion,
-  unsupportedDetectedOpenCodeV2CliVersionMessage,
-} from "./version.js";
+import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { prepareOpenCodeRuntimeConfig, prepareManagedOpenCodeRemoteHomes } from "./runtime-config.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
@@ -84,8 +72,6 @@ export async function testEnvironment(
   const checks: AdapterEnvironmentCheck[] = [];
   const config = parseObject(ctx.config);
   const command = asString(config.command, "opencode");
-  const configuredCliVersion = asString(config.cliVersion, "").trim();
-  let cliVersion = configuredCliVersion;
   const target = ctx.executionTarget ?? null;
   const targetIsRemote = target?.kind === "remote";
   const targetIsSandbox = target?.kind === "remote" && target.transport === "sandbox";
@@ -94,15 +80,6 @@ export async function testEnvironment(
     ? ctx.environmentName ?? describeAdapterExecutionTarget(target)
     : null;
   const runId = `opencode-envtest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-
-  if (configuredCliVersion && configuredCliVersion !== OPENCODE_V2_CLI_VERSION) {
-    checks.push({
-      code: "opencode_cli_version_unsupported",
-      level: "error",
-      message: `Unsupported OpenCode CLI version: ${configuredCliVersion}.`,
-      hint: `Use ${OPENCODE_V2_CLI_VERSION} for V2 opt-in or omit cliVersion for V1.`,
-    });
-  }
 
   if (targetLabel) {
     checks.push({
@@ -152,7 +129,8 @@ export async function testEnvironment(
   // Prevent OpenCode from writing an opencode.json into the working directory.
   env.OPENCODE_DISABLE_PROJECT_CONFIG = "true";
   const preparedRuntimeConfig = await prepareOpenCodeRuntimeConfig({ env, config });
-  const localRuntimeConfigHome = preparedRuntimeConfig.runtimeConfigHome;
+  const localRuntimeConfigHome =
+    preparedRuntimeConfig.notes.length > 0 ? preparedRuntimeConfig.env.XDG_CONFIG_HOME : "";
   if (asBoolean(config.dangerouslySkipPermissions, true)) {
     checks.push({
       code: "opencode_headless_permissions_enabled",
@@ -253,48 +231,6 @@ export async function testEnvironment(
       if (installCheck) checks.push(installCheck);
       try {
         await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, runtimeEnv);
-        if (!configuredCliVersion) {
-          const detected = await probeOpenCodeCliVersion({
-            runId: `${runId}:opencode-version`,
-            command,
-            target: runtimeTarget,
-            cwd: runtimeCwd,
-            env: targetIsRemote ? preparedRuntimeConfig.env : runtimeEnv,
-            timeoutSec: 10,
-            graceSec: 3,
-          });
-          if (!detected.ok) {
-            // An undeterminable version is refused, never probed as V1.
-            const refusal = openCodeVersionProbeRefusal(command, detected);
-            checks.push({ code: refusal.code, level: "error", message: refusal.message });
-          } else {
-            cliVersion = detected.version.version;
-            // Only a detected 2.x version other than the pin is refused.
-            if (isOpenCodeV2CliVersion(cliVersion) && cliVersion !== OPENCODE_V2_CLI_VERSION) {
-              checks.push({
-                code: "opencode_cli_version_unsupported",
-                level: "error",
-                message: unsupportedDetectedOpenCodeV2CliVersionMessage(command, cliVersion),
-              });
-            }
-          }
-        }
-        if (isOpenCodeV2CliVersion(cliVersion)) {
-          if (targetIsRemote && runtimeTarget) {
-            await verifyRemoteOpenCodeCliVersion({
-              runId,
-              executionTarget: runtimeTarget,
-              cliVersion,
-              command,
-              cwd: runtimeCwd,
-              env: preparedRuntimeConfig.env,
-              timeoutSec: 10,
-              graceSec: 3,
-            });
-          } else {
-            await verifyOpenCodeCliVersion({ cliVersion, command, cwd: runtimeCwd, env: runtimeEnv });
-          }
-        }
         checks.push({
           code: "opencode_command_resolvable",
           level: "info",
@@ -311,15 +247,8 @@ export async function testEnvironment(
       }
     }
 
-    // A refused version stops the models and hello probes, as it stops execute
-    // before launch: they would otherwise run a binary Paperclip refuses to run.
-    const canRunProbe = checks.every(
-      (check) =>
-        check.code !== "opencode_cwd_invalid" &&
-        check.code !== "opencode_command_unresolvable" &&
-        check.code !== "opencode_cli_version_unsupported" &&
-        check.code !== "opencode_cli_version_unknown",
-    );
+    const canRunProbe =
+      checks.every((check) => check.code !== "opencode_cwd_invalid" && check.code !== "opencode_command_unresolvable");
 
     let modelValidationPassed = false;
     const configuredModel = asString(config.model, "").trim();
@@ -356,7 +285,7 @@ export async function testEnvironment(
       modelValidationPassed = true;
     } else if (canRunProbe && configuredModel) {
       try {
-        const discovered = await discoverOpenCodeModels({ cliVersion, command, cwd, env: runtimeEnv });
+        const discovered = await discoverOpenCodeModels({ command, cwd, env: runtimeEnv });
         if (discovered.length > 0) {
           checks.push({
             code: "opencode_models_discovered",
@@ -392,7 +321,7 @@ export async function testEnvironment(
       }
     } else if (!targetIsRemote && canRunProbe && !configuredModel) {
       try {
-        const discovered = await discoverOpenCodeModels({ cliVersion, command, cwd, env: runtimeEnv });
+        const discovered = await discoverOpenCodeModels({ command, cwd, env: runtimeEnv });
         if (discovered.length > 0) {
           checks.push({
             code: "opencode_models_discovered",
@@ -427,7 +356,6 @@ export async function testEnvironment(
     } else if (!nativeModelProbe && !targetIsRemote && configuredModel && canRunProbe) {
       try {
         await ensureOpenCodeModelConfiguredAndAvailable({
-          cliVersion,
           model: configuredModel,
           command,
           cwd,
@@ -458,10 +386,9 @@ export async function testEnvironment(
       const variant = asString(config.variant, "").trim();
       const probeModel = configuredModel;
 
-      const openCodeV2 = isOpenCodeV2CliVersion(cliVersion);
-      const args = openCodeV2 ? ["run", "--standalone", "--format", "json"] : ["run", "--format", "json"];
-      args.push("--model", openCodeV2 && variant ? `${probeModel}#${variant}` : probeModel);
-      if (variant && !openCodeV2) args.push("--variant", variant);
+      const args = ["run", "--format", "json"];
+      args.push("--model", probeModel);
+      if (variant) args.push("--variant", variant);
       if (extraArgs.length > 0) args.push(...extraArgs);
 
       // Sandbox bridges still add cold-start and transport overhead, but the

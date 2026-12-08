@@ -342,46 +342,6 @@ export async function terminalizeLegacyExecution(input: {
       // its recorded decision instead of creating another hold. The explicit
       // receipt must identify an actual successor under the same task/agent;
       // retained user intent remains authoritative after that successor finishes.
-      const [reconciled] = await tx.select({ id: issueRecoveryActions.id })
-        .from(issueRecoveryActions).where(and(
-          eq(issueRecoveryActions.companyId, run.companyId),
-          eq(issueRecoveryActions.sourceIssueId, task.id),
-          inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
-          ...(hasRequiredWorkspaceRecovery(updated.resultJson) ? [
-            sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
-          ] : []),
-          or(
-            eq(issueRecoveryActions.fingerprint, `legacy-execution:${run.id}`),
-            sql`${issueRecoveryActions.evidence}->'executionReconciliation'->>'runId' = ${run.id}`,
-            sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`,
-            and(
-              sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
-              sql`exists (
-                select 1 from heartbeat_runs successor
-                where successor.id = ${canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->'explicitUserContinuation'->>'runId'`)}
-                  and successor.company_id = ${run.companyId} and successor.agent_id = ${run.agentId}
-                  and coalesce(successor.native_issue_id::text, successor.issue_id::text,
-                    successor.context_snapshot->>'issueId') = ${task.id}
-                  and successor.context_snapshot->>'previousRunId' = ${issueRecoveryActions.evidence}->'explicitUserContinuation'->>'previousRunId'
-                  and successor.context_snapshot->'explicitUserContinuation'->>'previousRunId' = ${issueRecoveryActions.evidence}->'explicitUserContinuation'->>'previousRunId'
-                  and successor.context_snapshot->'explicitUserContinuation'->>'commentId' is not distinct from
-                    ${issueRecoveryActions.evidence}->'explicitUserContinuation'->>'commentId'
-              )`,
-            ),
-            and(
-              sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
-              or(sql`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure' = 'restore_unsafe_archive'`,
-                sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`),
-              sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
-            ),
-            and(
-              eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE),
-              eq(issueRecoveryActions.fingerprint, `legacy-execution:${run.id}`),
-              sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
-              sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
-            ),
-          ),
-        )).limit(1);
       const reconciled = await findRecordedLegacyDecision(tx as unknown as Db, run, task.id, updated.resultJson);
       if (reconciled) return updated;
       await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({

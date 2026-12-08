@@ -1,4 +1,4 @@
-import { getAgentWorkEligibility, type AgentWorkEligibility } from "@paperclipai/shared";
+import { getAgentWorkEligibility, isAgentInvokable, type AgentWorkEligibility } from "@paperclipai/shared";
 import { buildIssueGraphLivenessIncidentKey } from "./origins.js";
 
 export type IssueLivenessSeverity = "warning" | "critical";
@@ -242,6 +242,43 @@ function createIssueGraphLivenessIndex(input: IssueGraphLivenessInput): IssueGra
   };
 }
 
+function isInvokableAgent(
+  agent: IssueLivenessAgentInput | null | undefined,
+  agentsById: Map<string, IssueLivenessAgentInput>,
+) {
+  return Boolean(agent && isAgentInvokable({ agent, agents: [...agentsById.values()] }));
+}
+
+function hasActiveExecutionPath(
+  companyId: string,
+  issueId: string,
+  activeRuns: IssueLivenessExecutionPathInput[],
+  queuedWakeRequests: IssueLivenessExecutionPathInput[],
+) {
+  return [...activeRuns, ...queuedWakeRequests].some(
+    (entry) => entry.companyId === companyId && entry.issueId === issueId,
+  );
+}
+
+function hasWaitingPath(
+  companyId: string,
+  issueId: string,
+  waitingPaths: IssueLivenessWaitingPathInput[],
+) {
+  return waitingPaths.some((entry) => entry.companyId === companyId && entry.issueId === issueId);
+}
+
+function orderedInvokableAgents(
+  agents: IssueLivenessAgentInput[],
+  agentsById: Map<string, IssueLivenessAgentInput>,
+  companyId: string,
+) {
+  return agents
+    .filter((agent) => agent.companyId === companyId && isInvokableAgent(agent, agentsById))
+    .sort((left, right) => left.id.localeCompare(right.id));
+}
+
+
 function readRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -471,26 +508,6 @@ function reviewPaths(
       });
     }
   };
-  appendExecutionPaths(input.activeRuns ?? [], "active_run");
-
-  // A queued wake that has not been delivered within the participant re-arm deferral
-  // window is not a maintained action path — it is evidence the review stage stopped
-  // advancing (SUP-15369). A wake with no readable age is kept, matching prior behavior.
-  const queuedWakeStaleAfterMs = readNonNegativeMs(input.queuedWakeStaleAfterMs);
-  for (const entry of input.queuedWakeRequests ?? []) {
-    if (entry.companyId !== issue.companyId || entry.issueId !== issue.id) continue;
-    if (queuedWakeStaleAfterMs !== null) {
-      const createdAtMs = readDateMs(entry.createdAt);
-      if (createdAtMs !== null && nowMs - createdAtMs > queuedWakeStaleAfterMs) continue;
-    }
-    paths.push({
-      kind: "queued_wake",
-      ref: entry.id ?? null,
-      agentId: entry.agentId ?? null,
-      userId: null,
-      since: entry.createdAt ?? null,
-    });
-  }
   appendExecutionPaths(index.activeRuns(issue), "active_run");
   appendExecutionPaths(index.queuedWakeRequests(issue), "queued_wake");
 

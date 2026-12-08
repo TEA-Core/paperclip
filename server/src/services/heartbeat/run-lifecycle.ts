@@ -1380,7 +1380,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               throw error;
             }))
         : null;
-    const updated = cancelledBeforeStart ?? await writeRunStatus(status, previousStatus, async writer => {
     const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);
     const write = () => writeRunStatus(status, previousStatus, async writer => {
       if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
@@ -1453,9 +1452,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // Legacy terminalization takes the task row under a short lock_timeout so
     // it never queues behind a slow task writer. Losing that race rolls back
     // the whole transaction, so a bounded fresh attempt is safe.
-    const updated = legacyTerminalization
+    const updated = cancelledBeforeStart ?? (legacyTerminalization
       ? await retryTransientLockContention(write, LEGACY_TERMINALIZATION_LOCK_ATTEMPTS)
-      : await write();
+      : await write());
 
     if (updated) {
       publishLiveEvent({
@@ -1489,31 +1488,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   async function terminalizeRunOnLeaseRelease(
     staleRun: typeof heartbeatRuns.$inferSelect,
   ): Promise<typeof heartbeatRuns.$inferSelect> {
-    if (isNativeRunnerOwnershipHeld(run)) return run;
-    if (isHeartbeatRunTerminalStatus(run.status)) return run;
-    if (run.status !== "running" && run.status !== "queued") return run;
-
-    // Choose the terminal status that reflects the true outcome. When the issue
-    // already reached a terminal status, the run reached its goal, so use the
-    // matching terminal run status. Otherwise the teardown cut the run short,
-    // so use "interrupted".
-    const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
-    let issueIdentifier: string | null = null;
-    let terminalStatus: "succeeded" | "cancelled" | "interrupted" = "interrupted";
-    if (issueId) {
-      const issueRow = await db
-        .select({ status: issues.status, identifier: issues.identifier })
-        .from(issues)
-        .where(eq(issues.id, issueId))
-        .then((rows) => rows[0] ?? null);
-      issueIdentifier = readNonEmptyString(issueRow?.identifier);
-      if (issueRow?.status === "done") terminalStatus = "succeeded";
-      else if (issueRow?.status === "cancelled") terminalStatus = "cancelled";
-    }
-
-    // Teardown can beat the cancellation finalizer. Preserve the acknowledged
-    // user intent instead of reporting an infrastructure interruption.
-    if (hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)) terminalStatus = "cancelled";
     if (isNativeRunnerOwnershipHeld(staleRun)) return staleRun;
     if (isHeartbeatRunTerminalStatus(staleRun.status)) return staleRun;
     if (staleRun.status !== "running" && staleRun.status !== "queued") return staleRun;
@@ -1546,26 +1520,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         else if (issueStatus === "cancelled") terminalStatus = "cancelled";
       }
 
-    const message =
-      `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` +
-      issueAttributionSuffix(issueId, issueIdentifier);
-    // Match both "running" and "queued". A queued run has released its lease but
-    // never reached "running", so a running-only update would miss it and leave
-    // a phantom live run behind.
-    const write = await setRunStatusFromLive(
-      run.id,
-      terminalStatus,
-      ["running", "queued"],
-      {
-        finishedAt: run.finishedAt ?? new Date(),
-        error: run.error ?? (terminalStatus === "interrupted" ? message : null),
-        errorCode:
-          run.errorCode ??
-          (terminalStatus === "interrupted"
-            ? "lease_released_before_terminal"
-            : null),
-      },
-    );
       // Teardown can beat the cancellation finalizer. Preserve the acknowledged
       // user intent instead of reporting an infrastructure interruption.
       if (hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
@@ -1602,30 +1556,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     }
 
     const terminalRun = write.run;
-    // Emit exactly one container log line on the normal path — the only stdout a
-    // lease-release terminalization leaves. The heartbeat_runs row and the run
-    // event below are invisible to a `docker logs`-only monitor, so this record
-    // is what a log-reading gate can actually attribute. warn when the run was
-    // cut short ("interrupted"); info when it reached a matching terminal status,
-    // mirroring the level appendRunEvent picks. The issue identifier rides in the
-    // rendered message via issueAttributionSuffix, and issueAttributionLogFields
-    // contributes the structured issueId/issueIdentifier fields (absent when the
-    // run has no owning issue, so nothing throws or emits undefined).
-    const logFields = {
-      runId: run.id,
-      previousStatus: run.status,
-      terminalStatus,
-      errorCode:
-        run.errorCode ??
-        (terminalStatus === "interrupted" ? "lease_released_before_terminal" : null),
-      ...issueAttributionLogFields(issueId, issueIdentifier),
-    };
-    if (terminalStatus === "interrupted") {
-      logger.warn(logFields, message);
-    } else {
-      logger.info(logFields, message);
-    }
-
     if (terminalRun) {
       await appendRunEvent(terminalRun, {
         eventType: "lifecycle",
@@ -1637,11 +1567,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           terminalStatus,
           reason: "environment_lease_release",
           ...(issueId ? { issueId } : {}),
-          ...(issueIdentifier ? { issueIdentifier } : {}),
         },
       }).catch((eventErr) => {
         logger.warn(
-          { err: eventErr, runId: run.id, ...issueAttributionLogFields(issueId, issueIdentifier) },
+          { err: eventErr, runId: run.id },
           "failed to append run event for lease-release terminalization",
         );
       });

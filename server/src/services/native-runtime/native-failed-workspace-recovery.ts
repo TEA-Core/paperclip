@@ -177,7 +177,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).returning();
     }
     if (supersededExport && retainFiles) await markSupersededWorkspaceExportHold(tx as unknown as Db, retained);
-    if (retainFiles && !alreadyRetained) await logActivity(tx as unknown as Db, {
+    if (retainFiles && !alreadyRetained) await logActivityInTransaction(tx as unknown as Db, {
       companyId: run.companyId, actorType: "system", actorId: "native-workspace-recovery",
       action: "issue.workspace_recovery_required", entityType: "issue",
       entityId: issueId,

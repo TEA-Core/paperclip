@@ -249,7 +249,6 @@ export async function retireTaskRetriesContinuedBy(db: Db, input: {
 type TaskRetryRequest = {
   db: Db; companyId: string; issueId: string; actorId: string;
   idempotencyKey: string; observedRunId: string | null; actorSource?: string; boardApiKeyId?: string | null;
-  idempotencyKey: string; observedRunId: string | null; actorSource?: string;
   retryAction?: "move_forward";
   /** Paperclip requests the user's Retry itself: after a restart lost an
    * unstarted turn, or once a provider usage limit it waited on has reset. */

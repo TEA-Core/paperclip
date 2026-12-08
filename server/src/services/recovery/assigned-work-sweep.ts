@@ -885,7 +885,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           attempt: recent.length + 1 },
       }, publications);
       const next = continuationAllowance([at, ...attempts.started], at, [at, ...attempts.all]);
-      return { kind: "claimed" as const, activityId: activity.id, publications, verdict, reason: verdict.reason, stalledFence,
+      return { kind: "claimed" as const, activityId: activity!.id, publications, verdict, reason: verdict.reason, stalledFence,
         restoredTo, restoredStatusVersion, blockedTransitionAt: current.blockedTransitionAt,
         unblockDescriptor: current.unblockDescriptor, blockedOwnerNotifiedAt: current.blockedOwnerNotifiedAt,
         nextCheckAt: next.allowed ? new Date(at.getTime() + 90_000) : next.retryAt };

@@ -67,7 +67,6 @@ import { authorizationDeniedDetails, authorizationService } from "./authorizatio
 import { findActiveServerAdapter } from "../adapters/index.js";
 import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import { isTransactionHandle } from "./db-handle.js";
-import { logActivity } from "./activity-log.js";
 import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
 // Only a `local_encrypted` secret can hold a literal directory path, so only a

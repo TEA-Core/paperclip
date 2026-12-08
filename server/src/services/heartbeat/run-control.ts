@@ -147,7 +147,7 @@ import {
 } from "../budgets.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { allowsIssueInteractionWake, deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
-import { isOperatorStoppedRunRow, recordNativeTerminalRecoveryIfNeeded, QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
+import { createWakeQueue, isOperatorStoppedRunRow, recordNativeTerminalRecoveryIfNeeded, QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { isDependencyResolvedWakePayload } from "../issue-dependency-wakeups.js";
 // Fold D9: the fork's in-file releaseIssueExecutionAndPromote (below) and its imports.
@@ -290,6 +290,7 @@ export interface HeartbeatRunControlDependencies extends Pick<ReturnType<typeof 
   issuesSvc: Pick<ReturnType<typeof issueService>, "update" | "listDependencyReadiness">;
   recovery: Pick<ReturnType<typeof recoveryService>, "escalateStrandedAssignedIssue" | "escalateStrandedRecoveryIssueInPlace">;
   scheduleBoundedRetry: ReturnType<typeof createHeartbeatRetries>["scheduleBoundedRetry"];
+  wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "releaseIssueExecution">;
   getSchedulingSuppression: () => Promise<{ suppressed: boolean }>;
   // Scheduler and route service instances must retain the same in-process barriers.
   activeRunExecutions: Set<string>;

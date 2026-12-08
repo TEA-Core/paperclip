@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   costEvents,
   agents,
@@ -228,7 +226,7 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
     const { companyId, issueId, runId } = await seed({ issueStatus: "in_progress", runStatus: "running" });
     const [run] = await db.update(heartbeatRuns).set({
       nativeIssueId: issueId,
-      resultJson: personCancelRequest({ companyId, issueId, runId }),
+      resultJson: personCancelRequest({ companyId, issueId: issueId!, runId }),
     }).where(eq(heartbeatRuns.id, runId)).returning();
 
     const terminal = await heartbeatService(db).terminalizeRunOnLeaseRelease(run!);
@@ -243,7 +241,7 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
     const { companyId, issueId, runId, run: staleRun } = await seed({ issueStatus: "in_progress", runStatus: "running" });
     await db.update(heartbeatRuns).set({
       nativeIssueId: issueId,
-      resultJson: personCancelRequest({ companyId, issueId, runId }),
+      resultJson: personCancelRequest({ companyId, issueId: issueId!, runId }),
     }).where(eq(heartbeatRuns.id, runId));
 
     const terminal = await heartbeatService(db).terminalizeRunOnLeaseRelease(staleRun);
@@ -265,7 +263,7 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
         await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
         locked();
         await gate;
-        await tx.update(heartbeatRuns).set({ nativeIssueId: issueId, resultJson: personCancelRequest({ companyId, issueId, runId }) })
+        await tx.update(heartbeatRuns).set({ nativeIssueId: issueId, resultJson: personCancelRequest({ companyId, issueId: issueId!, runId }) })
           .where(eq(heartbeatRuns.id, runId));
       });
       await lockHeld;
@@ -286,7 +284,7 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
 
   it("still reports interruption when only an agent requested the stop", async () => {
     const { companyId, issueId, runId } = await seed({ issueStatus: "in_progress", runStatus: "running" });
-    const request = personCancelRequest({ companyId, issueId, runId });
+    const request = personCancelRequest({ companyId, issueId: issueId!, runId });
     const [run] = await db.update(heartbeatRuns).set({
       resultJson: { ...request, cancelledByActorType: "agent", cancelledByUserId: undefined },
     }).where(eq(heartbeatRuns.id, runId)).returning();

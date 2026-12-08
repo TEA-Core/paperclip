@@ -526,12 +526,6 @@ export function isInvalidToolAccessContextDecision(
   );
 }
 
-function listValues(value: unknown): string[] {
-  if (typeof value === "string" && value.trim()) return [value.trim()];
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-}
-
 function asToolRiskLevel(value: unknown): ToolRiskLevel | null {
   if (
     value === "low"

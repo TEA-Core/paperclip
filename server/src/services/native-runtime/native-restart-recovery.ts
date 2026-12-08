@@ -2271,7 +2271,7 @@ export async function claimNativeRestartRecoveries(input: {
     if (terminalRunToReport) void reportRunFailure(input.db, terminalRunToReport);
     if (claimScope && "leaseOwner" in disposition) input.onClaim?.(disposition, claimScope);
     dispositions.push(disposition.kind === "awaiting_evidence"
-      ? await boundAwaitingEvidence(input.db, candidate, disposition, now, input.restartKind)
+      ? await boundAwaitingEvidence(input.db, candidate, disposition as Extract<typeof disposition, { kind: "awaiting_evidence" }>, now, input.restartKind)
       : disposition);
   }
   return dispositions;

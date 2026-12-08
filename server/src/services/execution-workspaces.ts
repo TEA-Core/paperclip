@@ -1,6 +1,6 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
-import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding, taskWorkspaceSelectionSchema, type TaskWorkspaceSelection, type TaskWorkspaceIntent, hasWorkspaceRestoreFailure, deriveProjectUrlKey, WORKSPACE_OVERVIEW_LINKED_ISSUE_LIMIT } from "@paperclipai/shared";
 import { cleanupRemoteWorkspaceAllocation, inspectRemoteWorkspacePersistence, type DestroyRemoteWorkspaceLease } from "./remote-workspace-lifecycle.js";
 import { inspectPluginWorkspace, removePluginWorkspace, restorePluginWorkspace, pluginWorkspaceSupportsMergeAncestry, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { acquireExecutionWorkspaceLifecycleLock, withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
@@ -32,13 +32,11 @@ import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js"
 import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings } from "./task-workspace-lineage.js";
 import { executionWorkspaceRepositoryService, canonicalRepositoryRoot } from "./execution-workspace-repositories.js";
 import { assertSelectedWorkspaceTrust, type TaskWorkspaceCreationTrustContext } from "./task-repository-acquisition.js";
-import { forbidden } from "../errors.js";
+import { forbidden, conflict, notFound, unprocessable } from "../errors.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
-import { taskWorkspaceSelectionSchema, type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import { authorizationService, executionWorkspaceReadSqlCondition, projectReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import type { SQL } from "drizzle-orm";
 import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { notifyTerminalWorkspaceWork, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
 import {
   clearTerminalWorkspaceRetry, readTerminalWorkspaceRetry, recordTerminalWorkspaceFailure, terminalWorkspaceFailure,
@@ -92,8 +90,6 @@ import type {
   GitWorktreeBranchAncestryVerdict,
   IssueRecoveryAction,
 } from "@paperclipai/shared";
-import { deriveProjectUrlKey, WORKSPACE_OVERVIEW_LINKED_ISSUE_LIMIT } from "@paperclipai/shared";
-import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import {
   applyIssueExecutionPolicyTransition,
@@ -111,6 +107,7 @@ import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import {
   extractGitHubPullRequestReferences,
   type GitHubPullRequestReference,
+  type PullRequestMergeDetailsResolver,
 } from "./github-pull-request-merge.js";
 import { createGitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryResult } from "./github-workspace-delivery.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -727,6 +724,7 @@ export type ExecutionWorkspaceServiceOptions = {
   // before it re-checks the guard under the lifecycle lock.
   afterWorkspaceCompactionMove?: (workspace: ExecutionWorkspaceRow) => Promise<void>;
   inspectGitCloseReadiness?: typeof inspectGitCloseReadiness;
+  resolvePullRequestDetails?: PullRequestMergeDetailsResolver;
 };
 
 function parseGitHubRepository(repoUrl: string | null) {
@@ -2497,6 +2495,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // sweep and starves eligible rows behind them. The cursor resets to the start
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: string; id: string } | null = null;
+  const pullRequestStateCache = new Map<
+    string,
+    {
+      details: Awaited<ReturnType<PullRequestMergeDetailsResolver>>;
+      checkedAtMs: number;
+    }
+  >();
+  const pullRequestStateCacheTtlMs = 5 * 60 * 1000;
   const terminalInspections = new Map<string, { revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean }>();
   const terminalWorkspaceDeadlines = new Map<string, number>();
   const isolatedRehomeDeadlines = new Map<string, number>();
@@ -3088,8 +3094,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // snapshot.
   async function clearReopenPendingConsumptionUnderLock(
     workspaceId: string,
-    options: { expectedGeneration: number; requireStaleSinceBefore?: Date; requireNonTerminalSourceIssueId?: string },
-    options: { expectedGeneration: number; requireStaleSinceBefore?: Date; sweepOwned?: boolean },
+    options: { expectedGeneration: number; requireStaleSinceBefore?: Date; requireNonTerminalSourceIssueId?: string; sweepOwned?: boolean },
   ): Promise<boolean> {
     return fenceLifecycleGenerationWrite<boolean>({
       workspaceId,
@@ -4862,22 +4867,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             eq(executionWorkspaces.strategyType, "git_worktree"))
           : undefined,
       );
-      const scanFilter = and(
-        baseCandidateFilter,
-        boundaryFilter,
-        cursorFilter,
-        or(
+      const scanFilter = targets ? and(baseCandidateFilter, terminalWorkspaceTargetFilter(targets))
+        : and(baseCandidateFilter, boundaryFilter, cursorFilter, or(
           sourceTerminal,
           sql<boolean>`${executionWorkspaces.metadata}->>${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY} = 'true'`,
           nonTerminalMaintenanceFilter,
-        ),
-      );
-      const candidates = await db
-        .select({ workspace: executionWorkspaces, cursorAt: sql<string>`${executionWorkspaces.updatedAt}::text`, sourceIssueStatus: issues.status })
-      const scanFilter = targets ? and(baseCandidateFilter, terminalWorkspaceTargetFilter(targets))
-        : and(baseCandidateFilter, boundaryFilter, cursorFilter);
+        ));
       const candidateQuery = db
-        .select({ workspace: executionWorkspaces, cursorAt: sql<string>`${executionWorkspaces.updatedAt}::text` })
+        .select({ workspace: executionWorkspaces, cursorAt: sql<string>`${executionWorkspaces.updatedAt}::text`, sourceIssueStatus: issues.status })
         .from(executionWorkspaces)
         .innerJoin(issues, and(
           eq(issues.id, executionWorkspaces.sourceIssueId),
@@ -5237,6 +5234,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         if (await workspaceHasActiveRun(workspace)) {
           if (reopenPending) keep(workspace, "reopen fence held by an active run", "skippedReopened");
           else keep(workspace, "active run", "skippedActiveRun");
+          continue;
+        }
         if (pageActiveRunWorkspaces.has(workspace.id)) {
           if (reopenPending) result.skippedReopened += 1;
           else result.skippedActiveRun += 1;
@@ -5533,6 +5532,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         }
         if (await workspaceHasActiveRun(workspace)) {
           keep(workspace, "active run", "skippedActiveRun");
+          continue;
+        }
         if (pageActiveRunWorkspaces.has(workspace.id)) {
           result.skippedActiveRun += 1;
           terminalWorkspaceDeadlines.delete(workspace.id);
@@ -5918,8 +5919,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
     hasTerminalWorkspaceSweepContinuation: () => terminalSweepCursor !== null || terminalSweepRescanRequested,
 
-    terminalWorkspaceWorkSettled: (hints?: ReadonlySet<string>) => {
-      if (terminalSweepInProgress || terminalSweepCursor !== null) terminalSweepRescanRequested = true;
     terminalWorkspaceWorkSettled: (hints?: ReadonlySet<string>, options: { targeted?: boolean } = {}) => {
       if ((terminalSweepInProgress || terminalSweepCursor !== null) && !options.targeted) {
         terminalSweepRescanRequested = true;

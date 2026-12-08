@@ -40,7 +40,6 @@ import { issueRecoveryActionService } from "../services/issue-recovery-actions.t
 import { issueService } from "../services/issues.ts";
 import { applyIssueExecutionPolicyTransition, buildIssueMonitorClearedPatch, normalizeIssueExecutionPolicy, parseIssueExecutionState, setIssueExecutionPolicyMonitorScheduledBy } from "../services/issue-execution-policy.ts";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.ts";
-import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 
 const recoveryActionHook = vi.hoisted(() => ({

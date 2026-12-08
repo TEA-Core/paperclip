@@ -10,6 +10,7 @@ import { createHeartbeatRunState } from "../run-state.js";
 import { createHeartbeatRunPreparation } from "../run-preparation.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../run-lifecycle.js";
 import type { HeartbeatRunControlDependencies } from "../run-control.js";
+import type { createWakeQueue } from "../../../modules/wake-queue/index.js";
 
 type TestCallbacks = HeartbeatRunControlDependencies & ReturnType<typeof createHeartbeatLifecycle> & {
   getRun: Mock<HeartbeatRunControlDependencies["getRun"]>;
@@ -18,6 +19,7 @@ type TestCallbacks = HeartbeatRunControlDependencies & ReturnType<typeof createH
   setRunStatusFromLive: Mock<HeartbeatRunControlDependencies["setRunStatusFromLive"]>;
   getSchedulingSuppression: Mock<HeartbeatRunControlDependencies["getSchedulingSuppression"]>;
   options: { closeWarmNativeSessionsForRun: Mock<NonNullable<HeartbeatRunControlDependencies["options"]["closeWarmNativeSessionsForRun"]>> };
+  wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "releaseIssueExecution">;
 };
 
 /** Shared real lifecycle callbacks; each focused suite controls its provider mocks. */
@@ -57,6 +59,7 @@ export function callbacks(db: Db): TestCallbacks {
     finalizeAgentStatus: vi.fn<HeartbeatRunControlDependencies["finalizeAgentStatus"]>(),
     options: { closeWarmNativeSessionsForRun: vi.fn(async () => ({ closed: 1, busy: 0, failed: 0 })) },
     envOrchestrator: { releaseForRun: vi.fn<HeartbeatRunControlDependencies["envOrchestrator"]["releaseForRun"]>(async () => ({ released: [], errors: [] })) },
+    wakeQueue: { releaseIssueExecution: vi.fn(async () => ({ outcome: "released", postCommitEffects: [] })) as never },
     enqueueWakeup: lifecycleDependencies.enqueueWakeup,
     startNextQueuedRunForAgent: vi.fn<HeartbeatRunControlDependencies["startNextQueuedRunForAgent"]>(),
     sweepPendingCleanupLeases: vi.fn<HeartbeatRunControlDependencies["sweepPendingCleanupLeases"]>(),

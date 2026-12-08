@@ -2246,11 +2246,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
       }
 
-      const blockedIssues = await issueService(db).list(companyId, { status: "blocked", includeBlockedBy: true, readCondition });
-      // A count needs the blocked tasks that the task list returns, in the
-      // order of the list, and the blocker attention of each one. It asks the
-      // list for those rows alone and classifies them with the function that
-      // the full list calls.
       const blockedIssues = summaryOnly
         ? await issueService(db).listBlockerAttentionRoots(companyId, { status: "blocked", readCondition })
         : await issueService(db).list(companyId, { status: "blocked", includeBlockedBy: true, readCondition });

@@ -1,4 +1,4 @@
-import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
+import { assertAgentToolAssignmentInteractions, connectionManagementService, type ConnectionManagementContext } from "./connection-management.js";
 import { isNewHumanIntentAfterToolRejection } from "./tool-action-replay-intent.js";
 import { approvalSnapshotsMatch, approvalTargetChangeMessage, oauthApprovalConfig,
   approvalGrantTenantIdentity, externalCredentialApprovalIdentity } from "./tool-approval-target.js";
@@ -20,13 +20,12 @@ import { promptInjectionPreventionService } from "./prompt-injection-prevention.
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import type { BudgetServiceHooks } from "./budgets.js";
 import type { PromptInjectionDetectorMetadata } from "@paperclipai/shared";
-import { connectionManagementService, type ConnectionManagementContext } from "./connection-management.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { measureToolDiscovery, measureRunPhase } from "./execution-preparation-timing.js";
 import { nativeProviderCatalogFor } from "./native-provider-catalogs.js";
 import { composeConnectionInstructions } from "./connection-instructions.js";
 import { canonicalizeUuid } from "../lib/uuid.js";
-import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted } from "@paperclipai/shared";
+import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, SLACK_TOOLS, MCP_APPS_CLIENT_CAPABILITY, MCP_APP_MAX_HTML_BYTES, mcpAppToolCallableFromApp, mcpAppToolVisibleToModel, readMcpAppResource, type McpAppCallToolResult, type McpAppResource, type McpAppToolUi, getAppDefinitionForApplicationKey, isConnectorFeatureEnabled, requestConfirmationPayloadSchema, isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
 import { githubAccessDeniedInstructions, githubAccessError } from "./tool-access/github-access-errors.js";
 import { githubDefaultOwnerApplies, githubDefaultOwnerArguments } from "./tool-access/github-default-owner.js";
@@ -40,8 +39,6 @@ import { HttpError } from "../errors.js";
 import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor } from "./authorization.js";
 import { claimSlackRateLimitRetry } from "./connectors/slack-retry.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
-import { SLACK_TOOLS } from "@paperclipai/shared";
-import { MCP_APPS_CLIENT_CAPABILITY, MCP_APP_MAX_HTML_BYTES, mcpAppToolCallableFromApp, mcpAppToolVisibleToModel, readMcpAppResource, type McpAppCallToolResult, type McpAppResource, type McpAppToolUi } from "@paperclipai/shared";
 import { mcpAppCallToolResult, recordMcpAppView } from "./mcp-app-views.js";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
@@ -75,15 +72,12 @@ import {
   type McpTaskTransport,
 } from "./mcp-tasks.js";
 import { logger } from "../middleware/logger.js";
-import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@paperclipai/shared";
-import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
 import { redactSensitiveText } from "../redaction.js";
 import { spawn } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, createHmac } from "node:crypto";
 import Ajv, { type ErrorObject } from "ajv";
 import addFormats from "ajv-formats";
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   and,
@@ -260,7 +254,6 @@ import {
 } from "./tool-runtime-supervisor.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
-import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import {
   createPaperclipCloudConnector,
   isPaperclipCloudConnectorStrategy,
@@ -3357,7 +3350,6 @@ export function createToolGatewayService(
     const pluginToolAllowlist = session.agentId
       ? await pluginToolAllowlistForAgent(session.companyId, session.agentId)
       : null;
-    const connectedTools = await connectedMcpToolsForCompany(session.companyId);
     const connectedTools = (await connectedMcpToolsForCompany(session.companyId)).filter(isModelVisibleTool);
     const hasOnDemandTargets = connectedTools.some(isOnDemandRemoteTool);
     const virtualTools = hasOnDemandTargets ? VIRTUAL_TOOLS : [];
@@ -8727,7 +8719,6 @@ export function createToolGatewayService(
     ms: number,
     invocationId: string,
     useProviderDefaultTimeout = false,
-    invocationId?: string,
   ): Promise<RemoteHttpExecutionResult> {
     const { entry, connection } = await resolveConnectedLocalStdioTool(
       session,
@@ -8741,15 +8732,13 @@ export function createToolGatewayService(
       template,
       grant,
     );
+    const progressReporter = template.templateId === "paperclip.cognee-cloud" ? null : toolCallProgressReporterFor(session, tool, invocationId);
     const invoke = async () => {
       await markInvocationDispatchStarted(invocationId);
-      return callLocalStdioMcp({ connection, entry, template, env, parameters,
-        timeoutMs: useProviderDefaultTimeout && template.templateId === "paperclip.cognee-cloud" ? 60_000 : ms });
+      return callLocalStdioMcp({ connection, entry, template, env, parameters, progressReporter,
+        timeoutMs: useProviderDefaultTimeout && template.templateId === "paperclip.cognee-cloud" ? 60_000 : ms })
+        .finally(() => progressReporter?.finish());
     };
-    const progressReporter = template.templateId === "paperclip.cognee-cloud" ? null : toolCallProgressReporterFor(session, tool, invocationId);
-    const invoke = () => callLocalStdioMcp({ connection, entry, template, env, parameters, progressReporter,
-      timeoutMs: useProviderDefaultTimeout && template.templateId === "paperclip.cognee-cloud" ? 60_000 : ms })
-      .finally(() => progressReporter?.finish());
     // Cognee is a bundled HTTP client. Provider failures are tool failures, not
     // crashed local processes, and must never consume slots or restart budgets.
     const result = template.templateId === "paperclip.cognee-cloud"
@@ -9799,7 +9788,6 @@ export function createToolGatewayService(
                 executionTimeoutMs,
                 args.invocationId,
                 args.timeoutMs === undefined,
-                args.invocationId,
               )
             : null;
       if (!connectedMcpExecution) {
@@ -10746,7 +10734,6 @@ export function createToolGatewayService(
                 executionTimeoutMs,
                 invocation.id,
                 false,
-                invocation.id,
               )
             : null;
       const result = connectedMcpExecution
@@ -13862,7 +13849,6 @@ export function createToolGatewayService(
                   executionTimeoutMs,
                   invocationId,
                   input.timeoutMs === undefined,
-                  invocationId,
                 )
               : null;
         // Plugin dispatch returns {pluginId, toolName, result}; the wire

@@ -280,7 +280,6 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   fallbackBody?: string | null;
   recoveryCause?: string | null;
   recoveryActionId?: string | null;
-  recoveryActionId: string;
   continuesAutomatically?: boolean;
   retryOffered?: boolean;
   recoveryOwner: { id: string; name: string | null } | null | undefined;

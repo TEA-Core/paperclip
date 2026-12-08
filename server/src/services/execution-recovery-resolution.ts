@@ -14,8 +14,7 @@ import { persistActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { logger } from "../middleware/logger.js";
-import { and, eq, exists, inArray, isNull, ne, not, or, sql } from "drizzle-orm";
-import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, ne, not, or, sql, asc } from "drizzle-orm";
 import {
   agentWakeupRequests,
   agents,
