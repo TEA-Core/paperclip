@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const script = new URL("../provision-worktree.sh", import.meta.url).pathname;
+const script = new URL("../setup-paperclip-worktree.sh", import.meta.url).pathname;
 
 // Keep the PATH minimal so the fallback ladder is deterministic: node must be
 // reachable, but a globally installed `paperclipai` must not shadow the paths

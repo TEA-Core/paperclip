@@ -42,6 +42,7 @@ vi.mock("../services/index.js", () => ({
     hasPermission: vi.fn(),
     // Upstream private-task checks decide issue:read before the PATCH handler runs.
     decide: vi.fn(async () => ({ allowed: true, reason: "allow" })),
+    decideReads: vi.fn(async (_actor: unknown, rows: unknown[]) => rows.map(() => ({ allowed: true, reason: "allow" }))),
   }),
   agentService: () => ({
     getById: vi.fn(),

@@ -1,6 +1,6 @@
 {
-  "inputSha256": "99deea820e791c2677acc3229d3c5e66af57d471281528667e9d40bc4dd4e17c",
-  "outputSha256": "99deea820e791c2677acc3229d3c5e66af57d471281528667e9d40bc4dd4e17c",
+  "inputSha256": "9e0a9dd51d0f64401aba8e1ae38a18715ed66003a9ac8f19a8df64070994dcd2",
+  "outputSha256": "9e0a9dd51d0f64401aba8e1ae38a18715ed66003a9ac8f19a8df64070994dcd2",
   "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "basis": "Fork fold lockfile: the fork side regenerated with pnpm install --lockfile-only after the upstream fold. No correction is needed."
+  "basis": "Admitted by the trusted master lockfile refresh after a verified Dependabot lockfile merged. No correction is needed."
 }

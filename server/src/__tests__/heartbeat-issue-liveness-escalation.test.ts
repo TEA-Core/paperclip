@@ -34,6 +34,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
     exitCode: 0,
@@ -96,7 +98,10 @@ import {
   buildIssueBlockersResolvedWakeStateKeyWithoutCycle,
 } from "../services/issue-dependency-wakeups.ts";
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATTENTION_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalUrl
+  ? { supported: true, reason: undefined }
+  : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
@@ -134,6 +139,10 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-issue-liveness-");
     db = createDb(tempDb.connectionString);
     loadConfigMock.mockReturnValue(buildTestConfig());
+    if (!externalUrl) {
+      tempDb = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-issue-liveness-");
+    }
+    db = createDb(externalUrl ?? tempDb!.connectionString);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
@@ -177,6 +186,7 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
   }, 30_000);
 
@@ -605,9 +615,10 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
     const feed = await attentionService(db).list(companyId, { userId: "responsible-user" });
     expect(feed.items.find((item) => item.subject.id === actions[0].id)).toMatchObject({
       sourceKind: "recovery_action",
+      inlineResolvable: false,
       relatedIssue: expect.objectContaining({ id: issueId }),
       decisionVerbs: expect.arrayContaining([
-        expect.objectContaining({ id: "resolve", label: "Resolve" }),
+        expect.objectContaining({ id: "open_recovery", label: "Open recovery" }),
       ]),
     });
   });
@@ -717,7 +728,7 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
     }
     // Only the terminal run and completed wake were persisted before the crash.
     // A new service must restore the missing action without invoking the agent.
-    const singleConnectionDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    const singleConnectionDb = createDb(externalUrl ?? tempDb!.connectionString, { maxConnections: 1 });
     try {
       if (gap === "transaction_failure") {
         await db.execute(sql`alter table issue_comments add constraint review_repair_notice_test check (false) not valid`);
@@ -1282,6 +1293,143 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
       entityId: blockedIssueId,
       details: expect.objectContaining({ zeroBlockerHeal: true }),
     });
+  });
+
+  async function seedReleasedPauseHold(
+    companyId: string,
+    blockedIssueId: string,
+    agentId: string,
+    wakeAgents: boolean,
+    opts: { mode?: string; status?: string; releasedAt?: Date; rootIssueId?: string } = {},
+  ) {
+    const holdId = randomUUID();
+    await db.insert(issueTreeHolds).values({
+      id: holdId,
+      companyId,
+      rootIssueId: opts.rootIssueId ?? blockedIssueId,
+      mode: opts.mode ?? "pause",
+      status: opts.status ?? "released",
+      releasedAt: opts.releasedAt ?? new Date(),
+      releaseMetadata: { wakeAgents },
+    });
+    await db.insert(issueTreeHoldMembers).values({
+      companyId,
+      holdId,
+      issueId: blockedIssueId,
+      issueTitle: "Synthetic zero-blocker blocked issue",
+      issueStatus: "blocked",
+      assigneeAgentId: agentId,
+    });
+  }
+
+  it("skips a zero-blocker heal when the latest tree-hold release declined the wake", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false);
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerObserved).toBe(1);
+    expect(result.zeroBlockerHealed).toBe(0);
+    expect(result.healed).toBe(0);
+    expect(result.issueIds).toEqual([]);
+
+    const wakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakes).toHaveLength(0);
+
+    const issue = await db
+      .select({ status: issues.status })
+      .from(issues)
+      .where(eq(issues.id, blockedIssueId))
+      .then((rows) => rows[0]);
+    expect(issue?.status).toBe("blocked");
+  });
+
+  it("still heals a zero-blocker issue whose latest tree-hold release requested the wake", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, true);
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerObserved).toBe(1);
+    expect(result.zeroBlockerHealed).toBe(1);
+    expect(result.healed).toBe(1);
+    expect(result.issueIds).toEqual([blockedIssueId]);
+
+    const wakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakes.length).toBeGreaterThan(0);
+  });
+
+  it("honours the LATEST release when an earlier release requested the wake (M02)", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, true, {
+      releasedAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    });
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false, {
+      releasedAt: new Date(Date.now() - 60 * 60 * 1000),
+    });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerHealed).toBe(0);
+    expect(result.healed).toBe(0);
+    const wakes = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakes).toHaveLength(0);
+  });
+
+  it("does not let a declined release from a previous blocked cycle suppress the heal (M03)", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false, {
+      releasedAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    });
+    // The issue entered its current blocked cycle after that release.
+    await db
+      .update(issues)
+      .set({ blockedTransitionAt: new Date(Date.now() - 60 * 60 * 1000) })
+      .where(eq(issues.id, blockedIssueId));
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerHealed).toBe(1);
+    expect(result.healed).toBe(1);
+  });
+
+  it("is not suppressed by a released hold of the wrong mode (M05)", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false, { mode: "cancel" });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerHealed).toBe(1);
+    expect(result.healed).toBe(1);
+  });
+
+  it("is not suppressed by a hold that was never released (M06)", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedZeroBlockerBackstopFixture();
+    const otherRootId = randomUUID();
+    await db.insert(issues).values({
+      id: otherRootId, companyId, title: "Unrelated root", status: "todo",
+    });
+    // Rooted at an unrelated issue so the active-pause gate does not apply;
+    // only the declined-wake helper's released-status restriction keeps
+    // this unreleased hold from suppressing the heal.
+    await seedReleasedPauseHold(companyId, blockedIssueId, agentId, false, {
+      status: "active",
+      rootIssueId: otherRootId,
+    });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId });
+
+    expect(result.zeroBlockerHealed).toBe(1);
+    expect(result.healed).toBe(1);
   });
 
   it("skips a zero-blocker heal while a future monitor owns the next execution check", async () => {
@@ -1934,6 +2082,69 @@ describeEmbeddedPostgres("heartbeat issue graph liveness escalation", () => {
     const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
     expect(result.healed).toBe(1);
     expect(result.selfBlockedSkipped).toBe(0);
+  });
+
+  it("wakes once when a completion refused for unresolved dependencies later becomes valid", async () => {
+    const { companyId, agentId, blockedIssueId, blockerIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockedTransitionAt = new Date(Date.now() - 120_000);
+    await db.update(issues).set({ blockedTransitionAt }).where(eq(issues.id, blockedIssueId));
+    await db.update(issues).set({ completedAt: new Date(blockedTransitionAt.getTime() - 60_000) }).where(eq(issues.id, blockerIssueId));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: blockedIssueId, status: "succeeded",
+      runtimeMode: "native", contextSnapshot: { issueId: blockedIssueId } }).returning();
+    await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "native-status-committer",
+      runId: run.id, action: "issue.updated", entityType: "issue", entityId: blockedIssueId,
+      details: { source: "native_status_decision", fromStatus: "in_progress", toStatus: "blocked",
+        reasonCode: "durable_dependency_blocker_bound" }, createdAt: blockedTransitionAt });
+
+    const first = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId, issueId: blockedIssueId });
+    expect(first.selfBlockedSkipped).toBe(0);
+    expect(first.healed).toBe(1);
+    const second = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId, issueId: blockedIssueId });
+    expect(second.healed).toBe(0);
+    const wakes = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.reason, "issue_blockers_resolved")));
+    expect(wakes).toHaveLength(1);
+  });
+
+  it("still holds a native block the agent chose while its dependencies were ready", async () => {
+    const { companyId, agentId, blockedIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const blockedTransitionAt = new Date(Date.now() - 120_000);
+    await db.update(issues).set({ blockedTransitionAt }).where(eq(issues.id, blockedIssueId));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: blockedIssueId, status: "succeeded",
+      runtimeMode: "native", contextSnapshot: { issueId: blockedIssueId } }).returning();
+    await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "native-status-committer",
+      runId: run.id, action: "issue.updated", entityType: "issue", entityId: blockedIssueId,
+      details: { source: "native_status_decision", fromStatus: "in_progress", toStatus: "blocked",
+        reasonCode: "task_wide_blocker_bound" }, createdAt: blockedTransitionAt });
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId, issueId: blockedIssueId });
+    expect(result.healed).toBe(0);
+    expect(result.selfBlockedSkipped).toBe(1);
+  });
+
+  it("heals a self-block once a later recovery finalize without a workspace saves the blocker", async () => {
+    const { companyId, agentId, blockedIssueId, blockerIssueId, executionWorkspaceId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "finalized" });
+    await db.delete(workspaceOperations).where(eq(workspaceOperations.issueId, blockerIssueId));
+    const blockedTransitionAt = new Date(Date.now() - 120_000);
+    await db.update(issues).set({ blockedTransitionAt }).where(eq(issues.id, blockedIssueId));
+    const [blockerRun] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: blockerIssueId,
+      status: "succeeded", contextSnapshot: { issueId: blockerIssueId } }).returning();
+    await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId, issueId: blockerIssueId,
+      heartbeatRunId: blockerRun.id, phase: "workspace_finalize", status: "failed",
+      startedAt: new Date(blockedTransitionAt.getTime() - 60_000), finishedAt: new Date(blockedTransitionAt.getTime() - 59_000) });
+    await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId,
+      action: "issue.updated", entityType: "issue", entityId: blockedIssueId, details: { status: "blocked" }, createdAt: blockedTransitionAt });
+    await expect(issueService(db).getDependencyReadiness(blockedIssueId)).resolves.toMatchObject({ isDependencyReady: false });
+    await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: null, issueId: blockerIssueId,
+      heartbeatRunId: blockerRun.id, phase: "workspace_finalize", status: "succeeded", startedAt: new Date(), finishedAt: new Date(),
+      metadata: { owningService: "workspace_recovery", preservationOperationIds: [] } });
+    await expect(issueService(db).getDependencyReadiness(blockedIssueId)).resolves.toMatchObject({ isDependencyReady: true });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes({ companyId, issueId: blockedIssueId });
+    expect(result.selfBlockedSkipped).toBe(0);
+    expect(result.healed).toBe(1);
   });
 
   it.each(["dependent", "blocker", "unattributed"] as const)("attributes shared-workspace export to its %s issue", async (exporter) => {

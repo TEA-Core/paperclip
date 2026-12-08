@@ -17,7 +17,7 @@ import {
   instanceUserRoles,
   issues,
 } from "@paperclipai/db";
-import type { LiveEvent, PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { issueActivityChangesTaskIdentity, type LiveEvent, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
@@ -283,9 +283,11 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
 
   // Upstream attaches the actor identity (never details) once the task read check has passed; these fixtures are system-authored.
   // Toast actions also carry the readable task's identifier (upstream #18802); these fixtures have none.
+  // Upstream #19931 also attaches the closed taskIdentityChanged boolean (no task content).
   const toastActions = new Set(["issue.created", "issue.updated", "issue.comment_added"]);
-  const identifiersOnly = (action: string, entityType: string, entityId: string) => ({
+  const identifiersOnly = (action: string, entityType: string, entityId: string, taskIdentityChanged = issueActivityChangesTaskIdentity(action, undefined)) => ({
     action, entityType, entityId, ...(entityType === "issue" ? { actorType: "system", actorId: "system" } : {}),
+    ...(entityType === "issue" ? { taskIdentityChanged } : {}),
     ...(entityType === "issue" && toastActions.has(action) ? { issueIdentifier: null } : {}),
   });
 
@@ -424,7 +426,8 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
     });
 
     await waitFor(() => readerEvents.some(isActivityFor(issue.id)));
-    expect(readerEvents.find(isActivityFor(issue.id))?.payload).toEqual(identifiersOnly("issue.updated", "issue", issue.id));
+    // The logged details carry a title, so the closed identity boolean is true.
+    expect(readerEvents.find(isActivityFor(issue.id))?.payload).toEqual(identifiersOnly("issue.updated", "issue", issue.id, true));
     expect(JSON.stringify(readerEvents)).not.toContain("Restricted previous description");
     expect(JSON.stringify(readerEvents)).not.toContain(RESTRICTED_TITLE);
   });

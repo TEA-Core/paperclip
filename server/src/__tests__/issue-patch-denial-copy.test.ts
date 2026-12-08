@@ -87,9 +87,34 @@ const makeDbSelectWhereNode = vi.hoisted(() => () => {
   return node;
 });
 const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => makeDbSelectWhereNode()));
-const mockDbSelectFrom = vi.hoisted(() =>
-  vi.fn(() => ({ where: mockDbSelectWhere })),
-);
+// The agent-interaction policy reads the task and agent rows (ordered, and
+// locked on the write path) before the route's own guards; answer those two
+// projections with the fixture rows and keep every other read empty.
+const makePolicyNode = vi.hoisted(() => (rows: unknown[]) => {
+  const node: Record<string, unknown> = {
+    where: () => node,
+    orderBy: () => node,
+    for: () => node,
+    limit: () => node,
+    then: (
+      onFulfilled: (value: unknown[]) => unknown,
+      onRejected?: (reason: unknown) => unknown,
+    ) => Promise.resolve(rows).then(onFulfilled, onRejected),
+    catch: (onRejected?: (reason: unknown) => unknown) => Promise.resolve(rows).catch(onRejected),
+  };
+  return node;
+});
+const policyAwareFrom = vi.hoisted(() => (table?: unknown) => {
+  const name = (table as Record<symbol, unknown> | undefined)?.[Symbol.for("drizzle:Name")];
+  if (name === "issues") {
+    return { where: () => makePolicyNode([{ id: "11111111-1111-4111-8111-111111111111", assigneeAgentId: "22222222-2222-4222-8222-222222222222", conversationAgentId: null }]) };
+  }
+  if (name === "agents") {
+    return { where: () => makePolicyNode([{ id: "22222222-2222-4222-8222-222222222222", companyId: "company-1", permissions: null }]) };
+  }
+  return { where: mockDbSelectWhere };
+});
+const mockDbSelectFrom = vi.hoisted(() => vi.fn(policyAwareFrom));
 const mockDbSelect = vi.hoisted(() => vi.fn(() => ({ from: mockDbSelectFrom })));
 const mockDb = vi.hoisted(() => ({
   select: mockDbSelect,
@@ -302,7 +327,7 @@ describe("issue PATCH authz denial copy", () => {
     mockDbSelectFrom.mockReset();
     mockDbSelectWhere.mockReset();
     mockDbSelectWhere.mockImplementation(() => makeDbSelectWhereNode());
-    mockDbSelectFrom.mockImplementation(() => ({ where: mockDbSelectWhere }));
+    mockDbSelectFrom.mockImplementation(policyAwareFrom);
     mockDbSelect.mockImplementation(() => ({ from: mockDbSelectFrom }));
     mockAccessService.isManagerOf.mockResolvedValue(false);
   });

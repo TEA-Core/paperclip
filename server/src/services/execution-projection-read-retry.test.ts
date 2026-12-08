@@ -143,8 +143,9 @@ describe("execution projection read retries", () => {
       expect(test.count(key)).toBe(1);
     }
     // Fork issueRunIds selects candidate runs (context-linked and issue-column-linked; upstream added the
-    // column read) for the list and for the independent backfill, plus one projection read.
-    expect(test.count("heartbeat_runs")).toBe(5);
+    // column read) for the list, the backfill takes its own single candidate read, and the projection
+    // reads once: three selects total, none replayed by the retry.
+    expect(test.count("heartbeat_runs")).toBe(3);
     // Fork backfill counts events in raw SQL (db.execute); only the retry-exhaustion lookup is a select.
     expect(test.count("heartbeat_run_events")).toBe(1);
     expect(test.update).toHaveBeenCalledTimes(1);

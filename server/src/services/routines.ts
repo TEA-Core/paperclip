@@ -1,3 +1,5 @@
+import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyDecisionTargetIssueRemoval } from "./decision-targets.js";
@@ -215,11 +217,19 @@ async function resolveRoutineResponsibleUserId(db: Db, companyId: string, actorU
 
 type Actor = {
   agentId?: string | null;
+  agentCompanyId?: string;
   userId?: string | null;
   actorResponsibleUserId?: string | null;
   runId?: string | null;
   boardApiKeyId?: string | null;
 };
+
+export const AGENT_UNAUTHENTICATED_WEBHOOK_ERROR =
+  "Agents can only create authenticated webhook triggers. Use signingMode \"bearer\" (the default) or a signed mode such as \"hmac_sha256\". If the sender cannot authenticate its requests, ask a person to choose an unauthenticated webhook on the board.";
+
+function assertAgentWebhookAuthenticated(actor: Actor, signingMode: string | null | undefined) {
+  if (actor.agentId && signingMode === "none") throw forbidden(AGENT_UNAUTHENTICATED_WEBHOOK_ERROR);
+}
 type RoutineRow = typeof routines.$inferSelect;
 type RoutineTriggerRow = typeof routineTriggers.$inferSelect;
 
@@ -1242,6 +1252,10 @@ export function routineService(
       restoredFromRevisionId?: string | null;
     } = {},
   ) {
+    const pluginOrigin = currentPluginInteractionOrigin();
+    if (pluginOrigin) actor = { ...actor, agentId: pluginOrigin.agentId, userId: null, runId: pluginOrigin.runId };
+    await assertAgentInteraction(executor, { companyId: routine.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId,
+      operation: "assign", targetAgentId: routine.assigneeAgentId, parentIssueId: routine.parentIssueId, lock: true });
     const snapshot = await buildRoutineRevisionSnapshot(executor, routine);
     const nextRevisionNumber = routine.latestRevisionId ? routine.latestRevisionNumber + 1 : 1;
     const now = new Date();
@@ -2242,6 +2256,27 @@ export function routineService(
       await tx.execute(
         sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
       );
+      const revisionActor = input.source !== "manual" && input.routine.latestRevisionId
+        ? await tx.select({ agentId: routineRevisions.createdByAgentId, userId: routineRevisions.createdByUserId })
+          .from(routineRevisions).where(and(eq(routineRevisions.companyId, input.routine.companyId),
+            eq(routineRevisions.routineId, input.routine.id), eq(routineRevisions.id, input.routine.latestRevisionId)))
+          .then(rows => rows[0]) : undefined;
+      const sourceRunActor = input.createdByRunId ? await tx.select({ agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.routine.companyId), eq(heartbeatRuns.id, input.createdByRunId)))
+        .then(rows => rows[0]?.agentId ?? null) : null;
+      const interactionActorAgentId = currentPluginInteractionOrigin()?.agentId ?? input.actor?.agentId ?? sourceRunActor
+        ?? (input.actor?.userId ? null : revisionActor ? revisionActor.agentId
+          : input.routine.updatedByAgentId ?? (input.routine.updatedByUserId ? null : input.routine.createdByAgentId));
+      const interactionActorCompanyId = interactionActorAgentId ? await tx.select({ companyId: agents.companyId }).from(agents)
+        .where(eq(agents.id, interactionActorAgentId)).then(rows => rows[0]?.companyId) : undefined;
+      // No row lock here: this transaction stays open across issueSvc.create
+      // below, which runs on its own transaction and re-asserts with the lock
+      // inside it. Holding the parent FOR UPDATE across that call deadlocks
+      // the dispatch against the create's own locked assertion.
+      await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
+        actorCompanyId: interactionActorCompanyId,
+        operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
+        texts: [title, description ?? ""] });
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {
         const currentTrigger = await txDb.select().from(routineTriggers).where(eq(routineTriggers.id, input.trigger.id)).then((rows) => rows[0]);
@@ -2377,6 +2412,13 @@ export function routineService(
             priority: input.routine.priority,
             assigneeAgentId,
             createdByAgentId: input.source === "manual" ? input.actor?.agentId ?? null : null,
+            // The interaction actor the dispatch precheck derived (revision
+            // author for api/schedule) is judged again, under row locks,
+            // inside the create transaction; audit attribution above stays
+            // as-is. Passing it separately keeps the recheck from seeing a
+            // null actor for non-manual dispatch.
+            interactionActorAgentId,
+            interactionActorCompanyId,
             createdByUserId: manualRunnerUserId,
             responsibleUserId,
             trustExplicitResponsibleUserId: true,
@@ -2450,7 +2492,9 @@ export function routineService(
           reason: "issue_assigned",
           mutation: "create",
           contextSource: "routine.dispatch",
-          requestedByActorType: input.source === "schedule" ? "system" : undefined,
+          requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
+          requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
+          requestedByActorCompanyId: interactionActorCompanyId,
           rethrowOnError: true,
         });
         const updated = await finalizeRun(createdRun.id, {
@@ -2743,6 +2787,9 @@ export function routineService(
           isolatedWorkspacesEnabled,
           lockProject: true,
         });
+        await assertAgentInteraction(tx, { companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId, operation: "assign",
+          targetAgentId: input.assigneeAgentId, parentIssueId: input.parentIssueId,
+          texts: [input.title, input.description ?? ""], lock: true });
         await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const [created] = await txDb
           .insert(routines)
@@ -2789,7 +2836,7 @@ export function routineService(
       return createdRoutine;
     },
 
-    update: async (id: string, patch: UpdateRoutine, actor: Actor): Promise<Routine | null> => {
+    update: async (id: string, patch: UpdateRoutine, actor: Actor): Promise<(Routine & { previousResponsibleUserId: string | null }) | null> => {
       const existing = await getRoutineById(id);
       if (!existing) return null;
       const nextProjectId = patch.projectId === undefined ? existing.projectId : patch.projectId;
@@ -2848,7 +2895,7 @@ export function routineService(
       if (enabledScheduleTriggers) {
         assertScheduleCompatibleVariables(nextVariables);
       }
-      const responsibleUserId = await resolveRoutineResponsibleUserId(
+      const responsibleUserId = patch.responsibleUserId ?? existing.responsibleUserId ?? await resolveRoutineResponsibleUserId(
         db,
         existing.companyId,
         actor.userId,
@@ -2857,6 +2904,7 @@ export function routineService(
       if (!responsibleUserId) {
         throw unprocessable("Routine requires a responsible user");
       }
+      let previousResponsibleUserId: string | null = null;
       const isolatedWorkspacesEnabled = patch.projectId !== undefined || patch.executionWorkspacePreference !== undefined
         ? await loadIsolatedWorkspacesEnabled()
         : false;
@@ -2870,6 +2918,14 @@ export function routineService(
           .where(eq(routines.id, id))
           .then((rows) => rows[0] ?? null);
         if (!locked) return null;
+        await assertAgentInteraction(tx, { companyId: locked.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId, operation: "assign",
+          targetAgentId: patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId,
+          parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
+          texts: [
+            ...(patch.title !== undefined && patch.title !== locked.title ? [patch.title] : []),
+            ...(patch.description !== undefined && patch.description !== locked.description ? [patch.description ?? ""] : []),
+          ], lock: true });
+        previousResponsibleUserId = locked.responsibleUserId;
 
         if (patch.baseRevisionId && patch.baseRevisionId !== locked.latestRevisionId) {
           throw conflict("Routine was updated by someone else", {
@@ -2888,6 +2944,19 @@ export function routineService(
             isolatedWorkspacesEnabled,
             lockProject: true,
           });
+        }
+        if (patch.responsibleUserId !== undefined) {
+          const member = await txDb.select({ id: companyMemberships.id })
+            .from(companyMemberships)
+            .where(and(
+              eq(companyMemberships.companyId, locked.companyId),
+              eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.principalId, patch.responsibleUserId),
+              eq(companyMemberships.status, "active"),
+            ))
+            .for("share")
+            .then((rows) => rows[0] ?? null);
+          if (!member) throw unprocessable("Responsible user must be an active company member");
         }
 
         const candidate: RoutineRow = {
@@ -2912,7 +2981,7 @@ export function routineService(
             ? locked.deliveryRequirement
             : patch.deliveryRequirement,
           executionWorkspacePreference: finalPreference,
-          responsibleUserId: locked.responsibleUserId ?? responsibleUserId,
+          responsibleUserId: patch.responsibleUserId ?? locked.responsibleUserId ?? responsibleUserId,
           updatedByAgentId: actor.agentId ?? null,
           updatedByUserId: actor.userId ?? null,
         };
@@ -3003,7 +3072,7 @@ export function routineService(
         }
         return routine;
       });
-      return updatedRoutine;
+      return updatedRoutine ? { ...updatedRoutine, previousResponsibleUserId } : null;
     },
 
     createTrigger: async (
@@ -3029,6 +3098,7 @@ export function routineService(
       }
 
       if (input.kind === "webhook") {
+        assertAgentWebhookAuthenticated(actor, input.signingMode);
         publicId = crypto.randomBytes(12).toString("hex");
         const created = await createWebhookSecret(routine.companyId, routine.id, actor);
         secretId = created.secret.id;
@@ -3115,8 +3185,17 @@ export function routineService(
 
       const result = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
-        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${existing.routineId} for update`);
+        const current = await txDb
+          .select({ signingMode: routineTriggers.signingMode })
+          .from(routineTriggers)
+          .where(eq(routineTriggers.id, id))
+          .then((rows) => rows[0] ?? null);
+        if (!current) return null;
+        if (existing.kind === "webhook" && current.signingMode !== "none") {
+          assertAgentWebhookAuthenticated(actor, patch.signingMode);
+        }
+        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const [updated] = await txDb
           .update(routineTriggers)
           .set({
@@ -3127,7 +3206,7 @@ export function routineService(
             cronExpression,
             timezone,
             nextRunAt,
-            signingMode: patch.signingMode === undefined ? existing.signingMode : patch.signingMode,
+            signingMode: patch.signingMode === undefined ? current.signingMode : patch.signingMode,
             replayWindowSec: patch.replayWindowSec === undefined ? existing.replayWindowSec : patch.replayWindowSec,
             updatedByAgentId: actor.agentId ?? null,
             updatedByUserId: actor.userId ?? null,
@@ -3281,7 +3360,6 @@ export function routineService(
         : false;
       const result = await runRoutineWriteTransaction(async (tx) => {
         const txDb = tx as unknown as Db;
-        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${existingRoutine.id} for update`);
         const locked = await txDb
           .select()
@@ -3309,9 +3387,16 @@ export function routineService(
         );
 
         const currentTriggers = await txDb
-          .select({ id: routineTriggers.id })
+          .select({ id: routineTriggers.id, signingMode: routineTriggers.signingMode })
           .from(routineTriggers)
           .where(and(eq(routineTriggers.companyId, locked.companyId), eq(routineTriggers.routineId, locked.id)));
+        const unauthenticatedTriggerIds = new Set(currentTriggers.filter((trigger) => trigger.signingMode === "none").map((trigger) => trigger.id));
+        for (const trigger of snapshot.triggers) {
+          if (trigger.kind === "webhook" && !unauthenticatedTriggerIds.has(trigger.id)) {
+            assertAgentWebhookAuthenticated(actor, trigger.signingMode);
+          }
+        }
+        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const currentTriggerIds = new Set(currentTriggers.map((trigger) => trigger.id));
         const missingWebhookTriggers = snapshot.triggers
           .filter((trigger) => trigger.kind === "webhook" && !currentTriggerIds.has(trigger.id));

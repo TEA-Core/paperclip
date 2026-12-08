@@ -578,6 +578,38 @@ describe("issue execution policy missing approval stage", () => {
         from: (table: unknown) => {
           let rows: unknown[] = HANDOFF_AGENT_ROWS;
           let filterLabelNames = false;
+          if (drizzleTableName(table) === "issues" && keys.includes("assigneeAgentId") && keys.includes("conversationAgentId")) {
+            // The agent-interaction policy reads the task row (and orders it)
+            // before the done guard; answer with the parent issue so the
+            // policy's owner check sees the assignee, not an empty read.
+            const taskRows = [{ id: PARENT_ID, assigneeAgentId: AGENT_ID, conversationAgentId: null }];
+            const taskNode: Record<string, unknown> = {
+              where: () => taskNode,
+              for: () => taskNode,
+              orderBy: () => taskNode,
+              limit: () => taskNode,
+              then: (onFulfilled: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
+                Promise.resolve(taskRows).then(onFulfilled, onRejected),
+            };
+            return { where: () => taskNode, innerJoin: () => dbChainNode([]) };
+          }
+          if (drizzleTableName(table) === "agents" && keys.includes("permissions")) {
+            // The same policy reads the actor/target agent rows (ordered);
+            // answer with the fixture agents so the existence check passes.
+            const agentRows = [
+              { id: AGENT_ID, companyId: "company-1", permissions: null },
+              { id: CHILD_PARTICIPANT_ID, companyId: "company-1", permissions: null },
+            ];
+            const agentNode: Record<string, unknown> = {
+              where: () => agentNode,
+              for: () => agentNode,
+              orderBy: () => agentNode,
+              limit: () => agentNode,
+              then: (onFulfilled: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
+                Promise.resolve(agentRows).then(onFulfilled, onRejected),
+            };
+            return { where: () => agentNode, innerJoin: () => dbChainNode([]) };
+          }
           if (childSignature) {
             rows = childRowsState.rows;
           } else if (keys.length === 2 && keys.includes("id") && keys.includes("name")) {

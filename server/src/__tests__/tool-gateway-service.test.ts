@@ -319,7 +319,11 @@ describeEmbeddedPostgres("tool gateway service", () => {
       const rows = (await source.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, context.company.id)))
         .filter(row => !before.has(row.id));
       expect(rows).toHaveLength(1);
-      return rows[0];
+      // This worker group exercises explicit deadlines. Ordinary human tool
+      // reviews have no implicit expiry; give this fixture its intended hour.
+      const [pending] = await writeToolReviewChange(source, context.company.id, tx => tx.update(toolActionRequests)
+        .set({ expiresAt: new Date(Date.now() + 60 * 60_000) }).where(eq(toolActionRequests.id, rows[0].id)).returning());
+      return pending;
     }
     async function expectExpired(id: string, invocationId: string) {
       expect((await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, id)))[0].status).toBe("expired");
@@ -1476,6 +1480,20 @@ describeEmbeddedPostgres("tool gateway service", () => {
         expect(await releaseToolApproval(db, successor)).toBe(true);
         await startRecovery(); await settle(); await executed(pending); await quiet();
         expect(remoteCall.provider).toHaveBeenCalledOnce();
+      });
+
+      it("leaves startedAt unset when a claimed remote action starts unstamped (SUP-23991)", async () => {
+        const remoteCall = providerFixture();
+        const { pending } = await testRequest(remoteCall.provider); await approve(pending);
+        const claim = await claimToolTestApproval(db, pending.id, pending.invocationId);
+        expect(claim).not.toBeNull();
+        // Remote providers stamp startedAt at the dispatch boundary, not at
+        // the claim: an issuer failure after this point must leave it null.
+        expect(await startToolInvocation(db, pending.invocationId, claim!, false)).toBe(true);
+        expect((await db.select().from(toolInvocations).where(eq(toolInvocations.id, pending.invocationId)))[0])
+          .toMatchObject({ status: "executing", approvalState: "approved", startedAt: null });
+        expect(remoteCall.provider).not.toHaveBeenCalled();
+        remoteCall.release();
       });
 
       it("does not retry an agent provider error as a preparation failure", async () => {
@@ -3472,7 +3490,9 @@ describeEmbeddedPostgres("tool gateway service", () => {
     });
   });
 
-  it("refreshes Vercel tokens after an upstream 401 without replaying the tool call", async () => {
+  for (const deadlinePassesDuringRefresh of [false, true]) it(deadlinePassesDuringRefresh
+    ? "keeps the explicit retry reason when the call deadline passes during the Vercel token refresh"
+    : "refreshes Vercel tokens after an upstream 401 without replaying the tool call", async () => {
     const { company, agent, run } = await createRunFixture(db);
     const { connection } = await createRemoteMcpToolFixture(db, company.id);
     await db.update(toolConnections).set({
@@ -3497,12 +3517,20 @@ describeEmbeddedPostgres("tool gateway service", () => {
     }).where(eq(connectionGrants.connectionId, connection.id));
     await db.insert(toolPolicies).values(readPolicyRow(company, "Allow Vercel-backed reads"));
 
-    const getToken = vi.fn<VercelConnectClient["getToken"]>(async (_request, options) => ({
-      token: options?.forceRefresh ? "fresh-provider-bearer" : "stale-provider-bearer",
-      tokenId: options?.forceRefresh ? "stk_fresh" : "stk_stale",
-      expiresAt: Date.now() + 60_000,
-      connector: { id: "scl_posthog", uid: "posthog-paperclip", type: "api-key" },
-    }));
+    const refreshing = Promise.withResolvers<void>();
+    const refreshGate = Promise.withResolvers<void>();
+    const getToken = vi.fn<VercelConnectClient["getToken"]>(async (_request, options) => {
+      if (options?.forceRefresh && deadlinePassesDuringRefresh) {
+        refreshing.resolve();
+        await refreshGate.promise;
+      }
+      return {
+        token: options?.forceRefresh ? "fresh-provider-bearer" : "stale-provider-bearer",
+        tokenId: options?.forceRefresh ? "stk_fresh" : "stk_stale",
+        expiresAt: Date.now() + 60_000,
+        connector: { id: "scl_posthog", uid: "posthog-paperclip", type: "api-key" },
+      };
+    });
     const evict = vi.fn<VercelConnectClient["evict"]>();
     const vercelConnectClient: VercelConnectClient = {
       getConnectorMetadata: vi.fn(),
@@ -3529,11 +3557,23 @@ describeEmbeddedPostgres("tool gateway service", () => {
     const tool = (await gateway.listToolsForSession(session.token))
       .find((candidate) => candidate.providerType === "mcp_remote_http");
 
-    await expect(gateway.executeTool({
+    if (deadlinePassesDuringRefresh) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const call = gateway.executeTool({
       sessionToken: session.token,
       tool: tool!.name,
       parameters: {},
-    })).rejects.toMatchObject({
+      ...(deadlinePassesDuringRefresh ? { timeoutMs: 1500 } : {}),
+    });
+    if (deadlinePassesDuringRefresh) {
+      try {
+        await refreshing.promise;
+        await vi.advanceTimersByTimeAsync(1500);
+      } finally {
+        vi.useRealTimers();
+        refreshGate.resolve();
+      }
+    }
+    await expect(call).rejects.toMatchObject({
       status: 409,
       reasonCode: "oauth_refreshed_retry_required",
     });

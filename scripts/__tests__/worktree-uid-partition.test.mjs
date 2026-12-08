@@ -36,7 +36,7 @@ test("the probe check is wired to the uid-scoped worktree-state paths", () => {
   assert.ok(step, "the probe step body should be readable");
   assert.match(step[1], /dev-runner-worktree\\.ts/);
   assert.match(step[1], /worktree-config\\.ts/);
-  assert.match(step[1], /provision-worktree\\.sh/);
+  assert.match(step[1], /setup-paperclip-worktree\\.sh/);
 });
 
 test("the harness refuses to run without a way to obtain a second real uid", () => {

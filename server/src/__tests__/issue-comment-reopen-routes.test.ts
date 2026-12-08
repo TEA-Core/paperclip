@@ -1,7 +1,8 @@
 import express from "express";
 import request from "supertest";
-import { getTableName } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { getTableName, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { HttpError, unprocessable } from "../errors.js";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { evaluateIssueContinuationPath, issueRoutes } from "../routes/issues.js";
@@ -558,8 +559,38 @@ describe("issue comment reopen routes", () => {
     mockTxInsertValues.mockResolvedValue(undefined);
     mockTxInsert.mockImplementation(() => ({ values: mockTxInsertValues }));
     mockDbSelectWhere.mockImplementation(() => makeDbSelectWhereNode());
-    mockDbSelectFrom.mockImplementation((table) => {
+    mockDbSelectFrom.mockImplementation(((table: unknown) => {
       const name = getTableName(table as Parameters<typeof getTableName>[0]);
+      if (name === "issues" || name === "agents") return { where: (condition: SQL) => {
+        // The SUP-20121 author proof (origin_run_id / assignee-change
+        // activity) matches nothing in these fixtures: no run authored them.
+        if (name === "issues") {
+          const conditionSql = new PgDialect().sqlToQuery(condition).sql;
+          if (conditionSql.includes("origin_run_id") && conditionSql.includes("activity_log")) {
+            const emptyQuery = {
+              orderBy: () => emptyQuery,
+              for: () => emptyQuery,
+              then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+                Promise.resolve([]).then(resolve, reject),
+            };
+            return emptyQuery;
+          }
+        }
+        const ids = [...new Set(new PgDialect().sqlToQuery(condition).params
+          .filter((value): value is string => typeof value === "string" && value !== "company-1"))];
+        const rows = async () => name === "issues"
+          ? (await Promise.all(ids.map(id => mockIssueService.getById(id)))).filter(row => row && ids.includes(row.id))
+          : ids.map(id => ({ id, companyId: "company-1", permissions: null }));
+        const query = {
+          orderBy: () => query,
+          for: () => query,
+          limit: (count: number) => ({ then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) => rows().then(r => r.slice(0, count)).then(resolve, reject) }),
+          offset: () => query,
+          then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+            rows().then(resolve, reject),
+        };
+        return query;
+      } };
       if (name === "case_handoffs") return { where: vi.fn(() => ({
         orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
       })), innerJoin: mockDbSelectJoined };
@@ -568,7 +599,7 @@ describe("issue comment reopen routes", () => {
         return { ...query, limit: vi.fn((count: number) => Promise.resolve(query).then(rows => rows.slice(0, count))) };
       }), innerJoin: mockDbSelectJoined };
       return { where: mockDbSelectWhere, innerJoin: mockDbSelectJoined };
-    });
+    }) as never);
     mockDbSelect.mockImplementation(() => ({ from: mockDbSelectFrom }));
     mockDb.transaction.mockImplementation(
       async (fn: (tx: typeof mockTx) => Promise<unknown>) => fn(mockTx),
@@ -1558,7 +1589,7 @@ describe("issue comment reopen routes", () => {
       // Plan §6: name the boundary, who can act, and the sanctioned path.
       expect(res.body.error).toContain("Issue write grant");
       expect(res.body.error).toContain("Who can act:");
-      expect(res.body.details.sanctionedPath).toContain("child issue");
+      expect(res.body.details.sanctionedPath).toContain("Ask the board to widen visibility");
       expect(mockAccessService.decide).toHaveBeenCalledWith(
         expect.objectContaining({ action: "issue:comment" }),
       );
@@ -1742,7 +1773,7 @@ describe("issue comment reopen routes", () => {
         assigneeAgentId: otherAgentId,
         status: "todo",
       }),
-      expect.anything(),
+      mockTx,
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -2925,7 +2956,7 @@ describe("issue comment reopen routes", () => {
         actorAgentId: "22222222-2222-4222-8222-222222222222",
         actorUserId: null,
       }),
-      expect.anything(),
+      mockTx,
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -3904,10 +3935,11 @@ describe("issue comment reopen routes", () => {
       requestedAt: new Date("2026-08-01T14:00:00.000Z"),
       updatedAt: new Date("2026-08-01T15:30:00.000Z"),
     };
+    const defaultSelectFrom = mockDbSelectFrom.getMockImplementation()!;
     mockDbSelectFrom.mockImplementation(((table: object) =>
       (table as Record<symbol, unknown>)[Symbol.for("drizzle:Name")] === "agent_wakeup_requests"
         ? { where: () => Promise.resolve([earlierGenerationWake]), innerJoin: mockDbSelectJoined }
-        : { where: mockDbSelectWhere, innerJoin: mockDbSelectJoined }) as never);
+        : defaultSelectFrom(table)) as never);
 
     const res = await request(
       await installActor(createApp(), {

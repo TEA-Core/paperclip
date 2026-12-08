@@ -50,12 +50,16 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     const [active] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);
-    const retained = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    const retained = await tx.select({ id: environmentLeases.id, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
       eq(environmentLeases.issueId, issue.id), eq(environmentLeases.leasePolicy, "retain_on_failure"),
     )).orderBy(asc(environmentLeases.id)).for("update");
     const historicalWorkspaceSource = { schema: "paperclip.historical-workspace-source.v1", runId: run.id,
       leaseIds: retained.map(lease => lease.id) };
+    // Evidence carries the restore descriptor only when the run row itself
+    // recorded it; synthesizing it from lease rows would make the watchdog
+    // hold branches (which require its absence) uninspectable.
+    const workspaceRestoreRecovery = current.resultJson?.workspaceRestoreRecovery;
     const action = existing ?? (await tx.insert(issueRecoveryActions).values({
       companyId: run.companyId, sourceIssueId: issue.id, kind: "active_run_watchdog", ownerType: "system",
       returnOwnerAgentId: run.agentId,
@@ -66,7 +70,7 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
       status: active || ["done", "cancelled"].includes(issue.status) ? "resolved" : "active",
       outcome: active ? "blocked" : null,
       nextAction: "Paperclip owns preservation of this historical source.",
-      evidence: { runId: run.id, workspaceRestoreRecovery: current.resultJson?.workspaceRestoreRecovery,
+      evidence: { runId: run.id, workspaceRestoreRecovery,
         workspaceRestoreFailure: current.resultJson?.workspaceRestoreFailure, historicalWorkspaceSource,
         automaticRecovery: { replay: "blocked" } },
     }).returning())[0];

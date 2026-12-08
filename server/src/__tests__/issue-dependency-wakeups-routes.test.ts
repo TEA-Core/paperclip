@@ -53,6 +53,7 @@ vi.mock("../services/index.js", () => ({
   }),
   accessService: () => ({
     canUser: vi.fn(),
+    decideReads: vi.fn(async (_actor: unknown, rows: unknown[]) => rows.map(() => ({ allowed: true, reason: "allow_test_read" }))),
     decide: vi.fn(async (input: { action: string }) => ({
       allowed: true,
       action: input.action,
@@ -872,6 +873,12 @@ describe("issue dependency wakeups in issue routes", () => {
       agentApiKeyId: "key-1",
     };
     const tableRows: RouteTestTableRows = {
+      // The agent interaction policy reads the task and the actor/owner agent
+      // rows directly; without them it 404s before the route's own refusal.
+      // The stub returns configured rows unfiltered by id, so this row also
+      // stands in for the done child in the unresolved-blocker read.
+      issues: [{ id: dependentId, companyId: "company-1", status: "done", assigneeAgentId: "agent-2", conversationAgentId: null }],
+      agents: [{ id: "agent-2", companyId: "company-1", permissions: null }],
       heartbeat_runs: [{
         id: actorRunId,
         companyId: "company-1",

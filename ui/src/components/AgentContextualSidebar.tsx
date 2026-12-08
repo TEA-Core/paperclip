@@ -16,6 +16,7 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
+import { useAgentEnvironmentSlots } from "@/plugins/useAgentEnvironmentSlots";
 import { usePluginSlots } from "@/plugins/slots";
 import { agentsApi } from "@/api/agents";
 import { useCompany } from "@/context/CompanyContext";
@@ -67,12 +68,13 @@ export function AgentContextualSidebar({
   });
   const resolvedId = agentId ?? resolvedAgent?.id;
   const resolvedName = agentName ?? resolvedAgent?.name ?? "Agent";
-  const { slots: pluginTabs } = usePluginSlots({
+  const { slots: declaredTabs } = usePluginSlots({
     slotTypes: ["detailTab"],
     entityType: "agent",
     companyId: resolvedAgent?.companyId ?? selectedCompanyId,
     enabled: Boolean(resolvedId),
   });
+  const { slots: pluginTabs } = useAgentEnvironmentSlots(declaredTabs, resolvedId, resolvedAgent?.companyId ?? selectedCompanyId);
 
   return (
     <ContextualSidebarFrame
