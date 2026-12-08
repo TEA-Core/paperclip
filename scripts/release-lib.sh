@@ -558,6 +558,9 @@ require_on_release_source_branch() {
 
   if ! git -C "$REPO_ROOT" merge-base --is-ancestor "$current_sha" "$authoritative_ref" 2>/dev/null; then
     release_fail "authoritative source lineage: current commit ${current_sha} is not an ancestor of ${authoritative_ref}. Refuse to publish a divergent lineage."
+  fi
+}
+
 require_runner_lockfile_current() {
   if ! node "$REPO_ROOT/scripts/check-release-runner-lockfile.mjs"; then
     release_fail "a beta or stable release needs a pnpm-lock.yaml that matches the Runner's manifests at HEAD."
