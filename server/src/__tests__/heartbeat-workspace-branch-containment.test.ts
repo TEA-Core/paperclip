@@ -717,6 +717,7 @@ async function expectContainedWorkspaceBranchFailure(input: {
     // The fork routes a stranded recovery action to an owner AGENT via the
     // manager ladder. Another workspace's live run on the branch ends on its
     // own, so the contention refusal keeps the owner wake.
+    nextAction: expect.stringContaining("workspace no longer matches its branch"),
     wakePolicy: expect.objectContaining({
       type: "wake_owner",
       reason: "source_scoped_recovery_action",

@@ -2,29 +2,12 @@ import { isOpenRouterUrl, openRouterAttributionHeaders } from "@paperclipai/adap
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { AdapterRuntimeMcpServer } from "@paperclipai/adapter-utils";
 import { asBoolean } from "@paperclipai/adapter-utils/server-utils";
-import {
-  ensureAgentAccessibleDir,
-  ensureAgentAccessibleTree,
-} from "@paperclipai/adapter-utils/agent-shared-dir";
-import { isTruthyEnvFlag } from "./models.js";
 import { installSandboxToolMemoryPreference } from "./sandbox-tool-memory.js";
 
 type PreparedOpenCodeRuntimeConfig = {
   env: Record<string, string>;
   notes: string[];
-  /**
-   * Absolute path of the temporary XDG_CONFIG_HOME this call materialised.
-   *
-   * Callers that ship the config to a remote execution target key off this: it
-   * is the directory to upload, and its presence is the precondition for
-   * repointing XDG_CONFIG_HOME at the uploaded copy. They previously inferred
-   * the same thing from `notes.length > 0`, which silently stops holding once a
-   * config is written on a path that emits no notes — and getting that wrong on
-   * a remote target means leaving a host-only path in the remote env.
-   */
-  runtimeConfigHome: string;
   cleanup: () => Promise<void>;
 };
 
@@ -121,45 +104,19 @@ async function readJsonObject(filepath: string): Promise<Record<string, unknown>
   }
 }
 
-// Always materialises a runtime config, on every execution target.
-//
-// `dangerouslySkipPermissions` opts out of the headless permission grant, not
-// out of having a runtime config at all. It used to return early here, which
-// took the SUP-10914 snapshot disable with it, so an agent configured with
-// `dangerouslySkipPermissions: false` kept leaking a full `tmp_pack_*` per run
-// on both local and remote targets (SUP-11164).
-//
-// Remote targets are handled by building the config on the host and uploading
-// it as the `xdgConfig` runtime asset, after which the caller repoints
-// XDG_CONFIG_HOME at the uploaded copy — see `prepareAdapterExecutionTargetRuntime`
-// in execute.ts. The host path is never what the remote process sees, so this
-// function does not need to know whether the target is remote. An earlier
-// `targetIsRemote` short-circuit predates that upload path and is gone; callers
-// stopped passing it when the upload landed.
 export async function prepareOpenCodeRuntimeConfig(input: {
   env: Record<string, string>;
   config: Record<string, unknown>;
-  openCodeV2?: boolean;
-  runtimeMcpServers?: AdapterRuntimeMcpServer[];
   sandboxToolOomPreference?: boolean;
 }): Promise<PreparedOpenCodeRuntimeConfig> {
   const skipPermissions = asBoolean(input.config.dangerouslySkipPermissions, true);
 
   const sourceConfigDir = path.join(resolveXdgConfigHome(input.env), "opencode");
   const runtimeConfigHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-config-"));
-  // `mkdtemp` is fixed at 0700 by POSIX and ignores the server's umask 0002, so this
-  // directory is unreachable by an agent child running at uid 1001 — and it becomes
-  // that child's XDG_CONFIG_HOME below. Widen to the shared `agents` group BEFORE
-  // anything is created inside, or OpenCode dies on start with
-  // `EACCES: permission denied, mkdir '<home>/opencode'` (SUP-13484).
-  await ensureAgentAccessibleDir(runtimeConfigHome);
   const runtimeConfigDir = path.join(runtimeConfigHome, "opencode");
   const runtimeConfigPath = path.join(runtimeConfigDir, "opencode.json");
 
   await fs.mkdir(runtimeConfigDir, { recursive: true });
-  // OpenCode writes its own state (auth.json, caches) alongside the config we stage,
-  // so the child needs write access one level down too — not just traversal.
-  await ensureAgentAccessibleDir(runtimeConfigDir);
   try {
     await fs.cp(sourceConfigDir, runtimeConfigDir, {
       recursive: true,
@@ -172,9 +129,6 @@ export async function prepareOpenCodeRuntimeConfig(input: {
       throw err;
     }
   }
-  // `fs.cp` preserves source modes, so a 0600 `auth.json` staged from the operator's
-  // config would remain unreadable to the child even inside a group-accessible dir.
-  await ensureAgentAccessibleTree(runtimeConfigDir);
 
   const existingConfig = await readJsonObject(runtimeConfigPath);
   const notes = [
@@ -230,37 +184,10 @@ export async function prepareOpenCodeRuntimeConfig(input: {
     }
   }
 
-  const nextConfig: Record<string, unknown> = { ...existingConfig };
-  if (input.openCodeV2 && input.runtimeMcpServers && input.runtimeMcpServers.length > 0) {
-    const existingMcpConfig = isPlainObject(existingConfig.mcp) ? existingConfig.mcp : {};
-    const existingMcpServers = isPlainObject(existingMcpConfig.servers) ? existingMcpConfig.servers : {};
-    const nextMcpServers: Record<string, unknown> = { ...existingMcpServers };
-    for (const server of input.runtimeMcpServers) {
-      nextMcpServers[server.name] = {
-        type: "remote",
-        url: server.url,
-        codemode: false,
-        headers: { Authorization: `Bearer ${server.token}` },
-      };
-    }
-    nextConfig.mcp = { ...existingMcpConfig, servers: nextMcpServers };
-    notes.push(`Injected ${input.runtimeMcpServers.length} runtime OpenCode V2 MCP server(s).`);
-  }
-  if (skipPermissions) {
-    if (input.openCodeV2) {
-      delete nextConfig.permission;
-      nextConfig.permissions = [
-        { action: "*", resource: "*", effect: "allow" },
-        { action: "external_directory", resource: "*", effect: "allow" },
-      ];
-      notes.push(
-        "Injected runtime OpenCode V2 permissions allowing all actions and external-directory access.",
-      );
-    } else {
-      // Upstream #13693: unattended legacy harnesses allow all tools and connected tools.
-      nextConfig.permission = "allow";
-    }
-  }
+  const nextConfig: Record<string, unknown> = {
+    ...existingConfig,
+    ...(skipPermissions ? { permission: "allow" } : {}),
+  };
   const inlineContent = input.env.OPENCODE_CONFIG_CONTENT ?? process.env.OPENCODE_CONFIG_CONTENT;
   let inlineConfig: Record<string, unknown> | undefined;
   if (inlineContent) {
@@ -283,36 +210,6 @@ export async function prepareOpenCodeRuntimeConfig(input: {
   // for the anthropic provider); when that provider is repointed at a gateway that
   // does not serve that exact model, the title-gen call fails and aborts the run.
   // Setting small_model to a gateway-served model keeps every call on supported models.
-  // Turn opencode's snapshot tracking off (SUP-10914). OpenCode fires
-  // `git gc --prune=7.days` against its snapshot git store on run start,
-  // fire-and-forget, and the CLI tears the child down when the run ends — so on
-  // short Paperclip heartbeat runs the gc is killed mid-repack every time. git
-  // only sweeps stale `tmp_pack_*` files during a gc that COMPLETES, so each
-  // killed attempt leaks a full-size temp pack. One measured store held 21 of
-  // them at 2.66 GB each: 56 GB of garbage, 92% of the store, against 3 GB of
-  // real content. A completed gc on that same content took 15s and reclaimed
-  // 4.4 GB -> 21 MB, so the cost is not the gc itself — it is that it never
-  // finishes. Paperclip runs in its own git worktrees and does not use
-  // opencode's undo/revert, so the feature is redundant here.
-  //
-  // Only `snapshot` is written. The v2 schema calls the same flag `snapshots`,
-  // but opencode 1.17.9 validates this config strictly and rejects the whole
-  // file on an unrecognised key ("Configuration is invalid ... Unrecognized
-  // key: snapshots", exit 1) — writing both would break every run. An explicit
-  // setting in the operator's own opencode.json wins, and
-  // PAPERCLIP_OPENCODE_SNAPSHOTS opts back in wholesale.
-  const snapshotsOptedIn = isTruthyEnvFlag(
-    input.env.PAPERCLIP_OPENCODE_SNAPSHOTS ?? process.env.PAPERCLIP_OPENCODE_SNAPSHOTS,
-  );
-  const snapshotAlreadyConfigured =
-    "snapshot" in existingConfig || "snapshots" in existingConfig;
-  if (!snapshotsOptedIn && !snapshotAlreadyConfigured) {
-    nextConfig.snapshot = false;
-    notes.push(
-      "Disabled OpenCode snapshot tracking; its per-run `git gc` is killed at run exit and leaks a full temp pack each time.",
-    );
-  }
-
   const smallModel = (input.env.PAPERCLIP_OPENCODE_SMALL_MODEL ?? process.env.PAPERCLIP_OPENCODE_SMALL_MODEL)?.trim();
   if (smallModel) {
     nextConfig.small_model = smallModel;
@@ -336,7 +233,6 @@ export async function prepareOpenCodeRuntimeConfig(input: {
         ? JSON.stringify({ ...inlineConfig, provider: nextProvider }) : inlineContent } : {}),
     },
     notes,
-    runtimeConfigHome,
     cleanup: async () => {
       await fs.rm(runtimeConfigHome, { recursive: true, force: true });
     },

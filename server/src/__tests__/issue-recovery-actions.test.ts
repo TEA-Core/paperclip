@@ -165,6 +165,8 @@ describe("issueRecoveryActionService", () => {
     const query = { from() { return this; }, where() { return this; }, orderBy() { return this; },
       for() { return Promise.resolve([{ id: "issue" }]); }, limit() { return Promise.resolve([]); },
       then(onFulfilled?: (rows: unknown[]) => unknown) { return Promise.resolve([]).then(onFulfilled); } };
+    const query = { from() { return this; }, innerJoin() { return this; }, where() { return this; }, orderBy() { return this; },
+      limit() { return Promise.resolve([]); } };
     const fakeDb = {
       async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> { return fn(fakeDb); },
       execute: vi.fn(async () => [{ pendingPreparationContinuation: false }]),
@@ -175,6 +177,7 @@ describe("issueRecoveryActionService", () => {
       kind: "missing_disposition", cause: "saved-debt", fingerprint: "same-source", nextAction: "Restore existing work." }))
       .rejects.toBe(error);
     expect(fakeDb.select).toHaveBeenCalledTimes(3);
+    expect(fakeDb.select).toHaveBeenCalledTimes(2);
     expect(fakeDb.insert).toHaveBeenCalledOnce();
   });
   it("does not reactivate an action resolved between the active read and update", async () => {
@@ -188,6 +191,9 @@ describe("issueRecoveryActionService", () => {
       },
       for() {
         return Promise.resolve(rows);
+      },
+      innerJoin() {
+        return this;
       },
       where() {
         return this;
@@ -1992,6 +1998,26 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       cause: "configuration_incomplete",
       status: "active",
       attemptCount: 2,
+      fingerprint: expect.stringContaining(workspaceFingerprint),
+      evidence: expect.objectContaining({
+        latestRunId: secondLatestRun.id,
+        latestRunErrorCode: "workspace_validation_failed",
+        workspaceValidation: expect.objectContaining({
+          reason: "git_worktree_branch_incoherence",
+          fingerprint: workspaceFingerprint,
+          sourceIssueId: sourceIssue.id,
+          executionWorkspaceId: "execution-workspace-1",
+          expectedBranch: "PAP-1-expected",
+          actualBranch: "PAP-1-publish",
+          cleanliness: "dirty",
+        }),
+      }),
+      nextAction: expect.stringContaining("workspace no longer matches its branch"),
+      wakePolicy: expect.objectContaining({
+        type: "board_escalation",
+        reason: "workspace_validation_failed",
+        preservesSourceAssignee: true,
+      }),
     });
     // The fingerprint carries the canonical remote ref, so the same branch stays
     // one action and a different branch would make a distinct fingerprint.

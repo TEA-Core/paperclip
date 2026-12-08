@@ -45,6 +45,10 @@ const mockIssueRecoveryActionService = vi.hoisted(() => ({
   getActiveForIssue: vi.fn(async () => null as unknown),
   resolveActiveForIssue: vi.fn(async () => null as unknown),
   listActiveForIssues: vi.fn(async () => new Map()),
+  getRun: vi.fn(async () => null),
+  getActiveRunForAgent: vi.fn(async () => null),
+  getQueuedAssignmentRunForIssue: vi.fn(async () => null),
+  cancelRun: vi.fn(async () => null),
 }));
 
 const mockAccessService = vi.hoisted(() => ({

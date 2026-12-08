@@ -57,7 +57,8 @@ import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitrat
 import { conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
 import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
-import { MAX_TURN_CONTINUATION_RETRY_REASON, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
+import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
+import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 import { redactCurrentUserText } from "../../log-redaction.js";
 import { isSpawnEnvelopeTooLargeError } from "@paperclipai/adapter-utils/server-utils";
 import { isRunProcessCapExceededFailure } from "@paperclipai/adapter-utils/run-process-cap";
@@ -120,6 +121,7 @@ interface RunCompletionOutput {
   handle: RunLogHandle | null;
   outputProgressState: { pending: { bytes: number } | null };
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
+  settleDeferredLogRecovery?: () => Promise<void>;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
@@ -494,6 +496,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // distinguishable from a generic `adapter_failed` during triage.
     let truncationVerdict: RunTruncationVerdict | null = null;
     const latestRun = await getRun(run.id);
+    const latestRun = await getRun(run.id, { unsafeFullResultJson: true });
     if (isHeartbeatRunTerminalStatus(latestRun?.status)) {
       outcome = latestRun.status;
     } else if (signal.aborted) {
@@ -637,6 +640,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       compressed: boolean;
     } | null = null;
     if (handle) {
+      await output.settleDeferredLogRecovery?.();
       logSummary = await measureRunPhase("completion.output", () => runLogStore.finalize(handle));
     }
     const finalLogBytes = logSummary?.bytes;
@@ -1274,6 +1278,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
    */
   async function schedulePredecessorRetirementFallbackRetry(run: Run, agent: Agent, fallback: PredecessorRetirementFallback | null | undefined) {
     if (!fallback || run.status !== "failed") return null;
+    const scheduled = await schedulePredecessorRetirementContinuation(run, agent, fallback);
+    if (scheduled?.outcome !== "scheduled") {
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"continuationScheduling":"refused"}'::jsonb` })
+        .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "failed")))
+        .catch(error => logger.warn({ err: error, runId: run.id }, "could not record that a run's continuation was not scheduled"));
+    }
+    return scheduled;
+  }
+
+  async function schedulePredecessorRetirementContinuation(run: Run, agent: Agent, fallback: PredecessorRetirementFallback) {
     // Files this run's setup may have written are never dropped: without the
     // shared unchanged-files proof the workspace stays dirty and preserved.
     const released = await releaseUnchangedFallbackWorkspace(db, run).catch((error) => {
@@ -1284,7 +1298,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     try {
       // Recorded only once the workspace is settled: it makes the run eligible for retry.
       if (!readPredecessorRetirementFallback(run.resultJson)) {
-        const record = { [PREDECESSOR_RETIREMENT_FALLBACK_KEY]: fallback, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } };
+        const [task] = run.issueId ? await db.select({ status: issues.status }).from(issues)
+          .where(and(eq(issues.companyId, run.companyId), eq(issues.id, run.issueId))) : [];
+        const record = { [PREDECESSOR_RETIREMENT_FALLBACK_KEY]: { ...fallback, ...(task ? { issueStatusAtFailure: task.status } : {}) },
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false } };
         await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(record)}::jsonb` })
           .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "failed")));
         run = { ...run, resultJson: { ...parseObject(run.resultJson), ...record } };
@@ -1300,6 +1317,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // An answered interaction keeps its own wake, so the retry still carries
     // the answer as a resolved-interaction continuation, in the uncharged lane.
     const wakeReason = isResolvedInteractionContinuationWakeContext(run.contextSnapshot)
+      || allowsIssueInteractionWake(parseObject(run.contextSnapshot), ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)
       ? readNonEmptyString(parseObject(run.contextSnapshot).wakeReason) : null;
     return scheduleBoundedRetryForRun(run, agent, { retryReason: INTERRUPTED_PREPARATION_RETRY_REASON,
       ...(wakeReason ? { wakeReason } : {}) }).catch((retryError) => {
@@ -1403,6 +1421,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     } | null = null;
     if (handle) {
       try {
+        await output.settleDeferredLogRecovery?.();
         logSummary = await measureRunPhase("completion.output", () => runLogStore.finalize(handle));
       } catch (finalizeErr) {
         logger.warn(

@@ -378,6 +378,8 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
       sortField: "updated",
       sortDir: "desc",
     }),
+    queryKey: queryKeys.issues.listIndex(selectedCompanyId ?? ""),
+    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
     enabled: !!selectedCompanyId,
   });
 

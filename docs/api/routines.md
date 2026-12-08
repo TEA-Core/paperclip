@@ -90,6 +90,12 @@ PATCH /api/routines/{routineId}
 
 All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Agents can only update routines assigned to themselves and cannot reassign a routine to another agent.**
 
+When `env` contains a variable that an active plugin environment sets on its
+own tasks (`protectedEnvironmentKeys`), create and update still save it. The
+response then includes `configurationWarnings` entries with code
+`protected_environment_variable`, a `field` such as `env.KEY`, and a `message`
+that names those environments.
+
 ## List Revisions
 
 ```
@@ -189,6 +195,7 @@ POST /api/routines/{routineId}/run
 Fires a run immediately, bypassing the schedule. Concurrency policy still applies.
 
 A manual run whose issue would seat its creator or assignee agent as a reviewer or approver is refused with `422 execution_policy_seat_conflict` before anything is created. Scheduled and webhook runs apply the same seat rule: on a conflict they create no issue, and the run is recorded with status `failed` and the conflict as its `failureReason`. A pipeline stage-entry routine run is refused the same way; after the policy is fixed, re-trigger it with a fresh stage entry or a new run, because a plain automation retry reuses the same idempotency key and replays the recorded refusal. Routine create, update and revision restore apply the same seat rule; see `doc/execution-semantics.md`.
+A run an agent starts through this endpoint is always recorded with source `manual`; the server ignores a `source` value an agent sends. Board callers may send `manual` or `api`.
 
 `triggerId` is optional. When supplied, the server validates the trigger belongs to this routine (`403`) and is enabled (`409`), then records the run against that trigger and updates its `lastFiredAt`. Omit it for a generic manual run with no trigger attribution.
 
