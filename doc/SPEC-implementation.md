@@ -641,7 +641,7 @@ stale status version refuse without changing the card. This route never changes
 the delivery requirement and never discharges landing debt.
 
 The status (`done` or `cancelled`), reason comment, the ordinary `issue.updated`
-activity and the disposition audit commit together. A pending execution stage state
+and `issue.comment_added` activities and the disposition audit commit together. A pending execution stage state
 is cleared and a scheduled monitor is cleared as on a terminal close. Shared or borrowed workspaces refuse. The card's own isolated execution
 workspace follows the ordinary terminal-close lifecycle: the route leaves the row
 open for the terminal workspace sweep, which archives it after its usual cooldown

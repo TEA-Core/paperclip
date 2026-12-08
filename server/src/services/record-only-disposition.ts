@@ -7,6 +7,7 @@ import { readPullRequestWorkProductLinks, unpaidLandingDebt } from "./done-trans
 import { acquireExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { findLiveIssueExecutionHolder } from "./issue-execution-lease.js";
 import { applyIssueMonitorPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "./issue-execution-policy.js";
+import { issueReferenceService } from "./issue-references.js";
 import { executeIssuePostCommitActions, issueService, recordedLostFutureMonitorCheck, type IssuePostCommitAction } from "./issues.js";
 import { resolveLinkedPullRequestsWithState } from "./merge-arming.js";
 
@@ -20,6 +21,7 @@ export async function recordOnlyDisposition(
   const publications: ActivityPublication[] = [];
   const actions: IssuePostCommitAction[] = [];
   const svc = issueService(db);
+  const references = issueReferenceService(db);
   const result = await db.transaction(async (tx) => {
     const transaction = tx as unknown as Db;
     if (subject.executionWorkspaceId) await acquireExecutionWorkspaceLifecycleLock(tx, subject.executionWorkspaceId);
@@ -96,9 +98,19 @@ export async function recordOnlyDisposition(
       ...updateFields, actorUserId: actor.userId, boardApiKeyId: actor.boardApiKeyId, companyGuard: issue.companyId,
     }, tx, publications, actions);
     if (!updated) throw notFound("Issue not found");
+    const referencesBefore = await references.listIssueReferenceSummary(issue.id, tx);
     const comment = await svc.addComment(issue.id,
       `Board record-only disposition: ${input.disposition}\n\nReason: ${input.reason}\n\nThis is a board disposition, not repository delivery or tier evidence.`,
       { userId: actor.userId }, { authorType: "user", boardApiKeyId: actor.boardApiKeyId }, tx);
+    await references.syncComment(comment.id, tx);
+    const referenceDiff = references.diffIssueReferenceSummary(
+      referencesBefore, await references.listIssueReferenceSummary(issue.id, tx));
+    const referenceDetails = Object.fromEntries(Object.entries({
+      addedReferencedIssues: referenceDiff.addedReferencedIssues,
+      removedReferencedIssues: referenceDiff.removedReferencedIssues,
+      currentReferencedIssues: referenceDiff.currentReferencedIssues,
+    }).flatMap(([key, related]) => related.length > 0
+      ? [[key, related.map(({ id, identifier, title }) => ({ id, identifier, title }))]] : []));
     const attribution = {
       companyId: issue.companyId, actorType: "user" as const, actorId: actor.userId,
       boardApiKeyId: actor.boardApiKeyId, entityType: "issue", entityId: issue.id,
@@ -108,6 +120,12 @@ export async function recordOnlyDisposition(
       ...attribution, action: "issue.updated", details: {
         ...updateFields, identifier: updated.identifier, authorizationReason: actor.authorizationReason, changes,
         _previous: Object.fromEntries(Object.entries(changes).map(([key, change]) => [key, change.from])),
+      },
+    }, publications);
+    await logActivityInTransaction(transaction, {
+      ...attribution, action: "issue.comment_added", details: {
+        commentId: comment.id, bodySnippet: comment.body.slice(0, 120), identifier: updated.identifier,
+        issueTitle: updated.title, authorizationReason: actor.authorizationReason, updated: true, ...referenceDetails,
       },
     }, publications);
     if (issue.monitorNextCheckAt && !updated.monitorNextCheckAt && !recordedLostFutureMonitorCheck(updated)) {
@@ -132,7 +150,7 @@ export async function recordOnlyDisposition(
       },
     }, publications);
     const stopRelay = relayStop ? await svc.addStopRelayCommentIfNeeded(updated, tx) : null;
-    return { issue: updated, previousStatus: issue.status, commentId: comment.id, stopRelay };
+    return { issue: updated, previousStatus: issue.status, comment, stopRelay };
   });
   for (const publication of publications) publishActivity(publication);
   await executeIssuePostCommitActions(db, actions);

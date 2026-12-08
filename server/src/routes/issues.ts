@@ -20222,7 +20222,7 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const relayStop = req.body.disposition === "cancel_record_only" && issue.parentId !== null
         && await directParentReportDisabledForIssue(issue);
-      const { issue: updated, previousStatus, commentId, stopRelay } = await recordOnlyDisposition(db, issue, req.body, {
+      const { issue: updated, previousStatus, comment, stopRelay } = await recordOnlyDisposition(db, issue, req.body, {
         userId: actor.actorId, boardApiKeyId: actor.boardApiKeyId,
         privileged: req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true,
         authorizationReason: issueWriteAuthorizationReason(req, true),
@@ -20238,8 +20238,15 @@ export function issueRoutes(
       await routinesSvc.syncRunStatusForIssue(updated.id);
       await resolveSuccessfulRunHandoff(updated, previousStatus, actor);
       await completeSkillTestRun(updated, previousStatus, actor);
-      await issueReferencesSvc.syncComment(commentId);
-      await externalObjectsSvc.syncCommentSafely(commentId);
+      await externalObjectsSvc.syncCommentSafely(comment.id);
+      await logExpiredRequestConfirmations({
+        issue: updated,
+        interactions: await issueThreadInteractionService(db).expireRequestConfirmationsSupersededByComment(
+          updated, comment, { agentId: null, userId: actor.actorId },
+        ),
+        actor,
+        source: "issue.comment",
+      });
       await runTerminalCloseEffects(updated, actor, {
         label: "record-only disposition",
         emittedBy: "issue_record_only_disposition",
