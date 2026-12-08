@@ -1133,7 +1133,7 @@ export function createWakeAdmissionWriter(): WakeAdmissionWriter {
         && typeof input.mergedContextSnapshot.taskRetryRequestId === "string";
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: input.mergedContextSnapshot,
+        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot),
           ...(promoteScheduledRetryNow ? { status: "queued" as const, scheduledRetryAt: now } : {}), updatedAt: now })
         .where(
           and(

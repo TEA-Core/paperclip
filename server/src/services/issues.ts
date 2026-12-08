@@ -6059,8 +6059,10 @@ async function listIssueReviewAttentionMap(
     ]),
   );
 
-  for (const issue of reviewIssues) {
-    const pathFacts = createIssueReviewPathClassifier(livenessInput)(issue as unknown as IssueLivenessIssueInput);
+  // One index of the agents and paths for every review of the request.
+  const reviewPathsOf = createIssueReviewPathClassifier(livenessInput);
+  for (const [reviewIndex, issue] of reviewIssues.entries()) {
+    const pathFacts = reviewPathsOf(livenessInput.issues[reviewIndex]!);
     const holdUserId = escalatedHoldUserId(issue as IssueRow);
     const maintainedPathFacts = holdUserId
       ? pathFacts.filter((path) => path.userId !== holdUserId)

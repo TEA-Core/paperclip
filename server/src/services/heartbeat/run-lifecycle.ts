@@ -1510,14 +1510,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       // so use "interrupted".
       issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
       terminalStatus = "interrupted";
+      let issueIdentifier: string | null = null;
       if (issueId) {
-        const issueStatus = await db
-          .select({ status: issues.status })
+        const issueRow = await db
+          .select({ status: issues.status, identifier: issues.identifier })
           .from(issues)
           .where(eq(issues.id, issueId))
-          .then((rows) => rows[0]?.status ?? null);
-        if (issueStatus === "done") terminalStatus = "succeeded";
-        else if (issueStatus === "cancelled") terminalStatus = "cancelled";
+          .then((rows) => rows[0] ?? null);
+        issueIdentifier = readNonEmptyString(issueRow?.identifier);
+        if (issueRow?.status === "done") terminalStatus = "succeeded";
+        else if (issueRow?.status === "cancelled") terminalStatus = "cancelled";
       }
 
       // Teardown can beat the cancellation finalizer. Preserve the acknowledged
@@ -1549,7 +1551,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (!write.run || isHeartbeatRunTerminalStatus(write.run.status)) break;
     }
     if (!write) return run;
-    const message = `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown`;
+    const message =
+      `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` +
+      issueAttributionSuffix(issueId, issueIdentifier);
     if (!write.updated) {
       // Another path already finalized the run. Keep that terminal outcome.
       return write.run ?? run;

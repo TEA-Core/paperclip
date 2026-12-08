@@ -5273,14 +5273,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedBackoff += 1;
           continue;
         }
-        if (await workspaceHasActiveRun(workspace)) {
+        if (pageActiveRunWorkspaces.has(workspace.id)) {
           if (reopenPending) keep(workspace, "reopen fence held by an active run", "skippedReopened");
           else keep(workspace, "active run", "skippedActiveRun");
-          continue;
-        }
-        if (pageActiveRunWorkspaces.has(workspace.id)) {
-          if (reopenPending) result.skippedReopened += 1;
-          else result.skippedActiveRun += 1;
           terminalWorkspaceDeadlines.delete(workspace.id);
           continue;
         }
@@ -5572,12 +5567,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
           continue;
         }
-        if (await workspaceHasActiveRun(workspace)) {
-          keep(workspace, "active run", "skippedActiveRun");
-          continue;
-        }
         if (pageActiveRunWorkspaces.has(workspace.id)) {
-          result.skippedActiveRun += 1;
+          keep(workspace, "active run", "skippedActiveRun");
           terminalWorkspaceDeadlines.delete(workspace.id);
           continue;
         }

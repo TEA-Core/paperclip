@@ -610,7 +610,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     const workers = chatShardWorkers(shardIndex, shardCount);
     const collected = await collectVitestList(args, isolatedTestEnv(), "all");
     const results = await Promise.allSettled(workers.map((shard) =>
-      runVitest(args, "chat integration test shard", { ...shard, collected }),
+      runVitest(args, "chat integration test shard", { ...shard, collected }, false, shardIndex, shardCount),
     ));
     const failed = results.find((result) => result.status === "rejected");
     if (failed) throw failed.reason;

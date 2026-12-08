@@ -207,10 +207,8 @@ jobs:
   # digest; `merge` assembles the manifest list. Both architectures remain
   # available to self-hosted installations and downstream image composers.
   build-and-push:
-    needs: [reuse_canary_image]
-    if: ${{ github.event_name != 'pull_request' && !cancelled() && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
     needs: [reuse_canary_image, runner_image]
-    if: ${{ !cancelled() && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
+    if: ${{ github.event_name != 'pull_request' && !cancelled() && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
     strategy:
       # Independent legs: one architecture failing should still publish
       # nothing, but it must not also hide the other's logs behind a
@@ -514,9 +512,6 @@ jobs:
           # have each leg overwrite the other's cache on every build.
           cache-from: type=registry,ref=ghcr.io/${{ env.REPO_SLUG }}:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=ghcr.io/${{ env.REPO_SLUG }}:buildcache-${{ matrix.arch }},mode=max
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }},mode=max
           labels: |
             ${{ steps.meta.outputs.labels }}
             ${{ needs.runner_image.outputs.labels }}

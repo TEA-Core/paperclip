@@ -4783,7 +4783,7 @@ export function recoveryService(
         : {},
       nextAction:
         recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
-          ? "Choose and record a valid issue disposition without copying transcript content."
+          ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work. Choose and record a valid issue disposition without copying transcript content."
           : recoveryCause === "process_lost"
             ? "Retry the original assignee from durable progress without redoing completed steps."
             : recoveryCause === "dispatch_unlaunched"
@@ -4791,12 +4791,12 @@ export function recoveryService(
             : recoveryCause === "provider_quota"
               ? "Wait for provider quota recovery, then retry the original assignee; do not wake a takeover owner."
               : recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-              ? "Wait for your environment provider become available and try again."
+              ? "The sandbox service was unavailable, so no agent work started. Press Retry once it is available again."
               : recoveryCause === "codex_output_inactivity_monitor"
                 ? "Retry the same agent from durable progress after the output-inactivity termination."
                 : recoveryCause === "workspace_validation_failed"
                   ? readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_branch_incoherence"
-                    ? "Repair the source issue git worktree branch incoherence, or choose a new execution workspace, before resuming adapter execution."
+                    ? "The task's workspace no longer matches its branch, so the agent did not start. Press Retry to start it again. Repair the source issue git worktree branch incoherence, or choose a new execution workspace, before resuming adapter execution."
                     : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_live_contention"
                       ? "Wait for the other workspace's live run on this git worktree or branch to finish; recovery retries the original assignee afterwards."
                     : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_fetch_failed"
@@ -4808,13 +4808,13 @@ export function recoveryService(
                     : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_repointed"
                       ? "Check out or merge the recorded branch in the persisted git worktree, or reset the issue to a new execution workspace, then resolve this recovery action or comment on the issue to resume."
                     : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_base_materialization_failed"
-                      ? "Repair the project workspace repository URL or clone access, or configure a local checkout cwd, before resuming adapter execution."
+                      ? "Paperclip could not copy the project's repository into the task's workspace. Restore access to the repository in the project settings, then press Retry. Repair the project workspace repository URL or clone access, or configure a local checkout cwd, before resuming adapter execution."
                     : !isNonRetryableWorkspaceValidation(readWorkspaceValidationPayload(input.latestRun))
                       ? "Recovery retries this workspace check because a git command could not run or read the worktree; if it keeps failing, repair the source issue git checkout."
-                      : "Repair the source issue workspace link, project workspace cwd, or git checkout, then resolve this recovery action or comment on the issue to resume."
+                      : "The task's workspace could not be used, so the agent did not start. Press Retry to start it again. Repair the source issue workspace link, project workspace cwd, or git checkout, then resolve this recovery action or comment on the issue to resume."
                   : recoveryCause === "configuration_incomplete"
                     ? readConfigurationIncompletePayload(input.latestRun)?.reason === "workspace_base_ref_unresolved"
-                      ? "Check the starting branch and repository access, then repair the task's branch and retry the original assignee."
+                      ? "The starting branch for this task's workspace was not found in the repository. Set a starting branch that exists, then press Retry. Check the starting branch and repository access, then repair the task's branch and retry the original assignee."
                       : readConfigurationIncompletePayload(input.latestRun)?.reason === "ai_connection_unavailable"
                       ? "Reconnect the selected AI account or choose an available connection, then continue the task."
                       : readConfigurationIncompletePayload(input.latestRun)?.reason === RESTRICTED_WORKSPACE_SOURCE_REASON
@@ -4827,9 +4827,9 @@ export function recoveryService(
                               ?.pluginStatus,
                           ) ?? "error",
                         )}, then resume adapter execution.`
-                      : "Bind the missing secret(s) named in the run failure to the agent/project/routine env before resuming adapter execution."
+                      : "A secret this agent needs is not set. Add it in the agent's settings, then press Retry. Bind the missing secret(s) named in the run failure to the agent/project/routine env before resuming adapter execution."
                     : recoveryCause === "execution_review_participant_recovery"
-                      ? "Repair the failed review participant path, restore the source issue to in_review with a live reviewer, or record an intentional manual resolution."
+                      ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again. Repair the failed review participant path, restore the source issue to in_review with a live reviewer, or record an intentional manual resolution."
                     : recoveryCause === "opencode_db_growth_limit"
                       ? "Change the command whose output streamed unbounded — redirect it to a file and report a bounded tail — before resuming the same work."
                       : "Restore a live execution path, fix the runtime/adapter failure, or record an intentional manual resolution.",
@@ -4997,7 +4997,6 @@ export function recoveryService(
     const now = new Date();
     const retryAt = readProviderQuotaRetryAt(input.latestRun, now);
     return database.transaction(async (tx) => {
-      await notifyScheduledRetryDispatch(tx, { companyId: input.issue.companyId });
       const [current] = await tx.select({
         assigneeAgentId: issues.assigneeAgentId,
         executionState: issues.executionState,
@@ -8691,6 +8690,8 @@ export function recoveryService(
               previousStatus: issue.status as StrandedPreviousStatus,
               latestRun: latestPostResolutionRun,
               comment:
+                `Paperclip stopped trying to continue this task after ${consecutive} attempts in a row were cancelled ` +
+                "while it waited for review. Press Retry to start it again. " +
                 `Paperclip stopped requeueing accepted interaction \`${acceptedContinuationInteraction.id}\` after ` +
                 `${consecutive} consecutive continuation wakes were cancelled while waiting on review. ` +
                 "Moving the issue to `blocked` so the missing execution path is visible for intervention.",
@@ -9391,14 +9392,7 @@ export function recoveryService(
         // (consecutive === 1) still gets its one free retry; once the same errorCode
         // has repeated with zero progress (consecutive >= 2) -- or the latest run was
         // already a continuation retry -- the cap applies.
-        if (!preparationRetry && didAutomaticRecoveryFail(latestRun, "issue_continuation_needed")) {
-          const { consecutive, latestFinishedAt } =
-            await summarizeRecentContinuationRetries(
-              issue.companyId,
-              issue.id,
-              agentId,
-              classification.errorCode,
-            );
+        if (!preparationRetry && (didAutomaticRecoveryFail(latestRun, "issue_continuation_needed") || consecutive >= 2)) {
           if (consecutive >= classification.maxAttempts && sweepOwnsFailure) {
             result.skipped += 1;
             return;

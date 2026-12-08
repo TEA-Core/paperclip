@@ -122,7 +122,7 @@ async function findRecordedLegacyDecision(db: Db, run: Run, taskId: string, resu
     .from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId),
       eq(issueRecoveryActions.sourceIssueId, taskId),
-      eq(issueRecoveryActions.status, "resolved"),
+      inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
       ...(hasRequiredWorkspaceRecovery(resultJson) ? [
         sql`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
       ] : []),
@@ -154,6 +154,8 @@ async function findRecordedLegacyDecision(db: Db, run: Run, taskId: string, resu
           sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
           sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
         ),
+        eq(issueRecoveryActions.fingerprint, `legacy-execution:${run.id}`),
+        sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`,
       ),
     )).limit(1);
   return reconciled ?? null;

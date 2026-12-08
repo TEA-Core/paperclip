@@ -2910,7 +2910,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const legacyControllerProof = run.runtimeMode === "legacy" && run.controllerBootId !== legacyControllerBootId
         ? await proveLegacyController(run) : null;
       const legacyControllerGone = legacyControllerProof?.verdict === "gone";
-      const legacyLease = await liveLegacyControllerExpiresAt(db, run);
+      const legacyLease = stillbornLocal ? null : await liveLegacyControllerExpiresAt(db, run);
       if (legacyLease && !(legacyControllerGone
         && (await settleOwnableKind(db, "legacy_controller_lease", { runIds: [run.id] })).length > 0)) {
         scope.onDeferredDeadline?.(legacyLease.getTime()); continue;
@@ -3076,7 +3076,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const reclaimPortablePreparation = priorBootSetupExpired && adapterType === "paperclip_runner" && run.scopeKind === "issue" && run.issueId
         ? portableTaskPreparationLeaseId(db, run) : undefined;
       const revokedState = await revokeExpiredLegacyControllerWithState(db, run, reclaimPortablePreparation);
-      if (!revokedState) continue;
+      if (!revokedState && !stillbornLocal) continue;
       if (revokedState.portablePreparationLeaseId) {
         const execution = executeRun(run.id, { portablePreparationLeaseId: revokedState.portablePreparationLeaseId }).catch(error => {
           logger.error({ err: error, runId: run.id }, "portable task preparation recovery failed");
@@ -3180,7 +3180,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           ? buildDispatchUnlaunchedMessage(run.agentId, adapterType, dispatchUnlaunchedGraceMs)
           : stillborn
             ? buildStillbornRunMessage(run, stillbornTtlMs)
-            : buildProcessLossMessage(run, descendantOnlyCleanup ? { descendantOnly: true } : undefined);
+            : buildProcessLossMessage(settledRun, descendantOnlyCleanup ? { descendantOnly: true } : undefined);
       if (hostRestartMarker) baseMessage = buildHostRestartMessage(hostRestartMarker);
       const unmanagedBackgroundTaskEvidence = descendantOnlyCleanup
         ? {

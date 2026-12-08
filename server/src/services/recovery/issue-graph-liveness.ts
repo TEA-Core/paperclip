@@ -159,6 +159,8 @@ function pathEntry(issue: IssueLivenessIssueInput): IssueLivenessDependencyPathE
  */
 interface IssueGraphLivenessIndex {
   nowMs: number;
+  participantGraceMs?: number;
+  queuedWakeStaleAfterMs?: number;
   agentsById: Map<string, IssueLivenessAgentInput>;
   eligibility(agent: IssueLivenessAgentInput): AgentWorkEligibility;
   isInvokable(agent: IssueLivenessAgentInput | null | undefined): boolean;
@@ -220,6 +222,8 @@ function createIssueGraphLivenessIndex(input: IssueGraphLivenessInput): IssueGra
 
   return {
     nowMs: readDateMs(input.now ?? new Date()) ?? Date.now(),
+    participantGraceMs: input.participantGraceMs,
+    queuedWakeStaleAfterMs: input.queuedWakeStaleAfterMs,
     agentsById,
     eligibility,
     isInvokable,
@@ -441,7 +445,10 @@ export function createIssueReviewPathClassifier(
   input: IssueGraphLivenessInput,
 ): (issue: IssueLivenessIssueInput) => IssueReviewPathFact[] {
   const index = createIssueGraphLivenessIndex(input);
-  return (issue) => reviewPaths(index, issue);
+  return (issue) => {
+    if (!isReviewLivenessEligible(issue, index.agentsById)) return [];
+    return reviewPaths(index, issue);
+  };
 }
 
 function reviewPaths(
@@ -470,7 +477,22 @@ function reviewPaths(
   const participantAgentId = readPrincipalAgentId(participant);
   if (participantAgentId) {
     const participantAgent = index.agentsById.get(participantAgentId);
-    if (participantAgent?.companyId === issue.companyId && index.isInvokable(participantAgent)) {
+    const participantFresh = (() => {
+      const graceMs = readNonNegativeMs(index.participantGraceMs);
+      if (graceMs === null) return true;
+      const armedAtMs = readDateMs(issue.executionState?.pendingSince);
+      if (armedAtMs !== null && index.nowMs - armedAtMs <= graceMs) return true;
+      return participantHasCardScopedLivePath(
+        issue.companyId,
+        issue.id,
+        participantAgentId,
+        index.activeRuns(issue) as IssueLivenessExecutionPathInput[],
+        index.queuedWakeRequests(issue) as IssueLivenessExecutionPathInput[],
+        index.nowMs,
+        readNonNegativeMs(index.queuedWakeStaleAfterMs),
+      );
+    })();
+    if (participantAgent?.companyId === issue.companyId && index.isInvokable(participantAgent) && participantFresh) {
       paths.push({
         kind: "execution_participant",
         ref: participantAgentId,
@@ -509,7 +531,16 @@ function reviewPaths(
     }
   };
   appendExecutionPaths(index.activeRuns(issue), "active_run");
-  appendExecutionPaths(index.queuedWakeRequests(issue), "queued_wake");
+  const queuedWakeStaleAfterMs = readNonNegativeMs(index.queuedWakeStaleAfterMs);
+  appendExecutionPaths(
+    queuedWakeStaleAfterMs === null
+      ? index.queuedWakeRequests(issue)
+      : index.queuedWakeRequests(issue).filter((entry) => {
+          const createdAtMs = readDateMs(entry.createdAt);
+          return createdAtMs === null || index.nowMs - createdAtMs <= queuedWakeStaleAfterMs;
+        }),
+    "queued_wake",
+  );
 
   const appendWaitingPaths = (
     entries: readonly IssueLivenessWaitingPathInput[],
@@ -747,7 +778,6 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     dependencyPath: IssueLivenessIssueInput[],
   ): IssueLivenessFinding | null {
     if (!isReviewLivenessEligible(reviewIssue, agentsById)) return null;
-    if (classifyIssueReviewPaths(input, reviewIssue).length > 0) return null;
     if (reviewIssue.status !== "in_review") return null;
     if (reviewPaths(index, reviewIssue).length > 0) return null;
 
@@ -778,8 +808,6 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
           participantAgentId,
         });
       }
-      if (index.isInvokable(participantAgent) && participantAgent?.companyId === reviewIssue.companyId) return null;
-
       return finding({
         issue: source,
         state: "invalid_review_participant",

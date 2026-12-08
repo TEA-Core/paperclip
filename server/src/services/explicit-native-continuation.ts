@@ -663,8 +663,8 @@ export async function admitExplicitNativeContinuation(input: {
   }
   const nativeSources = sources.filter(run => run.runtimeMode === "native");
   const executedSources = sources.filter(run => run.runtimeMode === "native" || run.errorCode !== "execution_reconciliation_required" || run.startedAt);
-  if (!executedSources.length || (retry && !sources.some(run => run.id === input.failedRunId)) ||
-      (taskRetry && !sources.some(run => run.id === taskRetry.sourceRunId))) return null;
+  if (!executedSources.length || (retry && !sources.some(run => run.id === input.failedRunId))) return null;
+  if (taskRetry && !sources.some(run => run.id === taskRetry.sourceRunId)) return refused("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
   const actives = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, retryOfRunId: heartbeatRuns.retryOfRunId,
     retryOfRunIdFromContext: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}->>'retryOfRunId', ${heartbeatRuns.contextSnapshot}->>'previousRunId')` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),

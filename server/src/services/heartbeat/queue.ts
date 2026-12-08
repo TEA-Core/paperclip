@@ -3575,11 +3575,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (predecessor.blocked) return null;
             }
             try {
-              const reviewClaim = await tx.transaction((savepoint) => claimQueuedNativeReviewRun(savepoint as unknown as typeof tx, {
-                run, claimedAt, claimValues,
-                agentNameKey: normalizeAgentNameKey(agent.name),
-              }));
-              confirmRunAdmissionStillOpen(reviewClaim);
+              const reviewClaim = await tx.transaction(async (savepoint) => {
+                const claim = await claimQueuedNativeReviewRun(savepoint as unknown as typeof tx, {
+                  run, claimedAt, claimValues,
+                  agentNameKey: normalizeAgentNameKey(agent.name),
+                });
+                confirmRunAdmissionStillOpen(claim);
+                return claim;
+              });
               return reviewClaim;
             } catch (error) {
               logger.warn(
@@ -4019,6 +4022,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         errorCode: "issue_not_in_progress",
         reason: `Cancelled because resolved-interaction continuation issue is no longer in_progress (current status: ${issue.status}) before the queued run could start`,
         details: { issueId, currentStatus: issue.status, requiredStatus: "in_progress" },
+        handoffAgentId: null,
+      };
+    }
+
+    // Mirror of the policy module's backlog gate: an assignment wake whose
+    // task was moved to backlog before dispatch must not start.
+    if (wakeReason === "issue_assigned" && issue.status === "backlog") {
+      return {
+        stale: true,
+        errorCode: "issue_in_backlog",
+        reason: "Cancelled because the task moved to backlog before its assignment run could start",
+        details: { issueId, currentStatus: issue.status },
         handoffAgentId: null,
       };
     }

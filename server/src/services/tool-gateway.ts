@@ -13790,10 +13790,8 @@ export function createToolGatewayService(
           .update(toolInvocations)
           .set({
             status: "executing",
-            ...(retryingGitHubPublication ? { errorCode: null, errorMessage: null, completedAt: null } : {}),
             ...(remoteDispatch ? {} : { startedAt: new Date() }),
             ...(retryingGitHubPublication || retryingMcpTask ? { errorCode: null, errorMessage: null, completedAt: null } : {}),
-            startedAt: new Date(),
             updatedAt: new Date(),
           })
           .where(eq(toolInvocations.id, invocationId));

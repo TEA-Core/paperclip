@@ -3753,18 +3753,8 @@ export function resolveTaskSessionConfigFreshness(input: {
   const storedConfig = readConfigFingerprintFromSessionParams(
     input.taskSessionParams,
   );
-  const taskSessionConfiguredModel = readConfiguredModelFromSessionParams(
-    input.taskSessionParams,
-  );
-  const modelChangedSinceTaskSession = shouldResetTaskSessionForModelChange({
-    configuredModel: input.configuredModel ?? null,
-    taskSessionParams: input.taskSessionParams,
-  });
-  if (modelChangedSinceTaskSession && taskSessionConfiguredModel) {
-    reasons.push(
-      `configured model changed from "${taskSessionConfiguredModel}" to "${input.configuredModel}"`,
-    );
-  }
+  // SUP-13734: a configured-model change alone never resets (see above); the
+  // category diff below is the only config-drift reset path.
 
   let changedCategories: EffectiveRunSessionConfigCategory[] = [];
   if (input.configMetadata) {

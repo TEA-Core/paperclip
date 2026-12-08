@@ -536,7 +536,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       let captured: Capture | undefined;
       try {
         const previous = row.receipt?.checkpointManifest as AgentFileManifest | undefined ?? checkpointBaseline(baseline(row));
-        captured = await captureAgentFileCheckpoint({ runId: row.runId, localRoot: row.localRoot, executionRoot: row.executionRoot, previous, target });
+        captured = attempt === 0 && reusable ? reusable
+          : await captureAgentFileCheckpoint({ runId: row.runId, localRoot: row.localRoot, executionRoot: row.executionRoot, previous, target });
         const manifest = canonicalManifest(captured.manifest, baseline(row), stagingFormula(row));
         const snapshot = checkpointSnapshot(manifest);
         const nextHash = directorySnapshotSha256(snapshot);

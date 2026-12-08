@@ -2328,9 +2328,6 @@ async function startServerWithDatabaseTeardown(
       await startupTimeline.precondition("native_recovery", () => startupHeartbeatRecovery);
     }
 
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerResidualRecoveryWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
-      { selfDeclaredRunTtlMs: config.selfDeclaredRunTtlMs }).ready;
     startupTimeline.mark("native_recovery");
 
     // The first passes of the periodic recovery queues below (residual
@@ -2359,7 +2356,8 @@ async function startServerWithDatabaseTeardown(
         catch (err) { logger.error({ err, startupRecoveryPass: name }, "startup recovery pass failed; its queue retries on its own schedule"); }
       };
       await pass("ResidualRecovery", () => heartbeat.registerResidualRecoveryWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
+      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
+      { selfDeclaredRunTtlMs: config.selfDeclaredRunTtlMs }).ready);
     // Report-only ownership reconciliation (durable ownership plan, Phase 1).
     // Its first pass runs in the background so it never delays readiness.
       void registerOwnershipReconciliationWork(db as any, deliveryWork,
@@ -2701,22 +2699,6 @@ async function startServerWithDatabaseTeardown(
       // Fork sweeps with no durable-work owner stay on the interval tick.
       startHeartbeatSchedulerInterval(createHeartbeatSchedulerTick());
     };
-    trackHeartbeatSchedulerWork(runStartupHousekeeping().then(() => {
-      // SUP-24563: the router's run cap is a lower-only input to the global
-      // live-run cap. Admission reads the cached sample and never awaits a poll;
-      // a rise (higher value, or the sample went stale) drives the queue at once.
-      if (config.liveRunCapRouterUrl) {
-        liveRunCapRouterPoller = startLiveRunCapRouterPoller({
-          url: config.liveRunCapRouterUrl,
-          onRaise: () => {
-            if (heartbeatSchedulerStopped || isWarmStandby()) return;
-            trackHeartbeatSchedulerWork(heartbeat.redriveQueueForLiveRunCap());
-          },
-        });
-      }
-
-      if (!heartbeatSchedulerStopped) startHeartbeatScheduler();
-    }));
     // Same order as before: recovery passes, then housekeeping, then the
     // scheduler. A pass that fails is logged and the passes after it, the
     // housekeeping and the scheduler still run, as after a failed housekeeping
@@ -2730,6 +2712,18 @@ async function startServerWithDatabaseTeardown(
         return runStartupHousekeeping();
       })
       .then(() => {
+        // SUP-24563: the router's run cap is a lower-only input to the global
+        // live-run cap. Admission reads the cached sample and never awaits a poll;
+        // a rise (higher value, or the sample went stale) drives the queue at once.
+        if (config.liveRunCapRouterUrl) {
+          liveRunCapRouterPoller = startLiveRunCapRouterPoller({
+            url: config.liveRunCapRouterUrl,
+            onRaise: () => {
+              if (heartbeatSchedulerStopped || isWarmStandby()) return;
+              trackHeartbeatSchedulerWork(heartbeat.redriveQueueForLiveRunCap());
+            },
+          });
+        }
         if (!heartbeatSchedulerStopped) startHeartbeatScheduler();
       }));
   } else {
@@ -2737,7 +2731,6 @@ async function startServerWithDatabaseTeardown(
     // is still required. A failed acquire can leak a paid provider sandbox, so
     // this path registers the same startup recovery and pending-work deadlines
     // as the enabled path.
-    await startEnvironmentCleanup();
     startHeartbeatSchedulerInterval(() => {
       scheduleOpenCodeLogRotationSweep();
       scheduleRunProcessCensusSweep();

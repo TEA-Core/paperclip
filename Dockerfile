@@ -725,8 +725,6 @@ COPY --from=build /app /app
 # node_modules/.bin targets, and the bundled skill helpers agents invoke
 # directly (doc/AGENT-ARTIFACTS.md). A blanket 0644 leaves a readable tree that
 # fails with EACCES the first time any of them is executed.
-RUN chown -R root:root /app \
-    && chmod -R go-w /app
 # Self-contained MCP server tree with resolved dependencies (npm pack + install).
 COPY --chown=node:node --from=build /opt/paperclip-mcp /opt/paperclip-mcp
 # Installed dependencies are ~2.9 GB of /app and change only with the lockfile.
@@ -735,6 +733,10 @@ COPY --chown=node:node --from=build /opt/paperclip-mcp /opt/paperclip-mcp
 # nothing under the root node_modules, so the rest of /app is copied without it.
 COPY --chown=node:node --from=deps /app/node_modules /app/node_modules
 COPY --chown=node:node --exclude=node_modules --from=build /app /app
+# Root-own hardening runs after every /app copy above, so no later layer can
+# reintroduce server-owned files under /app.
+RUN chown -R root:root /app \
+    && chmod -R go-w /app
 
 # Large provider binaries first, linked so the layer does not depend on the
 # per-commit /app layer above; then the small per-commit remainder of the pack.

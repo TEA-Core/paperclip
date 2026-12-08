@@ -549,6 +549,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         notes.push(
           `Loaded agent instructions from ${instructionsFilePath}`,
           `Prepended instructions + path directive to prompt (relative references from ${instructionsDir}).`,
+          `Injected literal workspace path ${cwd} and bash tool workdir directive into prompt.`,
         );
         return notes;
       }
