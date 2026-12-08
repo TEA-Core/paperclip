@@ -42,6 +42,8 @@ import {
 } from "../services/issue-creation-source.js";
 import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
+import { recordOnlyDisposition } from "../services/record-only-disposition.js";
+import { recordOnlyDispositionSchema } from "@paperclipai/shared";
 import {
   assertReviewEntryRequest,
   listReviewEntryBlockers,
@@ -20071,6 +20073,23 @@ export function issueRoutes(
     ));
     res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, receipts));
   });
+
+  router.post("/issues/:id/record-only-disposition",
+    (req, _res, next) => { assertBoard(req); next(); },
+    validate(recordOnlyDispositionSchema),
+    async (req, res) => {
+      if (req.actor.boardKeyScope === "read_only") {
+        throw forbidden("Record-only disposition requires a board operator, not a read-only key.");
+      }
+      const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+      if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+      const actor = getActorInfo(req);
+      const updated = await recordOnlyDisposition(db, issue, req.body, {
+        userId: actor.actorId, boardApiKeyId: actor.boardApiKeyId,
+        privileged: req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true,
+      });
+      res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, updated));
+    });
 
   router.get("/issues/:id/review-entry-blockers", async (req, res) => {
     assertBoard(req);
