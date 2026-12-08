@@ -4,6 +4,7 @@
 
 ### Patch Changes
 
+- Add a board-only, audited `POST /api/issues/{id}/record-only-disposition` route that closes or cancels an eligible `record_only` card with a required reason. `doc/SPEC-implementation.md` owns the contract. A refused dependent wake after close-on-accept no longer skips the remaining dependent or parent wakes.
 - Add conditional first-review entry for recorded deliverables in card-owned isolated Git worktrees, using entry-checked, optimistic admission. The transaction retains immutable document revisions and an append-only receipt without creating close-tier evidence or discharging repository landing debt.
 - Harden isolated first-review admission against ancestor writers and borrowed sibling Git metadata. Scope uncertain-link refusals to managed project paths and add a company-scoped board diagnostic at `GET /api/issues/{id}/review-entry-blockers`.
 - Follow missing symlink targets and dot segments in OS order when resolving possible writers. Validate linked-worktree registration identities, skip prunable sibling registrations, and restrict blocker diagnostics to board operators. Broad root ancestors are company-scoped. Ordinary writers are not fenced: a writer can act on the card-owned worktree after the final check and before commit, and the receipt records only what was observed.
