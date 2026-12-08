@@ -2418,7 +2418,7 @@ export function heartbeatService(
 
   async function executeRunAttempt(
     runId: string,
-    runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; portablePreparationLeaseId?: string;
+    runOptions: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; workspacePreparationOnly?: boolean; portablePreparationLeaseId?: string;
       onNativeExecutionLeaseAcquired?: () => Promise<void> },
   ) {
     const attemptStartedAtMs = Date.now();
@@ -2444,7 +2444,16 @@ export function heartbeatService(
     if (run.status !== "queued" && run.status !== "running") return;
 
     if (run.status === "queued") {
-      const claimed = await claimQueuedRun(run);
+      // SUP-24563: every claim of a queued run passes the live-run cap, this
+      // one included. A run that does not fit is not claimed; it stays queued.
+      const releaseLiveRunCapSlot = await admitDirectClaimUnderLiveRunCap(run);
+      if (!releaseLiveRunCapSlot) return;
+      let claimed: typeof heartbeatRuns.$inferSelect | null;
+      try {
+        claimed = await claimQueuedRun(run);
+      } finally {
+        releaseLiveRunCapSlot();
+      }
       if (!claimed) {
         // claimQueuedRun can also leave the run queued when dependencies are unresolved.
         return;
@@ -3030,14 +3039,17 @@ export function heartbeatService(
         agent.companyId,
         issueContext,
       ));
-      let responsibleUserId: string | null =
-        await timePreparation("responsible_user", () => resolveResponsibleUserIdForRun({
+      let responsibleUserId: string | null = runOptions.workspacePreparationOnly
+        ? run.responsibleUserId ?? issueContext?.responsibleUserId ?? null
+        : await timePreparation("responsible_user", () => resolveResponsibleUserIdForRun({
           run,
           contextSnapshot: context,
           issueContext,
           routineEnvContext,
         }));
-      const identityContext = await timePreparation("run_identity", () => initializeRunIdentity(db, {
+      // Fork: a workspace-preparation-only (self-declared) run owns no
+      // execution identity; it only provisions the workspace.
+      const identityContext = runOptions.workspacePreparationOnly ? null : await timePreparation("run_identity", () => initializeRunIdentity(db, {
         companyId: agent.companyId,
         runId: run.id,
         responsibleUserId,
@@ -3074,7 +3086,7 @@ export function heartbeatService(
       }));
       // Initialization has persisted the active context, including an explicit
       // absence of identity inherited from an automatic continuation.
-      responsibleUserId = identityContext.responsibleUserId;
+      if (identityContext) responsibleUserId = identityContext.responsibleUserId;
       const freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
       let retryWorkspaceCandidate: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | undefined;
       if (issueId && freshRetryFallback && !externalProvider &&
@@ -3092,7 +3104,7 @@ export function heartbeatService(
       }
       run = {
         ...run,
-        activeIdentityContextId: identityContext.id,
+        activeIdentityContextId: identityContext?.id ?? null,
         responsibleUserId,
       };
       context.executionIdentityRunId = run.id;
@@ -3565,6 +3577,17 @@ export function heartbeatService(
         executionTarget,
         workspaceRestoreSource,
       } = preparedWorkspace;
+      // Fork: a self-declared run only needs its workspace; it stops here and
+      // the agent drives the run itself.
+      if (runOptions.workspacePreparationOnly) {
+        return {
+          strategy: executionWorkspace.strategy,
+          cwd: executionWorkspace.cwd,
+          branchName: executionWorkspace.branchName,
+          worktreePath: executionWorkspace.worktreePath,
+          executionWorkspaceId: persistedExecutionWorkspace?.id ?? null,
+        };
+      }
       const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
         observabilityCompatibilityKey: observability?.compatibilityKey,
         db, instructionCopies, readRun: () => run!, agent, context,
@@ -4656,6 +4679,7 @@ export function heartbeatService(
         // running or queued, force a terminal status before the lease is
         // released, so the UI never shows a finished task as "Live".
         if (
+          !runOptions.workspacePreparationOnly &&
           latestRun &&
           !nativeSessionResumeScheduled &&
           !nativeWorkspaceFinalizeScheduled &&
@@ -4978,8 +5002,7 @@ export function heartbeatService(
   async function prepareWorkspaceForSelfDeclaredRun(
     runId: string,
   ): Promise<HeartbeatWorkspacePreparationResult | undefined> {
-    await executeRun(runId, { workspacePreparationOnly: true });
-    return undefined;
+    return executeRun(runId, { workspacePreparationOnly: true });
   }
 
 

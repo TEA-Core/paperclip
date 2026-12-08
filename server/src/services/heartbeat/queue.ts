@@ -2661,6 +2661,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!bindsExecution(issue)) return null;
       const holder = await findLiveIssueExecutionHolder(txDb, issue.companyId, issue.id);
       if (!holder || holder.status !== "running" || holder.runId === run.id) return null;
+      // A reassigned predecessor from another agent does not hold this issue's
+      // execution lock merely because its context still names the issue. The
+      // current assignee claims; the predecessor settles through reassignment.
+      if (holder.agentId !== run.agentId && !isReviewParticipant(issue)) return null;
       if (holder.agentId !== run.agentId && isReviewParticipant(issue)) {
         const [owner] = await txDb.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
           .from(heartbeatRuns).where(and(
@@ -4912,24 +4916,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
       }
     }
-    const queuedRuns = await db
-      .select({ agentId: heartbeatRuns.agentId })
-      .from(heartbeatRuns)
-      .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
-      .where(
-        and(
-          eq(heartbeatRuns.status, "queued"),
-          scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
-          eq(companies.status, "active"),
-          cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
-        ),
-      );
-
-    const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
-    for (const agentId of agentIds) {
-      await startNextQueuedRunForAgent(agentId, true, true);
-    }
-
     await startQueuedRunsInAdmissionOrder(cutoff);
   }
 
@@ -5327,30 +5313,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // Claimed: the running row now counts. Not claimed: the slot frees.
             releaseLiveRunCapSlot?.();
           }
-          if (claimed) claimedRuns.push(claimed);
+          if (claimed) {
+            claimedRuns.push(claimed);
+            dispatcher.claimed(queuedRun);
+            // Start now: a claim commits a legacy controller lease that only
+            // this run's execution renews, so a slow later claim must not hold
+            // an earlier claimed run back until that lease lapses.
+            startClaimedRun(claimed);
+          }
         }
       } finally {
         routerRunCapAdmission?.release();
-      }
-      if (claimedRuns.length === 0) return [];
-
-      for (const claimedRun of claimedRuns) {
-        const execution = executeRun(claimedRun.id).catch((err) => {
-          logger.error(
-            { err, runId: claimedRun.id },
-            "queued heartbeat execution failed",
-          );
-        });
-        // Register the in-flight execution so drainActiveRunExecutions() can await
-        // it. executeRun resolves only after its finally block finishes flushing
-        // run rows/events, so awaiting this promise guarantees the run's writes
-        // have landed before a caller (e.g. a test's afterEach) mutates the DB.
-        activeRunExecutionPromises.add(execution);
-        void execution.finally(() => {
-          // drainActiveRunExecutions loops on activeRunExecutionPromises.size,
-          // so an entry that never clears here would hang it forever.
-          activeRunExecutionPromises.delete(execution);
-        });
       }
       return claimedRuns;
      } catch (err) {
