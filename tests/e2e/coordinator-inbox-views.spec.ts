@@ -31,6 +31,12 @@ for (const mobile of [false, true]) test(`Mine retains Inbox behavior inside Tas
       const comments = await json(await request.get(`/api/issues/${unread.id}/comments`));
       return comments.some((comment: { authorAgentId: string | null }) => comment.authorAgentId === agent.id);
     }, { timeout: 30_000 }).toBe(true);
+    await json(await request.post(`/api/agents/${agent.id}/pause`, { data: {} }));
+    await json(await request.patch(`/api/issues/${unread.id}`, { data: { assigneeAgentId: null } }));
+    await expect.poll(async () => {
+      const runs = await json(await request.get(`/api/companies/${company.id}/heartbeat-runs?agentId=${agent.id}`));
+      return runs.filter((run: { status: string }) => ["queued", "running", "scheduled_retry"].includes(run.status));
+    }, { timeout: 30_000 }).toEqual([]);
     await json(await request.delete(`/api/issues/${unread.id}/read`));
     await json(await request.post(`/api/issues/${read.id}/read`, { data: {} }));
     await page.goto(`/${company.issuePrefix}/inbox/mine`);
@@ -77,17 +83,10 @@ for (const mobile of [false, true]) test(`Mine retains Inbox behavior inside Tas
       await expect(unreadRow).toHaveCount(0);
     } else {
       await unreadRow.hover();
-      // Wait for the mark-read request itself, as with the archive below:
-      // under shard load the row attribute can take longer than the default
-      // attribute timeout to reflect the committed read state.
-      const readSaved = page.waitForResponse(response => response.url().endsWith(`/api/issues/${unread.id}/read`) && response.request().method() === "POST");
       await page.keyboard.press("r");
-      expect((await readSaved).ok()).toBe(true);
-      await expect(unreadRow).not.toHaveAttribute("data-unread", "true", { timeout: 30_000 });
-      const unreadSaved = page.waitForResponse(response => response.url().endsWith(`/api/issues/${unread.id}/read`) && response.request().method() === "DELETE");
+      await expect(unreadRow).not.toHaveAttribute("data-unread", "true");
       await page.keyboard.press("U");
-      expect((await unreadSaved).ok()).toBe(true);
-      await expect(unreadRow).toHaveAttribute("data-unread", "true", { timeout: 30_000 });
+      await expect(unreadRow).toHaveAttribute("data-unread", "true");
       const archiveSaved = page.waitForResponse(response => response.url().endsWith(`/api/issues/${unread.id}/inbox-archive`) && response.request().method() === "POST");
       const archiveRefreshed = page.waitForResponse(response => response.url().includes(`/api/companies/${company.id}/inbox/mine`) && response.request().method() === "GET");
       await page.keyboard.press("a");
