@@ -106,11 +106,9 @@ describe("ActivityFeed", () => {
     });
 
     await waitForAssertion(() => {
-      expect(mockIssuesApi.listCompact).toHaveBeenCalledWith("company-1", {
-        limit: 100,
-        sortField: "updated",
-        sortDir: "desc",
-      });
+      expect(mockIssuesApi.listCompact).toHaveBeenCalledWith("company-1",
+        { projection: "index" },
+        expect.objectContaining({ signal: expect.anything() }));
     });
     expect(mockIssuesApi.list).not.toHaveBeenCalled();
 
