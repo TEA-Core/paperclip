@@ -586,9 +586,11 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
       }
     }
     async function quiet() {
-
-      await advance(31_000);
-      if (!draining) await vi.waitFor(() => {
+      // A pass still in flight books its 30s follow-up from when it finishes,
+      // so keep advancing until idle instead of relying on a single window.
+      if (draining) await advance(31_000);
+      else await vi.waitFor(async () => {
+        await advance(31_000);
         expect(idleWorkSnapshot().active).toBe(0);
         expect(coordinator!.nextWakeAt()).toBeNull();
       }, { timeout: 5000 });
