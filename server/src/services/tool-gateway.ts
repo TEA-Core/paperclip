@@ -10774,6 +10774,7 @@ export function createToolGatewayService(
               reasonCode: error.reasonCode, tool, detectorMetadata: error.detectorMetadata, metadata: { findings: error.findings } });
             await writeAudit({ session, companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId,
               action: "tool_gateway.call_failed", details: { tool: tool.name, reasonCode: error.reasonCode, promptInjection: error.detectorMetadata } });
+            // fork-specific: carry until upstream fixes (prompt-injection 422 detector diagnostics)
             throw new ToolGatewayHttpError(422, error.message, error.reasonCode, {
               findings: error.findings,
               ...(error.detectorMetadata ? { detector: error.detectorMetadata.detector } : {}),
@@ -10950,6 +10951,7 @@ export function createToolGatewayService(
                     toolName: tool.name, reasonCode: error.reasonCode, tool, detectorMetadata: error.detectorMetadata, metadata: { replay: true, findings: error.findings } });
                   await writeAudit({ session, companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId,
                     action: "tool_gateway.call_failed", details: { invocationId: replay.invocationId, replay: true, reasonCode: error.reasonCode, promptInjection: error.detectorMetadata } });
+                  // fork-specific: carry until upstream fixes (prompt-injection 422 detector diagnostics)
                   throw new ToolGatewayHttpError(422, error.message, error.reasonCode, {
                     findings: error.findings,
                     ...(error.detectorMetadata ? { detector: error.detectorMetadata.detector } : {}),
@@ -11831,6 +11833,7 @@ export function createToolGatewayService(
           },
         });
         if (normalizedError instanceof ToolContentValidationError) {
+          // fork-specific: carry until upstream fixes (prompt-injection 422 detector diagnostics)
           throw new ToolGatewayHttpError(422, message, reasonCode, {
             findings: normalizedError.findings,
             ...(normalizedError.detectorMetadata ? { detector: normalizedError.detectorMetadata.detector } : {}),
@@ -12161,6 +12164,7 @@ export function createToolGatewayService(
           },
         });
         if (err instanceof ToolContentValidationError) {
+          // fork-specific: carry until upstream fixes (prompt-injection 422 detector diagnostics)
           throw new ToolGatewayHttpError(422, message, reasonCode, {
             findings: err.findings,
             ...(err.detectorMetadata ? { detector: err.detectorMetadata.detector } : {}),

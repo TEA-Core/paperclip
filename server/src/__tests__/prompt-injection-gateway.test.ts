@@ -185,7 +185,7 @@ describe("model classification at gateway result boundaries", () => {
       }
     }
   });
-  it("returns only detector diagnostics in the 422 tool response", async () => {
+  it("returns only detector diagnostics in the 422 tool response, fork-specific: carry until upstream fixes (prompt-injection 422 detector diagnostics)", async () => {
     const f = await fixture();
     const app = express();
     app.use(express.json(), toolGatewayRoutes(db, f.gateway));
