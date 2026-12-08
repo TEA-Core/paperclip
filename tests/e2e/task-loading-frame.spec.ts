@@ -1,5 +1,7 @@
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
 
+test.use({ serviceWorkers: "block" });
+
 async function json(response: APIResponse) {
   expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
   return response.json();
