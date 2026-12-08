@@ -3143,6 +3143,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         run: queuedRun,
       };
     });
+    // A deadlock victim rolls back whole, so a promotion-only visit can run again.
+    // Without this the sibling recursion below only logs the error and the
+    // released card's held wake stays deferred.
     const promotionResult = await (async () => {
       for (let attempt = 0; ; attempt++) {
         try {
