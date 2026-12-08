@@ -25,8 +25,10 @@ resemble attacks. Unsafe verdicts retain `prompt_injection_blocked`. Turning off
 model checks leaves built-in detection active. Missing authorization, budgets,
 provider failures, invalid verdicts, or timeouts also use the original regex over
 the complete original result. Local tool events/audit details record the selected
-detector and bounded fallback reason. Successful model classification does not
-provide a guarantee that all attacks will be detected.
+detector and bounded fallback reason. Blocked 422 tool responses include `detector`
+and, for regex fallback, the fixed `fallbackReason` code beside `reasonCode` and
+`findings`; they never include matched content. Successful model classification
+does not provide a guarantee that all attacks will be detected.
 
 If outbound redaction hides content that the existing tool return contract
 would still deliver, model classification is unavailable for that result.
