@@ -4,6 +4,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetAgentSharedGidCacheForTests } from "@paperclipai/adapter-utils/agent-shared-dir";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/adapter-utils/openrouter-attribution";
 import { prepareOpenCodeRuntimeConfig } from "./runtime-config.js";
 
@@ -223,6 +224,164 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     await expect(fs.access(prepared.env.XDG_CONFIG_HOME)).rejects.toThrow();
   });
 
+  // SUP-10914: opencode fires `git gc --prune=7.days` against its snapshot git
+  // store on run start, fire-and-forget, and the CLI tears the child down when
+  // the run ends. On one measured store that left 21 abandoned `tmp_pack_*`
+  // files of 2.66 GB each — 56 GB, 92% of the store — because git only sweeps
+  // stale temp packs during a gc that actually completes. Paperclip runs in its
+  // own git worktrees and does not use opencode's undo/revert, so turn snapshot
+  // tracking off rather than pay for a gc that never finishes.
+  it("uses native V2 permissions without the V1 permission key", async () => {
+    const configHome = await makeConfigHome({ permission: { read: "allow" } });
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+      openCodeV2: true,
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+    const runtimeConfig = JSON.parse(
+      await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(runtimeConfig.permission).toBeUndefined();
+    expect(runtimeConfig.permissions).toEqual([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "external_directory", resource: "*", effect: "allow" },
+    ]);
+    await prepared.cleanup();
+  });
+
+  it("projects runtime MCP servers into native V2 config without leaking tokens into notes", async () => {
+    const configHome = await makeConfigHome({
+      mcp: {
+        servers: {
+          existing: { type: "remote", url: "https://existing.example/mcp" },
+        },
+      },
+    });
+    const token = "runtime-mcp-secret";
+
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+      openCodeV2: true,
+      runtimeMcpServers: [{
+        name: "paperclip-assigned",
+        url: "https://paperclip.example/mcp",
+        token,
+        connectionId: "connection-1",
+      }],
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    const runtimeConfig = JSON.parse(
+      await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"),
+    ) as { mcp: { servers: Record<string, unknown> } };
+    expect(runtimeConfig.mcp).toMatchObject({
+      servers: {
+        existing: { type: "remote", url: "https://existing.example/mcp" },
+        "paperclip-assigned": {
+          type: "remote",
+          url: "https://paperclip.example/mcp",
+          codemode: false,
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      },
+    });
+    expect(prepared.notes.join("\n")).not.toContain(token);
+    await prepared.cleanup();
+  });
+
+  it("does not project runtime MCP servers into V1 config", async () => {
+    const configHome = await makeConfigHome({
+      mcp: {
+        servers: {
+          existing: { type: "remote", url: "https://existing.example/mcp" },
+        },
+      },
+    });
+    const token = "runtime-mcp-secret";
+
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+      openCodeV2: false,
+      runtimeMcpServers: [{
+        name: "paperclip-assigned",
+        url: "https://paperclip.example/mcp",
+        token,
+        connectionId: "connection-1",
+      }],
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    const rawConfig = await fs.readFile(
+      path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"),
+      "utf8",
+    );
+    const runtimeConfig = JSON.parse(rawConfig) as { mcp: { servers: Record<string, unknown> } };
+    expect(runtimeConfig.mcp).toEqual({
+      servers: {
+        existing: { type: "remote", url: "https://existing.example/mcp" },
+      },
+    });
+    expect(rawConfig).not.toContain(token);
+    await prepared.cleanup();
+  });
+
+  it("disables opencode snapshot tracking by default", async () => {
+    const configHome = await makeConfigHome({ permission: { read: "allow" } });
+
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    const runtimeConfig = JSON.parse(
+      await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(runtimeConfig.snapshot).toBe(false);
+    // opencode 1.17.9 validates this file strictly and exits 1 on an
+    // unrecognised key, so the v2 spelling must NOT be written alongside it.
+    expect("snapshots" in runtimeConfig).toBe(false);
+    expect(prepared.notes.some((n) => n.includes("snapshot"))).toBe(true);
+    await prepared.cleanup();
+  });
+
+  it("keeps snapshots enabled when PAPERCLIP_OPENCODE_SNAPSHOTS opts back in", async () => {
+    const configHome = await makeConfigHome({ permission: { read: "allow" } });
+
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome, PAPERCLIP_OPENCODE_SNAPSHOTS: "1" },
+      config: {},
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    const runtimeConfig = JSON.parse(
+      await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(runtimeConfig.snapshot).toBeUndefined();
+    expect(runtimeConfig.snapshots).toBeUndefined();
+    await prepared.cleanup();
+  });
+
+  it("does not override an explicit snapshot setting in the source config", async () => {
+    const configHome = await makeConfigHome({ permission: { read: "allow" }, snapshot: true });
+
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    const runtimeConfig = JSON.parse(
+      await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(runtimeConfig.snapshot).toBe(true);
+    expect(runtimeConfig.snapshots).toBeUndefined();
+    await prepared.cleanup();
+  });
+
   it("merges custom providers from PAPERCLIP_OPENCODE_PROVIDERS into the config", async () => {
     const configHome = await makeConfigHome({ permission: { read: "allow" } });
     const providers = {
@@ -407,6 +566,24 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     await prepared.cleanup();
   });
 
+  it("respects explicit opt-out of the headless permission grant", async () => {
+    const configHome = await makeConfigHome({ permission: { read: "allow" }, theme: "system" });
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: { dangerouslySkipPermissions: false },
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    const runtimeConfig = JSON.parse(
+      await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"),
+    ) as Record<string, unknown>;
+    // The operator's own permission block is passed through untouched.
+    expect(runtimeConfig.permission).toEqual({ read: "allow" });
+    expect(runtimeConfig.theme).toBe("system");
+    expect(prepared.notes.some((n) => n.includes("external_directory"))).toBe(false);
+    await prepared.cleanup();
+  });
+
   it("registers a configured model missing from the catalog on its provider", async () => {
     const configHome = await makeConfigHome({ permission: { read: "allow" } });
     const prepared = await prepareOpenCodeRuntimeConfig({
@@ -470,16 +647,143 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     await prepared.cleanup();
   });
 
+  // SUP-11164: snapshot disable must still run when the permission grant is opted out.
+  it("still disables snapshot tracking when dangerouslySkipPermissions is false", async () => {
+    const configHome = await makeConfigHome({ permission: { read: "allow" } });
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: { dangerouslySkipPermissions: false },
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+    const runtimeConfig = JSON.parse(
+      await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(runtimeConfig.snapshot).toBe(false);
+    expect("snapshots" in runtimeConfig).toBe(false);
+    await prepared.cleanup();
+  });
+
   it("preserves permission settings while attributing OpenRouter when skip-permissions is off", async () => {
     const configHome = await makeConfigHome();
     const prepared = await prepareOpenCodeRuntimeConfig({
       env: { XDG_CONFIG_HOME: configHome },
       config: { dangerouslySkipPermissions: false },
     });
-
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
     const config = JSON.parse(await fs.readFile(path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json"), "utf8"));
     expect(config.permission).toBeUndefined();
     expect(config.provider.openrouter.options.headers["HTTP-Referer"]).toBe("https://paperclip.ing");
     await prepared.cleanup();
   });
+
+  it("keeps the snapshot overrides authoritative when dangerouslySkipPermissions is false", async () => {
+    const explicit = await makeConfigHome({ snapshot: true });
+    const preparedExplicit = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: explicit },
+      config: { dangerouslySkipPermissions: false },
+    });
+    cleanupPaths.add(preparedExplicit.env.XDG_CONFIG_HOME);
+    const explicitConfig = JSON.parse(
+      await fs.readFile(
+        path.join(preparedExplicit.env.XDG_CONFIG_HOME, "opencode", "opencode.json"),
+        "utf8",
+      ),
+    ) as Record<string, unknown>;
+    expect(explicitConfig.snapshot).toBe(true);
+    await preparedExplicit.cleanup();
+
+    const optedIn = await makeConfigHome();
+    const preparedOptedIn = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: optedIn, PAPERCLIP_OPENCODE_SNAPSHOTS: "1" },
+      config: { dangerouslySkipPermissions: false },
+    });
+    cleanupPaths.add(preparedOptedIn.env.XDG_CONFIG_HOME);
+    const optedInConfig = JSON.parse(
+      await fs.readFile(
+        path.join(preparedOptedIn.env.XDG_CONFIG_HOME, "opencode", "opencode.json"),
+        "utf8",
+      ),
+    ) as Record<string, unknown>;
+    expect(optedInConfig.snapshot).toBeUndefined();
+    expect(optedInConfig.snapshots).toBeUndefined();
+    await preparedOptedIn.cleanup();
+  });
+
+  // Callers used to infer "a runtime config home was materialised" from
+  // `notes.length > 0`. That inference decides whether a remote run repoints
+  // XDG_CONFIG_HOME at the uploaded copy or leaves it on a host-only path, and
+  // it stops holding as soon as a config is written on a path that emits no
+  // permission note. Report the directory instead of making callers guess at it.
+  it("reports the runtime config home even when it emits no permission note", async () => {
+    const configHome = await makeConfigHome({ snapshot: true });
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: { dangerouslySkipPermissions: false },
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    expect(prepared.notes).toEqual(["Prepared isolated OpenCode provider configuration."]);
+    expect(prepared.runtimeConfigHome).toBe(prepared.env.XDG_CONFIG_HOME);
+    expect(prepared.runtimeConfigHome).not.toBe(configHome);
+    await prepared.cleanup();
+  });
+
+  it("reports the runtime config home on the default path", async () => {
+    const configHome = await makeConfigHome({ permission: { read: "allow" } });
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    expect(prepared.runtimeConfigHome).toBe(prepared.env.XDG_CONFIG_HOME);
+    await prepared.cleanup();
+  });
+
+  // SUP-13484. `mkdtemp` is fixed at 0700 by POSIX and ignores the server's umask,
+  // so this XDG_CONFIG_HOME reached the agent child unreadable and every
+  // `opencode_local` agent died on dispatch with
+  // `EACCES: permission denied, mkdir '<home>/opencode'`.
+  describe.skipIf(process.platform === "win32" || typeof process.getgid !== "function")(
+    "agent-uid accessibility",
+    () => {
+      const savedGidEnv = process.env.PAPERCLIP_AGENTS_GID;
+
+      afterEach(() => {
+        if (savedGidEnv === undefined) delete process.env.PAPERCLIP_AGENTS_GID;
+        else process.env.PAPERCLIP_AGENTS_GID = savedGidEnv;
+        resetAgentSharedGidCacheForTests();
+      });
+
+      it("hands the child a config home and dir it can traverse and write", async () => {
+        process.env.PAPERCLIP_AGENTS_GID = String(process.getgid!());
+        resetAgentSharedGidCacheForTests();
+
+        const configHome = await makeConfigHome({ permission: { read: "allow" } });
+        const prepared = await prepareOpenCodeRuntimeConfig({
+          env: { XDG_CONFIG_HOME: configHome },
+          config: {},
+        });
+        cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+        const home = prepared.env.XDG_CONFIG_HOME;
+        const homeMode = (await fs.stat(home)).mode & 0o7777;
+        // Traversal into the home is what the failing `mkdir` actually needed: the
+        // kernel checks parent permission before it checks existence, which is why
+        // the error was EACCES and not EEXIST.
+        expect(homeMode & 0o070).toBe(0o070);
+        expect(homeMode & 0o007).toBe(0);
+
+        const innerMode = (await fs.stat(path.join(home, "opencode")).then((s) => s.mode)) & 0o7777;
+        expect(innerMode & 0o070).toBe(0o070);
+
+        // The config we stage is useless if the child cannot read it back.
+        const cfgMode =
+          (await fs.stat(path.join(home, "opencode", "opencode.json")).then((s) => s.mode)) & 0o7777;
+        expect(cfgMode & 0o040).toBe(0o040);
+
+        await prepared.cleanup();
+      });
+    },
+  );
 });

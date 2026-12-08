@@ -43,6 +43,8 @@ import {
   readPaperclipRuntimeSkillEntries,
   readPaperclipIssueWorkModeFromContext,
   joinPromptSections,
+  renderRunDeadlineNotice,
+  buildRunDeadlineEnv,
   buildInvocationEnvForLogs,
   ensureAbsoluteDirectory,
   ensurePathInEnv,
@@ -55,6 +57,7 @@ import {
   selectPaperclipPromptSections,
   isPaperclipRecoveryWakePayload,
   rewriteWorkspaceCwdEnvVarsForExecution,
+  sanitizeInheritedPaperclipEnv,
   shapePaperclipWorkspaceEnvForExecution,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
@@ -321,7 +324,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   }
 
   const runtimeEnv = Object.fromEntries(
-    Object.entries(ensurePathInEnv({ ...process.env, ...env })).filter(
+    Object.entries(ensurePathInEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env })).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
     ),
   );
@@ -330,6 +333,10 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     asNumber(config.timeoutSec, 0),
   );
   const graceSec = asNumber(config.graceSec, 20);
+  // One deadline shared by the child's env and the prompt's wrap-up guidance:
+  // computing it twice would let the two drift apart by the spawn latency.
+  // Derived from the EFFECTIVE timeout, which a remote target may have capped.
+  Object.assign(env, buildRunDeadlineEnv(timeoutSec));
   await ensureAdapterExecutionTargetRuntimeCommandInstalled({
     runId,
     target: executionTarget,
@@ -504,7 +511,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     asNumber(config.terminalResultCleanupGraceMs, 5_000),
   );
   const effectiveEnv = Object.fromEntries(
-    Object.entries({ ...process.env, ...env }).filter(
+    Object.entries({ ...sanitizeInheritedPaperclipEnv(process.env), ...env }).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
     ),
   );
@@ -525,7 +532,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         `Resolve any relative file references from ${instructionsFileDir}. ` +
         `This base directory is authoritative for sibling instruction files such as ` +
         `./HEARTBEAT.md, ./SOUL.md, and ./TOOLS.md; do not resolve those from the parent agent directory. ` +
-        `This location replaces any instruction file location from earlier turns.`;
+        `This location replaces any instruction file location from earlier turns.` +
+        `\nYour execution workspace path is: ${cwd} (also available as the environment variable $PAPERCLIP_WORKSPACE_CWD).`;
       combinedInstructionsContents = instructionsContent +
         "\nUse the agent instruction file location supplied in the current run prompt to resolve relative file references.";
     } catch (err) {
@@ -780,7 +788,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       });
       if (paperclipBridge) {
         Object.assign(env, paperclipBridge.env);
-        const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+        const runtimeEnv = ensurePathInEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env });
         loggedEnv = buildInvocationEnvForLogs(env, {
           runtimeEnv,
           includeRuntimeKeys: ["HOME", "CLAUDE_CONFIG_DIR"],
@@ -940,9 +948,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? ""
         : renderTemplate(promptTemplate, templateData);
       const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
+      // Read back from the env the child will actually receive, so the number in
+      // the prompt is the same one `date +%s` gets compared against.
+      const deadlineNotice = renderRunDeadlineNotice(
+        timeoutSec,
+        Number(env.PAPERCLIP_RUN_DEADLINE_EPOCH ?? 0),
+      );
       const prompt = joinPromptSections([
         instructionsPathDirective,
         renderedBootstrapPrompt,
+        deadlineNotice,
         selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
         wakePrompt,
         sessionHandoffNote,
@@ -951,6 +966,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ]);
       const promptMetrics = {
         promptChars: prompt.length,
+        deadlineNoticeChars: deadlineNotice.length,
         bootstrapPromptChars: renderedBootstrapPrompt.length,
         wakePromptChars: wakePrompt.length,
         sessionHandoffChars: sessionHandoffNote.length,
@@ -1047,6 +1063,27 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           : undefined;
 
       if (proc.timedOut) {
+        // SIGTERM mid-turn does not destroy the Claude session — the id already
+        // arrived on the event stream (`parsedStream`), even though the terminal
+        // result JSON never did. Return it so the next run resumes rather than
+        // restarting cold. Usage is carried for the same reason: the tokens were
+        // spent regardless of where the wall landed.
+        const timedOutSessionId = parsedStream.sessionId || opts.fallbackSessionId;
+        const timedOutSessionParams = timedOutSessionId
+          ? ({
+              sessionId: timedOutSessionId,
+              cwd: effectiveExecutionCwd,
+              promptBundleKey: promptBundle.bundleKey,
+              ...(executionTargetIsRemote
+                ? {
+                    remoteExecution: adapterExecutionTargetSessionIdentity(executionTarget),
+                  }
+                : {}),
+              ...(workspaceId ? { workspaceId } : {}),
+              ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
+              ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
+            } as Record<string, unknown>)
+          : null;
         return {
           exitCode: proc.exitCode,
           signal: proc.signal,
@@ -1059,11 +1096,22 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
           usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
           billingType,
-          costUsd: parsedStream.costUsd,
           errorMessage: `Timed out after ${timeoutSec}s`,
           errorCode: "timeout",
-          errorMeta,
-          clearSession: Boolean(opts.clearSessionOnMissingSession),
+          // Present only when the process outlived every signal we could send it,
+          // so an operator reading the run sees it is still out there rather than
+          // assuming the timeout stopped it.
+          errorMeta: proc.orphanedProcess
+            ? { ...(errorMeta ?? {}), orphanedProcess: proc.orphanedProcess }
+            : errorMeta,
+          // Only present when the stream carried a terminal result; a mid-turn
+          // kill usually leaves both null, which is honest rather than zeroed.
+          ...(parsedStream.usage ? { usage: parsedStream.usage } : {}),
+          sessionId: timedOutSessionId,
+          sessionParams: timedOutSessionParams,
+          sessionDisplayId: timedOutSessionId,
+          costUsd: parsedStream.costUsd ?? null,
+          clearSession: Boolean(opts.clearSessionOnMissingSession && !timedOutSessionId),
         };
       }
 

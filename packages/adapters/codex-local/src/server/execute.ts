@@ -60,6 +60,7 @@ import {
   selectInitialCommunicationGuidance,
   selectPaperclipPromptSections,
   isPaperclipRecoveryWakePayload,
+  sanitizeInheritedPaperclipEnv,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   joinPromptSections,
@@ -512,6 +513,35 @@ function buildCodexTransientHandoffNote(input: {
     .join("\n");
 }
 
+type SessionStartedAtMetadata = {
+  ms: number;
+  iso: string;
+};
+
+function readSessionStartedAtMetadata(
+  sessionParams: Record<string, unknown> | null,
+): SessionStartedAtMetadata | null {
+  if (!sessionParams) return null;
+  const iso = asString(sessionParams.sessionStartedAt, "").trim();
+  if (iso.length > 0) {
+    const parsed = Date.parse(iso);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return { ms: parsed, iso };
+    }
+  }
+
+  const asMs = asNumber(sessionParams.sessionStartedAtMs, Number.NaN);
+  if (Number.isFinite(asMs) && asMs > 0) {
+    return { ms: asMs, iso: new Date(asMs).toISOString() };
+  }
+
+  return null;
+}
+
+function isAgentsInstructionsFile(filePath: string): boolean {
+  return path.basename(filePath).toLowerCase() === "agents.md";
+}
+
 export async function ensureCodexSkillsInjected(
   onLog: AdapterExecutionContext["onLog"],
   options: EnsureCodexSkillsInjectedOptions = {},
@@ -739,8 +769,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
   if (!useSshHostAuth && configuredHomeIsManaged && configuredCodexHome) {
     const seedEnv = runtimeSkillDigest ? {
+      // Fold 2c (SUP-12105 spawn-env guard): upstream 2083bf6f9 / f12b647ae build this env only
+      // for seedManagedCodexHome, which does filesystem work and never spawns a process.
+      // spawn-env-guard: read-only. The seed reads CODEX_HOME (the shared source home) and
+      // PAPERCLIP_HOME / PAPERCLIP_INSTANCE_ID (isCodexAuthCachePath, its credential-store-entry
+      // guard) out of this env. sanitizeInheritedPaperclipEnv strips both PAPERCLIP_* keys, so a
+      // sanitized copy would stop recognising a bound credential-store entry under a non-default
+      // PAPERCLIP_HOME and re-seed over its stored auth.json. Nothing here reaches a child env.
       ...process.env, CODEX_HOME: runtimeCredentialHome ?? resolveManagedCodexHomeDir(process.env, agent.companyId),
-    } : process.env;
+    } : process.env; // spawn-env-guard: read-only — same seed-only read as above (the fork tip passed this env to the seed too)
     await seedManagedCodexHome(configuredCodexHome, seedEnv, onLog, {
       apiKey: configuredOpenAiApiKey,
     });
@@ -937,6 +974,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
                     // guarded. The off-switch (default on) is read inside.
                     resolveCacheEntryPath: config.managedAiConnection ? undefined : (accountId) =>
                       ensureCodexAuthCacheEntryDir(process.env, accountId, agent.companyId),
+                    // spawn-env-guard: read-only. `copyBackCodexAuth` only reads
+                    // PAPERCLIP_CODEX_AUTH_CACHE out of this env to honour the
+                    // cache off-switch; it never spawns a process. Passing a
+                    // sanitized copy would delete that switch and force the
+                    // cache on.
                     env: process.env,
                   }); } finally { await sshSessionState?.cleanup(); }
                 },
@@ -1105,7 +1147,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         }
       }
       const effectiveEnv = Object.fromEntries(
-        Object.entries({ ...process.env, ...env }).filter(
+        Object.entries({ ...sanitizeInheritedPaperclipEnv(process.env), ...env }).filter(
           (entry): entry is [string, string] => typeof entry[1] === "string",
         ),
       );
@@ -1203,10 +1245,37 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         (!sshSessionState || sshSessionState.canResume) &&
         (runtimeSessionCwd.length === 0 || path.resolve(runtimeSessionCwd) === path.resolve(effectiveExecutionCwd)) &&
         adapterExecutionTargetSessionMatches(runtimeRemoteExecution, runtimeExecutionTarget);
+      const runtimeSessionStartedAt = readSessionStartedAtMetadata(runtimeSessionParams);
+      const resumeInstructionsFilePath = asString(config.instructionsFilePath, "").trim();
+      let forceFreshSessionForAgentsMtime = false;
+      let agentsMtimeBypassNote: string | null = null;
+      if (
+        canResumeSession &&
+        resumeInstructionsFilePath.length > 0 &&
+        isAgentsInstructionsFile(resumeInstructionsFilePath)
+      ) {
+        if (!runtimeSessionStartedAt) {
+          forceFreshSessionForAgentsMtime = true;
+          agentsMtimeBypassNote =
+            "Forced a fresh Codex session because AGENTS.md guard could not read the saved session start metadata.";
+        } else {
+          try {
+            const instructionsStat = await fs.stat(resumeInstructionsFilePath);
+            if (instructionsStat.mtimeMs > runtimeSessionStartedAt.ms) {
+              forceFreshSessionForAgentsMtime = true;
+              agentsMtimeBypassNote =
+                "Forced a fresh Codex session because AGENTS.md changed after the saved session start.";
+            }
+          } catch {
+            // keep resume behavior; a warning for unreadable files is emitted below.
+          }
+        }
+      }
       const codexTransientFallbackMode = readCodexTransientFallbackMode(context);
       const forceSaferInvocation = fallbackModeUsesSaferInvocation(codexTransientFallbackMode);
       const forceFreshSession = fallbackModeUsesFreshSession(codexTransientFallbackMode);
-      const sessionId = canResumeSession && !forceFreshSession ? runtimeSessionId : null;
+      const sessionId =
+        canResumeSession && !forceFreshSession && !forceFreshSessionForAgentsMtime ? runtimeSessionId : null;
       if (executionTargetIsRemote && runtimeSessionId && !canResumeSession) {
         await onLog(
           "stdout",
@@ -1218,6 +1287,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           `[paperclip] Codex session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${effectiveExecutionCwd}".\n`,
         );
       }
+      if (runtimeSessionId && forceFreshSessionForAgentsMtime && agentsMtimeBypassNote) {
+        await onLog(
+          "stdout",
+          `[paperclip] ${agentsMtimeBypassNote} sessionId="${runtimeSessionId}" instructionsFilePath="${resumeInstructionsFilePath}".\n`,
+        );
+      }
       const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
       const instructionsDir = instructionsFilePath ? `${path.dirname(instructionsFilePath)}/` : "";
       let instructionsPrefix = "";
@@ -1227,7 +1302,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           instructionsPrefix =
             `${instructionsContents}\n\n` +
             `The above agent instructions were loaded from ${instructionsFilePath}. ` +
-            `Resolve any relative file references from ${instructionsDir}.\n\n`;
+            `Resolve any relative file references from ${instructionsDir}.\n\n` +
+            `Your execution workspace path is: ${cwd} (also available as the environment variable $PAPERCLIP_WORKSPACE_CWD).\n\n`;
         } catch (err) {
           const reason = err instanceof Error ? err.message : String(err);
           await onLog(
@@ -1307,6 +1383,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             if (forceFreshSession) {
               notes.push("Codex transient fallback forced a fresh session with a continuation handoff.");
             }
+            if (agentsMtimeBypassNote) {
+              notes.push(agentsMtimeBypassNote);
+            }
             return notes;
           }
           const notes = [
@@ -1318,6 +1397,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           }
           if (forceFreshSession) {
             notes.push("Codex transient fallback forced a fresh session with a continuation handoff.");
+          }
+          if (agentsMtimeBypassNote) {
+            notes.push(agentsMtimeBypassNote);
           }
           return notes;
         })();
@@ -1439,8 +1521,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
                 },
               });
 
+        let attemptStartedAt = new Date().toISOString();
         const wrappedOnSpawn = async (meta: { pid: number; processGroupId: number | null; startedAt: string }) => {
           killTarget = { pid: meta.pid ?? null, processGroupId: meta.processGroupId };
+          attemptStartedAt = meta.startedAt;
           if (monitor && resolvedMonitorTimeoutMs !== null && !executionTargetIsRemote) {
             processActivityMonitor.current = createCodexProcessActivityMonitor({
               pid: meta.pid,
@@ -1495,6 +1579,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             },
             rawStderr: proc.stderr,
             parsed: parseCodexJsonl(proc.stdout),
+            attemptedResumeSessionId: resumeSessionId,
+            attemptStartedAt,
             pricingContext,
             monitor: monitorFired
               ? {
@@ -1524,6 +1610,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           proc: { exitCode: number | null; signal: string | null; timedOut: boolean; stdout: string; stderr: string; errorCode?: string | null };
           rawStderr: string;
           parsed: ReturnType<typeof parseCodexJsonl>;
+          attemptedResumeSessionId: string | null;
+          attemptStartedAt: string;
           pricingContext?: AdapterExecutionResult["pricingContext"];
           monitor?:
             | { fired: false }
@@ -1592,9 +1680,24 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const resolvedSessionId =
           attempt.parsed.sessionId ??
           (canFallbackToRuntimeSession ? (runtimeSessionId ?? runtime.sessionId ?? null) : null);
+        const resumedExistingSession = Boolean(
+          attempt.attemptedResumeSessionId &&
+          !isRetry &&
+          !forceFreshSession &&
+          !forceFreshSessionForAgentsMtime &&
+          resolvedSessionId &&
+          runtimeSessionId &&
+          resolvedSessionId === runtimeSessionId,
+        );
+        const resolvedSessionStartedAt =
+          resumedExistingSession && runtimeSessionStartedAt
+            ? runtimeSessionStartedAt.iso
+            : attempt.attemptStartedAt;
         const resolvedSessionParams = resolvedSessionId
           ? ({
             sessionId: resolvedSessionId,
+            sessionStartedAt: resolvedSessionStartedAt,
+            sessionStartedAtMs: Date.parse(resolvedSessionStartedAt),
             cwd: effectiveExecutionCwd,
             ...(sshSessionState ? { sshCodexConversationId: sshSessionState.conversationId, sshCodexAccountScope: sshSessionState.scope } : {}),
             ...(executionTargetIsRemote
@@ -1710,8 +1813,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           summary: attempt.parsed.summary,
           clearSession: Boolean((clearSessionOnMissingSession || forceFreshSession) && !resolvedSessionId),
         };
-      };
-
+      }
       const initial = await runAttempt(sessionId);
       if (
         sessionId &&

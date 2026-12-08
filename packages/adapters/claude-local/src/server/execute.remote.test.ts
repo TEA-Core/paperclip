@@ -91,6 +91,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
 
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
 import { execute } from "./execute.js";
+import * as serverUtils from "@paperclipai/adapter-utils/server-utils";
 import { sessionCodec } from "./index.js";
 import { resetClaudeCliCapabilitiesCacheForTests } from "./cli-capabilities.js";
 
@@ -678,8 +679,9 @@ describe("claude remote execution", () => {
           sessionDisplayId: null,
           taskKey: null,
         },
-        config: { model: "claude-opus-5",
-        engine: "cli",
+        config: {
+          model: "claude-opus-5",
+          engine: "cli",
           command: "claude",
           ...config,
         },
@@ -859,4 +861,83 @@ describe("claude remote execution", () => {
     expect(retry.split("Append the same ledger entry.")).toHaveLength(3);
   });
 
+});
+
+describe("claude remote execution — sanitizeInheritedPaperclipEnv at spawn points", () => {
+  const cleanupDirs: string[] = [];
+
+  afterEach(async () => {
+    vi.clearAllMocks();
+    while (cleanupDirs.length > 0) {
+      const dir = cleanupDirs.pop();
+      if (!dir) continue;
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it("passes process.env through the shared sanitizer before spawning", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-sanitize-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+
+    const spy = vi.spyOn(serverUtils, "sanitizeInheritedPaperclipEnv");
+
+    process.env.DATABASE_URL = "postgres://example.test/paperclip";
+    process.env.ZZZ_SENTINEL = "sentinel-value";
+    try {
+      await execute({
+        runId: "run-1",
+        agent: {
+          id: "agent-1",
+          companyId: "company-1",
+          name: "Claude Coder",
+          adapterType: "claude_local",
+          adapterConfig: {},
+        },
+        runtime: {
+          sessionId: null,
+          sessionParams: null,
+          sessionDisplayId: null,
+          taskKey: null,
+        },
+        config: { engine: "cli", command: "claude" },
+        context: {
+          paperclipWorkspace: {
+            cwd: workspaceDir,
+            source: "project_primary",
+            strategy: "git_worktree",
+            workspaceId: "workspace-1",
+            repoUrl: "https://github.com/paperclipai/paperclip.git",
+            repoRef: "main",
+            branchName: "feature/remote-claude",
+            worktreePath: workspaceDir,
+          },
+        },
+        executionTransport: {
+          remoteExecution: {
+            host: "127.0.0.1",
+            port: 2222,
+            username: "fixture",
+            remoteWorkspacePath: "/remote/workspace",
+            remoteCwd: "/remote/workspace",
+            privateKey: "PRIVATE KEY",
+            knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+            strictHostKeyChecking: true,
+          },
+        },
+        onLog: async () => {},
+      });
+    } finally {
+      delete process.env.DATABASE_URL;
+      delete process.env.ZZZ_SENTINEL;
+    }
+
+    expect(spy).toHaveBeenCalledWith(process.env);
+
+    const sanitizedEnv = spy.mock.results.at(-1)?.value as Record<string, string> | undefined;
+    expect(sanitizedEnv).toBeDefined();
+    expect(sanitizedEnv?.DATABASE_URL).toBeUndefined();
+    expect(sanitizedEnv?.ZZZ_SENTINEL).toBe("sentinel-value");
+  });
 });
