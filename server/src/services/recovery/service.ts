@@ -813,7 +813,7 @@ function summarizeRunFailureForIssueComment(run: LatestIssueRun) {
   if (!run) return null;
 
   if (readNonEmptyString(run.error) || readNonEmptyString(run.errorCode)) {
-    return " The failure details are kept with the run.";
+    return " Latest retry failure details were withheld from the issue thread; inspect the linked run for evidence.";
   }
   return null;
 }
@@ -4793,14 +4793,23 @@ export function recoveryService(
               : recoveryCause === "codex_output_inactivity_monitor"
                 ? "The agent stopped responding, so this attempt was ended. Press Retry to start it again from the saved work."
                 : recoveryCause === "workspace_validation_failed"
-                  ? readWorkspaceValidationPayload(input.latestRun)?.reason ===
-                    "git_worktree_branch_incoherence"
-                    ? "The task's workspace no longer matches its branch, so the agent did not start. Press Retry to start it again."
-                    : readWorkspaceValidationPayload(input.latestRun)
-                          ?.reason ===
-                        "git_worktree_base_materialization_failed"
-                      ? "Paperclip could not copy the project's repository into the task's workspace. Restore access to the repository in the project settings, then press Retry."
-                      : "The task's workspace could not be used, so the agent did not start. Press Retry to start it again."
+                  ? readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_branch_incoherence"
+                    ? "Repair the source issue git worktree branch incoherence, or choose a new execution workspace, before resuming adapter execution."
+                    : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_live_contention"
+                      ? "Wait for the other workspace's live run on this git worktree or branch to finish; recovery retries the original assignee afterwards."
+                    : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_fetch_failed"
+                      ? "Recovery retries fetching the recorded branch from origin; if it keeps failing, check that origin is reachable and its credentials are valid."
+                    : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_switch_failed"
+                      ? "Recovery retries switching the persisted git worktree to its recorded branch after a git command failed (for example a held index.lock); if it keeps failing, check the worktree's git state."
+                    : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_repair_busy"
+                      ? "Recovery retries the workspace repair after the git index lock is released and the workspace's runtime services stop; if it keeps failing, stop them or remove a stale index.lock."
+                    : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_recorded_branch_repointed"
+                      ? "Check out or merge the recorded branch in the persisted git worktree, or reset the issue to a new execution workspace, then resolve this recovery action or comment on the issue to resume."
+                    : readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_base_materialization_failed"
+                      ? "Repair the project workspace repository URL or clone access, or configure a local checkout cwd, before resuming adapter execution."
+                    : !isNonRetryableWorkspaceValidation(readWorkspaceValidationPayload(input.latestRun))
+                      ? "Recovery retries this workspace check because a git command could not run or read the worktree; if it keeps failing, repair the source issue git checkout."
+                      : "Repair the source issue workspace link, project workspace cwd, or git checkout, then resolve this recovery action or comment on the issue to resume."
                   : recoveryCause === "configuration_incomplete"
                     ? readConfigurationIncompletePayload(input.latestRun)?.reason === "workspace_base_ref_unresolved"
                       ? "The starting branch for this task's workspace was not found in the repository. Set a starting branch that exists, then press Retry."
