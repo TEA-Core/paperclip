@@ -451,6 +451,18 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
   });
 
+  it.each(["http", "openclaw_gateway", "hermes_gateway", "cursor_cloud"])("keeps blocking a cancelled legacy no-process %s run without stop proof", async adapterType => {
+    const agent = await hire();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
+      status: "cancelled", invocationSource: "on_demand", runtimeMode: "legacy",
+      startedAt: new Date(), finishedAt: new Date(), runnerProfileJson: { adapterDispatch: { adapterType } },
+      resultJson: { executionCancellation: { state: "requested" } } }).returning();
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+    await db.update(heartbeatRuns).set({ runnerProfileJson: null }).where(eq(heartbeatRuns.id, run.id));
+    await db.update(agents).set({ adapterType }).where(eq(agents.id, agent.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  });
+
   it("keeps blocking a cancelled legacy no-process run while live stop evidence remains", async () => {
     const agent = await hire();
     const [issue] = await db.insert(issues).values({ companyId, title: "Legacy guard run" }).returning();

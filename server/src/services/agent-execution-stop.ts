@@ -1,7 +1,7 @@
 import { readProcessStartedAt } from "./hot-restart.js";
-import { runUsedConversationAdapter } from "./conversation-continuation.js";
+import { historicalAdapterType, isConversationAdapter, runUsedConversationAdapter } from "./conversation-continuation.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
@@ -18,6 +18,8 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
   if (leases.some(lease => (!lease.releasedAt && !(lease.status === "retained" && lease.cleanupStatus === "success")) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return false;
   const coordinators = await db.select().from(nativeRunFinalizations)
     .where(inArray(nativeRunFinalizations.runId, runIds));
+  const agentRows = await db.select({ id: agents.id, adapterType: agents.adapterType }).from(agents)
+    .where(inArray(agents.id, agentIds));
   const now = new Date();
   const abandoned = coordinators.filter(row => row.leaseOwner);
   if (abandoned.some(row => !row.leaseExpiresAt || row.leaseExpiresAt > now || row.resultId ||
@@ -54,15 +56,15 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
     if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId &&
         !await hasNativeLocalProcessStop(db, run.companyId, run.id) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
-    // A cancelled legacy run with no process, group, live lease (checked
-    // above), coordinator row, or controller lease has nothing left that can
-    // acknowledge its cancellation, so it is stopped. A coordinator row keeps
-    // the acknowledgement, settled-conversation, and native-startup proofs.
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
-        coordinators.some(row => row.runId === run.id) &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
         !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
-        !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
+        !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) {
+      if (coordinators.some(row => row.runId === run.id)) return false;
+      const adapterType = await historicalAdapterType(db, run) ??
+        agentRows.find(agent => agent.id === run.agentId)!.adapterType;
+      if (adapterType !== "process" && !isConversationAdapter(adapterType)) return false;
+    }
   }
   // Release an expired owner only after its cancelled execution has stop proof.
   for (const coordinator of abandoned) {
