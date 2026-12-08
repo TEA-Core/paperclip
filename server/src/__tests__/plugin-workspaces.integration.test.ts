@@ -66,7 +66,6 @@ const support = await getEmbeddedPostgresTestSupport();
         status: "merged",
         metadata: { mergedAt: new Date().toISOString(), headSha: "a".repeat(40) },
       });
-    it.each(["ready", "lost_reply", "unconfirmed", "live_writer", "unsupported"] as const)(
     it.each(["ready", "lost_reply", "unconfirmed", "transport", "worker_lookup", "live_writer", "older_retained", "unsupported"] as const)(
       "verifies the same checkout before choosing a fresh retry (%s)", async (state) => {
         const f = await fixture();

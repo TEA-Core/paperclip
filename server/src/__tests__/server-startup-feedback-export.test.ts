@@ -2368,6 +2368,33 @@ describe("startServer feedback export wiring", () => {
   }, 30_000);
 
   it("exits nonzero from the main module when startup recovery fails after the listener binds", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({
+      heartbeatSchedulerEnabled: true,
+      heartbeatSchedulerIntervalMs: 30000,
+    }));
+    heartbeatServiceMock.recoverNativeRunsAfterRestart.mockRejectedValueOnce(
+      new Error("native recovery unavailable"),
+    );
+    const originalArgv1 = process.argv[1];
+    let exitSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const exited = new Promise<number | undefined>((resolveExit) => {
+      exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+        resolveExit(code);
+        return undefined as never;
+      }) as typeof process.exit);
+    });
+    process.argv[1] = fileURLToPath(new URL("../index.ts", import.meta.url));
+    try {
+      vi.resetModules();
+      await import("../index.ts");
+      await expect(exited).resolves.toBe(1);
+      expect(fakeServer.close).toHaveBeenCalledOnce();
+    } finally {
+      process.argv[1] = originalArgv1;
+      exitSpy?.mockRestore();
+    }
+  });
+
   // Staging, 2026-11-11: a busy volume-free server dispatched queued runs at
   // 01:18:25 and ran its data eligibility gate at 01:21:20, 4.4 minutes after
   // the container started. A refusal then abandoned work it had started.

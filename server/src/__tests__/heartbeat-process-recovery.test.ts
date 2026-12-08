@@ -8903,23 +8903,6 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
           createdAt: recent,
           updatedAt: recent,
         }))),
-    const recoveryAction = await selectRecoveryActionForIssue(companyId, issueId);
-    expect(recoveryAction).toMatchObject({
-      kind: "configuration_validation",
-      cause: "configuration_incomplete",
-      status: "active",
-      ownerType: "board",
-      ownerAgentId: null,
-      recoveryIssueId: null,
-    });
-    expect(recoveryAction?.nextAction).toContain("A secret this agent needs is not set");
-
-    const configurationComment = await waitForValue(async () => {
-      const rows = await selectRecoveryCommentsForIssue(issueId);
-      return (
-        rows.find((comment) =>
-          comment.body.includes("a secret it needs is not set"),
-        ) ?? null
       );
       await runUntilIdle();
 
@@ -8935,8 +8918,10 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
           ),
         );
       expect(alarms).toHaveLength(1);
+      expect(alarms[0].details).toMatchObject({ threshold: 20, runCount: expect.any(Number) });
       expect(alarms[0].details?.runCount).toBeGreaterThan(20);
     }, 30_000);
+
 
     it("finishes run finalization when the run burst alarm lookup throws", async () => {
       const { agentId, issueId } = await seedPlanOnlyExternalPullFixture();
@@ -14386,6 +14371,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       density: "compact",
     });
     expect(comments[0]?.metadata).toMatchObject({ version: 1 });
+    const recoveryAction = await selectRecoveryActionForIssue(companyId, issueId);
     expect(
       noticeMetadataReferencesRecoveryAction(
         comments[0]?.metadata,

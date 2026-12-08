@@ -3077,7 +3077,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         ? portableTaskPreparationLeaseId(db, run) : undefined;
       const revokedState = await revokeExpiredLegacyControllerWithState(db, run, reclaimPortablePreparation);
       if (!revokedState && !stillbornLocal) continue;
-      if (revokedState.portablePreparationLeaseId) {
+      if (revokedState?.portablePreparationLeaseId) {
         const execution = executeRun(run.id, { portablePreparationLeaseId: revokedState.portablePreparationLeaseId }).catch(error => {
           logger.error({ err: error, runId: run.id }, "portable task preparation recovery failed");
         });

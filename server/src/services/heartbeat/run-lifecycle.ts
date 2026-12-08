@@ -1495,6 +1495,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     let write: Awaited<ReturnType<typeof setRunStatusFromLive>> | null = null;
     let terminalStatus: "succeeded" | "cancelled" | "interrupted" = "interrupted";
     let issueId: string | null = null;
+    let issueIdentifier: string | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       const current = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id))
         .then((rows) => rows[0] ?? null);
@@ -1510,7 +1511,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       // so use "interrupted".
       issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
       terminalStatus = "interrupted";
-      let issueIdentifier: string | null = null;
       if (issueId) {
         const issueRow = await db
           .select({ status: issues.status, identifier: issues.identifier })

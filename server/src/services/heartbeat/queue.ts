@@ -3831,6 +3831,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         reason: string;
         errorCode:
           | "issue_not_found"
+          | "issue_in_backlog"
           | "issue_assignee_changed"
           | "issue_terminal_status"
           | "issue_not_in_progress"
