@@ -104,8 +104,7 @@ vi.mock("../services/heartbeat.js", async (importOriginal) => {
     heartbeatService: (...args: Parameters<typeof actual.heartbeatService>) => {
       const service = actual.heartbeatService(...args);
       return { ...service, wakeup: (...call: Parameters<typeof service.wakeup>) => {
-        wakeupSpy(...call);
-        return service.wakeup(...call);
+        return wakeupSpy(...call) ?? service.wakeup(...call);
       } };
     },
   };
@@ -315,7 +314,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
 
   beforeEach(() => {
     mockDeliveryGuard.mockClear();
-    wakeupSpy.mockClear();
+    wakeupSpy.mockReset();
     sandboxDestroySpy.mockClear();
     repositoryAnswer = { status: 200, defaultBranch: "main" };
     mockGhFetch.mockReset();
@@ -861,6 +860,23 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       expect(sandboxDestroySpy).toHaveBeenCalledWith(expect.objectContaining({
         companyId: fixture.companyId, issueId: fixture.issueId, executionWorkspaceId: fixture.executionWorkspaceId,
       }));
+    });
+
+    it("keeps waking later dependents and the parent when one wake is refused", async () => {
+      const fixture = await dispositionFixture();
+      const [parent, first, second] = await db.insert(issues).values(["Parent", "First", "Second"].map((title, index) => ({
+        companyId: fixture.companyId, identifier: `${fixture.identifier}-${index}`, title,
+        status: index === 0 ? "in_progress" : "blocked", priority: "medium", assigneeAgentId: fixture.rulerAgentId,
+      }))).returning();
+      await db.update(issues).set({ parentId: parent!.id }).where(eq(issues.id, fixture.issueId));
+      await db.insert(issueRelations).values([first!, second!].map(dependent => ({
+        companyId: fixture.companyId, issueId: fixture.issueId, relatedIssueId: dependent.id, type: "blocks" as const,
+      })));
+      wakeupSpy.mockImplementationOnce(() => Promise.reject(new Error("Agent is paused")));
+      const response = await dispose(fixture);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(wakeupSpy.mock.calls.map(([, wake]) => wake.payload.issueId).sort())
+        .toEqual([parent!.id, first!.id, second!.id].sort());
     });
 
     it.each([

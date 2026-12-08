@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -15,6 +15,7 @@ import {
   issueComments,
   issueDocuments,
   issueExecutionDecisions,
+  issueRelations,
   issueThreadInteractions,
   issues,
   pluginManagedResources,
@@ -27,6 +28,19 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+
+const wakeupSpy = vi.hoisted(() => vi.fn());
+vi.mock("../services/heartbeat.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat.js")>();
+  return {
+    ...actual,
+    heartbeatService: (...args: Parameters<typeof actual.heartbeatService>) => {
+      const service = actual.heartbeatService(...args);
+      return { ...service, wakeup: (...call: Parameters<typeof service.wakeup>) =>
+        wakeupSpy(...call) ?? service.wakeup(...call) };
+    },
+  };
+});
 
 // SUP-24788 (RA F5): close-on-accept must be at least as strict as every other
 // close route. Each route below runs on its own copy of one state: the canonical
@@ -393,6 +407,28 @@ describeEmbeddedPostgres("close-on-accept parity on a canonical todo card with a
     expect(await readDecisions(seeded)).toEqual([
       expect.objectContaining({ stageId: seeded.stageId, actorUserId: seeded.reviewerUserId, outcome: "approved" }),
     ]);
+  });
+
+  it("close-on-accept keeps waking later dependents and the parent when one wake is refused", async () => {
+    const seeded = await seedCanonicalTodoCard();
+    const confirmation = await seedConfirmation(seeded, PUBLICATION_TARGET, true);
+    const [parent, first, second] = await db.insert(issues).values(["Parent", "First", "Second"].map((title, index) => ({
+      companyId: seeded.companyId, identifier: `PAR${seedSequence}-${index + 2}`, title,
+      status: index === 0 ? "in_progress" : "blocked", priority: "medium", assigneeAgentId: seeded.maintainerAgentId,
+    }))).returning();
+    await db.update(issues).set({ parentId: parent!.id }).where(eq(issues.id, seeded.issueId));
+    await db.insert(issueRelations).values([first!, second!].map((dependent) => ({
+      companyId: seeded.companyId, issueId: seeded.issueId, relatedIssueId: dependent.id, type: "blocks" as const,
+    })));
+    wakeupSpy.mockReset();
+    wakeupSpy.mockImplementationOnce(() => Promise.reject(new Error("Agent is paused")));
+
+    const res = await acceptAsReviewer(seeded, confirmation.id);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(wakeupSpy.mock.calls.map(([, wake]) => wake.payload.issueId)).toEqual(
+      expect.arrayContaining([parent!.id, first!.id, second!.id]),
+    );
   });
 
   it("with repository landing debt, PATCH done and close-on-accept both refuse and leave the card unchanged", async () => {

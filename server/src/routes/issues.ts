@@ -6590,9 +6590,14 @@ export function issueRoutes(
     origin: { label: string; emittedBy: string; defaultSource: string },
   ) {
     await destroyReusableSandboxLeasesForTerminalIssue(issue);
-    try {
-      const dependents = issue.status === "done" ? await svc.listWakeableBlockedDependents(issue.id) : [];
-      for (const dependent of dependents) {
+    const dependents = issue.status === "done"
+      ? await svc.listWakeableBlockedDependents(issue.id).catch((err) => {
+        logger.warn({ err, issueId: issue.id }, `failed to list dependents after ${origin.label}`);
+        return [];
+      })
+      : [];
+    for (const dependent of dependents) {
+      try {
         const wakeup = await prepareIssueBlockersResolvedWakeup({
           companyId: issue.companyId,
           dependentIssueId: dependent.id,
@@ -6618,8 +6623,12 @@ export function issueRoutes(
         }).catch((err) =>
           logger.warn({ err, issueId: dependent.id }, `failed to audit dependency wake after ${origin.label}`),
         );
+      } catch (err) {
+        logger.warn({ err, issueId: dependent.id }, `failed to wake dependent after ${origin.label}`);
       }
-      if (issue.parentId) {
+    }
+    if (issue.parentId) {
+      try {
         const parent = await svc.getWakeableParentAfterChildCompletion(issue.parentId);
         if (parent) {
           await heartbeat.wakeup(parent.assigneeAgentId, {
@@ -6649,9 +6658,9 @@ export function issueRoutes(
             },
           });
         }
+      } catch (err) {
+        logger.warn({ err, issueId: issue.parentId }, `failed to wake parent after ${origin.label}`);
       }
-    } catch (err) {
-      logger.warn({ err, issueId: issue.id }, `failed to wake dependents after ${origin.label}`);
     }
   }
 
