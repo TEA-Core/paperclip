@@ -2386,25 +2386,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (gated.outcome === "lost_race") return null;
       }
 
-      const staleness = await runDispatch.cancelStaleQueuedRun({
-        runId: run.id,
-        companyId: run.companyId,
-        expectedStatus: "queued",
-      });
-      if (staleness.outcome === "cancelled" || staleness.outcome === "deferred") {
-        applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
-        if (staleness.outcome === "cancelled" && staleness.errorCode === "issue_assignee_changed") {
-          await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true, deferredPostCommitEffects }).catch((err) => {
-            logger.warn({ err, runId: run.id, issueId }, "claimQueuedRun: new owner's wake will be promoted by recovery");
-          });
-        }
+      const staleness = await evaluateQueuedRunStaleness(run, issueId, context);
+      if (staleness.stale) {
+        const cancelledRun = await cancelRunForStaleIssue(run, issueId, staleness);
         logger.info(
-          { runId: run.id, issueId, errorCode: staleness.outcome === "cancelled" ? staleness.errorCode : null },
+          { runId: run.id, issueId, errorCode: staleness.errorCode },
           "claimQueuedRun: cancelled stale queued run",
         );
+        if (cancelledRun) {
+          // Runs after the cancellation so the issue execution lock is already
+          // released and enqueueWakeup can queue the replacement immediately.
+          await enqueueStaleRunHandoffWake({
+            cancelledRun,
+            previousContext: context,
+            issueId,
+            staleness,
+          });
+        }
         return null;
       }
-
+      if (staleness.defer) return null;
     }
 
     if (issueId && isResolvedInteractionContinuationWakeContext(context)) {
