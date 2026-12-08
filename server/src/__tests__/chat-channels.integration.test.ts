@@ -66918,6 +66918,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       adapterExecutionControls.set(failed.id, createAdapterExecutionControl());
       await denySource(async () => {}, async () => { adapterExecutionControls.get(failed.id)?.finish(); adapterExecutionControls.delete(failed.id); });
       const idempotencyKey = randomUUID();
+      // The denied-source requests above are accepted receipts too and also nudge.
+      retryNudge.mockClear();
       const response = await request(app).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey, observedRunId: current!.id }).expect(202);
       expect(response.body).toMatchObject({ accepted: true, observedRunId: current!.id });
       expect(response.body.chatActionId).toBeUndefined();
