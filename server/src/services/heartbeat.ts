@@ -3472,6 +3472,7 @@ export function heartbeatService(
         getLatestAgentConfigRevision,
       }));
       let preparedSession = await prepareSession();
+      const { recordedDeliveryBranch, existingExecutionWorkspaceDirectoryExists } = selectedWorkspace;
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
         task: {
@@ -3562,8 +3563,6 @@ export function heartbeatService(
         nativeRecoveryExecutionWorkspaceId,
         workspaceReuseRequest,
         requestedShouldReuseExisting,
-        recordedDeliveryBranch,
-        existingExecutionWorkspaceDirectoryExists,
         workspaceOccupancyProvisionFresh,
         reusableExistingExecutionWorkspace,
         requestedReusableExecutionWorkspaceConfig,
