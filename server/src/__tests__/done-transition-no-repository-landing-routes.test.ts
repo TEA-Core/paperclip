@@ -701,6 +701,16 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       expect(await snapshot(fixture)).toEqual(before);
     });
 
+    it("refuses a card with no execution workspace without mutations", async () => {
+      const fixture = await dispositionFixture();
+      await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, fixture.issueId));
+      const before = await snapshot(fixture);
+      const response = await dispose(fixture);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.error).toBe("Record-only disposition requires this issue's own execution workspace.");
+      expect(await snapshot(fixture)).toEqual(before);
+    });
+
     it.each([undefined, "", " \n\t ", "x".repeat(4001)])("requires a bounded nonblank reason (%j)", async reasonValue => {
       const fixture = await dispositionFixture();
       const before = await snapshot(fixture);
@@ -710,7 +720,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       expect(await snapshot(fixture)).toEqual(before);
     });
 
-    it.each(["queued", "running"])("refuses %s runs across task bindings", async status => {
+    it.each(["queued", "running", "scheduled_retry"])("refuses %s runs across task bindings", async status => {
       const fixture = await dispositionFixture();
       for (const binding of ["issueId", "taskId", "paperclipIssue", "nativeIssueId", "workspace", "checkout"]) {
         await db.update(heartbeatRuns).set({
@@ -723,6 +733,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         const before = await snapshot(fixture);
         const response = await dispose(fixture);
         expect(response.status, `${binding}: ${JSON.stringify(response.body)}`).toBe(409);
+        expect(response.body.error).toContain("queued, running or scheduled-retry work");
         expect(await snapshot(fixture)).toEqual(before);
       }
     });

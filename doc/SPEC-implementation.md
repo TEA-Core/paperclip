@@ -635,9 +635,12 @@ the issue first for its status version. Agents, read-only board keys and inactiv
 or viewer company members cannot use this route; local operators and instance
 administrators retain their existing board authority.
 
-Only stored `record_only` cards in `todo`, `in_progress` or `blocked` qualify.
-Unpaid landing debt, delivery receipts, linked repository work, active runs or a
-stale status version refuse without changing the card. This route never changes
+Only stored `record_only` cards in `todo`, `in_progress` or `blocked` that have
+their own isolated execution workspace qualify; a card without one is refused.
+Unpaid landing debt, delivery receipts, linked repository work, queued, running or
+scheduled-retry work tied to the card or its workspace, or a stale status version
+refuse without changing the card. The operator waits for or cancels that work
+first; this route cancels no run. This route never changes
 the delivery requirement and never discharges landing debt.
 
 The status (`done` or `cancelled`), reason comment, the ordinary `issue.updated`

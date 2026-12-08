@@ -46,6 +46,7 @@ export async function recordOnlyDisposition(
     if (!["todo", "in_progress", "blocked"].includes(issue.status)) {
       throw conflict("Record-only disposition requires an open todo, in_progress or blocked issue.");
     }
+    if (!issue.executionWorkspaceId) throw conflict("Record-only disposition requires this issue's own execution workspace.");
     const [debt] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
       eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"),
       eq(activityLog.entityId, issue.id), unpaidLandingDebt(),
@@ -63,29 +64,27 @@ export async function recordOnlyDisposition(
     }
     const context = heartbeatRuns.contextSnapshot;
     const [boundRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running"]),
+      eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
       or(eq(heartbeatRuns.nativeIssueId, issue.id),
         sql`${context}->>'taskId' = ${issue.id}`,
         sql`${context}->>'taskKey' = ${issue.id}`,
         sql`${context}->'paperclipIssue'->>'id' = ${issue.id}`,
-        issue.executionWorkspaceId ? sql`${context}->>'executionWorkspaceId' = ${issue.executionWorkspaceId}` : undefined),
+        sql`${context}->>'executionWorkspaceId' = ${issue.executionWorkspaceId}`),
     )).limit(1);
     if (boundRun || await findLiveIssueExecutionHolder(transaction, issue.companyId, issue.id)) {
-      throw conflict("Wait for queued or running work on this card to finish before disposition.");
+      throw conflict("Wait for or cancel queued, running or scheduled-retry work on this card before disposition.");
     }
-    const [workspace] = issue.executionWorkspaceId ? await tx.select().from(executionWorkspaces).where(and(
+    const [workspace] = await tx.select().from(executionWorkspaces).where(and(
       eq(executionWorkspaces.id, issue.executionWorkspaceId), eq(executionWorkspaces.companyId, issue.companyId),
-    )).for("update") : [];
-    if (issue.executionWorkspaceId) {
-      if (!workspace || workspace.sourceIssueId !== issue.id || workspace.mode !== "isolated_workspace") {
-        throw conflict("Record-only disposition can close only this card's own isolated execution workspace.");
-      }
-      const [otherIssue] = await tx.select({ id: issues.id }).from(issues).where(and(
-        eq(issues.executionWorkspaceId, workspace.id), ne(issues.id, issue.id),
-        notInArray(issues.status, ["done", "cancelled"]),
-      )).limit(1);
-      if (otherIssue) throw conflict("Another open card uses this execution workspace.");
+    )).for("update");
+    if (!workspace || workspace.sourceIssueId !== issue.id || workspace.mode !== "isolated_workspace") {
+      throw conflict("Record-only disposition can close only this card's own isolated execution workspace.");
     }
+    const [otherIssue] = await tx.select({ id: issues.id }).from(issues).where(and(
+      eq(issues.executionWorkspaceId, workspace.id), ne(issues.id, issue.id),
+      notInArray(issues.status, ["done", "cancelled"]),
+    )).limit(1);
+    if (otherIssue) throw conflict("Another open card uses this execution workspace.");
     const status = input.disposition === "close_record_only" ? "done" : "cancelled";
     const policy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
     const stateCleanup = parseIssueExecutionState(issue.executionState)?.status === "pending" ? { executionState: null } : {};
