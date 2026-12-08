@@ -291,6 +291,11 @@ periodic agent heartbeats to be enabled.
 
 A cancelled run record does not prove that execution stopped.
 The host also checks process ownership, controller leases, and environment cleanup.
+A cancelled legacy run with no recorded process can lack a stop acknowledgement.
+It then passes without one only if it has no finalization coordinator and used
+the `process` adapter or a local conversation adapter. The other checks still apply.
+Runs on other adapters, such as `http` or gateway adapters, still require stop proof.
+The rule is in `server/src/services/agent-execution-stop.ts`.
 Required plugin cleanup cannot start while these checks are incomplete.
 
 The worker starts after a committed command.
