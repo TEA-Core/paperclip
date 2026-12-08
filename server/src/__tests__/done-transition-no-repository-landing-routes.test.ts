@@ -673,6 +673,22 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       expect(await snapshot(fixture)).toEqual(before);
     });
 
+    it.each([
+      ["existing", false], ["nonexistent", false], ["nonexistent", true],
+    ] as const)("refuses an agent before validation or lookup (%s issue, valid body %s)", async (target, validBody) => {
+      const fixture = await dispositionFixture();
+      const before = JSON.stringify(await snapshot(fixture));
+      const issueId = target === "existing" ? fixture.issueId : randomUUID();
+      const response = await request(app).post(`/api/issues/${issueId}/record-only-disposition`)
+        .set("x-test-actor", JSON.stringify({ ...fixture.actor, runId: undefined }))
+        .send(validBody ? fixture.body : {});
+      expect(response.status, JSON.stringify(response.body)).toBe(403);
+      expect(response.body).toEqual({
+        error: "Board access required", code: "board_access_required", remediation: expect.any(String),
+      });
+      expect(JSON.stringify(await snapshot(fixture))).toBe(before);
+    });
+
     it.each(["read_only", "viewer", "inactive", "foreign company"])("refuses a %s board actor", async kind => {
       const fixture = await dispositionFixture();
       const actor = { ...fixture.board };
@@ -709,6 +725,25 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       expect(response.status, JSON.stringify(response.body)).toBe(409);
       expect(response.body.error).toBe("Record-only disposition requires this issue's own execution workspace.");
       expect(await snapshot(fixture)).toEqual(before);
+    });
+
+    it.each([
+      ["borrowed workspace", "done", "Record-only disposition can close only this card's own isolated execution workspace."],
+      ["workspace shared with another open card", "todo", "Another open card uses this execution workspace."],
+    ] as const)("refuses %s without mutations", async (kind, otherStatus, message) => {
+      const fixture = await dispositionFixture();
+      const [otherIssue] = await db.insert(issues).values({
+        companyId: fixture.companyId, projectId: fixture.projectId, title: "Other workspace card",
+        status: otherStatus, executionWorkspaceId: fixture.executionWorkspaceId,
+      }).returning();
+      if (kind === "borrowed workspace") await db.update(executionWorkspaces)
+        .set({ sourceIssueId: otherIssue!.id }).where(eq(executionWorkspaces.id, fixture.executionWorkspaceId));
+      const before = JSON.stringify([await snapshot(fixture), otherIssue]);
+      const response = await dispose(fixture);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.error).toBe(message);
+      const [otherAfter] = await db.select().from(issues).where(eq(issues.id, otherIssue!.id));
+      expect(JSON.stringify([await snapshot(fixture), otherAfter])).toBe(before);
     });
 
     it.each([undefined, "", " \n\t ", "x".repeat(4001)])("requires a bounded nonblank reason (%j)", async reasonValue => {
