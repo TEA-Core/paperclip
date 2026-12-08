@@ -37,6 +37,8 @@ import {
   buildRuntimeToolsEnv,
   joinPromptSections,
   buildInvocationEnvForLogs,
+  applyPaperclipGhWrapperGate,
+  applyPaperclipGitHubCredentialHelperGate,
   ensureAbsoluteDirectory,
   ensurePaperclipSkillSymlink,
   ensurePathInEnv,
@@ -331,6 +333,22 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (authToken) {
     env.PAPERCLIP_API_KEY = authToken;
   }
+  // Broker gates (upstream waiver): this lane must install both broker gates into the
+  // child env before the runtime config is prepared so the values flow downstream.
+  applyPaperclipGitHubCredentialHelperGate(env, {
+    flagEnv: process.env,
+    moduleDir: path.resolve(__moduleDir, ".."),
+    cwd,
+  });
+  applyPaperclipGhWrapperGate(env, {
+    flagEnv: process.env,
+    moduleDir: path.resolve(__moduleDir, ".."),
+    basePath: process.env.PATH ?? "",
+    cwd,
+    onWarn: (message) => {
+      void onLog("stderr", `paperclip-gh-wrapper: ${message}\n`);
+    },
+  });
   const preparedRuntimeConfig = await prepareOpenCodeRuntimeConfig({
     env, config,
     sandboxToolOomPreference: executionTarget?.kind === "remote" && executionTarget.transport === "sandbox",

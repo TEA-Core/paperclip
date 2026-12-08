@@ -105,8 +105,10 @@ import {
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import {
+  createPullRequestMergeDetailsResolver,
   extractGitHubPullRequestReferences,
   type GitHubPullRequestReference,
+  setBoundedPullRequestCacheEntry,
   type PullRequestMergeDetailsResolver,
 } from "./github-pull-request-merge.js";
 import { createGitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryResult } from "./github-workspace-delivery.js";
@@ -2406,6 +2408,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
   const recoveryActionsSvc = issueRecoveryActionService(db);
   const resolveWorkspaceDelivery = opts.resolveWorkspaceDelivery ?? createGitHubWorkspaceDeliveryResolver(db);
+  const resolvePullRequestDetails = opts.resolvePullRequestDetails ?? createPullRequestMergeDetailsResolver(db);
   const now = opts.now ?? (() => new Date());
   // The reaper waits this long after an issue tree becomes terminal before it
   // archives the workspace. A value of 0 disables the cooldown, so the reaper
@@ -2678,6 +2681,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     ])).filter(reference => pullRequestMatchesWorkspaceRepository(reference, workspace));
   }
 
+  async function cachedDeliveryPullRequestDetails(workspace: ExecutionWorkspaceRow, reference: GitHubPullRequestReference) {
+    const key = `${workspace.companyId}:${reference.owner.toLowerCase()}/${reference.repo.toLowerCase()}#${reference.number}`;
+    const cached = pullRequestStateCache.get(key);
+    if (cached && now().getTime() - cached.checkedAtMs < pullRequestStateCacheTtlMs) return cached.details;
+    const details = await resolvePullRequestDetails(workspace.companyId, reference);
+    setBoundedPullRequestCacheEntry(pullRequestStateCache, key, { details, checkedAtMs: now().getTime() });
+    return details;
+  }
+
   async function workspaceDeliveryCandidate(workspace: ExecutionWorkspaceRow) {
     const binding = readWorkspaceProviderBinding(workspace.metadata);
     if (!binding) return null;
@@ -2734,6 +2746,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     workspace: ExecutionWorkspaceRow,
     git: ExecutionWorkspaceCloseGitReadiness | null,
     precomputedIssueTree?: Awaited<ReturnType<typeof listWorkspaceIssueTree>>,
+    deliveryProof?: Extract<GitHubWorkspaceDeliveryResult, { status: "delivered" }>,
   ) {
     const issueTree = precomputedIssueTree ?? await listWorkspaceIssueTree(workspace);
     const sourceIssue = issueTree.find((issue) => issue.id === workspace.sourceIssueId) ?? null;
@@ -2763,6 +2776,26 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // marker counts as an unmerged record. No live GitHub resolution and no
     // ancestry inference feed the verdict; absent a PR record the state fails
     // safe to unknown downstream.
+    // Upstream live resolution: a delivered proof, or PR details that name a
+    // merged PR whose head matches this workspace, also proves delivery. The
+    // recorded-marker path below remains for rows that carry the marker.
+    let liveMergedPullRequest = false;
+    if (deliveryProof) {
+      liveMergedPullRequest = deliveryProof.evidence.kind === "merged_pr" && deliveryProof.headSha === workspaceHeadSha;
+    } else if (sourceIssueTerminal) {
+      for (const reference of await listDeliveryPullRequestReferences(workspace)) {
+        const details = await cachedDeliveryPullRequestDetails(workspace, reference);
+        if (
+          details.state === "merged"
+          && details.headRef === workspace.branchName
+          && details.headSha === workspaceHeadSha
+          && workspaceHeadSha !== null
+        ) {
+          liveMergedPullRequest = true;
+          break;
+        }
+      }
+    }
     const deliveryPullRequestProducts = await listDeliveryPullRequestProducts(workspace);
     // readNullableString returns null for non-strings and for blank/
     // whitespace-only strings, so only a genuine non-blank string mergedAt
@@ -2770,7 +2803,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     const hasMergedMarker = (product: (typeof deliveryPullRequestProducts)[number]): boolean =>
       product.status === "merged"
       && readNullableString(product.metadata?.mergedAt) !== null;
-    const hasMergedPullRequestProduct = deliveryPullRequestProducts.some((product) => hasMergedMarker(product));
+    const hasMergedPullRequestProduct = liveMergedPullRequest
+      || deliveryPullRequestProducts.some((product) => hasMergedMarker(product));
     const hasUnmergedPullRequestProduct = deliveryPullRequestProducts.some((product) => !hasMergedMarker(product));
     const aheadOfBase = typeof git?.aheadCount === "number" && git.aheadCount > 0;
     // Head SHAs that recorded merged PRs carry. Terminal cleanup accepts one as
@@ -2779,6 +2813,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       .filter((product) => hasMergedMarker(product))
       .map((product) => readNullableString(product.metadata?.headSha))
       .filter((sha): sha is string => sha !== null);
+    if (liveMergedPullRequest && workspaceHeadSha && !mergedPullRequestHeadShas.includes(workspaceHeadSha)) {
+      mergedPullRequestHeadShas.push(workspaceHeadSha);
+    }
 
     return {
       deliveryState: deriveExecutionWorkspaceDeliveryState({
@@ -2786,6 +2823,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         hasUnmergedPullRequestProduct,
         aheadOfBase,
       }),
+      liveMergedPullRequest,
       sourceIssueTerminal,
       subtreeTerminal,
       cooldownAnchor,
@@ -4711,7 +4749,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // `compact: false` skips workspace compaction and compaction-trash deletion
     // for this sweep only. Pending compactions keep their deadlines, so a later
     // sweep runs them.
-    sweepTerminalWorkspaces: async (limit = 50, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => {
+    sweepTerminalWorkspaces: async (limit = 500, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => {
       // Skip this sweep while another sweep runs. A concurrent sweep would share
       // the cursor and the boundary and could corrupt the rotation state. A
       // skipped tick is safe: the next tick runs the sweep with intact state.
@@ -5382,7 +5420,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedUndelivered += 1;
           continue;
         }
-        const assessment = await assessDelivery(workspace, git, issueTree);
+        const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
         if (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal) {
           if (reopenPending) {
             // The source issue left the terminal state, so the reopen transition
@@ -5553,7 +5591,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // fails or commits are missing. Record-only archives change no work
         // tree. A missing worktree has no repo root, so the check skips and the
         // leftover admin entry still prunes through the inherited cleanup.
-        if (!recordOnlyReason && workspace.providerType !== "plugin" && git?.repoRoot && git.workspacePath) {
+        if (!assessment.liveMergedPullRequest && !recordOnlyReason && workspace.providerType !== "plugin" && git?.repoRoot && git.workspacePath) {
           const commitsMissing = await countCommitsMissingFromRemote(git.workspacePath);
           if (commitsMissing === null) {
             keep(workspace, "remote check failed", "skippedUndelivered", "skippedRemoteCheckFailed");
