@@ -4204,7 +4204,11 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const actions = await selectRecoveryActionsForIssue(issueId);
     expect(actions).toEqual([
       expect.objectContaining({
-        ownerType: "board",
+        // The board hold is created as before, but upstream's fresh-continuation
+        // settlement (which resolves it here) rewrites the owner to "system" --
+        // asserted by fresh-continuation-fallback.test.ts. The board-created
+        // cause and return owner below are the fork property under test.
+        ownerType: "system",
         returnOwnerAgentId: agentId,
         cause: "legacy_execution_requires_reconciliation",
       }),
@@ -6448,7 +6452,10 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     ).toEqual([
       expect.objectContaining({
         cause: "legacy_execution_requires_reconciliation",
-        ownerType: "board",
+        // Created for the board, then resolved by upstream's fresh-continuation
+        // settlement, which rewrites the owner to "system" (see the lost-monitor
+        // test above).
+        ownerType: "system",
       }),
     ]);
   });
@@ -8102,8 +8109,11 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const validationComment = await waitForValue(async () => {
       const rows = await selectRecoveryCommentsForIssue(issueId);
       return (
+        // Upstream rewrote the workspace-validation notice copy in this fold
+        // window (asserted by stranded-notice.test.ts); the comment's existence
+        // and cause are the property under test, not the old wording.
         rows.find((comment) =>
-          comment.body.includes("workspace failed validation"),
+          comment.body.includes("workspace could not be used"),
         ) ?? null
       );
     });
@@ -8152,7 +8162,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       expect(action).toMatchObject({ status: "active", kind: "workspace_validation", ownerType: "agent", ownerAgentId: agentId });
       expect(action.nextAction).toContain("workspace");
       const comments = await selectRecoveryCommentsForIssue(issueId);
-      expect(comments.some((comment) => comment.body.includes("workspace failed validation"))).toBe(true);
+      expect(comments.some((comment) => comment.body.includes("workspace could not be used"))).toBe(true);
       expect(mockCaptureRunFailure.mock.calls.filter(([event]) => event.runId === runId)).toEqual([]);
     } finally {
       await heartbeat.waitForRunExecutionDrain(runId);
@@ -8474,7 +8484,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       const rows = await selectRecoveryCommentsForIssue(issueId);
       return (
         rows.find((comment) =>
-          comment.body.includes("secret/env bindings are missing"),
+          // Upstream's configuration-incomplete copy (stranded-notice.test.ts);
+          // the comment's existence is the property under test.
+          comment.body.includes("a secret it needs is not set"),
         ) ?? null
       );
     });

@@ -177,6 +177,7 @@ const activeRecoveryRunColumns = {
   contextSnapshot: sql<Record<string, unknown> | null>`jsonb_build_object(
     'wakeReason', ${heartbeatRuns.contextSnapshot} -> 'wakeReason',
     'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
+    'hostBootId', ${heartbeatRuns.contextSnapshot} -> 'hostBootId',
     'nativeQuestionCancellation', ${heartbeatRuns.contextSnapshot} -> 'nativeQuestionCancellation'
   )`.as("contextSnapshot"),
   runnerProfileJson: sql<Record<string, unknown> | null>`jsonb_build_object(

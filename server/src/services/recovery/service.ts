@@ -4783,15 +4783,17 @@ export function recoveryService(
         : {},
       nextAction:
         recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
-          ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work."
+          ? "Choose and record a valid issue disposition without copying transcript content."
           : recoveryCause === "process_lost"
-            ? RETRY_FROM_SAVED_WORK_NEXT_ACTION
+            ? "Retry the original assignee from durable progress without redoing completed steps."
+            : recoveryCause === "dispatch_unlaunched"
+            ? "Retry the original assignee from durable progress; the previous dispatch never registered a child process or environment lease."
             : recoveryCause === "provider_quota"
-              ? "The AI provider's usage limit was reached. The same agent continues the task once the limit resets."
-              : isEnvironmentProviderWait
-              ? "The sandbox service was unavailable, so no agent work started. Press Retry once it is available again."
+              ? "Wait for provider quota recovery, then retry the original assignee; do not wake a takeover owner."
+              : recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+              ? "Wait for your environment provider become available and try again."
               : recoveryCause === "codex_output_inactivity_monitor"
-                ? "The agent stopped responding, so this attempt was ended. Press Retry to start it again from the saved work."
+                ? "Retry the same agent from durable progress after the output-inactivity termination."
                 : recoveryCause === "workspace_validation_failed"
                   ? readWorkspaceValidationPayload(input.latestRun)?.reason === "git_worktree_branch_incoherence"
                     ? "Repair the source issue git worktree branch incoherence, or choose a new execution workspace, before resuming adapter execution."
@@ -4812,24 +4814,26 @@ export function recoveryService(
                       : "Repair the source issue workspace link, project workspace cwd, or git checkout, then resolve this recovery action or comment on the issue to resume."
                   : recoveryCause === "configuration_incomplete"
                     ? readConfigurationIncompletePayload(input.latestRun)?.reason === "workspace_base_ref_unresolved"
-                      ? "The starting branch for this task's workspace was not found in the repository. Set a starting branch that exists, then press Retry."
+                      ? "Check the starting branch and repository access, then repair the task's branch and retry the original assignee."
                       : readConfigurationIncompletePayload(input.latestRun)?.reason === "ai_connection_unavailable"
                       ? "Reconnect the selected AI account or choose an available connection, then continue the task."
                       : readConfigurationIncompletePayload(input.latestRun)?.reason === RESTRICTED_WORKSPACE_SOURCE_REASON
                       ? "Retry the task."
                       : readConfigurationIncompletePayload(input.latestRun)
                         ?.reason === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON
-                      ? `The plugin that starts this agent's sandbox is not running. To fix it, ${sandboxProviderPluginRemedy(
+                      ? `The sandbox provider plugin named in the run failure is not ready; ${sandboxProviderPluginRemedy(
                           readNonEmptyString(
                             readConfigurationIncompletePayload(input.latestRun)
                               ?.pluginStatus,
                           ) ?? "error",
-                        )}, then press Retry.`
-                      : "A secret this agent needs is not set. Add it in the agent's settings, then press Retry."
+                        )}, then resume adapter execution.`
+                      : "Bind the missing secret(s) named in the run failure to the agent/project/routine env before resuming adapter execution."
                     : recoveryCause === "execution_review_participant_recovery"
-                      ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
-                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
-      wakePolicy: isProviderQuotaWait
+                      ? "Repair the failed review participant path, restore the source issue to in_review with a live reviewer, or record an intentional manual resolution."
+                    : recoveryCause === "opencode_db_growth_limit"
+                      ? "Change the command whose output streamed unbounded — redirect it to a file and report a bounded tail — before resuming the same work."
+                      : "Restore a live execution path, fix the runtime/adapter failure, or record an intentional manual resolution.",
+      wakePolicy: isProviderQuotaWait || isEnvironmentProviderWait
         ? {
           type: "manual_retry",
           reason: recoveryCause,
@@ -5096,21 +5100,25 @@ export function recoveryService(
         )
       : "none";
     const failureSummary = summarizeRunFailureForIssueComment(input.latestRun);
-    const plain = (value: string) => value.replaceAll("_", " ");
+    const retryReason =
+      readNonEmptyString(
+        parseObject(input.latestRun?.contextSnapshot)?.retryReason,
+      ) ?? "none";
 
     return [
-      "Paperclip stopped trying to recover this task automatically.",
+      "Paperclip stopped automatic stranded-work recovery for this recovery issue.",
       "",
-      `- Recovery task: ${issueUiLink({ identifier: input.issue.identifier, id: input.issue.id }, input.prefix)}`,
-      `- Previous status: ${plain(input.previousStatus)}`,
+      `- Recovery issue: ${issueUiLink({ identifier: input.issue.identifier, id: input.issue.id }, input.prefix)}`,
+      `- Previous status: \`${input.previousStatus}\``,
       `- Latest run: ${runLink}`,
-      `- Latest run status: ${plain(input.latestRun?.status ?? "unknown")}`,
+      `- Latest run status: \`${input.latestRun?.status ?? "unknown"}\``,
+      `- Retry reason: \`${retryReason}\``,
       failureSummary
         ? `- Failure: ${failureSummary.trim()}`
         : "- Failure: none recorded",
-      `- ${RECOVERY_TASK_NOT_NESTED}`,
+      "- Guard: recovery issues do not create nested `stranded_issue_recovery` issues.",
       "",
-      "Next action: press Retry to start this task again from the saved work.",
+      "Next action: the current recovery owner should inspect the failed run evidence, restore a live execution path or record the manual resolution, then move this recovery issue out of `blocked`.",
     ].join("\n");
   }
 
@@ -6253,7 +6261,7 @@ export function recoveryService(
           routingPolicy: STRANDED_BOARD_ESCALATION_POLICY,
         },
         nextAction:
-          "The agent stopped without saying what happens next with this task. Mark the task done if it is, or press Retry to let the agent continue from the saved work.",
+          "Inspect the evidence and choose whether to repair, retry the original owner, explicitly reassign, or resolve the source issue.",
         wakePolicy: {
           type: "board_escalation",
           reason: input.terminalReason,
@@ -9050,7 +9058,14 @@ export function recoveryService(
             previousStatus: "todo",
             latestRun,
             agentInvokability: agentInvokability,
-            notice: buildNoRunningExecutionNoticeSeed({ status: "todo" }),
+            notice: {
+              body:
+                "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
+                "but it still has no live execution path. " +
+                "Moving it to `blocked` so it is visible for intervention.",
+              title: "No live execution path",
+              tone: "danger",
+            },
           });
           if (updated) {
             result.escalated += 1;
@@ -9094,7 +9109,14 @@ export function recoveryService(
             previousStatus: "todo",
             latestRun,
             boardEscalation: true,
-            notice: buildNoRunningExecutionNoticeSeed({ status: "todo" }),
+            notice: {
+              body:
+                "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
+                "but the bounded retry budget is spent and it still has no live execution path. " +
+                "Moving it to `blocked` so it is visible for intervention.",
+              title: "No live execution path",
+              tone: "danger",
+            },
           });
           if (updated) {
             result.escalated += 1;
@@ -9326,7 +9348,27 @@ export function recoveryService(
             // The growth-limit case gets the remediation spelled out: without it
             // the next owner reads "non-retryable" and re-runs the same command.
             agentInvokability: agentInvokability,
-            notice: nonRetryableContinuationNotice(),
+            notice: databaseGrowthLimit
+              ? {
+                body:
+                  "Paperclip terminated this issue's run because its OpenCode database grew past the " +
+                  "per-run budget. That is caused by a command whose output streams faster than the " +
+                  "database can absorb it — each output chunk is written as a full snapshot — so " +
+                  "retrying the same work would run the same command and fail the same way. " +
+                  "Moving it to `blocked` so the offending command can be " +
+                  "changed before resuming: redirect long or chatty command output to a file and " +
+                  "report a bounded slice of it (`cmd > /tmp/run.log 2>&1; tail -100 /tmp/run.log`).",
+                title: "OpenCode database growth limit",
+                tone: "danger" as const,
+              }
+              : {
+                body:
+                  "Paperclip detected a non-retryable failure on this issue's continuation run " +
+                  `(\`${classification.errorCode}\`). Skipping automatic retries and moving it to \`blocked\` ` +
+                  "so it is visible for intervention.",
+                title: "Continuation failed",
+                tone: "danger" as const,
+              },
           });
           if (updated) {
             result.escalated += 1;
@@ -9362,12 +9404,21 @@ export function recoveryService(
             return;
           }
           if (consecutive >= classification.maxAttempts) {
+            const attemptCopy =
+              consecutive <= 1 ? "" : ` (${consecutive}× attempts)`;
             const updated = await escalateStrandedAssignedIssue({
               issue,
               previousStatus: "in_progress",
               latestRun,
+              notice: {
+                body:
+                  "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live " +
+                  `execution disappeared, but it still has no live execution path${attemptCopy}. ` +
+                  "Moving it to `blocked` so it is visible for intervention.",
+                title: "No live execution path",
+                tone: "danger",
+              },
               agentInvokability: agentInvokability,
-              notice: buildNoRunningExecutionNoticeSeed({ status: "in_progress", attempts: consecutive }),
             });
             if (updated) {
               result.escalated += 1;
@@ -9426,7 +9477,14 @@ export function recoveryService(
           previousStatus: "in_progress",
           latestRun,
           boardEscalation: true,
-          notice: recoveryOutcome.retryExhausted ? buildNoRunningExecutionNoticeSeed({ status: "in_progress" })
+          notice: recoveryOutcome.retryExhausted ? {
+              body:
+                "Paperclip retried this issue's run after it ended without finishing, but the bounded retry budget " +
+                "is spent and it still has no live execution path. " +
+                "Moving it to `blocked` so it is visible for intervention.",
+              title: "No live execution path",
+              tone: "danger" as const,
+            }
             : recoveryOutcome.continuationRefused ? CONTINUATION_REFUSED_NOTICE
             : nonRetryableContinuationNotice(),
         });
