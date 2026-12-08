@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/skills-catalog",
   "packageVersion": "0.3.1",
-  "generatedAt": "2026-11-17T02:33:45.859Z",
+  "generatedAt": "2026-12-05T02:00:53.660Z",
   "skills": [
     {
       "id": "paperclipai:bundled:docs:doc-maintenance",
@@ -1149,8 +1149,8 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 12463,
-          "sha256": "e33a0986d3235cdbf905d93bc679fe8212321490659947dff0317c6ecb5772d1"
+          "sizeBytes": 12427,
+          "sha256": "858dd398b86de21a44d5152a64618fafc5ffac461def08d21c9edf96899e9084"
         },
         {
           "path": "examples/notion-mcp-research-gate.md",
@@ -1159,7 +1159,7 @@
           "sha256": "944b13ac67c06c65643eb236e856f1479106749861535648d29334f84cf1b50b"
         }
       ],
-      "contentHash": "sha256:904e3608b593add63fb87a5ae0d3877eb2da199120e474380864d55619415269"
+      "contentHash": "sha256:328965ca68a880f0b627118f591b9ddecd31d3a4b9e3804e2dd2e54b49c26cef"
     }
   ]
 }

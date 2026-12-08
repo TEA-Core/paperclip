@@ -693,9 +693,11 @@ describe("createSummarySlotRefreshSweepService", () => {
     expect(sql).toContain("NOT EXISTS");
     expect(sql).toContain("issues");
     expect(sql).toContain("updated_at");
-    // The observed progress timestamp is bound as a parameter (a distinct Date
-    // instance than `observed`, so compare by value, not identity).
-    expect(params.some((p) => p instanceof Date && p.getTime() === observed.getTime())).toBe(true);
+    // The observed progress timestamp is bound as a parameter, serialized as
+    // an ISO timestamptz string: the driver rejects a raw JS Date inside a
+    // sql fragment (SUP-26393), so compare the instant, not the type.
+    expect(params).toContain(observed.toISOString());
+    expect(sql).toContain("timestamptz");
   });
 
   it("does NOT clobber a generation that progressed between classification and the clear (CR finding 1, round-3 regression)", async () => {

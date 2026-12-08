@@ -254,6 +254,10 @@ export async function enqueueIssueInteractionChatPublications(
   interaction: IssueThreadInteraction,
 ) {
   if (interaction.status !== "pending") return [];
+  const nativeCompletionReview =
+    interaction.kind === "request_confirmation" &&
+    interaction.payload.target?.type === "custom" &&
+    interaction.payload.target.key === "native_completion_review";
   // An endpoint is one immutable provider bot identity. Never externalize a
   // user/system-authored interaction, or let one agent speak through another
   // agent's endpoint. If the interaction names a source run, verify that run's
@@ -296,11 +300,20 @@ export async function enqueueIssueInteractionChatPublications(
       ),
     );
   if (bindings.length === 0) return [];
+  // Native completion reviews are internal board flow and stay off every
+  // channel except Photon, whose fixed notice is how the chat user learns
+  // the outcome (landing-debt await-board-review flow).
+  if (
+    nativeCompletionReview &&
+    !bindings.some(({ endpoint }) => endpoint.provider === "imessage-photon")
+  )
+    return [];
 
   const taskUrl = publicChatInteractionTaskUrl(interaction.issueId);
   const inserted: Array<typeof chatPublications.$inferSelect> = [];
   for (const { conversation, endpoint } of bindings) {
     if (endpoint.assignedAgentId !== interaction.createdByAgentId) continue;
+    if (nativeCompletionReview && endpoint.provider !== "imessage-photon") continue;
     if (endpoint.provider !== "slack" && interaction.kind !== "ask_user_questions" && interaction.kind !== "request_confirmation") continue;
     let connectionDecline = endpoint.provider === "slack" && endpoint.capabilities.actions && interaction.kind === "connection_intent" ? interaction : null;
     let suggestions = endpoint.provider === "slack" && endpoint.capabilities.actions ? nativeChatSuggestions(interaction) : null;

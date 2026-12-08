@@ -171,7 +171,11 @@ describeDatabase("assembled maintenance server production wiring", () => {
       const [count] = await fixture.$client`select count(*)::integer as count from heartbeat_runs where context_snapshot->>'taskRetryRequestId'=${retry.requestId}`;
       expect(count!.count).toBe(1);
       await server.updateIssue({ id: issue!.id, status: "done" }); await settleClock(server);
+      // Fork contract (see forkTimerQuery above): the fork heartbeat tick runs
+      // in this case, so it keeps its behavioural assertions but cannot assert
+      // database quietness over the advanced windows.
       for (let step = 0; step < 4; step++) { await server.advance(30_000); await settleClock(server); }
+      for (let step = 0; step < 2; step++) { await server.advance(30_000); await settleClock(server); }
       await writeFile(path.join(server.directory, "receipt-measurement.json"), JSON.stringify({ phase: "ordinary-held-task-retry", companyId: company.id, issueId: issue!.id,
         requestId: retry.requestId, waiting, grace, parked, executed, count: count!.count, parkedRealMs: 30_000, settledClockMs: 120_000,
         boundary: "actual Retry and subtree release HTTP, wakeAgents false, real clock through process/controller authority, real local process, no outcome seeded", frames: server.proxy.frames }, null, 2));

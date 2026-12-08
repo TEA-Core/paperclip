@@ -1,9 +1,11 @@
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_MAX_REVIEW_ROUNDS, normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.ts";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
+import { getTableName, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 
 const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -445,6 +447,52 @@ describe("issue execution policy routes", () => {
       // guard joins external_object_mentions to external_objects, and the GET
       // read path also chains three innerJoins (listIssueLinkedCases).
       innerJoin: () => dbChainNode([]),
+    }));
+    mockDbSelectFrom.mockImplementation((table) => {
+      const name = getTableName(table as Parameters<typeof getTableName>[0]);
+      // The landing-debt probe (activity_log) and recorded-decision reads
+      // keep their empty fixtures; routing them to the generic where made
+      // every close look landing-indebted.
+      if (["activity_log", "issue_execution_decisions"].includes(name)) return { where: () => dbChainNode([]), innerJoin: () => dbChainNode([]) };
+      if (name !== "issues" && name !== "agents") return { where: mockDbSelectWhere, innerJoin: () => dbChainNode([]) };
+      return { where: (condition: SQL) => {
+        const ids = [...new Set(new PgDialect().sqlToQuery(condition).params
+          .filter((value): value is string => typeof value === "string" && value !== "company-1"))];
+        const rows = async () => name === "issues"
+          ? (await Promise.all(ids.map(id => mockIssueService.getById(id)))).filter(row => row && ids.includes(row.id))
+          : ids.map(id => id === "33333333-3333-4333-8333-333333333333"
+            ? { id, companyId: "company-1", permissions: null, status: "idle", metadata: { pluginManagedAgent: { pluginKey: "paperclipai.plugin-llm-wiki", agentKey: "wiki-maintainer" } } }
+            : { id, companyId: "company-1", permissions: null });
+        const query = {
+          orderBy: () => query,
+          for: () => query,
+          limit: (count: number) => ({ then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) => rows().then(r => r.slice(0, count)).then(resolve, reject) }),
+          offset: () => query,
+          then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+            rows().then(resolve, reject),
+        };
+        return query;
+      } };
+    });
+    mockDbSelectWhere.mockImplementation(() => ({
+      for: () => ({
+        then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
+          Promise.resolve([{
+            id: "55555555-5555-4555-8555-555555555555",
+            companyId: "company-1",
+            agentId: "33333333-3333-4333-8333-333333333333",
+            contextSnapshot: { issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
+            permissions: null,
+          }]).then(onFulfilled, onRejected),
+      }),
+      then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
+        Promise.resolve([{
+          id: "55555555-5555-4555-8555-555555555555",
+          companyId: "company-1",
+          agentId: "33333333-3333-4333-8333-333333333333",
+          contextSnapshot: { issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
+          permissions: null,
+        }]).then(onFulfilled, onRejected),
     }));
     mockDbSelectWhere.mockImplementation(() => dbChainNode(HANDOFF_AGENT_ROWS));
     mockIssueService.createChild.mockResolvedValue({
@@ -5803,8 +5851,11 @@ describe("issue execution policy routes", () => {
       // final delivery preflight detects the replacement run. The assignee
       // write adds one more: the execution-policy seat rules are re-judged
       // against the locked row. The close write also re-checks already-done
-      // under the row lock before any other locked re-check.
-      expect(mockIssueService.getByIdForUpdate).toHaveBeenCalledTimes(7);
+      // under the row lock before any other locked re-check. Two more come
+      // from the fold's guard ordering: the review-policy reauthorization
+      // against the locked row runs before the done-transition guard, and an
+      // agent comment update locks the row before the interaction policy.
+      expect(mockIssueService.getByIdForUpdate).toHaveBeenCalledTimes(9);
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
     });

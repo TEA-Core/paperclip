@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const script = new URL("../provision-worktree.sh", import.meta.url).pathname;
+const script = new URL("../setup-paperclip-worktree.sh", import.meta.url).pathname;
 const runtimeScript = new URL("../provision-worktree-runtime.sh", import.meta.url).pathname;
 
 // Keep the PATH minimal so the fallback ladder is deterministic: node must be
@@ -264,7 +264,6 @@ test("uses the base CLI when its import graph boots", () => {
 // still refused (the symlink and non-regular cases that follow). Upstream #14810
 // later changed the absent-default-source case to a config-less "plain checkout";
 // its tests encode that upstream contract and are not carried for the same reason.
-
 test("rejects a dangling base workspace config symlink instead of falling back", () => {
   const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
   fs.mkdirSync(path.join(baseCwd, ".paperclip"), { recursive: true });
@@ -1088,7 +1087,7 @@ test("runtime provisioning seeds a worktree config that has no seed markers", ()
 test("runtime provisioning bootstraps and seeds an empty .paperclip directory", () => {
   const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
   fs.mkdirSync(path.join(baseCwd, "scripts"), { recursive: true });
-  fs.copyFileSync(script, path.join(baseCwd, "scripts", "provision-worktree.sh"));
+  fs.copyFileSync(script, path.join(baseCwd, "scripts", "setup-paperclip-worktree.sh"));
   const worktreeCwd = makeTempDir("paperclip-provision-runtime-empty-state-");
   fs.mkdirSync(path.join(worktreeCwd, ".paperclip"), { recursive: true });
 

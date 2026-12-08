@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import * as tables from "@paperclipai/db";
 import { isRuntimeExposureAppPort } from "@paperclipai/shared";
@@ -30,8 +30,9 @@ const DELETE_METHOD = "DELETE" as never;
   let db: ReturnType<typeof tables.createDb>;
   const now = new Date();
   const ownerId = randomUUID();
+  let holdExpiresAt: Date;
   const hold = () => ({ ownerId, draining: true, startedAt: new Date(now.getTime() - 1000),
-    expiresAt: new Date(Date.now() + 60_000), activeRuns: 0, pendingWakes: 0 });
+    expiresAt: holdExpiresAt, activeRuns: 0, pendingWakes: 0 });
   const read = () => readIdleSleepSafety(db, hold, Date.now, ownerId, async () => "none");
   const blocked = async (reason: string) => {
     const check = completedHistoryChecks.find(check => check.reason === reason);
@@ -50,6 +51,7 @@ const DELETE_METHOD = "DELETE" as never;
   // The fork refuses a master key file that disagrees with PAPERCLIP_SECRETS_MASTER_KEY. Tests here pin
   // the env key to "a" * 64, so the suite's key file holds the same key instead of a generated one.
   let masterKeyDirectory: string | undefined, previousMasterKeyFile: string | undefined;
+  beforeEach(() => { holdExpiresAt = new Date(Date.now() + 60_000); });
   beforeAll(async () => {
     masterKeyDirectory = await mkdtemp(path.join(tmpdir(), "idle-history-master-key-"));
     previousMasterKeyFile = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
@@ -157,8 +159,9 @@ const DELETE_METHOD = "DELETE" as never;
     return { ...f, ...p, ...c, endpoint, conversation, principal, authority };
   }
 
-  it("checks all 32 families on the real migrated schema and keeps an empty instance eligible", async () => {
-    expect(new Set(completedHistoryChecks.map(c => c.reason)).size).toBe(32);
+  it("checks all 34 families on the real migrated schema and keeps an empty instance eligible", async () => {
+    expect(new Set(completedHistoryChecks.map(c => c.reason)).size).toBe(34);
+    expect(completedHistoryChecks.map(c => c.reason)).toEqual(expect.arrayContaining(["mcp_file_tickets", "mcp_authorization_handoffs"]));
     for (const check of completedHistoryChecks) expect(await blocked(check.reason), check.reason).toBe(false);
     expect(await read()).toEqual({ version: 1, backgroundWork: "none" });
   });

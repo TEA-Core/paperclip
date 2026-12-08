@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
-import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody } from "@paperclipai/shared";
+import { and, eq } from "drizzle-orm";
+import { heartbeatRuns, issues, type Db, type agents, type agentTaskSessions } from "@paperclipai/db";
+import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
@@ -37,7 +38,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableCases?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableCases?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -132,6 +133,23 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   } else {
     delete context.paperclipSkillTest;
   }
+  // A run queued BEFORE the card closed is a stale continuation: upstream
+  // cancels it via the build's ownership throw. A run created AFTER the
+  // close is the SUP-14913 promotion of a deferred comment wake, which
+  // skips the continuation and delivers without reopening.
+  let staleQueuedBeforeClose = false;
+  if (issueContext && (issueContext.status === "done" || issueContext.status === "cancelled")
+    && !readNonEmptyString(context.interactionId)) {
+    const [runRow] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
+    const completedAt = issueRef
+      ? await db.select({ completedAt: issues.completedAt }).from(issues)
+        .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
+        .then((rows) => rows[0]?.completedAt ?? null)
+      : null;
+    staleQueuedBeforeClose = Boolean(completedAt && runRow?.createdAt
+      && runRow.createdAt.getTime() <= completedAt.getTime());
+  }
   const executionContinuation =
     issueRef &&
     issueContext &&
@@ -149,9 +167,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     // turns that promotion into a `setup_failed` run and loses the delivery.
     // A closed card has no live task to continue, so skip the continuation
     // instead: upstream's "do not continue work you no longer own" rule is
-    // still honoured, and the fork's delivery guarantee survives.
-    issueContext.status !== "done" &&
-    issueContext.status !== "cancelled"
+    // still honoured, and the fork's delivery guarantee survives. A run
+    // queued before the close is not that promotion: it builds (and the
+    // build throws, cancelling it as a stale continuation).
+    ((issueContext.status !== "done" &&
+    issueContext.status !== "cancelled") || staleQueuedBeforeClose)
       ? await buildExecutionContinuation({
           db,
           companyId: agent.companyId,
@@ -248,17 +268,34 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     issueContext?.chatAssignedAgentId === agent.id
       ? issueContext.chatCommunicationGuidance
       : null;
-  // Use the standing chat owner's saved presentation choice, never worker text.
-  // Recovery retains the admitted choice instead of silently changing its prompt.
+  // Use the standing chat owner's saved preferences, never worker text.
+  // Recovery retains the admitted choices instead of silently changing its prompt.
+  const conversationOwnerPreference = isConversation(issueContext) && issueContext?.conversationUserId
+    && !input.policy.recovering
+    ? await workspacePreferenceService(db).get(issueContext.conversationUserId)
+    : null;
   const coordinatorWorkspace = agent.adapterType === "paperclip_runner" && isConversation(issueContext)
     && issueContext?.conversationUserId
     ? input.policy.recovering
       ? context.paperclipCoordinatorWorkspaceEnabled === true
-      : (await workspacePreferenceService(db).get(issueContext.conversationUserId)).coordinatorWorkspaceEnabled
+      : conversationOwnerPreference?.coordinatorWorkspaceEnabled === true
     : false;
   context.paperclipCoordinatorWorkspaceEnabled = Boolean(coordinatorWorkspace);
+  const savedPersonTimeZone = input.policy.recovering
+    ? readNonEmptyString(context.paperclipConversationTimeZone)
+    : conversationOwnerPreference?.timeZone ?? null;
+  const personTimeZone = isConversation(issueContext) && issueContext?.conversationUserId
+    && savedPersonTimeZone && isValidIanaTimeZone(savedPersonTimeZone)
+    ? savedPersonTimeZone
+    : null;
+  if (personTimeZone) context.paperclipConversationTimeZone = personTimeZone;
+  else delete context.paperclipConversationTimeZone;
   const taskMarkdownInput = {
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
+    personTimeZone,
+    conferenceRoomEnabled: experimentalInstanceSettings.enableConferenceRoomChat === true,
+    statusCardsEnabled: experimentalInstanceSettings.enableStatusCards === true,
+    casesEnabled: experimentalInstanceSettings.enableCases === true,
     conversationConfirmations: issueRef && isConversation(issueContext)
       ? await getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : null,
