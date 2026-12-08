@@ -129,11 +129,6 @@ test("Classic startup does not guess a chat layout while personal preferences ar
 });
 
 test("a stalled web font does not hide an otherwise prepared conversation indefinitely", async ({ page, request }) => {
-  // The loading frame is transient: under merge-group load the app can take
-  // longer than the default 5s expect budget to first paint it, and this
-  // test failed exactly there in two merge-queue runs of two different PRs
-  // (runs 48141567291 and 48145536380, e2e shard 2/3). Give the frame and
-  // the ready thread a budget that matches the load, not a retry.
   test.setTimeout(120_000);
   const fixture = await createTask(request);
   let release!: () => void;
@@ -146,7 +141,7 @@ test("a stalled web font does not hide an otherwise prepared conversation indefi
     await page.route("**/*.woff2", async route => { await fontReady; await route.abort(); });
     await page.goto(fixture.route, { waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("task-chat-loading-frame")).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByTestId("task-chat-thread").locator(':scope > [aria-busy="false"]')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("task-chat-thread").locator(':scope > [aria-busy="false"]')).toBeVisible({ timeout: 5000 });
     await expect(page.getByTestId("task-chat-composer-stack").locator('[contenteditable="true"]')).toBeEditable();
   } finally {
     release();
