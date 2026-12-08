@@ -729,7 +729,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
     });
 
     it.each([
-      "issue.updated", "issue.record_only_disposition", "issue.done_tier_declaration_skipped",
+      "issue.updated", "issue.comment_added", "issue.record_only_disposition", "issue.done_tier_declaration_skipped",
     ])("rolls back status, comment, workspace and every activity when %s fails", async action => {
       const fixture = await dispositionFixture();
       const before = await snapshot(fixture);
@@ -894,6 +894,41 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
       })]));
       await db.update(issueInboxArchives).set({ archivedAt }).where(eq(issueInboxArchives.issueId, fixture.issueId));
       expect((await inbox()).includes(fixture.issueId)).toBe(status === "done");
+    });
+
+    it.each(["close_record_only", "cancel_record_only"])("publishes the ordinary issue.comment_added row for %s", async disposition => {
+      const fixture = await dispositionFixture();
+      const events: unknown[] = [];
+      deletionEventBus.forPlugin(`test.disposition-comment-${fixture.issueId}`)
+        .subscribe("issue.comment.created", { companyId: fixture.companyId }, async event => { events.push(event); });
+      const live: { type: string; payload: Record<string, unknown> }[] = [];
+      const unsubscribe = subscribeCompanyLiveEvents(fixture.companyId, event => {
+        live.push(event as unknown as { type: string; payload: Record<string, unknown> });
+      });
+      try {
+        expect((await dispose(fixture, { ...fixture.body, disposition })).status).toBe(200);
+      } finally {
+        unsubscribe();
+      }
+      const [comment] = await db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId));
+      const details = { commentId: comment!.id, identifier: fixture.identifier, issueTitle: "Record the entry ruling" };
+      const rows = await db.select().from(activityLog).where(and(
+        eq(activityLog.entityId, fixture.issueId), eq(activityLog.action, "issue.comment_added"),
+      ));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ actorType: "user", actorId: "cloud-user-1", details: {
+        ...details, bodySnippet: comment!.body.slice(0, 120), authorizationReason: "allow_board_actor", updated: true,
+      } });
+      expect(live.filter(event => event.payload.action === "issue.comment_added")).toEqual([
+        expect.objectContaining({ type: "activity.logged", payload: expect.objectContaining({
+          entityType: "issue", entityId: fixture.issueId, actorId: "cloud-user-1",
+          details: expect.objectContaining(details),
+        }) }),
+      ]);
+      await vi.waitFor(() => expect(events).toEqual([expect.objectContaining({
+        eventType: "issue.comment.created", entityId: fixture.issueId, actorId: "cloud-user-1",
+        payload: expect.objectContaining(details),
+      })]));
     });
 
     it("clears the monitor, pending stage and recovery action and finishes the routine run", async () => {
