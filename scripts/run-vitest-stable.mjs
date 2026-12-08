@@ -1,8 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -426,7 +424,7 @@ function selectSerializedSuites(routeTests, shardIndex, shardCount) {
 // port-binding suites can take a per-shard loopback lane. `testShard` is
 // upstream #13198's per-test-line split of the chat integration suite. They are
 // independent — the chat lane passes both.
-function isolatedTestEnv() {
+function isolatedTestEnv(shardIndex = null, shardCount = null) {
   invocationIndex += 1;
   const tempRootParent = process.platform === "win32" ? os.tmpdir() : "/tmp";
   // Production workspace/security checks reject symlink aliases. In particular
@@ -489,9 +487,9 @@ async function collectVitestList(filters, { testRoot, env }, name) {
   return JSON.parse(readFileSync(output, "utf8"));
 }
 
-async function runVitest(args, label, testShard = null, exactFiles = false) {
+async function runVitest(args, label, testShard = null, exactFiles = false, shardIndex = null, shardCount = null) {
   console.log(`\n[test:run] ${label}`);
-  const isolated = isolatedTestEnv();
+  const isolated = isolatedTestEnv(shardIndex, shardCount);
   const { env } = isolated;
   if (testShard) {
     const file = path.resolve(repoRoot, chatSuite);
@@ -539,7 +537,7 @@ async function runVitest(args, label, testShard = null, exactFiles = false) {
 async function runGeneralSuites(routeTests, chatShards) {
   for (const shard of chatShards ?? []) {
     await runVitest(["--project", "@paperclipai/server", ...serializedServerVitestArgs, chatSuite],
-      "chat integration test shard", null, null, shard);
+      "chat integration test shard", shard);
   }
   for (const groupName of generalGroupNames) {
     await runGeneralGroup(routeTests, groupName, null, null, chatShards ? [chatSuite] : []);
@@ -558,6 +556,8 @@ async function runProjectGroup(projects, groupName, shardIndex = null, shardCoun
     await runVitest(
       ["--project", project, ...shardArgs],
       `${groupName} project ${project}${shardSuffix}`,
+      null,
+      false,
       shardIndex,
       shardCount,
     );
@@ -606,11 +606,6 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
   if (groupName === generalChatGroupName) {
     // Each invocation gets its own temporary home and embedded PostgreSQL.
     // Wait for both children even on failure so no sibling is abandoned.
-    // Pass the CI shard index/count as well so port-binding suites stay on
-    // the runner's lane while the line-split shard is per worker.
-    const results = await Promise.allSettled(chatShardWorkers(shardIndex, shardCount).map((shard) =>
-      runVitest(["--project", "@paperclipai/server", ...serializedServerVitestArgs, chatSuite],
-        "chat integration test shard", shardIndex, shardCount, shard),
     const args = ["--project", "@paperclipai/server", ...serializedServerVitestArgs, chatSuite];
     const workers = chatShardWorkers(shardIndex, shardCount);
     const collected = await collectVitestList(args, isolatedTestEnv(), "all");
@@ -669,6 +664,8 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
           ...shardFiles,
         ],
         `${groupName} shard ${shardIndex + 1}/${shardCount}`,
+        null,
+        false,
         shardIndex,
         shardCount,
       );
@@ -730,6 +727,8 @@ async function runSerializedSuites(routeTests, shardIndex, shardCount) {
         ...serializedServerVitestArgs,
       ],
       `serialized shard ${shardIndex + 1}/${shardCount}`,
+      null,
+      false,
       shardIndex,
       shardCount,
     );
@@ -861,7 +860,7 @@ try {
           ? ["--pool=forks", "--isolate", ...serializedServerVitestArgs]
           : ["--pool=forks", "--isolate", "--fileParallelism", "--maxWorkers=3"];
       await runVitest(["--project", project, ...serverArgs, ...files],
-        `selected ${project}: ${files.length} files`, null, null, null, true);
+        `selected ${project}: ${files.length} files`, null, true);
     }
   } else if (options.mode === generalModeName || options.mode === allModeName) {
     if (options.group) {
