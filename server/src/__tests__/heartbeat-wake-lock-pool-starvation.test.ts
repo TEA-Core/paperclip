@@ -352,11 +352,15 @@ describe("wake admission never needs a second pool connection (SUP-17978)", () =
       // restore was answered 409 participant_restore_lock_busy before the
       // test released the lock. A PgSleep pause is not a lock wait, so it
       // cannot trip that timeout however long the wake takes to arrive.
+      await setupDb.execute(sql`CREATE TABLE IF NOT EXISTS restore_release_flag (issue_id uuid PRIMARY KEY)`);
       await setupDb.execute(sql.raw(`
         CREATE OR REPLACE FUNCTION pause_restore_activity_insert() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
           IF NEW.action = 'issue.participant_restored' AND NEW.entity_id = '${issueId}' THEN
-            PERFORM pg_sleep(1);
+            FOR poll IN 1..3000 LOOP
+              EXIT WHEN EXISTS (SELECT 1 FROM restore_release_flag WHERE issue_id = '${issueId}');
+              PERFORM pg_sleep(0.01);
+            END LOOP;
           END IF;
           RETURN NEW;
         END $$
@@ -418,9 +422,11 @@ describe("wake admission never needs a second pool connection (SUP-17978)", () =
             .where(eq(heartbeatRuns.companyId, seed.companyId))).length > 0;
         }
       } finally {
+        await setupDb.execute(sql`INSERT INTO restore_release_flag (issue_id) VALUES (${issueId})`);
         await restoring.catch(() => null);
         await setupDb.execute(sql`DROP TRIGGER IF EXISTS pause_restore_activity_insert ON activity_log`);
         await setupDb.execute(sql`DROP FUNCTION IF EXISTS pause_restore_activity_insert()`);
+        await setupDb.execute(sql`DROP TABLE IF EXISTS restore_release_flag`);
       }
       const response = await restoring;
       expect(response.status, JSON.stringify(response.body)).toBe(200);

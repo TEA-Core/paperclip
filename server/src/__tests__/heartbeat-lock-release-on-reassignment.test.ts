@@ -503,16 +503,10 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     ));
     expect(deferred).toMatchObject({ status: "deferred_issue_execution", runId: null });
     await heartbeat.cancelRun(holderRunId, "The legacy issuer stopped", { suppressImmediateRecovery: true });
-    // Promotion settles asynchronously after the cancellation commits; under
-    // shard load a single immediate read can still see the deferred row.
-    // Poll for the same promoted state instead of weakening the expectation.
-    let promoted: typeof deferred;
-    await vi.waitFor(async () => {
-      [promoted] = await db.select().from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.id, deferred!.id));
-      expect(promoted).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
-    });
-    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBe(promoted!.runId);
+    const [promoted] = await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, deferred!.id));
+    expect(promoted).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBe(promoted.runId);
   });
 
   // A resolved issuer without matching issue context still gets the normal
