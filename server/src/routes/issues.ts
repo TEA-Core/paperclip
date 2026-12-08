@@ -6577,10 +6577,21 @@ export function issueRoutes(
     actor: ReturnType<typeof getActorInfo>,
   ) {
     if (!closeOnAccept || closeOnAccept.issue.status !== "done") return;
-    const issue = closeOnAccept.issue;
+    await runTerminalCloseEffects(closeOnAccept.issue, actor, {
+      label: "close-on-accept",
+      emittedBy: "issue_close_on_accept",
+      defaultSource: "issue.close_on_accept",
+    });
+  }
+
+  async function runTerminalCloseEffects(
+    issue: CloseOnAcceptResult["issue"],
+    actor: ReturnType<typeof getActorInfo>,
+    origin: { label: string; emittedBy: string; defaultSource: string },
+  ) {
     await destroyReusableSandboxLeasesForTerminalIssue(issue);
     try {
-      const dependents = await svc.listWakeableBlockedDependents(issue.id);
+      const dependents = issue.status === "done" ? await svc.listWakeableBlockedDependents(issue.id) : [];
       for (const dependent of dependents) {
         const wakeup = await prepareIssueBlockersResolvedWakeup({
           companyId: issue.companyId,
@@ -6591,21 +6602,21 @@ export function issueRoutes(
           source: "issue.blockers_resolved",
           mutation: "blocker_done",
           actor,
-          dedupeContext: "close-on-accept wake",
+          dedupeContext: `${origin.label} wake`,
         });
         if (!wakeup) continue;
         const wakeRun = await heartbeat.wakeup(dependent.assigneeAgentId, wakeup);
         await logIssueBlockersResolvedWakeEmitted({
           companyId: issue.companyId,
-          emittedBy: "issue_close_on_accept",
+          emittedBy: origin.emittedBy,
           agentId: dependent.assigneeAgentId,
           actor,
           wakeup,
           wakeupRunId: wakeRun?.id ?? null,
           fallbackDependentIssueId: dependent.id,
-          defaultSource: "issue.close_on_accept",
+          defaultSource: origin.defaultSource,
         }).catch((err) =>
-          logger.warn({ err, issueId: dependent.id }, "failed to audit dependency wake after close-on-accept"),
+          logger.warn({ err, issueId: dependent.id }, `failed to audit dependency wake after ${origin.label}`),
         );
       }
       if (issue.parentId) {
@@ -6640,8 +6651,59 @@ export function issueRoutes(
         }
       }
     } catch (err) {
-      logger.warn({ err, issueId: issue.id }, "failed to wake dependents after close-on-accept");
+      logger.warn({ err, issueId: issue.id }, `failed to wake dependents after ${origin.label}`);
     }
+  }
+
+  async function recordStopRelay(
+    stopRelay: NonNullable<Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>>,
+    issue: { id: string; companyId: string; identifier: string | null; status: string },
+    actor: ReturnType<typeof getActorInfo>,
+  ) {
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: "system",
+      actorId: "issue_stop_relay",
+      agentId: null,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: stopRelay.parent.id,
+      details: {
+        commentId: stopRelay.comment.id,
+        source: "child_stop_relay",
+        childIssueId: issue.id,
+        childIdentifier: issue.identifier,
+        childStatus: issue.status,
+      },
+    });
+    if (!stopRelay.parent.assigneeAgentId || isClosedIssueStatus(stopRelay.parent.status)) return null;
+    return {
+      agentId: stopRelay.parent.assigneeAgentId,
+      wakeup: {
+        source: "automation" as const,
+        triggerDetail: "system" as const,
+        reason: "issue_commented",
+        payload: {
+          issueId: stopRelay.parent.id,
+          commentId: stopRelay.comment.id,
+          mutation: "comment",
+        },
+        requestedByActorType: "system" as const,
+        requestedByActorId: "issue_stop_relay",
+        contextSnapshot: {
+          issueId: stopRelay.parent.id,
+          taskId: stopRelay.parent.id,
+          commentId: stopRelay.comment.id,
+          wakeCommentId: stopRelay.comment.id,
+          source: "issue.stop_relay",
+          wakeReason: "issue_commented",
+          childIssueId: issue.id,
+          childStatus: issue.status,
+        },
+      },
+    };
   }
 
   // Every route that can resolve a blocker routes its dependent wake through these
@@ -20084,10 +20146,25 @@ export function issueRoutes(
       const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
       if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
       const actor = getActorInfo(req);
-      const updated = await recordOnlyDisposition(db, issue, req.body, {
+      const relayStop = req.body.disposition === "cancel_record_only" && issue.parentId !== null
+        && await directParentReportDisabledForIssue(issue);
+      const { issue: updated, stopRelay } = await recordOnlyDisposition(db, issue, req.body, {
         userId: actor.actorId, boardApiKeyId: actor.boardApiKeyId,
         privileged: req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true,
+      }, relayStop);
+      await runTerminalCloseEffects(updated, actor, {
+        label: "record-only disposition",
+        emittedBy: "issue_record_only_disposition",
+        defaultSource: "issue.record_only_disposition",
       });
+      if (stopRelay) {
+        const relayWake = await recordStopRelay(stopRelay, updated, actor);
+        if (relayWake) {
+          await heartbeat.wakeup(relayWake.agentId, relayWake.wakeup)
+            .catch((err) => logger.warn({ err, issueId: updated.id }, "failed to wake parent after record-only disposition"));
+        }
+      }
+      await queueTaskWatchdogEvaluation(updated, actor.runId);
       res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, updated));
     });
 
@@ -28069,48 +28146,8 @@ export function issueRoutes(
 
       const stopRelay = stopRelayResult.value;
       if (stopRelay) {
-        await logActivity(db, {
-          companyId: issue.companyId,
-          actorType: "system",
-          actorId: "issue_stop_relay",
-          agentId: null,
-          runId: actor.runId,
-          agentApiKeyId: actor.agentApiKeyId,
-          action: "issue.comment_added",
-          entityType: "issue",
-          entityId: stopRelay.parent.id,
-          details: {
-            commentId: stopRelay.comment.id,
-            source: "child_stop_relay",
-            childIssueId: issue.id,
-            childIdentifier: issue.identifier,
-            childStatus: issue.status,
-          },
-        });
-        if (stopRelay.parent.assigneeAgentId && !isClosedIssueStatus(stopRelay.parent.status)) {
-          addWakeup(stopRelay.parent.assigneeAgentId, {
-            source: "automation",
-            triggerDetail: "system",
-            reason: "issue_commented",
-            payload: {
-              issueId: stopRelay.parent.id,
-              commentId: stopRelay.comment.id,
-              mutation: "comment",
-            },
-            requestedByActorType: "system",
-            requestedByActorId: "issue_stop_relay",
-            contextSnapshot: {
-              issueId: stopRelay.parent.id,
-              taskId: stopRelay.parent.id,
-              commentId: stopRelay.comment.id,
-              wakeCommentId: stopRelay.comment.id,
-              source: "issue.stop_relay",
-              wakeReason: "issue_commented",
-              childIssueId: issue.id,
-              childStatus: issue.status,
-            },
-          });
-        }
+        const relayWake = await recordStopRelay(stopRelay, issue, actor);
+        if (relayWake) addWakeup(relayWake.agentId, relayWake.wakeup);
       }
 
       const becameTerminal =
