@@ -2776,6 +2776,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // marker counts as an unmerged record. No live GitHub resolution and no
     // ancestry inference feed the verdict; absent a PR record the state fails
     // safe to unknown downstream.
+    const deliveryPullRequestProducts = await listDeliveryPullRequestProducts(workspace);
     // Upstream live resolution: a delivered proof, or PR details that name a
     // merged PR whose head matches this workspace, also proves delivery. The
     // recorded-marker path below remains for rows that carry the marker.
@@ -2783,7 +2784,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     if (deliveryProof) {
       liveMergedPullRequest = deliveryProof.evidence.kind === "merged_pr" && deliveryProof.headSha === workspaceHeadSha;
     } else if (sourceIssueTerminal) {
-      for (const reference of await listDeliveryPullRequestReferences(workspace)) {
+      const references = deliveryPullRequestProducts.flatMap(product => extractGitHubPullRequestReferences([
+        product.url, product.externalId, product.title, product.summary,
+        product.metadata ? JSON.stringify(product.metadata) : null,
+      ])).filter(reference => pullRequestMatchesWorkspaceRepository(reference, workspace));
+      for (const reference of references) {
         const details = await cachedDeliveryPullRequestDetails(workspace, reference);
         if (
           details.state === "merged"
@@ -2796,7 +2801,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         }
       }
     }
-    const deliveryPullRequestProducts = await listDeliveryPullRequestProducts(workspace);
     // readNullableString returns null for non-strings and for blank/
     // whitespace-only strings, so only a genuine non-blank string mergedAt
     // satisfies the marker (a `false`/`0`/object or "   " must not).
