@@ -66922,10 +66922,14 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
       const [dispatchCapacity] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running" }).returning();
       await db.update(issueComments).set({ body: "Changed after Retry acceptance", updatedAt: new Date() }).where(eq(issueComments.id, comment.id));
-      await heartbeat.resumeExecutionWaitComments();
+      // Scope both resumes to this retry: this file shares one database
+      // across its tests, and an unscoped scan also reconciles other
+      // deferred wakes first, which under shard load can dispatch this
+      // retry through a different path before the guarded resume runs.
+      await heartbeat.resumeExecutionWaitComments({ companyId, requestId: retry.id });
       expect((await readAgentWakeupRequestsById(retry.id))[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
       await db.update(issueComments).set({ body: comment.body, updatedAt: sql`${issueComments.createdAt}` }).where(eq(issueComments.id, comment.id));
-      await heartbeat.resumeExecutionWaitComments();
+      await heartbeat.resumeExecutionWaitComments({ companyId, requestId: retry.id });
       const [successor] = (await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.contextSnapshot?.taskRetryRequestId === retry.id);
       expect(successor).toMatchObject({ status: "queued", responsibleUserId: "owner-user",
         contextSnapshot: { taskRetryRequestId: retry.id, previousRunId: current!.id } });

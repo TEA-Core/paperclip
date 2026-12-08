@@ -77,10 +77,17 @@ for (const mobile of [false, true]) test(`Mine retains Inbox behavior inside Tas
       await expect(unreadRow).toHaveCount(0);
     } else {
       await unreadRow.hover();
+      // Wait for the mark-read request itself, as with the archive below:
+      // under shard load the row attribute can take longer than the default
+      // attribute timeout to reflect the committed read state.
+      const readSaved = page.waitForResponse(response => response.url().endsWith(`/api/issues/${unread.id}/read`) && response.request().method() === "POST");
       await page.keyboard.press("r");
-      await expect(unreadRow).not.toHaveAttribute("data-unread", "true");
+      expect((await readSaved).ok()).toBe(true);
+      await expect(unreadRow).not.toHaveAttribute("data-unread", "true", { timeout: 30_000 });
+      const unreadSaved = page.waitForResponse(response => response.url().endsWith(`/api/issues/${unread.id}/read`) && response.request().method() === "DELETE");
       await page.keyboard.press("U");
-      await expect(unreadRow).toHaveAttribute("data-unread", "true");
+      expect((await unreadSaved).ok()).toBe(true);
+      await expect(unreadRow).toHaveAttribute("data-unread", "true", { timeout: 30_000 });
       const archiveSaved = page.waitForResponse(response => response.url().endsWith(`/api/issues/${unread.id}/inbox-archive`) && response.request().method() === "POST");
       const archiveRefreshed = page.waitForResponse(response => response.url().includes(`/api/companies/${company.id}/inbox/mine`) && response.request().method() === "GET");
       await page.keyboard.press("a");

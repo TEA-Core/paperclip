@@ -344,17 +344,28 @@ describe("wake admission never needs a second pool connection (SUP-17978)", () =
           changesRequestedCount: 1, returnAssignee: { type: "agent", agentId: seed.agentId, userId: null },
         },
       });
-      let signalLocked!: (pid: number) => void;
-      let releaseAudit!: () => void;
-      const locked = new Promise<number>((resolve) => { signalLocked = resolve; });
-      const release = new Promise<void>((resolve) => { releaseAudit = resolve; });
-      const auditHolder = setupDb.transaction(async (tx) => {
-        const [connection] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid()::int as pid`);
-        await tx.execute(sql`lock table activity_log in access exclusive mode`);
-        signalLocked(connection!.pid);
-        await release;
-      });
-      const auditPid = await locked;
+      // Pause the restore inside its activity insert with a server-side
+      // sleep (the same witness technique as pause_admission_lock_witness
+      // above). The previous version held an activity_log table lock from
+      // the test process: the restore transaction's 250ms lock_timeout then
+      // raced the test's own polling and wake setup, so under shard load the
+      // restore was answered 409 participant_restore_lock_busy before the
+      // test released the lock. A PgSleep pause is not a lock wait, so it
+      // cannot trip that timeout however long the wake takes to arrive.
+      await setupDb.execute(sql.raw(`
+        CREATE OR REPLACE FUNCTION pause_restore_activity_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.action = 'issue.participant_restored' AND NEW.entity_id = '${issueId}' THEN
+            PERFORM pg_sleep(1);
+          END IF;
+          RETURN NEW;
+        END $$
+      `));
+      await setupDb.execute(sql`DROP TRIGGER IF EXISTS pause_restore_activity_insert ON activity_log`);
+      await setupDb.execute(sql`
+        CREATE TRIGGER pause_restore_activity_insert BEFORE INSERT ON activity_log
+        FOR EACH ROW EXECUTE FUNCTION pause_restore_activity_insert()
+      `);
       const restoring = Promise.resolve(request(app).post(`/api/issues/${issueId}/restore-participant`).send({
         expectedAssigneeAgentId: seed.agentId, expectedStatus: "blocked",
         expectedStatusVersion: 0, expectedPendingParticipantAgentId: participantId,
@@ -364,12 +375,11 @@ describe("wake admission never needs a second pool connection (SUP-17978)", () =
       let queuedBeforeRelease = false;
       let waking: ReturnType<typeof wake> | null = null;
       try {
-        for (let poll = 0; poll < 80; poll += 1) {
+        for (let poll = 0; poll < 200; poll += 1) {
           const [row] = await setupDb.execute<{ pid: number | null }>(sql`
             select pid from pg_stat_activity
             where datname = current_database() and pid <> pg_backend_pid()
-              and ${auditPid} = any(pg_blocking_pids(pid))
-              and query like '%activity_log%'
+              and wait_event = 'PgSleep' and query ilike '%activity_log%'
             limit 1
           `);
           if (row?.pid) { restorePid = row.pid; break; }
@@ -382,7 +392,7 @@ describe("wake admission never needs a second pool connection (SUP-17978)", () =
             source: "assignment", triggerDetail: "system", reason: "issue_assigned",
             contextSnapshot: { paperclipIssue: { id: issueId } },
           });
-          for (let poll = 0; poll < 40; poll += 1) {
+          for (let poll = 0; poll < 200; poll += 1) {
             const [row] = await setupDb.execute<{ waitingOnIssue: boolean; waitingOnAgent: boolean }>(sql`
               select
                 exists (
@@ -408,8 +418,9 @@ describe("wake admission never needs a second pool connection (SUP-17978)", () =
             .where(eq(heartbeatRuns.companyId, seed.companyId))).length > 0;
         }
       } finally {
-        releaseAudit();
-        await auditHolder;
+        await restoring.catch(() => null);
+        await setupDb.execute(sql`DROP TRIGGER IF EXISTS pause_restore_activity_insert ON activity_log`);
+        await setupDb.execute(sql`DROP FUNCTION IF EXISTS pause_restore_activity_insert()`);
       }
       const response = await restoring;
       expect(response.status, JSON.stringify(response.body)).toBe(200);
