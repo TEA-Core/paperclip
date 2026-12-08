@@ -1996,6 +1996,8 @@ export {
   createIssueSchema,
   issueSummariesQuerySchema,
   setIssueTitleSchema,
+  recordOnlyDispositionSchema,
+  type RecordOnlyDisposition,
   type SetIssueTitle,
   createIssueInputSchema,
   createChildIssueSchema,

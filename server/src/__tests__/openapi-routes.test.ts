@@ -338,6 +338,21 @@ function loadSpecRoutes() {
 }
 
 describe("openapi routes", () => {
+  it("advertises record-only disposition as a strict board-only audited operation", () => {
+    const operation = buildOpenApiSpec().paths["/api/issues/{id}/record-only-disposition"].post;
+    expect(operation.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
+    expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
+    expect(operation.requestBody.content["application/json"].schema).toMatchObject({
+      additionalProperties: false,
+      required: ["disposition", "reason", "expectedStatusVersion"],
+      properties: {
+        disposition: { enum: ["close_record_only", "cancel_record_only"] },
+        reason: { minLength: 1, maxLength: 4000 },
+        expectedStatusVersion: { type: "integer", minimum: 0 },
+      },
+    });
+    for (const status of ["200", "400", "403", "404", "409", "422"]) expect(operation.responses).toHaveProperty(status);
+  });
   it("documents generic webhook provenance headers and accepted responses without a provider-specific endpoint", () => {
     const spec = buildOpenApiSpec();
     const operation = spec.paths["/api/routine-triggers/public/{publicId}/fire"].post;
