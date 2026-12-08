@@ -192,7 +192,7 @@ async function ensureGeminiSkillsInjected(
   }
 }
 
-async function buildGeminiSkillsDir(
+export async function buildGeminiSkillsDir(
   config: Record<string, unknown>,
 ): Promise<string> {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-skills-"));

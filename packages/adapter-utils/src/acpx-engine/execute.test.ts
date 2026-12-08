@@ -255,8 +255,6 @@ async function runExecutor(
     ...(options.prepareLocalManagedHome
       ? { prepareLocalManagedHome: options.prepareLocalManagedHome }
       : {}),
-    createRuntime: (options) => {
-      runtimeOptions.push(options as unknown as Record<string, unknown>);
     createRuntime: (runtimeInput) => {
       runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
       return buildRuntime(
