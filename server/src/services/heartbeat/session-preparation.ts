@@ -13,10 +13,12 @@ import {
   truncateDisplayId, type createHeartbeatRunState, type getAdapterSessionCodec,
 } from "./run-state.js";
 import {
-  buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams,
+  buildEffectiveRunSessionConfigMetadata, buildSessionWorkspaceConfigCategoryValue,
+  projectExecutionWorkspaceForSessionCategory, readConfigFingerprintFromSessionParams,
   readConfiguredModelFromAdapterConfig, resolveTaskSessionConfigFreshness,
   stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
+import { readRuntimeStateSessionParams } from "./fork-helpers.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 
@@ -35,10 +37,13 @@ export interface HeartbeatSessionPreparationInput {
   task: {
     context: Record<string, unknown>;
     issueRef: Pick<typeof issues.$inferSelect, "id"> | null;
-    issueContext: Pick<typeof issues.$inferSelect, "updatedAt"> | null;
+    /** Post-attach issue state: the projection must match the next run's view of it. */
+    issueContext: Pick<typeof issues.$inferSelect,
+      "projectId" | "projectWorkspaceId" | "executionWorkspacePreference" | "executionWorkspaceSettings"> | null;
     taskProjectContext: Pick<typeof projects.$inferSelect, "env"> | null;
-    workspaceProjectContext: Pick<typeof projects.$inferSelect, "updatedAt"> | null;
+    workspaceProjectContext: Pick<typeof projects.$inferSelect, "id" | "executionWorkspacePolicy"> | null;
     wakeCommentId: string | null;
+    taskKey: string | null;
     acceptedPlanContinuationWake: boolean;
     acceptedPlanWakeRoutingDecision: unknown;
   };
@@ -48,6 +53,7 @@ export interface HeartbeatSessionPreparationInput {
     explicitResumeSessionParams: Record<string, unknown> | null;
     explicitResumeSessionDisplayId: string | null;
     sessionCodec: SessionCodec;
+    runtime: { stateJson: unknown; sessionId: string | null };
   };
   config: {
     runtimeConfig: Record<string, unknown>;
@@ -62,8 +68,8 @@ export interface HeartbeatSessionPreparationInput {
     routineEnvContext: { env: unknown };
   };
   workspace: Pick<WorkspaceInput["policy"], "requestedExecutionWorkspaceMode" | "effectiveExecutionWorkspaceMode" | "projectExecutionWorkspacePolicy" | "issueExecutionWorkspaceSettings" | "executionPolicy"> & {
-    requestedReusableExecutionWorkspaceConfig: NonNullable<WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"]>["config"] | null;
-    reusableExistingExecutionWorkspace: WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"];
+    /** The workspace this run's attach persisted (post-attach state, SUP-13733). */
+    persistedExecutionWorkspace: PreparedWorkspace["persistedExecutionWorkspace"];
   };
   environment: Pick<WorkspaceInput["environment"], "environmentResolution" | "selectedEnvironmentId" | "selectedEnvironmentForConfig">;
   getLatestAgentConfigRevision: RunState["getLatestAgentConfigRevision"];
@@ -73,13 +79,45 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-/** Selects a resumable session before workspace preparation; acquires no runtime resources. */
+/**
+ * The saved session a run would resume, before any freshness gate (fork SUP-13733 keeps the
+ * runtime-state fallback for task-less runs). Workspace anchoring uses the ungated value;
+ * session preparation re-applies it with the post-attach freshness decision.
+ */
+export function resolveHeartbeatPreviousSessionParams(input: {
+  adapterType: string;
+  explicitResumeSessionParams: Record<string, unknown> | null;
+  explicitResumeSessionDisplayId: string | null;
+  taskSessionParams: Record<string, unknown> | null;
+  taskKey: string | null;
+  runtime: { stateJson: unknown; sessionId: string | null };
+  allowRuntimeStateFallback: boolean;
+}): Record<string, unknown> | null {
+  return (
+    input.explicitResumeSessionParams ??
+    (isCanonicalSessionIdForAdapter(input.adapterType, input.explicitResumeSessionDisplayId)
+      ? { sessionId: input.explicitResumeSessionDisplayId }
+      : null) ??
+    normalizeResumeParamsForAdapter(
+      input.adapterType,
+      stripPaperclipSessionMetadataFromSessionParams(input.taskSessionParams),
+    ) ??
+    (input.taskKey || !input.allowRuntimeStateFallback
+      ? null
+      : normalizeResumeParamsForAdapter(
+          input.adapterType,
+          readRuntimeStateSessionParams(input.runtime.stateJson, input.runtime.sessionId),
+        ))
+  );
+}
+
+/** Selects a resumable session after workspace attach; acquires no runtime resources. */
 export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPreparationInput) {
   const { run, agent, getLatestAgentConfigRevision } = input;
-  const { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision } = input.task;
-  const { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec } = input.session;
+  const { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskKey } = input.task;
+  const { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec, runtime } = input.session;
   const { runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides, managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext } = input.config;
-  const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, requestedReusableExecutionWorkspaceConfig, reusableExistingExecutionWorkspace } = input.workspace;
+  const { requestedExecutionWorkspaceMode, effectiveExecutionWorkspaceMode, projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, executionPolicy, persistedExecutionWorkspace } = input.workspace;
   const { environmentResolution, selectedEnvironmentId, selectedEnvironmentForConfig } = input.environment;
   const latestAgentConfigRevision = await getLatestAgentConfigRevision(
     agent.companyId,
@@ -93,35 +131,19 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       managedAiHome: managedAiRuntime?.home,
       agentRuntimeConfig: agent.runtimeConfig,
       issueOverrides: issueAssigneeOverrides,
-      workspaceConfig: {
+      // SUP-13585 / SUP-13733 (fork): a config-relevant projection of POST-attach
+      // issue / project / workspace state, so a run's own workspace binding does
+      // not rotate its successor's session (see buildSessionWorkspaceConfigCategoryValue).
+      workspaceConfig: buildSessionWorkspaceConfigCategoryValue({
         requestedMode: requestedExecutionWorkspaceMode,
         effectiveMode: effectiveExecutionWorkspaceMode,
-        issueConfigRevisionAt:
-          issueContext?.updatedAt instanceof Date
-            ? issueContext.updatedAt.toISOString()
-            : (issueContext?.updatedAt ?? null),
-        projectConfigRevisionAt:
-          workspaceProjectContext?.updatedAt instanceof Date
-            ? workspaceProjectContext.updatedAt.toISOString()
-            : (workspaceProjectContext?.updatedAt ?? null),
+        issueContext,
+        projectContext: workspaceProjectContext,
         projectPolicy: projectExecutionWorkspacePolicy,
         issueSettings: issueExecutionWorkspaceSettings,
-        reusableExecutionWorkspaceConfig:
-          requestedReusableExecutionWorkspaceConfig,
-        existingExecutionWorkspace: reusableExistingExecutionWorkspace
-          ? {
-              id: reusableExistingExecutionWorkspace.id,
-              mode: reusableExistingExecutionWorkspace.mode,
-              strategyType: reusableExistingExecutionWorkspace.strategyType,
-              projectWorkspaceId:
-                reusableExistingExecutionWorkspace.projectWorkspaceId,
-              repoUrl: reusableExistingExecutionWorkspace.repoUrl,
-              baseRef: reusableExistingExecutionWorkspace.baseRef,
-              branchName: reusableExistingExecutionWorkspace.branchName,
-              config: reusableExistingExecutionWorkspace.config,
-            }
-          : null,
-      },
+        existingExecutionWorkspace:
+          projectExecutionWorkspaceForSessionCategory(persistedExecutionWorkspace),
+      }),
       environment: {
         selectionSource: environmentResolution.source,
         selectedEnvironmentId,
@@ -191,7 +213,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const wakeSessionResetReason = describeSessionResetReason(context);
   const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
     hasTaskSession: taskSession != null,
-    configuredModel,
     taskSessionParams:
       taskSession?.sessionParamsJson ?? taskSessionDecodedParams,
     configMetadata: sessionConfigMetadata,
@@ -217,22 +238,15 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
   }) : undefined;
-  const previousSessionParams =
-    explicitResumeSessionParams ??
-    (isCanonicalSessionIdForAdapter(
-      agent.adapterType,
-      explicitResumeSessionDisplayId,
-    )
-      ? { sessionId: explicitResumeSessionDisplayId }
-      : null) ??
-    normalizeResumeParamsForAdapter(
-      agent.adapterType,
-      stripPaperclipSessionMetadataFromSessionParams(
-        sessionCodec.deserialize(
-          taskSessionForRun?.sessionParamsJson ?? null,
-        ),
-      ),
-    );
+  const previousSessionParams = resolveHeartbeatPreviousSessionParams({
+    adapterType: agent.adapterType,
+    explicitResumeSessionParams,
+    explicitResumeSessionDisplayId,
+    taskSessionParams: sessionCodec.deserialize(taskSessionForRun?.sessionParamsJson ?? null),
+    taskKey,
+    runtime,
+    allowRuntimeStateFallback: !resetTaskSession,
+  });
   // Legacy plugins can consume the existing context field on a known-fresh
   // dispatch. Built-ins also load lazily if their resume attempt fails.
   if (agent.adapterType !== "paperclip_runner" && !previousSessionParams && getFreshSessionHandoff) {

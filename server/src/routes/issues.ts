@@ -4784,7 +4784,6 @@ function finalDeliveryRefusalDisposition(
       "final verdict after a server fix for this refusal deploys.",
   };
 }
-
 async function recordAgentChildTaskRead(db: Db, req: Request, issue: { id: string; companyId: string; parentId: string | null; status: string; updatedAt: Date; lastStatusDecisionId?: string | null; statusVersion?: number | null }) {
   if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || issue.status !== "done") return;
   await recordCompletedHandoffRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId, task: issue })
@@ -4808,9 +4807,10 @@ export function issueRoutes(
     >;
     searchService?: CompanySearchService;
     searchRateLimiter?: CompanySearchRateLimiter;
-    pluginWorkerManager?: PluginWorkerManager;
     bulkIssueRateLimiter?: CompanySearchRateLimiter;
+    /** Test seam: deadlines for the board merge-release routes (defaults to DEFAULT_RELEASE_DEADLINES). */
     mergeReleaseDeadlines?: Partial<ReleaseDeadlines>;
+    pluginWorkerManager?: PluginWorkerManager;
     taskWatchdogEnqueueWakeup?: TaskWatchdogServiceDeps["enqueueWakeup"] | null;
     recoveryActionEnqueueWakeup?: (
       agentId: string,
@@ -4851,18 +4851,6 @@ export function issueRoutes(
   } = {},
 ) {
   const router = Router();
-  type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
-  type IssueQueueTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
-  type IssueQueueWake = typeof agentWakeupRequests.$inferSelect;
-  type IssueQueueRun = typeof heartbeatRuns.$inferSelect;
-  type IssueQueueState = {
-    wake: Pick<IssueQueueWake, "id" | "companyId" | "payload" | "status" | "runId" | "agentId" | "reason"
-      | "requestedByActorType" | "requestedByActorId">;
-    state: "deferred" | "queued";
-    queueRun: Pick<IssueQueueRun, "runtimeMode"> | null;
-    /** The receipt already read for an interaction wake, reused by the queue builder. */
-    response?: QueuedInteractionResponse | null;
-  };
   const runRedactions = createRunSecretRedactionRegistry(db);
   const access = accessService(db);
   const secretProposals = createSecretProposalsService(db);
@@ -10075,16 +10063,6 @@ export function issueRoutes(
     });
     return false;
   }
-
-  /** The addressee's display name, so a denial relayed in chat can name who resolves the card. */
-  async function addresseeDisplayName(userId: string) {
-    try {
-      const [row] = await db.select({ name: authUsers.name }).from(authUsers).where(eq(authUsers.id, userId)).limit(1);
-      return typeof row?.name === "string" && row.name.trim() ? row.name.trim() : null;
-    } catch {
-      return null;
-    }
-  }
   async function resolveQueuedOutgoingAssigneeRun(issue: {
     id: string;
     companyId: string;
@@ -10101,6 +10079,15 @@ export function issueRoutes(
     return assignmentRun ? await heartbeat.getRun(assignmentRun.id) : null;
   }
 
+  /** The addressee's display name, so a denial relayed in chat can name who resolves the card. */
+  async function addresseeDisplayName(userId: string) {
+    try {
+      const [row] = await db.select({ name: authUsers.name }).from(authUsers).where(eq(authUsers.id, userId)).limit(1);
+      return typeof row?.name === "string" && row.name.trim() ? row.name.trim() : null;
+    } catch {
+      return null;
+    }
+  }
 
   function denyIssueThreadInteractionResolution(
     res: Response,
@@ -10174,6 +10161,235 @@ export function issueRoutes(
 
   const QUEUED_INTERRUPT_HANDOFF_WAIT = { reason: "interrupt_handoff", message: "Sending your messages." } as const;
 
+  type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
+  type IssueQueueTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+  type IssueQueueWake = typeof agentWakeupRequests.$inferSelect;
+  type IssueQueueRun = typeof heartbeatRuns.$inferSelect;
+  type IssueQueueState = {
+    wake: Pick<IssueQueueWake, "id" | "companyId" | "payload" | "status" | "runId" | "agentId" | "reason"
+      | "requestedByActorType" | "requestedByActorId">;
+    state: "deferred" | "queued";
+    queueRun: Pick<IssueQueueRun, "runtimeMode"> | null;
+    /** The receipt already read for an interaction wake, reused by the queue builder. */
+    response?: QueuedInteractionResponse | null;
+  };
+
+  async function findQueuedCommentWake(
+    executor: IssueQueueDb,
+    issue: { id: string; companyId: string; assigneeAgentId: string | null },
+  ): Promise<IssueQueueState | null> {
+    if (!issue.assigneeAgentId) return null;
+    const rows = await executor
+      .select({
+        id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
+        status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
+        ...firstTurnWakeColumns,
+        payload: sql<Record<string, unknown>>`jsonb_build_object(
+          ${firstTurnWakePayloadFields(agentWakeupRequests.payload)},
+          'issueId', ${agentWakeupRequests.payload}->'issueId',
+          'mutation', ${agentWakeupRequests.payload}->'mutation',
+          'interactionStatus', ${agentWakeupRequests.payload}->'interactionStatus',
+          'externalChatContinuation', ${agentWakeupRequests.payload}->'externalChatContinuation',
+          'executionWait', jsonb_build_object(
+            'reason', ${agentWakeupRequests.payload}->'executionWait'->'reason',
+            'message', ${agentWakeupRequests.payload}->'executionWait'->'message'),
+          '_paperclipWakeContext', jsonb_build_object(
+            ${firstTurnWakeContextFields(agentWakeupRequests.payload)},
+            'wakeCommentIds', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds',
+            'forceFreshSession', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'forceFreshSession')
+        )`,
+      })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, issue.companyId),
+          eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
+          sql`${agentWakeupRequests.payload}->'issueId' = to_jsonb(${issue.id}::text)`,
+          inArray(agentWakeupRequests.status, [
+            "deferred_issue_execution",
+            "queued",
+          ]),
+        ),
+      )
+      .orderBy(asc(agentWakeupRequests.requestedAt));
+
+    // A saved card response (an approval, an answer, a declined connection)
+    // is a read-only receipt. It must never hide the user's own later
+    // messages, which are separately queued and remain editable and sendable.
+    let receipt: IssueQueueState | null = null;
+    let agentOnly: IssueQueueState | null = null;
+    const hasPersonMessage = async (wake: { payload: unknown }) => {
+      const ids = queuedCommentIdsFromWakePayload(wake.payload);
+      if (ids.length === 0) return false;
+      const [row] = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+        inArray(issueComments.id, ids), eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt),
+      )).limit(1);
+      return Boolean(row);
+    };
+    const pendingMessages = async (state: IssueQueueState) => {
+      if (await hasPersonMessage(state.wake)) return state;
+      agentOnly = state;
+      return null;
+    };
+    for (const wake of rows) {
+      if (
+        readObject(wake.payload).issueId !== issue.id ||
+        (queuedCommentIdsFromWakePayload(wake.payload).length === 0 && !queuedInteractionId(wake.payload))
+      )
+        continue;
+      const isReceipt = Boolean(queuedInteractionId(wake.payload));
+      if (isReceipt && receipt) continue;
+      if (!isReceipt && agentOnly) continue;
+      const readReceipt = () => readQueuedInteractionResponse(executor as Db, wake.companyId, issue.id, wake.payload);
+      if (wake.status === "deferred_issue_execution") {
+        if (isReceipt) {
+          const response = await readReceipt();
+          if (response && !response.toolActionOutcome) receipt = { wake, state: "deferred", queueRun: null, response };
+          continue;
+        }
+        const messages = await pendingMessages({ wake, state: "deferred", queueRun: null });
+        if (messages) return messages;
+        continue;
+      }
+      if (!wake.runId) continue;
+      const queueRun = await executor
+        .select({ runtimeMode: heartbeatRuns.runtimeMode })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.id, wake.runId),
+            eq(heartbeatRuns.companyId, issue.companyId),
+            eq(heartbeatRuns.agentId, issue.assigneeAgentId),
+            eq(heartbeatRuns.wakeupRequestId, wake.id),
+            eq(heartbeatRuns.status, "queued"),
+          ),
+        )
+        .limit(1)
+        .then((runRows) => runRows[0] ?? null);
+      if (queueRun && isReceipt) {
+        const response = await readReceipt();
+        if (response && !response.toolActionOutcome) receipt = { wake, state: "queued", queueRun, response };
+      }
+      else if (queueRun) {
+        const messages = await pendingMessages({ wake, state: "queued", queueRun });
+        if (messages) return messages;
+      }
+    }
+    return receipt ?? agentOnly;
+  }
+
+
+  async function queueCommentsForWake(
+    executor: IssueQueueDb,
+    issueId: string,
+    wake: Pick<IssueQueueWake, "companyId" | "payload"> | null,
+    response: QueuedInteractionResponse | null,
+  ) {
+    if (wake && queuedInteractionId(wake.payload)) return response ? [response.comment] : [];
+    const ids = queuedCommentIdsFromWakePayload(wake?.payload);
+    if (ids.length === 0) return [];
+    const rows = await executor
+      .select()
+      .from(issueComments)
+      .where(
+        and(eq(issueComments.issueId, issueId), inArray(issueComments.id, ids)),
+      );
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    return ids.flatMap((id) => {
+      const row = byId.get(id);
+      return row && !row.deletedAt ? [{ ...row, authorType: row.authorType ?? (row.authorAgentId ? "agent" as const : "user" as const) }] : [];
+    });
+  }
+
+  async function buildQueuedCommentQueue(input: {
+    executor: IssueQueueDb;
+    issue: { id: string; companyId: string; assigneeAgentId: string | null; conversationAgentId?: string | null };
+    activeRun: Awaited<ReturnType<typeof resolveActiveIssueRun>>;
+    actor: ReturnType<typeof getActorInfo>;
+    queueState?: IssueQueueState | null;
+    steeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
+  }): Promise<IssueQueuedCommentQueue> {
+    const queueState =
+      input.queueState === undefined
+        ? await findQueuedCommentWake(input.executor, input.issue)
+        : input.queueState;
+    const wake = queueState?.wake ?? null;
+    // Read an interaction receipt once per snapshot.
+    const response = wake && queuedInteractionId(wake.payload)
+      ? queueState?.response !== undefined
+        ? queueState.response
+        : await readQueuedInteractionResponse(input.executor as Db, input.issue.companyId, input.issue.id, wake.payload)
+      : null;
+    // Messages the active run took into its first turn are no longer queued.
+    const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(input.activeRun) : new Set<string>();
+    const comments = (await queueCommentsForWake(
+      input.executor,
+      input.issue.id,
+      wake,
+      response,
+    )).filter((comment) => !claimedByFirstTurn.has(comment.id));
+    const assignedAgent = input.issue.assigneeAgentId
+      ? await input.executor
+          .select({ adapterType: agents.adapterType })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.id, input.issue.assigneeAgentId),
+              eq(agents.companyId, input.issue.companyId),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : null;
+    const steering = decideQueuedCommentQueueSteering({
+      state: queueState?.state ?? null,
+      queueRunRuntimeMode: queueState?.state === "queued" ? queueState.queueRun?.runtimeMode ?? null : null,
+      activeRun: input.activeRun,
+      assignedAgentAdapterType: assignedAgent?.adapterType ?? null,
+      queuedCommentCount: comments.length,
+    });
+    const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
+      input.issue.conversationAgentId ? "unsupported" : steering.kind !== "probe"
+        ? steering.kind
+        : input.steeringDisposition
+          ?? (await getNativeSessionSteeringState(steering.steeringRunId)
+            .then((state) => state.disposition)
+            .catch(() => "temporarily_unavailable" as const));
+    const wait = queueState?.state === "deferred" ? readObject(readObject(wake?.payload).executionWait) : {};
+    // The user's Interrupt click is delivering these messages. Its stopped run
+    // settling is not something to read about under the composer; the task
+    // notice owns any wait that needs the user.
+    const interruptHandoff = queueState?.state === "deferred" && readObject(wake?.payload).queuedCommentInterrupt != null;
+    const queue = buildQueuedCommentQueueSnapshot({
+      issueId: input.issue.id,
+      executionWait: interruptHandoff ? QUEUED_INTERRUPT_HANDOFF_WAIT
+        : typeof wait.reason === "string" && typeof wait.message === "string"
+          ? { reason: wait.reason, message: wait.message } : null,
+      queueId: wake?.id ?? null,
+      state: queueState?.state ?? null,
+      activeRunId: input.activeRun?.id ?? null,
+      protocol: steering.protocol,
+      steeringDisposition,
+      comments,
+      actorType: input.actor.actorType,
+      actorId: input.actor.actorId,
+    });
+    if (wake && queuedInteractionId(wake.payload)) {
+      if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
+      queue.entries = response ? [{ comment: response.comment, source: response.source, position: 0, canEdit: false, canDiscard: false }] : [];
+    } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
+      // A starting run (a booting sandbox, say) cannot be steered yet, but its
+      // first turn takes these messages. The view shows them as sent.
+      const firstTurnCommentIds = await firstTurnQueuedCommentIds(input.executor, {
+        companyId: input.issue.companyId, issueId: input.issue.id, runId: input.activeRun.id, wake,
+      });
+      if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
+    }
+    return queue;
+  }
+
+
 
   async function assertIssueThreadInteractionContainmentAllowed(
     req: Request,
@@ -10240,27 +10456,6 @@ export function issueRoutes(
     return true;
   }
 
-  async function queueCommentsForWake(
-    executor: IssueQueueDb,
-    issueId: string,
-    wake: Pick<IssueQueueWake, "companyId" | "payload"> | null,
-    response: QueuedInteractionResponse | null,
-  ) {
-    if (wake && queuedInteractionId(wake.payload)) return response ? [response.comment] : [];
-    const ids = queuedCommentIdsFromWakePayload(wake?.payload);
-    if (ids.length === 0) return [];
-    const rows = await executor
-      .select()
-      .from(issueComments)
-      .where(
-        and(eq(issueComments.issueId, issueId), inArray(issueComments.id, ids)),
-      );
-    const byId = new Map(rows.map((row) => [row.id, row]));
-    return ids.flatMap((id) => {
-      const row = byId.get(id);
-      return row && !row.deletedAt ? [{ ...row, authorType: row.authorType ?? (row.authorAgentId ? "agent" as const : "user" as const) }] : [];
-    });
-  }
 
   async function assertIssueThreadInteractionResolutionAllowed(
     req: Request,
@@ -10831,7 +11026,6 @@ export function issueRoutes(
       watchdogParent.status !== "blocked"
     )
       return;
-
     const relations = await svc.getRelationSummaries(watchdogParent.id);
     const nextBlockedByIssueIds = mergeIssueBlockerIds(
       relations.blockedBy?.map((relation) => relation.id) ?? [],
@@ -10843,10 +11037,12 @@ export function issueRoutes(
       actorAgentId: input.actor.agentId,
       actorUserId:
         input.actor.actorType === "user" ? input.actor.actorId : null,
+      boardApiKeyId: input.actor.actorType === "user" ? input.actor.boardApiKeyId ?? null : null,
     });
     await logActivity(db, {
       companyId: watchdogParent.companyId,
       actorType: input.actor.actorType,
+      boardApiKeyId: input.actor.boardApiKeyId,
       actorId: input.actor.actorId,
       agentId: input.actor.agentId,
       runId: input.actor.runId,
@@ -10861,6 +11057,7 @@ export function issueRoutes(
       },
     });
   }
+
   async function resolveIssueProjectAndGoal(issue: {
     companyId: string;
     projectId: string | null;
@@ -11025,53 +11222,6 @@ export function issueRoutes(
 
     return { scope, discovery, sourceIssue, watchdogIssue };
   }
-  router.get("/companies/:companyId/issues/summaries", async (req, res) => {
-    const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    if (isTaskBridgeKeyActor(req)) {
-      res.status(403).json({ error: "Task bridge keys cannot use company-wide issue list APIs" });
-      return;
-    }
-    const parsed = issueSummariesQuerySchema.safeParse(req.query);
-    if (!parsed.success) {
-      res.status(400).json({ error: `ids must contain one to ${ISSUE_SUMMARIES_MAX_IDS} comma-separated UUIDs; navigation=true is the only optional parameter` });
-      return;
-    }
-    if (parsed.data.navigation && req.actor.type !== "board") {
-      res.status(403).json({ error: "Navigation summaries require board authentication" });
-      return;
-    }
-    const readCondition = await issueReadSqlCondition(db, req.actor);
-    const rows = await listIssueSummaries(db, companyId, parsed.data.ids, readCondition);
-    const visible = await filterIssuesForActor(req, rows);
-    const navigation = parsed.data.navigation ? await listIssueNavigationState(
-      db, companyId, visible.map(row => row.id), readCondition,
-      getActorInfo(req).actorId,
-    ) : null;
-    // Blocked rows carry glyph-only blocker state so every task view resolves
-    // the same glyph (covered → "in queue") as the task pane. At most ISSUE_SUMMARIES_MAX_IDS IDs.
-    const blockerAttention = await listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => new Set(
-      (await filterIssuesForActor(req, await listIssueSummaries(db, companyId, ids, await issueReadSqlCondition(db, req.actor))))
-        .map((row) => row.id),
-    ));
-    const summaries: IssueSummary[] = visible.map((row) => {
-      const attention = blockerAttention.get(row.id);
-      return {
-        id: row.id,
-        companyId: row.companyId,
-        title: row.title,
-        identifier: row.identifier,
-        status: row.status as IssueSummary["status"],
-        displayStatus: row.displayStatus,
-        updatedAt: row.updatedAt,
-        externalConversationState: row.externalConversationState,
-        ...(navigation ? { parentId: row.parentId, ...navigation.get(row.id) } : {}),
-        ...(attention ? { blockerAttention: attention } : {}),
-      };
-    });
-    res.setHeader("Cache-Control", "private, no-store");
-    res.json(summaries);
-  });
 
   function isStatusOnlyRecoveryContext(contextSnapshot: unknown) {
     if (
@@ -11161,6 +11311,7 @@ export function issueRoutes(
       density: "compact",
     };
   }
+
   async function assertDeliverableMutationAllowedByRunContext(
     req: Request,
     res: Response,
@@ -11273,6 +11424,7 @@ export function issueRoutes(
       }
       return actorRunId;
     }
+
     if (!requestedRunId) return null;
     const run = await loadWorkProductRunAttribution(requestedRunId);
     if (
@@ -11553,6 +11705,7 @@ export function issueRoutes(
     }
     if (!issue.assigneeAgentId && !activeRecoveryAction.ownerAgentId) return true;
     if (activeRecoveryAction.ownerAgentId === actorAgentId) return true;
+
     // The issue's declared unblock owner is the one agent the card's own
     // nextAction asks to "unblock it to resume work". When the liveness sweeper
     // routes the recovery action to an escalation-ladder owner, that declared
@@ -11593,7 +11746,6 @@ export function issueRoutes(
       ],
     });
   }
-
 
   function activeExecutionParticipantAgentId(issue: {
     executionState?: unknown;
@@ -11974,174 +12126,6 @@ export function issueRoutes(
     });
   }
 
-  async function findQueuedCommentWake(
-    executor: IssueQueueDb,
-    issue: { id: string; companyId: string; assigneeAgentId: string | null },
-  ): Promise<IssueQueueState | null> {
-    if (!issue.assigneeAgentId) return null;
-    const rows = await executor
-      .select({
-        id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
-        status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
-        ...firstTurnWakeColumns,
-        payload: sql<Record<string, unknown>>`jsonb_build_object(
-          ${firstTurnWakePayloadFields(agentWakeupRequests.payload)},
-          'issueId', ${agentWakeupRequests.payload}->'issueId',
-          'mutation', ${agentWakeupRequests.payload}->'mutation',
-          'interactionStatus', ${agentWakeupRequests.payload}->'interactionStatus',
-          'externalChatContinuation', ${agentWakeupRequests.payload}->'externalChatContinuation',
-          'executionWait', jsonb_build_object(
-            'reason', ${agentWakeupRequests.payload}->'executionWait'->'reason',
-            'message', ${agentWakeupRequests.payload}->'executionWait'->'message'),
-          '_paperclipWakeContext', jsonb_build_object(
-            ${firstTurnWakeContextFields(agentWakeupRequests.payload)},
-            'wakeCommentIds', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds',
-            'forceFreshSession', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'forceFreshSession')
-        )`,
-      })
-      .from(agentWakeupRequests)
-      .where(
-        and(
-          eq(agentWakeupRequests.companyId, issue.companyId),
-          eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
-          sql`${agentWakeupRequests.payload}->'issueId' = to_jsonb(${issue.id}::text)`,
-          inArray(agentWakeupRequests.status, [
-            "deferred_issue_execution",
-            "queued",
-          ]),
-        ),
-      )
-      .orderBy(asc(agentWakeupRequests.requestedAt));
-
-    // A saved card response (an approval, an answer, a declined connection)
-    // is a read-only receipt. It must never hide the user's own later
-    // messages, which are separately queued and remain editable and sendable.
-    let receipt: IssueQueueState | null = null;
-    for (const wake of rows) {
-      if (
-        readObject(wake.payload).issueId !== issue.id ||
-        (queuedCommentIdsFromWakePayload(wake.payload).length === 0 && !queuedInteractionId(wake.payload))
-      )
-        continue;
-      const isReceipt = Boolean(queuedInteractionId(wake.payload));
-      if (isReceipt && receipt) continue;
-      // A receipt a run already received is not pending; a later one may be.
-      const readReceipt = () => readQueuedInteractionResponse(executor as Db, wake.companyId, issue.id, wake.payload);
-      if (wake.status === "deferred_issue_execution") {
-        if (isReceipt) {
-          const response = await readReceipt();
-          // A tool action's outcome is delivered, never listed (approve = run).
-          if (response && !response.toolActionOutcome) receipt = { wake, state: "deferred", queueRun: null, response };
-          continue;
-        }
-        return { wake, state: "deferred", queueRun: null };
-      }
-      if (!wake.runId) continue;
-      const queueRun = await executor
-        .select({ runtimeMode: heartbeatRuns.runtimeMode })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.id, wake.runId),
-            eq(heartbeatRuns.companyId, issue.companyId),
-            eq(heartbeatRuns.agentId, issue.assigneeAgentId),
-            eq(heartbeatRuns.wakeupRequestId, wake.id),
-            eq(heartbeatRuns.status, "queued"),
-          ),
-        )
-        .limit(1)
-        .then((runRows) => runRows[0] ?? null);
-      if (queueRun && isReceipt) {
-        const response = await readReceipt();
-        if (response && !response.toolActionOutcome) receipt = { wake, state: "queued", queueRun, response };
-      }
-      else if (queueRun) return { wake, state: "queued", queueRun };
-    }
-    return receipt;
-  }
-
-  async function buildQueuedCommentQueue(input: {
-    executor: IssueQueueDb;
-    issue: { id: string; companyId: string; assigneeAgentId: string | null; conversationAgentId?: string | null };
-    activeRun: Awaited<ReturnType<typeof resolveActiveIssueRun>>;
-    actor: ReturnType<typeof getActorInfo>;
-    queueState?: IssueQueueState | null;
-    steeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
-  }): Promise<IssueQueuedCommentQueue> {
-    const queueState =
-      input.queueState === undefined
-        ? await findQueuedCommentWake(input.executor, input.issue)
-        : input.queueState;
-    const wake = queueState?.wake ?? null;
-    // Read an interaction receipt once per snapshot.
-    const response = wake && queuedInteractionId(wake.payload)
-      ? queueState?.response !== undefined
-        ? queueState.response
-        : await readQueuedInteractionResponse(input.executor as Db, input.issue.companyId, input.issue.id, wake.payload)
-      : null;
-    // Messages the active run took into its first turn are no longer queued.
-    const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(input.activeRun) : new Set<string>();
-    const comments = (await queueCommentsForWake(
-      input.executor,
-      input.issue.id,
-      wake,
-      response,
-    )).filter((comment) => !claimedByFirstTurn.has(comment.id));
-    const assignedAgent = input.issue.assigneeAgentId
-      ? await input.executor
-          .select({ adapterType: agents.adapterType })
-          .from(agents)
-          .where(
-            and(
-              eq(agents.id, input.issue.assigneeAgentId),
-              eq(agents.companyId, input.issue.companyId),
-            ),
-          )
-          .limit(1)
-          .then((rows) => rows[0] ?? null)
-      : null;
-    const steering = decideQueuedCommentQueueSteering({
-      state: queueState?.state ?? null,
-      queueRunRuntimeMode: queueState?.state === "queued" ? queueState.queueRun?.runtimeMode ?? null : null,
-      activeRun: input.activeRun,
-      assignedAgentAdapterType: assignedAgent?.adapterType ?? null,
-      queuedCommentCount: comments.length,
-    });
-    const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
-      input.issue.conversationAgentId ? "unsupported" : steering.kind !== "probe"
-        ? steering.kind
-        : input.steeringDisposition
-          ?? (await getNativeSessionSteeringState(steering.steeringRunId)
-            .then((state) => state.disposition)
-            .catch(() => "temporarily_unavailable" as const));
-    const wait = queueState?.state === "deferred" ? readObject(readObject(wake?.payload).executionWait) : {};
-    const queue = buildQueuedCommentQueueSnapshot({
-      issueId: input.issue.id,
-      executionWait: typeof wait.reason === "string" && typeof wait.message === "string"
-        ? { reason: wait.reason, message: wait.message } : null,
-      queueId: wake?.id ?? null,
-      state: queueState?.state ?? null,
-      activeRunId: input.activeRun?.id ?? null,
-      protocol: steering.protocol,
-      steeringDisposition,
-      comments,
-      actorType: input.actor.actorType,
-      actorId: input.actor.actorId,
-    });
-    if (wake && queuedInteractionId(wake.payload)) {
-      if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
-      queue.entries = response ? [{ comment: response.comment, source: response.source, position: 0, canEdit: false, canDiscard: false }] : [];
-    } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
-      // A starting run (a booting sandbox, say) cannot be steered yet, but its
-      // first turn takes these messages. The view shows them as sent.
-      const firstTurnCommentIds = await firstTurnQueuedCommentIds(input.executor, {
-        companyId: input.issue.companyId, issueId: input.issue.id, runId: input.activeRun.id, wake,
-      });
-      if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
-    }
-    return queue;
-  }
-
   function assertQueueMutationTarget(input: {
     queue: IssueQueuedCommentQueue;
     queueId: string;
@@ -12390,7 +12374,7 @@ export function issueRoutes(
     }
   }
 
-async function normalizeIssueAssigneeAgentReference(
+  async function normalizeIssueAssigneeAgentReference(
     companyId: string,
     rawAssigneeAgentId: string | null | undefined,
     options: { actorType?: string } = {},
@@ -12446,151 +12430,6 @@ async function normalizeIssueAssigneeAgentReference(
     return Number.isFinite(timestamp) ? timestamp : null;
   }
 
-  router.get("/issues/:id", async (req, res) => {
-    const timing = createIssueReadTiming();
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      timing.time("lookup", () => getIssueById(req, id)),
-      "Issue not found",
-      issueNotFoundBody(req),
-    );
-    if (!issue) return;
-    if (!(await timing.time("authorization", () => assertIssueReadAllowed(req, res, issue, { allowBreakGlass: true, finalForAgents: true })))) return;
-    // Saved cards are structural conversation data. Include their local
-    // projection before first paint, independently of slow recovery, workspace
-    // and related-task enrichment. This never refreshes external providers.
-    if (req.query.view === "core") {
-      const core = await readIssueCore(issue, timing.time);
-      await recordAgentChildTaskRead(db, req, issue);
-      res.setHeader("Server-Timing", timing.header());
-      res.json(core);
-      return;
-    }
-    const inboxArchiveFieldsPromise =
-      req.actor.type === "board" && req.actor.userId
-        ? timing.time("inbox", () => svc.getActiveInboxArchiveFields(issue, req.actor.userId!))
-        : Promise.resolve({});
-    const [
-      { project, goal },
-      ancestors,
-      mentionedProjectIds,
-      documentPayload,
-      relations,
-      blockerAttention,
-      reviewAttention,
-      referenceSummary,
-      successfulRunHandoffStates,
-      scheduledRetry,
-      activeRecoveryAction,
-      inboxArchiveFields,
-      externalChannelBinding,
-      currentExecutionWorkspace,
-      workProducts,
-      createdFrom,
-    ] = await Promise.all([
-      timing.time("project_goal", () => resolveIssueProjectAndGoal(issue, { workspaceProvider: false })),
-      timing.time("ancestors", () => svc.getAncestors(issue.id, { parentId: issue.parentId })),
-      timing.time("mentions", () => svc.findMentionedProjectIds(issue.id, { includeCommentBodies: false, issue })),
-      timing.time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
-      timing.time("relations", () => svc.getRelationSummaries(issue.id, { companyId: issue.companyId })),
-      timing.time("blockers", () => svc
-        .listBlockerAttention(issue.companyId, [issue])
-        .then((map) => map.get(issue.id) ?? null)),
-      timing.time("review", () => svc
-        .listReviewAttention(issue.companyId, [issue])
-        .then((map) => map.get(issue.id) ?? null)),
-      timing.time("references", () => issueReferencesSvc.listIssueReferenceSummary(issue.id, undefined, { companyId: issue.companyId })),
-      timing.time("handoff", () => listSuccessfulRunHandoffStates(db, issue.companyId, [issue.id])),
-      timing.time("retry", () => svc.getCurrentScheduledRetry(issue.id, { companyId: issue.companyId })),
-      timing.time("recovery", () => recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id)),
-      inboxArchiveFieldsPromise,
-      timing.time("channel", () => getExternalChannelBindingSummary(db, issue.companyId, issue.id)),
-      timing.time("workspace", () => issue.executionWorkspaceId
-        ? executionWorkspacesSvc.getStoredById(issue.companyId, issue.executionWorkspaceId, { includeRuntimeServices: true })
-        : Promise.resolve(null)),
-      timing.time("work_products", () => workProductsSvc.listForIssue(issue.id)),
-      timing.time("created_from", () => resolveVisibleIssueCreationSource(req, issue)),
-    ]);
-    const [recoveryActionsByRelationIssue, revalidatedActiveRecoveryAction, mentionedProjects, stalledDependencies] = await Promise.all([
-      timing.time("relation_recovery", () => relationRecoveryActionMap(recoveryActionsSvc, issue.companyId, relations)),
-      timing.time("revalidate_recovery", () => revalidateActiveSourceRecoveryForRead({
-        issue,
-        trigger: "read_projection",
-        actor: getActorInfo(req),
-        activeRecoveryAction,
-      })),
-      timing.time("mentioned_projects", () => mentionedProjectIds.length > 0
-        ? projectsSvc.listByIds(issue.companyId, mentionedProjectIds)
-        : Promise.resolve([])),
-      // Children and blockers stalled on the board, shown on this page so the
-      // board can act without opening each one. Unreadable issues are omitted.
-      timing.time("stalled_dependencies", async () => {
-        const stalled = await listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id });
-        if (stalled.length === 0) return stalled;
-        const readable = await readableIssueEdgeIds(req, issue.companyId, stalled.map(entry => entry.stalledIssueId));
-        return stalled.filter(entry => readable.has(entry.stalledIssueId));
-      }),
-    ]);
-    const relationsWithRecoveryActions = withRecoveryActionsOnRelationSummaries(
-      relations, recoveryActionsByRelationIssue,
-    );
-    const [visibleRelations, visibleReferenceSummary, visibleProject, mentionedProjectVisibility] = await Promise.all([
-      redactIssueRelationEdges(req, issue.companyId, relationsWithRecoveryActions),
-      redactIssueReferenceEdges(req, issue.companyId, referenceSummary),
-      visibleIssueProject(req, project),
-      Promise.all(mentionedProjects.map((mentionedProject) => canActorReadProject(req, mentionedProject))),
-    ]);
-    const visibleMentionedProjects = mentionedProjects.filter((_, index) => mentionedProjectVisibility[index]);
-    // Recovery revalidation may change the blocker; read it afterwards.
-    const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
-    await recordAgentChildTaskRead(db, req, issue);
-    res.setHeader("Server-Timing", timing.header());
-    res.json({
-      ...issue,
-      ...inboxArchiveFields,
-      goalId: goal?.id ?? issue.goalId,
-      ancestors,
-      ...(blockerAttention ? { blockerAttention } : {}),
-      ...(reviewAttention ? { reviewAttention } : {}),
-      successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
-      executionBlocker,
-      interruption: await taskInterruptionPresentation(db, issue),
-      scheduledRetry,
-      activeRecoveryAction: revalidatedActiveRecoveryAction,
-      // Always present, so a cleared stall replaces the cached list.
-      stalledDependencies,
-      blockedBy: visibleRelations.blockedBy,
-      blocks: visibleRelations.blocks,
-      relatedWork: visibleReferenceSummary,
-      referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
-      ...documentPayload,
-      project: compactIssueProject(visibleProject),
-      goal: goal ?? null,
-      mentionedProjects: visibleMentionedProjects,
-      currentExecutionWorkspace: compactIssueExecutionWorkspace(currentExecutionWorkspace),
-      workProducts,
-      externalChannelBinding,
-      createdFrom,
-    });
-  });
-
-  router.get("/issues/:id/watchdog", async (req, res) => {
-    const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      getIssueById(req, id),
-      "Issue not found",
-    );
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    res.json(
-      await taskWatchdogsSvc.getActiveForIssue(issue.companyId, issue.id),
-    );
-  });
-
   function isQueuedIssueCommentForActiveRun(params: {
     comment: {
       authorAgentId?: string | null;
@@ -12642,10 +12481,6 @@ async function normalizeIssueAssigneeAgentReference(
   //                   to the target's executor. No workspace flag was changed.
   //   null          - this function sent an error response, so the caller stops.
   // it runs only after the route already authorized the request on the issue.
-  const REOPEN_PENDING_REFRESH_INTERVAL_MS = Math.floor(
-    STALE_REOPEN_PENDING_CONSUMPTION_GRACE_MS / 5,
-  );
-
   async function reopenClosedIssueExecutionWorkspaceOrRespond(
     req: Request,
     res: Response,
@@ -12706,6 +12541,31 @@ async function normalizeIssueAssigneeAgentReference(
     }
     return null;
   }
+
+  // The keepalive re-stamps the reopen-pending flag on this interval while a
+  // consuming request is in flight. The interval is one fifth of the stale grace
+  // period, so several re-stamps land before the reaper could treat the flag as
+  // stranded. This keeps a live but slow request's fence against the reaper.
+  const REOPEN_PENDING_REFRESH_INTERVAL_MS = Math.floor(
+    STALE_REOPEN_PENDING_CONSUMPTION_GRACE_MS / 5,
+  );
+
+  // Guard a reopen against a caller that never consumes it.
+  // `reopenClosedIssueExecutionWorkspaceOrRespond` publishes the rebuilt worktree
+  // as active and sets the reopen-pending flag while the source issue is still
+  // terminal. The route then moves the issue out of the terminal state, and the
+  // terminal reaper clears the flag once it sees the non-terminal issue. If the
+  // route mutation returns null, throws, or leaves the issue terminal, the flag
+  // stays set and both the reaper and the archive route skip the row forever, so
+  // the rebuilt worktree leaks and no path can reclaim it.
+  //
+  // This guard runs when the response ends, so it covers every exit: a success, a
+  // rejected mutation, and a thrown error. It reads the final issue status through
+  // a getter, which may be a cached value or a fresh read taken at response end.
+  // When the issue is null or still terminal, it clears the flag so the reaper can
+  // reclaim the worktree. When the issue left the terminal state, it does nothing
+  // and the reaper clears the flag. The guard never touches the response, and the
+  // underlying clear is idempotent.
   function guardReopenedWorkspaceConsumption(input: {
     req: Request;
     res: Response;
@@ -13267,6 +13127,7 @@ async function normalizeIssueAssigneeAgentReference(
     "oneChildPerParent",
     "includeAgentCreatedTasks",
     "includeParticipatedTasks",
+    "includeReadState",
   ]);
 
   router.get("/companies/:companyId/issues/summaries", async (req, res) => {
@@ -13633,6 +13494,15 @@ async function normalizeIssueAssigneeAgentReference(
       unreadForUserFilterRaw === "me" && req.actor.type === "board"
         ? req.actor.userId
         : unreadForUserFilterRaw;
+    if (req.query.includeReadState !== undefined && !["true", "false"].includes(req.query.includeReadState as string)) {
+      res.status(400).json({ error: "includeReadState must be true or false" });
+      return;
+    }
+    const includeReadState = req.query.includeReadState === "true";
+    if (includeReadState && req.actor.type !== "board") {
+      res.status(403).json({ error: "includeReadState requires board authentication" });
+      return;
+    }
     const rawLimit = req.query.limit as string | undefined;
     const parsedLimit =
       rawLimit !== undefined && /^\d+$/.test(rawLimit)
@@ -13935,6 +13805,7 @@ async function normalizeIssueAssigneeAgentReference(
       touchedByUserId,
       inboxArchivedByUserId,
       unreadForUserId,
+      readStateForUserId: includeReadState ? getActorInfo(req).actorId : undefined,
       projectId: uuidFilters.projectId,
       workspaceId: uuidFilters.workspaceId,
       executionWorkspaceId: uuidFilters.executionWorkspaceId,
