@@ -6836,7 +6836,6 @@ describe("IssueDetail", () => {
       ).find((button) => button.textContent?.trim() === "Copy as markdown");
       expect(copyButton).toBeTruthy();
 
-      // The copy handler starts a 2s reset timer that must not outlive this test.
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       await act(async () => {
         copyButton!.click();
