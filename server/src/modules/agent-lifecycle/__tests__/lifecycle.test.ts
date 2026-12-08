@@ -7,6 +7,7 @@ import { deleteCompany } from "../../../services/company-deletion.js";
 import { agentLifecycleCompanyDeletion } from "../company-deletion.js";
 import { requireServerAdapter } from "../../../adapters/index.js";
 import { agentExecutionsHaveStopped } from "../../../services/agent-execution-stop.js";
+import { isCancelledNativeStartup } from "../../../services/cancelled-native-startup.js";
 import { remoteTerminationReceipt } from "../../../services/remote-execution-termination.js";
 import { approvalService } from "../../../services/approvals.js";
 import { updateAgentConfigurationInTransaction } from "../../../services/agent-configuration-transaction.js";
@@ -427,6 +428,79 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       .where(eq(nativeRunFinalizations.runId, run.id));
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]).toMatchObject({ leaseOwner: null, leaseExpiresAt: null });
+  });
+
+  it("treats a cancelled legacy started run with only a requested cancellation and nothing left to stop as stopped", async () => {
+    const agent = await hire();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
+      status: "cancelled", invocationSource: "on_demand", runtimeMode: "legacy",
+      startedAt: new Date(), finishedAt: new Date(),
+      resultJson: { executionCancellation: { state: "requested" } } }).returning();
+    expect(await isCancelledNativeStartup(db, run, undefined)).toBe(false);
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.resultJson)
+      .toEqual({ executionCancellation: { state: "requested" } });
+  });
+
+  it("treats a cancelled legacy started run with no cancellation state and nothing left to stop as stopped", async () => {
+    const agent = await hire();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
+      status: "cancelled", invocationSource: "on_demand", runtimeMode: "legacy",
+      startedAt: new Date(), finishedAt: new Date() }).returning();
+    expect(await isCancelledNativeStartup(db, run, undefined)).toBe(false);
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+  });
+
+  it("keeps blocking a cancelled legacy no-process run while live stop evidence remains", async () => {
+    const agent = await hire();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Legacy guard run" }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, nativeIssueId: issue.id,
+      status: "cancelled", invocationSource: "on_demand", runtimeMode: "legacy",
+      startedAt: new Date(), finishedAt: new Date(),
+      resultJson: { executionCancellation: { state: "requested" } } }).returning();
+    const stopped = () => agentExecutionsHaveStopped(db, [agent.id]);
+    expect(await stopped()).toBe(true);
+    await db.update(heartbeatRuns).set({ processPid: process.pid }).where(eq(heartbeatRuns.id, run.id));
+    expect(await stopped()).toBe(false);
+    await db.update(heartbeatRuns).set({ processPid: null, controllerLeaseExpiresAt: new Date(Date.now() + 60_000) }).where(eq(heartbeatRuns.id, run.id));
+    expect(await stopped()).toBe(false);
+    await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: null }).where(eq(heartbeatRuns.id, run.id));
+    expect(await stopped()).toBe(true);
+    const [localLease] = await db.insert(environmentLeases).values({ companyId, heartbeatRunId: run.id, provider: "local", status: "active" }).returning();
+    expect(await stopped()).toBe(false);
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" }).where(eq(environmentLeases.id, localLease.id));
+    expect(await stopped()).toBe(true);
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, localLease.id));
+    const [remoteLease] = await db.insert(environmentLeases).values({ companyId, heartbeatRunId: run.id,
+      provider: "test", providerLeaseId: "legacy-remote-lease", status: "released", cleanupStatus: "success", releasedAt: new Date() }).returning();
+    expect(await stopped()).toBe(false);
+    await db.update(environmentLeases).set({ metadata: {
+      remoteExecutionTermination: remoteTerminationReceipt(remoteLease, { providerLeaseId: remoteLease.providerLeaseId, state: "destroyed" }),
+    } }).where(eq(environmentLeases.id, remoteLease.id));
+    expect(await stopped()).toBe(true);
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId: issue.id, runId: run.id,
+      phase: "executing", leaseOwner: "live-owner", leaseExpiresAt: new Date(Date.now() + 60_000) });
+    expect(await stopped()).toBe(false);
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    expect(await stopped()).toBe(true);
+  });
+
+  it("completes a pause for an agent whose only runs are cancelled legacy no-process runs", async () => {
+    const agent = await hire();
+    const work = worker(createLifecycleDriver(db, {} as never).runHost);
+    await work.process(agent.id);
+    await agentConfiguration(db).update(agent.id, { adapterConfig: { command: process.execPath } });
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("ready");
+    await db.insert(heartbeatRuns).values([
+      { companyId, agentId: agent.id, status: "cancelled", invocationSource: "on_demand", runtimeMode: "legacy",
+        startedAt: new Date(), finishedAt: new Date(), resultJson: { executionCancellation: { state: "requested" } } },
+      { companyId, agentId: agent.id, status: "cancelled", invocationSource: "on_demand", runtimeMode: "legacy",
+        startedAt: new Date(), finishedAt: new Date() },
+    ]);
+    await createAgentLifecycle(db).pauseAgent(agent.id);
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "paused", lifecycleHolds: ["manual"] });
   });
 
   it("does not advance termination while a cancelled process still runs", async () => {

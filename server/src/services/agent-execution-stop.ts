@@ -54,7 +54,12 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
     if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId &&
         !await hasNativeLocalProcessStop(db, run.companyId, run.id) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
+    // A cancelled legacy run with no process, group, live lease (checked
+    // above), coordinator row, or controller lease has nothing left that can
+    // acknowledge its cancellation, so it is stopped. A coordinator row keeps
+    // the acknowledgement, settled-conversation, and native-startup proofs.
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
+        coordinators.some(row => row.runId === run.id) &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
         !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
