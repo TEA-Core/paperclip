@@ -813,7 +813,7 @@ function summarizeRunFailureForIssueComment(run: LatestIssueRun) {
   if (!run) return null;
 
   if (readNonEmptyString(run.error) || readNonEmptyString(run.errorCode)) {
-    return " Latest retry failure details were withheld from the issue thread; inspect the linked run for evidence.";
+    return " The failure details are kept with the run.";
   }
   return null;
 }
@@ -6262,7 +6262,7 @@ export function recoveryService(
           routingPolicy: STRANDED_BOARD_ESCALATION_POLICY,
         },
         nextAction:
-          "Inspect the evidence and choose whether to repair, retry the original owner, explicitly reassign, or resolve the source issue.",
+          "The agent stopped without saying what happens next with this task. Mark the task done if it is, or press Retry to let the agent continue from the saved work.",
         wakePolicy: {
           type: "board_escalation",
           reason: input.terminalReason,
@@ -9350,16 +9350,7 @@ export function recoveryService(
                 title: "OpenCode database growth limit",
                 tone: "danger" as const,
               }
-              : {
-                body:
-                  "The agent's run stopped for a reason that retrying alone would not fix, so Paperclip did not retry it. " +
-                  "Fix the reason shown in the details, then press Retry. " +
-                  "Paperclip detected a non-retryable failure on this issue's continuation run " +
-                  `(\`${classification.errorCode}\`). Skipping automatic retries and moving it to \`blocked\` ` +
-                  "so it is visible for intervention.",
-                title: "Continuation failed",
-                tone: "danger" as const,
-              },
+              : nonRetryableContinuationNotice(),
           });
           if (updated) {
             result.escalated += 1;
