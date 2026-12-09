@@ -3,7 +3,7 @@ import { and, eq, gt, isNull } from "drizzle-orm";
 import { tailscaleConnections, type Db } from "@paperclipai/db";
 import type { TailscaleDeviceLogin } from "@paperclipai/shared";
 import { forbidden, notFound, unprocessable } from "../../../errors.js";
-import { logActivity } from "../../activity-log.js";
+import { logActivityInTransaction } from "../../activity-log.js";
 import { secretService } from "../../secrets.js";
 import { getConfiguredSecretProvider } from "../../../secrets/configured-provider.js";
 import { tailscaleNetworks } from "./network.js";
@@ -72,7 +72,7 @@ export function tailscaleDeviceLoginService(db: Db, dependencies: {
               const [ready] = await tx.update(tailscaleConnections).set({ status: "connected", oauthExpiresAt: null, updatedAt: now() })
                 .where(and(owned, eq(tailscaleConnections.status, "authorizing"), gt(tailscaleConnections.oauthExpiresAt, now()))).returning();
               if (!ready) throw cancelled();
-              await logActivity(tx as unknown as Db, { companyId, actorType: "user", actorId: userId, action: "tailscale.connected", entityType: "tailscale_connection", entityId: id });
+              await logActivityInTransaction(tx as unknown as Db, { companyId, actorType: "user", actorId: userId, action: "tailscale.connected", entityType: "tailscale_connection", entityId: id });
             });
           },
           onFailure: async () => {

@@ -18,7 +18,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { changedTaskCondition } from "./changed-tasks.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -189,7 +189,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     options: { database?: Db; proveOwners?: boolean } = {}): Promise<Map<string, AssignedWorkFacts>> {
     const database = options.database ?? db;
     const proveOwners = options.proveOwners ?? true;
-    const treeControl = database === db ? sweepTreeControl : issueTreeControlService(database);
+    const treeControl = options.database ? issueTreeControlService(database) : sweepTreeControl;
     const result = new Map<string, AssignedWorkFacts>();
     if (!issueRows.length) return result;
     const at = now();
@@ -877,7 +877,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         const [restored] = await tx.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issue.id));
         restoredStatusVersion = restored?.statusVersion ?? null;
       }
-      const activity = await logActivity(tx as unknown as Db, {
+      const activity = await logActivityInTransaction(tx as unknown as Db, {
         companyId: issue.companyId, actorType: "system", actorId: "system", agentId: issue.assigneeAgentId, runId: null,
         action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: issue.id,
         details: { identifier: issue.identifier, message: CONTINUATION_PENDING_MESSAGE, outcome: "pending", violation: verdict.reason,
@@ -904,7 +904,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const running = fresh.activeRuns.some(run => run.id === verdict.runId && run.status === "running");
       const status = running ? "in_progress" : "todo";
       await issueService(tx as unknown as Db).update(issue.id, { status }, tx);
-      await logActivity(tx as unknown as Db, {
+      await logActivityInTransaction(tx as unknown as Db, {
         companyId: issue.companyId, actorType: "system", actorId: "system", agentId: issue.assigneeAgentId, runId: null,
         action: "issue.updated", entityType: "issue", entityId: issue.id,
         details: { identifier: issue.identifier, status, previousStatus: "blocked", source: ASSIGNED_WORK_CONTINUATION_SOURCE,

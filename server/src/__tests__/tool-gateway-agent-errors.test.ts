@@ -1,9 +1,9 @@
 import express from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import type { Db } from "@paperclipai/db";
 import { mcpGatewayProtocolRoutes, toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
+import { makeRouteDbStub } from "./helpers/route-db-stub.js";
 
 /**
  * A tool error carries the call's execution record (request IDs, timings, and
@@ -40,7 +40,7 @@ describe("tool errors returned to agents", () => {
   });
 
   it("leave out the execution record on the session tool call route", async () => {
-    const app = express().use(express.json()).use(toolGatewayRoutes({} as Db, failingGateway()));
+    const app = express().use(express.json()).use(toolGatewayRoutes(makeRouteDbStub() as any, failingGateway()));
     const response = await request(app).post("/tool-gateway/tools/call").set("x-paperclip-tool-gateway-token", "token")
       .send({ tool: "mcp.demo:expires", parameters: {} });
     expect(response.status).toBe(410);

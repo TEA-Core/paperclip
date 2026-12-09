@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, notExists, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues } from "@paperclipai/db";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "../activity-log.js";
 
 type StoppedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "status" | "startedAt" | "contextSnapshot">;
 
@@ -48,7 +48,7 @@ export async function returnStoppedWaitingTaskToTodo(
       notExists(otherLiveRun),
     )).returning({ id: issues.id });
     if (!updated) return null;
-    await logActivity(tx as unknown as Db, {
+    await logActivityInTransaction(tx as unknown as Db, {
       companyId: run.companyId,
       actorType: "user",
       actorId: actor.userId ?? "board",

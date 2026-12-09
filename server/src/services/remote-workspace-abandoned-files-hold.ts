@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { companies, environmentLeases, executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import {
@@ -141,7 +141,7 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
     logger.info({ companyId: input.companyId, workspaceId: workspace.id, abandonedEpoch: input.epoch, reason: input.reason,
       actorType: input.actorType, actorId: input.actorId, leasesHandedToCleanup: unparked.length, issueId, runId: runId ?? null,
       summary }, "abandoned workspace files released");
-    if (issueId) await logActivity(tx, { companyId: input.companyId, actorType: input.actorType, actorId: input.actorId,
+    if (issueId) await logActivityInTransaction(tx, { companyId: input.companyId, actorType: input.actorType, actorId: input.actorId,
       action: "workspace.abandoned_files_released", entityType: "issue", entityId: issueId, runId,
       details: { summary, reason: input.reason, workspaceId: workspace.id, abandonedEpoch: input.epoch,
         retainUntil: new Date(receiptRetainUntil(target)).toISOString(), leasesHandedToCleanup: unparked.length } });

@@ -8,7 +8,7 @@ import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { hasConfirmedSandboxStopAndRetain, hasStopOnlyCleanup, prepareUnconfirmedSourceSandboxStop,
   SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
-import { logActivity } from "../activity-log.js";
+import { logActivity, logActivityInTransaction } from "../activity-log.js";
 import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
 
 /** The finalizer's verdict for a result a newer run already decided (see native-run-finalizer). */
@@ -143,7 +143,7 @@ async function continueFromLastSaveWhenSandboxGone(db: Db, run: typeof heartbeat
     await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: run.companyId, workspaceId: reference.workspaceId,
       runId: run.id, epoch: authority.epoch, snapshotId: authority.snapshotId, location: authority.location });
     await notifyQueuedRunDispatch(tx, { companyId: run.companyId });
-    await logActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "native-workspace-recovery",
+    await logActivityInTransaction(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "native-workspace-recovery",
       action: SUPERSEDED_EXPORT_FILES_GONE, entityType: "issue", entityId: issueId, agentId: run.agentId, runId: run.id,
       details: { runId: run.id, reason: "sandbox_destroyed" } });
     return true;
