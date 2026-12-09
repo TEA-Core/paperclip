@@ -2,6 +2,7 @@ import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, notInArray, sql } from "drizzle-orm";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
+import { releasedSilentAuthorDoesNotOccupyDispatchSlot } from "../issue-execution-lease.js";
 
 export class AgentRunSlotsFull extends Error {
   constructor(readonly agentId: string, readonly running: number, readonly limit: number) {
@@ -18,7 +19,9 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
   const [running] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "running"),
-    notInArray(heartbeatRuns.id, replaced)));
+    notInArray(heartbeatRuns.id, replaced),
+    sql`not ${releasedSilentAuthorDoesNotOccupyDispatchSlot()}`,
+  ));
   const [agent] = await tx.select({ limit: maxConcurrentRunsSql() }).from(agents)
     .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
   if (!agent) return;
