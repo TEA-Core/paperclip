@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, executionWorkspaces, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
@@ -56,26 +60,45 @@ const DAY = 86_400_000;
     const [workspace] = await db.select().from(executionWorkspaces).limit(1);
     const [source] = await db.select().from(issues).where(eq(issues.id, workspace!.sourceIssueId!));
     await db.update(issues).set({ status: "done", completedAt: new Date(Date.now() - 10 * DAY) }).where(eq(issues.parentId, source!.id));
-    const [agent] = await db.select().from(agents).limit(1);
-    let started: string | null = null;
-    const service = executionWorkspaceService(db, { workspaceReaperCooldownDays: 1,
-      inspectGitCloseReadiness: async inspected => {
-        if (inspected.id === workspace!.id && !started) {
-          started = randomUUID();
-          await db.insert(heartbeatRuns).values({ id: started, companyId: workspace!.companyId, agentId: agent!.id, status: "running" });
-          await db.update(issues).set({ checkoutRunId: started }).where(eq(issues.id, source!.id));
-        }
-        return { statusInspectionSucceeded: true, warnings: [], git: { repoRoot: null, workspacePath: inspected.cwd, branchName: null,
-          baseRef: null, hasDirtyTrackedFiles: false, hasUntrackedFiles: false, dirtyEntryCount: 0, untrackedEntryCount: 0,
-          aheadCount: 0, behindCount: 0, isMergedIntoBase: true, createdByRuntime: false } };
-      } });
-    const result = await service.sweepTerminalWorkspaces(50);
-    expect(started).not.toBeNull();
-    expect(result).toMatchObject({ eligible: 1, archived: 0, skippedRace: 1 });
-    const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
-    expect(row!.status).toBe("active");
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, started!));
-    expect(await service.sweepTerminalWorkspaces(50)).toMatchObject({ archived: 1 });
+    // A missing shared-session cwd archives its record without Git inspection
+    // on this fork. Use a disposable, pushed repository to reach the inspection
+    // seam and interleave the new run before the guarded archive write.
+    const repo = await mkdtemp(path.join(tmpdir(), "terminal-workspace-race-"));
+    const remote = await mkdtemp(path.join(tmpdir(), "terminal-workspace-race-remote-"));
+    try {
+      execFileSync("git", ["init", "--bare", "-q", remote]);
+      execFileSync("git", ["init", "-q", repo]);
+      await writeFile(path.join(repo, "README"), "disposable workspace\n");
+      execFileSync("git", ["-C", repo, "add", "README"]);
+      execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
+      execFileSync("git", ["-C", repo, "remote", "add", "origin", remote]);
+      execFileSync("git", ["-C", repo, "push", "-q", "-u", "origin", "HEAD"]);
+      await db.update(executionWorkspaces).set({ mode: "isolated_workspace", strategyType: "git_worktree", cwd: repo })
+        .where(eq(executionWorkspaces.id, workspace!.id));
+      const [agent] = await db.select().from(agents).limit(1);
+      let started: string | null = null;
+      const service = executionWorkspaceService(db, { workspaceReaperCooldownDays: 1, reclaimCleanWorktrees: false,
+        inspectGitCloseReadiness: async inspected => {
+          if (inspected.id === workspace!.id && !started) {
+            started = randomUUID();
+            await db.insert(heartbeatRuns).values({ id: started, companyId: workspace!.companyId, agentId: agent!.id, status: "running" });
+            await db.update(issues).set({ checkoutRunId: started }).where(eq(issues.id, source!.id));
+          }
+          return { statusInspectionSucceeded: true, warnings: [], git: { repoRoot: repo, workspacePath: inspected.cwd, branchName: null,
+            baseRef: null, hasDirtyTrackedFiles: false, hasUntrackedFiles: false, dirtyEntryCount: 0, untrackedEntryCount: 0,
+            aheadCount: 0, behindCount: 0, isMergedIntoBase: true, createdByRuntime: false } };
+        } });
+      const result = await service.sweepTerminalWorkspaces(50);
+      expect(started).not.toBeNull();
+      expect(result).toMatchObject({ eligible: 1, archived: 0, skippedRace: 1 });
+      const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace!.id));
+      expect(row!.status).toBe("active");
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, started!));
+      expect(await service.sweepTerminalWorkspaces(50)).toMatchObject({ archived: 1 });
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+      await rm(remote, { recursive: true, force: true });
+    }
   });
 
   it("reads the task trees and active runs of a page in a fixed number of statements", async () => {
