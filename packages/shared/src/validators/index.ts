@@ -429,6 +429,8 @@ export {
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
   setIssueTitleSchema,
+  recordOnlyDispositionSchema,
+  type RecordOnlyDisposition,
   type SetIssueTitle,
   createIssueInputSchema,
   createChildIssueSchema,

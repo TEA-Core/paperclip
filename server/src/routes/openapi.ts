@@ -1,4 +1,5 @@
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema } from "@paperclipai/shared";
+import { recordOnlyDispositionSchema } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
@@ -1659,6 +1660,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/issues/{id}/review-entry-blockers",
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
+  "POST /api/issues/{id}/record-only-disposition",
   "POST /api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
 
   // Added upstream in the 2026-09-08 slice-2a fold range. Each handler calls
@@ -5180,6 +5182,19 @@ registry.registerPath({
   description: "Company-scoped historical admission evidence. Retains the pinned ruling and reviewed artifact revisions and server-owned isolated-worktree, repository/base, actor/run and stage identities. A receipt is not an approval or reusable terminal-close proof.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/record-only-disposition",
+  tags: ["issues"],
+  summary: "Record a board-only terminal disposition for a record-only issue",
+  description: "Requires a write-capable board operator (active non-viewer company member, local operator or instance admin). Agents are forbidden. The stored issue must already be record_only, in todo/in_progress/blocked, match expectedStatusVersion and have its own isolated execution workspace; a card without one is refused. Refuses unpaid landing debt, delivery receipts, linked repository work and queued, running or scheduled-retry work tied to the card or its workspace; wait for or cancel that work first, as this route cancels no run. Atomically commits done or cancelled, a reason comment, the ordinary issue.updated and issue.comment_added activities and issue.record_only_disposition audit with actor/workspace/status versions. The card's own isolated workspace follows the ordinary terminal-close lifecycle: the terminal workspace sweep archives it after its usual cooldown and safety checks, stopping services and removing a clean no-pull-request worktree only when clean-worktree reclaim is enabled. Reusable sandbox leases and parent/dependent wakes behave as after an ordinary close. A done disposition records the board_actor_bypass tier census event. No delivery guard is called, no review decision or repository/tier evidence is created, and no landing debt is discharged. Ordinary required human quality-review checks remain in force. Shared or borrowed workspaces refuse.",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: { content: { "application/json": { schema: recordOnlyDispositionSchema } } },
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
 });
 
 registry.registerPath({

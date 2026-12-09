@@ -625,6 +625,41 @@ bindings require a board delivery receipt. An existing receipt for the PR must
 still authorize the published head. A later head on the certified PR may be
 re-stamped only after Guard A verifies unchanged content.
 
+### Board record-only disposition
+
+A write-capable board operator can call
+`POST /api/issues/{id}/record-only-disposition` with
+`{disposition: "close_record_only" | "cancel_record_only", reason, expectedStatusVersion}`.
+The reason is required, trimmed, nonblank and limited to 4,000 characters. Read
+the issue first for its status version. Agents, read-only board keys and inactive
+or viewer company members cannot use this route; local operators and instance
+administrators retain their existing board authority.
+
+Only stored `record_only` cards in `todo`, `in_progress` or `blocked` that have
+their own isolated execution workspace qualify; a card without one is refused.
+Unpaid landing debt, delivery receipts, linked repository work, queued, running or
+scheduled-retry work tied to the card or its workspace, or a stale status version
+refuse without changing the card. The operator waits for or cancels that work
+first; this route cancels no run. This route never changes
+the delivery requirement and never discharges landing debt.
+
+The status (`done` or `cancelled`), reason comment, the ordinary `issue.updated`
+and `issue.comment_added` activities and the disposition audit commit together. A pending execution stage state
+is cleared and a scheduled monitor is cleared as on a terminal close. Shared or borrowed workspaces refuse. The card's own isolated execution
+workspace follows the ordinary terminal-close lifecycle: the route leaves the row
+open for the terminal workspace sweep, which archives it after its usual cooldown
+and safety checks. As after an ordinary close of a clean worktree with no pull
+request, services are stopped and the worktree removed only when clean-worktree
+reclaim is enabled; otherwise the archive keeps both. Reusable sandbox leases and parent and dependent
+wakes, recovery actions, routine runs and agent goals also behave as after an
+ordinary terminal close. The audit records
+the actor, reason, workspace and before/after status versions; done dispositions
+also enter the existing board-bypass tier census. The board's disposition does
+not create a review decision, repository delivery or tier evidence. It does not
+call the delivery guard or alter the review ladder. Existing required human
+quality-review checks still apply. The board UI action is a separate follow-up;
+this feature is API-only.
+
 ### Conditional first review entry for recorded deliverables
 
 `PATCH /api/issues/{id}` accepts an entry-only `reviewEntryPrecondition` with

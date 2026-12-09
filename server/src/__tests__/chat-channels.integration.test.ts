@@ -95,7 +95,7 @@ import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { companySkillService } from "../services/company-skills.js";
 import { companyObservability } from "@paperclipai/db";
 import * as runIdentityModule from "../services/run-identity.js";
-import * as heartbeatModule from "../services/heartbeat.js";
+import * as serviceIndex from "../services/index.js";
 import { chatGitHubRegistrations, chatGitHubReviews, chatGitHubConfigurations, toolCatalogEntries } from "@paperclipai/db";
 import { secretAccessEvents } from "@paperclipai/db";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -67288,9 +67288,10 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => { req.actor = boardActor(companyId); next(); });
-      const actualHeartbeatService = heartbeatModule.heartbeatService;
-      const routeHeartbeat = vi.spyOn(heartbeatModule, "heartbeatService").mockImplementation((database, options) =>
-        ({ ...actualHeartbeatService(database, options), resumeTaskRetry: async () => undefined }));
+      const retryNudge = vi.fn(async () => {});
+      const realHeartbeatService = serviceIndex.heartbeatService;
+      const routeHeartbeat = vi.spyOn(serviceIndex, "heartbeatService").mockImplementation((...args) =>
+        ({ ...realHeartbeatService(...args), resumeTaskRetry: retryNudge }));
       try {
         app.use("/api", issueRoutes(db, createStorageService().storage, { chatRunRetries: f.service }));
       } finally {
@@ -67363,9 +67364,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       adapterExecutionControls.set(failed.id, createAdapterExecutionControl());
       await denySource(async () => {}, async () => { adapterExecutionControls.get(failed.id)?.finish(); adapterExecutionControls.delete(failed.id); });
       const idempotencyKey = randomUUID();
+      retryNudge.mockClear();
       const response = await request(app).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey, observedRunId: current!.id }).expect(202);
       expect(response.body).toMatchObject({ accepted: true, observedRunId: current!.id });
       expect(response.body.chatActionId).toBeUndefined();
+      expect(retryNudge).toHaveBeenCalledExactlyOnceWith(companyId, response.body.requestId);
       const [retry] = await readAgentWakeupRequestsById(response.body.requestId);
       expect(retry).toMatchObject({ reason: "task_retry", requestedByActorId: "owner-user",
         payload: { issueId, taskRetry: { sourceRunId: current!.id } } });

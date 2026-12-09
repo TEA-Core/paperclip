@@ -27,10 +27,10 @@ describe("producer-owned native usage", () => {
   beforeAll(async () => {
     execFileSync("cargo", ["build", ...(fixtureProfile === "release" ? ["--release"] : []), "--locked",
       "--manifest-path", resolve(runnerRoot, "Cargo.toml"), "-p", "paperclip-runner-core", "--example", "recovery-fixture"],
-    { timeout: 600_000, stdio: "pipe" });
+    { timeout: 900_000, stdio: "pipe" });
     database = await startEmbeddedPostgresTestDatabase("native-usage-delivery-");
     db = createDb(database.connectionString);
-  }, 660_000);
+  }, 960_000);
   afterAll(async () => { await database?.cleanup(); });
   const seed = async () => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();

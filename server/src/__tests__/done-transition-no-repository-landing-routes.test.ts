@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +32,11 @@ import {
   issueComments,
   issueDocuments,
   issueExecutionDecisions,
+  issueInboxArchives,
+  issueRecoveryActions,
+  routineRuns,
+  routines,
+  issueRelations,
   issueDeliveryReceipts,
   issues,
   issueReviewEntryReceipts,
@@ -52,6 +57,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { agentService } from "../services/agents.js";
 import { issueRoutes } from "../routes/issues.js";
+import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { projectRoutes } from "../routes/projects.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { setPluginEventBus } from "../services/activity-log.js";
@@ -88,6 +94,34 @@ const mockGetByName = vi.hoisted(() => vi.fn());
 const mockResolveSecretValue = vi.hoisted(() => vi.fn());
 const mockGhFetch = vi.hoisted(() => vi.fn());
 const mockEvaluateDoneTierDeclaration = vi.hoisted(() => vi.fn());
+const mockDeliveryGuard = vi.hoisted(() => vi.fn());
+const wakeupSpy = vi.hoisted(() => vi.fn());
+const sandboxDestroySpy = vi.hoisted(() => vi.fn());
+vi.mock("../services/heartbeat.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat.js")>();
+  return {
+    ...actual,
+    heartbeatService: (...args: Parameters<typeof actual.heartbeatService>) => {
+      const service = actual.heartbeatService(...args);
+      return { ...service, wakeup: (...call: Parameters<typeof service.wakeup>) => {
+        return wakeupSpy(...call) ?? service.wakeup(...call);
+      } };
+    },
+  };
+});
+vi.mock("../services/environment-runtime.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/environment-runtime.js")>();
+  return {
+    ...actual,
+    environmentRuntimeService: (...args: Parameters<typeof actual.environmentRuntimeService>) => {
+      const service = actual.environmentRuntimeService(...args);
+      return { ...service, destroyReusableSandboxLeases: (input: Parameters<typeof service.destroyReusableSandboxLeases>[0]) => {
+        sandboxDestroySpy(input);
+        return service.destroyReusableSandboxLeases(input);
+      } };
+    },
+  };
+});
 const realEvaluateDoneTierDeclarationRef = vi.hoisted(() => ({
   current: null as typeof evaluateDoneTierDeclaration | null,
 }));
@@ -148,11 +182,13 @@ vi.mock("../services/hardened-git-probe.js", async (importOriginal) => {
 vi.mock("../services/done-transition-guard.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/done-transition-guard.js")>();
   realEvaluateDoneTierDeclarationRef.current = actual.evaluateDoneTierDeclaration;
+  mockDeliveryGuard.mockImplementation(actual.evaluateDoneTransitionGuard);
   mockEvaluateDoneTierDeclaration.mockImplementation(actual.evaluateDoneTierDeclaration);
   realMeasureNoRepositoryLandingRef.current = actual.measureNoRepositoryLandingForClose;
   mockMeasureNoRepositoryLanding.mockImplementation(actual.measureNoRepositoryLandingForClose);
   return {
     ...actual,
+    evaluateDoneTransitionGuard: mockDeliveryGuard,
     evaluateDoneTierDeclaration: mockEvaluateDoneTierDeclaration,
     measureNoRepositoryLandingForClose: mockMeasureNoRepositoryLanding,
   };
@@ -277,6 +313,9 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
   }
 
   beforeEach(() => {
+    mockDeliveryGuard.mockClear();
+    wakeupSpy.mockReset();
+    sandboxDestroySpy.mockClear();
     repositoryAnswer = { status: 200, defaultBranch: "main" };
     mockGhFetch.mockReset();
     mockGhFetch.mockImplementation(async (url: string) => compareAgainstOrigin(url));
@@ -551,6 +590,456 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
   async function statusOf(issueId: string) {
     return db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]?.status);
   }
+
+  describe("board record-only disposition", () => {
+    const reason = "The scheduled report is recorded; no repository delivery is owed.";
+    async function dispositionFixture() {
+      const fixture = await seed();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, fixture.actor.runId!));
+      const policy = { mode: "normal", commentRequired: true, stages: [{
+        id: randomUUID(), type: "review", participants: [{ type: "agent", agentId: fixture.rulerAgentId, userId: null }],
+      }] };
+      await db.update(issues).set({ executionPolicy: policy, executionState: null }).where(eq(issues.id, fixture.issueId));
+      const board: Express.Request["actor"] = {
+        type: "board", source: "session", userId: "cloud-user-1", companyIds: [fixture.companyId],
+      };
+      const [issue] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+      return { ...fixture, board, policy, body: {
+        disposition: "close_record_only", reason, expectedStatusVersion: issue!.statusVersion,
+      } };
+    }
+    interface DispositionFixture extends SeededIssue {
+      board: Express.Request["actor"];
+      policy: Record<string, unknown>;
+      body: { disposition: string; reason: string; expectedStatusVersion: number };
+    }
+    function dispose(fixture: DispositionFixture, body = fixture.body, actor = fixture.board) {
+      return request(app).post(`/api/issues/${fixture.identifier}/record-only-disposition`)
+        .set("x-test-actor", JSON.stringify(actor)).send(body);
+    }
+    async function snapshot(fixture: DispositionFixture) {
+      return {
+        issue: await db.select().from(issues).where(eq(issues.id, fixture.issueId)),
+        workspace: await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, fixture.executionWorkspaceId)),
+        comments: await db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId)),
+        activity: await db.select().from(activityLog).where(eq(activityLog.entityId, fixture.issueId)).orderBy(activityLog.id),
+      };
+    }
+
+    it.each(["close_record_only", "cancel_record_only"])("commits %s with its reason, audit, open workspace and census", async disposition => {
+      const fixture = await dispositionFixture();
+      const response = await dispose(fixture, { ...fixture.body, disposition, reason: `  ${reason}  ` });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      const saved = await snapshot(fixture);
+      const status = disposition === "close_record_only" ? "done" : "cancelled";
+      expect(saved.issue[0]).toMatchObject({
+        status, statusVersion: fixture.body.expectedStatusVersion + 1,
+        deliveryRequirement: "record_only", executionPolicy: fixture.policy, executionState: null,
+      });
+      expect(saved.issue[0]![status === "done" ? "completedAt" : "cancelledAt"]).toBeInstanceOf(Date);
+      expect(saved.workspace[0]).toMatchObject({ status: "active", closedAt: null });
+      expect(saved.comments).toHaveLength(1);
+      expect(saved.comments[0]).toMatchObject({ authorUserId: "cloud-user-1" });
+      expect(saved.comments[0]!.body).toContain(`${disposition}\n\nReason: ${reason}`);
+      const audit = saved.activity.filter(row => row.action === "issue.record_only_disposition");
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({ actorType: "user", actorId: "cloud-user-1", details: {
+        disposition, reason, actorUserId: "cloud-user-1", executionWorkspaceId: fixture.executionWorkspaceId,
+        beforeStatus: "in_progress", afterStatus: status, beforeStatusVersion: fixture.body.expectedStatusVersion,
+        afterStatusVersion: fixture.body.expectedStatusVersion + 1, commentId: saved.comments[0]!.id,
+      } });
+      const census = await db.select({ count: sql<number>`count(*)::int` }).from(activityLog).where(and(
+        eq(activityLog.entityId, fixture.issueId), eq(activityLog.action, "issue.done_tier_declaration_skipped"),
+        sql`${activityLog.details}->>'skipReason' = 'board_actor_bypass'`,
+      ));
+      expect(census[0]!.count).toBe(status === "done" ? 1 : 0);
+      expect(await db.select().from(issueDeliveryReceipts).where(eq(issueDeliveryReceipts.sourceIssueId, fixture.issueId))).toEqual([]);
+      expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, fixture.issueId))).toEqual([]);
+      expect(mockDeliveryGuard).not.toHaveBeenCalled();
+      expect(mockGhFetch).not.toHaveBeenCalled();
+      expect(git(fixture.worktree, "rev-parse", "--is-inside-work-tree")).toBe("true");
+    });
+
+    it.each(["key", "privileged run"])("refuses an agent %s even with board-like permissions", async kind => {
+      const fixture = await dispositionFixture();
+      await db.update(agents).set({ permissions: { canCreateAgents: true, canAssignTasks: true } })
+        .where(eq(agents.id, fixture.closerAgentId));
+      const before = await snapshot(fixture);
+      const actor: Express.Request["actor"] = kind === "key"
+        ? { ...fixture.actor, runId: undefined }
+        : { ...fixture.actor, isInstanceAdmin: true, userId: "cloud-user-1", companyIds: [fixture.companyId] };
+      expect((await dispose(fixture, fixture.body, actor)).status).toBe(403);
+      expect(await snapshot(fixture)).toEqual(before);
+    });
+
+    it.each([
+      ["existing", false], ["nonexistent", false], ["nonexistent", true],
+    ] as const)("refuses an agent before validation or lookup (%s issue, valid body %s)", async (target, validBody) => {
+      const fixture = await dispositionFixture();
+      const before = JSON.stringify(await snapshot(fixture));
+      const issueId = target === "existing" ? fixture.issueId : randomUUID();
+      const response = await request(app).post(`/api/issues/${issueId}/record-only-disposition`)
+        .set("x-test-actor", JSON.stringify({ ...fixture.actor, runId: undefined }))
+        .send(validBody ? fixture.body : {});
+      expect(response.status, JSON.stringify(response.body)).toBe(403);
+      expect(response.body).toEqual({
+        error: "Board access required", code: "board_access_required", remediation: expect.any(String),
+      });
+      expect(JSON.stringify(await snapshot(fixture))).toBe(before);
+    });
+
+    it.each(["read_only", "viewer", "inactive", "foreign company"])("refuses a %s board actor", async kind => {
+      const fixture = await dispositionFixture();
+      const actor = { ...fixture.board };
+      if (kind === "read_only") Object.assign(actor, { source: "board_key", boardKeyScope: "read_only" });
+      if (kind === "foreign company") actor.companyIds = [randomUUID()];
+      if (kind === "viewer" || kind === "inactive") await db.update(companyMemberships)
+        .set(kind === "viewer" ? { membershipRole: "viewer" } : { status: "suspended" })
+        .where(eq(companyMemberships.companyId, fixture.companyId));
+      const before = await snapshot(fixture);
+      const response = await dispose(fixture, fixture.body, actor);
+      expect(["foreign company", "inactive"].includes(kind) ? [403, 404] : [403]).toContain(response.status);
+      expect(await snapshot(fixture)).toEqual(before);
+    });
+
+    it.each(["repository_delivery", "stale version", "in_review", "done", "cancelled", "shared workspace"])("refuses %s without mutations", async kind => {
+      const fixture = await dispositionFixture();
+      if (kind === "repository_delivery") await db.update(issues).set({ deliveryRequirement: "repository_delivery" }).where(eq(issues.id, fixture.issueId));
+      else if (kind === "stale version") fixture.body.expectedStatusVersion += 1;
+      else if (kind === "shared workspace") await db.update(executionWorkspaces).set({ mode: "shared_workspace" }).where(eq(executionWorkspaces.id, fixture.executionWorkspaceId));
+      else {
+        const [updated] = await db.update(issues).set({ status: kind }).where(eq(issues.id, fixture.issueId)).returning();
+        fixture.body.expectedStatusVersion = updated!.statusVersion;
+      }
+      const before = await snapshot(fixture);
+      expect((await dispose(fixture)).status).toBe(kind === "repository_delivery" ? 400 : 409);
+      expect(await snapshot(fixture)).toEqual(before);
+    });
+
+    it("refuses a card with no execution workspace without mutations", async () => {
+      const fixture = await dispositionFixture();
+      await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, fixture.issueId));
+      const before = await snapshot(fixture);
+      const response = await dispose(fixture);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.error).toBe("Record-only disposition requires this issue's own execution workspace.");
+      expect(await snapshot(fixture)).toEqual(before);
+    });
+
+    it.each([
+      ["borrowed workspace", "done", "Record-only disposition can close only this card's own isolated execution workspace."],
+      ["workspace shared with another open card", "todo", "Another open card uses this execution workspace."],
+    ] as const)("refuses %s without mutations", async (kind, otherStatus, message) => {
+      const fixture = await dispositionFixture();
+      const [otherIssue] = await db.insert(issues).values({
+        companyId: fixture.companyId, projectId: fixture.projectId, title: "Other workspace card",
+        status: otherStatus, executionWorkspaceId: fixture.executionWorkspaceId,
+      }).returning();
+      if (kind === "borrowed workspace") await db.update(executionWorkspaces)
+        .set({ sourceIssueId: otherIssue!.id }).where(eq(executionWorkspaces.id, fixture.executionWorkspaceId));
+      const before = JSON.stringify([await snapshot(fixture), otherIssue]);
+      const response = await dispose(fixture);
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.error).toBe(message);
+      const [otherAfter] = await db.select().from(issues).where(eq(issues.id, otherIssue!.id));
+      expect(JSON.stringify([await snapshot(fixture), otherAfter])).toBe(before);
+    });
+
+    it.each([undefined, "", " \n\t ", "x".repeat(4001)])("requires a bounded nonblank reason (%j)", async reasonValue => {
+      const fixture = await dispositionFixture();
+      const before = await snapshot(fixture);
+      const response = await request(app).post(`/api/issues/${fixture.identifier}/record-only-disposition`)
+        .set("x-test-actor", JSON.stringify(fixture.board)).send({ ...fixture.body, reason: reasonValue });
+      expect(response.status).toBe(400);
+      expect(await snapshot(fixture)).toEqual(before);
+    });
+
+    it.each(["queued", "running", "scheduled_retry"])("refuses %s runs across task bindings", async status => {
+      const fixture = await dispositionFixture();
+      for (const binding of ["issueId", "taskId", "paperclipIssue", "nativeIssueId", "workspace", "checkout"]) {
+        await db.update(heartbeatRuns).set({
+          status, nativeIssueId: binding === "nativeIssueId" ? fixture.issueId : null,
+          contextSnapshot: binding === "paperclipIssue" ? { paperclipIssue: { id: fixture.issueId } }
+            : binding === "workspace" ? { executionWorkspaceId: fixture.executionWorkspaceId }
+            : ["issueId", "taskId"].includes(binding) ? { [binding]: fixture.issueId } : {},
+        }).where(eq(heartbeatRuns.id, fixture.actor.runId!));
+        await db.update(issues).set({ checkoutRunId: binding === "checkout" ? fixture.actor.runId : null }).where(eq(issues.id, fixture.issueId));
+        const before = await snapshot(fixture);
+        const response = await dispose(fixture);
+        expect(response.status, `${binding}: ${JSON.stringify(response.body)}`).toBe(409);
+        expect(response.body.error).toContain("queued, running or scheduled-retry work");
+        expect(await snapshot(fixture)).toEqual(before);
+      }
+    });
+
+    it.each([
+      "issue.updated", "issue.comment_added", "issue.record_only_disposition", "issue.done_tier_declaration_skipped",
+    ])("rolls back status, comment, workspace and every activity when %s fails", async action => {
+      const fixture = await dispositionFixture();
+      const before = await snapshot(fixture);
+      await db.execute(sql`create function test_refuse_record_disposition_audit() returns trigger language plpgsql as $$
+        begin
+          if new.action = TG_ARGV[0] then raise exception 'disposition audit refused'; end if;
+          return new;
+        end $$`);
+      await db.execute(sql`create trigger refuse_record_disposition_audit before insert on activity_log
+        for each row execute function test_refuse_record_disposition_audit(${sql.raw(`'${action}'`)})`);
+      try {
+        expect((await dispose(fixture)).status).toBe(500);
+        expect(await snapshot(fixture)).toEqual(before);
+      } finally {
+        await db.execute(sql`drop trigger refuse_record_disposition_audit on activity_log`);
+        await db.execute(sql`drop function test_refuse_record_disposition_audit()`);
+      }
+    });
+
+    it.each(["clean", "linked PR", "work product", "receipt", "unpaid debt"])("matches real close repository exclusions for %s", async kind => {
+      const fixture = await dispositionFixture();
+      await db.update(issues).set({ executionPolicy: null }).where(eq(issues.id, fixture.issueId));
+      await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, fixture.actor.runId!));
+      await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+      if (kind === "unpaid debt") await db.insert(activityLog).values({
+        companyId: fixture.companyId, actorType: "system", actorId: "landing-debt", entityType: "issue", entityId: fixture.issueId,
+        action: "issue.repository_landing_debt", details: { landingCheckOwed: true, landingDebtDisposition: "outstanding" },
+      });
+      if (kind === "receipt") await db.insert(issueDeliveryReceipts).values({
+        companyId: fixture.companyId, sourceIssueId: fixture.issueId, provider: "github", owner: "TEA-Core", repo: "records",
+        pullRequestNumber: 1, headSha: git(fixture.worktree, "rev-parse", "HEAD"), branchName: fixture.branch,
+        recoveryReason: "Existing delivery", authorizedByActorType: "board", authorizedByActorId: "cloud-user-1", idempotencyKey: randomUUID(),
+      });
+      if (kind === "work product") await insertPullRequestProduct(fixture);
+      if (kind === "linked PR") {
+        const [object] = await db.insert(externalObjects).values({
+          companyId: fixture.companyId, providerKey: "github", objectType: "pull_request",
+          externalId: "TEA-Core/other#pull/77", data: { state: "open", draft: true },
+        }).returning();
+        await db.insert(externalObjectMentions).values({
+          companyId: fixture.companyId, sourceIssueId: fixture.issueId, sourceKind: "comment",
+          objectId: object!.id, providerKey: "github", objectType: "pull_request",
+        });
+      }
+      currentActor = fixture.actor;
+      const normal = await close(fixture.identifier);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.actor.runId!));
+      const [restored] = await db.update(issues).set({
+        status: "in_progress", completedAt: null, executionPolicy: fixture.policy, executionState: null,
+      }).where(eq(issues.id, fixture.issueId)).returning();
+      fixture.body.expectedStatusVersion = restored!.statusVersion;
+      const before = await snapshot(fixture);
+      const response = await dispose(fixture);
+      expect(response.status, JSON.stringify(response.body)).toBe(kind === "clean" ? 200 : 409);
+      // Receipt asymmetry is intentional: ordinary close accepts this own-workspace
+      // card (200); board disposition is stricter and refuses its delivery receipt (409).
+      if (kind === "receipt") {
+        expect(normal.status, JSON.stringify(normal.body)).toBe(200);
+        expect(response.status, JSON.stringify(response.body)).toBe(409);
+      } else if (kind === "clean") {
+        expect(normal.status, JSON.stringify(normal.body)).toBe(200);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+      } else expect([409, 422], JSON.stringify(normal.body)).toContain(normal.status);
+      if (kind !== "clean") expect(await snapshot(fixture)).toEqual(before);
+    });
+
+    it.each([
+      ["close_record_only", "done", false], ["cancel_record_only", "cancelled", false],
+      ["close_record_only", "done", true], ["cancel_record_only", "cancelled", true],
+    ] as const)("leaves the %s workspace to the same terminal sweep as an ordinary %s close (reclaim %s)", async (disposition, status, reclaim) => {
+      const outcome = async (kind: "ordinary" | "disposition") => {
+        const fixture = await dispositionFixture();
+        const serviceId = randomUUID();
+        await db.insert(workspaceRuntimeServices).values({
+          id: serviceId, companyId: fixture.companyId, projectId: fixture.projectId,
+          executionWorkspaceId: fixture.executionWorkspaceId, issueId: fixture.issueId,
+          scopeType: "execution_workspace", scopeId: fixture.executionWorkspaceId, serviceName: "report",
+          status: "running", lifecycle: "shared", provider: "local_process",
+        });
+        const state = async () => {
+          const [workspace] = await db.select().from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, fixture.executionWorkspaceId));
+          const [service] = await db.select().from(workspaceRuntimeServices).where(eq(workspaceRuntimeServices.id, serviceId));
+          return {
+            status: workspace!.status, closed: workspace!.closedAt !== null, cleanupReason: workspace!.cleanupReason,
+            service: service!.status, worktree: existsSync(fixture.worktree),
+          };
+        };
+        if (kind === "disposition") {
+          expect((await dispose(fixture, { ...fixture.body, disposition })).status).toBe(200);
+        } else {
+          await db.update(issues).set({ executionPolicy: null }).where(eq(issues.id, fixture.issueId));
+          await insertRuling({ companyId: fixture.companyId, issueId: fixture.issueId, authorAgentId: fixture.rulerAgentId });
+          const response = await request(app).patch(`/api/issues/${fixture.identifier}`)
+            .set("x-test-actor", JSON.stringify(fixture.board)).send({ status });
+          expect(response.status, JSON.stringify(response.body)).toBe(200);
+        }
+        const beforeSweep = await state();
+        await executionWorkspaceService(db, { workspaceReaperCooldownDays: 0, reclaimCleanWorktrees: reclaim })
+          .sweepTerminalWorkspaces();
+        return { beforeSweep, afterSweep: await state() };
+      };
+      const ordinary = await outcome("ordinary");
+      const disposed = await outcome("disposition");
+      expect(disposed).toEqual(ordinary);
+      expect(disposed.beforeSweep).toMatchObject({ status: "active", closed: false, service: "running", worktree: true });
+      expect(disposed.afterSweep).toMatchObject({
+        status: "archived", closed: true, service: reclaim ? "stopped" : "running", worktree: !reclaim,
+      });
+    });
+
+    it.each(["close_record_only", "cancel_record_only"])("runs the terminal-close wakes and sandbox teardown after %s", async disposition => {
+      const fixture = await dispositionFixture();
+      const [parent, dependent] = await db.insert(issues).values(["Parent", "Dependent"].map((title, index) => ({
+        companyId: fixture.companyId, identifier: `${fixture.identifier}-${index}`, title,
+        status: index === 0 ? "in_progress" : "blocked", priority: "medium", assigneeAgentId: fixture.rulerAgentId,
+      }))).returning();
+      await db.update(issues).set({ parentId: parent!.id }).where(eq(issues.id, fixture.issueId));
+      await db.insert(issueRelations).values({
+        companyId: fixture.companyId, issueId: fixture.issueId, relatedIssueId: dependent!.id, type: "blocks",
+      });
+      const response = await dispose(fixture, { ...fixture.body, disposition });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      const woken = wakeupSpy.mock.calls.map(([, wake]) => `${wake.reason}:${wake.payload.issueId}`).sort();
+      expect(woken).toEqual([
+        ...(disposition === "close_record_only" ? [`issue_blockers_resolved:${dependent!.id}`] : []),
+        `issue_children_completed:${parent!.id}`,
+      ]);
+      expect(sandboxDestroySpy).toHaveBeenCalledWith(expect.objectContaining({
+        companyId: fixture.companyId, issueId: fixture.issueId, executionWorkspaceId: fixture.executionWorkspaceId,
+      }));
+    });
+
+    it("keeps waking later dependents and the parent when one wake is refused", async () => {
+      const fixture = await dispositionFixture();
+      const [parent, first, second] = await db.insert(issues).values(["Parent", "First", "Second"].map((title, index) => ({
+        companyId: fixture.companyId, identifier: `${fixture.identifier}-${index}`, title,
+        status: index === 0 ? "in_progress" : "blocked", priority: "medium", assigneeAgentId: fixture.rulerAgentId,
+      }))).returning();
+      await db.update(issues).set({ parentId: parent!.id }).where(eq(issues.id, fixture.issueId));
+      await db.insert(issueRelations).values([first!, second!].map(dependent => ({
+        companyId: fixture.companyId, issueId: fixture.issueId, relatedIssueId: dependent.id, type: "blocks" as const,
+      })));
+      wakeupSpy.mockImplementationOnce(() => Promise.reject(new Error("Agent is paused")));
+      const response = await dispose(fixture);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(wakeupSpy.mock.calls.map(([, wake]) => wake.payload.issueId).sort())
+        .toEqual([parent!.id, first!.id, second!.id].sort());
+    });
+
+    it.each([
+      ["close_record_only", "done"], ["cancel_record_only", "cancelled"],
+    ])("publishes the ordinary issue.updated row for %s", async (disposition, status) => {
+      const fixture = await dispositionFixture();
+      const archivedAt = new Date(Date.now() - 1_000);
+      await db.insert(issueInboxArchives).values({
+        companyId: fixture.companyId, issueId: fixture.issueId, userId: "cloud-user-1", archivedAt,
+      });
+      const inbox = async () => (await issueService(db).list(fixture.companyId, { inboxArchivedByUserId: "cloud-user-1" }))
+        .map(row => row.id);
+      expect(await inbox()).not.toContain(fixture.issueId);
+      const events: unknown[] = [];
+      deletionEventBus.forPlugin(`test.disposition-${fixture.issueId}`)
+        .subscribe("issue.updated", { companyId: fixture.companyId }, async event => { events.push(event); });
+
+      expect((await dispose(fixture, { ...fixture.body, disposition })).status).toBe(200);
+
+      const rows = await db.select().from(activityLog).where(and(
+        eq(activityLog.entityId, fixture.issueId), eq(activityLog.action, "issue.updated"),
+      ));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ actorType: "user", actorId: "cloud-user-1", details: {
+        status, identifier: fixture.identifier, _previous: { status: "in_progress" },
+        changes: { status: { from: "in_progress", to: status } },
+      } });
+      await vi.waitFor(() => expect(events).toEqual([expect.objectContaining({
+        eventType: "issue.updated", entityId: fixture.issueId, actorId: "cloud-user-1",
+        payload: expect.objectContaining({ status, _previous: expect.objectContaining({ status: "in_progress" }) }),
+      })]));
+      await db.update(issueInboxArchives).set({ archivedAt }).where(eq(issueInboxArchives.issueId, fixture.issueId));
+      expect((await inbox()).includes(fixture.issueId)).toBe(status === "done");
+    });
+
+    it.each(["close_record_only", "cancel_record_only"])("publishes the ordinary issue.comment_added row for %s", async disposition => {
+      const fixture = await dispositionFixture();
+      const events: unknown[] = [];
+      deletionEventBus.forPlugin(`test.disposition-comment-${fixture.issueId}`)
+        .subscribe("issue.comment.created", { companyId: fixture.companyId }, async event => { events.push(event); });
+      const live: { type: string; payload: Record<string, unknown> }[] = [];
+      const unsubscribe = subscribeCompanyLiveEvents(fixture.companyId, event => {
+        live.push(event as unknown as { type: string; payload: Record<string, unknown> });
+      });
+      try {
+        expect((await dispose(fixture, { ...fixture.body, disposition })).status).toBe(200);
+      } finally {
+        unsubscribe();
+      }
+      const [comment] = await db.select().from(issueComments).where(eq(issueComments.issueId, fixture.issueId));
+      const details = { commentId: comment!.id, identifier: fixture.identifier, issueTitle: "Record the entry ruling" };
+      const rows = await db.select().from(activityLog).where(and(
+        eq(activityLog.entityId, fixture.issueId), eq(activityLog.action, "issue.comment_added"),
+      ));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ actorType: "user", actorId: "cloud-user-1", details: {
+        ...details, bodySnippet: comment!.body.slice(0, 120), authorizationReason: "allow_board_actor", updated: true,
+      } });
+      expect(live.filter(event => event.payload.action === "issue.comment_added")).toEqual([
+        expect.objectContaining({ type: "activity.logged", payload: expect.objectContaining({
+          entityType: "issue", entityId: fixture.issueId, actorId: "cloud-user-1",
+          details: expect.objectContaining(details),
+        }) }),
+      ]);
+      await vi.waitFor(() => expect(events).toEqual([expect.objectContaining({
+        eventType: "issue.comment.created", entityId: fixture.issueId, actorId: "cloud-user-1",
+        payload: expect.objectContaining(details),
+      })]));
+    });
+
+    it("clears the monitor, pending stage and recovery action and finishes the routine run", async () => {
+      const fixture = await dispositionFixture();
+      const nextCheckAt = new Date(Date.now() + 3_600_000);
+      const [routine] = await db.insert(routines).values({ companyId: fixture.companyId, title: "Report" }).returning();
+      const [run] = await db.insert(routineRuns).values({
+        companyId: fixture.companyId, routineId: routine!.id, source: "manual",
+        status: "issue_created", linkedIssueId: fixture.issueId,
+      }).returning();
+      const stage = (fixture.policy.stages as { id: string }[])[0]!;
+      const [issue] = await db.update(issues).set({
+        originKind: "routine_execution", originRunId: run!.id, monitorNextCheckAt: nextCheckAt,
+        executionPolicy: { ...fixture.policy, monitor: { nextCheckAt: nextCheckAt.toISOString(), scheduledBy: "board" } },
+        executionState: {
+          status: "pending", currentStageId: stage.id, currentStageIndex: 0, currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: fixture.rulerAgentId, userId: null },
+          returnAssignee: { type: "agent", agentId: fixture.closerAgentId, userId: null },
+          completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+        },
+      }).where(eq(issues.id, fixture.issueId)).returning();
+      const [action] = await db.insert(issueRecoveryActions).values({
+        companyId: fixture.companyId, sourceIssueId: fixture.issueId, kind: "missing_disposition",
+        ownerAgentId: fixture.closerAgentId, cause: "missing_disposition", fingerprint: randomUUID(),
+        nextAction: "Record a disposition.",
+      }).returning();
+
+      const response = await dispose(fixture, { ...fixture.body, expectedStatusVersion: issue!.statusVersion });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+
+      const [saved] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+      expect(saved).toMatchObject({ status: "done", monitorNextCheckAt: null });
+      expect(saved!.executionPolicy).not.toHaveProperty("monitor");
+      expect(saved!.executionState?.status).not.toBe("pending");
+      const [resolved] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id));
+      expect(resolved!.status).toBe("cancelled");
+      const [finished] = await db.select().from(routineRuns).where(eq(routineRuns.id, run!.id));
+      expect(finished!.status).toBe("completed");
+    });
+
+    it.each(["todo", "blocked"])("disposes an open %s card", async status => {
+      const fixture = await dispositionFixture();
+      const [issue] = await db.update(issues).set({ status }).where(eq(issues.id, fixture.issueId)).returning();
+      fixture.body.expectedStatusVersion = issue!.statusVersion;
+      const response = await dispose(fixture);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(await statusOf(fixture.issueId)).toBe("done");
+    });
+  });
 
   const BELONGS_TO_NO_CARD = "belongs to no card: it is not this card's, not one of the project's branches, not registered to another card's workspace, and not another card's rescue branch";
 
