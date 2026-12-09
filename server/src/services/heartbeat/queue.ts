@@ -1171,21 +1171,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   const claimDueTimerHeartbeat = (agent: typeof agents.$inferSelect, now: Date, intervalSec: number) =>
     claimDueTimerHeartbeatForAgent(db, agent, now, intervalSec);
 
-  function issueRunPriorityRank(priority: string | null | undefined) {
-    switch (priority) {
-      case "critical":
-        return 0;
-      case "high":
-        return 1;
-      case "medium":
-        return 2;
-      case "low":
-        return 3;
-      default:
-        return 4;
-    }
-  }
-
   async function listQueuedRunDependencyReadiness(
     companyId: string,
     queuedRuns: Array<Pick<HeartbeatRun, "contextSnapshot">>,
@@ -5045,9 +5030,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
   }
 
-  async function queuedRunDispatcherForAgent(
+  async function queuedRunDispatcherForAgent<R extends QueuedRunCandidate>(
     agent: typeof agents.$inferSelect,
-    queuedRuns: QueuedRunCandidate[],
+    queuedRuns: R[],
     dependencyReadiness: Map<string, { isDependencyReady: boolean }>,
     issueById: Map<string, { status: string; priority: string | null; updatedAt: Date; executionRunId: string | null;
       createdByUserId: string | null }>,
@@ -5062,12 +5047,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const byRun = new Map(facts.map(entry => [entry.run, entry]));
     return {
       next: () => dispatcher.next()?.run ?? null,
-      claimed: (run: QueuedRunCandidate) => { const entry = byRun.get(run); if (entry) dispatcher.claimed(entry); },
-      personRun: (run: QueuedRunCandidate) => {
+      claimed: (run: R) => { const entry = byRun.get(run); if (entry) dispatcher.claimed(entry); },
+      personRun: (run: R) => {
         const entry = byRun.get(run);
         return Boolean(entry && queuedRunDispatchClass(entry, now) === "person");
       },
-      personOrigin: (run: QueuedRunCandidate) => personOriginChecked ? byRun.get(run)?.requestedByUser ?? false : undefined,
+      personOrigin: (run: R) => personOriginChecked ? byRun.get(run)?.requestedByUser ?? false : undefined,
     };
   }
 
@@ -5187,57 +5172,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           runClass: "general",
           createdAtMs: run.createdAt.getTime(),
         };
-      const prioritizedRuns = [...queuedRuns].sort((left, right) => {
-        const leftIssueId = readNonEmptyString(
-          parseObject(left.contextSnapshot).issueId,
-        );
-        const rightIssueId = readNonEmptyString(
-          parseObject(right.contextSnapshot).issueId,
-        );
-        const leftReadiness = leftIssueId
-          ? dependencyReadiness.get(leftIssueId)
-          : null;
-        const rightReadiness = rightIssueId
-          ? dependencyReadiness.get(rightIssueId)
-          : null;
-        const leftReady = leftIssueId
-          ? (leftReadiness?.isDependencyReady ?? true)
-          : true;
-        const rightReady = rightIssueId
-          ? (rightReadiness?.isDependencyReady ?? true)
-          : true;
-        const leftIssue = leftIssueId ? issueById.get(leftIssueId) : null;
-        const rightIssue = rightIssueId ? issueById.get(rightIssueId) : null;
-        const leftRank = leftIssueId
-          ? leftReady
-            ? leftIssue?.status === "in_progress"
-              ? 0
-              : 1
-            : 3
-          : 2;
-        const rightRank = rightIssueId
-          ? rightReady
-            ? rightIssue?.status === "in_progress"
-              ? 0
-              : 1
-            : 3
-          : 2;
-        if (leftRank !== rightRank) return leftRank - rightRank;
-        const leftPriorityRank = issueRunPriorityRank(leftIssue?.priority);
-        const rightPriorityRank = issueRunPriorityRank(rightIssue?.priority);
-        if (leftPriorityRank !== rightPriorityRank)
-          return leftPriorityRank - rightPriorityRank;
-        return left.createdAt.getTime() - right.createdAt.getTime();
-      });
-
-      // Cap on: admission class first (human/board, then review/recovery, then
-      // general); the ranking above still orders runs inside a class.
-      const admissionOrder = liveRunCapEntries
-        ? [...prioritizedRuns].sort((left, right) =>
-            liveRunCapClassRank(liveRunCapEntryFor(left).runClass) -
-            liveRunCapClassRank(liveRunCapEntryFor(right).runClass))
-        : prioritizedRuns;
-
       // Router run-cap start gate, for opted-in agents only (router-run-cap.ts).
       // The reservation is held until the claimed runs are `running` in the
       // database, so another agent's claim loop counts them either way.
@@ -5250,7 +5184,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ? await routerRunCapGate.admit({
             agentId,
             companyId: agent.companyId,
-            requested: Math.min(availableSlots, admissionOrder.length),
+            requested: Math.min(availableSlots, queuedRuns.length),
           })
         : null;
       const startSlots = routerRunCapAdmission
@@ -5278,12 +5212,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const slots = { full: false };
       let claimAttempts = 0;
       try {
-        for (const queuedRun of admissionOrder) {
+        for (let queuedRun = dispatcher.next(); queuedRun; queuedRun = dispatcher.next()) {
           if (isRunAdmissionClosed()) break;
           if (claimedRuns.length >= startSlots) break;
           if (slots.full) break;
           const taskStamp = queuedRunTaskStamp(queuedRun, issueById);
           if (triedRunIds.has(queuedRun.id) || (!retryRefused && claimBackedOff(queuedRun.id, new Date(), taskStamp))) continue;
+          // Cap-waiters are full: only a higher cap class than every waiter can still be admitted.
+          if (liveRunCapDeferred.length > 0 && claimedRuns.length + liveRunCapDeferred.length >= availableSlots) {
+            const rank = liveRunCapClassRank(liveRunCapEntryFor(queuedRun).runClass);
+            if (liveRunCapDeferred.some((entry) => liveRunCapClassRank(entry.runClass) <= rank)) continue;
+          }
           if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
             capStoppedWithWorkRemaining = liveRunCapDeferred.length === 0;
             break;
@@ -5292,9 +5231,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (start.held) continue;
           claimAttempts += 1;
           triedThisPass.push(queuedRun.id);
-          // A cap-deferred run keeps its per-agent slot in line, so one agent
-          // never registers more cap-waiters than it could start.
-          if (claimedRuns.length + liveRunCapDeferred.length >= availableSlots) break;
           let releaseLiveRunCapSlot: (() => void) | null = null;
           if (liveRunCap) {
             // Gate BEFORE the claim: a run that does not fit is never claimed,
@@ -5347,6 +5283,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
       } finally {
         routerRunCapAdmission?.release();
+        // A cap-deferred run keeps its per-agent slot in line, so one agent
+        // never registers more cap-waiters than it could start.
+        liveRunCapDeferred
+          .sort((left, right) => liveRunCapClassRank(left.runClass) - liveRunCapClassRank(right.runClass))
+          .splice(availableSlots - claimedRuns.length);
       }
       if (claimedRuns.length === 0) return [];
 

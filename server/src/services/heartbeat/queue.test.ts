@@ -15,6 +15,8 @@ import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { TransactionScope } from "../../modules/wake-queue/application/ports.js";
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
+import { invalidateLiveRunCapSettingCache } from "../live-run-cap.js";
+import { RECOVERY_DISPATCH_SHARE } from "./queued-run-dispatch-order.js";
 import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -1344,5 +1346,65 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(cancelled, { suppressImmediateRecovery: true });
     expect(deps.treeControlSvc.getActivePauseHoldGate).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  async function dispatchFixture() {
+    const [company] = await db.insert(companies).values({ name: "Dispatch order", issuePrefix: "DO" }).returning();
+    const addAgent = async (name: string) => (await db.insert(agents).values({ companyId: company.id, name, role: "engineer",
+      status: "idle", adapterType: "codex_local", adapterConfig: {},
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).returning())[0]!;
+    const agent = await addAgent("Dispatch agent");
+    const addRun = async (options: { ageMs?: number; wakeReason?: string; byUser?: boolean; originKind?: string;
+      status?: string; agentId?: string } = {}) => {
+      const agentId = options.agentId ?? agent.id;
+      const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Dispatch task", status: "todo",
+        assigneeAgentId: agentId, ...(options.originKind ? { originKind: options.originKind } : {}) }).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId, source: "assignment",
+        status: "queued", requestedByActorType: options.byUser ? "user" : "system",
+        requestedByActorId: options.byUser ? "queue-test-user" : null }).returning();
+      const status = options.status ?? "queued";
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId, status,
+        invocationSource: "assignment", wakeupRequestId: wake.id, responsibleUserId: "queue-test-user",
+        createdAt: new Date(Date.now() - (options.ageMs ?? 0)), startedAt: status === "queued" ? null : new Date(),
+        contextSnapshot: { issueId: issue.id, ...(options.wakeReason ? { wakeReason: options.wakeReason } : {}) } }).returning();
+      return run!;
+    };
+    const deps = callbacks(db);
+    deps.getAgent.mockImplementation(async id => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null);
+    const dispatch = async () => {
+      invalidateLiveRunCapSettingCache();
+      const claimed = await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id);
+      return claimed.map(run => run.id);
+    };
+    return { agent, addAgent, addRun, deps, dispatch };
+  }
+
+  it("starts a person's run before an older recovery continuation with one free slot", async () => {
+    const f = await dispatchFixture();
+    await f.addRun({ ageMs: 60_000, wakeReason: "issue_continuation_needed" });
+    const person = await f.addRun({ byUser: true });
+    expect(await f.dispatch()).toEqual([person.id]);
+  });
+
+  it("gives system recovery its share after enough other starts", async () => {
+    const f = await dispatchFixture();
+    const recovery = await f.addRun({ wakeReason: "issue_continuation_needed" });
+    for (let start = 0; start < RECOVERY_DISPATCH_SHARE - 1; start += 1) await f.addRun({ status: "succeeded" });
+    await f.addRun({ ageMs: 60_000 });
+    expect(await f.dispatch()).toEqual([recovery.id]);
+  });
+
+  it("keeps the live-run cap closed to the run dispatch offers first and admits one the cap allows", async () => {
+    const f = await dispatchFixture();
+    const other = await f.addAgent("Busy agent");
+    await f.addRun({ agentId: other.id, status: "running" });
+    f.deps.instanceSettings.getLiveRunCapSetting.mockResolvedValue({ kind: "cap", value: 3 });
+    const general = await f.addRun({ ageMs: 120_000 });
+    await f.addRun({ ageMs: 60_000, wakeReason: "issue_continuation_needed", originKind: "stranded_issue_recovery" });
+    const review = await f.addRun({ originKind: "stranded_issue_recovery" });
+    expect(await f.dispatch()).toEqual([review.id]);
+    const [left] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, general.id));
+    expect(left?.status).toBe("queued");
+    invalidateLiveRunCapSettingCache();
   });
 });
