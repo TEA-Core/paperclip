@@ -1393,7 +1393,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
    * global admission order (class, then oldest) of their best queued run, so
    * a freed slot reaches the run that has waited longest in the first class.
    */
-  async function startQueuedRunsInAdmissionOrder(cutoff: Date | null) {
+  async function startQueuedRunsInAdmissionOrder(cutoff: Date | null, retryRefused = false) {
     if (!(await resolveLiveRunCap())) {
       const queuedRuns = await db
         .select({ agentId: heartbeatRuns.agentId })
@@ -1409,7 +1409,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
       for (const agentId of agentIds) {
-        await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true });
+        await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true, retryRefused });
       }
       return;
     }
@@ -1424,7 +1424,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .sort((left, right) => compareLiveRunCapPrecedence(left, right, Date.now()))
       .map((candidate) => candidate.agentId);
     for (const agentId of new Set([...exemptAgentIds, ...countedAgentIds])) {
-      await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true });
+      await startNextQueuedRunForAgent(agentId, { fromAdmissionDrive: true, retryRefused });
     }
   }
 
@@ -4908,7 +4908,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
     }
 
-    await startQueuedRunsInAdmissionOrder(cutoff);
+    await startQueuedRunsInAdmissionOrder(cutoff, true);
   }
 
   // Startup fast path: start queued turns that never executed, on agents with
@@ -5073,12 +5073,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function startNextQueuedRunForAgent(
     agentId: string,
-    startOptions: { fromAdmissionDrive?: boolean; triedRunIds?: ReadonlySet<string> } | boolean = {},
+    startOptions: { fromAdmissionDrive?: boolean; retryRefused?: boolean; triedRunIds?: ReadonlySet<string> } | boolean = {},
   ) {
     const fromAdmissionDrive = typeof startOptions === "object" && startOptions.fromAdmissionDrive === true;
     // The admission drive is the recovery path that restores inline setup
     // cards for retained queued turns; attach the setup request there too.
     const attachSetupRequest = startOptions === true || fromAdmissionDrive;
+    const retryRefused = typeof startOptions === "object" && startOptions.retryRefused === true;
     const triedRunIds = (typeof startOptions === "object" && startOptions.triedRunIds) || new Set<string>();
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return [];
     const cutoff = await getWorktreeExecutionCutoff();
@@ -5132,6 +5133,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ),
         )
         .orderBy(asc(heartbeatRuns.createdAt));
+      forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
 
@@ -5281,7 +5283,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (claimedRuns.length >= startSlots) break;
           if (slots.full) break;
           const taskStamp = queuedRunTaskStamp(queuedRun, issueById);
-          if (triedRunIds.has(queuedRun.id) || claimBackedOff(queuedRun.id, new Date(), taskStamp)) continue;
+          if (triedRunIds.has(queuedRun.id) || (!retryRefused && claimBackedOff(queuedRun.id, new Date(), taskStamp))) continue;
           if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
             capStoppedWithWorkRemaining = liveRunCapDeferred.length === 0;
             break;
@@ -5332,6 +5334,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           if (!claimed) {
             await start.release();
+            if (slots.full) break;
             noteDeclinedAgedClaim(queuedRun, "claim_declined");
             backOffClaim(queuedRun, dispatcher.personRun(queuedRun), taskStamp);
             continue;
@@ -5382,6 +5385,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (capStoppedWithWorkRemaining && !isRunAdmissionClosed()) {
           void startNextQueuedRunForAgent(agentId, {
             fromAdmissionDrive,
+            retryRefused,
             triedRunIds: new Set([...triedRunIds, ...triedThisPass]),
           }).catch((err) => logger.warn(
             { err, agentId }, "queued claim continuation pass failed; the next recovery pass retries"));
