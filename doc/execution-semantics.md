@@ -614,8 +614,8 @@ live, and when the silent-run hard-stop, stale-lock sweep, checkout self-heal,
 issue release, or admin force-release clears the lock. A promotion-only visit
 does not reopen a `done` or `cancelled` card. A promotion-only visit whose
 transaction PostgreSQL aborts as a deadlock victim (`40P01`) is retried, for at
-most three attempts; other errors are not retried by that visit. When the releasing run failed
-workspace validation, held wakes on a `done` or `cancelled` card are marked
+most three attempts; other errors are not retried by that visit. When the
+releasing run failed workspace validation, held wakes on a `done` or `cancelled` card are marked
 `skipped` with reason `issue_closed_workspace_validation_failed` instead of
 promoted, and held wakes on an open card stay deferred once the card's
 consecutive pre-adapter setup failures reach their bound. The stale-lock sweep also visits
