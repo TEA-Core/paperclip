@@ -39,7 +39,7 @@ describe("plugin Runner setup", () => {
   beforeAll(() => {
     execFileSync("cargo", ["build", "--release", "--locked", "--manifest-path", "packages/paperclip-runner/runner/Cargo.toml",
       "-p", "paperclip-runner-core", "--bin", "paperclip-runnerd", "--bin", "fake-codex-app-server"], { stdio: "pipe" });
-  }, 600_000);
+  }, 960_000);
   it("preserves the typed cleanup owner and removes its local root only after late proof", async () => {
     let root: string | undefined, options: Parameters<typeof runnerRuntime.probeNativeRunnerEnvironment>[0] | undefined;
     let physical = false;

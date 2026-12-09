@@ -6836,6 +6836,7 @@ describe("IssueDetail", () => {
       ).find((button) => button.textContent?.trim() === "Copy as markdown");
       expect(copyButton).toBeTruthy();
 
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       await act(async () => {
         copyButton!.click();
         await Promise.resolve();
@@ -6850,6 +6851,7 @@ describe("IssueDetail", () => {
         }),
       );
     } finally {
+      vi.useRealTimers();
       if (originalClipboard) {
         Object.defineProperty(navigator, "clipboard", originalClipboard);
       } else {
