@@ -16,11 +16,13 @@ the tracked product source is not edited. Each row names its killing test in
 whose test is in `status-card-evaluation-work.test.ts`.
 
 Run limits: one container at a time, Node 24, `--cpus=4 --memory=8g
---memory-swap=8g --network=none`, Vitest `--maxWorkers=1`. The notification proof
-uses `--cpus=1` with the same memory cap. All databases are disposable embedded
-PostgreSQL instances. Repetitions expand only the selected test in a temporary
-overlay, retain the suite's ordinary per-test teardown, and use
-`--sequence.shuffle --sequence.seed=1399`.
+--memory-swap=8g --network=none`, Vitest `--maxWorkers=1`. All 42 catalog
+variants use four CPUs. All databases are disposable embedded PostgreSQL.
+Each of the 44 owned retry/notification cases passes 50 repetitions at one
+CPU and 50 at four CPUs, with the same memory cap. Temporary test overlays
+retain ordinary per-test teardown. Each CPU profile uses five ten-repeat
+batches, `--sequence.shuffle`, and seeds 1400 through 1404. Raw JSON reports
+and per-case counts are independently audited; each profile has 2200 passes.
 
 ## Statement and branch mutants
 
@@ -83,17 +85,28 @@ the saved wake stays deferred, and no successor run is created. A later UPDATE
 lock is insufficient: without the earlier SELECT lock, the promotion reads the
 old open state and queues a successor after the close commits.
 
-The notification test freezes the application clock after a fully awaited idle
-registration. Real PostgreSQL completion may take arbitrarily many event-loop
-turns within the existing test budget. The test asserts no evaluation at 999 ms,
-one company-scoped evaluation at 1000 ms, completed reconciliation and no
-remaining deadline. It does not convert real CPU/SQL latency into fake time.
+The notification test injects a manual scheduler and freezes only the application
+clock. An explicit coordinator pass-completion signal and event-loop phase
+barrier await SQL reconciliation; there is no wall-clock arrival budget.
+The test pins no evaluation at 999 ms, one scoped evaluation at 1000 ms,
+completed reconciliation and no remaining deadline.
 
 ## Timer ownership and equivalent mutations
 
 The retry has one timer site: awaited `node:timers/promises.setTimeout`. Node
 owns that timer's cleanup; this closure has no separate `clearTimeout` statement.
-R28 detects an added pending timer by async-resource ownership after settlement.
+R28 detects an added pending timer with fake timers after a synthetic committed
+transaction result. Real SQL runs outside that clock; no fixed sleeps or
+async-resource destruction-turn budget are needed.
 No surviving mutant is classified as equivalent. Algebraic rewrites with the
 same delays (for example, `attempt === 0 ? 25 : 50` within the permitted two
 sleeps) are equivalent and are not counted as mutation proofs.
+
+## Complete release-function awaits
+
+The generated [full await inventory](heartbeat-promotion-await-sites.md) parses
+every lexical await in `releaseIssueExecutionAndPromote`. It validates the
+promotion-only and closed-card gates before excluding primary recovery paths.
+Each reachable site has a one-token await mutant and a named consumer test.
+Run `node server/src/__tests__/helpers/promotion-await-inventory.mjs --write`
+to regenerate it; an unclassified await is an error.

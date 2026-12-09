@@ -2,7 +2,7 @@ import { budgetService, flushBudgetEvaluationWork } from "../services/budgets.js
 import { documentService } from "../services/documents.js";
 import { projectService } from "../services/projects.js";
 import * as companySearch from "../services/company-search.js";
-import { setImmediate as immediate, setTimeout as realDelay } from "node:timers/promises";
+import { setImmediate as immediate } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,8 @@ import { statusCardService } from "../services/status-cards.js";
 import { issueService } from "../services/issues.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
+import * as schedulerModule from "../services/work-scheduler.js";
+import { createManualWorkScheduler } from "./helpers/manual-work-scheduler.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_STATUS_CARD_EVALUATION_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -66,9 +68,17 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.delete(instanceSettings); await db.delete(projects); await db.delete(agents); await db.delete(companyMemberships); await db.delete(companies);
   });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
-  async function start(service = statusCardEvaluationService(db, { wakeup })) {
+  async function start(service = statusCardEvaluationService(db, { wakeup }), afterPass?: () => void) {
     coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => !draining, canReconcile: () => true,
       onError: error => errors.push(error) });
+    if (afterPass) {
+      const register = coordinator.register.bind(coordinator);
+      coordinator.register = (queue, task) => register(queue, { ...task, nextRunAt() {
+        const next = task.nextRunAt?.();
+        afterPass();
+        return next ?? null;
+      } });
+    }
     evaluation = service;
     cardWorker = registerStatusCardEvaluationWork(coordinator, { ...service, run: signal => {
       const work = service.run(signal);
@@ -432,18 +442,28 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   }, 30_000);
 
   it("runs a notification-only hint after the coalesce window without a saved deadline", async () => {
-    const service = statusCardEvaluationService(db, { wakeup });
-    const runs = vi.spyOn(service, "run");
-    await start(service);
-    await card();
-    await quiet();
-    expect(await service.next()).toBeNull();
-    expect(coordinator!.nextWakeAt()).toBeNull();
-    await coordinator!.stop(); coordinator = undefined;
     const now = Date.now();
     vi.useRealTimers();
     vi.useFakeTimers({ now, toFake: ["Date"] });
-    await start(service);
+    const driver = createManualWorkScheduler();
+    const factoryMock = vi.spyOn(schedulerModule, "createWorkScheduler").mockReturnValue(driver.scheduler);
+    const runDue = async () => {
+      await driver.runDue(Date.now()); expect(errors).toEqual([]);
+    };
+    const reconcile = async () => {
+      for (let next = coordinator!.nextWakeAt(); next !== null; next = coordinator!.nextWakeAt()) {
+        vi.setSystemTime(next);
+        await runDue();
+      }
+    };
+    const service = statusCardEvaluationService(db, { wakeup });
+    const runs = vi.spyOn(service, "run");
+    await card();
+    try { await start(service, driver.afterPass); }
+    finally { factoryMock.mockRestore(); }
+    await reconcile();
+    expect(await service.next()).toBeNull();
+    expect(coordinator!.nextWakeAt()).toBeNull();
     runs.mockClear();
     const factory = companySearch.companySearchService;
     const searchedCompanies: string[] = [];
@@ -452,30 +472,20 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       search.search = async (...args) => { searchedCompanies.push(args[0]); return actual(...args); };
       return search;
     });
-    const until = async (condition: () => boolean) => {
-      for (let turn = 0; turn < 1000 && !condition(); turn++) await realDelay(10);
-      expect(condition()).toBe(true);
-    };
     service.changed(new Set([`changes:${companyId}`]));
     const notifiedAt = Date.now();
     cardWorker.wake();
-    await realDelay(0);
-    await until(() => (coordinator!.nextWakeAt() ?? 0) > notifiedAt);
+    await runDue();
     expect(coordinator!.nextWakeAt()).toBe(notifiedAt + 1000);
     expect(runs).not.toHaveBeenCalled();
     vi.setSystemTime(notifiedAt + 999);
-    await realDelay(0);
+    expect(driver.hasDue(Date.now())).toBe(false);
     expect(runs).not.toHaveBeenCalled();
     vi.setSystemTime(notifiedAt + 1000);
-    await until(() => runs.mock.calls.length > 0);
-    await Promise.allSettled([...evaluations]);
+    await runDue();
     expect(runs).toHaveBeenCalledOnce();
     expect(searchedCompanies).toEqual([companyId]);
-    await until(() => {
-      const next = coordinator!.nextWakeAt();
-      if (next !== null && next > Date.now()) vi.setSystemTime(next);
-      return cardWorker.reconciliationSnapshot().reconciled && next === null;
-    });
+    await reconcile();
     expect(coordinator!.nextWakeAt()).toBeNull();
     expect(errors).toEqual([]);
   }, 30_000);

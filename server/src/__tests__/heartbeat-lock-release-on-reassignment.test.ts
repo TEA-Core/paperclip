@@ -16,6 +16,11 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
+  nativeRunFinalizations,
+  routines,
+  issueTreeHolds,
+  issueTreeHoldMembers,
+  issueRecoveryActions,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -28,7 +33,9 @@ import { normalizeIssueExecutionPolicy } from "../services/issue-execution-polic
 import { issueService } from "../services/issues.ts";
 import { createHeartbeatRunControl } from "../services/heartbeat/run-control.js";
 import { callbacks } from "../services/heartbeat/__tests__/run-control-fixtures.js";
-import { createHook } from "node:async_hooks";
+import * as heartbeatModule from "../services/heartbeat.ts";
+import * as executionBlocker from "../services/execution-blocker.js";
+import * as nativeReview from "../services/native-runtime/native-review-participant.js";
 import { setImmediate as immediateTurn } from "node:timers/promises";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
@@ -38,6 +45,7 @@ const mockRetryDelays = vi.hoisted(() => ({
   calls: [] as number[],
   onDelay: null as null | ((ms: number) => Promise<void>),
   controlled: false,
+  onPending: null as null | ((entry: { ms: number; resolve: () => void }) => void),
   pending: [] as Array<{ ms: number; resolve: () => void }>,
 }));
 
@@ -50,10 +58,13 @@ vi.mock("node:timers/promises", async () => {
         mockRetryDelays.calls.push(args[0] as number);
         if (mockRetryDelays.onDelay) await mockRetryDelays.onDelay(args[0] as number);
         if (mockRetryDelays.controlled) {
-          return new Promise<void>(resolve => {
-            mockRetryDelays.pending.push({ ms: args[0] as number, resolve });
-          });
+          const pending = Promise.withResolvers<void>();
+          const entry = { ms: args[0] as number, resolve: pending.resolve };
+          mockRetryDelays.pending.push(entry);
+          mockRetryDelays.onPending?.(entry);
+          return pending.promise;
         }
+        return args[1];
       }
       return actual.setTimeout(...args);
     },
@@ -262,9 +273,25 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     });
     // This PATCH does not access attachment storage.
     const unusedStorage = {} as Parameters<typeof issueRoutes>[1];
-    client.use("/api", issueRoutes(db, unusedStorage, {}));
+    const stageWake = Promise.withResolvers<{ ok: true } | { ok: false; error: unknown }>();
+    const createHeartbeat = heartbeatModule.heartbeatService;
+    const factory = vi.spyOn(heartbeatModule, "heartbeatService").mockImplementationOnce((owner, options) => {
+      const service = createHeartbeat(owner, options);
+      return {
+        ...service,
+        wakeup(...args) {
+          const work = service.wakeup(...args);
+          if (args[1]?.contextSnapshot?.source === "issue.execution_stage") {
+            void work.then(() => stageWake.resolve({ ok: true }), error => stageWake.resolve({ ok: false, error }));
+          }
+          return work;
+        },
+      };
+    });
+    try { client.use("/api", issueRoutes(db, unusedStorage, {})); }
+    finally { factory.mockRestore(); }
     client.use(errorHandler);
-    return { ...seeded, policy, busyRun, client };
+    return { ...seeded, policy, busyRun, client, stageWake: stageWake.promise };
   }
 
   it("retains the resolved unscoped issuer while real post-commit cancellation is blocked", async () => {
@@ -512,7 +539,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     ["after exhausted deadlocks", 3, "40P01"],
     ["after a non-retryable failure", 1, "P0001"],
   ] as const)("retains a checkout-only saved handoff without borrowing header cancellation authority %s", async (_label, failures, code) => {
-    const { coderAgentId, reviewerAgentId, issueId, holderRunId, client } =
+    const { reviewerAgentId, issueId, holderRunId, client, stageWake } =
       await seedStageHandoff(() => ({ issueId: randomUUID(), wakeReason: "issue_assigned" }));
     await db.update(issues).set({
       checkoutRunId: holderRunId, executionRunId: null,
@@ -522,16 +549,12 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       status: "done", comment: "Review passed with a durable legacy checkout binding.",
     });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(await stageWake).toEqual({ ok: true });
     expect((await heartbeat.getRun(holderRunId))?.status).toBe("running");
     const [saved] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(saved).toMatchObject({
       status: "in_review", assigneeAgentId: reviewerAgentId,
       checkoutRunId: null, executionRunId: holderRunId,
-    });
-    await heartbeat.wakeup(reviewerAgentId, {
-      source: "automation", reason: "issue_assigned", payload: { issueId },
-      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
-      requestedByActorType: "agent", requestedByActorId: coderAgentId,
     });
     const [deferred] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.agentId, reviewerAgentId),
@@ -543,6 +566,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       await db.execute(sql.raw(`CREATE FUNCTION test_checkout_promotion_failure() RETURNS trigger
         LANGUAGE plpgsql AS $$ BEGIN
           IF NEW.context_snapshot->>'issueId' = '${issueId}'
+            AND NEW.wakeup_request_id = '${deferred!.id}'
             AND nextval('test_checkout_promotion_faults') <= ${failures} THEN
             RAISE EXCEPTION USING ERRCODE = '${code}', MESSAGE = 'test promotion transaction failure';
           END IF;
@@ -582,7 +606,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
   });
 
   async function seedSavedHandoff() {
-    const { coderAgentId, reviewerAgentId, issueId, holderRunId, client } =
+    const { coderAgentId, reviewerAgentId, issueId, holderRunId, client, stageWake } =
       await seedStageHandoff(() => ({ issueId: randomUUID(), wakeReason: "issue_assigned" }));
     await db.update(issues).set({
       checkoutRunId: holderRunId, executionRunId: null,
@@ -592,11 +616,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       status: "done", comment: "Review passed with a durable legacy checkout binding.",
     });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
-    await heartbeat.wakeup(reviewerAgentId, {
-      source: "automation", reason: "issue_assigned", payload: { issueId },
-      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
-      requestedByActorType: "agent", requestedByActorId: coderAgentId,
-    });
+    expect(await stageWake).toEqual({ ok: true });
     const [deferred] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.agentId, reviewerAgentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -605,13 +625,13 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     return { coderAgentId, reviewerAgentId, issueId, holderRunId, deferred };
   }
 
-  async function installRetryFaults(issueId: string, codes: string[]) {
+  async function installRetryFaults(issueId: string, wakeId: string, codes: string[]) {
     const literals = codes.map(code => `'${code}'`).join(", ");
     await db.execute(sql.raw("CREATE SEQUENCE test_retry_faults"));
     await db.execute(sql.raw(`CREATE FUNCTION test_retry_fault() RETURNS trigger
       LANGUAGE plpgsql AS $$ DECLARE n int;
       BEGIN
-        IF NEW.context_snapshot->>'issueId' = '${issueId}' THEN
+        IF NEW.context_snapshot->>'issueId' = '${issueId}' AND NEW.wakeup_request_id = '${wakeId}' THEN
           n := nextval('test_retry_faults');
           IF n <= ${codes.length} THEN
             RAISE EXCEPTION USING ERRCODE = (ARRAY[${literals}])[n],
@@ -639,7 +659,39 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     mockRetryDelays.calls.length = 0;
     mockRetryDelays.onDelay = onDelay ?? null;
     mockRetryDelays.armed = true;
-    return () => { mockRetryDelays.armed = false; mockRetryDelays.onDelay = null; };
+    return () => {
+      mockRetryDelays.armed = false;
+      mockRetryDelays.onDelay = null;
+    };
+  }
+
+  function controlRetryDelays() {
+    const disarm = armRetryDelays();
+    const arrivals: Array<{ ms: number; resolve: () => void }> = [];
+    let waiting: ((entry: { ms: number; resolve: () => void }) => void) | undefined;
+    mockRetryDelays.controlled = true;
+    mockRetryDelays.onPending = entry => {
+      if (waiting) { const resolve = waiting; waiting = undefined; resolve(entry); }
+      else arrivals.push(entry);
+    };
+    return {
+      next(release: Promise<unknown>) {
+        const arrival = arrivals.shift();
+        if (arrival) return Promise.resolve(arrival);
+        const pending = Promise.withResolvers<{ ms: number; resolve: () => void }>();
+        waiting = pending.resolve;
+        return Promise.race([
+          pending.promise,
+          release.then(() => { throw new Error("expected a retry delay before release settlement"); }),
+        ]);
+      },
+      releaseAll() {
+        mockRetryDelays.controlled = false;
+        mockRetryDelays.onPending = null;
+        for (const entry of mockRetryDelays.pending.splice(0)) entry.resolve();
+      },
+      restore: disarm,
+    };
   }
 
 
@@ -670,7 +722,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
 
   it("retries a promotion-only release after exactly 25 ms and then 50 ms", async () => {
     const { issueId, holderRunId, deferred } = await seedSavedHandoff();
-    await installRetryFaults(issueId, ["40P01", "40P01"]);
+    await installRetryFaults(issueId, deferred!.id, ["40P01", "40P01"]);
     const disarm = armRetryDelays();
     try {
       await directPromotion(holderRunId, issueId);
@@ -683,8 +735,8 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
   });
 
   it("does not sleep after the third deadlocked promotion attempt and throws that attempt's error", async () => {
-    const { issueId, holderRunId } = await seedSavedHandoff();
-    await installRetryFaults(issueId, ["40P01", "40P01", "40P01"]);
+    const { issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await installRetryFaults(issueId, deferred!.id, ["40P01", "40P01", "40P01"]);
     const disarm = armRetryDelays();
     try {
       const error = await directPromotion(holderRunId, issueId)
@@ -699,7 +751,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
 
   it("throws the second attempt's error when a deadlock is followed by a serialization failure", async () => {
     const { issueId, holderRunId, deferred } = await seedSavedHandoff();
-    await installRetryFaults(issueId, ["40P01", "40001"]);
+    await installRetryFaults(issueId, deferred!.id, ["40P01", "40001"]);
     const disarm = armRetryDelays();
     try {
       const error = await directPromotion(holderRunId, issueId)
@@ -717,7 +769,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
 
   it("applies the closed-issue gate on a retry after a deadlock", async () => {
     const { reviewerAgentId, issueId, holderRunId, deferred } = await seedSavedHandoff();
-    await installRetryFaults(issueId, ["40P01"]);
+    await installRetryFaults(issueId, deferred!.id, ["40P01"]);
     let closed = false;
     const disarm = armRetryDelays(async () => {
       if (closed) return;
@@ -739,15 +791,20 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     } finally { disarm(); await dropRetryFaults(); }
   });
 
-  function controlWithTransactionFaults(faults: unknown[], successfulPrefix = 0) {
+  function controlWithTransactionFaults(faults: unknown[], successfulPrefix = 0, commit?: () => Promise<unknown>) {
     let calls = 0;
+    const pending = new Set<Promise<unknown>>();
     const proxied = new Proxy(db, {
       get(target, prop) {
         if (prop === "transaction") {
-          return async (...args: unknown[]) => {
+          return (...args: unknown[]) => {
             calls += 1;
-            if (calls > successfulPrefix && calls <= successfulPrefix + faults.length) throw faults[calls - successfulPrefix - 1];
-            return (target.transaction as (...inner: unknown[]) => Promise<unknown>)(...args);
+            const work = calls > successfulPrefix && calls <= successfulPrefix + faults.length
+              ? Promise.reject(faults[calls - successfulPrefix - 1])
+              : commit ? commit() : (target.transaction as (...inner: unknown[]) => Promise<unknown>)(...args);
+            pending.add(work);
+            void work.then(() => pending.delete(work), () => pending.delete(work));
+            return work;
           };
         }
         const value = Reflect.get(target, prop, target);
@@ -759,6 +816,14 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       control: createHeartbeatRunControl(proxied as unknown as typeof db, dependencies),
       calls: () => calls,
       dependencies,
+      async settle() {
+        let generation: number;
+        do {
+          generation = calls;
+          await Promise.allSettled([...pending]);
+          await immediateTurn();
+        } while (pending.size > 0 || calls !== generation);
+      },
     };
   }
 
@@ -771,6 +836,139 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     return { companyId, agentId, issueId, run: run! };
   }
+
+  async function seedPromotionReceipt() {
+    const fixture = await seedPromotionOnlyRun();
+    await db.update(companies).set({ defaultResponsibleUserId: "responsible-user" })
+      .where(eq(companies.id, fixture.companyId));
+    await db.insert(companyMemberships).values({ companyId: fixture.companyId, principalType: "user",
+      principalId: "responsible-user", status: "active", membershipRole: "member" });
+    const [recipient] = await db.insert(agents).values({ companyId: fixture.companyId, name: "Recipient",
+      role: "general", status: "idle", adapterType: "process", adapterConfig: {} }).returning();
+    await db.update(issues).set({ assigneeAgentId: recipient!.id }).where(eq(issues.id, fixture.issueId));
+    await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.run.id));
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: fixture.companyId,
+      agentId: recipient!.id, source: "automation", reason: "issue_execution_deferred",
+      status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: fixture.issueId, _paperclipWakeContext: {
+        issueId: fixture.issueId, wakeReason: "issue_assigned" } } }).returning();
+    return { ...fixture, recipient: recipient!, wake: wake! };
+  }
+
+  it.each([
+    "hydrated source", "finalized native source", "queue interrupt", "terminated recipient",
+    "subtree pause", "mixed live comments", "consumed comment", "routine owner",
+  ] as const)("settles promotion policy for %s before returning its durable outcome", async scenario => {
+    const { companyId, issueId, run, recipient, wake } = await seedPromotionReceipt();
+    const { control } = controlWithTransactionFaults([]);
+    let liveCommentId: string | undefined;
+    if (scenario === "finalized native source") {
+      await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId,
+        errorCode: "external_chat_continuation" }).where(eq(heartbeatRuns.id, run.id));
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: run.id, phase: "committed" });
+    }
+    if (scenario === "queue interrupt") {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId,
+        authorUserId: "responsible-user", body: "Finish this interrupted queue" }).returning();
+      await db.update(agentWakeupRequests).set({ requestedByActorType: "user", requestedByActorId: "responsible-user",
+        payload: withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
+          issueId, wakeReason: "issue_commented", wakeCommentIds: [comment!.id] } }, [comment!.id]),
+      }).where(eq(agentWakeupRequests.id, wake.id));
+      await db.update(heartbeatRuns).set({ agentId: recipient.id,
+        resultJson: { queuedCommentInterruptQueueId: wake.id,
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, run.id));
+    }
+    if (scenario === "terminated recipient") {
+      await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, recipient.id));
+    }
+    if (scenario === "subtree pause") {
+      const [hold] = await db.insert(issueTreeHolds).values({ companyId, rootIssueId: issueId, mode: "pause" }).returning();
+      await db.insert(issueTreeHoldMembers).values({ companyId, holdId: hold!.id, issueId,
+        issueTitle: "Promotion retry", issueStatus: "in_review", assigneeAgentId: recipient.id });
+    }
+    if (scenario === "mixed live comments" || scenario === "consumed comment") {
+      const at = new Date("2026-01-01T00:00:00Z");
+      await db.update(heartbeatRuns).set({ createdAt: new Date("2025-12-31T00:00:00Z"),
+        startedAt: new Date("2025-12-31T00:00:00Z"), finishedAt: new Date("2026-01-01T01:00:00Z") })
+        .where(eq(heartbeatRuns.id, run.id));
+      const [live, discarded] = await db.insert(issueComments).values([
+        { companyId, issueId, authorUserId: scenario === "mixed live comments" ? null : "responsible-user",
+          createdByRunId: scenario === "mixed live comments" ? run.id : null, body: "Deliver this", createdAt: at, updatedAt: at },
+        { companyId, issueId, authorUserId: "responsible-user", body: "Discarded", deletedAt: at, createdAt: at, updatedAt: at },
+      ]).returning();
+      liveCommentId = live!.id;
+      const commentIds = scenario === "mixed live comments" ? [discarded!.id, live!.id] : [live!.id];
+      await db.update(agentWakeupRequests).set({
+        requestedByActorType: "user", requestedByActorId: "responsible-user",
+        payload: withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
+          issueId, wakeReason: "issue_commented", wakeCommentIds: commentIds } }, commentIds),
+      }).where(eq(agentWakeupRequests.id, wake.id));
+      if (scenario === "consumed comment") {
+        await db.insert(heartbeatRuns).values({ companyId, agentId: recipient.id, status: "succeeded",
+          retryOfRunId: run.id, startedAt: new Date("2026-01-02T00:00:00Z"), finishedAt: new Date("2026-01-03T00:00:00Z"),
+          contextSnapshot: { issueId, wakeCommentIds: [live!.id] } });
+      }
+    }
+    if (scenario === "routine owner") {
+      await db.insert(authUsers).values({ id: "routine-owner", name: "Routine owner", email: "routine-owner@example.test",
+        createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "routine-owner",
+        status: "active", membershipRole: "member" });
+      const [routine] = await db.insert(routines).values({ companyId, title: "Saved routine",
+        responsibleUserId: "routine-owner", assigneeAgentId: recipient.id }).returning();
+      await db.update(issues).set({ originKind: "routine_execution", originId: routine!.id, originRunId: null })
+        .where(eq(issues.id, issueId));
+    }
+    const source = await heartbeat.getRun(run.id);
+    await control.releaseIssueExecutionAndPromote(
+      scenario === "hydrated source" ? { id: run.id, companyId } : source!,
+      { suppressImmediateRecovery: true, resumeStrandedQueue: scenario === "finalized native source" }, issueId,
+    );
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+    const rejected = ["terminated recipient", "subtree pause", "consumed comment"].includes(scenario);
+    if (rejected) {
+      expect(saved).toMatchObject({ status: scenario === "terminated recipient" ? "failed" : "cancelled", runId: null });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake.id))).toEqual([]);
+    } else {
+      expect(saved).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, saved!.runId!));
+      expect(promoted).toMatchObject({ agentId: recipient.id, status: "queued", sessionIdBefore: null,
+        responsibleUserId: scenario === "routine owner" ? "routine-owner" : "responsible-user" });
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionRunId).toBe(promoted!.id);
+      if (scenario === "mixed live comments") expect(promoted!.contextSnapshot?.wakeCommentIds).toEqual([liveCommentId]);
+    }
+  });
+
+  it.each(["execution blocker", "native review provenance"] as const)(
+    "revalidates a saved wake when a deadlock at %s precedes a new no-replay hold", async dependency => {
+      const { companyId, issueId, run, wake } = await seedPromotionReceipt();
+      if (dependency === "native review provenance") {
+        await db.update(agentWakeupRequests).set({ payload: { issueId, _paperclipWakeContext: {
+          issueId, wakeReason: "issue_assigned", nativeReviewInteractionId: randomUUID(), nativeReviewDecisionId: randomUUID(),
+        } } }).where(eq(agentWakeupRequests.id, wake.id));
+      }
+      const source = await heartbeat.getRun(run.id);
+      const { control } = controlWithTransactionFaults([]);
+      const deadlock = { code: "40P01" };
+      const fault = dependency === "execution blocker"
+        ? vi.spyOn(executionBlocker, "getExecutionBlocker").mockRejectedValueOnce(deadlock)
+        : vi.spyOn(nativeReview, "bindNativeReviewCommitterWakeToRun").mockRejectedValueOnce(deadlock);
+      const disarm = armRetryDelays(async () => {
+        await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+          kind: "active_run_watchdog", ownerType: "board", cause: "uncertain_provider_action",
+          status: "resolved", fingerprint: randomUUID(), evidence: { automaticRecovery: { replay: "blocked" } },
+          nextAction: "Do not replay the stopped turn.",
+        });
+      });
+      try {
+        await control.releaseIssueExecutionAndPromote(source!, { suppressImmediateRecovery: true }, issueId);
+        expect(mockRetryDelays.calls).toEqual([25]);
+        expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0])
+          .toMatchObject({ status: "deferred_issue_execution", runId: null });
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake.id))).toEqual([]);
+      } finally { fault.mockRestore(); disarm(); }
+    },
+  );
 
   it("recognizes a direct deadlock without a cause", async () => {
     const { issueId, run } = await seedPromotionOnlyRun();
@@ -817,16 +1015,35 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     const holder = await heartbeat.getRun(holderRunId);
     const { control, calls, dependencies } = controlWithTransactionFaults([{ code: "40P01" }]);
     const disarm = armRetryDelays();
+    const dispatch = Promise.withResolvers<(typeof heartbeatRuns.$inferSelect)[]>();
+    const entered = Promise.withResolvers<void>();
+    vi.mocked(dependencies.startNextQueuedRunForAgent).mockImplementationOnce(() => {
+      entered.resolve();
+      return dispatch.promise;
+    });
+    let settled = false;
+    const release = control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true }, issueId)
+      .then(() => { settled = true; return null; }, error => { settled = true; return error; });
     try {
-      await control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true }, issueId);
+      await Promise.race([entered.promise,
+        release.then(() => { throw new Error("expected dispatch before release settlement"); })]);
+      await immediateTurn();
+      expect(settled).toBe(false);
       expect(calls()).toBe(2);
       const [promoted] = await db.select().from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.id, deferred!.id));
       expect(promoted).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
       expect(promoted.runId).toBeTruthy();
+      expect(await heartbeat.getRun(promoted.runId!)).toMatchObject({
+        sessionIdBefore: null, responsibleUserId: "responsible-user",
+      });
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBe(promoted.runId);
       expect(dependencies.startNextQueuedRunForAgent).toHaveBeenCalledExactlyOnceWith(reviewerAgentId);
-    } finally { disarm(); }
+    } finally {
+      dispatch.resolve([]);
+      expect(await release).toBeNull();
+      disarm();
+    }
   });
 
   it("waits for the issue row before reading a concurrent close on a retry", async () => {
@@ -848,12 +1065,15 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     const disarm = armRetryDelays();
     const promotion = control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true }, issueId)
       .then(() => null, error => error);
+    let promotionSettled = false;
+    void promotion.then(() => { promotionSettled = true; });
     try {
-      await vi.waitFor(async () => {
+      for (;;) {
         const waiting = await db.execute(sql`SELECT pid FROM pg_stat_activity
           WHERE datname = current_database() AND ${closerPid} = ANY(pg_blocking_pids(pid))`);
-        expect(waiting).toHaveLength(1);
-      }, { timeout: 10_000 });
+        if (waiting.length > 0) { expect(waiting).toHaveLength(1); break; }
+        expect(promotionSettled, "promotion must reach the held row before it settles").toBe(false);
+      }
     } finally {
       barrier.emit("release");
       await closer;
@@ -874,7 +1094,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
 
   it("applies the cancelled-issue gate on a retry after a deadlock", async () => {
     const { issueId, holderRunId, deferred } = await seedSavedHandoff();
-    await installRetryFaults(issueId, ["40P01"]);
+    await installRetryFaults(issueId, deferred!.id, ["40P01"]);
     const disarm = armRetryDelays(async () => {
       await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
     });
@@ -898,26 +1118,26 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
         .where(eq(issues.id, issueId));
     }
     const holder = await heartbeat.getRun(holderRunId);
-    const { control, dependencies } = controlWithTransactionFaults([{ code: "40P01" }], 1);
+    const { control, dependencies, settle } = controlWithTransactionFaults([{ code: "40P01" }], 1);
     dependencies.getRun.mockResolvedValue(holder);
-    const disarm = armRetryDelays();
-    mockRetryDelays.controlled = true;
+    const delays = controlRetryDelays();
     let settled = false;
     const release = control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true })
       .then(() => { settled = true; return null; }, error => { settled = true; return error; });
     try {
-      await vi.waitFor(() => expect(mockRetryDelays.pending.map(entry => entry.ms)).toEqual([25]));
+      const delay = await delays.next(release);
+      expect(delay.ms).toBe(25);
       await immediateTurn();
       expect(settled).toBe(false);
-      mockRetryDelays.pending.shift()!.resolve();
+      delay.resolve();
       expect(await release).toBeNull();
       expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)))[0])
         .toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
     } finally {
-      mockRetryDelays.controlled = false;
-      for (const pending of mockRetryDelays.pending.splice(0)) pending.resolve();
+      delays.releaseAll();
       await release;
-      disarm();
+      await settle();
+      delays.restore();
     }
   });
 
@@ -982,28 +1202,27 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     const { control, calls } = controlWithTransactionFaults([
       { cause: { code: "40P01" } }, { cause: { code: "40P01" } },
     ]);
-    const disarm = armRetryDelays();
-    mockRetryDelays.controlled = true;
+    const delays = controlRetryDelays();
+    const release = control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId)
+      .then(() => null, error => error);
     try {
-      const release = control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId);
-      for (let turn = 0; turn < 100 && mockRetryDelays.pending.length === 0; turn++) await immediateTurn();
-      expect(mockRetryDelays.pending.map(entry => entry.ms)).toEqual([25]);
+      const first = await delays.next(release);
+      expect(first.ms).toBe(25);
+      await immediateTurn();
       expect(calls()).toBe(1);
-      for (let turn = 0; turn < 10; turn++) await immediateTurn();
-      expect(calls()).toBe(1);
-      mockRetryDelays.pending.shift()!.resolve();
-      for (let turn = 0; turn < 100 && mockRetryDelays.pending.length === 0; turn++) await immediateTurn();
+      first.resolve();
+      const second = await delays.next(release);
+      expect(second.ms).toBe(50);
       expect(mockRetryDelays.calls).toEqual([25, 50]);
+      await immediateTurn();
       expect(calls()).toBe(2);
-      for (let turn = 0; turn < 10; turn++) await immediateTurn();
-      expect(calls()).toBe(2);
-      mockRetryDelays.pending.shift()!.resolve();
-      await release;
+      second.resolve();
+      expect(await release).toBeNull();
       expect(calls()).toBe(3);
     } finally {
-      mockRetryDelays.controlled = false;
-      mockRetryDelays.pending.length = 0;
-      disarm();
+      delays.releaseAll();
+      await release;
+      delays.restore();
     }
   });
 
@@ -1011,24 +1230,19 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     const { issueId, run } = await seedPromotionOnlyRun();
     const { control, calls } = controlWithTransactionFaults([
       { cause: { code: "40P01" } }, { cause: { code: "40P01" } },
-    ]);
-    const pendingTimers = new Map<number, string>();
-    const hook = createHook({
-      init(id, type) { if (type === "Timeout") pendingTimers.set(id, new Error().stack ?? ""); },
-      destroy(id) { pendingTimers.delete(id); },
-    });
+    ], 0, async () => null);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const disarm = armRetryDelays();
-    hook.enable();
     try {
       await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId);
       expect(calls()).toBe(3);
-      await immediateTurn();
-      await immediateTurn();
+      expect(mockRetryDelays.calls).toEqual([25, 50]);
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
-      hook.disable();
       disarm();
+      vi.clearAllTimers();
+      vi.useRealTimers();
     }
-    expect([...pendingTimers.values()].filter(stack => stack.includes("run-control"))).toEqual([]);
   });
 
   // A resolved issuer without matching issue context still gets the normal
