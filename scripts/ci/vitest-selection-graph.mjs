@@ -208,7 +208,10 @@ export async function selectProjectTests({ root = process.cwd(), project, change
         const dependency = await resolve(specifier, file);
         if (dependency && inside(root, dependency)) await setupClosure(dependency);
         else if (!dependency) throw new Error(`Unresolved setup dependency: ${specifier}`);
-        else if (!purePackages.has(packageName(specifier))) throw new Error(`Opaque setup package: ${specifier}`);
+        else if (!purePackages.has(packageName(specifier))
+          && !reviewedDependency(dependency, dependency.split(`${path.sep}node_modules${path.sep}`).at(-1).split(path.sep).join("/"))) {
+          throw new Error(`Opaque setup package: ${specifier}`);
+        }
       }
     }
     for (const file of [...(owner.config.setupFiles ?? []), ...(owner.config.globalSetup ?? []),
