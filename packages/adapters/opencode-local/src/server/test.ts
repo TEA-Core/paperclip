@@ -28,8 +28,10 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import { discoverOpenCodeModels, ensureOpenCodeModelConfiguredAndAvailable, requireOpenCodeModelId } from "./models.js";
 import { openCodeErrorStatusCodes, parseOpenCodeJsonl } from "./parse.js";
-import { SANDBOX_INSTALL_COMMAND } from "../index.js";
+import { OPENCODE_V2_CLI_VERSION, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { prepareOpenCodeRuntimeConfig, prepareManagedOpenCodeRemoteHomes } from "./runtime-config.js";
+import { isOpenCodeV2CliVersion, openCodeVersionProbeRefusal, probeOpenCodeCliVersion,
+  unsupportedDetectedOpenCodeV2CliVersionMessage, unsupportedOpenCodeV2CliVersionMessage } from "./version.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -145,6 +147,7 @@ export async function testEnvironment(
   let preparedRuntimeWorkspaceLocalDir: string | null = null;
   let nativeProbeWorkspaceLocalDir: string | null = null;
   let nativeProbeHomeLocalDir: string | null = null;
+  let cliVersion: string | null = null;
   try {
     let runtimeTarget: AdapterExecutionTarget | null = target ?? null;
     let runtimeCwd = cwd;
@@ -229,13 +232,10 @@ export async function testEnvironment(
         env,
       });
       if (installCheck) checks.push(installCheck);
+      let commandResolvable = false;
       try {
         await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, runtimeEnv);
-        checks.push({
-          code: "opencode_command_resolvable",
-          level: "info",
-          message: `Command is executable: ${command}`,
-        });
+        commandResolvable = true;
       } catch (err) {
         checks.push({
           code: "opencode_command_unresolvable",
@@ -245,10 +245,37 @@ export async function testEnvironment(
           detail: command,
         });
       }
+      if (commandResolvable) {
+        const configuredCliVersion = asString(config.cliVersion, "").trim();
+        if (configuredCliVersion && configuredCliVersion !== OPENCODE_V2_CLI_VERSION) {
+          checks.push({ code: "opencode_cli_version_unsupported", level: "error",
+            message: unsupportedOpenCodeV2CliVersionMessage(configuredCliVersion) });
+        } else {
+          const version = await probeOpenCodeCliVersion({ runId: `${runId}:opencode-version`, command,
+            target: runtimeTarget, cwd: runtimeCwd, env: runtimeEnv,
+            timeoutSec: asNumber(config.timeoutSec, 0), graceSec: 5 });
+          if (!version.ok) {
+            const refusal = openCodeVersionProbeRefusal(command, version);
+            checks.push(configuredCliVersion
+              ? { code: "opencode_command_unresolvable", level: "error",
+                  message: `OpenCode CLI version probe failed for ${command}: ${version.detail}` }
+              : { ...refusal, level: "error" });
+          } else if (configuredCliVersion && configuredCliVersion !== version.version.version) {
+            checks.push({ code: "opencode_command_unresolvable", level: "error",
+              message: `OpenCode CLI version mismatch: expected ${configuredCliVersion}, received ${version.version.version}.` });
+          } else if (isOpenCodeV2CliVersion(version.version.version) && version.version.version !== OPENCODE_V2_CLI_VERSION) {
+            checks.push({ code: "opencode_cli_version_unsupported", level: "error",
+              message: unsupportedDetectedOpenCodeV2CliVersionMessage(command, version.version.version) });
+          } else {
+            cliVersion = version.version.version;
+            checks.push({ code: "opencode_command_resolvable", level: "info",
+              message: `Command is executable: ${command}` });
+          }
+        }
+      }
     }
 
-    const canRunProbe =
-      checks.every((check) => check.code !== "opencode_cwd_invalid" && check.code !== "opencode_command_unresolvable");
+    const canRunProbe = checks.every((check) => check.level !== "error");
 
     let modelValidationPassed = false;
     const configuredModel = asString(config.model, "").trim();
@@ -386,9 +413,10 @@ export async function testEnvironment(
       const variant = asString(config.variant, "").trim();
       const probeModel = configuredModel;
 
-      const args = ["run", "--format", "json"];
-      args.push("--model", probeModel);
-      if (variant) args.push("--variant", variant);
+      const v2 = isOpenCodeV2CliVersion(cliVersion);
+      const args = ["run", ...(v2 ? ["--standalone"] : []), "--format", "json"];
+      args.push("--model", variant && v2 ? `${probeModel}#${variant}` : probeModel);
+      if (variant && !v2) args.push("--variant", variant);
       if (extraArgs.length > 0) args.push(...extraArgs);
 
       // Sandbox bridges still add cold-start and transport overhead, but the

@@ -21,6 +21,10 @@ async function createSkillDir(root: string, name: string): Promise<string> {
   return skillDir;
 }
 
+async function writeFakeLegacyOpenCodeCommand(commandPath: string) {
+  await fs.writeFile(commandPath, '#!/bin/sh\nif [ "$1" = "--version" ]; then printf "1.18.33\\n"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+}
+
 function probeResult(overrides: Record<string, unknown>) {
   return {
     exitCode: 0,
@@ -49,7 +53,7 @@ describe("OpenCode local skill injection", () => {
 
   it.each([false, true])("keeps chat policy with a legacy OpenCode prompt (custom=%s)", async (custom) => {
     const commandPath = path.join(configHome, "fake-opencode");
-    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFakeLegacyOpenCodeCommand(commandPath);
     runProcessMock.mockReset();
     runProcessMock.mockResolvedValue(probeResult({ stdout: JSON.stringify({
       type: "text", sessionID: "chat-session", part: { text: "Reply" },
@@ -84,7 +88,7 @@ describe("OpenCode local skill injection", () => {
 
   it("delivers assignment context on an ordinary task turn and rebuilds it after resume fallback", async () => {
     const commandPath = path.join(configHome, "fake-opencode-context");
-    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFakeLegacyOpenCodeCommand(commandPath);
     const prompts: string[] = [];
     runProcessMock
       .mockReset()
@@ -93,7 +97,7 @@ describe("OpenCode local skill injection", () => {
     await execute({
       runId: "run-context-fallback",
       agent: { id: "agent-1", companyId: "company-1", name: "OpenCode", adapterType: "opencode_local", adapterConfig: {} },
-      runtime: { sessionId: "previous", sessionParams: null, sessionDisplayId: null, taskKey: null },
+      runtime: { sessionId: "previous", sessionParams: { sessionId: "previous", cwd: configHome }, sessionDisplayId: null, taskKey: null },
       config: { command: commandPath, cwd: configHome, model: "openai/gpt-5", env: { OPENCODE_ALLOW_ALL_MODELS: "1" } },
       context: createPromptContextFixture(),
       onLog: async () => {},
@@ -115,7 +119,7 @@ describe("OpenCode local skill injection", () => {
     const commandPath = path.join(root, "opencode");
     const skillSource = await createSkillDir(path.join(root, "runtime-skills"), "paperclip");
     await fs.mkdir(workspace, { recursive: true });
-    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", "utf8");
+    await writeFakeLegacyOpenCodeCommand(commandPath);
     await fs.chmod(commandPath, 0o755);
 
     const previousHome = process.env.HOME;
@@ -184,7 +188,7 @@ describe("OpenCode local skill injection", () => {
     const apiKey = "openrouter-test-secret";
     const model = "openrouter/anthropic/claude-sonnet-4.5";
     await fs.mkdir(workspace, { recursive: true });
-    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", "utf8");
+    await writeFakeLegacyOpenCodeCommand(commandPath);
     await fs.chmod(commandPath, 0o755);
     runProcessMock.mockReset();
     const usageLine = JSON.stringify({ type: "step_finish", sessionID: "session-openrouter",
