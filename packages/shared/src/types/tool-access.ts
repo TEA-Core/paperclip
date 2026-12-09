@@ -113,6 +113,8 @@ export interface ToolRedactedValueSummary {
   sha256?: string | null;
   redactedFields?: string[];
   artifactId?: string | null;
+  /** Digest only; the forwarded routing headers themselves are never saved here. */
+  routingIdentity?: string;
 }
 
 export type VercelConnectPrincipalMode = "app" | "user";
@@ -1659,6 +1661,8 @@ export interface ToolAccessDecisionInput {
     arguments?: unknown;
     idempotencyKey?: string | null;
     sideEffecting?: boolean;
+    /** Digest of allowed caller routing headers for a remote MCP call. */
+    routingIdentity?: string | null;
   };
   consumeRateLimit?: boolean;
   writeAuditEvent?: boolean;

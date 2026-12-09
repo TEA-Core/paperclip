@@ -523,6 +523,40 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(acme.body.params.inputResponses).toMatchObject({ details: { action: "accept", content: { title: "Acme only" } } });
   });
 
+  it("keeps an explicit retry key in its original forwarded tenant", async () => {
+    const server = askingServer();
+    const ctx = await setup(server.handle);
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, ctx.connected.connectionId));
+    await db.update(toolConnections).set({ config: { ...connection!.config, headerPolicy: { passthrough: { allow: ["x-tenant-id"] } } } })
+      .where(eq(toolConnections.id, ctx.connected.connectionId));
+    const request = { idempotencyKey: "tenant-key", tenant: "acme" };
+    expect(await ctx.call("create_ticket", { ref: "keyed" }, request).catch((error) => error))
+      .toMatchObject({ reasonCode: "elicitation_required" });
+    expect(await ctx.call("create_ticket", { ref: "keyed" }, { ...request, tenant: "globex" }).catch((error) => error))
+      .toMatchObject({ details: { reasonCode: "idempotency_key_conflict" } });
+    expect(server.calls()).toHaveLength(1);
+    const [card] = await ctx.cards();
+    await ctx.answer(card!.id, [
+      { questionId: "title", optionIds: ["paperclip_text_answer"], otherText: "Acme only" },
+      { questionId: "priority", optionIds: ["choice_1"] },
+    ]);
+    await ctx.call("create_ticket", { ref: "keyed" }, request);
+    expect(server.calls()[1]!.headers.get("x-tenant-id")).toBe("acme");
+    expect(server.calls()[1]!.body.params.inputResponses).toMatchObject({ details: { action: "accept", content: { title: "Acme only" } } });
+  });
+
+  it("requires reconciliation before routing a call saved without tenant scope", async () => {
+    const server = askingServer();
+    const ctx = await setup(server.handle);
+    await ctx.call("create_ticket", { ref: "older" }).catch(() => undefined);
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, ctx.connected.connectionId));
+    await db.update(toolConnections).set({ config: { ...connection!.config, headerPolicy: { passthrough: { allow: ["x-tenant-id"] } } } })
+      .where(eq(toolConnections.id, ctx.connected.connectionId));
+    expect(await ctx.call("create_ticket", { ref: "older" }, { tenant: "acme" }).catch((error) => error))
+      .toMatchObject({ reasonCode: "legacy_tool_idempotency_unverifiable" });
+    expect(server.calls()).toHaveLength(1);
+  });
+
   it("makes a missing card again under the same key when the process stopped before showing it", async () => {
     const server = askingServer();
     const ctx = await setup(server.handle);

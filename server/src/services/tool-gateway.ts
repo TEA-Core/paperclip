@@ -3212,6 +3212,7 @@ export function createToolGatewayService(
     tool: ToolGatewayDescriptor;
     parameters?: unknown;
     idempotencyKey?: string | null;
+    routingIdentity?: string | null;
     consumeRateLimit?: boolean;
   }): ToolAccessDecisionInput {
     return policyInputForAgentTool({
@@ -3222,6 +3223,7 @@ export function createToolGatewayService(
       tool: input.tool,
       parameters: input.parameters,
       idempotencyKey: input.idempotencyKey,
+      routingIdentity: input.routingIdentity,
       consumeRateLimit: input.consumeRateLimit,
       heartbeatRunId: input.session.runId,
       originatingAgentId: input.session.originatingAgentId,
@@ -3240,6 +3242,7 @@ export function createToolGatewayService(
     tool: ToolGatewayDescriptor;
     parameters?: unknown;
     idempotencyKey?: string | null;
+    routingIdentity?: string | null;
     consumeRateLimit?: boolean;
     heartbeatRunId?: string | null;
     originatingAgentId?: string | null;
@@ -3278,6 +3281,7 @@ export function createToolGatewayService(
         arguments: input.parameters ?? {},
         idempotencyKey: input.idempotencyKey ?? null,
         sideEffecting: input.tool.risk !== "read",
+        routingIdentity: input.routingIdentity ?? null,
       },
       consumeRateLimit: input.consumeRateLimit === true,
     };
@@ -13602,11 +13606,22 @@ export function createToolGatewayService(
           })
           .where(eq(toolInvocations.id, invocationId));
       } else {
+        let routingIdentity: string | null = null;
+        if (tool.providerType === "mcp_remote_http" && tool.connectionId && input.callerHeaders) {
+          const [routingConnection] = await db.select().from(toolConnections).where(and(
+            eq(toolConnections.id, tool.connectionId), eq(toolConnections.companyId, session.companyId),
+          )).limit(1);
+          if (routingConnection) {
+            const forwarded = mcpTaskCallerHeaders(routingConnection, input.callerHeaders);
+            if (Object.keys(forwarded).length) routingIdentity = mcpTaskArgumentsIdentity(forwarded);
+          }
+        }
         const decisionInput = policyInputForTool({
           session,
           tool,
           parameters: effectiveParameters,
           idempotencyKey: input.idempotencyKey,
+          routingIdentity,
           consumeRateLimit: true,
         });
         let accessDecision = await policyService.decide(decisionInput);
@@ -13657,6 +13672,10 @@ export function createToolGatewayService(
           // to reach the app.
           && await elicitationRetryMatches(session.companyId, recorded.invocation.id, tool.name, effectiveParameters);
         const retryingMcpTask = Boolean(retryingMcpTaskRecordId) || retryingElicitation;
+        if (recorded.replayed && recorded.invocation.status === "awaiting_approval"
+          && recorded.invocation.errorCode === "elicitation_required" && !retryingElicitation) {
+          throw new ToolGatewayHttpError(409, "The saved question is not for this request.", "elicitation_request_mismatch");
+        }
         if (retryingGitHubPublication) {
           // Invocation hashes describe shortened audit previews. The durable
           // publication checks the complete saved request and current authority.

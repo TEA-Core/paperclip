@@ -322,14 +322,15 @@ function trustRuleIsActive(policy: typeof toolPolicies.$inferSelect, now = new D
  * Derived side-effect key. Builds before full-argument hashing wrote the
  * unversioned `side_effect:` form over a truncated-argument hash; this build
  * writes only the `side_effect:v2:` form, which also names the calling
- * principal. The key format records which build wrote a row: a durable marker
+ * principal. Allowed MCP routing headers, when present, are represented by a
+ * digest in the scope. The key format records which build wrote a row: a durable marker
  * that survives restarts and rolling deploys, unlike any process-local clock.
  * Callers cannot supply keys in this namespace (see `recordInvocation`), so
  * only the server writes them.
  */
 const DERIVED_SIDE_EFFECT_KEY_PREFIX = "side_effect:";
 
-function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string, version: 1 | 2 = 2): string {
+function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string, version: 1 | 2 = 2, routingIdentity?: string | null): string {
   const format = version === 1 ? "legacy" : "v2";
   const scope = {
     companyId: ctx.companyId,
@@ -342,7 +343,8 @@ function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string,
     argumentsHash,
   };
   if (format === "legacy") return `${DERIVED_SIDE_EFFECT_KEY_PREFIX}${sha256(scope)}`;
-  return `${DERIVED_SIDE_EFFECT_KEY_PREFIX}v2:${sha256({ ...scope, actorType: ctx.actorType, actorId: ctx.actorId, agentId: ctx.agentId })}`;
+  return `${DERIVED_SIDE_EFFECT_KEY_PREFIX}v2:${sha256({ ...scope, actorType: ctx.actorType, actorId: ctx.actorId, agentId: ctx.agentId,
+    ...(routingIdentity ? { routingIdentity } : {}) })}`;
 }
 
 /**
@@ -1969,9 +1971,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    * actor type, actor id and agent id must equal the caller's. Any other
    * caller in the company gets a bare 409 that reveals nothing of the stored
    * outcome (no invocation id, result, provider links or failure text). The
-   * same principal's retry, in this or a later run, finds and replays its row.
+   * same principal and routing scope find and replay their row.
    */
-  async function callerInvocationByIdempotencyKey(ctx: ToolAccessContext, idempotencyKey: string, writer: InvocationWriter) {
+  async function callerInvocationByIdempotencyKey(ctx: ToolAccessContext, idempotencyKey: string, writer: InvocationWriter, routingIdentity?: string | null) {
     const [existing] = await writer.select().from(toolInvocations).where(and(
       eq(toolInvocations.companyId, ctx.companyId),
       eq(toolInvocations.idempotencyKey, idempotencyKey),
@@ -1979,6 +1981,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (!existing) return null;
     if (existing.actorType !== ctx.actorType || existing.actorId !== ctx.actorId || existing.agentId !== ctx.agentId) {
       throw conflict("This idempotency key is already used by another caller.", { reasonCode: "idempotency_key_conflict" });
+    }
+    if ((existing.argumentsSummary?.routingIdentity ?? null) !== (routingIdentity ?? null)) {
+      throw conflict("This idempotency key is already used for another routing scope.", { reasonCode: "idempotency_key_conflict" });
     }
     return existing;
   }
@@ -1990,11 +1995,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   /**
    * A stored row is replayed only once it has an outcome. A row still pending,
-   * authorized, awaiting approval or executing has none yet, so the caller gets 409 in-progress
-   * rather than a replay with no result; its retry after the outcome replays.
+   * authorized, awaiting approval or executing has none yet, so the caller gets 409 in-progress.
+   * An app question records awaiting_approval with elicitation_required; its
+   * matching retry must reach the gateway's durable question-round check.
    */
   function replayRecorded(invocation: typeof toolInvocations.$inferSelect) {
-    if (["pending", "authorized", "awaiting_approval", "executing"].includes(invocation.status)) {
+    if (["pending", "authorized", "executing"].includes(invocation.status)
+      || (invocation.status === "awaiting_approval" && invocation.errorCode !== "elicitation_required")) {
       throw conflict("An identical call is still running; retry after it finishes.", { reasonCode: "tool_invocation_in_progress", invocationId: invocation.id });
     }
     return { invocation, replayed: true, actionRequest: null };
@@ -2015,19 +2022,28 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (input.request.idempotencyKey?.startsWith(DERIVED_SIDE_EFFECT_KEY_PREFIX)) {
       throw badRequest("Idempotency keys starting with \"side_effect:\" are reserved for the server.", { reasonCode: "idempotency_key_reserved" });
     }
+    const routingIdentity = input.request.routingIdentity ?? null;
     const idempotencyKey = input.request.idempotencyKey
-      ?? (derivedKey ? sideEffectIdempotencyKey(ctx, requestIdentityHash!, 2) : null);
+      ?? (derivedKey ? sideEffectIdempotencyKey(ctx, requestIdentityHash!, 2, routingIdentity) : null);
     // Before key-name normalization, previews redacted only literal sensitive
     // key names. Fork builds before the complete request identity keyed derived
     // calls on that redaction's full-argument hash (same v2 format). A retry that
     // spans the upgrade must find that row rather than repeat the side effect.
     const legacyPreview = derivedKey ? summarizeAndRedact(input.request.arguments, false) : null;
-    const priorFullHashKey = legacyPreview?.summary.sha256
+    const priorFullHashKey = !routingIdentity && legacyPreview?.summary.sha256
       ? sideEffectIdempotencyKey(ctx, legacyPreview.summary.sha256, 2)
       : null;
     const store = async (writer: InvocationWriter) => {
+      if (derivedKey && routingIdentity) {
+        // Older rows did not record routing headers. Their tenant cannot be
+        // proved, so do not replay or silently repeat such an operation.
+        const unscopedKey = sideEffectIdempotencyKey(ctx, requestIdentityHash!, 2);
+        const unscoped = await callerInvocationByIdempotencyKey(ctx, unscopedKey, writer);
+        if (unscoped) throw conflict("A previous operation has unknown routing scope; reconcile it before retrying.",
+          { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: unscoped.id });
+      }
       if (idempotencyKey) {
-        const existing = await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer);
+        const existing = await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer, routingIdentity);
         if (existing && !(derivedKey && failureReplayExpired(existing))) {
           return replayRecorded(existing);
         }
@@ -2039,7 +2055,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             .set({ idempotencyKey: null, updatedAt: new Date() })
             .where(and(eq(toolInvocations.id, existing.id), eq(toolInvocations.idempotencyKey, idempotencyKey)))
             .returning({ id: toolInvocations.id });
-          const winner = released ? null : await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer);
+          const winner = released ? null : await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer, routingIdentity);
           if (winner) return replayRecorded(winner);
         }
       }
@@ -2047,7 +2063,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         const prior = await callerInvocationByIdempotencyKey(ctx, priorFullHashKey, writer);
         if (prior && !failureReplayExpired(prior)) return replayRecorded(prior);
       }
-      if (legacyPreview && requestIdentityHash) {
+      if (!routingIdentity && legacyPreview && requestIdentityHash) {
         // Before complete request identities, default keys used shortened and
         // redacted preview hashes. Check both historical key-redaction variants
         // (the summary digest and the display-preview digest earlier builds
@@ -2131,7 +2147,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         riskLevel: ctx.riskLevel,
         toolName: ctx.toolName,
         argumentsHash,
-        argumentsSummary: redaction.summary,
+        argumentsSummary: { ...redaction.summary, ...(routingIdentity ? { routingIdentity } : {}) },
         policyDecision: accessDecision.decision,
         policyExplanation: accessDecision.policyExplanation ?? null,
         matchedPolicyIds: accessDecision.matchedPolicyIds,
@@ -2142,7 +2158,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         completedAt: accessDecision.allowed || accessDecision.decision === "require_approval" ? null : new Date(),
       }).onConflictDoNothing({ target: [toolInvocations.companyId, toolInvocations.idempotencyKey] }).returning();
       if (!invocation) {
-        const winner = idempotencyKey && await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer);
+        const winner = idempotencyKey && await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer, routingIdentity);
         if (winner) return replayRecorded(winner);
         throw conflict("The invocation reservation changed; retry after it settles.", { reasonCode: "tool_invocation_in_progress" });
       }
