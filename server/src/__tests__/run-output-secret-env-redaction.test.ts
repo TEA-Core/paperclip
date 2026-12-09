@@ -14,13 +14,15 @@ describe("secret-bound environment values in a local run", () => {
   let db: Db;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let directory: string;
+  let keyDirectory: string;
   let companyId: string;
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), "paperclip-secret-env-output-"));
+    keyDirectory = await mkdtemp(join(tmpdir(), "paperclip-secret-env-key-"));
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(keyDirectory, "master.key"));
     database = await startEmbeddedPostgresTestDatabase("paperclip-secret-env-output-");
     db = createDb(database.connectionString);
     companyId = randomUUID();
@@ -32,6 +34,7 @@ describe("secret-bound environment values in a local run", () => {
     await database?.cleanup();
     vi.unstubAllEnvs();
     await rm(directory, { recursive: true, force: true });
+    await rm(keyDirectory, { recursive: true, force: true });
   });
 
   it("masks the latest resolved secret value in each run's stored log and run row and leaves plain and short values", async () => {
