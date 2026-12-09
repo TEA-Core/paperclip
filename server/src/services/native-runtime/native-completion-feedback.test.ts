@@ -62,17 +62,21 @@ describe("native final-response feedback", () => {
     expect(review).toContain(`[this task](/${prefix}/issues/${prefix}-1)`);
     expect(review).not.toContain("](/issues/");
   });
-  it("sends the active review participant to record its stage decision before reporting", async () => {
+  it("keeps a pending review visible in completion feedback until the comment door decides it", async () => {
     const value = await fixture(), stageId = randomUUID(), otherAgentId = randomUUID();
     await db.insert(agents).values({ id: otherAgentId, companyId: value.companyId, name: "Implementer", adapterType: "paperclip_runner", status: "active" });
     const pending = { status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review",
       currentParticipant: { type: "agent", agentId: value.agentId }, returnAssignee: { type: "agent", agentId: otherAgentId },
       completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null };
     await db.update(issues).set({ status: "in_review", executionState: pending }).where(eq(issues.id, value.issueId));
-    // The retained failure: the reviewer's finish was accepted while its own
-    // stage stayed pending, and nothing it could call afterwards decided it.
-    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(/active review participant[\s\S]*PATCH \/api\/issues\/\{id\}/);
-    await expect(nativeCompletionFeedback(db, value.runId, { ...done, reportedWorkDisposition: "needs_review" })).rejects.toThrow("does not record your review decision");
+    // This fork refuses a native reviewer's status PATCH and decides the stage
+    // through the comment door. Feedback must keep the pending stage visible
+    // without sending the reviewer back to the refused PATCH route.
+    const pendingDone = await nativeCompletionFeedback(db, value.runId, done);
+    expect(pendingDone).toContain("configured review stage is still pending");
+    expect(pendingDone).not.toContain("PATCH /api/issues/{id}");
+    expect(await nativeCompletionFeedback(db, value.runId, { ...done, reportedWorkDisposition: "needs_review" }))
+      .toContain("configured review stage is still pending");
     // Someone else's pending stage is still explained, not attributed to this run.
     await db.update(issues).set({ executionState: { ...pending, currentParticipant: { type: "agent", agentId: otherAgentId } } }).where(eq(issues.id, value.issueId));
     await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain("configured review stage is still pending");
