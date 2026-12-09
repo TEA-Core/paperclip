@@ -712,7 +712,6 @@ RUN if getent passwd "${AGENT_UID}" >/dev/null \
   && test "$(gosu node-agent env HOME=/tmp /opt/opencode-v2/bin/opencode --version)" = "opencode v${OPENCODE_V2_VERSION}" \
   && test "$(gosu node /usr/local/bin/opencode --version)" = "1.19.5"
 
-COPY --from=build /app /app
 # SUP-12903: root-own the entire runtime tree so uid-1000 agent runs cannot
 # modify executed control-plane code or forge content-based deploy probes. Root
 # ownership is what closes the write path: the server runs as uid 1000 and only

@@ -165,8 +165,13 @@ describe("Application image Runner", () => {
     const application = names.filter((name) => !name.startsWith("runner-artifacts"));
     expect(application).toEqual(["base", "tailscale-client", "runner-lockfile", "deps", "build", "runner-provider-pack", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
     for (const name of application) {
-      expect(stageBody(dockerfile, name), name).not.toMatch(/\b(?:cargo|rustup|rustc|gcc)\b/);
+      // The fork compiles its C privilege-drop shim in production; the Runner
+      // toolchain itself must remain confined to runner-artifacts stages.
+      expect(stageBody(dockerfile, name), name).not.toMatch(/\b(?:cargo|rustup|rustc)\b/);
+      if (name !== "production") expect(stageBody(dockerfile, name), name).not.toMatch(/\bgcc\b/);
     }
+    expect(stageBody(dockerfile, "production").match(/\bgcc\b/g)).toHaveLength(1);
+    expect(stageBody(dockerfile, "production")).toContain("-o /usr/local/sbin/paperclip-spawn-agent /tmp/spawn-agent.c");
   });
 
   it("gives an inline Runner the build commit as its revision and no publication argument", () => {

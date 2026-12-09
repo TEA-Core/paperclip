@@ -217,7 +217,7 @@ describe("the Runner image an application image build copies in docker.yml", () 
 
   it("cannot fail or block an image build, and ends its own wait before any time limit of the workflow", () => {
     expect(resolver).toContain("\n    continue-on-error: true\n");
-    expect(condition(legs, 4).startsWith("${{ !cancelled() && ")).toBe(true);
+    expect(condition(legs, 4).startsWith("${{ github.event_name != 'pull_request' && !cancelled() && ")).toBe(true);
     expect(condition(legs, 4)).not.toContain("runner_image");
     const limits = ["Compute the Runner inputs of this commit", "Find the published Runner image of these inputs", "Verify the attestation of the Runner image"]
       .map((name) => minutes(named(resolver, name), 8));
