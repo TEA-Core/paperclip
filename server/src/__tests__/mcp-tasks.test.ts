@@ -524,6 +524,19 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(server.count("tools/call")).toBe(1);
   });
 
+  it("keeps a crashed keyed call in progress when its task cannot be collected", async () => {
+    const server = taskServer();
+    const { call, org } = await setup(server);
+    await expect(call("build", { timeoutMs: 400, idempotencyKey: "deploy-unavailable" }))
+      .rejects.toMatchObject({ reasonCode: "provider_task_pending" });
+    await db.update(toolInvocations).set({ status: "executing", errorCode: null, errorMessage: null, completedAt: null })
+      .where(eq(toolInvocations.companyId, org.id));
+    await db.update(toolMcpTasks).set({ deliveredAt: new Date() }).where(eq(toolMcpTasks.companyId, org.id));
+    await expect(call("build", { idempotencyKey: "deploy-unavailable" }))
+      .rejects.toMatchObject({ status: 409, reasonCode: "tool_invocation_in_progress" });
+    expect(server.count("tools/call")).toBe(1);
+  });
+
   it("keeps a keyed retry intact when the same key is reused with other arguments", async () => {
     const server = taskServer();
     const { call, org } = await setup(server);

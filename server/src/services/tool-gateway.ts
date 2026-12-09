@@ -1612,12 +1612,14 @@ export function createToolGatewayService(
     await connectionManagementService(database).authorize(actor, "connections:gateway", resource, { mutation: false });
     await connectionManagementService(database).authorize(actor, "connections:test", resource, { mutation: false });
   }
-  async function recordToolInvocation(input: ToolAccessDecisionInput, decision: ToolAccessDecision) {
+  async function recordToolInvocation(input: ToolAccessDecisionInput, decision: ToolAccessDecision,
+    options: { allowExecutingMcpTaskReplay?: boolean } = {}) {
     try {
-      return await policyService.recordInvocation(input, decision);
+      return await policyService.recordInvocation(input, decision, options);
     } catch (error) {
       const details = error instanceof HttpError ? asRecord(error.details) : null;
-      if (error instanceof HttpError && error.status === 409 && details?.reasonCode === "legacy_tool_idempotency_unverifiable") {
+      if (error instanceof HttpError && error.status === 409
+        && (details?.reasonCode === "legacy_tool_idempotency_unverifiable" || details?.reasonCode === "idempotency_key_conflict")) {
         throw new ToolGatewayHttpError(error.status, error.message, details.reasonCode, details);
       }
       throw error;
@@ -13629,9 +13631,11 @@ export function createToolGatewayService(
           accessDecision = { ...accessDecision, allowed: false, decision: "require_approval", reasonCode: "requires_approval_policy", explanation: "Slack destructive actions, channel creation and invitations require approval." };
         }
         assertRecordableAccessDecision(accessDecision, { tool: tool.name });
+        const allowExecutingMcpTaskReplay = accessDecision.allowed && tool.providerType === "mcp_remote_http" && Boolean(input.idempotencyKey);
         const recorded = await recordToolInvocation(
           decisionInput,
           accessDecision,
+          { allowExecutingMcpTaskReplay },
         );
         await policyService.writeAudit(decisionInput, accessDecision);
         invocationId = recorded.invocation.id;
@@ -13672,6 +13676,9 @@ export function createToolGatewayService(
           // to reach the app.
           && await elicitationRetryMatches(session.companyId, recorded.invocation.id, tool.name, effectiveParameters);
         const retryingMcpTask = Boolean(retryingMcpTaskRecordId) || retryingElicitation;
+        if (allowExecutingMcpTaskReplay && recorded.replayed && recorded.invocation.status === "executing" && !retryingMcpTask) {
+          throw new ToolGatewayHttpError(409, "An identical call is still running; retry after it finishes.", "tool_invocation_in_progress");
+        }
         if (recorded.replayed && recorded.invocation.status === "awaiting_approval"
           && recorded.invocation.errorCode === "elicitation_required" && !retryingElicitation) {
           throw new ToolGatewayHttpError(409, "The saved question is not for this request.", "elicitation_request_mismatch");

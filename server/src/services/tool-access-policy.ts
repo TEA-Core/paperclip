@@ -1999,15 +1999,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    * An app question records awaiting_approval with elicitation_required; its
    * matching retry must reach the gateway's durable question-round check.
    */
-  function replayRecorded(invocation: typeof toolInvocations.$inferSelect) {
-    if (["pending", "authorized", "executing"].includes(invocation.status)
+  function replayRecorded(invocation: typeof toolInvocations.$inferSelect, allowExecutingMcpTaskReplay = false) {
+    if (["pending", "authorized"].includes(invocation.status)
+      || (invocation.status === "executing" && !allowExecutingMcpTaskReplay)
       || (invocation.status === "awaiting_approval" && invocation.errorCode !== "elicitation_required")) {
       throw conflict("An identical call is still running; retry after it finishes.", { reasonCode: "tool_invocation_in_progress", invocationId: invocation.id });
     }
     return { invocation, replayed: true, actionRequest: null };
   }
 
-  async function recordInvocation(input: ToolAccessDecisionInput, accessDecision: ToolAccessDecision) {
+  async function recordInvocation(input: ToolAccessDecisionInput, accessDecision: ToolAccessDecision,
+    replayOptions: { allowExecutingMcpTaskReplay?: boolean } = {}) {
     const loaded = await loadContext(input);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
     const { ctx, redaction } = loaded;
@@ -2045,7 +2047,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (idempotencyKey) {
         const existing = await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer, routingIdentity);
         if (existing && !(derivedKey && failureReplayExpired(existing))) {
-          return replayRecorded(existing);
+          return replayRecorded(existing, replayOptions.allowExecutingMcpTaskReplay);
         }
         if (existing) {
           // Release the derived key from the expired failure so this retry
@@ -2056,12 +2058,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             .where(and(eq(toolInvocations.id, existing.id), eq(toolInvocations.idempotencyKey, idempotencyKey)))
             .returning({ id: toolInvocations.id });
           const winner = released ? null : await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer, routingIdentity);
-          if (winner) return replayRecorded(winner);
+          if (winner) return replayRecorded(winner, replayOptions.allowExecutingMcpTaskReplay);
         }
       }
       if (derivedKey && priorFullHashKey && priorFullHashKey !== idempotencyKey) {
         const prior = await callerInvocationByIdempotencyKey(ctx, priorFullHashKey, writer);
-        if (prior && !failureReplayExpired(prior)) return replayRecorded(prior);
+        if (prior && !failureReplayExpired(prior)) return replayRecorded(prior, replayOptions.allowExecutingMcpTaskReplay);
       }
       if (!routingIdentity && legacyPreview && requestIdentityHash) {
         // Before complete request identities, default keys used shortened and
@@ -2088,7 +2090,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             // principal or a legacy-hash collision) is a different call.
             if (marker !== idempotencyKey && marker !== priorFullHashKey) continue;
             // Replay only this run's own outcome; an expired failure re-executes.
-            if (ownsInvocation(ctx, legacy) && !failureReplayExpired(legacy)) return replayRecorded(legacy);
+            if (ownsInvocation(ctx, legacy) && !failureReplayExpired(legacy)) return replayRecorded(legacy, replayOptions.allowExecutingMcpTaskReplay);
             continue;
           }
           if (legacy.actorType !== ctx.actorType || legacy.actorId !== ctx.actorId || legacy.agentId !== ctx.agentId) {
@@ -2099,7 +2101,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           // Its digest covers the full request when it differs from its preview.
           if (legacy.argumentsSummary?.sha256 && legacy.argumentsHash === requestIdentityHash
               && legacy.argumentsHash !== legacy.argumentsSummary.sha256) {
-            return replayRecorded(legacy);
+            return replayRecorded(legacy, replayOptions.allowExecutingMcpTaskReplay);
           }
           const [actionRequest] = await writer.select({ signedArguments: toolActionRequests.signedArguments })
             .from(toolActionRequests).where(and(eq(toolActionRequests.companyId, input.companyId),
@@ -2113,7 +2115,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: legacy.id },
           );
           if (canonicalToolArguments(original.arguments) === canonicalToolArguments(input.request.arguments)) {
-            return replayRecorded(legacy);
+            return replayRecorded(legacy, replayOptions.allowExecutingMcpTaskReplay);
           }
         }
       }
@@ -2159,7 +2161,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }).onConflictDoNothing({ target: [toolInvocations.companyId, toolInvocations.idempotencyKey] }).returning();
       if (!invocation) {
         const winner = idempotencyKey && await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer, routingIdentity);
-        if (winner) return replayRecorded(winner);
+        if (winner) return replayRecorded(winner, replayOptions.allowExecutingMcpTaskReplay);
         throw conflict("The invocation reservation changed; retry after it settles.", { reasonCode: "tool_invocation_in_progress" });
       }
       let actionRequest = null;
