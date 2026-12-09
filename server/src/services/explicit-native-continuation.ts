@@ -13,6 +13,7 @@ import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-m
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
 import { createHash } from "node:crypto";
+import { parseObject } from "../adapters/utils.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { canContinueCancelledRun, userStopBoundaryAt } from "./run-cancellation.js";
 import { readQueuedInteractionResponse } from "./queued-interaction-response.js";
@@ -312,6 +313,20 @@ export async function admitExplicitNativeContinuation(input: {
   )).for("update");
   const sourceChecks: Array<{ id?: string; cause: string; evidence: Record<string, unknown> }> =
     actions.map(action => ({ id: action.id, cause: action.cause, evidence: action.evidence }));
+  // A fresh fallback resolves its recovery hold but retains a person's saved
+  // message. Resume that exact queue through the ordinary stop and ownership
+  // gates after the old native process has been verified stopped.
+  const continuedActionId = queuedRequest && savedQueue?.payload?.executionWait &&
+    parseObject(savedQueue.payload.executionWait).recoveryActionId;
+  if (!blocker && typeof continuedActionId === "string" && z.string().guid().safeParse(continuedActionId).success) {
+    const [continued] = await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.id, continuedActionId), eq(issueRecoveryActions.status, "resolved"),
+      eq(issueRecoveryActions.outcome, "restored"),
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' is not null`,
+    )).limit(1);
+    if (continued) sourceChecks.push({ id: continued.id, cause: continued.cause, evidence: continued.evidence });
+  }
   if (nativeQueuedSend) {
     const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),

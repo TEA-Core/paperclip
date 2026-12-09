@@ -1067,10 +1067,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-        exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-        eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
-        executionBlockerPredicate(),
-      ))), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        or(exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
+          executionBlockerPredicate(),
+        ))), exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
+          eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
+          sql`${issueRecoveryActions.id}::text = (${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}')`,
+          sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' is not null`,
+        )))), eq(agentWakeupRequests.status, "deferred_issue_execution"),
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
@@ -1093,7 +1098,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // Match normal admission's deterministic current blocker selection. An
       // arbitrary historical action must not choose the retry's source run.
       const blocker = await getExecutionBlocker(db, wake.companyId, issueId);
-      const sourceId = blocker?.runId;
+      const recoveryActionId = readNonEmptyString(parseObject(wake.payload?.executionWait).recoveryActionId);
+      const [continued] = blocker || !recoveryActionId || !isUuidLike(recoveryActionId) ? [] : await db.select({ sourceRunId:
+        sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}'` })
+        .from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+          eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
+          eq(issueRecoveryActions.id, recoveryActionId),
+        )).limit(1);
+      const sourceId = blocker?.runId ?? continued?.sourceRunId;
       if (!sourceId || !isUuidLike(sourceId)) continue;
       const run = await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;

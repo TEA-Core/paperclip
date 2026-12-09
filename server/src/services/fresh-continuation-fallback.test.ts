@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
   heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations,
+  type Db,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
@@ -28,6 +29,7 @@ import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapte
 import { createSystemRecovery } from "./system-recovery-state.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { terminalizeLegacyExecution } from "./legacy-execution-recovery.js";
+import { hasNativeLocalProcessStop, recordNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { taskAutomaticAttempts } from "./recovery/task-automatic-attempts.js";
 
@@ -1015,6 +1017,27 @@ suite("fresh-continuation fallback", () => {
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
       .toMatchObject({ kind: "continued", delivery: "saved_input" });
     await occupySlot();
+    if (runtime === "native") {
+      // Verification arrives after the message was deferred; the fork's
+      // continuation gate releases it only once the old runner is stopped.
+      await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 31_000) })
+        .where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`);
+      await heartbeat.resumeExecutionWaitComments({ companyId });
+      expect(await db.select().from(heartbeatRuns).where(and(
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`)))
+        .toHaveLength(0);
+      expect((await wakes()).map(w => w.status)).toContain("deferred_issue_execution");
+      await db.transaction(async tx => {
+        const [stopped] = await tx.update(heartbeatRuns).set({ processPid: 999_999_999 })
+          .where(eq(heartbeatRuns.id, f.runId)).returning();
+        expect(await recordNativeLocalProcessStop(tx as unknown as Db, stopped!)).toBe(true);
+        await tx.update(heartbeatRuns).set({ processPid: null }).where(eq(heartbeatRuns.id, f.runId));
+      });
+      expect(await hasNativeLocalProcessStop(db, companyId, f.runId)).toBe(true);
+      await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 31_000) })
+        .where(sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`);
+      await heartbeat.resumeExecutionWaitComments({ companyId });
+    }
     await deliver();
     await heartbeat.resumeQueuedRuns();
     const runs = await db.select().from(heartbeatRuns).where(and(
@@ -1023,8 +1046,9 @@ suite("fresh-continuation fallback", () => {
     expect(runs, JSON.stringify({ issue: await issue(f.issueId),
       wakes: saved.map(w => ({ status: w.status, error: w.error, runId: w.runId, payload: w.payload })) })).toHaveLength(1);
     expect(runs[0]!.contextSnapshot?.wakeCommentIds).toContain(comment!.id);
-    expect(saved).toHaveLength(1);
-    expect(saved[0]!.runId).toBe(runs[0]!.id);
+    expect(saved.length).toBeGreaterThanOrEqual(1);
+    expect(saved.every(w => w.runId === runs[0]!.id && w.status !== "deferred_issue_execution"),
+      JSON.stringify(saved.map(w => ({ status: w.status, runId: w.runId })))).toBe(true);
   }, 60_000);
 
   it.each([
