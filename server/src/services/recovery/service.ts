@@ -9471,7 +9471,10 @@ export function recoveryService(
           issue,
           previousStatus: "in_progress",
           latestRun,
-          boardEscalation: true,
+          // A spent preparation retry already followed the fork's bounded
+          // scheduler. Keep its source-scoped owner action and wake; only the
+          // separate generic continuation exhaustion parks on the board.
+          boardEscalation: !preparationRetry,
           notice: recoveryOutcome.retryExhausted ? {
               body:
                 "Paperclip tried to continue this task again, but it still could not continue. " +
