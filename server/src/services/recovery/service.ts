@@ -8155,7 +8155,7 @@ export function recoveryService(
         return;
       }
 
-      // A never-started task whose assignee is paused by an explicit
+      // A task without a run whose assignee is paused by an explicit
       // non-manual hold (e.g. budget) has no run to resume into and no
       // person's pause decision to respect: upstream escalates it at once
       // instead of parking it in the grace hold below. A pause with no
@@ -8165,7 +8165,7 @@ export function recoveryService(
         agent.companyId === issue.companyId &&
         agent.lifecycleHolds.length > 0 &&
         !agent.lifecycleHolds.includes("manual") &&
-        issue.status === "todo" &&
+        (issue.status === "todo" || issue.status === "in_progress") &&
         !latestRun &&
         !agentInvokable
       ) {
@@ -8175,8 +8175,8 @@ export function recoveryService(
           latestRun,
           agentInvokability,
           comment:
-            "Paperclip cannot safely continue automatic recovery because the original assignee is not invokable. " +
-            "The source assignment is unchanged and the board must choose the next action.",
+            `${agent.name} can't run right now, so Paperclip stopped this task instead of retrying it. ` +
+            "It is still assigned to them. To continue, resume or fix the agent, or assign the task to someone else.",
         });
         if (updated) {
           result.escalated += 1;
