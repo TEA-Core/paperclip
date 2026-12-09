@@ -6,6 +6,7 @@ import { expect, it, vi } from "vitest";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { trimWorkSignalStack, workSignalDebug } from "@paperclipai/db/work-signal-debug";
 import { issueService } from "../services/issues.js";
+import { notifyIssueGraphRecovery } from "../services/issue-recovery-notifications.js";
 import { describeIssueRecovery, issueRecoveryFixture } from "./issue-recovery.test-fixture.js";
 import { seedRecoveryPopulation } from "./helpers/recovery-population.js";
 
@@ -116,6 +117,13 @@ describeIssueRecovery("recovery checks while runs are active in a staging-shaped
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     await state.start({});
     await advance(10 * MINUTE);
+    // Complete the first startup backstop before measuring steady-state work.
+    // The first graph hint can wake the initial full pass; that cost belongs to boot.
+    await state.db.transaction(tx => notifyIssueGraphRecovery(tx,
+      { companyId: f.companyId, issueId: population.inReview[0]! }));
+    await advance(MINUTE);
+    const startupBackstop = events.filter(event => event.name === "check" && event.fields.wake === "backstop").length;
+    expect(startupBackstop).toBeGreaterThanOrEqual(population.inReview.length);
     events.length = 0;
     const counts = async () => {
       const [runs] = await state.db.select({ finished: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'succeeded')::int`,
