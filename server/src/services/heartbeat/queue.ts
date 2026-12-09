@@ -2391,14 +2391,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           "claimQueuedRun: cancelled stale queued run",
         );
         if (cancelledRun) {
-          // Runs after the cancellation so the issue execution lock is already
-          // released and enqueueWakeup can queue the replacement immediately.
-          await enqueueStaleRunHandoffWake({
-            cancelledRun,
-            previousContext: context,
-            issueId,
-            staleness,
-          });
+          const [savedOwnerWake] = staleness.handoffAgentId ? await db.select({ id: agentWakeupRequests.id })
+            .from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, cancelledRun.companyId),
+              eq(agentWakeupRequests.agentId, staleness.handoffAgentId),
+              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              isNull(agentWakeupRequests.runId),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+            )).limit(1) : [];
+          if (savedOwnerWake) {
+            // The release path adopts this durable wake. A separate handoff
+            // would create a second run and later promote the saved wake too.
+            await releaseIssueExecutionAndPromote(cancelledRun, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+          } else {
+            // Runs after the cancellation so the issue execution lock is already
+            // released and enqueueWakeup can queue the replacement immediately.
+            await enqueueStaleRunHandoffWake({ cancelledRun, previousContext: context, issueId, staleness });
+          }
         }
         return null;
       }
