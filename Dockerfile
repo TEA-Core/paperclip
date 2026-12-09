@@ -730,8 +730,8 @@ COPY --chown=node:node --from=build /opt/paperclip-mcp /opt/paperclip-mcp
 # Copied from the deps stage as their own layer, a commit that leaves the
 # lockfile alone does not push or pull them again. The build stage writes
 # nothing under the root node_modules, so the rest of /app is copied without it.
-COPY --chown=node:node --from=deps /app/node_modules /app/node_modules
-COPY --chown=node:node --exclude=node_modules --from=build /app /app
+COPY --from=deps /app/node_modules /app/node_modules
+COPY --exclude=node_modules --from=build /app /app
 # Root-own hardening runs after every /app copy above, so no later layer can
 # reintroduce server-owned files under /app.
 RUN chown -R root:root /app \
