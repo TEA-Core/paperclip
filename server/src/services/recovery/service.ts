@@ -9397,7 +9397,16 @@ export function recoveryService(
               issue,
               previousStatus: "in_progress",
               latestRun,
-              notice: buildNoRunningExecutionNoticeSeed({ status: "in_progress", attempts: consecutive }),
+              notice: {
+                body:
+                  `Paperclip tried to continue this task again, but it still could not continue${consecutive > 1 ? ` after ${consecutive} tries` : ""}. ` +
+                  "Press Retry to start it again from the saved work. " +
+                  "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live " +
+                  "execution disappeared, but it still has no live execution path. " +
+                  "Moving it to `blocked` so it is visible for intervention.",
+                title: "No live execution path",
+                tone: "danger" as const,
+              },
               agentInvokability: agentInvokability,
             });
             if (updated) {
