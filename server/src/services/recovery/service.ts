@@ -4821,12 +4821,12 @@ export function recoveryService(
                       ? "Retry the task."
                       : readConfigurationIncompletePayload(input.latestRun)
                         ?.reason === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON
-                      ? `The sandbox provider plugin named in the run failure is not ready; ${sandboxProviderPluginRemedy(
+                      ? `The plugin that starts this agent's sandbox is not running. To fix it, ${sandboxProviderPluginRemedy(
                           readNonEmptyString(
                             readConfigurationIncompletePayload(input.latestRun)
                               ?.pluginStatus,
                           ) ?? "error",
-                        )}, then resume adapter execution.`
+                        )}, then press Retry.`
                       : "A secret this agent needs is not set. Add it in the agent's settings, then press Retry. Bind the missing secret(s) named in the run failure to the agent/project/routine env before resuming adapter execution."
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again. Repair the failed review participant path, restore the source issue to in_review with a live reviewer, or record an intentional manual resolution."
@@ -5105,8 +5105,10 @@ export function recoveryService(
       ) ?? "none";
 
     return [
+      "Paperclip stopped trying to recover this task automatically.",
       "Paperclip stopped automatic stranded-work recovery for this recovery issue.",
       "",
+      `- Recovery task: ${issueUiLink({ identifier: input.issue.identifier, id: input.issue.id }, input.prefix)}`,
       `- Recovery issue: ${issueUiLink({ identifier: input.issue.identifier, id: input.issue.id }, input.prefix)}`,
       `- Previous status: \`${input.previousStatus}\``,
       `- Latest run: ${runLink}`,
@@ -5117,7 +5119,7 @@ export function recoveryService(
         : "- Failure: none recorded",
       "- Guard: recovery issues do not create nested `stranded_issue_recovery` issues.",
       "",
-      "Next action: the current recovery owner should inspect the failed run evidence, restore a live execution path or record the manual resolution, then move this recovery issue out of `blocked`.",
+      "Next action: press Retry to start this task again from the saved work, or the current recovery owner can restore a live execution path or record the manual resolution, then move this recovery issue out of `blocked`.",
     ].join("\n");
   }
 
@@ -9059,14 +9061,7 @@ export function recoveryService(
             previousStatus: "todo",
             latestRun,
             agentInvokability: agentInvokability,
-            notice: {
-              body:
-                "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
-                "but it still has no live execution path. " +
-                "Moving it to `blocked` so it is visible for intervention.",
-              title: "No live execution path",
-              tone: "danger",
-            },
+            notice: buildNoRunningExecutionNoticeSeed({ status: "todo" }),
           });
           if (updated) {
             result.escalated += 1;
@@ -9110,14 +9105,7 @@ export function recoveryService(
             previousStatus: "todo",
             latestRun,
             boardEscalation: true,
-            notice: {
-              body:
-                "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
-                "but the bounded retry budget is spent and it still has no live execution path. " +
-                "Moving it to `blocked` so it is visible for intervention.",
-              title: "No live execution path",
-              tone: "danger",
-            },
+            notice: buildNoRunningExecutionNoticeSeed({ status: "todo" }),
           });
           if (updated) {
             result.escalated += 1;
@@ -9364,6 +9352,8 @@ export function recoveryService(
               }
               : {
                 body:
+                  "The agent's run stopped for a reason that retrying alone would not fix, so Paperclip did not retry it. " +
+                  "Fix the reason shown in the details, then press Retry. " +
                   "Paperclip detected a non-retryable failure on this issue's continuation run " +
                   `(\`${classification.errorCode}\`). Skipping automatic retries and moving it to \`blocked\` ` +
                   "so it is visible for intervention.",
@@ -9404,14 +9394,7 @@ export function recoveryService(
               issue,
               previousStatus: "in_progress",
               latestRun,
-              notice: {
-                body:
-                  "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live " +
-                  `execution disappeared, but it still has no live execution path${attemptCopy}. ` +
-                  "Moving it to `blocked` so it is visible for intervention.",
-                title: "No live execution path",
-                tone: "danger",
-              },
+              notice: buildNoRunningExecutionNoticeSeed({ status: "in_progress", attempts: consecutive }),
               agentInvokability: agentInvokability,
             });
             if (updated) {
@@ -9471,14 +9454,7 @@ export function recoveryService(
           previousStatus: "in_progress",
           latestRun,
           boardEscalation: true,
-          notice: recoveryOutcome.retryExhausted ? {
-              body:
-                "Paperclip retried this issue's run after it ended without finishing, but the bounded retry budget " +
-                "is spent and it still has no live execution path. " +
-                "Moving it to `blocked` so it is visible for intervention.",
-              title: "No live execution path",
-              tone: "danger" as const,
-            }
+          notice: recoveryOutcome.retryExhausted ? buildNoRunningExecutionNoticeSeed({ status: "in_progress" })
             : recoveryOutcome.continuationRefused ? CONTINUATION_REFUSED_NOTICE
             : nonRetryableContinuationNotice(),
         });

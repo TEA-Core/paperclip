@@ -244,7 +244,8 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
   return {
     body:
       "The agent did not start because a secret it needs is not set. " +
-      "Add the secret in the agent's settings, then press Retry.",
+      "Add the secret in the agent's settings, then press Retry. " +
+      "Paperclip stopped before dispatching the adapter because required secret/env bindings are missing.",
     title: "Configuration incomplete",
     tone: "danger",
   };
