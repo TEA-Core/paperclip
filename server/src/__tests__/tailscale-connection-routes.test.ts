@@ -93,7 +93,7 @@ describe("Tailscale connector routes", () => {
     expect(response.headers["referrer-policy"]).toBe("no-referrer");
     expect(response.text).not.toContain("untrusted-provider-error");
     expect(fixture.activity).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
-      companyId, actorType: "user", actorId: "fixture-user", action: "tailscale.authorization_failed",
+      companyId, actorType: "user", actorId: "fixture-user", boardApiKeyId: null, action: "tailscale.authorization_failed",
       entityType: "tailscale_connection", entityId: connectionId, details: { reason },
     });
   });
