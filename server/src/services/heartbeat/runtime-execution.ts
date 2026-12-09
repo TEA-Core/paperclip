@@ -339,9 +339,16 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   ) => {
     if (adapterFinalizeOutcome) return;
     const workspaceRecord = pluginWorkspaceFinalizationRecord ??
-      ((status === "succeeded" || persistedExecutionWorkspace?.providerType === "plugin") && persistedExecutionWorkspace?.id
+      (persistedExecutionWorkspace?.id
         ? await executionWorkspacesSvc.getStoredById(agent.companyId, persistedExecutionWorkspace.id).catch(error => {
             if (persistedExecutionWorkspace.providerType === "plugin") pluginWorkspacePlacementFailed = true;
+            else if (status === "failed") {
+              logger.warn(
+                { err: error, runId: run.id, executionWorkspaceId: persistedExecutionWorkspace.id },
+                "best-effort workspace branch normalisation failed after a failed run; the next dispatch may still hit workspace_validation_failed",
+              );
+              return null;
+            }
             throw error;
           })
         : persistedExecutionWorkspace);
@@ -369,7 +376,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         // into a workspace validation failure that masks the real reason the run failed.
         const enforceFinalizeBranchValidity = status === "succeeded";
         try {
-          const branchInspection = await inspectFinalizeWorkspaceBranch(persistedExecutionWorkspace, pluginWorkspaceFinalizationPlan);
+          const branchInspection = await inspectFinalizeWorkspaceBranch(workspaceRecord, plan);
           if (branchInspection) {
             let inspection = branchInspection.inspection;
             const initialManagedGitWorktreeBranch =

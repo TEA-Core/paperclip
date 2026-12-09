@@ -5073,12 +5073,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function startNextQueuedRunForAgent(
     agentId: string,
-    startOptions: { fromAdmissionDrive?: boolean } | boolean = {},
+    startOptions: { fromAdmissionDrive?: boolean; triedRunIds?: ReadonlySet<string> } | boolean = {},
   ) {
     const fromAdmissionDrive = typeof startOptions === "object" && startOptions.fromAdmissionDrive === true;
     // The admission drive is the recovery path that restores inline setup
     // cards for retained queued turns; attach the setup request there too.
     const attachSetupRequest = startOptions === true || fromAdmissionDrive;
+    const triedRunIds = (typeof startOptions === "object" && startOptions.triedRunIds) || new Set<string>();
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return [];
     const cutoff = await getWorktreeExecutionCutoff();
     // Cancelled after the start lock is released: cancelRunInternal promotes the
@@ -5095,6 +5096,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // instead of being settled by the per-agent sweep guard below.
     let claimFailure: unknown;
     let capStoppedWithWorkRemaining = false;
+    const triedThisPass: string[] = [];
 
     return withAgentStartLock(agentId, () => liveRunCapAdmission.evaluateAgent(agentId, liveRunCapDeferred, async () => {
      try {
@@ -5273,16 +5275,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       };
       const slots = { full: false };
       let claimAttempts = 0;
-      const triedThisPass: string[] = [];
       try {
         for (const queuedRun of admissionOrder) {
           if (isRunAdmissionClosed()) break;
           if (claimedRuns.length >= startSlots) break;
           if (slots.full) break;
           const taskStamp = queuedRunTaskStamp(queuedRun, issueById);
-          if (claimBackedOff(queuedRun.id, new Date(), taskStamp)) continue;
+          if (triedRunIds.has(queuedRun.id) || claimBackedOff(queuedRun.id, new Date(), taskStamp)) continue;
           if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
-            capStoppedWithWorkRemaining = admissionOrder.some((candidate) => !triedThisPass.includes(candidate.id));
+            capStoppedWithWorkRemaining = liveRunCapDeferred.length === 0;
             break;
           }
           const start = await reserveAutomaticRunStart(db, queuedRun, { personOrigin: dispatcher.personOrigin(queuedRun) });
@@ -5379,7 +5380,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // pass with unattempted candidates left, immediately offer them a
         // fresh pass rather than waiting for the next sweep.
         if (capStoppedWithWorkRemaining && !isRunAdmissionClosed()) {
-          void startNextQueuedRunForAgent(agentId, startOptions).catch((err) => logger.warn(
+          void startNextQueuedRunForAgent(agentId, {
+            fromAdmissionDrive,
+            triedRunIds: new Set([...triedRunIds, ...triedThisPass]),
+          }).catch((err) => logger.warn(
             { err, agentId }, "queued claim continuation pass failed; the next recovery pass retries"));
         }
       });
