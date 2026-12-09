@@ -95,7 +95,7 @@ describeEmbeddedPostgres("native ingress bootstrap retry through the real Runner
       }
       const script = resolve(runnerWorkspace, "../test/fixtures/fake-opencode-server.mjs");
       execFileSync("cc", ["-x", "c", "-o", opencode, "-"], { input:
-        `#include <unistd.h>\n#include <stdlib.h>\n#include <stdio.h>\nint main(int argc, char **argv) { FILE *log = fopen(${JSON.stringify(providerCalls)}, "a"); if (!log) return 126; fputs("process-start\\n", log); fclose(log); char **args = calloc(argc + 2, sizeof(char *)); args[0] = ${JSON.stringify(providerNode)}; args[1] = ${JSON.stringify(script)}; for (int i = 1; i < argc; i++) args[i + 1] = argv[i]; execv(args[0], args); return 127; }` });
+        `#include <unistd.h>\n#include <stdlib.h>\nint main(int argc, char **argv) { char **args = calloc(argc + 2, sizeof(char *)); args[0] = ${JSON.stringify(providerNode)}; args[1] = ${JSON.stringify(script)}; for (int i = 1; i < argc; i++) args[i + 1] = argv[i]; execv(args[0], args); return 127; }` });
       await chmod(opencode, 0o755);
     }
     const proxy = join(filesystem, "opencode-app-server-proxy.cjs");
@@ -260,7 +260,12 @@ describeEmbeddedPostgres("native ingress bootstrap retry through the real Runner
       expect(commands.filter(command => command.type === "session.open")).toHaveLength(1);
       expect(commands.filter(command => ["run.prepare", "session.open"].includes(command.type))
         .map(command => command.commandId)).toEqual(savedBootstrapIds);
-      expect((await readFile(providerCalls, "utf8")).split("\n").filter(line => line === "process-start")).toHaveLength(1);
+      if (provider === "codex") {
+        expect((await readFile(providerCalls, "utf8")).split("\n").filter(line => line === "process-start")).toHaveLength(1);
+      } else {
+        const prompts = join(root, "opencode", native.normalizedSessionId, "data", "fake-prompt-requests.ndjson");
+        expect((await readFile(prompts, "utf8")).trim().split("\n")).toHaveLength(1);
+      }
       const results = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runId));
       expect(results).toHaveLength(1);
       expect(results[0]).toMatchObject({ schemaStatus: "accepted" });
