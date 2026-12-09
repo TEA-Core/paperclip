@@ -1676,7 +1676,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           };
         }
 
-        const canFallbackToRuntimeSession = !isRetry && !forceFreshSession && (!sshSessionState || sshSessionState.canResume);
+        const canFallbackToRuntimeSession = !isRetry && !forceFreshSession && !forceFreshSessionForAgentsMtime && (!sshSessionState || sshSessionState.canResume);
         const resolvedSessionId =
           attempt.parsed.sessionId ??
           (canFallbackToRuntimeSession ? (runtimeSessionId ?? runtime.sessionId ?? null) : null);

@@ -13139,11 +13139,20 @@ export function issueRoutes(
     }
     const parsed = issueSummariesQuerySchema.safeParse(req.query);
     if (!parsed.success) {
-      res.status(400).json({ error: `ids must be the only query parameter and contain one to ${ISSUE_SUMMARIES_MAX_IDS} comma-separated UUIDs` });
+      res.status(400).json({ error: `ids must contain one to ${ISSUE_SUMMARIES_MAX_IDS} comma-separated UUIDs; navigation=true is the only optional parameter` });
       return;
     }
-    const rows = await listIssueSummaries(db, companyId, parsed.data.ids, await issueReadSqlCondition(db, req.actor));
+    if (parsed.data.navigation && req.actor.type !== "board") {
+      res.status(403).json({ error: "Navigation summaries require board authentication" });
+      return;
+    }
+    const readCondition = await issueReadSqlCondition(db, req.actor);
+    const rows = await listIssueSummaries(db, companyId, parsed.data.ids, readCondition);
     const visible = await filterIssuesForActor(req, rows);
+    const navigation = parsed.data.navigation ? await listIssueNavigationState(
+      db, companyId, visible.map(row => row.id), readCondition,
+      getActorInfo(req).actorId,
+    ) : null;
     // Blocked rows carry glyph-only blocker state so every task view resolves
     // the same glyph (covered → "in queue") as the task pane. At most ISSUE_SUMMARIES_MAX_IDS IDs.
     const blockerAttention = await listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => new Set(
@@ -13161,6 +13170,7 @@ export function issueRoutes(
         displayStatus: row.displayStatus,
         updatedAt: row.updatedAt,
         externalConversationState: row.externalConversationState,
+        ...(navigation ? { parentId: row.parentId, ...navigation.get(row.id) } : {}),
         ...(attention ? { blockerAttention: attention } : {}),
       };
     });
@@ -13249,7 +13259,7 @@ export function issueRoutes(
           recentComments.comments.map((comment) => comment.id).sort(),
         ),
       })),
-      activitySvc.forIssue(issue.id, 50),
+      activitySvc.forIssue(issue.id, 50).then(rows => activitySvc.withActorNames(rows)),
       activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true }),
       issueThreadInteractionService(db).listForIssue(issue.id),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
@@ -16007,6 +16017,7 @@ export function issueRoutes(
     // and related-task enrichment. This never refreshes external providers.
     if (req.query.view === "core") {
       const core = await readIssueCore(issue, timing.time);
+      await recordAgentChildTaskRead(db, req, issue);
       res.setHeader("Server-Timing", timing.header());
       res.json(core);
       return;
@@ -16033,7 +16044,7 @@ export function issueRoutes(
       workProducts,
       createdFrom,
     ] = await Promise.all([
-      timing.time("project_goal", () => resolveIssueProjectAndGoal(issue)),
+      timing.time("project_goal", () => resolveIssueProjectAndGoal(issue, { workspaceProvider: false })),
       timing.time("ancestors", () => svc.getAncestors(issue.id)),
       timing.time("mentions", () => svc.findMentionedProjectIds(issue.id, { includeCommentBodies: false })),
       timing.time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
@@ -16088,6 +16099,7 @@ export function issueRoutes(
     const visibleMentionedProjects = mentionedProjects.filter((_, index) => mentionedProjectVisibility[index]);
     // Recovery revalidation may change the blocker; read it afterwards.
     const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
+    await recordAgentChildTaskRead(db, req, issue);
     res.setHeader("Server-Timing", timing.header());
     res.json({
       ...issue,
@@ -16564,13 +16576,39 @@ export function issueRoutes(
         runId: scheduledRetry.scheduledRetry?.runId ?? scheduledRetryRunId ?? null,
         details: { outcome: scheduledRetry.outcome, message: scheduledRetry.message, source: "task_retry" } });
     }
-    res.status(receipt.accepted ? 202 : 200).json({ ...receipt,
-      ...(scheduledRetry ? { scheduledRetry: { outcome: scheduledRetry.outcome, message: scheduledRetry.message } } : {}),
-      presentation: await taskInterruptionPresentation(db, issue) });
-    // The receipt commits before dispatch. Maintenance redelivers it after a
-    // crash or a lost response; this nudge only reduces perceived latency.
     const chatActionId = "chatActionId" in receipt ? receipt.chatActionId : undefined;
     const finalizeRunId = "finalizeRunId" in receipt ? receipt.finalizeRunId : undefined;
+    // Admit a plain Retry before answering, so the answer never reports as
+    // accepted a request that admission refused for a reason another click
+    // cannot change. The receipt is already committed. Admission that waits
+    // (for example on the agent's start lock) keeps running after the answer,
+    // which then stays "accepted"; maintenance redelivers it after a crash.
+    let refused: { reason: string; message: string } | null = null;
+    let admissionSettled: string | null = null;
+    if (receipt.accepted && receipt.requestId && !finalizeRunId && !chatActionId) {
+      const requestId = receipt.requestId;
+      const admitted = heartbeat.resumeTaskRetry(issue.companyId, requestId).then(() => true, err => {
+        logger.warn({ err, issueId: issue.id }, "Task Retry remains queued");
+        return false;
+      });
+      let timer: NodeJS.Timeout | undefined;
+      const answeredInTime = await Promise.race([admitted, new Promise<false>(resolve => {
+        timer = setTimeout(() => resolve(false), TASK_RETRY_ANSWER_ADMISSION_WAIT_MS);
+        timer.unref?.();
+      })]);
+      if (timer) clearTimeout(timer);
+      if (answeredInTime) admissionSettled = requestId;
+    }
+    const presentation = await taskInterruptionPresentation(db, issue);
+    if (admissionSettled) refused = await Promise.resolve()
+      .then(() => taskRetryRefusal(db, issue.companyId, admissionSettled!, presentation)).catch(err => {
+        logger.warn({ err, issueId: issue.id }, "Task Retry admission state could not be read");
+        return null;
+      });
+    res.status(receipt.accepted && !refused ? 202 : 200).json({ ...receipt,
+      ...(refused ? { accepted: false, refused } : {}),
+      ...(scheduledRetry ? { scheduledRetry: { outcome: scheduledRetry.outcome, message: scheduledRetry.message } } : {}),
+      presentation });
     if (finalizeRunId) {
       // The saved result is applied again; no provider run starts. The
       // result-commit worker repeats this if the process stops first.
@@ -16579,8 +16617,6 @@ export function issueRoutes(
         logger.warn({ err, issueId: issue.id, runId: finalizeRunId }, "Saved result finalization remains queued"));
     } else if (chatActionId) void opts.chatRunRetries?.processFailedChatRunRetry(chatActionId).catch(err =>
       logger.warn({ err, issueId: issue.id }, "Connected task Retry remains queued"));
-    else if (receipt.accepted && receipt.requestId) void heartbeat.resumeTaskRetry(issue.companyId, receipt.requestId).catch(err =>
-      logger.warn({ err, issueId: issue.id }, "Task Retry remains queued"));
   });
 
   router.post("/issues/:id/recovery-actions/recover-workspace", validate(recoverWorkspaceSchema), async (req, res) => {

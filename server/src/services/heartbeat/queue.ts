@@ -5094,6 +5094,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // (a failed claim write, not a refused claim) must surface to the caller
     // instead of being settled by the per-agent sweep guard below.
     let claimFailure: unknown;
+    let capStoppedWithWorkRemaining = false;
 
     return withAgentStartLock(agentId, () => liveRunCapAdmission.evaluateAgent(agentId, liveRunCapDeferred, async () => {
      try {
@@ -5253,6 +5254,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : availableSlots;
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
+      const startedClaimIds = new Set<string>();
+      // Upstream: a claimed run starts inside the claim loop, before the next
+      // claim is attempted (the resolved-run lease clock starts at once).
+      const startClaimedNow = (claimedRun: typeof heartbeatRuns.$inferSelect) => {
+        if (startedClaimIds.has(claimedRun.id)) return;
+        startedClaimIds.add(claimedRun.id);
+        const execution = executeRun(claimedRun.id).catch((err) => {
+          logger.error(
+            { err, runId: claimedRun.id },
+            "queued heartbeat execution failed",
+          );
+        });
+        activeRunExecutionPromises.add(execution);
+        void execution.finally(() => {
+          activeRunExecutionPromises.delete(execution);
+        });
+      };
       const slots = { full: false };
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
@@ -5263,7 +5281,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (slots.full) break;
           const taskStamp = queuedRunTaskStamp(queuedRun, issueById);
           if (claimBackedOff(queuedRun.id, new Date(), taskStamp)) continue;
-          if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) break;
+          if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
+            capStoppedWithWorkRemaining = admissionOrder.some((candidate) => !triedThisPass.includes(candidate.id));
+            break;
+          }
           const start = await reserveAutomaticRunStart(db, queuedRun, { personOrigin: dispatcher.personOrigin(queuedRun) });
           if (start.held) continue;
           claimAttempts += 1;
@@ -5316,6 +5337,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           claimedRuns.push(claimed);
           dispatcher.claimed(queuedRun);
+          startClaimedNow(claimed);
           declinedAgedClaimAt.delete(queuedRun.id);
           claimBackoffs.delete(queuedRun.id);
         }
@@ -5324,24 +5346,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       if (claimedRuns.length === 0) return [];
 
-      for (const claimedRun of claimedRuns) {
-        const execution = executeRun(claimedRun.id).catch((err) => {
-          logger.error(
-            { err, runId: claimedRun.id },
-            "queued heartbeat execution failed",
-          );
-        });
-        // Register the in-flight execution so drainActiveRunExecutions() can await
-        // it. executeRun resolves only after its finally block finishes flushing
-        // run rows/events, so awaiting this promise guarantees the run's writes
-        // have landed before a caller (e.g. a test's afterEach) mutates the DB.
-        activeRunExecutionPromises.add(execution);
-        void execution.finally(() => {
-          // drainActiveRunExecutions loops on activeRunExecutionPromises.size,
-          // so an entry that never clears here would hang it forever.
-          activeRunExecutionPromises.delete(execution);
-        });
-      }
+      for (const claimedRun of claimedRuns) startClaimedNow(claimedRun);
       return claimedRuns;
      } catch (err) {
         if (claimFailure !== undefined) throw claimFailure;
@@ -5368,6 +5373,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // A counted run that just ended (settle, cancel and reap all land
         // here) may free a slot owed to another agent's cap-waiter.
         if (!fromAdmissionDrive) scheduleLiveRunCapDrain();
+      })
+      .finally(() => {
+        // Upstream continuation pass: when the per-pass attempt cap stops a
+        // pass with unattempted candidates left, immediately offer them a
+        // fresh pass rather than waiting for the next sweep.
+        if (capStoppedWithWorkRemaining && !isRunAdmissionClosed()) {
+          void startNextQueuedRunForAgent(agentId, startOptions).catch((err) => logger.warn(
+            { err, agentId }, "queued claim continuation pass failed; the next recovery pass retries"));
+        }
       });
   }
 

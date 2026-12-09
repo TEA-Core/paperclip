@@ -253,35 +253,6 @@ function isInvokableAgent(
   return Boolean(agent && isAgentInvokable({ agent, agents: [...agentsById.values()] }));
 }
 
-function hasActiveExecutionPath(
-  companyId: string,
-  issueId: string,
-  activeRuns: IssueLivenessExecutionPathInput[],
-  queuedWakeRequests: IssueLivenessExecutionPathInput[],
-) {
-  return [...activeRuns, ...queuedWakeRequests].some(
-    (entry) => entry.companyId === companyId && entry.issueId === issueId,
-  );
-}
-
-function hasWaitingPath(
-  companyId: string,
-  issueId: string,
-  waitingPaths: IssueLivenessWaitingPathInput[],
-) {
-  return waitingPaths.some((entry) => entry.companyId === companyId && entry.issueId === issueId);
-}
-
-function orderedInvokableAgents(
-  agents: IssueLivenessAgentInput[],
-  agentsById: Map<string, IssueLivenessAgentInput>,
-  companyId: string,
-) {
-  return agents
-    .filter((agent) => agent.companyId === companyId && isInvokableAgent(agent, agentsById))
-    .sort((left, right) => left.id.localeCompare(right.id));
-}
-
 
 function readRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -370,32 +341,6 @@ function participantHasCardScopedLivePath(
     }
     return true;
   });
-}
-
-function executionParticipantPathIsFresh(
-  input: IssueGraphLivenessInput,
-  issue: IssueLivenessIssueInput,
-  nowMs: number,
-  participantAgentId: string,
-): boolean {
-  const graceMs = readNonNegativeMs(input.participantGraceMs);
-  // Grace not configured (e.g. callers that never set it): preserve the prior
-  // maintained-path behavior so only the review-attention scorer is gated.
-  if (graceMs === null) return true;
-  // The arm signal must be the immutable pendingSince set at stage arm. A
-  // missing pendingSince is an unknown arm time and resolves stale; the
-  // mutable updatedAt is deliberately NOT a fallback (SUP-15556 bounce #1).
-  const armedAtMs = readDateMs(issue.executionState?.pendingSince);
-  if (armedAtMs !== null && nowMs - armedAtMs <= graceMs) return true;
-  return participantHasCardScopedLivePath(
-    issue.companyId,
-    issue.id,
-    participantAgentId,
-    input.activeRuns ?? [],
-    input.queuedWakeRequests ?? [],
-    nowMs,
-    readNonNegativeMs(input.queuedWakeStaleAfterMs),
-  );
 }
 
 // SUP-15713: a card is review-liveness-eligible when it is in review, OR when

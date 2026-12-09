@@ -689,8 +689,18 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(await f.queue.claimQueuedRun(f.next)).toMatchObject({ id: f.next.id, status: "running" });
   });
 
-  it("does not hold a run behind another agent's live run on the same task", async () => {
+  it("holds a run behind another agent's live run on the same task until it leaves", async () => {
     const f = await reassignedPredecessorFixture("running");
+    // Fork contract (fold-s4a disposition): the fork's live-holder deferral
+    // (findLiveIssueExecutionHolder) holds the new owner's claim while another
+    // agent's run on the same task is still live, where upstream claims
+    // immediately and rebinds the execution lock. The claim proceeds once the
+    // live holder leaves.
+    expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.next.id)))[0].status).toBe("queued");
+    f.deps.activeRunExecutions.delete(f.previous.id);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, f.previous.id));
     expect(await f.queue.claimQueuedRun(f.next)).toMatchObject({ id: f.next.id, status: "running" });
   });
 

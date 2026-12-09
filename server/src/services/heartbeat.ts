@@ -3101,13 +3101,21 @@ export function heartbeatService(
           responsibleUserId,
         };
       }
-      if (issueId && freshWorkspace?.mode === "fresh_isolated_workspace") {
-        const fallback = freshWorkspace;
-        freshWorkspace = await timePreparation("workspace_verification", () =>
-          verifyRetryWorkspace(db, options.pluginWorkerManager, run, issueId, responsibleUserId, fallback));
-      }
       const freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
       let retryWorkspaceCandidate: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | undefined;
+      if (issueId && freshRetryFallback && !externalProvider &&
+          parseObject(context.retryWorkspaceRefusal).intentId !== freshRetryFallback.retryIntentId) {
+        let verifyManagedWorkspace = false;
+        const retained = await timePreparation("workspace_verification", () =>
+          verifyRetryWorkspace(db, options.pluginWorkerManager, run, issueId, responsibleUserId, freshRetryFallback,
+            agent.adapterType === "paperclip_runner" && options.pluginWorkerManager
+              ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
+        if (retained.mode === "reuse_issue_workspace") {
+          freshWorkspace = retained;
+          if (verifyManagedWorkspace)
+            retryWorkspaceCandidate = retained;
+        }
+      }
       context.executionIdentityRunId = run.id;
       if (
         responsibleUserId &&
