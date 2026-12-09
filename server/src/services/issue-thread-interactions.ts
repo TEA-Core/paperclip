@@ -3268,10 +3268,12 @@ export function issueThreadInteractionService(
     const closeIssueOnAccept = args.mutationOptions?.closeIssueOnAccept === true;
     const result = await db.transaction(async (tx) => {
       await assertInteractionRunWriteAllowed(tx as unknown as Db, args.issue, args.actor, [JSON.stringify(args.input)]);
+      // The route's snapshot callback locks the issue. Take it before the
+      // notifier, which also locks the issue while releasing decision waits.
+      await args.mutationOptions?.beforeResolveInTransaction?.(tx);
       await notifyChatConfirmationResolution(tx, args.current);
       if (args.current.kind === "request_confirmation") await notifyChatRunMilestones(tx, args.current);
       else await notifyIssueReviewState(tx, args.current);
-      await args.mutationOptions?.beforeResolveInTransaction?.(tx);
       // Policy mutations and review transitions use the same issue-row lock,
       // so the authoritative review policy and requester are stable through
       // the verdict write. Terminal issue transitions also lock the issue
@@ -3698,10 +3700,10 @@ export function issueThreadInteractionService(
     const now = new Date();
     const updated = await db.transaction(async (tx) => {
       await assertInteractionRunWriteAllowed(tx as unknown as Db, args.issue, args.actor, [JSON.stringify(args.input)]);
+      await args.mutationOptions?.beforeResolveInTransaction?.(tx);
       await notifyChatConfirmationResolution(tx, args.current);
       if (args.current.kind === "request_confirmation") await notifyChatRunMilestones(tx, args.current);
       else await notifyIssueReviewState(tx, args.current);
-      await args.mutationOptions?.beforeResolveInTransaction?.(tx);
       const issueContext = await tx
         .select({
           id: issues.id,
