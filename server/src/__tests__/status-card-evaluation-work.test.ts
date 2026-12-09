@@ -431,6 +431,54 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await quiet(); expect(errors).toEqual([]);
   }, 30_000);
 
+  it("runs a notification-only hint after the coalesce window without a saved deadline", async () => {
+    const service = statusCardEvaluationService(db, { wakeup });
+    const runs = vi.spyOn(service, "run");
+    await start(service);
+    await card();
+    await quiet();
+    expect(await service.next()).toBeNull();
+    expect(coordinator!.nextWakeAt()).toBeNull();
+    const runsBeforeWake = runs.mock.calls.length;
+    cardWorker.wake();
+    for (let turn = 0; turn < 20 && runs.mock.calls.length <= runsBeforeWake; turn++) {
+      await vi.advanceTimersByTimeAsync(100);
+      await Promise.allSettled([...evaluations]);
+      await immediate();
+    }
+    expect(runs.mock.calls.length).toBeGreaterThan(runsBeforeWake);
+    runs.mockClear();
+    const factory = companySearch.companySearchService;
+    const searchedCompanies: string[] = [];
+    vi.spyOn(companySearch, "companySearchService").mockImplementation(owner => {
+      const search = factory(owner), actual = search.search;
+      search.search = async (...args) => { searchedCompanies.push(args[0]); return actual(...args); };
+      return search;
+    });
+    service.changed(new Set([`changes:${companyId}`]));
+    const notifiedAt = Date.now();
+    cardWorker.wake();
+    let wakeAt: number | null = null;
+    for (let turn = 0; turn < 200 && runs.mock.calls.length === 0; turn++) {
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.allSettled([...evaluations]);
+      await immediate();
+      const next = coordinator!.nextWakeAt();
+      if (next !== null && next > Date.now()) wakeAt ??= next;
+    }
+    if (runs.mock.calls.length === 0) {
+      expect(wakeAt).not.toBeNull();
+      expect(wakeAt! - notifiedAt).toBeLessThanOrEqual(1_500);
+      await vi.advanceTimersByTimeAsync(Math.max(0, wakeAt! - Date.now()));
+      await Promise.allSettled([...evaluations]);
+      await immediate();
+    }
+    expect(runs).toHaveBeenCalledOnce();
+    expect(searchedCompanies).toEqual([companyId]);
+    await settled();
+    expect(errors).toEqual([]);
+  }, 30_000);
+
   it("bounds active-hours conversion work across twenty cards and repeated ordinary company writes", async () => {
     vi.setSystemTime(new Date("2026-11-02T18:00:00Z"));
     const hoursPolicy = { ...policy(), activeHours: { start: "09:00", end: "17:00", timezone: "UTC" } };
