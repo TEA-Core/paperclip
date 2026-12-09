@@ -28,6 +28,8 @@ import { normalizeIssueExecutionPolicy } from "../services/issue-execution-polic
 import { issueService } from "../services/issues.ts";
 import { createHeartbeatRunControl } from "../services/heartbeat/run-control.js";
 import { callbacks } from "../services/heartbeat/__tests__/run-control-fixtures.js";
+import { createHook } from "node:async_hooks";
+import { setImmediate as immediateTurn } from "node:timers/promises";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 const mockTrackAgentTaskRun = vi.hoisted(() => vi.fn());
@@ -35,6 +37,8 @@ const mockRetryDelays = vi.hoisted(() => ({
   armed: false,
   calls: [] as number[],
   onDelay: null as null | ((ms: number) => Promise<void>),
+  controlled: false,
+  pending: [] as Array<{ ms: number; resolve: () => void }>,
 }));
 
 vi.mock("node:timers/promises", async () => {
@@ -45,6 +49,11 @@ vi.mock("node:timers/promises", async () => {
       if (mockRetryDelays.armed) {
         mockRetryDelays.calls.push(args[0] as number);
         if (mockRetryDelays.onDelay) await mockRetryDelays.onDelay(args[0] as number);
+        if (mockRetryDelays.controlled) {
+          return new Promise<void>(resolve => {
+            mockRetryDelays.pending.push({ ms: args[0] as number, resolve });
+          });
+        }
       }
       return actual.setTimeout(...args);
     },
@@ -815,6 +824,60 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       expect(calls()).toBe(1);
       expect(mockRetryDelays.calls).toEqual([]);
     } finally { disarm(); }
+  });
+
+  it("does not start the next promotion attempt before the matching backoff sleep resolves", async () => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const { control, calls } = controlWithTransactionFaults([
+      { cause: { code: "40P01" } }, { cause: { code: "40P01" } },
+    ]);
+    const disarm = armRetryDelays();
+    mockRetryDelays.controlled = true;
+    try {
+      const release = control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId);
+      for (let turn = 0; turn < 100 && mockRetryDelays.pending.length === 0; turn++) await immediateTurn();
+      expect(mockRetryDelays.pending.map(entry => entry.ms)).toEqual([25]);
+      expect(calls()).toBe(1);
+      for (let turn = 0; turn < 10; turn++) await immediateTurn();
+      expect(calls()).toBe(1);
+      mockRetryDelays.pending.shift()!.resolve();
+      for (let turn = 0; turn < 100 && mockRetryDelays.pending.length === 0; turn++) await immediateTurn();
+      expect(mockRetryDelays.calls).toEqual([25, 50]);
+      expect(calls()).toBe(2);
+      for (let turn = 0; turn < 10; turn++) await immediateTurn();
+      expect(calls()).toBe(2);
+      mockRetryDelays.pending.shift()!.resolve();
+      await release;
+      expect(calls()).toBe(3);
+    } finally {
+      mockRetryDelays.controlled = false;
+      mockRetryDelays.pending.length = 0;
+      disarm();
+    }
+  });
+
+  it("leaves no pending timer from the promotion retry after settlement", async () => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const { control, calls } = controlWithTransactionFaults([
+      { cause: { code: "40P01" } }, { cause: { code: "40P01" } },
+    ]);
+    const pendingTimers = new Map<number, string>();
+    const hook = createHook({
+      init(id, type) { if (type === "Timeout") pendingTimers.set(id, new Error().stack ?? ""); },
+      destroy(id) { pendingTimers.delete(id); },
+    });
+    const disarm = armRetryDelays();
+    hook.enable();
+    try {
+      await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId);
+      expect(calls()).toBe(3);
+      await immediateTurn();
+      await immediateTurn();
+    } finally {
+      hook.disable();
+      disarm();
+    }
+    expect([...pendingTimers.values()].filter(stack => stack.includes("run-control"))).toEqual([]);
   });
 
   // A resolved issuer without matching issue context still gets the normal
