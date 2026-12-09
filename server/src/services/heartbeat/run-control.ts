@@ -12,6 +12,7 @@ import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseRele
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
+import { AGENT_TOOL_CALL_LOOP, toolCallLoopContinuationKey } from "../native-runtime/repeated-tool-failure-guard.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { pendingCaseHandoffForRun, cancelCaseHandoffsForIssue, isCaseHandoffSourceReleased } from "./case-handoff-lifecycle.js";
@@ -2047,7 +2048,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // them either (the comment may have no activity-log row yet).
         const deferredCarriesUserComment = deferredIsUserWake
           && queuedCommentIdsFromWakePayload(deferred.payload).length > 0;
-        if (deferredIsSelfLoop && !deferredCarriesUserComment) {
+        const toolLoopSourceRunId = readNonEmptyString(deferredContextSeed.livenessContinuationSourceRunId);
+        const deferredIsToolLoopContinuation = deferred.requestedByActorType === "system" &&
+          Boolean(readNonEmptyString(deferredContextSeed.nativeStatusWakeIntentId)) &&
+          deferredContextSeed.livenessContinuationReason === AGENT_TOOL_CALL_LOOP &&
+          toolLoopSourceRunId !== null &&
+          deferred.idempotencyKey === toolCallLoopContinuationKey(toolLoopSourceRunId);
+        // This one keyed recovery turn is distinct from the comment turn that
+        // happened to finish first. The no-progress throttle still applies to
+        // ordinary self wakes, including later turns from this recovery.
+        if (deferredIsSelfLoop && !deferredCarriesUserComment && !deferredIsToolLoopContinuation) {
           const promotionNow = new Date();
           const recentTerminalRuns = await tx
             .select({
