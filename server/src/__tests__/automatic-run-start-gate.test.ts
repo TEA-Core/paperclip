@@ -118,6 +118,9 @@ suite("automatic-run start gate in the dispatch pass", () => {
     vi.restoreAllMocks();
     expect(await started(runs.map(run => run.id))).toBe(0);
     expect((await statuses(runs.map(run => run.id))).every(run => run.errorCode === null)).toBe(true);
+    // Each cost sample seeds a new company. Retire it before the next sample
+    // because the admission drive intentionally scans all active companies.
+    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyId));
     return total;
   }
 
