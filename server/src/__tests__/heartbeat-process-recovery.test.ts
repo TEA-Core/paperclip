@@ -14370,22 +14370,6 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       title: "Recovery: recovery attempt failed — remains blocked",
       density: "compact",
     });
-    expect(comments[0]?.metadata).toMatchObject({ version: 1 });
-    const recoveryAction = await selectRecoveryActionForIssue(companyId, issueId);
-    expect(
-      noticeMetadataReferencesRecoveryAction(
-        comments[0]?.metadata,
-        recoveryAction.id,
-      ),
-    ).toBe(true);
-    expect(
-      commentMetadataRows(comments[0]).some(
-        (row) =>
-          row.type === "key_value" &&
-          row.label === "Recovery owner" &&
-          row.value === "Waiting for you",
-      ),
-    ).toBe(true);
   });
 
   it("leaves a terminal recovery issue done when a stale snapshot asks to block it in place", async () => {

@@ -5118,6 +5118,7 @@ export function recoveryService(
         ? `- Failure: ${failureSummary.trim()}`
         : "- Failure: none recorded",
       "- Guard: recovery issues do not create nested `stranded_issue_recovery` issues.",
+      "- This task was created to recover another task, so Paperclip does not create another recovery task for it.",
       "",
       "Next action: press Retry to start this task again from the saved work, or the current recovery owner can restore a live execution path or record the manual resolution, then move this recovery issue out of `blocked`.",
     ].join("\n");
@@ -6262,7 +6263,11 @@ export function recoveryService(
           routingPolicy: STRANDED_BOARD_ESCALATION_POLICY,
         },
         nextAction:
-          "The agent stopped without saying what happens next with this task. Mark the task done if it is, or press Retry to let the agent continue from the saved work.",
+          action.kind === "deliberate_wait_without_target"
+            ? "Choose whether to repair, retry the original owner, explicitly reassign, or resolve the source issue."
+            : action.kind === "missing_disposition"
+              ? "Record a valid issue disposition: mark the task done if it is, or press Retry to let the agent continue from the saved work."
+              : "Restore a live execution path, fix the runtime/adapter failure, or record an intentional manual resolution. The agent stopped without saying what happens next with this task; press Retry to let the agent continue from the saved work.",
         wakePolicy: {
           type: "board_escalation",
           reason: input.terminalReason,
@@ -9061,7 +9066,15 @@ export function recoveryService(
             previousStatus: "todo",
             latestRun,
             agentInvokability: agentInvokability,
-            notice: buildNoRunningExecutionNoticeSeed({ status: "todo" }),
+            notice: {
+              body:
+                "Paperclip tried to start this task again, but it still could not start. Press Retry to start it again. " +
+                "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
+                "but it still has no live execution path. " +
+                "Moving it to `blocked` so it is visible for intervention.",
+              title: "No live execution path",
+              tone: "danger",
+            },
           });
           if (updated) {
             result.escalated += 1;
@@ -9445,7 +9458,16 @@ export function recoveryService(
           previousStatus: "in_progress",
           latestRun,
           boardEscalation: true,
-          notice: recoveryOutcome.retryExhausted ? buildNoRunningExecutionNoticeSeed({ status: "in_progress" })
+          notice: recoveryOutcome.retryExhausted ? {
+              body:
+                "Paperclip tried to continue this task again, but it still could not continue. " +
+                "Press Retry to start it again from the saved work. " +
+                "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live " +
+                "execution disappeared, but the bounded retry budget is spent and it still has no live execution path. " +
+                "Moving it to `blocked` so it is visible for intervention.",
+              title: "No live execution path",
+              tone: "danger" as const,
+            }
             : recoveryOutcome.continuationRefused ? CONTINUATION_REFUSED_NOTICE
             : nonRetryableContinuationNotice(),
         });
