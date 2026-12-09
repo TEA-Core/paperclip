@@ -2178,6 +2178,7 @@ describe("LiveUpdatesProvider summary slot invalidation", () => {
       ],
     ] as unknown[];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },

@@ -4,7 +4,7 @@ import http from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, approvals, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, principalPermissionGrants, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations, toolMcpAppViews, toolPolicies, issueComments,
+  activityLog, agents, approvals, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, principalPermissionGrants, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations, toolMcpAppViews, toolPolicies, issueComments,
 } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { MCP_APP_MIME_TYPE, MCP_APPS_EXTENSION_ID } from "@paperclipai/shared";
@@ -147,12 +147,16 @@ const support = await getEmbeddedPostgresTestSupport();
     const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id, issueId: issue.id });
     const app = express();
     app.use(express.json());
-    let actorKind: "board" | "agent" | "teammate" | "board_key" = "board";
+    let actorKind: "board" | "agent" | "agent_with_responsible_user" | "teammate" | "board_key" = "board";
     app.use((req, _res, next) => {
-      req.actor = actorKind !== "agent"
+      req.actor = actorKind !== "agent" && actorKind !== "agent_with_responsible_user"
         ? { type: "board", userId: actorKind === "teammate" ? "circleback-teammate" : actor.actorId, source: actorKind === "board_key" ? "board_key" : "session", companyIds: [company.id],
           memberships: [{ companyId: company.id, status: "active", membershipRole: actorKind === "teammate" ? "member" : "admin" }] }
-        : { type: "agent", companyId: company.id, agentId: agent.id, source: "agent_key" };
+        : { type: "agent", companyId: company.id, agentId: agent.id, source: "agent_key",
+          ...(actorKind === "agent_with_responsible_user" ? {
+            onBehalfOfUserId: actor.actorId,
+            onBehalfOfMemberships: [{ companyId: company.id, status: "active" as const, membershipRole: "admin" as const }],
+          } : {}) };
       next();
     });
     // Same order as app.ts: a view's tool calls are served by the tool-access router.
@@ -171,7 +175,7 @@ const support = await getEmbeddedPostgresTestSupport();
         return { release, entered };
       },
       otherAgent,
-      setActor: (kind: "board" | "agent" | "teammate" | "board_key") => { actorKind = kind; } };
+      setActor: (kind: "board" | "agent" | "agent_with_responsible_user" | "teammate" | "board_key") => { actorKind = kind; } };
   }
 
   it("keeps the view declaration, hides app-only tools from the agent, and records the call's view", async () => {
@@ -380,6 +384,23 @@ const support = await getEmbeddedPostgresTestSupport();
     ]);
     f.setActor("agent");
     await http(f.app).get(`/companies/${f.company.id}/tool-icons`).expect(403);
+  });
+
+  it("requires board access for tool icons after an agent clears the responsible-user guard", async () => {
+    const f = await fixture();
+    await db.insert(authUsers).values({ id: actor.actorId, name: "Circleback reviewer", email: "circleback-reviewer@example.test",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "agent", principalId: f.agent.id,
+      status: "active", membershipRole: "member" });
+    await db.insert(principalPermissionGrants).values({ companyId: f.company.id, principalType: "user", principalId: actor.actorId,
+      permissionKey: "tools:manage_connections", grantedByUserId: actor.actorId });
+    await db.insert(principalPermissionGrants).values({ companyId: f.company.id, principalType: "agent", principalId: f.agent.id,
+      permissionKey: "tools:manage_connections", grantedByUserId: actor.actorId });
+    f.setActor("board");
+    await http(f.app).get(`/companies/${f.company.id}/tool-icons`).expect(200);
+    f.setActor("agent_with_responsible_user");
+    const denied = await http(f.app).get(`/companies/${f.company.id}/tool-icons`).expect(403);
+    expect(denied.body).toMatchObject({ error: "Board access required" });
   });
 
   it("stores a view's context for the task's next run as untrusted app data, only from a viewer who may comment", async () => {
