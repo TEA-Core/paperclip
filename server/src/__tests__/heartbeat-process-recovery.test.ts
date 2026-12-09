@@ -4211,7 +4211,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const actions = await selectRecoveryActionsForIssue(issueId);
     expect(actions).toEqual([
       expect.objectContaining({
-        ownerType: "board",
+        ownerType: "system",
         returnOwnerAgentId: agentId,
         cause: "legacy_execution_requires_reconciliation",
       }),
@@ -6005,7 +6005,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     ).toEqual([
       expect.objectContaining({
         cause: "legacy_execution_requires_reconciliation",
-        ownerType: "board",
+        ownerType: "system",
       }),
     ]);
   });
