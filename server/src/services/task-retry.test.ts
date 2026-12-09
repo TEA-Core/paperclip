@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import express from "express";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentTaskSessions, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, companies, budgetPolicies, costEvents, createDb, type Db, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, workspaceOperations, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, approvals, issueApprovals, issueRecoveryActions, nativeRunFinalizations, toolApplications, toolConnections, toolInvocations, applyPendingMigrations } from "@paperclipai/db";
+import { activityLog, agents, agentTaskSessions, agentWakeupRequests, authUsers, chatActions, chatConversations, chatEndpoints, companies, companyMemberships, budgetPolicies, costEvents, createDb, type Db, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, workspaceOperations, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, approvals, issueApprovals, issueRecoveryActions, nativeRunFinalizations, toolApplications, toolConnections, toolInvocations, applyPendingMigrations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { priorRecoveryApiReceipt, unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
 import { recordRunnerApiOutcome, runnerCallOutcomeMiddleware } from "../middleware/runner-call-outcome.js";
@@ -470,6 +470,15 @@ describe("durable task Retry admission", () => {
   // plain notice and a Retry that works, instead of a refusal every sweep.
   it("escalates a refused shutdown continuation once instead of refusing it on every sweep", async () => {
     const f = await seedRefusedShutdownContinuation();
+    // Escalation delivers a notice through the ordinary wake path, which needs
+    // a real responsible person even though the refused Retry actor is corrupt.
+    const responsibleUserId = randomUUID();
+    await db.insert(authUsers).values({ id: responsibleUserId, name: "Recovery owner",
+      email: `${responsibleUserId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.input.companyId, principalType: "user",
+      principalId: responsibleUserId, status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: responsibleUserId })
+      .where(eq(companies.id, f.input.companyId));
     await db.update(agentWakeupRequests).set({ requestedByActorId: "other-user" }).where(eq(agentWakeupRequests.id, f.retryRequestId));
     const scope = { companyId: f.input.companyId };
     await heartbeatService(db).reconcileStrandedAssignedIssues(scope);

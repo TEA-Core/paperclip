@@ -342,8 +342,12 @@ function admitTaskRetry(input: TaskRetryRequest) {
         cursor = parent?.retryOfRunId ?? null;
       }
     }
+    // A normal Retry may join a bounded successor, but a Move it forward offer
+    // only authorizes the run it displayed. A delivered continuation makes the
+    // offer stale even when that successor descends from the observed run.
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
-        latest.agentId !== issue.assigneeAgentId || !observedIsAncestor) {
+        latest.agentId !== issue.assigneeAgentId || !observedIsAncestor ||
+        (input.retryAction === "move_forward" && input.observedRunId !== latest.id)) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
     if (input.retryAction === "move_forward" && !["queued", "running"].includes(latest.status) &&
