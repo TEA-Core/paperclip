@@ -60,7 +60,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       const listed = await discoverSkills(connection, actor);
       if (!listed?.fresh) return;
       await mcpSkillsService(db).reconcileListing(connection, listed.entries, actor?.actorId
-        ? { actorType: actor.actorType ?? "user", actorId: actor.actorId }
+        ? { actorType: actor.actorType ?? "user", actorId: actor.actorId, boardApiKeyId: actor.boardApiKeyId ?? null }
         : undefined);
     } catch (error) {
       logger.warn({ err: error, connectionId: connection.id }, "Could not refresh the skills this app publishes");

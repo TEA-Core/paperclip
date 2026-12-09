@@ -8,7 +8,7 @@ import http from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/error-handler.js";
 import { mcpSkillsRoutes } from "../routes/mcp-skills.js";
-import { activityLog, agents, companies, companyMemberships, createDb, heartbeatRuns, toolMcpSkillFiles, toolMcpSkills } from "@paperclipai/db";
+import { activityLog, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, heartbeatRuns, toolMcpSkillFiles, toolMcpSkills } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { checkMcpSkillEntry, MCP_SKILLS_EXTENSION_ID } from "@paperclipai/shared";
 import { knownMcpServerCapabilities, MCP_MODERN_PROTOCOL_VERSION, rememberMcpServerCapabilities } from "../services/mcp-http.js";
@@ -384,13 +384,17 @@ const support = await getEmbeddedPostgresTestSupport();
     server.state.skills = [refunds({ "skill://acme/billing/refunds/examples/email.md": "Dear customer\n" })];
     const f = await connect(server, "https://skills-http.example.com/mcp");
     const [row] = await f.rows();
-    let as: "board" | "agent" | "agent-no-run" | "outsider" = "board";
+    const boardApiKeyId = randomUUID();
+    await db.insert(authUsers).values({ id: actor.actorId, name: "Skills board user", email: `${boardApiKeyId}@example.test`, createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(boardApiKeys).values({ id: boardApiKeyId, userId: actor.actorId, name: "Skills review key", keyHash: boardApiKeyId });
+    let as: "board" | "board-key" | "agent" | "agent-no-run" | "outsider" = "board";
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
-      req.actor = as === "board" || as === "outsider"
-        ? { type: "board", userId: actor.actorId, source: "session", companyIds: as === "board" ? [f.org.id] : [],
-          memberships: as === "board" ? [{ companyId: f.org.id, status: "active", membershipRole: "admin" }] : [] } as never
+      req.actor = as === "board" || as === "board-key" || as === "outsider"
+        ? { type: "board", userId: actor.actorId, source: as === "board-key" ? "board_key" : "session",
+          ...(as === "board-key" ? { keyId: boardApiKeyId } : {}), companyIds: as === "outsider" ? [] : [f.org.id],
+          memberships: as === "outsider" ? [] : [{ companyId: f.org.id, status: "active", membershipRole: "admin" }] } as never
         : { type: "agent", companyId: f.org.id, agentId: f.agent.id, source: "agent_key", ...(as === "agent" ? { runId: f.run.id } : {}) } as never;
       next();
     });
@@ -409,9 +413,11 @@ const support = await getEmbeddedPostgresTestSupport();
     // Not approved yet: the agent cannot read it.
     await http(app).get(`/agents/me/mcp-skills/${row!.id}/files`).query({ path: "examples/email.md" }).expect(404);
 
-    as = "board";
+    as = "board-key";
     await http(app).post(`/companies/${f.org.id}/mcp-skills/${row!.id}/approve`).send({ manifestDigest: `sha256:${"1".repeat(64)}` }).expect(409);
     await http(app).post(`/companies/${f.org.id}/mcp-skills/${row!.id}/approve`).send({ manifestDigest: row!.manifestDigest }).expect(200);
+    const [approved] = await db.select().from(activityLog).where(and(eq(activityLog.entityId, row!.id), eq(activityLog.action, "tool_mcp_skill.approved")));
+    expect(approved.boardApiKeyId).toBe(boardApiKeyId);
 
     as = "agent";
     const file = await http(app).get(`/agents/me/mcp-skills/${row!.id}/files`).query({ path: "examples/email.md" }).expect(200);
@@ -421,8 +427,10 @@ const support = await getEmbeddedPostgresTestSupport();
     as = "agent-no-run";
     await http(app).get(`/agents/me/mcp-skills/${row!.id}/files`).query({ path: "examples/email.md" }).expect(401);
 
-    as = "board";
+    as = "board-key";
     await http(app).post(`/companies/${f.org.id}/mcp-skills/${row!.id}/decline`).expect(200);
+    const [declined] = await db.select().from(activityLog).where(and(eq(activityLog.entityId, row!.id), eq(activityLog.action, "tool_mcp_skill.declined")));
+    expect(declined.boardApiKeyId).toBe(boardApiKeyId);
     as = "agent";
     await http(app).get(`/agents/me/mcp-skills/${row!.id}/files`).query({ path: "examples/email.md" }).expect(404);
     const actions = (await db.select().from(activityLog).where(eq(activityLog.entityId, row!.id))).map((entry) => entry.action);

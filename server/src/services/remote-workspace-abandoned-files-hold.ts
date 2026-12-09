@@ -100,7 +100,7 @@ function unreleased(receipt: unknown): receipt is Receipt {
 
 export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
   companyId: string; workspaceId: string; epoch: number; reason: AbandonedWorkspaceFilesReleaseReason;
-  actorType: "system" | "user" | "agent"; actorId: string; now?: Date;
+  actorType: "system" | "user" | "agent"; actorId: string; boardApiKeyId?: string | null; now?: Date;
 }): Promise<boolean> {
   const now = input.now ?? new Date();
   return db.transaction(async transaction => {
@@ -142,6 +142,7 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
       actorType: input.actorType, actorId: input.actorId, leasesHandedToCleanup: unparked.length, issueId, runId: runId ?? null,
       summary }, "abandoned workspace files released");
     if (issueId) await logActivityInTransaction(tx, { companyId: input.companyId, actorType: input.actorType, actorId: input.actorId,
+      boardApiKeyId: input.boardApiKeyId ?? null,
       action: "workspace.abandoned_files_released", entityType: "issue", entityId: issueId, runId,
       details: { summary, reason: input.reason, workspaceId: workspace.id, abandonedEpoch: input.epoch,
         retainUntil: new Date(receiptRetainUntil(target)).toISOString(), leasesHandedToCleanup: unparked.length } });

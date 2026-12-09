@@ -7634,7 +7634,8 @@ export function agentRoutes(
       // Stop on a task still waiting in line: the run never started, so the
       // task should not keep looking in progress.
       if (existing.status === "queued") {
-        await returnStoppedWaitingTaskToTodo(db, run, { userId: req.actor.userId ?? null });
+        await returnStoppedWaitingTaskToTodo(db, run, { userId: req.actor.userId ?? null,
+          boardApiKeyId: getActorInfo(req).boardApiKeyId });
       }
     }
 

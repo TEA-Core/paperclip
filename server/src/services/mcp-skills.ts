@@ -29,7 +29,7 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 
 export type McpSkillRow = typeof toolMcpSkills.$inferSelect;
-type Actor = { actorType: "agent" | "user" | "system" | "plugin"; actorId: string; agentId?: string | null; runId?: string | null };
+type Actor = { actorType: "agent" | "user" | "system" | "plugin"; actorId: string; agentId?: string | null; runId?: string | null; boardApiKeyId?: string | null };
 
 const SYSTEM_ACTOR: Actor = { actorType: "system", actorId: "mcp-skills" };
 
@@ -100,6 +100,7 @@ export function mcpSkillsService(db: Db) {
       companyId: row.companyId,
       actorType: actor.actorType,
       actorId: actor.actorId,
+      boardApiKeyId: actor.boardApiKeyId ?? null,
       agentId: actor.agentId ?? null,
       runId: actor.runId ?? null,
       action,
@@ -258,7 +259,7 @@ export function mcpSkillsService(db: Db) {
      * reviewed: a request carrying any other digest is refused, so a skill that
      * changed while the page was open is never approved unseen.
      */
-    async approve(companyId: string, id: string, input: { manifestDigest: string; allowTools?: boolean }, userId: string) {
+    async approve(companyId: string, id: string, input: { manifestDigest: string; allowTools?: boolean }, userId: string, boardApiKeyId?: string | null) {
       const [row] = await db.select().from(toolMcpSkills).where(and(eq(toolMcpSkills.companyId, companyId), eq(toolMcpSkills.id, id)));
       if (!row) throw notFound("Skill not found");
       if (!row.manifest || !row.manifestDigest || row.status === "unavailable") {
@@ -281,18 +282,18 @@ export function mcpSkillsService(db: Db) {
         sql`${toolMcpSkills.frontmatter} = ${JSON.stringify(row.frontmatter)}::jsonb`,
       )).returning();
       if (!updated) throw conflict("This skill changed since you opened it. Review it again.", { code: "mcp_skill_manifest_changed" });
-      await audit(updated, "tool_mcp_skill.approved", { actorType: "user", actorId: userId }, { manifestDigest: updated.approvedManifestDigest, allowedToolsApproved: allowTools });
+      await audit(updated, "tool_mcp_skill.approved", { actorType: "user", actorId: userId, boardApiKeyId }, { manifestDigest: updated.approvedManifestDigest, allowedToolsApproved: allowTools });
       return updated;
     },
 
-    async decline(companyId: string, id: string, userId: string) {
+    async decline(companyId: string, id: string, userId: string, boardApiKeyId?: string | null) {
       const reviewedAt = now();
       const [updated] = await db.update(toolMcpSkills).set({
         status: "declined", statusReason: null, approvedManifestDigest: null, allowedToolsApproved: false,
         reviewedAt, reviewedByUserId: userId, updatedAt: reviewedAt,
       }).where(and(eq(toolMcpSkills.companyId, companyId), eq(toolMcpSkills.id, id), ne(toolMcpSkills.status, "unavailable"))).returning();
       if (!updated) throw notFound("Skill not found");
-      await audit(updated, "tool_mcp_skill.declined", { actorType: "user", actorId: userId });
+      await audit(updated, "tool_mcp_skill.declined", { actorType: "user", actorId: userId, boardApiKeyId });
       return updated;
     },
 

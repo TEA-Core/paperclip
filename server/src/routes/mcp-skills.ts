@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { approveCompanyMcpSkillSchema, mcpSkillFileQuerySchema } from "@paperclipai/shared";
-import { assertBoard, assertCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { validate } from "../middleware/validate.js";
 import { forbidden } from "../errors.js";
 import { accessService } from "../services/access.js";
@@ -92,7 +92,7 @@ export function mcpSkillsRoutes(db: Db, toolGateway: McpSkillsGateway) {
     }
     const existing = await skills.get(companyId, req.params.skillId as string);
     await assertCanReview(req, companyId, existing.connectionId, existing.id);
-    const updated = await skills.approve(companyId, existing.id, req.body, boardUserId(req));
+    const updated = await skills.approve(companyId, existing.id, req.body, boardUserId(req), getActorInfo(req).boardApiKeyId);
     res.json({ skill: toCompanyMcpSkill(updated, "", false) });
   });
 
@@ -104,7 +104,7 @@ export function mcpSkillsRoutes(db: Db, toolGateway: McpSkillsGateway) {
     }
     const existing = await skills.get(companyId, req.params.skillId as string);
     await assertCanReview(req, companyId, existing.connectionId, existing.id);
-    const updated = await skills.decline(companyId, existing.id, boardUserId(req));
+    const updated = await skills.decline(companyId, existing.id, boardUserId(req), getActorInfo(req).boardApiKeyId);
     res.json({ skill: toCompanyMcpSkill(updated, "", false) });
   });
 

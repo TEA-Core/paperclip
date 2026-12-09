@@ -7,6 +7,7 @@ import {
   agentWakeupRequests,
   applyPendingMigrations,
   authUsers,
+  boardApiKeys,
   companies,
   companyMemberships,
   createDb,
@@ -123,7 +124,9 @@ describeEmbeddedPostgres("Stop on a task whose run is still waiting in line", ()
     });
     expect(stopped?.status).toBe("cancelled");
     // The board Stop route follows the cancel with this status return.
-    await returnStoppedWaitingTaskToTodo(db, stopped!, { userId: "responsible-user" });
+    const boardApiKeyId = randomUUID();
+    await db.insert(boardApiKeys).values({ id: boardApiKeyId, userId: "responsible-user", name: "Stop key", keyHash: randomUUID() });
+    await returnStoppedWaitingTaskToTodo(db, stopped!, { userId: "responsible-user", boardApiKeyId });
 
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting.run.wakeupRequestId!));
     expect(wake.status).toBe("cancelled");
@@ -132,6 +135,9 @@ describeEmbeddedPostgres("Stop on a task whose run is still waiting in line", ()
     expect(waitingIssue.status).toBe("todo");
     const statusActivity = await db.select().from(activityLog).where(eq(activityLog.entityId, waiting.issue.id));
     expect(statusActivity.filter((row) => row.action === "issue.updated")).toHaveLength(waitingStatus === "in_progress" ? 1 : 0);
+    if (waitingStatus === "in_progress") {
+      expect(statusActivity.find((row) => row.action === "issue.updated")?.boardApiKeyId).toBe(boardApiKeyId);
+    }
 
     // Free the slot: the agent's next task promotes, the stopped one never runs again.
     gates.get(busyIssue.id)?.();

@@ -18,7 +18,7 @@ const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 export async function returnStoppedWaitingTaskToTodo(
   db: Db,
   run: StoppedRun,
-  actor: { userId: string | null },
+  actor: { userId: string | null; boardApiKeyId?: string | null },
 ): Promise<{ issueId: string } | null> {
   if (run.status !== "cancelled" || run.startedAt) return null;
   const issueId = typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null;
@@ -52,6 +52,7 @@ export async function returnStoppedWaitingTaskToTodo(
       companyId: run.companyId,
       actorType: "user",
       actorId: actor.userId ?? "board",
+      boardApiKeyId: actor.boardApiKeyId ?? null,
       action: "issue.updated",
       entityType: "issue",
       entityId: updated.id,

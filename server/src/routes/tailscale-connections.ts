@@ -29,7 +29,7 @@ export function tailscaleConnectionRoutes(db: Db) {
     const companyId = z.string().uuid().parse(req.params.companyId);
     assertCompanyAccess(req, companyId);
     const result = await deviceLogin.start({ companyId, userId, ...req.body });
-    await logActivity(db, { companyId, actorType: "user", actorId: userId, action: "tailscale.authorization_started", entityType: "tailscale_connection", entityId: result.connection.id });
+    await logActivity(db, { companyId, actorType: "user", actorId: userId, boardApiKeyId: getActorInfo(req).boardApiKeyId, action: "tailscale.authorization_started", entityType: "tailscale_connection", entityId: result.connection.id });
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.status(201).json(result);
@@ -54,7 +54,7 @@ export function tailscaleConnectionRoutes(db: Db) {
     const companyId = z.string().uuid().parse(req.params.companyId);
     assertCompanyAccess(req, companyId);
     const result = await service.disconnect(companyId, z.string().uuid().parse(req.params.connectionId));
-    await logActivity(db, { companyId, actorType: "user", actorId: userId, action: "tailscale.disconnected", entityType: "tailscale_connection", entityId: result.id });
+    await logActivity(db, { companyId, actorType: "user", actorId: userId, boardApiKeyId: getActorInfo(req).boardApiKeyId, action: "tailscale.disconnected", entityType: "tailscale_connection", entityId: result.id });
     res.json(result);
   });
   router.post("/companies/:companyId/tailscale-connections/:connectionId/pairing", validate(z.object({ deviceId: z.string().min(1).max(256), port: z.number().int().min(1).max(65535).default(22) }).strict()), async (req, res) => {
@@ -63,7 +63,7 @@ export function tailscaleConnectionRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const id = z.string().uuid().parse(req.params.connectionId);
     const result = await service.pairing(companyId, id, req.body.deviceId, req.body.port, userId);
-    await logActivity(db, { companyId, actorType: "user", actorId: userId, action: "tailscale.pairing_prepared", entityType: "tailscale_connection", entityId: id });
+    await logActivity(db, { companyId, actorType: "user", actorId: userId, boardApiKeyId: getActorInfo(req).boardApiKeyId, action: "tailscale.pairing_prepared", entityType: "tailscale_connection", entityId: id });
     res.json(result);
   });
   router.get("/tools/oauth/tailscale/callback", async (req, res) => {
@@ -85,6 +85,7 @@ export function tailscaleConnectionRoutes(db: Db) {
       reason = query.error === "access_denied" || query.error === "authorization_denied" ? "cancelled" : "failed";
     }
     await logActivity(db, { companyId: result.companyId, actorType: "user", actorId: userId,
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: reason ? "tailscale.authorization_failed" : "tailscale.connected", entityType: "tailscale_connection", entityId: result.id,
       ...(reason ? { details: { reason } } : {}),
     });

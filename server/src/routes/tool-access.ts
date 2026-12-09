@@ -1036,6 +1036,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_connection.machine_sign_in_created",
         entityType: "tool_connection",
         entityId: result.connectionId,
@@ -1062,6 +1063,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.machine_sign_in_verified",
       entityType: "tool_connection",
       entityId: existing.id,
@@ -1082,6 +1084,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: result.completed ? "tool_connection.machine_sign_in_rotated" : "tool_connection.machine_sign_in_rotation_started",
       entityType: "tool_connection",
       entityId: existing.id,
@@ -1098,6 +1101,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.machine_sign_in_rotated",
       entityType: "tool_connection",
       entityId: existing.id,
