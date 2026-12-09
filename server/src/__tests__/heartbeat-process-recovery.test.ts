@@ -6005,7 +6005,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     ).toEqual([
       expect.objectContaining({
         cause: "legacy_execution_requires_reconciliation",
-        ownerType: "system",
+        ownerType: "board",
       }),
     ]);
   });
@@ -6583,7 +6583,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     ).toEqual([
       expect.objectContaining({
         cause: "legacy_execution_requires_reconciliation",
-        ownerType: "board",
+        ownerType: "system",
       }),
     ]);
   });
