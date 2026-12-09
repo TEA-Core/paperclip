@@ -69,7 +69,9 @@ describeEmbeddedPostgres("GET /api/issues/:id statements per request", () => {
         .toEqual([fixture.parent.id, fixture.grandparent.id]);
       expect(response!.body.blockedBy.map((relation: { id: string }) => relation.id)).toEqual([fixture.blocker.id]);
       expect(response!.body.mentionedProjects.map((project: { id: string }) => project.id)).toEqual([fixture.project.id]);
-      expect(measured.statements, formatStatementCensus(path, measured, 80)).toBeLessThanOrEqual(64);
+      // Upstream uses 64 reads on this fixture. The fork retains one recovery-carrier
+      // park snapshot read and one pending review-stage candidate read.
+      expect(measured.statements, formatStatementCensus(path, measured, 80)).toBeLessThanOrEqual(66);
     } finally {
       census.uninstall();
     }
