@@ -2769,20 +2769,22 @@ async function startServerWithDatabaseTeardown(
   // so without this the per-agent databases grow until a host operator notices.
   // The sweep is a no-op on deployments that do not run opencode_local.
   if (config.opencodeJanitorEnabled) {
-    const { startOpenCodeDatabaseJanitor } = await import("./services/opencode-db-janitor.js");
-    logger.info(
-      {
-        intervalMinutes: config.opencodeJanitorIntervalMinutes,
+    trackHeartbeatSchedulerWork(startupTimeline.background("opencode_db_janitor", async () => {
+      const { startOpenCodeDatabaseJanitor } = await import("./services/opencode-db-janitor.js");
+      logger.info(
+        {
+          intervalMinutes: config.opencodeJanitorIntervalMinutes,
+          retentionDays: config.opencodeJanitorRetentionDays,
+          vacuum: config.opencodeJanitorVacuum,
+        },
+        "OpenCode database janitor enabled",
+      );
+      startOpenCodeDatabaseJanitor({
+        intervalMs: config.opencodeJanitorIntervalMinutes * 60 * 1000,
         retentionDays: config.opencodeJanitorRetentionDays,
         vacuum: config.opencodeJanitorVacuum,
-      },
-      "OpenCode database janitor enabled",
-    );
-    startOpenCodeDatabaseJanitor({
-      intervalMs: config.opencodeJanitorIntervalMinutes * 60 * 1000,
-      retentionDays: config.opencodeJanitorRetentionDays,
-      vacuum: config.opencodeJanitorVacuum,
-    });
+      });
+    }));
   }
 
   // SUP-13535. The paperclip/approved status is written once, on the head that
@@ -2794,20 +2796,24 @@ async function startServerWithDatabaseTeardown(
   {
     // SUP-20772: take-backs of auto-merge arms recorded before this process started are tried now, not at the first tick
     // (the in-process retry timers died with the last process), whether or not the reconciler is enabled.
-    const { resumePendingAutoMergeDisarms } = await import("./services/auto-merge-disarm.js");
-    void resumePendingAutoMergeDisarms(db);
+    trackHeartbeatSchedulerWork(startupTimeline.background("auto_merge_disarms", async () => {
+      const { resumePendingAutoMergeDisarms } = await import("./services/auto-merge-disarm.js");
+      await resumePendingAutoMergeDisarms(db);
+    }));
   }
   if (config.approvalStatusReconcilerEnabled) {
-    const { startApprovalStatusReconciler } = await import("./services/approval-status-reconciler.js");
-    logger.info(
-      {
-        intervalMinutes: config.approvalStatusReconcilerIntervalMinutes,
-      },
-      "Approval status reconciler enabled",
-    );
-    startApprovalStatusReconciler(db, {
-      intervalMs: config.approvalStatusReconcilerIntervalMinutes * 60 * 1000,
-    });
+    trackHeartbeatSchedulerWork(startupTimeline.background("approval_status_reconciler", async () => {
+      const { startApprovalStatusReconciler } = await import("./services/approval-status-reconciler.js");
+      logger.info(
+        {
+          intervalMinutes: config.approvalStatusReconcilerIntervalMinutes,
+        },
+        "Approval status reconciler enabled",
+      );
+      startApprovalStatusReconciler(db, {
+        intervalMs: config.approvalStatusReconcilerIntervalMinutes * 60 * 1000,
+      });
+    }));
   } else {
     logger.info(
       {},
@@ -2819,14 +2825,16 @@ async function startServerWithDatabaseTeardown(
   // The boot scan is immediate (runs once migrations are applied and the DB is
   // ready); the interval keeps a mid-lifetime drop bounded to the stated window.
   {
-    const { runSecretsDirectoryWatch, startSecretsDirectoryWatch } = await import("./secrets/secrets-dir-watch.js");
-    void runSecretsDirectoryWatch(db).catch((err) => {
-      logger.error({ err }, "secrets directory watch failed at boot");
-    });
-    startSecretsDirectoryWatch(db, {
-      intervalMs: config.secretsDirWatchIntervalMs,
-      initialDelayMs: config.secretsDirWatchIntervalMs,
-    });
+    trackHeartbeatSchedulerWork(startupTimeline.background("secrets_directory_watch", async () => {
+      const { runSecretsDirectoryWatch, startSecretsDirectoryWatch } = await import("./secrets/secrets-dir-watch.js");
+      void runSecretsDirectoryWatch(db).catch((err) => {
+        logger.error({ err }, "secrets directory watch failed at boot");
+      });
+      startSecretsDirectoryWatch(db, {
+        intervalMs: config.secretsDirWatchIntervalMs,
+        initialDelayMs: config.secretsDirWatchIntervalMs,
+      });
+    }));
   }
 
   // Wait for external adapters to finish loading before accepting requests.

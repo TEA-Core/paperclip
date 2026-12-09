@@ -59,7 +59,15 @@ it("holds readiness only on named, listed preconditions", () => {
 
   const unnamed: string[] = [];
   const named: string[] = [];
+  const background: string[] = [];
   walk(program as unknown as Node, [], (node, owner) => {
+    if (node.type === "CallExpression" && owner === boot && node.start > from && node.start < to) {
+      const callee = node.callee as Node;
+      if (callee.type === "MemberExpression" && source.slice(callee.start, callee.end) === "startupTimeline.background") {
+        const step = ((node.arguments as Node[])[0] as Node & { value?: unknown }).value;
+        if (typeof step === "string") background.push(step);
+      }
+    }
     if (node.type !== "AwaitExpression" || owner !== boot || node.start < from || node.start > to) return;
     const argument = node.argument as Node;
     const callee = argument.type === "CallExpression" ? argument.callee as Node : undefined;
@@ -72,4 +80,8 @@ it("holds readiness only on named, listed preconditions", () => {
 
   expect(unnamed, "await on the boot path outside startupTimeline.precondition").toEqual([]);
   expect([...new Set(named)].sort()).toEqual(Object.keys(READINESS_PRECONDITIONS).sort());
+  // Fork housekeeping remains scheduled even though its imports cannot hold /api/ready.
+  expect(background).toEqual(expect.arrayContaining([
+    "opencode_db_janitor", "auto_merge_disarms", "approval_status_reconciler", "secrets_directory_watch",
+  ]));
 });
