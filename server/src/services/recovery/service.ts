@@ -241,7 +241,7 @@ import {
   type SuccessfulRunHandoffNotice,
 } from "./successful-run-handoff.js";
 import { hydrateSuccessfulRunHandoffLiveness, SUCCESSFUL_RUN_HANDOFF_LIVE_WAKE_STATUSES } from "../successful-run-handoff-state.js";
-import { isExternalPullAgent, runStampedLastHeartbeatAt } from "../agent-work-delivery.js";
+import { isExternalPullAgent, isExternalPullAgentSql, runStampedLastHeartbeatAt } from "../agent-work-delivery.js";
 import {
   decideExternalPullRecoveryExemption,
   EXTERNAL_PULL_RECOVERY_EXEMPTION_CLEARED_ACTION,
@@ -1944,7 +1944,15 @@ export function recoveryService(
     now: Date = new Date(),
     runner: Db = db,
   ): Promise<ExternalPullRecoveryExemption> {
-    const owner = await getExternalPullAgent(issue.companyId, ownerAgentId, runner);
+    const [owner] = ownerAgentId ? await runner.select({
+      id: agents.id,
+      status: agents.status,
+      lastHeartbeatAt: agents.lastHeartbeatAt,
+    }).from(agents).where(and(
+      eq(agents.id, ownerAgentId),
+      eq(agents.companyId, issue.companyId),
+      isExternalPullAgentSql(),
+    )).limit(1) : [];
     if (!owner) return { kind: "none" };
     return decideExternalPullRecoveryExemption({
       ownerIsExternalPull: true,
@@ -2085,12 +2093,10 @@ export function recoveryService(
     return hasConsecutiveWakeFailures(statuses, consecutiveFailures);
   }
 
-  async function readStrandedAgent(agentId: string, companyId: string) {
+  async function readStrandedAgent(agentId: string) {
     const agent: StrandedAgent | null = await db.select(strandedAgentFields).from(agents).where(eq(agents.id, agentId))
       .then((rows) => rows[0] ?? null);
-    const invokable = agent && agent.companyId === companyId && !isAgentAwaitingSetup(agent)
-      ? await isAgentInvokable(agent) : false;
-    return { agent, invokable };
+    return agent;
   }
 
   async function hasExternalReviewWait(issue: RecoveryIssue, pass?: RecoveryPassReads) {
@@ -7956,7 +7962,7 @@ export function recoveryService(
         }
       }
 
-      const { agent, invokable: agentInvokable } = await readStrandedAgent(agentId, issue.companyId);
+      const agent = await readStrandedAgent(agentId);
       if (agent?.companyId === issue.companyId && isAgentAwaitingSetup(agent)) {
         result.skipped += 1;
         return;
@@ -7970,6 +7976,7 @@ export function recoveryService(
           details: {},
           invalidOrgChain: false,
         };
+      const agentInvokable = agentInvokability.invokable;
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
@@ -8344,7 +8351,7 @@ export function recoveryService(
       // continuation path. Generic stranded-work recovery must not race that
       // authority by launching another provider turn (most importantly after
       // bounded native-session recovery has reached terminal exhaustion).
-      const activeRecoveryAction = await recoveryActionsSvc.getActiveForIssue(
+      const activeRecoveryAction = await recoveryActionsSvc.getActiveOwnershipForIssue(
         issue.companyId,
         issue.id,
       );

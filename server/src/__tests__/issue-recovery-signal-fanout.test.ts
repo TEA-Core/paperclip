@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { issueRecoveryActions, issues } from "@paperclipai/db";
@@ -10,6 +11,8 @@ import { describeIssueRecovery, issueRecoveryFixture } from "./issue-recovery.te
 
 const TASK_QUEUES = [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.assignedWorkInvariant,
   DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks];
+const COMPANY_QUEUES = [DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.activeRecoveryActions,
+  DELIVERY_QUEUES.taskWatchdogs];
 const WATCHED = [...TASK_QUEUES, DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.activeRecoveryActions,
   DELIVERY_QUEUES.taskWatchdogs, DELIVERY_QUEUES.queuedRunDispatch, DELIVERY_QUEUES.executionDisposition];
 
@@ -35,6 +38,23 @@ describeIssueRecovery("issue recovery signal fan-out", () => {
     expect(taskHints).toHaveLength(TASK_QUEUES.length);
     expect(taskHints.every(hint => JSON.parse(hint).graphIssueId === task.id)).toBe(true);
     expect(recorder.settled.flatMap(([, hints]) => hints).some(hint => hint.includes("\"backstop\""))).toBe(false);
+  });
+
+  it("publishes exactly seven company and task hints for one run update", async () => {
+    const f = await state.fixture();
+    const runId = randomUUID();
+    const recorder = record(state.db);
+    try {
+      await state.db.transaction(tx => notifyIssueGraphRecovery(tx, { companyId: f.companyId, runId }));
+    } finally { recorder.stop(); }
+    for (const queue of COMPANY_QUEUES) {
+      expect(recorder.settled.filter(([name]) => name === queue)).toEqual([[queue, [JSON.stringify({ companyId: f.companyId })]]]);
+    }
+    for (const queue of TASK_QUEUES) {
+      expect(recorder.settled.filter(([name]) => name === queue)).toEqual([[queue,
+        [JSON.stringify({ companyId: f.companyId, graphRunId: runId })]]]);
+    }
+    expect(recorder.settled).toHaveLength(COMPANY_QUEUES.length + TASK_QUEUES.length);
   });
 
   it("resolves nothing and signals nothing when the issue has no matching active recovery action", async () => {

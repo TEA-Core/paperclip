@@ -413,7 +413,8 @@ describePostgres("heartbeat recovery module ownership", () => {
         expect.objectContaining({ conversationContinuationEligible: true }));
       const [, , , patch] = deps.setRunStatusFromLive.mock.calls[0]!;
       expect(patch?.error?.endsWith("; retrying once")).toBe(retries);
-      expect(deps.finalizeAgentStatus).toHaveBeenCalledWith(run.agentId, "failed", expect.any(String), { wasFirstHeartbeat: true });
+      expect(deps.finalizeAgentStatus).toHaveBeenCalledWith(run.agentId, "failed", expect.any(String),
+        { wasFirstHeartbeat: true, errorCode: "process_lost" });
     } finally {
       await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id));
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));

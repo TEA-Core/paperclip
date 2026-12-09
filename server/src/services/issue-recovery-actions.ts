@@ -312,6 +312,19 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
     return action;
   }
 
+  async function getActiveOwnershipForIssue(companyId: string, sourceIssueId: string) {
+    const [owner] = await db.select({ ownerType: issueRecoveryActions.ownerType, cause: issueRecoveryActions.cause })
+      .from(issueRecoveryActions)
+      .where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
+        inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+      ))
+      .orderBy(desc(issueRecoveryActions.updatedAt))
+      .limit(1);
+    return owner ?? null;
+  }
+
   // ADR-093 D2: `getActiveForIssue` counts BOTH `active` and `escalated` rows
   // because the re-entrancy guard, attempt-ceiling lookups, and the board sweep
   // all need to see an escalated action (it is still "in flight" for those
@@ -713,6 +726,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
   ): Promise<IssueRecoveryAction> {
     const existing = await getActiveForIssue(input.companyId, input.sourceIssueId);
     const now = new Date();
+    const recoveryWorkScope = { companyId: input.companyId, issueId: input.sourceIssueId };
     if (existing && input.createOnly) return existing;
     if (!existing) {
       const [source] = await db.select({ status: issues.status }).from(issues)
@@ -1110,7 +1124,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
                 resolvedAt: null,
               })
               .returning();
-            }, { companyId: input.companyId });
+            }, recoveryWorkScope);
             return toReadModel(escalated!);
           }
         } else {
@@ -1160,7 +1174,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
               resolvedAt: null,
             })
             .returning();
-          }, { companyId: input.companyId });
+          }, recoveryWorkScope);
           return toReadModel(escalated!);
         }
       }
@@ -1187,7 +1201,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
           insertEvidenceExtra,
         ))
         .returning();
-      }, { companyId: input.companyId });
+      }, recoveryWorkScope);
       return toReadModel(created!);
     } catch (error) {
       if (!isUniqueRecoveryActionConflict(error)) throw error;
@@ -1330,6 +1344,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
 
   return {
     getActiveForIssue,
+    getActiveOwnershipForIssue,
     getLiveContinuationForIssue,
     getLatestResolvedForIssue,
     getLatestForFingerprint,

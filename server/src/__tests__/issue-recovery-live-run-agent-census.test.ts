@@ -5,6 +5,7 @@ import { agents, heartbeatRuns, issues } from "@paperclipai/db";
 import { workSignalDebug } from "@paperclipai/db/work-signal-debug";
 import { ISSUE_RECOVERY_BACKSTOP_MS, ISSUE_RECOVERY_FULL_BACKSTOP_MS, notifyIssueGraphRecovery }
   from "../services/issue-recovery-notifications.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { describeIssueRecovery, issueRecoveryFixture } from "./issue-recovery.test-fixture.js";
 import { seedRecoveryPopulation } from "./helpers/recovery-population.js";
 
@@ -12,6 +13,8 @@ vi.hoisted(() => { process.env.PAPERCLIP_DEBUG_WORK_SIGNALS = "stranded-assignme
 
 const MINUTE = 60_000;
 const TOPICS = new Set(["stranded-assignments", "assigned-work-invariant"]);
+const RECOVERY_TASK_TOPICS: ReadonlySet<string> = new Set([DELIVERY_QUEUES.strandedAssignments,
+  DELIVERY_QUEUES.assignedWorkInvariant, DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks]);
 type Recorded = { at: number; topic: string; name: string; fields: Record<string, unknown> };
 
 /**
@@ -38,7 +41,9 @@ describeIssueRecovery("stranded-task checks beside one long live run (census)", 
     vi.spyOn(workSignalDebug, "event").mockImplementation((topic, name, fields = {}) => {
       if (TOPICS.has(topic)) events.push({ at: Date.now(), topic, name, fields });
     });
-    vi.spyOn(workSignalDebug, "signal").mockImplementation(topic => { events.push({ at: Date.now(), topic, name: "signal", fields: {} }); });
+    vi.spyOn(workSignalDebug, "signal").mockImplementation((topic, hint) => {
+      events.push({ at: Date.now(), topic, name: "signal", fields: { hint } });
+    });
     return events;
   }
 
@@ -103,14 +108,26 @@ describeIssueRecovery("stranded-task checks beside one long live run (census)", 
   it("does not re-check the live agent's settled tasks while its run stays live", async () => {
     const f = await boot();
     const live = await startLiveRun(f);
+    // Starting the live run publishes its own hints before the measured window.
+    const signalStart = f.events.length;
     let ticks = 0;
     const before = state.meter.read();
     await advance(30 * MINUTE, () => { ticks += 1; return live.tick(); });
     const after = state.meter.read();
-    // Each run event publishes one signal to each of the 7 recovery queues; anything above that is the sweep's own.
-    const signals = f.events.filter(event => event.name === "signal").length;
+    // Other work may signal the company queues during this long window. The
+    // live run's graph identity must reach each task queue once per tick.
+    const runGraphSignals = f.events.slice(signalStart).filter(event => {
+      if (event.name !== "signal" || !RECOVERY_TASK_TOPICS.has(event.topic)) return false;
+      if (typeof event.fields.hint !== "string") return false;
+      try { const hint = JSON.parse(event.fields.hint) as { companyId?: string; graphRunId?: string };
+        return hint.companyId === f.companyId && hint.graphRunId === live.runId; }
+      catch { return false; }
+    });
+    const signalsByTopic = [...RECOVERY_TASK_TOPICS].map(topic => ({ topic,
+      count: runGraphSignals.filter(event => event.topic === topic).length }));
+    const signals = runGraphSignals.length;
     const result = { ...summarize(f.events), statements: after.statements - before.statements, ticks, signals,
-      signalsBeyondRunEvents: signals - ticks * 7 };
+      signalsBeyondRunEvents: signals - ticks * RECOVERY_TASK_TOPICS.size };
     console.info(`live-run census (30 min): ${JSON.stringify(result)}`);
     const settled = new Set([...f.population.inReview, ...f.population.inProgress, ...f.population.todo, f.waitingTaskId]);
     const settledChecks = f.events.filter(event => event.name === "check" && settled.has(String(event.fields.issueId)));
@@ -120,6 +137,7 @@ describeIssueRecovery("stranded-task checks beside one long live run (census)", 
     // The live task's own run hints: about one check per run event.
     expect(result.strandedByWake.hint ?? 0).toBeLessThanOrEqual(ticks + 10);
     expect(result.assignedWork).toBeLessThanOrEqual(10);
+    expect(signalsByTopic).toEqual([...RECOVERY_TASK_TOPICS].map(topic => ({ topic, count: ticks })));
     expect(result.signalsBeyondRunEvents).toBe(0);
   }, 1_800_000);
 

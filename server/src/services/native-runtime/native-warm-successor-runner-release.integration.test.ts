@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -11,7 +11,6 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
-import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 
 type ProviderTransport = ReturnType<NonNullable<NonNullable<Parameters<typeof import("../../vendor/paperclip-runner/index.js").createNativeSessionBackend>[1]>["codexTransportFactory"]>>;
@@ -50,7 +49,16 @@ type Successor = "own_runner" | "owner_clock_ahead" | "own_runner_resumed" | "ow
 describeEmbeddedPostgres("idle warm owner superseded by a successor's Runner", () => {
   const environment = nativeRestartFixture();
   let root: string;
-  beforeAll(async () => { root = await mkdtemp(join(tmpdir(), "warm-successor-runner-")); });
+  let stubRunnerd: string;
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), "warm-successor-runner-"));
+    stubRunnerd = join(root, "paperclip-runnerd");
+    // The remote runner is simulated below; only artifact target validation reads these bytes.
+    const header = Buffer.alloc(64);
+    if (process.platform === "darwin") { header.writeUInt32LE(0xfeedfacf, 0); header.writeUInt32LE(process.arch === "arm64" ? 0x0100000c : 0x01000007, 4); }
+    else { header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1], 0); header.writeUInt16LE(process.arch === "arm64" ? 183 : 62, 18); }
+    await writeFile(stubRunnerd, header, { mode: 0o755 });
+  });
   afterAll(async () => { state.storage = null; await rm(root, { recursive: true, force: true }); });
 
   async function idleOwnerSupersededBySuccessor(label: string, successorKind: Successor, idleTimeoutMs: number) {
@@ -105,7 +113,7 @@ describeEmbeddedPostgres("idle warm owner superseded by a successor's Runner", (
       .where(eq(heartbeatRuns.id, fixture.runId));
     const owner = await executePaperclipNativeSession({ db: fixture.db, execution, runnerInstanceId: fixture.native.runnerInstanceId,
       useRunnerd: true, runnerIngressAuthorized: true,
-      runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteCodexPath: defaultCapabilityRunnerdBinary(),
+      runnerRemoteBinaryPath: stubRunnerd, runnerRemoteCodexPath: stubRunnerd,
       runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: root, environmentId,
         leaseId: randomUUID(), providerKey: "fixture", effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "created", providerLeaseId },

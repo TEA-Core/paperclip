@@ -63,13 +63,23 @@ describeIssueRecovery("stranded-task checks at idle for a staging-shaped company
     return { ...f, population, activity };
   }
 
-  async function boot() {
+  async function boot(options: { includeStartupBackstop?: boolean } = {}) {
     const f = await seed();
     const events = record();
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     await state.start({});
     await advance(10 * MINUTE);
-    return { ...f, events, boot: summarize(events.splice(0)) };
+    // The idle census measures only after its first startup catch-up. Other
+    // recovery cases need their original boot boundary and run interactions.
+    if (options.includeStartupBackstop) {
+      await f.activity();
+      await advance(MINUTE);
+    }
+    const boot = summarize(events.splice(0));
+    if (options.includeStartupBackstop) {
+      expect(boot.checks.backstop ?? 0).toBeGreaterThanOrEqual(f.population.inReview.length);
+    }
+    return { ...f, events, boot };
   }
 
   async function heldTask(f: Awaited<ReturnType<typeof boot>>) {
@@ -93,7 +103,7 @@ describeIssueRecovery("stranded-task checks at idle for a staging-shaped company
   }
 
   it("checks only changed tasks between hourly full passes while unrelated activity continues", async () => {
-    const f = await boot();
+    const f = await boot({ includeStartupBackstop: true });
     const between = await trickle(f, 30);
     const hour = await trickle(f, 30);
     const { raw: _first, ...firstHalfHour } = between, { raw: _second, ...secondHalfHour } = hour;
