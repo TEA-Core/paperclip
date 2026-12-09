@@ -616,9 +616,10 @@ does not reopen a `done` or `cancelled` card. A promotion-only visit whose
 transaction PostgreSQL aborts as a deadlock victim (`40P01`) is retried, for at
 most three attempts; other errors are not retried by that visit. When the
 releasing run failed workspace validation, held wakes on a `done` or
-`cancelled` card are marked `skipped` with reason `issue_closed_workspace_validation_failed` instead of
-promoted, and held wakes on an open card stay deferred once the card's
-consecutive pre-adapter setup failures reach their bound. The stale-lock sweep also visits
+`cancelled` card are marked `skipped` with reason
+`issue_closed_workspace_validation_failed` instead of promoted, and held wakes
+on an open card stay deferred once the card's consecutive pre-adapter setup
+failures reach their bound. The stale-lock sweep also visits
 already-unlocked open cards with held wakes and promotes eligible work once no
 live holder remains. The stale-lock sweep
 also lapses a stamped hold whose issue-less author has produced no output for
