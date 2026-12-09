@@ -958,7 +958,7 @@ describe("claude_local ACP lane", () => {
       config: {
         ...context.config,
         model: "claude-opus-5-5",
-        env: { CLAUDE_CODE_EXECUTABLE: path.join(root, "claude") },
+        env: { CLAUDE_CODE_EXECUTABLE: path.join(root, "claude"), CLAUDE_CODE_OAUTH_TOKEN: "claude-subscription-token" },
       },
     });
 
