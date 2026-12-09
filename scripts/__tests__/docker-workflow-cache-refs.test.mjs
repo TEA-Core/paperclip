@@ -10,16 +10,31 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 // so docker.yml is the only one today. Any workflow that pushes to ghcr
 // belongs in this list.
 const workflowPaths = [".github/workflows/docker.yml"];
-// Registry cache refs that never derive from `github.repository`, so the
-// mixed-case owner cannot reach them. docker-runner-check.yml's manual_image
-// job (upstream, fold-s3a) names the literal lowercase upstream image
-// `ghcr.io/paperclipai/paperclip-daytona-runner` and runs only on
-// paperclipai/paperclip (authorize_manual fails closed on the fork).
-const literalLowercaseRegistryWorkflows = new Set([".github/workflows/docker-runner-check.yml"]);
+// These workflows read literal upstream registry cache refs. Check the
+// literal owner and image names below rather than requiring a computed slug.
+const literalLowercaseRegistryWorkflows = new Set([
+  ".github/workflows/docker-runner-check.yml",
+  ".github/workflows/docker-app-check.yml",
+  ".github/workflows/docker-merge-group.yml",
+]);
 const workflows = workflowPaths.map(relativePath => ({
   path: relativePath,
   text: readFileSync(path.join(repoRoot, relativePath), "utf8"),
 }));
+
+for (const relativePath of literalLowercaseRegistryWorkflows) {
+  test(`${relativePath}: registry cache refs have lowercase literal image names`, () => {
+    const lines = readFileSync(path.join(repoRoot, relativePath), "utf8").split("\n");
+    const refs = lines.filter(line => /type=registry,ref=ghcr\.io\//.test(line));
+    assert.ok(refs.length > 0, `${relativePath} must still read a registry cache`);
+    for (const line of refs) {
+      const match = line.match(/type=registry,ref=ghcr\.io\/([^/:,\s]+)\/([^:,\s]+)/);
+      assert.ok(match, `registry cache ref must name a literal owner and image: ${line.trim()}`);
+      assert.match(match[1], /^[a-z0-9._-]+$/, `registry cache owner must be lowercase: ${line.trim()}`);
+      assert.match(match[2], /^[a-z0-9._-]+$/, `registry cache image must be lowercase: ${line.trim()}`);
+    }
+  });
+}
 
 // `github.repository` expands with the owner's original casing (for example
 // `TEA-Core/paperclip`). `docker/metadata-action` lowercases its `images:`

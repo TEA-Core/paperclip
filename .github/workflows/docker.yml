@@ -407,7 +407,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           DIRECTORY: ${{ runner.temp }}/merge-group-image
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
+          IMAGE_NAME: ghcr.io/${{ env.REPO_SLUG }}
           BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
@@ -543,7 +543,7 @@ jobs:
         env:
           # Through the environment, not interpolated into the script body.
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
+          IMAGE_NAME: ghcr.io/${{ env.REPO_SLUG }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
@@ -805,9 +805,6 @@ jobs:
       - name: Assert cache refs use lowercase slug
         run: |
           set -euo pipefail
-          # Upstream #13827 retired the separate cloud image workflow, so this
-          # file is again the only workflow carrying buildx registry cache refs.
-          #
           # Matching `cache-from:`/`cache-to:` alone is not enough: the retired
           # cloud job built its cache-FROM list indirectly, from a `CACHE_IMAGE:`
           # env var expanded into `type=registry,ref=...` lines by a shell
