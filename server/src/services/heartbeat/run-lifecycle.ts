@@ -1537,7 +1537,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         {
           finishedAt: run.finishedAt ?? new Date(),
           error: run.error ?? (terminalStatus === "interrupted"
-            ? `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` : null),
+            ? `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` +
+              issueAttributionSuffix(issueId, issueIdentifier) : null),
           errorCode:
             run.errorCode ??
             (terminalStatus === "interrupted"
