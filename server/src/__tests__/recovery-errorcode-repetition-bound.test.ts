@@ -221,7 +221,7 @@ describeEmbeddedPostgres("recovery bounds deterministic setup-failure re-dispatc
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
     expect(comments).toHaveLength(1);
     // The repetition bound's own notice, not the classifier's non-retryable first-strike one.
-    expect(comments[0]?.body).toContain("2× attempts");
+    expect(comments[0]?.body).toContain("after 2 tries");
     expect(comments[0]?.body).toContain("Moving it to `blocked`");
     expect(comments[0]?.body).not.toContain("non-retryable");
     // The repeating errorCode moved out of the body and into the notice
@@ -297,7 +297,7 @@ describeEmbeddedPostgres("recovery bounds deterministic setup-failure re-dispatc
     expect(issue?.status).toBe("in_progress");
 
     expect(scheduleRecoveryRetry).toHaveBeenCalledTimes(1);
-    expect(scheduleRecoveryRetry).toHaveBeenCalledWith(runId);
+    expect(scheduleRecoveryRetry).toHaveBeenCalledWith(runId, {});
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
@@ -330,7 +330,7 @@ describeEmbeddedPostgres("recovery bounds deterministic setup-failure re-dispatc
     // Parked by the classifier's first-strike branch, not by the repetition bound.
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
     expect(comments).toHaveLength(1);
-    expect(comments[0]?.body).toContain("non-retryable");
+    expect(comments[0]?.body).toContain("reason that retrying alone would not fix");
   });
 
   it("re-dispatches when a repeating errorCode chain is broken by a different errorCode", async () => {
@@ -360,7 +360,7 @@ describeEmbeddedPostgres("recovery bounds deterministic setup-failure re-dispatc
     expect(result.continuationRequeued).toBe(1);
     expect(result.escalated).toBe(0);
     expect(scheduleRecoveryRetry).toHaveBeenCalledTimes(1);
-    expect(scheduleRecoveryRetry).toHaveBeenCalledWith(latestRunId);
+    expect(scheduleRecoveryRetry).toHaveBeenCalledWith(latestRunId, {});
     expect(enqueueWakeup).not.toHaveBeenCalled();
 
     const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
