@@ -1340,6 +1340,14 @@ export const doneTierDeclarationSchema = z.discriminatedUnion("tier", [
 
 export type DoneTierDeclaration = z.infer<typeof doneTierDeclarationSchema>;
 
+export const recordOnlyDispositionSchema = z.object({
+  disposition: z.enum(["close_record_only", "cancel_record_only"]),
+  reason: z.string().trim().min(1).max(4000),
+  expectedStatusVersion: z.number().int().nonnegative(),
+}).strict();
+
+export type RecordOnlyDisposition = z.infer<typeof recordOnlyDispositionSchema>;
+
 // This is a request to prove first-review admission, never a close declaration.
 const reviewEntryPreconditionSchema = z.object({
   kind: z.literal("noRepositoryDelivery"),

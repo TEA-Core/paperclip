@@ -30,6 +30,16 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryState(theirs)?.isInvalidated).toBe(false);
     client.clear();
   });
+  it("refetches another viewer's comment list after a board comment is added to a task", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.comments("task-1"), []);
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+      entityType: "issue", entityId: "task-1", actorType: "user", actorId: "user-2", action: "issue.comment_added",
+      details: { commentId: "reason", updated: true },
+    }, { userId: "user-1", agentId: null });
+    expect(client.getQueryState(queryKeys.issues.comments("task-1"))?.isInvalidated).toBe(true);
+    client.clear();
+  });
   it.each(["issue.thread_interaction_accepted", "issue.thread_interaction_answered", "decision.decided", "decision.effect_succeeded", "decision.effect_failed", "issue.conversation_session_started", "inbox.dismissed", "inbox.snoozed", "inbox.restored"])("refreshes canonical attention, history and source-chat projections after %s", action => {
     const client = new QueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");

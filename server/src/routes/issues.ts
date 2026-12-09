@@ -42,6 +42,8 @@ import {
 } from "../services/issue-creation-source.js";
 import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
+import { recordOnlyDisposition } from "../services/record-only-disposition.js";
+import { recordOnlyDispositionSchema } from "@paperclipai/shared";
 import {
   assertReviewEntryRequest,
   listReviewEntryBlockers,
@@ -6575,11 +6577,27 @@ export function issueRoutes(
     actor: ReturnType<typeof getActorInfo>,
   ) {
     if (!closeOnAccept || closeOnAccept.issue.status !== "done") return;
-    const issue = closeOnAccept.issue;
+    await runTerminalCloseEffects(closeOnAccept.issue, actor, {
+      label: "close-on-accept",
+      emittedBy: "issue_close_on_accept",
+      defaultSource: "issue.close_on_accept",
+    });
+  }
+
+  async function runTerminalCloseEffects(
+    issue: CloseOnAcceptResult["issue"],
+    actor: ReturnType<typeof getActorInfo>,
+    origin: { label: string; emittedBy: string; defaultSource: string },
+  ) {
     await destroyReusableSandboxLeasesForTerminalIssue(issue);
-    try {
-      const dependents = await svc.listWakeableBlockedDependents(issue.id);
-      for (const dependent of dependents) {
+    const dependents = issue.status === "done"
+      ? await svc.listWakeableBlockedDependents(issue.id).catch((err) => {
+        logger.warn({ err, issueId: issue.id }, `failed to list dependents after ${origin.label}`);
+        return [];
+      })
+      : [];
+    for (const dependent of dependents) {
+      try {
         const wakeup = await prepareIssueBlockersResolvedWakeup({
           companyId: issue.companyId,
           dependentIssueId: dependent.id,
@@ -6589,24 +6607,28 @@ export function issueRoutes(
           source: "issue.blockers_resolved",
           mutation: "blocker_done",
           actor,
-          dedupeContext: "close-on-accept wake",
+          dedupeContext: `${origin.label} wake`,
         });
         if (!wakeup) continue;
         const wakeRun = await heartbeat.wakeup(dependent.assigneeAgentId, wakeup);
         await logIssueBlockersResolvedWakeEmitted({
           companyId: issue.companyId,
-          emittedBy: "issue_close_on_accept",
+          emittedBy: origin.emittedBy,
           agentId: dependent.assigneeAgentId,
           actor,
           wakeup,
           wakeupRunId: wakeRun?.id ?? null,
           fallbackDependentIssueId: dependent.id,
-          defaultSource: "issue.close_on_accept",
+          defaultSource: origin.defaultSource,
         }).catch((err) =>
-          logger.warn({ err, issueId: dependent.id }, "failed to audit dependency wake after close-on-accept"),
+          logger.warn({ err, issueId: dependent.id }, `failed to audit dependency wake after ${origin.label}`),
         );
+      } catch (err) {
+        logger.warn({ err, issueId: dependent.id }, `failed to wake dependent after ${origin.label}`);
       }
-      if (issue.parentId) {
+    }
+    if (issue.parentId) {
+      try {
         const parent = await svc.getWakeableParentAfterChildCompletion(issue.parentId);
         if (parent) {
           await heartbeat.wakeup(parent.assigneeAgentId, {
@@ -6636,9 +6658,134 @@ export function issueRoutes(
             },
           });
         }
+      } catch (err) {
+        logger.warn({ err, issueId: issue.parentId }, `failed to wake parent after ${origin.label}`);
       }
-    } catch (err) {
-      logger.warn({ err, issueId: issue.id }, "failed to wake dependents after close-on-accept");
+    }
+  }
+
+  async function recordStopRelay(
+    stopRelay: NonNullable<Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>>,
+    issue: { id: string; companyId: string; identifier: string | null; status: string },
+    actor: ReturnType<typeof getActorInfo>,
+  ) {
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: "system",
+      actorId: "issue_stop_relay",
+      agentId: null,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: "issue.comment_added",
+      entityType: "issue",
+      entityId: stopRelay.parent.id,
+      details: {
+        commentId: stopRelay.comment.id,
+        source: "child_stop_relay",
+        childIssueId: issue.id,
+        childIdentifier: issue.identifier,
+        childStatus: issue.status,
+      },
+    });
+    if (!stopRelay.parent.assigneeAgentId || isClosedIssueStatus(stopRelay.parent.status)) return null;
+    return {
+      agentId: stopRelay.parent.assigneeAgentId,
+      wakeup: {
+        source: "automation" as const,
+        triggerDetail: "system" as const,
+        reason: "issue_commented",
+        payload: {
+          issueId: stopRelay.parent.id,
+          commentId: stopRelay.comment.id,
+          mutation: "comment",
+        },
+        requestedByActorType: "system" as const,
+        requestedByActorId: "issue_stop_relay",
+        contextSnapshot: {
+          issueId: stopRelay.parent.id,
+          taskId: stopRelay.parent.id,
+          commentId: stopRelay.comment.id,
+          wakeCommentId: stopRelay.comment.id,
+          source: "issue.stop_relay",
+          wakeReason: "issue_commented",
+          childIssueId: issue.id,
+          childStatus: issue.status,
+        },
+      },
+    };
+  }
+
+  async function resolveSuccessfulRunHandoff(
+    issue: { id: string; companyId: string; identifier: string | null; status: string },
+    previousStatus: string,
+    actor: ReturnType<typeof getActorInfo>,
+  ) {
+    if (previousStatus === "in_progress" && issue.status !== previousStatus && issue.status !== "in_progress") {
+      await listSuccessfulRunHandoffStates(db, issue.companyId, [issue.id], { hydrateLiveness: false })
+        .then(async (handoffStates) => {
+          const handoff = handoffStates.get(issue.id);
+          if (handoff?.state !== "required") return;
+          await logActivity(db, {
+            companyId: issue.companyId,
+            actorType: actor.actorType,
+            boardApiKeyId: actor.boardApiKeyId,
+            actorId: actor.actorId,
+            agentId: actor.agentId,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "issue.successful_run_handoff_resolved",
+            entityType: "issue",
+            entityId: issue.id,
+            details: {
+              identifier: issue.identifier,
+              sourceRunId: handoff.sourceRunId,
+              correctiveRunId: handoff.correctiveRunId,
+              resolvedByStatus: issue.status,
+            },
+          });
+        })
+        .catch((err) => {
+          logger.warn({ err, issueId: issue.id }, "failed to log successful run handoff resolution");
+        });
+    }
+  }
+
+  async function completeSkillTestRun(
+    issue: { id: string; companyId: string; harnessKind: string | null; status: string },
+    previousStatus: string,
+    actor: ReturnType<typeof getActorInfo>,
+  ) {
+    if (
+      issue.harnessKind === "skill_test" &&
+      previousStatus !== issue.status &&
+      (issue.status === "done" || issue.status === "cancelled")
+    ) {
+      const completedRun = await companySkillsSvc.completeTestRunForIssue({
+        companyId: issue.companyId,
+        issueId: issue.id,
+        outcome: issue.status === "done" ? "succeeded" : "cancelled",
+        error: issue.status === "cancelled" ? "Harness issue was cancelled" : null,
+      });
+      if (completedRun) {
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          boardApiKeyId: actor.boardApiKeyId,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: "company.skill_test_run_completed",
+          entityType: "company_skill_test_run",
+          entityId: completedRun.id,
+          issueId: issue.id,
+          details: {
+            issueId: issue.id,
+            status: completedRun.status,
+            outputDocumentKey: completedRun.outputDocumentKey,
+          },
+        });
+      }
     }
   }
 
@@ -20072,6 +20219,59 @@ export function issueRoutes(
     res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, receipts));
   });
 
+  router.post("/issues/:id/record-only-disposition",
+    (req, _res, next) => { assertBoard(req); next(); },
+    validate(recordOnlyDispositionSchema),
+    async (req, res) => {
+      if (req.actor.boardKeyScope === "read_only") {
+        throw forbidden("Record-only disposition requires a board operator, not a read-only key.");
+      }
+      const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+      if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+      const actor = getActorInfo(req);
+      const relayStop = req.body.disposition === "cancel_record_only" && issue.parentId !== null
+        && await directParentReportDisabledForIssue(issue);
+      const { issue: updated, previousStatus, comment, stopRelay } = await recordOnlyDisposition(db, issue, req.body, {
+        userId: actor.actorId, boardApiKeyId: actor.boardApiKeyId,
+        privileged: req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true,
+        authorizationReason: issueWriteAuthorizationReason(req, true),
+      }, relayStop);
+      if (issue.assigneeAgentId) {
+        await stopRunnerGoalForOwnershipChange({
+          companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId,
+        }).catch((err) => logger.warn({ err, issueId: issue.id }, "failed to stop agent goal after record-only disposition"));
+      }
+      await revalidateActiveSourceRecoveryAfterCommittedWrite({
+        issue: updated, trigger: "issue_update", actor, statusChanged: true,
+      });
+      await routinesSvc.syncRunStatusForIssue(updated.id);
+      await resolveSuccessfulRunHandoff(updated, previousStatus, actor);
+      await completeSkillTestRun(updated, previousStatus, actor);
+      await externalObjectsSvc.syncCommentSafely(comment.id);
+      await logExpiredRequestConfirmations({
+        issue: updated,
+        interactions: await issueThreadInteractionService(db).expireRequestConfirmationsSupersededByComment(
+          updated, comment, { agentId: null, userId: actor.actorId },
+        ),
+        actor,
+        source: "issue.comment",
+      });
+      await runTerminalCloseEffects(updated, actor, {
+        label: "record-only disposition",
+        emittedBy: "issue_record_only_disposition",
+        defaultSource: "issue.record_only_disposition",
+      });
+      if (stopRelay) {
+        const relayWake = await recordStopRelay(stopRelay, updated, actor);
+        if (relayWake) {
+          await heartbeat.wakeup(relayWake.agentId, relayWake.wakeup)
+            .catch((err) => logger.warn({ err, issueId: updated.id }, "failed to wake parent after record-only disposition"));
+        }
+      }
+      await queueTaskWatchdogEvaluation(updated, actor.runId);
+      res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, updated));
+    });
+
   router.get("/issues/:id/review-entry-blockers", async (req, res) => {
     assertBoard(req);
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
@@ -27152,34 +27352,7 @@ export function issueRoutes(
       },
     });
 
-    if (existing.status === "in_progress" && issue.status !== existing.status && issue.status !== "in_progress") {
-      await listSuccessfulRunHandoffStates(db, issue.companyId, [issue.id], { hydrateLiveness: false })
-        .then(async (handoffStates) => {
-          const handoff = handoffStates.get(issue.id);
-          if (handoff?.state !== "required") return;
-          await logActivity(db, {
-            companyId: issue.companyId,
-            actorType: actor.actorType,
-            boardApiKeyId: actor.boardApiKeyId,
-            actorId: actor.actorId,
-            agentId: actor.agentId,
-            runId: actor.runId,
-            agentApiKeyId: actor.agentApiKeyId,
-            action: "issue.successful_run_handoff_resolved",
-            entityType: "issue",
-            entityId: issue.id,
-            details: {
-              identifier: issue.identifier,
-              sourceRunId: handoff.sourceRunId,
-              correctiveRunId: handoff.correctiveRunId,
-              resolvedByStatus: issue.status,
-            },
-          });
-        })
-        .catch((err) => {
-          logger.warn({ err, issueId: issue.id }, "failed to log successful run handoff resolution");
-        });
-    }
+    await resolveSuccessfulRunHandoff(issue, existing.status, actor);
 
     if (Array.isArray(req.body.blockedByIssueIds)) {
       const previousBlockedByIds = new Set((existingRelations?.blockedBy ?? []).map((relation) => relation.id));
@@ -27331,38 +27504,7 @@ export function issueRoutes(
       }
     }
 
-    if (
-      issue.harnessKind === "skill_test" &&
-      existing.status !== issue.status &&
-      (issue.status === "done" || issue.status === "cancelled")
-    ) {
-      const completedRun = await companySkillsSvc.completeTestRunForIssue({
-        companyId: issue.companyId,
-        issueId: issue.id,
-        outcome: issue.status === "done" ? "succeeded" : "cancelled",
-        error: issue.status === "cancelled" ? "Harness issue was cancelled" : null,
-      });
-      if (completedRun) {
-        await logActivity(db, {
-          companyId: issue.companyId,
-          actorType: actor.actorType,
-          boardApiKeyId: actor.boardApiKeyId,
-          actorId: actor.actorId,
-          agentId: actor.agentId,
-          runId: actor.runId,
-          agentApiKeyId: actor.agentApiKeyId,
-          action: "company.skill_test_run_completed",
-          entityType: "company_skill_test_run",
-          entityId: completedRun.id,
-          issueId: issue.id,
-          details: {
-            issueId: issue.id,
-            status: completedRun.status,
-            outputDocumentKey: completedRun.outputDocumentKey,
-          },
-        });
-      }
-    }
+    await completeSkillTestRun(issue, existing.status, actor);
 
     comment ??= attachmentComment;
     let goalCommentSteered = false;
@@ -28050,48 +28192,8 @@ export function issueRoutes(
 
       const stopRelay = stopRelayResult.value;
       if (stopRelay) {
-        await logActivity(db, {
-          companyId: issue.companyId,
-          actorType: "system",
-          actorId: "issue_stop_relay",
-          agentId: null,
-          runId: actor.runId,
-          agentApiKeyId: actor.agentApiKeyId,
-          action: "issue.comment_added",
-          entityType: "issue",
-          entityId: stopRelay.parent.id,
-          details: {
-            commentId: stopRelay.comment.id,
-            source: "child_stop_relay",
-            childIssueId: issue.id,
-            childIdentifier: issue.identifier,
-            childStatus: issue.status,
-          },
-        });
-        if (stopRelay.parent.assigneeAgentId && !isClosedIssueStatus(stopRelay.parent.status)) {
-          addWakeup(stopRelay.parent.assigneeAgentId, {
-            source: "automation",
-            triggerDetail: "system",
-            reason: "issue_commented",
-            payload: {
-              issueId: stopRelay.parent.id,
-              commentId: stopRelay.comment.id,
-              mutation: "comment",
-            },
-            requestedByActorType: "system",
-            requestedByActorId: "issue_stop_relay",
-            contextSnapshot: {
-              issueId: stopRelay.parent.id,
-              taskId: stopRelay.parent.id,
-              commentId: stopRelay.comment.id,
-              wakeCommentId: stopRelay.comment.id,
-              source: "issue.stop_relay",
-              wakeReason: "issue_commented",
-              childIssueId: issue.id,
-              childStatus: issue.status,
-            },
-          });
-        }
+        const relayWake = await recordStopRelay(stopRelay, issue, actor);
+        if (relayWake) addWakeup(relayWake.agentId, relayWake.wakeup);
       }
 
       const becameTerminal =

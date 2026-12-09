@@ -39,8 +39,8 @@ describeEmbeddedPostgres("native ingress bootstrap retry through the real Runner
       { cwd: resolve(runnerWorkspace, ".."), stdio: "pipe", timeout: 30_000 });
     execFileSync("cargo", ["build", "--release", "--locked", "-p", "paperclip-runner-core",
       "--bin", "paperclip-runnerd", "--bin", "fake-codex-app-server"],
-    { cwd: runnerWorkspace, stdio: "ignore", timeout: 600_000 });
-  }, 660_000);
+    { cwd: runnerWorkspace, stdio: "ignore", timeout: 900_000 });
+  }, 960_000);
 
   it.each(["codex", "opencode"] as const)("reacquires %s ingress and commits exactly one result on the automatic second attempt", async provider => {
     const fixture = await environment.seedRun(`INGRESS-BOOTSTRAP-RETRY-${provider}`);
