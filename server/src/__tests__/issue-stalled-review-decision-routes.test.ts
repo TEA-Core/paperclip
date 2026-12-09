@@ -1218,7 +1218,7 @@ async function seedTier2RepoContext(companyId: string, issueId: string) {
         code: "review_policy_denied",
         policy: "human_only",
         allowedActor: "authenticated_user_with_issue_write_access",
-        remediation: "Have an authenticated user with issue write access submit the verdict.",
+        remediation: "Ask a person with access to this task to approve or reject it in Paperclip.",
       },
     });
     const [persisted] = await db.select({
@@ -1258,7 +1258,7 @@ async function seedTier2RepoContext(companyId: string, issueId: string) {
         code: "review_policy_denied",
         policy: "not_creator",
         allowedActor: "writer_other_than_review_requester",
-        remediation: "Have another writer with issue write access submit the verdict.",
+        remediation: "Have someone else with access to this task submit the verdict.",
       },
     });
     const [persisted] = await db.select({
