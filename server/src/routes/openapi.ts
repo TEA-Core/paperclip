@@ -1661,6 +1661,9 @@ const BOARD_ONLY_OPERATIONS = new Set([
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   "POST /api/issues/{id}/record-only-disposition",
+  // These handlers call assertBoard() unconditionally.
+  "GET /api/companies/{companyId}/assigned-work-invariant",
+  "GET /api/companies/{companyId}/tool-icons",
   "POST /api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
 
   // Added upstream in the 2026-09-08 slice-2a fold range. Each handler calls

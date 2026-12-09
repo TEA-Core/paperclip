@@ -1115,8 +1115,8 @@ describe("openapi routes", () => {
     expect(JSON.stringify(res.body.paths["/api/tool-gateway/tools"].get)).not.toContain("sessionToken");
     expect(JSON.stringify(res.body.paths["/api/tool-gateway/tools/call"].post)).not.toContain("sessionToken");
     expect(res.body.paths["/api/issues/{id}/interactions/{interactionId}/withdraw"]).toBeDefined();
-    expect(res.body.paths["/api/issues/{id}/interactions/{interactionId}/withdraw"].post.summary).toBe(
-      "Withdraw a pending issue thread interaction",
+    expect(res.body.paths["/api/issues/{id}/interactions/{interactionId}/withdraw"].post.summary).toContain(
+      "Withdraw a pending issue thread interaction. For agents, withdraw is only for the agent's own obsolete card",
     );
     expect(res.body.paths["/api/issues/{id}/interactions/{interactionId}/withdraw"].post.responses["409"]).toBeDefined();
     expect(res.body.paths["/api/issues/{id}/interactions/{interactionId}/withdraw"].post.responses["403"]).toBeDefined();
@@ -2765,6 +2765,20 @@ describe("openapi auth parity (SUP-14798)", () => {
       }
     }
     expect(violations, `board-only routes published as agent-callable:\n${violations.join("\n")}`).toEqual([]);
+  });
+
+  it.each([
+    "GET /api/companies/{companyId}/assigned-work-invariant",
+    "GET /api/companies/{companyId}/tool-icons",
+  ])("publishes the board-only handler contract for %s", route => {
+    const [method, routePath] = splitAuthRoute(route);
+    const block = authRouteBlocks.get(route);
+    expect(block, `${route} handler must exist`).toBeDefined();
+    expect(deriveAuthLevel(block!), `${route} handler must require a board actor`).toBe("board");
+    const op = operation(method, routePath);
+    expect(op?.["x-paperclip-authorization"]).toEqual({ actor: "board" });
+    expect(op?.security).toEqual(BOARD_SECURITY);
+    expect(hasAgentBearerAuth(route)).toBe(false);
   });
 
   it("publishes board-only auth for the summary-slots generate route (SUP-16339)", () => {
