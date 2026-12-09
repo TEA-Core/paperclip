@@ -195,6 +195,10 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
       companyId: company.id, agentId: agent.id, status, wakeupRequestId: wake.id,
       runtimeMode: "legacy", runtimeModeResolvedAt: new Date(),
     }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Stopped work",
+      status: "in_progress", assigneeAgentId: agent.id, executionRunId: run.id }).returning();
+    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } })
+      .where(eq(heartbeatRuns.id, run.id));
     const deps = callbacks(db);
     vi.mocked(deps.appendRunEvent).mockRejectedValueOnce(new Error("event storage unavailable"));
 
@@ -202,7 +206,8 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(await deps.getRun(run.id)).toMatchObject({ status: "cancelled", finishedAt: expect.any(Date) });
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0])
       .toMatchObject({ status: "cancelled", finishedAt: expect.any(Date) });
-    expect(deps.wakeQueue.releaseIssueExecution).toHaveBeenCalledWith(expect.objectContaining({ runId: run.id, companyId: company.id }));
+    expect((await db.select({ executionRunId: issues.executionRunId }).from(issues).where(eq(issues.id, issue.id)))[0]!.executionRunId)
+      .toBeNull();
     expect(deps.finalizeAgentStatus).toHaveBeenCalledWith(agent.id, "cancelled", undefined, expect.any(Object));
     expect(deps.startNextQueuedRunForAgent).toHaveBeenCalledExactlyOnceWith(agent.id);
   });
