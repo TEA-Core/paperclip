@@ -305,7 +305,7 @@ type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
   | "startedAt" | "wakeupRequestId" | "retryOfRunId" | "scheduledRetryAt" | "scheduledRetryAttempt" | "scheduledRetryReason"
   | "contextSnapshot">;
-type QueuedDispatchRequest = { attachSetupRequest: boolean; retryRefused: boolean; continuesChain: boolean; triedRunIds: ReadonlySet<string> };
+type QueuedDispatchRequest = { attachSetupRequest: boolean; fromAdmissionDrive: boolean; retryRefused: boolean; continuesChain: boolean; triedRunIds: ReadonlySet<string> };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 
@@ -5066,7 +5066,42 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const attachSetupRequest = startOptions === true || fromAdmissionDrive;
     const retryRefused = typeof startOptions === "object" && startOptions.retryRefused === true;
     const triedRunIds = (typeof startOptions === "object" && startOptions.triedRunIds) || new Set<string>();
-    if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return [];
+    return requestQueuedDispatch(agentId, {
+      attachSetupRequest, fromAdmissionDrive, retryRefused, triedRunIds,
+      continuesChain: typeof startOptions === "object" && startOptions.triedRunIds !== undefined,
+    });
+  }
+
+  // Upstream #21433: one dispatch pass per agent at a time. Triggers that
+  // arrive during a pass merge into one follow-up pass.
+  function requestQueuedDispatch(agentId: string, request: QueuedDispatchRequest) {
+    return dispatchForAgent<QueuedDispatchRequest, Array<typeof heartbeatRuns.$inferSelect>>(agentId, {
+      request,
+      idle: [],
+      merge: (current, next) => ({
+        attachSetupRequest: current.attachSetupRequest || next.attachSetupRequest,
+        fromAdmissionDrive: current.fromAdmissionDrive && next.fromAdmissionDrive,
+        retryRefused: current.retryRefused || next.retryRefused,
+        continuesChain: current.continuesChain && next.continuesChain,
+        triedRunIds: current.continuesChain && next.continuesChain
+          ? new Set([...current.triedRunIds, ...next.triedRunIds]) : new Set<string>(),
+      }),
+      run: (pass, signal) => runQueuedDispatchPass(agentId, pass, signal),
+      track: (pass) => {
+        const tracked = pass.then(() => undefined);
+        activeRunExecutionPromises.add(tracked);
+        void tracked.finally(() => activeRunExecutionPromises.delete(tracked));
+      },
+    });
+  }
+
+  async function runQueuedDispatchPass(
+    agentId: string,
+    { attachSetupRequest, fromAdmissionDrive, retryRefused, triedRunIds }: QueuedDispatchRequest,
+    signal: AbortSignal,
+  ): Promise<{ value: Array<typeof heartbeatRuns.$inferSelect>; settle: () => Promise<void> }> {
+    const noWork = { value: [] as Array<typeof heartbeatRuns.$inferSelect>, settle: async () => {} };
+    if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return noWork;
     const cutoff = await getWorktreeExecutionCutoff();
     // Cancelled after the start lock is released: cancelRunInternal promotes the
     // agent's next queued run, which takes this same lock.
@@ -5084,7 +5119,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let capStoppedWithWorkRemaining = false;
     const triedThisPass: string[] = [];
 
-    return withAgentStartLock(agentId, () => liveRunCapAdmission.evaluateAgent(agentId, liveRunCapDeferred, async () => {
+    const settle = async () => {
+      // Dispatch promoted inputs after the agent's pass has ended.
+      try {
+        await applyWakeQueuePostCommitEffects(deferredPostCommitEffects);
+      } finally {
+        try {
+          if (cancellationReason) await cancelActiveForAgentInternal(agentId, cancellationReason);
+          await cancelRejectedQueuedRuns(rejectedClaims);
+          for (const cancel of deferredCancellations) {
+            await cancel().catch((err) => logger.warn({ err, agentId },
+              "queued heartbeat run refused by a pause hold could not be cancelled; the next claim retries it"));
+          }
+        } finally {
+          // A counted run that just ended (settle, cancel and reap all land
+          // here) may free a slot owed to another agent's cap-waiter.
+          if (!fromAdmissionDrive) scheduleLiveRunCapDrain();
+        }
+      }
+    };
+    let claimedResult: Array<typeof heartbeatRuns.$inferSelect>;
+    try {
+      claimedResult = await withAgentStartLock(agentId, () => liveRunCapAdmission.evaluateAgent(agentId, liveRunCapDeferred, async () => {
      try {
       const agent = await getAgent(agentId);
       if (!agent) return [];
@@ -5198,7 +5254,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const startClaimedNow = (claimedRun: typeof heartbeatRuns.$inferSelect) => {
         if (startedClaimIds.has(claimedRun.id)) return;
         startedClaimIds.add(claimedRun.id);
-        const execution = executeRun(claimedRun.id).catch((err) => {
+        const execution = outsideAgentDispatch(() => executeRun(claimedRun.id)).catch((err) => {
           logger.error(
             { err, runId: claimedRun.id },
             "queued heartbeat execution failed",
@@ -5215,7 +5271,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         for (let queuedRun = dispatcher.next(); queuedRun; queuedRun = dispatcher.next()) {
           if (isRunAdmissionClosed()) break;
           if (claimedRuns.length >= startSlots) break;
-          if (slots.full) break;
+          if (slots.full || signal.aborted) break;
           const taskStamp = queuedRunTaskStamp(queuedRun, issueById);
           if (triedRunIds.has(queuedRun.id) || (!retryRefused && claimBackedOff(queuedRun.id, new Date(), taskStamp))) continue;
           // Cap-waiters are full: only a higher cap class than every waiter can still be admitted.
@@ -5300,38 +5356,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         logger.error({ err, agentId }, "queued run claim pass failed; leaving runs queued");
         return [];
      }
-    }))
-      .finally(async () => {
-        // Dispatch promoted inputs after the agent start lock is released.
-        try {
-          await applyWakeQueuePostCommitEffects(deferredPostCommitEffects);
-        } finally {
-          if (cancellationReason) await cancelActiveForAgentInternal(agentId, cancellationReason);
-          await cancelRejectedQueuedRuns(rejectedClaims);
-          for (const cancel of deferredCancellations) {
-            await cancel().catch((err) => logger.warn({ err, agentId },
-              "queued heartbeat run refused by a pause hold could not be cancelled; the next claim retries it"));
-          }
-        }
-      })
-      .finally(() => {
-        // A counted run that just ended (settle, cancel and reap all land
-        // here) may free a slot owed to another agent's cap-waiter.
-        if (!fromAdmissionDrive) scheduleLiveRunCapDrain();
-      })
-      .finally(() => {
-        // Upstream continuation pass: when the per-pass attempt cap stops a
-        // pass with unattempted candidates left, immediately offer them a
-        // fresh pass rather than waiting for the next sweep.
-        if (capStoppedWithWorkRemaining && !isRunAdmissionClosed()) {
-          void startNextQueuedRunForAgent(agentId, {
-            fromAdmissionDrive,
-            retryRefused,
-            triedRunIds: new Set([...triedRunIds, ...triedThisPass]),
-          }).catch((err) => logger.warn(
-            { err, agentId }, "queued claim continuation pass failed; the next recovery pass retries"));
-        }
-      });
+    }));
+    } catch (err) {
+      await settle();
+      throw err;
+    }
+    // Upstream continuation pass: when the per-pass attempt cap stops a pass
+    // with unattempted candidates left, ask for one follow-up pass that skips
+    // every run this chain already tried. It merges into the agent's pending
+    // follow-up, so a burst of triggers still costs one extra pass.
+    if (capStoppedWithWorkRemaining && !isRunAdmissionClosed() && !signal.aborted) {
+      void requestQueuedDispatch(agentId, {
+        attachSetupRequest: false,
+        fromAdmissionDrive,
+        retryRefused,
+        continuesChain: true,
+        triedRunIds: new Set([...triedRunIds, ...triedThisPass]),
+      }).catch((err) => logger.warn(
+        { err, agentId }, "queued claim continuation pass failed; the next recovery pass retries"));
+    }
+    return { value: claimedResult, settle };
   }
 
   // Public wakeup entry point. Callers dispatch it fire-and-forget, so register
