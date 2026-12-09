@@ -739,14 +739,14 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     } finally { disarm(); await dropRetryFaults(); }
   });
 
-  function controlWithTransactionFaults(faults: unknown[]) {
+  function controlWithTransactionFaults(faults: unknown[], successfulPrefix = 0) {
     let calls = 0;
     const proxied = new Proxy(db, {
       get(target, prop) {
         if (prop === "transaction") {
           return async (...args: unknown[]) => {
             calls += 1;
-            if (calls <= faults.length) throw faults[calls - 1];
+            if (calls > successfulPrefix && calls <= successfulPrefix + faults.length) throw faults[calls - successfulPrefix - 1];
             return (target.transaction as (...inner: unknown[]) => Promise<unknown>)(...args);
           };
         }
@@ -754,9 +754,11 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
+    const dependencies = callbacks(db);
     return {
-      control: createHeartbeatRunControl(proxied as unknown as typeof db, callbacks(db)),
+      control: createHeartbeatRunControl(proxied as unknown as typeof db, dependencies),
       calls: () => calls,
+      dependencies,
     };
   }
 
@@ -769,6 +771,155 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     return { companyId, agentId, issueId, run: run! };
   }
+
+  it("recognizes a direct deadlock without a cause", async () => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const { control, calls } = controlWithTransactionFaults([{ code: "40P01" }, { code: "40P01" }]);
+    const disarm = armRetryDelays();
+    try {
+      await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId);
+      expect(calls()).toBe(3);
+      expect(mockRetryDelays.calls).toEqual([25, 50]);
+    } finally { disarm(); }
+  });
+
+  it.each([
+    ["a direct deadlock with an unrelated cause", { code: "40P01", cause: { code: "40001" } }, true],
+    ["a cause deadlock with an unrelated direct code", { code: "40001", cause: { code: "40P01" } }, true],
+    ["a serialization failure", { code: "40001" }, false],
+    ["an unrelated cause", { cause: { code: "40001" } }, false],
+    ["a missing code", {}, false],
+    ["a null error", null, false],
+    ["a primitive error", "40P01", false],
+    ["an array error", [{ code: "40P01" }], false],
+    ["an array with a code property", Object.assign([], { code: "40P01" }), false],
+    ["an array cause with a code property", { cause: Object.assign([], { code: "40P01" }) }, false],
+    ["a partial code", { code: "40P01-extra" }, false],
+    ["a null cause", { cause: null }, false],
+  ] as const)("preserves the retry outcome and error identity for %s", async (_label, fault, retryable) => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const { control, calls } = controlWithTransactionFaults([fault]);
+    const disarm = armRetryDelays();
+    try {
+      const outcome = await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId)
+        .then(() => ({ ok: true }), error => ({ ok: false, error }));
+      expect(outcome).toEqual(retryable ? { ok: true } : { ok: false, error: fault });
+      if (!retryable) expect("error" in outcome && outcome.error).toBe(fault);
+      expect(calls()).toBe(retryable ? 2 : 1);
+      expect(mockRetryDelays.calls).toEqual(retryable ? [25] : []);
+    } finally { disarm(); }
+  });
+
+  it("dispatches the committed promotion result after a retry", async () => {
+    const { reviewerAgentId, issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, holderRunId));
+    const holder = await heartbeat.getRun(holderRunId);
+    const { control, calls, dependencies } = controlWithTransactionFaults([{ code: "40P01" }]);
+    const disarm = armRetryDelays();
+    try {
+      await control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true }, issueId);
+      expect(calls()).toBe(2);
+      const [promoted] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, deferred!.id));
+      expect(promoted).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      expect(promoted.runId).toBeTruthy();
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBe(promoted.runId);
+      expect(dependencies.startNextQueuedRunForAgent).toHaveBeenCalledExactlyOnceWith(reviewerAgentId);
+    } finally { disarm(); }
+  });
+
+  it("waits for the issue row before reading a concurrent close on a retry", async () => {
+    const { reviewerAgentId, issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, holderRunId));
+    const holder = await heartbeat.getRun(holderRunId);
+    const { control, calls } = controlWithTransactionFaults([{ code: "40P01" }]);
+    const barrier = new EventEmitter();
+    const entered = once(barrier, "entered");
+    const closer = db.transaction(async tx => {
+      const [backend] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+      await tx.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+      const released = once(barrier, "release");
+      barrier.emit("entered", backend.pid);
+      await released;
+    });
+    const [closerPid] = await entered;
+    const disarm = armRetryDelays();
+    const promotion = control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true }, issueId)
+      .then(() => null, error => error);
+    try {
+      await vi.waitFor(async () => {
+        const waiting = await db.execute(sql`SELECT pid FROM pg_stat_activity
+          WHERE datname = current_database() AND ${closerPid} = ANY(pg_blocking_pids(pid))`);
+        expect(waiting).toHaveLength(1);
+      }, { timeout: 10_000 });
+    } finally {
+      barrier.emit("release");
+      await closer;
+      await promotion;
+      disarm();
+    }
+    expect(await promotion).toBeNull();
+    expect(calls()).toBe(2);
+    expect(mockRetryDelays.calls).toEqual([25]);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("done");
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.agentId, reviewerAgentId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+    ))).toEqual([]);
+  });
+
+  it("applies the cancelled-issue gate on a retry after a deadlock", async () => {
+    const { issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await installRetryFaults(issueId, ["40P01"]);
+    const disarm = armRetryDelays(async () => {
+      await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
+    });
+    try {
+      await directPromotion(holderRunId, issueId);
+      expect(await retryFaultAttempts()).toBe(1);
+      expect(mockRetryDelays.calls).toEqual([25]);
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)))[0])
+        .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    } finally { disarm(); await dropRetryFaults(); }
+  });
+
+  it.each(["sibling", "linked"] as const)("awaits %s retry settlement before completing the primary release", async kind => {
+    const { reviewerAgentId, issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await db.update(heartbeatRuns).set({
+      status: "cancelled", finishedAt: new Date(),
+      ...(kind === "linked" ? { agentId: reviewerAgentId, contextSnapshot: {} } : {}),
+    }).where(eq(heartbeatRuns.id, holderRunId));
+    if (kind === "linked") {
+      await db.update(issues).set({ executionRunId: null, originRunId: holderRunId })
+        .where(eq(issues.id, issueId));
+    }
+    const holder = await heartbeat.getRun(holderRunId);
+    const { control, dependencies } = controlWithTransactionFaults([{ code: "40P01" }], 1);
+    dependencies.getRun.mockResolvedValue(holder);
+    const disarm = armRetryDelays();
+    mockRetryDelays.controlled = true;
+    let settled = false;
+    const release = control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true })
+      .then(() => { settled = true; return null; }, error => { settled = true; return error; });
+    try {
+      await vi.waitFor(() => expect(mockRetryDelays.pending.map(entry => entry.ms)).toEqual([25]));
+      await immediateTurn();
+      expect(settled).toBe(false);
+      mockRetryDelays.pending.shift()!.resolve();
+      expect(await release).toBeNull();
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)))[0])
+        .toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+    } finally {
+      mockRetryDelays.controlled = false;
+      for (const pending of mockRetryDelays.pending.splice(0)) pending.resolve();
+      await release;
+      disarm();
+    }
+  });
 
   it("retries a promotion-only transaction when only the immediate cause is a deadlock", async () => {
     const { issueId, run } = await seedPromotionOnlyRun();

@@ -2,7 +2,7 @@ import { budgetService, flushBudgetEvaluationWork } from "../services/budgets.js
 import { documentService } from "../services/documents.js";
 import { projectService } from "../services/projects.js";
 import * as companySearch from "../services/company-search.js";
-import { setImmediate as immediate } from "node:timers/promises";
+import { setImmediate as immediate, setTimeout as realDelay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -439,14 +439,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await quiet();
     expect(await service.next()).toBeNull();
     expect(coordinator!.nextWakeAt()).toBeNull();
-    const runsBeforeWake = runs.mock.calls.length;
-    cardWorker.wake();
-    for (let turn = 0; turn < 20 && runs.mock.calls.length <= runsBeforeWake; turn++) {
-      await vi.advanceTimersByTimeAsync(100);
-      await Promise.allSettled([...evaluations]);
-      await immediate();
-    }
-    expect(runs.mock.calls.length).toBeGreaterThan(runsBeforeWake);
+    await coordinator!.stop(); coordinator = undefined;
+    const now = Date.now();
+    vi.useRealTimers();
+    vi.useFakeTimers({ now, toFake: ["Date"] });
+    await start(service);
     runs.mockClear();
     const factory = companySearch.companySearchService;
     const searchedCompanies: string[] = [];
@@ -455,27 +452,31 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       search.search = async (...args) => { searchedCompanies.push(args[0]); return actual(...args); };
       return search;
     });
+    const until = async (condition: () => boolean) => {
+      for (let turn = 0; turn < 1000 && !condition(); turn++) await realDelay(10);
+      expect(condition()).toBe(true);
+    };
     service.changed(new Set([`changes:${companyId}`]));
     const notifiedAt = Date.now();
     cardWorker.wake();
-    let wakeAt: number | null = null;
-    for (let turn = 0; turn < 200 && runs.mock.calls.length === 0; turn++) {
-      await vi.advanceTimersByTimeAsync(0);
-      await Promise.allSettled([...evaluations]);
-      await immediate();
-      const next = coordinator!.nextWakeAt();
-      if (next !== null && next > Date.now()) wakeAt ??= next;
-    }
-    if (runs.mock.calls.length === 0) {
-      expect(wakeAt).not.toBeNull();
-      expect(wakeAt! - notifiedAt).toBeLessThanOrEqual(1_500);
-      await vi.advanceTimersByTimeAsync(Math.max(0, wakeAt! - Date.now()));
-      await Promise.allSettled([...evaluations]);
-      await immediate();
-    }
+    await realDelay(0);
+    await until(() => (coordinator!.nextWakeAt() ?? 0) > notifiedAt);
+    expect(coordinator!.nextWakeAt()).toBe(notifiedAt + 1000);
+    expect(runs).not.toHaveBeenCalled();
+    vi.setSystemTime(notifiedAt + 999);
+    await realDelay(0);
+    expect(runs).not.toHaveBeenCalled();
+    vi.setSystemTime(notifiedAt + 1000);
+    await until(() => runs.mock.calls.length > 0);
+    await Promise.allSettled([...evaluations]);
     expect(runs).toHaveBeenCalledOnce();
     expect(searchedCompanies).toEqual([companyId]);
-    await settled();
+    await until(() => {
+      const next = coordinator!.nextWakeAt();
+      if (next !== null && next > Date.now()) vi.setSystemTime(next);
+      return cardWorker.reconciliationSnapshot().reconciled && next === null;
+    });
+    expect(coordinator!.nextWakeAt()).toBeNull();
     expect(errors).toEqual([]);
   }, 30_000);
 
