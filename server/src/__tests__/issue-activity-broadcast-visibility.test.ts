@@ -581,7 +581,10 @@ describeEmbeddedPostgres("issue activity broadcast visibility", () => {
 
     await logIssueCreated(db, company.id, firstIssue);
     await waitFor(() => events.some(isActivityFor(firstIssue.id)));
-    expect(events.find(isActivityFor(firstIssue.id))?.payload).toEqual(identifiersOnly("issue.created", "issue", firstIssue.id));
+    expect(events.find(isActivityFor(firstIssue.id))?.payload).toEqual({
+      ...identifiersOnly("issue.created", "issue", firstIssue.id),
+      recentSubtaskParentIds: [],
+    });
 
     // Authorization is checked at delivery time, not cached from the upgrade.
     await db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, adminUserId));
