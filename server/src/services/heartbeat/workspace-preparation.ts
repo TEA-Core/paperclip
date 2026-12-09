@@ -803,11 +803,10 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         localPathOnlyWorkspace: resolvedWorkspace.localPathOnlyWorkspace,
       },
     });
-    // Fork: a project_primary workspace is never minted from the agent-home
-    // fallback cwd when the task expects a project workspace. External
-    // controllers (isDotRun) use private controller storage, never a project
-    // workspace, so the check does not apply to them.
-    if (!controllerOnly) await assertProjectPrimaryBaseWorkspaceReady({
+    // Fork: local project_primary workspaces must not be minted from the
+    // agent-home fallback. Plugin task workspaces acquire their own provider
+    // source, and external controllers use private controller storage.
+    if (!controllerOnly && !pluginTaskWorkspace) await assertProjectPrimaryBaseWorkspaceReady({
       requestedExecutionWorkspaceMode,
       config: hostExecutionWorkspaceConfig,
       agentId: agent.id,
