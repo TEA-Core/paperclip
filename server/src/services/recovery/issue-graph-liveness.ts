@@ -373,10 +373,6 @@ export function classifyIssueReviewPaths(
   input: IssueGraphLivenessInput,
   issue: IssueLivenessIssueInput,
 ): IssueReviewPathFact[] {
-  const agentsById = new Map(input.agents.map((agent) => [agent.id, agent]));
-  if (!isReviewLivenessEligible(issue, agentsById)) return [];
-  const nowMs = readDateMs(input.now ?? new Date()) ?? Date.now();
-  if (issue.status !== "in_review") return [];
   return reviewPaths(createIssueGraphLivenessIndex(input), issue);
 }
 
@@ -390,17 +386,14 @@ export function createIssueReviewPathClassifier(
   input: IssueGraphLivenessInput,
 ): (issue: IssueLivenessIssueInput) => IssueReviewPathFact[] {
   const index = createIssueGraphLivenessIndex(input);
-  return (issue) => {
-    if (!isReviewLivenessEligible(issue, index.agentsById)) return [];
-    return reviewPaths(index, issue);
-  };
+  return (issue) => reviewPaths(index, issue);
 }
 
 function reviewPaths(
   index: IssueGraphLivenessIndex,
   issue: IssueLivenessIssueInput,
 ): IssueReviewPathFact[] {
-  if (issue.status !== "in_review") return [];
+  if (!isReviewLivenessEligible(issue, index.agentsById)) return [];
   const paths: IssueReviewPathFact[] = [];
   if (issue.conversationAgentId && issue.conversationUserId && issue.conversationState === "waiting") {
     return [{ kind: "human_reviewer", ref: issue.conversationUserId, userId: issue.conversationUserId, agentId: null, since: null }];
@@ -723,7 +716,6 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     dependencyPath: IssueLivenessIssueInput[],
   ): IssueLivenessFinding | null {
     if (!isReviewLivenessEligible(reviewIssue, agentsById)) return null;
-    if (reviewIssue.status !== "in_review") return null;
     if (reviewPaths(index, reviewIssue).length > 0) return null;
 
     const ownerCandidates = ownerCandidatesForRecoveryIssue(reviewIssue, index, {

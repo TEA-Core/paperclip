@@ -133,7 +133,7 @@ export async function seedReviewAttentionFixture(db: Db, options: ReviewAttentio
   }
   // A review stage that waits for its participant.
   const waitingFor = (currentParticipant: Record<string, unknown> | null) => ({
-    status: "pending", currentStageId: randomUUID(), currentStageIndex: 0, currentStageType: "review", currentParticipant,
+    status: "pending", pendingSince: new Date(now).toISOString(), currentStageId: randomUUID(), currentStageIndex: 0, currentStageType: "review", currentParticipant,
     returnAssignee: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
   });
   for (const [index, review] of reviewsOf(5).entries()) {
@@ -242,7 +242,7 @@ export async function seedReviewAttentionFixture(db: Db, options: ReviewAttentio
   // What the fixture is built to produce, stated without the classification:
   // the kinds of the paths that cover each review, or why it is stalled.
   const kindsByVariant: Record<number, string[]> = {
-    4: ["human_reviewer"], 5: ["execution_participant"], 7: ["execution_participant"], 8: ["monitor"],
+    4: ["human_reviewer"], 5: ["execution_participant"], 8: ["monitor"],
     9: ["interaction"], 10: ["approval"], 11: ["queued_wake"], 12: ["active_run"], 13: ["recovery"],
     15: externalWaits.length > 0 ? ["external_response"] : [],
   };
@@ -254,6 +254,7 @@ export async function seedReviewAttentionFixture(db: Db, options: ReviewAttentio
       id: review.id, identifier: review.identifier!, variant, kinds,
       stalledReason: kinds.length > 0 ? null
         : variant === 6 ? "current participant agent is paused"
+          : variant === 7 ? "without a maintained action path"
           : variant === 14 ? "its current participant cannot be resolved"
             : "is in review with an agent assignee but no participant",
     };

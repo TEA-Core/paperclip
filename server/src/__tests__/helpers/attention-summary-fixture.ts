@@ -272,6 +272,15 @@ export async function seedAttentionSummaryFixture(db: Db) {
       approvalId: overrideApprovalId },
   ]).returning();
 
+  const completedWeekAt = at(8 * DAY_MS);
+  await run({ agentId: visibility.readerAgentId, issueId: publicIds[0]!, status: "succeeded", createdAt: completedWeekAt });
+  await db.insert(issueRecoveryActions).values({
+    companyId, sourceIssueId: publicIds[0]!, kind: "missing_disposition", status: "resolved",
+    ownerType: "system", cause: "missing_disposition", fingerprint: `completed-week:${companyId}`,
+    evidence: {}, nextAction: "Completed recovery fixture.", outcome: "restored",
+    createdAt: completedWeekAt, updatedAt: completedWeekAt, resolvedAt: completedWeekAt,
+  });
+
   // Cards that the company snoozed or archived for everybody.
   const snoozedForAll = await approval({ requestedByUserId: users.owner });
   await db.insert(decisionTriage).values({ companyId, sourceKind: "approval", sourceId: snoozedForAll, decideBy: "whenever",

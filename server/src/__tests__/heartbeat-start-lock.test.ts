@@ -44,21 +44,28 @@ describe("heartbeat agent start lock", () => {
     vi.useFakeTimers();
 
     const agentId = randomUUID();
-    let inherited: (() => Promise<string>) | null = null;
+    let resumeInherited!: () => void;
+    let inherited!: Promise<string>;
     await withAgentStartLock(agentId, async () => {
-      inherited = () => withAgentStartLock(agentId, async () => "inherited");
+      const { promise, resolve } = Promise.withResolvers<void>();
+      resumeInherited = resolve;
+      inherited = promise.then(() => withAgentStartLock(agentId, async () => "inherited"));
     });
 
-    let releaseNext!: () => void;
-    const next = withAgentStartLock(agentId, () => new Promise<void>((resolve) => { releaseNext = resolve; }));
+    const { promise: nextRelease, resolve: releaseNext } = Promise.withResolvers<void>();
+    const next = withAgentStartLock(agentId, () => nextRelease);
     await vi.advanceTimersByTimeAsync(0);
     let settled = false;
-    const late = inherited!().then((value) => { settled = true; return value; });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(settled).toBe(false);
-
-    releaseNext();
-    await next;
+    const late = inherited.then((value) => { settled = true; return value; });
+    resumeInherited();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+    } finally {
+      releaseNext();
+      await next;
+      await late;
+    }
     await expect(late).resolves.toBe("inherited");
   });
 });

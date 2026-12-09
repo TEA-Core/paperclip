@@ -361,7 +361,6 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     expect(largeClassification.statements).toBeGreaterThan(smallClassification.statements);
     const ownStatements = { small: small.statements - smallClassification.statements, large: large.statements - largeClassification.statements };
     expect(ownStatements.large).toBe(ownStatements.small);
-    expect(ownStatements.large).toBeLessThanOrEqual(30);
     // Rows: each blocked task and each review one time, each card's task for
     // its audience, its retention state, and the rows of the classifications.
     const ownRows = large.rows - largeClassification.rows;

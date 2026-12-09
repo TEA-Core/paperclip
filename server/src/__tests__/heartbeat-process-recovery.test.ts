@@ -2500,6 +2500,40 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     return comment!;
   }
 
+  it.each(["stamped", "already unlocked"] as const)(
+    "promotes a deferred wake exactly once after a stale lock clear (%s)",
+    async (lockState) => {
+      const fixture = await seedQueuedIssueRunFixture();
+      const comment = await seedFollowUpComment(fixture);
+      const wake = await seedDeferredCommentWake(fixture, [comment.id]);
+      await failFixtureRunForRelease(fixture.runId, "adapter_failed");
+      if (lockState === "already unlocked") {
+        await db.update(issues).set({ checkoutRunId: null, executionRunId: null })
+          .where(eq(issues.id, fixture.issueId));
+      }
+      const heartbeat = heartbeatService(db);
+      try {
+        const result = await heartbeat.sweepStaleIssueLocks();
+        expect(result.issueIds).toEqual(lockState === "stamped" ? [fixture.issueId] : []);
+        const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+        expect(saved).toMatchObject({ reason: "issue_execution_promoted", runId: expect.any(String) });
+        const promoted = await heartbeat.getRun(saved!.runId!);
+        expect(promoted).toMatchObject({
+          companyId: fixture.companyId,
+          agentId: fixture.agentId,
+          contextSnapshot: { issueId: fixture.issueId, wakeCommentIds: [comment.id] },
+        });
+        await heartbeat.waitForRunExecutionDrain(saved!.runId!);
+        await heartbeat.sweepStaleIssueLocks();
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake.id)))
+          .toEqual([expect.objectContaining({ id: saved!.runId })]);
+      } finally {
+        await heartbeat.drainActiveRunExecutions();
+        await waitForHeartbeatIdle(db);
+      }
+    },
+  );
+
   it.each(["only", "mixed"] as const)(
     "releases the issue when a deferred wake carries a non-UUID wake comment id (%s)",
     async (batch) => {

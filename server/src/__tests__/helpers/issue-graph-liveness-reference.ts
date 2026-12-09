@@ -112,13 +112,25 @@ function hasScheduledIssueMonitorPath(issue: IssueLivenessIssueInput, now: Date 
   return nextCheckAtMs !== null && nextCheckAtMs > nowMs && hasUnconsumedIssueMonitorPath(issue, nowMs);
 }
 
+function isReviewLivenessEligible(
+  issue: IssueLivenessIssueInput,
+  agentsById: Map<string, IssueLivenessAgentInput>,
+): boolean {
+  if (issue.status === "done" || issue.status === "cancelled") return false;
+  if (issue.status === "in_review") return true;
+  if (issue.executionState?.status !== "pending") return false;
+  const participantAgentId = readPrincipalAgentId(issue.executionState.currentParticipant);
+  const participant = participantAgentId ? agentsById.get(participantAgentId) : null;
+  return participant?.companyId === issue.companyId && isInvokableAgent(participant, agentsById);
+}
+
 export function referenceClassifyIssueReviewPaths(
   input: IssueGraphLivenessInput,
   issue: IssueLivenessIssueInput,
 ): IssueReviewPathFact[] {
-  if (issue.status !== "in_review") return [];
-  const nowMs = readDateMs(input.now ?? new Date()) ?? Date.now();
   const agentsById = new Map(input.agents.map((agent) => [agent.id, agent]));
+  if (!isReviewLivenessEligible(issue, agentsById)) return [];
+  const nowMs = readDateMs(input.now ?? new Date()) ?? Date.now();
   const paths: IssueReviewPathFact[] = [];
   if (issue.conversationAgentId && issue.conversationUserId && issue.conversationState === "waiting") {
     return [{ kind: "human_reviewer", ref: issue.conversationUserId, userId: issue.conversationUserId, agentId: null, since: null }];
@@ -433,7 +445,7 @@ export function referenceClassifyIssueGraphLiveness(input: IssueGraphLivenessInp
     reviewIssue: IssueLivenessIssueInput,
     dependencyPath: IssueLivenessIssueInput[],
   ): IssueLivenessFinding | null {
-    if (reviewIssue.status !== "in_review") return null;
+    if (!isReviewLivenessEligible(reviewIssue, agentsById)) return null;
     if (referenceClassifyIssueReviewPaths(input, reviewIssue).length > 0) return null;
 
     const ownerCandidates = ownerCandidatesForRecoveryIssue(reviewIssue, input.agents, agentsById, {
@@ -632,7 +644,7 @@ export function referenceClassifyIssueGraphLiveness(input: IssueGraphLivenessInp
       if (chainFinding) findings.push(chainFinding);
     }
 
-    if (issue.status === "in_review" && !chainFinding && !unresolvedBlockers.has(issue.id)) {
+    if (isReviewLivenessEligible(issue, agentsById) && !chainFinding && !unresolvedBlockers.has(issue.id)) {
       const review = reviewFinding(issue, issue, [issue]);
       if (review) findings.push(review);
     }
