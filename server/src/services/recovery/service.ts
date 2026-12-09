@@ -834,7 +834,13 @@ function summarizeRunFailureForRecoveryEvidence(
   workspaceValidation: Record<string, unknown> | null,
 ) {
   const reason = readNonEmptyString(workspaceValidation?.reason);
-  if (!reason) return summarizeRunFailureForIssueComment(run)?.trim() ?? null;
+  if (!reason) {
+    // Evidence placeholder: API-readable, deliberately generic (unlike the
+    // thread prose in summarizeRunFailureForIssueComment, which must never leak).
+    return run && (readNonEmptyString(run.error) || readNonEmptyString(run.errorCode))
+      ? "Latest retry failure details were withheld from the issue thread; inspect the linked run for evidence."
+      : null;
+  }
 
   const cause = readNonEmptyString(workspaceValidation?.cause);
   return cause ? `${reason}: ${cause.trim()}` : reason;
