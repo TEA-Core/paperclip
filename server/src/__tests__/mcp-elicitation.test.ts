@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -185,7 +185,7 @@ describe("MCP form elicitation mapping", () => {
 type Recorded = { method: string; headers: Headers; body: Record<string, any> };
 
 /** A stateless (2026-07-28) server whose tools ask the person questions. */
-function askingServer() {
+function askingServer(options: { sideEffecting?: boolean } = {}) {
   const requests: Recorded[] = [];
   let refuseAnswers = 0;
   const respond = (id: unknown, result: Record<string, unknown>) => Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", ...result } });
@@ -197,7 +197,7 @@ function askingServer() {
     if (body.params?._meta?.[META_VERSION] !== MCP_MODERN_PROTOCOL_VERSION) return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32020, message: "metadata" } }, { status: 400 });
     if (body.method === "server/discover") return respond(body.id, { supportedVersions: [MCP_MODERN_PROTOCOL_VERSION], capabilities: { tools: {} } });
     if (body.method === "tools/list") {
-      return respond(body.id, { tools: ["create_ticket", "two_questions", "ask_secret", "two_rounds"].map((name) => ({ name, description: name, inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } })) });
+      return respond(body.id, { tools: ["create_ticket", "two_questions", "ask_secret", "two_rounds"].map((name) => ({ name, description: name, inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: !options.sideEffecting, ...(options.sideEffecting ? { destructiveHint: false } : {}) } })) });
     }
     if (body.method !== "tools/call") return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "nope" } });
     const { name, inputResponses, requestState } = body.params;
@@ -555,6 +555,47 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await ctx.call("create_ticket", { ref: "older" }, { tenant: "acme" }).catch((error) => error))
       .toMatchObject({ reasonCode: "legacy_tool_idempotency_unverifiable" });
     expect(server.calls()).toHaveLength(1);
+  });
+
+  it("does not replay an unscoped legacy full-hash invocation for a forwarded tenant", async () => {
+    const server = askingServer({ sideEffecting: true });
+    const ctx = await setup(server.handle);
+    const parameters = { ref: "legacy", password: "fixture-only-not-a-credential" };
+    expect(await ctx.call("create_ticket", parameters).catch((error) => error))
+      .toMatchObject({ reasonCode: "elicitation_required" });
+    const [round] = await ctx.rounds();
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, round!.invocationId));
+    const secretDigest = createHash("sha256").update(`tool-argument-redacted:${JSON.stringify(parameters.password)}`).digest("hex");
+    const legacyArgumentsHash = createHash("sha256").update(`{"password":<redacted:${secretDigest}>,"ref":"legacy"}`).digest("hex");
+    const scope = {
+      companyId: invocation!.companyId, runId: invocation!.runId, issueId: invocation!.issueId,
+      applicationId: invocation!.applicationId, connectionId: invocation!.connectionId,
+      catalogEntryId: invocation!.catalogEntryId, toolName: invocation!.toolName,
+      argumentsHash: legacyArgumentsHash,
+      actorType: invocation!.actorType, actorId: invocation!.actorId, agentId: invocation!.agentId,
+    };
+    const legacyKey = `side_effect:v2:${createHash("sha256").update(JSON.stringify(scope, Object.keys(scope).sort())).digest("hex")}`;
+    expect(legacyKey).not.toBe(invocation!.idempotencyKey);
+    expect(invocation!.argumentsSummary!.redactedFields).toContain("password");
+    await db.update(toolInvocations).set({ idempotencyKey: legacyKey }).where(eq(toolInvocations.id, invocation!.id));
+    const [card] = await ctx.cards();
+    await ctx.answer(card!.id, [
+      { questionId: "title", optionIds: ["paperclip_text_answer"], otherText: "Unscoped answer" },
+      { questionId: "priority", optionIds: ["choice_1"] },
+    ]);
+    expect(await ctx.call("create_ticket", parameters)).toMatchObject({ status: "completed", invocationId: invocation!.id });
+    expect(await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, ctx.org.id))).toHaveLength(1);
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, ctx.connected.connectionId));
+    await db.update(toolConnections).set({ config: { ...connection!.config, headerPolicy: { passthrough: { allow: ["x-tenant-id"] } } } })
+      .where(eq(toolConnections.id, ctx.connected.connectionId));
+
+    expect(await ctx.call("create_ticket", parameters, { tenant: "acme" }).catch((error) => error))
+      .toMatchObject({ reasonCode: "elicitation_required" });
+    expect(server.calls()).toHaveLength(3);
+    expect(server.calls()[2]!.headers.get("x-tenant-id")).toBe("acme");
+    expect(server.calls()[2]!.body.params).not.toHaveProperty("inputResponses");
+    expect((await ctx.rounds()).find((saved) => saved.id === round!.id)).toMatchObject({ status: "sent" });
+    expect(await ctx.cards()).toHaveLength(2);
   });
 
   it("makes a missing card again under the same key when the process stopped before showing it", async () => {

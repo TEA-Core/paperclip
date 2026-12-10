@@ -123,4 +123,45 @@ describeEmbeddedPostgres("the continuation of a turn stopped by a tool-call loop
         && run.contextSnapshot?.forceFreshSession === true)).toBe(true);
     }, { timeout: 30_000 });
   }, 90_000);
+
+  it("dampens a system recovery wake carrying tool-loop context but not the keyed continuation", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId, name: "Loop throttle", issuePrefix: `T${companyId.slice(0, 5).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(authUsers).values({
+      id: "responsible-user", name: "Fixture user", email: "responsible-user@example.test",
+      createdAt: new Date(), updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member",
+    });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Looper", status: "idle", adapterType: "codex_local",
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+    });
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "No progress", status: "in_progress", assigneeAgentId: agentId,
+      responsibleUserId: "responsible-user",
+    });
+    const [sourceRun, endingRun] = await db.insert(heartbeatRuns).values([40, 0].map((secondsAgo) => ({
+      companyId, agentId, issueId, invocationSource: "assignment", status: "succeeded",
+      finishedAt: new Date(Date.now() - secondsAgo * 1000), contextSnapshot: { issueId },
+    }))).returning();
+    const [wake] = await db.insert(agentWakeupRequests).values({
+      companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_status_changed",
+      requestedByActorType: "system", status: "deferred_issue_execution",
+      idempotencyKey: `ordinary-recovery:${sourceRun!.id}`,
+      payload: { issueId, _paperclipWakeContext: {
+        issueId, nativeStatusWakeIntentId: randomUUID(), livenessContinuationReason: "agent_tool_call_loop",
+        livenessContinuationSourceRunId: sourceRun!.id,
+      } },
+    }).returning();
+    await heartbeat.releaseIssueExecutionAndPromote(endingRun!);
+
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+    expect(saved).toMatchObject({ status: "skipped", reason: "issue_deferred_promotion_dampened" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake!.id))).toEqual([]);
+  });
 });

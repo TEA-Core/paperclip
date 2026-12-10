@@ -49,7 +49,7 @@ import { currentNativeControllerIdentity } from "../native-runtime/native-restar
 import { projectService } from "../projects.js";
 import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS, WorkspaceBusyDeferral } from "./retries.js";
 import { withWorkspaceSourceLocks } from "../workspace-source-lock.js";
-import { resolveManagedProjectWorkspaceDir } from "../../home-paths.js";
+import { resolveDefaultAgentWorkspaceDir, resolveManagedProjectWorkspaceDir } from "../../home-paths.js";
 
 const execFile = promisify(execFileCallback);
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_WORKSPACE_PREPARATION_TEST_DATABASE_URL");
@@ -1865,6 +1865,48 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     if (driver === "sandbox" || driver === "ssh" || driver === "plugin") await expect(readFile(marker, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     else expect(await readFile(marker, "utf8")).toBe("host");
     expect(input.config.mergedConfig).toEqual(originalConfig);
+  });
+
+  async function fallbackWorkspaceFixture() {
+    const f = await fixture();
+    const fallback = resolveDefaultAgentWorkspaceDir(f.input.agent.id);
+    await mkdir(fallback, { recursive: true });
+    vi.spyOn(f.input.services, "resolveWorkspaceForRun").mockResolvedValue({
+      cwd: fallback, source: "agent_home", projectId: f.issue.projectId, workspaceId: null,
+      repoUrl: null, repoRef: null, additionalWorkspaces: [], workspaceHints: [], warnings: [],
+      baseCwdFallback: true, materializationFailures: [], referencedProjectFailures: [],
+    });
+    return { ...f, fallback };
+  }
+
+  it("prepares a plugin task workspace even when its project base fell back to agent home", async () => {
+    const { input, issue, envOrchestrator, fallback } = await fallbackWorkspaceFixture();
+    input.agent.adapterType = "paperclip_runner";
+    input.environment.selectedEnvironmentForConfig = { ...input.environment.localEnvironment, driver: "plugin" };
+    vi.spyOn(envOrchestrator, "realizeForRun").mockImplementation(async args => ({
+      lease: args.lease, workspaceRealization: {}, remoteExecution: null, executionTarget: null,
+      persistedExecutionWorkspace: args.persistedExecutionWorkspace,
+    }));
+    const result = await prepareHeartbeatWorkspace(db, input);
+    expect(result.executionWorkspace).toMatchObject({ cwd: fallback, strategy: "project_primary" });
+    expect(result.persistedExecutionWorkspace).toMatchObject({
+      providerType: "adapter_managed", sourceIssueId: issue.id,
+      metadata: expect.objectContaining({ runnerTaskWorkspaceOwner: expect.objectContaining({ agentId: input.agent.id }) }),
+    });
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(result.persistedExecutionWorkspace!.id);
+  });
+
+  it("refuses an ordinary project_primary task before minting a workspace from agent-home fallback", async () => {
+    const { input, issue, fallback } = await fallbackWorkspaceFixture();
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toMatchObject({
+      code: "workspace_validation_failed",
+      resultJson: { workspaceValidation: expect.objectContaining({
+        reason: "project_primary_base_agent_home", issueId: issue.id, resolvedWorkspaceCwd: fallback,
+      }) },
+    });
+    expect(await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, issue.id))).toEqual([]);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBeNull();
+    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, input.run.id))).toEqual([]);
   });
 
   it("keeps a plugin workspace ledger across runs without preparing Core repositories", async () => {
