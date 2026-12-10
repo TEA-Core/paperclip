@@ -79,6 +79,7 @@ import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
 import { captureException } from "../../sentry.js";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   and,
   asc,
@@ -1229,7 +1230,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const nonRetryablePreflightFailure = isNonRetryablePreflightFailedRun(run);
     let siblingIssueIds: string[] | undefined;
 
-    const promotionResult = await db.transaction(async (tx) => {
+    const releaseTransaction = () => db.transaction(async (tx) => {
       // SUP-17978: this transaction holds the issue rows FOR UPDATE. Every read
       // below must go through it; a pool read needs a second connection and,
       // once the pool is full of lock holders and their waiters, never gets one.
@@ -3142,6 +3143,21 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         run: queuedRun,
       };
     });
+    // A deadlock victim rolls back whole, so a promotion-only visit can run again.
+    // Without this the sibling recursion below only logs the error and the
+    // released card's held wake stays deferred.
+    const promotionResult = await (async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await releaseTransaction();
+        } catch (error) {
+          const value = parseObject(error);
+          const deadlock = value.code === "40P01" || parseObject(value.cause).code === "40P01";
+          if (!promotionOnly || !deadlock || attempt >= 2) throw error;
+          await delay(25 * (attempt + 1));
+        }
+      }
+    })();
     if (siblingIssueIds) {
       const siblingOptions = { suppressImmediateRecovery: true };
       for (const issueId of siblingIssueIds) {
