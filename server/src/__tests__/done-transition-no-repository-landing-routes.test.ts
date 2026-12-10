@@ -2647,7 +2647,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
           .where(eq(heartbeatRuns.id, f.actor.runId!));
         await refusedForge(f, 409, "review_entry_actor_refused");
       });
-  
+
       it("T1b refuses when the agent's run attests another workspace", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2655,7 +2655,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
           .where(eq(heartbeatRuns.id, f.actor.runId!));
         await refusedForge(f, 409, "review_entry_actor_refused");
       });
-  
+
       it("T2 refuses when the issue row changes between the forge measurement and the write", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2666,7 +2666,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         });
         await refusedForge(f, 409, "review_entry_stale");
       });
-  
+
       it("T3 refuses when another card's registered branches change between measurement and write", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2680,14 +2680,14 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         });
         await refusedForge(f, 409, "review_entry_stale");
       });
-  
+
       it("T4 refuses when the company credential disappears between the measurement and the in-transaction recheck", async () => {
         const f = await forgeFixture();
         landBranch(f);
         answerForge(async () => { mockGetByName.mockResolvedValue(null); });
         await refusedForge(f, 409, "review_entry_published_base_unavailable");
       });
-  
+
       it("T4b refuses before any forge read when no company credential exists", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2696,14 +2696,14 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         await refusedForge(f, 409, "review_entry_published_base_unavailable");
         expect(mockGhFetch).not.toHaveBeenCalled();
       });
-  
+
       it("T5 refuses a workspace that records no branch name", async () => {
         const f = await forgeFixture();
         landBranch(f);
         await db.update(executionWorkspaces).set({ branchName: null }).where(eq(executionWorkspaces.id, f.executionWorkspaceId));
         await refusedForge(f, 409, "review_entry_workspace_unverified");
       });
-  
+
       it("T6 a sibling card's registered branch that mentions this card does not block entry", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2722,7 +2722,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         const res = await patch(f);
         expect(res.status, JSON.stringify(res.body)).toBe(200);
       });
-  
+
       it("T7 the card's own branch must land even when its name does not mention the card and it is a pull-request head", async () => {
         const f = await forgeFixture();
         const ownBranch = "feature/unrelated-name";
@@ -2737,7 +2737,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
           : null);
         await refusedForge(f, 409, "review_entry_repository_work_owed");
       });
-  
+
       it("T8 the receipt records the card's branch tip as head and the moved base as base", async () => {
         const f = await forgeFixture();
         const tip = landBranch(f);
@@ -2753,7 +2753,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         expect(forge).toMatchObject({ headSha: tip, baseSha: later });
         expect(new Date(forge.capturedAt).getTime()).toBeGreaterThanOrEqual(before - 1000);
       });
-  
+
       it("T9 a stale status version is refused before any forge read", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2762,7 +2762,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         await refusedForge(f, 409, "review_entry_stale");
         expect(mockGhFetch).not.toHaveBeenCalled();
       });
-  
+
       it("T10 first entry is single-use: reopening and resubmitting is refused with already_entered", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2779,7 +2779,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         expect(res.body.code).toBe("review_entry_already_entered");
         expect((await state(f)).receipts).toBe(1);
       });
-  
+
       it("T11 concurrent forge submissions: exactly one wins, one receipt, one comment", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2788,7 +2788,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         const st = await state(f);
         expect(st).toMatchObject({ receipts: 1, accepted: 1, comments: 1, dbStatus: "in_review" });
       });
-  
+
       it.each([
         ["401", "/git/matching-refs", 401, "{}"],
         ["403", "/git/matching-refs", 403, "{}"],
@@ -2803,8 +2803,8 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         answerForge(undefined, (u) => u.includes(endpoint) ? new Response(body, { status }) : null);
         await refusedForge(f, 409, "review_entry_published_base_unavailable");
       });
-  
-  
+
+
       it("T1c a run that is no longer running cannot enter", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2813,7 +2813,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         expect(res.status).toBe(409);
         expect((await state(f)).receipts).toBe(0);
       });
-  
+
       it("T1d the assignee cannot borrow another agent's run", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2823,7 +2823,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         expect(res.status).toBe(409);
         expect((await state(f)).receipts).toBe(0);
       });
-  
+
       it("T14 a client-supplied SHA in the precondition is refused with 400", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2832,7 +2832,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         expect(res.status).toBe(400);
         expect((await state(f)).receipts).toBe(0);
       });
-  
+
       it("T15 an oversize document key is refused with 400", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2841,14 +2841,14 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         expect(res.status).toBe(400);
         expect((await state(f)).receipts).toBe(0);
       });
-  
+
       it("T16 the reviewed artifact may not be the entry ruling's own document", async () => {
         const f = await forgeFixture();
         landBranch(f);
         (f.body.reviewEntryPrecondition as Record<string, unknown>).artifact = { documentKey: "entry-ruling", revisionId: f.ruling.id };
         await refusedForge(f, 409, "review_entry_revision_refused");
       });
-  
+
       it("T17 a branch that names this card and is an open pull-request head must still have landed", async () => {
         const f = await forgeFixture();
         landBranch(f);
@@ -2863,7 +2863,7 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
           : null);
         await refusedForge(f, 409, "review_entry_repository_work_owed");
       });
-  
+
       it("T13 an unrelated agent without a grant, a foreign company and an anonymous caller cannot enter", async () => {
         const f = await forgeFixture();
         landBranch(f);
