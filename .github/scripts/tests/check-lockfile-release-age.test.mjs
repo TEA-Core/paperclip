@@ -98,9 +98,47 @@ test('the CLI rejects unpaired lockfiles before any registry lookup', () => {
 test('lists an existing version whose resolution changed', () => {
   const swapped = ['left-pad@1.3.0', '{tarball: https://example.com/left-pad-1.3.0.tgz}'];
   assert.deepEqual(addedPackageVersions(lockfile(['left-pad@1.3.0']), lockfile([swapped])), [
-    { key: 'left-pad@1.3.0', name: 'left-pad', version: '1.3.0', resolution: swapped[1] },
+    { key: 'left-pad@1.3.0', name: 'left-pad', version: '1.3.0', resolution: swapped[1], previousResolution: REGISTRY },
   ]);
 });
+
+test('holds an integrity-only change at an existing version despite its old publish date', async () => {
+  const base = lockfile(['left-pad@1.3.0']);
+  const head = lockfile([['left-pad@1.3.0', '{integrity: sha512-changed}']]);
+  const result = await checkReleaseAge(addedPackageVersions(base, head), {
+    fetchPublishTime: timesFrom({ 'left-pad@1.3.0': daysAgo(400) }), now, minAgeMs: 3 * DAY_MS,
+  });
+  assert.equal(result.eligible, false);
+  assert.deepEqual(result.held.map(({ key, reason }) => ({ key, reason })), [
+    { key: 'left-pad@1.3.0', reason: 'integrity changed at an existing version' },
+  ]);
+  assert.match(formatReport(result, 3), /left-pad@1\.3\.0.*integrity changed at an existing version/);
+  // Identical integrity is not a new package, and an actual new version may age in.
+  assert.deepEqual(addedPackageVersions(base, base), []);
+  const sameIntegrity = await checkReleaseAge(addedPackageVersions(base,
+    lockfile([['left-pad@1.3.0', '{integrity: sha512-x }']])), {
+    fetchPublishTime: timesFrom({ 'left-pad@1.3.0': daysAgo(400) }), now, minAgeMs: 3 * DAY_MS,
+  });
+  assert.equal(sameIntegrity.eligible, true);
+  const added = await checkReleaseAge(addedPackageVersions(base, lockfile(['left-pad@1.3.1'])), {
+    fetchPublishTime: timesFrom({ 'left-pad@1.3.1': daysAgo(400) }), now, minAgeMs: 3 * DAY_MS,
+  });
+  assert.equal(added.eligible, true);
+});
+
+for (const changedFirst of [true, false]) {
+  test(`holds changed integrity across locks when the changed pair is ${changedFirst ? 'first' : 'last'}`, async () => {
+    const head = lockfile([['shared@2.0.0', '{integrity: sha512-changed}']]);
+    const changed = [lockfile(['shared@2.0.0']), head];
+    const added = [lockfile([]), head];
+    const entries = addedPackageVersionsAcross(changedFirst ? [changed, added] : [added, changed]);
+    const result = await checkReleaseAge(entries, {
+      fetchPublishTime: timesFrom({ 'shared@2.0.0': daysAgo(400) }), now, minAgeMs: 3 * DAY_MS,
+    });
+    assert.equal(result.eligible, false);
+    assert.deepEqual(result.held.map(entry => entry.reason), ['integrity changed at an existing version']);
+  });
+}
 
 test('holds unquoted URL keys and registry-looking keys with non-registry resolutions', async () => {
   const entries = addedPackageVersions(lockfile([]), lockfile([

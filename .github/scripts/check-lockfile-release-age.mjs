@@ -3,8 +3,8 @@
  * check-lockfile-release-age.mjs
  * Decides whether the lockfile bot may merge refreshed pnpm lockfiles without review.
  * Every package version that the refresh adds must be published on npm for at least
- * the minimum age. A version that is too new, or that cannot be verified, holds the
- * PR for a human.
+ * the minimum age. A changed integrity at an existing version, a version that is too
+ * new, or one that cannot be verified holds the PR for a human.
  *
  * Exports: parseLockfilePackages(text), addedPackageVersions(baseText, headText),
  *          addedPackageVersionsAcross(pairs),
@@ -26,7 +26,7 @@ const PACKAGE_KEY = /^ {2}(\S.*):\s*$/;
 const RESOLUTION = /^ {4}resolution: (.+?)\s*$/;
 // A registry tarball is locked by integrity alone. A tarball URL, git repo or
 // directory resolution names its own source and needs a human.
-const REGISTRY_RESOLUTION = /^\{integrity: [^,{}]+\}$/;
+const REGISTRY_RESOLUTION = /^\{integrity: ([^,{}]+)\}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Maps each key of the lockfile's top-level `packages:` section to its resolution. */
@@ -65,14 +65,17 @@ export function addedPackageVersions(baseText, headText) {
   return [...parseLockfilePackages(headText)]
     .filter(([key, resolution]) => base.get(key) !== resolution)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, resolution]) => ({ key, ...splitPackageKey(key), resolution }));
+    .map(([key, resolution]) => ({ key, ...splitPackageKey(key), resolution,
+      ...(base.has(key) ? { previousResolution: base.get(key) } : {}) }));
 }
 
-/** Added versions across several base/head lockfile pairs, each listed once. */
+/** Changed entries across lockfile pairs, once per before/after resolution. */
 export function addedPackageVersionsAcross(pairs) {
   const entries = new Map();
   for (const [baseText, headText] of pairs) {
-    for (const entry of addedPackageVersions(baseText, headText)) entries.set(`${entry.key}\0${entry.resolution}`, entry);
+    for (const entry of addedPackageVersions(baseText, headText)) {
+      entries.set(`${entry.key}\0${entry.resolution}\0${entry.previousResolution === undefined ? 'new' : `old:${entry.previousResolution}`}`, entry);
+    }
   }
   return [...entries.values()].sort((a, b) => a.key.localeCompare(b.key));
 }
@@ -90,7 +93,7 @@ export async function fetchNpmPublishTime(name, version, fetchImpl = fetch) {
 
 /**
  * Checks each added version. Fails closed: a lookup error, a missing publish time or a
- * non-registry version holds the merge.
+ * non-registry version or changed integrity at an existing version holds the merge.
  */
 export async function checkReleaseAge(entries, {
   fetchPublishTime = fetchNpmPublishTime,
@@ -111,9 +114,13 @@ export async function checkReleaseAge(entries, {
   return { eligible: held.length === 0, checked: entries.length, held };
 }
 
-async function holdReason({ name, version, resolution }, fetchPublishTime, now, minAgeMs) {
+async function holdReason({ name, version, resolution, previousResolution }, fetchPublishTime, now, minAgeMs) {
   if (!SEMVER.test(version)) return 'not a registry version';
-  if (!REGISTRY_RESOLUTION.test(resolution ?? '')) return `not a registry resolution: ${resolution || 'missing'}`;
+  const integrity = REGISTRY_RESOLUTION.exec(resolution ?? '')?.[1].trim();
+  if (!integrity) return `not a registry resolution: ${resolution || 'missing'}`;
+  if (previousResolution !== undefined && REGISTRY_RESOLUTION.exec(previousResolution)?.[1].trim() !== integrity) {
+    return 'integrity changed at an existing version';
+  }
   let published;
   try {
     published = await fetchPublishTime(name, version);
