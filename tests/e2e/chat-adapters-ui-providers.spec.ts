@@ -419,12 +419,18 @@ test.describe.serial("native chat adapter UI", () => {
     const slack = PROVIDERS.find(provider => provider.provider === "slack")!;
     const mock = await installChatControlPlaneMock(page, slack, seed, { enableChatConnectors: true, automaticSlack: true });
     mock.setSlackUncertain();
+    // The first-session announcement floats over this wizard's mobile action
+    // after its settle delay. Keep this case about Slack recovery controls.
+    await page.route("**/api/announcements/current", route =>
+      route.fulfill({ status: 200, contentType: "application/json", body: "null" }));
     await page.goto(`/${seed.prefix}/apps/chat/connect?provider=slack&purpose=chat&resume=endpoint-slack`);
     await expect(page.getByRole("alert")).toContainText("Slack may have created the app");
     await page.getByRole("button", { name: "Open sidebar" }).click();
     await page.getByRole("navigation", { name: "Connection setup progress" }).getByRole("button", { name: /Choose agent/ }).click();
     await page.locator("summary:visible").filter({ hasText: "Advanced" }).click();
     await expect(page.getByLabel("Slack app name", { exact: true })).toHaveAttribute("readonly", "");
+    await page.waitForTimeout(3_250);
+    await expect(page.getByRole("complementary", { name: "Paperclip announcements" })).toHaveCount(0);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await page.locator("summary:visible").filter({ hasText: "Advanced" }).click();
     await expect(page.getByLabel("App configuration access token", { exact: true })).toHaveCount(0);

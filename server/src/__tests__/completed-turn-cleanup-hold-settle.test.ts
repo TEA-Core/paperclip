@@ -56,6 +56,7 @@ suite("completed-turn cleanup holds on the shared ownership path", () => {
   let db!: ReturnType<typeof createDb>;
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let companyId = "", agentId = "";
+  let dispatchHeartbeat: ReturnType<typeof heartbeatService> | null = null;
 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-completed-turn-cleanup-");
@@ -71,6 +72,10 @@ suite("completed-turn cleanup holds on the shared ownership path", () => {
   }, 30_000);
 
   afterEach(async () => {
+    // A wake starts execution in the background. Let its database writes settle
+    // before TRUNCATE takes table locks for the next case.
+    await dispatchHeartbeat?.drainActiveRunExecutions();
+    dispatchHeartbeat = null;
     await db.delete(activityLog);
     await db.delete(issueRecoveryActions);
     await db.delete(workspaceOperations);
@@ -222,9 +227,9 @@ suite("completed-turn cleanup holds on the shared ownership path", () => {
     expect((await db.select().from(heartbeatRuns)).map(run => run.id)).toEqual([f.runId]);
     expect(await pass()).toMatchObject({ inProgress: 0 });
     // Normal admission accepts the continuation exactly once, as a fresh session.
-    const heartbeat = heartbeatService(db);
-    await deliverReconciledExecutions(db, heartbeat.wakeup);
-    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    dispatchHeartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, dispatchHeartbeat.wakeup);
+    await deliverReconciledExecutions(db, dispatchHeartbeat.wakeup);
     const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
     expect(successors).toHaveLength(1);
     expect(await db.select().from(agentWakeupRequests)).toHaveLength(1);
@@ -232,6 +237,11 @@ suite("completed-turn cleanup holds on the shared ownership path", () => {
       wakeReason: "issue_recovery_action_restored" });
     expect((await hold(f.quarantineHoldId)).evidence).toMatchObject({ continuationDelivery: "delivered",
       continuationRunId: successors[0]!.id });
+    // The retry may still write wakes and run events after wakeup returns.
+    // Finish it before teardown locks the same tables.
+    await dispatchHeartbeat.drainActiveRunExecutions();
+    const [settledSuccessor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, successors[0]!.id));
+    expect(settledSuccessor!.finishedAt).not.toBeNull();
   }, 60_000);
 
   it("lets saved user input own the continuation instead of recording a second one", async () => {
