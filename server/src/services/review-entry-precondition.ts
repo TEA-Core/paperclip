@@ -16,6 +16,10 @@ import { readNoRepositoryReviewEntryRecord, unpaidLandingDebt, type NoRepository
 import { resolveGitHubToken } from "./github-credential.js";
 import { ghFetch, gitHubApiBase } from "./github-fetch.js";
 import {
+  decideZeroDeltaFromForge, githubForgeReader, recheckZeroDeltaForgeAtWrite,
+  ZERO_DELTA_MEASUREMENT_BUDGET, ZERO_DELTA_WRITE_BUDGET, type ForgeRepo,
+} from "./zero-delta-forge-rule.js";
+import {
   captureReviewEntryWorktree, recheckReviewEntryWorktree, type NoRepositoryWorktreeProbeInput, type ReviewEntryWorktreeSnapshot,
 } from "./hardened-git-probe.js";
 import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
@@ -37,6 +41,19 @@ export interface PreparedReviewEntry {
   snapshot: Extract<ReviewEntryWorktreeSnapshot, { ok: true }>;
   baseSha: string;
   defaultBranch: string;
+  capturedAt: Date;
+}
+
+export interface PreparedForgeReviewEntry {
+  binding: { workspace: typeof executionWorkspaces.$inferSelect; project: typeof projectWorkspaces.$inferSelect };
+  issueBinding: Record<string, unknown>;
+  record: NoRepositoryLandingRecord;
+  repo: ForgeRepo;
+  baseBranch: string;
+  branch: string;
+  baseSha: string;
+  headSha: string;
+  snapshotDigest: string;
   capturedAt: Date;
 }
 
@@ -205,6 +222,39 @@ export async function prepareReviewEntry(
     fail("git_refused", "The Git admin-directory pathname or device/inode differs from provisioning. Reprovision this card in a fresh isolated worktree.");
   }
   return { binding, record, snapshot, baseSha, defaultBranch, capturedAt: new Date(), issueBinding: issueProofBinding(issue) };
+}
+
+export async function prepareForgeReviewEntry(
+  db: Db, issue: Subject, expected: ReviewEntryPrecondition, actor: ReviewEntryActor,
+): Promise<PreparedForgeReviewEntry> {
+  assertSubject(issue, expected, actor);
+  const binding = await readBinding(db, issue);
+  const branch = binding.workspace.branchName;
+  if (!branch) {
+    fail("workspace_unverified", "The isolated workspace records no branch name; the forge proof needs the card's own branch.");
+  }
+  const record = await readRecord(db, issue, actor);
+  const credential = await resolveGitHubToken(db, issue.companyId, AbortSignal.timeout(15_000)).catch(() =>
+    fail("published_base_unavailable", "The company GitHub credential could not be resolved within the provider deadline."));
+  if (!credential.token) fail("published_base_unavailable", "A company-authorized GitHub credential is required for the forge proof.");
+  const verdict = await decideZeroDeltaFromForge({
+    repo: record.repositoryLocation,
+    baseBranch: record.baseBranch,
+    declaredHead: null,
+    cardBranch: branch,
+    cardIdentifier: record.identifier,
+    otherCardBranches: new Set(record.attributedBranches),
+  }, githubForgeReader(credential.token), ZERO_DELTA_MEASUREMENT_BUDGET);
+  if (!verdict.ok) {
+    if (verdict.failure === "unavailable") fail("published_base_unavailable", `The trusted forge could not verify this card's landing: ${verdict.reason}`);
+    fail("repository_work_owed", `${verdict.reason}. First entry requires this card's branch work to be on the default branch ${record.baseBranch}.`);
+  }
+  return {
+    binding, issueBinding: issueProofBinding(issue), record,
+    repo: record.repositoryLocation, baseBranch: record.baseBranch, branch,
+    baseSha: verdict.proof.baseSha, headSha: verdict.proof.headSha,
+    snapshotDigest: verdict.proof.snapshotDigest, capturedAt: new Date(),
+  };
 }
 
 
@@ -376,19 +426,22 @@ async function assertExclusive(
   for await (const blocker of reviewEntryBlockers(db, issue, workspace, own, actor.agentId ? actor.runId : null)) {
     throw conflict(blocker.reason, { code: blocker.code });
   }
-  if (actor.agentId) {
-    const [run] = await db.select({
-      companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
-      nativeIssueId: heartbeatRuns.nativeIssueId, contextSnapshot: heartbeatRuns.contextSnapshot,
-    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, actor.runId!)).for("share");
-    if (!run || run.status !== "running") fail("actor_refused", "The owning execution run is no longer running.");
-    const runContext = run.contextSnapshot ?? {};
-    if (run.companyId !== issue.companyId || run.agentId !== actor.agentId ||
-        (run.nativeIssueId ?? runContext.issueId ?? runContext.taskId) !== issue.id || runContext.executionWorkspaceId !== workspace.id) {
-      fail("actor_refused", "The owning run does not attest this issue and isolated execution workspace.");
-    }
-  }
+  await assertOwningRun(db, issue, actor, workspace.id);
   return own;
+}
+
+async function assertOwningRun(db: Db, issue: Subject, actor: ReviewEntryActor, workspaceId: string) {
+  if (!actor.agentId) return;
+  const [run] = await db.select({
+    companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+    nativeIssueId: heartbeatRuns.nativeIssueId, contextSnapshot: heartbeatRuns.contextSnapshot,
+  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, actor.runId!)).for("share");
+  if (!run || run.status !== "running") fail("actor_refused", "The owning execution run is no longer running.");
+  const runContext = run.contextSnapshot ?? {};
+  if (run.companyId !== issue.companyId || run.agentId !== actor.agentId ||
+      (run.nativeIssueId ?? runContext.issueId ?? runContext.taskId) !== issue.id || runContext.executionWorkspaceId !== workspaceId) {
+    fail("actor_refused", "The owning run does not attest this issue and isolated execution workspace.");
+  }
 }
 
 async function pinnedRevision(db: Db, issue: Subject, key: string, revisionId: string) {
@@ -427,6 +480,32 @@ export async function verifyReviewEntryAtTransition(
     fail("stale", "Workspace, repository configuration or entry ruling changed after the published-base proof.");
   }
   const exclusive = await assertExclusive(tx, issue, actor, prepared, binding.workspace);
+  const admission = await verifyEntryAdmission(tx, issue, expected, actor, comment, policy);
+  const recheck = await recheckReviewEntryWorktree(prepared.snapshot);
+  if (!recheck.ok) fail("git_changed", recheck.reason);
+  const finalPhysical = await physicalPath(binding.workspace.providerRef!).catch(() =>
+    fail("workspace_unverified", "The isolated worktree path disappeared during proof."));
+  if (!isDeepStrictEqual(finalPhysical, exclusive)) fail("git_changed", "The physical worktree identity changed during proof.");
+  return { transition: admission.transition, evidence: {
+    kind: expected.kind, actor, stageId: admission.stageId, participant: admission.participant,
+    policy: issue.executionPolicy, beforeState: issue.executionState, deliveryRequirement: "record_only",
+    classificationProvenance: admission.classification ?? {
+      source: "issue_creation", createdByAgentId: issue.createdByAgentId, createdByUserId: issue.createdByUserId, recordedAt: issue.createdAt,
+    },
+    ruling: admission.ruling,
+    artifact: { documentKey: expected.artifact.documentKey, ...admission.artifact }, noLandingDebt: true, noRepositoryDelivery: true,
+    executionWorkspaceId: binding.workspace.id, projectWorkspaceId: binding.project.id, projectId: issue.projectId,
+    repository: record.repository, baseBranch: record.baseBranch, baseSha: prepared.baseSha, remoteDefaultBranch: prepared.defaultBranch,
+    headSha: prepared.snapshot.headSha,
+    workspaceOwnership: { kind: "isolated_card_run", sourceIssueId: issue.id, runId: actor.runId, ...exclusive },
+    snapshot: prepared.snapshot,
+  } };
+}
+
+async function verifyEntryAdmission(
+  tx: Db, issue: Subject, expected: ReviewEntryPrecondition, actor: ReviewEntryActor,
+  comment: string, policy: ReturnType<typeof assertSubject>,
+) {
   const [previousEntry] = await tx.select({ id: issueReviewEntryReceipts.id }).from(issueReviewEntryReceipts)
     .where(and(eq(issueReviewEntryReceipts.companyId, issue.companyId), eq(issueReviewEntryReceipts.issueId, issue.id)));
   const [decision] = await tx.select({ id: issueExecutionDecisions.id }).from(issueExecutionDecisions)
@@ -482,29 +561,55 @@ export async function verifyReviewEntryAtTransition(
     )).for("share");
     if (!reviewer) fail("reviewer_refused", "The independent human reviewer is not eligible to take work.");
   } else fail("reviewer_refused", "The first review has no eligible participant.");
-  const recheck = await recheckReviewEntryWorktree(prepared.snapshot);
-  if (!recheck.ok) fail("git_changed", recheck.reason);
-  const finalPhysical = await physicalPath(binding.workspace.providerRef!).catch(() =>
-    fail("workspace_unverified", "The isolated worktree path disappeared during proof."));
-  if (!isDeepStrictEqual(finalPhysical, exclusive)) fail("git_changed", "The physical worktree identity changed during proof.");
   const [classification] = await tx.select({
     activityId: activityLog.id, actorType: activityLog.actorType, actorId: activityLog.actorId, recordedAt: activityLog.createdAt,
   }).from(activityLog).where(and(eq(activityLog.companyId, issue.companyId), eq(activityLog.entityId, issue.id),
     eq(activityLog.entityType, "issue"), eq(activityLog.action, "issue.delivery_requirement_reclassified"),
     sql`${activityLog.details}->>'requestedDeliveryRequirement' = 'record_only'`,
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-  return { transition, evidence: {
-    kind: expected.kind, actor, stageId: state.currentStageId, participant: state.currentParticipant,
+  return {
+    transition,
+    stageId: state.currentStageId, participant: state.currentParticipant,
+    ruling, artifact, classification,
+  };
+}
+
+export async function verifyForgeReviewEntryAtTransition(
+  tx: Db, issue: Subject, expected: ReviewEntryPrecondition, actor: ReviewEntryActor,
+  prepared: PreparedForgeReviewEntry, comment: string,
+) {
+  const policy = assertSubject(issue, expected, actor);
+  if (!isDeepStrictEqual(issueProofBinding(issue), prepared.issueBinding)) {
+    fail("stale", "The issue's classification, ownership or review authority changed after capture.");
+  }
+  const binding = await readBinding(tx, issue, true);
+  const record = await readRecord(tx, issue, actor);
+  if (!isDeepStrictEqual(binding, prepared.binding) || !isDeepStrictEqual(record, prepared.record)) {
+    fail("stale", "Workspace, repository configuration or entry ruling changed after the forge proof.");
+  }
+  await assertOwningRun(tx, issue, actor, binding.workspace.id);
+  const admission = await verifyEntryAdmission(tx, issue, expected, actor, comment, policy);
+  const credential = await resolveGitHubToken(tx, issue.companyId, AbortSignal.timeout(15_000)).catch(() =>
+    fail("published_base_unavailable", "The company GitHub credential could not be resolved within the provider deadline."));
+  if (!credential.token) fail("published_base_unavailable", "A company-authorized GitHub credential is required to recheck the forge proof.");
+  const recheck = await recheckZeroDeltaForgeAtWrite(
+    { repo: prepared.repo, baseBranch: prepared.baseBranch },
+    { snapshotDigest: prepared.snapshotDigest, baseSha: prepared.baseSha },
+    githubForgeReader(credential.token),
+    ZERO_DELTA_WRITE_BUDGET,
+  );
+  if (!recheck.ok) fail("forge_changed", recheck.reason);
+  return { transition: admission.transition, evidence: {
+    kind: expected.kind, actor, stageId: admission.stageId, participant: admission.participant,
     policy: issue.executionPolicy, beforeState: issue.executionState, deliveryRequirement: "record_only",
-    classificationProvenance: classification ?? {
+    classificationProvenance: admission.classification ?? {
       source: "issue_creation", createdByAgentId: issue.createdByAgentId, createdByUserId: issue.createdByUserId, recordedAt: issue.createdAt,
     },
-    ruling,
-    artifact: { documentKey: expected.artifact.documentKey, ...artifact }, noLandingDebt: true, noRepositoryDelivery: true,
+    ruling: admission.ruling,
+    artifact: { documentKey: expected.artifact.documentKey, ...admission.artifact }, noLandingDebt: true, noRepositoryDelivery: true,
     executionWorkspaceId: binding.workspace.id, projectWorkspaceId: binding.project.id, projectId: issue.projectId,
-    repository: record.repository, baseBranch: record.baseBranch, baseSha: prepared.baseSha, remoteDefaultBranch: prepared.defaultBranch,
-    headSha: prepared.snapshot.headSha,
-    workspaceOwnership: { kind: "isolated_card_run", sourceIssueId: issue.id, runId: actor.runId, ...exclusive },
-    snapshot: prepared.snapshot,
+    repository: record.repository, baseBranch: prepared.baseBranch, baseSha: prepared.baseSha,
+    branch: prepared.branch, headSha: prepared.headSha, snapshotDigest: prepared.snapshotDigest,
+    forge: { baseSha: prepared.baseSha, snapshotDigest: prepared.snapshotDigest, headSha: prepared.headSha, capturedAt: prepared.capturedAt },
   } };
 }

@@ -705,9 +705,25 @@ any revision by the submitting actor refuses with
 clean. Its other writers take no lock, so a write after the final check and
 before the status commit would leave a stale clean proof. The server measures
 the base and head SHAs itself. The request schema is strict, so a client SHA or
-cleanliness claim is refused with 400. The receipt evidence carries `kind`,
-`baseSha`, `headSha`, the artifact `documentKey` and the worktree snapshot. The
-`issue.review_entry_accepted` activity records `kind`, `baseSha` and `headSha`.
+cleanliness claim is refused with 400. Both proof kinds record `kind`, `baseSha`,
+`headSha` and the artifact `documentKey`. The `noRepositoryDelivery` kind also
+records the local worktree snapshot; `defaultBranchLanding` records the forge
+refs digest and capture time instead. The `issue.review_entry_accepted` activity
+records `kind`, `baseSha` and `headSha`.
+
+Use `kind: defaultBranchLanding` for a forge-only proof that the recorded
+workspace branch and card-named refs have landed on the project default branch.
+The server measures before locking the issue, then re-reads the issue, workspace,
+ruling and branch-attribution records, attests the owning run and rechecks the
+forge digest and base SHA inside the status-write transaction. Provider failures,
+including credential refusals and malformed replies, return
+`review_entry_published_base_unavailable`, not `review_entry_repository_work_owed`.
+The latter means the forge positively identified unlanded work.
+
+**Limit:** this kind never reads the local clone or scans local writers. It
+cannot detect local-only unpushed work; dirty, missing or divergent local clones
+do not refuse entry. It does not replace the repository checks at terminal close.
+The following local-tree and writer checks apply only to `noRepositoryDelivery`.
 
 Only the card's own active, managed isolated Git worktree is supported.
 Entry is checked, optimistic admission: the server observes the tree and its

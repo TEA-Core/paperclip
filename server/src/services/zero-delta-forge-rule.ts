@@ -39,7 +39,7 @@ export interface ForgeReader {
 
 export type ForgeVerdict =
   | { ok: true; proof: { snapshotDigest: string; baseSha: string; headSha: string; classified: number } }
-  | { ok: false; reason: string; retriable: boolean };
+  | { ok: false; reason: string; retriable: boolean; failure: "unavailable" | "work_owed" | "changed" };
 
 export const ZERO_DELTA_MEASUREMENT_BUDGET: ForgeBudget = { perCallMs: 10_000, totalMs: 90_000, concurrency: 8 };
 export const ZERO_DELTA_WRITE_BUDGET: ForgeBudget = { perCallMs: 10_000, totalMs: 20_000, concurrency: 1 };
@@ -311,7 +311,7 @@ export async function decideZeroDeltaFromForge(
   card: {
     repo: ForgeRepo;
     baseBranch: string;
-    declaredHead: string;
+    declaredHead: string | null;
     cardBranch: string;
     cardIdentifier: string;
     /**
@@ -358,28 +358,34 @@ export async function decideZeroDeltaFromForge(
         refused = `${name ? `${name.kind} ${name.name}` : tip} is not on the base line and is not a pull-request head`;
       }
     });
-    if (refused) return { ok: false, reason: refused, retriable: false };
+    if (refused) return { ok: false, reason: refused, retriable: false, failure: "work_owed" };
     for (const ref of namedRefs) {
       if (!delivered.has(ref.sha)) {
-        return { ok: false, reason: `${ref.kind} ${ref.name} names this card and is not on the base line`, retriable: false };
+        return { ok: false, reason: `${ref.kind} ${ref.name} names this card and is not on the base line`, retriable: false, failure: "work_owed" };
       }
     }
     if (cardBranch && !delivered.has(cardBranch.sha)) {
-      return { ok: false, reason: `the card's branch ${card.cardBranch} on the remote is not on the base line`, retriable: false };
+      return { ok: false, reason: `the card's branch ${card.cardBranch} on the remote is not on the base line`, retriable: false, failure: "work_owed" };
     }
-    const headSha = await forge.resolveCommit(card.repo, card.declaredHead, budget);
-    if (!headSha) return { ok: false, reason: `HEAD ${card.declaredHead} could not be resolved on the remote`, retriable: false };
-    if (!delivered.has(headSha)) {
-      const ahead = await forge.aheadBy(card.repo, snapshot.baseSha, headSha, budget);
-      if (ahead !== 0) return { ok: false, reason: `HEAD ${headSha} carries ${ahead} commit(s) that the remote base lacks`, retriable: false };
+    let headSha: string | null = null;
+    if (card.declaredHead !== null) {
+      headSha = await forge.resolveCommit(card.repo, card.declaredHead, budget);
+      if (!headSha) return { ok: false, reason: `HEAD ${card.declaredHead} could not be resolved on the remote`, retriable: false, failure: "work_owed" };
+      if (!delivered.has(headSha)) {
+        const ahead = await forge.aheadBy(card.repo, snapshot.baseSha, headSha, budget);
+        if (ahead !== 0) return { ok: false, reason: `HEAD ${headSha} carries ${ahead} commit(s) that the remote base lacks`, retriable: false, failure: "work_owed" };
+      }
     }
     return {
       ok: true,
-      proof: { snapshotDigest: snapshot.digest, baseSha: snapshot.baseSha, headSha, classified: snapshot.refs.length },
+      proof: {
+        snapshotDigest: snapshot.digest, baseSha: snapshot.baseSha,
+        headSha: headSha ?? cardBranch?.sha ?? snapshot.baseSha, classified: snapshot.refs.length,
+      },
     };
   } catch (err) {
     const retriable = err instanceof ForgeReadError ? err.retriable : true;
-    return { ok: false, reason: err instanceof Error ? err.message : "the forge read failed", retriable };
+    return { ok: false, reason: err instanceof Error ? err.message : "the forge read failed", retriable, failure: "unavailable" };
   }
 }
 
@@ -392,16 +398,16 @@ export async function recheckZeroDeltaForgeAtWrite(
   try {
     const snapshot = await forge.snapshot(card.repo, card.baseBranch, budget);
     if (snapshot.baseSha !== proof.baseSha) {
-      return { ok: false, reason: "the remote base commit changed after the close was measured", retriable: true };
+      return { ok: false, reason: "the remote base commit changed after the close was measured", retriable: true, failure: "changed" };
     }
     if (snapshot.digest !== proof.snapshotDigest) {
-      return { ok: false, reason: "the remote refs changed after the close was measured", retriable: true };
+      return { ok: false, reason: "the remote refs changed after the close was measured", retriable: true, failure: "changed" };
     }
     return {
       ok: true,
       proof: { snapshotDigest: snapshot.digest, baseSha: snapshot.baseSha, headSha: proof.baseSha, classified: snapshot.refs.length },
     };
   } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : "the forge read failed", retriable: true };
+    return { ok: false, reason: err instanceof Error ? err.message : "the forge read failed", retriable: true, failure: "unavailable" };
   }
 }

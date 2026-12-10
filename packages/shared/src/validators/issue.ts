@@ -1350,7 +1350,7 @@ export type RecordOnlyDisposition = z.infer<typeof recordOnlyDispositionSchema>;
 
 // This is a request to prove first-review admission, never a close declaration.
 const reviewEntryPreconditionSchema = z.object({
-  kind: z.literal("noRepositoryDelivery"),
+  kind: z.enum(["noRepositoryDelivery", "defaultBranchLanding"]),
   expectedStatusVersion: z.number().int().nonnegative(),
   expectedExecutionWorkspaceId: z.string().uuid(),
   expectedExecutionPolicy: z.record(z.string(), z.unknown()).nullable(),
