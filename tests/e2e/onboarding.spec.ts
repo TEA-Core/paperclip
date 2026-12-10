@@ -1,4 +1,5 @@
-import { test, expect } from "@playwright/test";
+import { expect } from "@playwright/test";
+import { test } from "./helpers/routed-test";
 import { mockOnboardingLocalAiConnection } from "./helpers/onboarding-ai-connection";
 
 /**
