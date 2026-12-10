@@ -92,8 +92,8 @@ export async function fetchNpmPublishTime(name, version, fetchImpl = fetch) {
 }
 
 /**
- * Checks each added version. Fails closed: a lookup error, a missing publish time or a
- * non-registry version or changed integrity at an existing version holds the merge.
+ * Checks each changed entry. Fails closed: a lookup error, a missing publish time, a
+ * non-registry version, or changed integrity at an existing version holds the merge.
  */
 export async function checkReleaseAge(entries, {
   fetchPublishTime = fetchNpmPublishTime,

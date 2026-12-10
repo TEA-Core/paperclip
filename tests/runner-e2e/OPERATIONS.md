@@ -980,8 +980,8 @@ review the correction with dependency changes. The existing lockfile-refresh bot
 `prepare-report-lock.mjs --refresh` and includes the correction and hashes in its
 lockfile PR. The same commit resyncs `source-sdk-public-inputs.json`, whose
 `lockSha256` is copied from the committed `report-lock.json` output hash. The lockfile bot merges that PR without checks or code-owner review
-when every added package version is at least 3 days old on npm; otherwise the PR
-waits for a maintainer (see `doc/RELEASE-AUTOMATION-SETUP.md` §8.1). The bot
+only when the release-age and integrity policy allows it; otherwise the PR waits
+for a maintainer (see `doc/RELEASE-AUTOMATION-SETUP.md` §8.1). The bot
 merges only the commit the workflow generated. It refuses to bless an
 unrecognized committed lock. Paid authorization
 and report jobs still apply only the reviewed offline correction. The original
