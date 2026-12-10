@@ -106,6 +106,24 @@ describe("LiveUpdatesProvider connection recovery", () => {
     }
   }
 
+  it("refreshes active reads while the live socket is still connecting", async () => {
+    vi.stubGlobal("WebSocket", Socket);
+    await render();
+    expect(Socket.instances).toHaveLength(1);
+    read.mockClear();
+
+    // A slow upgrade can outlast an entire agent turn. Events are not replayed
+    // until the socket opens, so the visible task must keep refreshing meanwhile.
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    expect(read).toHaveBeenCalledOnce();
+
+    await act(async () => Socket.instances[0].onopen?.());
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    read.mockClear();
+    await act(async () => vi.advanceTimersByTimeAsync(4_000));
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("discovers a run started in the resync gap after acknowledgement (older read pending=%s)", async pending => {
     vi.stubGlobal("WebSocket", Socket);
     await renderPolling();

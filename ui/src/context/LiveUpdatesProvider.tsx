@@ -71,6 +71,7 @@ const RECONNECT_SUPPRESS_MS = 2000;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
+const CONNECTING_POLL_INTERVAL_MS = 2_000;
 const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
 const TERMINAL_RUN_STATUSES = new Set([
@@ -2551,6 +2552,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     let reconnectAttempt = 0;
     let reconnectTimer: number | null = null;
     let pollTimer: number | null = null;
+    let pollIntervalMs: number | null = null;
     let socket: WebSocket | null = null;
 
     const clearReconnect = () => {
@@ -2565,14 +2567,17 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         window.clearInterval(pollTimer);
         pollTimer = null;
       }
+      pollIntervalMs = null;
     };
 
-    const startPolling = () => {
-      if (closed || pollTimer !== null) return;
+    const startPolling = (intervalMs = DISCONNECTED_POLL_INTERVAL_MS) => {
+      if (closed || pollIntervalMs === intervalMs) return;
+      stopPolling();
       // Visible queries still need fresh state when realtime is unavailable.
       pollTimer = window.setInterval(() => {
         void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
-      }, DISCONNECTED_POLL_INTERVAL_MS);
+      }, intervalMs);
+      pollIntervalMs = intervalMs;
     };
 
     const scheduleReconnect = () => {
@@ -2601,6 +2606,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         return;
       }
       socket = nextSocket;
+      // A local process ownership check can delay the WebSocket upgrade past
+      // an entire chat turn. Refresh visible reads until onopen reconciles the
+      // gap; the healthy fast path stops this timer before its first tick.
+      startPolling(CONNECTING_POLL_INTERVAL_MS);
       let recoveryActive = true;
       const recoverQueries = createLiveQueryRecovery(queryClient,
         () => !closed && recoveryActive && socket === nextSocket && getPageVisibility().visible,

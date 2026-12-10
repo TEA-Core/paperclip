@@ -481,7 +481,6 @@ test("plan approval hands the preserved revision to an assigned project task", a
       .toBe(1);
     // Task completion is delivered back to the chat as another real turn.
     await idle(request, f.chatPath, 3);
-    await page.reload();
     const task = (
       await json(await request.get(`/api/companies/${f.company.id}/issues`))
     )[0];
@@ -530,7 +529,6 @@ test("shared questions resume and existing project reuse creates no project card
     await page.goto(f.route);
     await send(page, { action: "question" });
     await idle(request, f.chatPath);
-    await page.reload();
     await expect(
       page.getByRole("radio", { name: "Garden club", exact: true }).last(),
     ).toBeVisible();
