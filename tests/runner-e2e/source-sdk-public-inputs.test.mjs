@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -127,4 +127,31 @@ test("the drift guard names changed, unpinned and removed inputs and clears afte
   await put(root, "packages/shared/src/added.ts", "synthetic added source\n"); await rm(path.join(root, "packages/plugins/sdk/src/types.ts"));
   git(root, "add", "-A"); git(root, "-c", "user.name=Synthetic unit", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "drift");
   assert.deepEqual(await staleSdkPublicInputs(root), [{ file: "packages/plugins/sdk/src/types.ts", change: "removed" }, { file: "packages/shared/src/added.ts", change: "unpinned" }]);
+});
+
+test("RA1 CLI: --check fails on stale pins, passes after --write, and rejects unknown modes", async () => {
+  const { root } = await fixture();
+  const cli = "tests/runner-e2e/source-sdk-public-inputs.mjs";
+  await put(root, cli, await readFile(path.join(import.meta.dirname, "source-sdk-public-inputs.mjs")));
+  const revision = commit(root, "add cli");
+  const run = (revision, mode) => spawnSync(process.execPath, [path.join(root, cli), revision, mode], { cwd: root, encoding: "utf8" });
+  assert.equal(run(revision, "--check").status, 1, "stale registry must fail --check");
+  assert.equal(run(revision, "--write").status, 0);
+  const synced = commit(root, "synced");
+  assert.equal(run(synced, "--check").status, 0);
+  assert.notEqual(run(synced, "--bogus").status, 0, "unknown mode must fail");
+});
+
+test("RA4 sdk: refuses a committed input larger than 8 MiB", async () => {
+  const { root } = await fixture();
+  await put(root, "packages/shared/src/big.ts", Buffer.alloc(9 * 1024 * 1024, 97));
+  const revision = commit(root, "large input");
+  await assert.rejects(synchronizeSdkPublicInputs(root, revision, { write: true }), /synchronization refused/);
+});
+
+test("RA5 sdk: refuses a malformed committed outputSha256", async () => {
+  const { root } = await fixture();
+  await put(root, reportLock, reportPolicy(digest("synthetic original pnpm-lock.yaml\n"), "not-a-sha256"));
+  const revision = commit(root, "malformed output hash");
+  await assert.rejects(synchronizeSdkPublicInputs(root, revision, { write: true }), /synchronization refused/);
 });
