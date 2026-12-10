@@ -7,8 +7,9 @@ import { expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { prepareReportLock, refreshReportLock } from './prepare-report-lock.mjs';
 
-it.each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
-  'installs only the reviewed dependency correction: %s', async variant => {
+it.each(['committed', 'empty'].flatMap(patchState =>
+  ['valid', 'unknown-lock', 'changed-patch', 'wrong-output'].map(variant => [patchState, variant])))(
+  'installs only the reviewed dependency correction with %s patch: %s', async (patchState, variant) => {
     const root = await mkdtemp(path.join(tmpdir(), 'eval-report-lock-test-'));
     const here = import.meta.dirname, relative = path.join(root, 'tests/runner-e2e');
     try {
@@ -18,6 +19,14 @@ it.each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
       const policy = JSON.parse(await readFile(path.join(relative, 'report-lock.json'), 'utf8'));
       const committedHash = createHash('sha256').update(committed).digest('hex');
       expect([policy.inputSha256, policy.outputSha256]).toContain(committedHash);
+      const patch = patchState === 'empty' ? Buffer.alloc(0) : await readFile(path.join(relative, 'report-lock.patch'));
+      if (patchState === 'empty') {
+        Object.assign(policy, { inputSha256: committedHash, outputSha256: committedHash,
+          patchSha256: createHash('sha256').update(patch).digest('hex') });
+        await writeFile(path.join(relative, 'report-lock.patch'), patch);
+        await writeFile(path.join(relative, 'report-lock.json'), JSON.stringify(policy));
+      }
+      const noCorrection = policy.inputSha256 === policy.outputSha256;
       const lock = path.join(root, 'pnpm-lock.yaml');
       await writeFile(lock, committed);
       if (variant === 'valid') {
@@ -25,7 +34,7 @@ it.each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
         expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
         await writeFile(lock, committed);
       }
-      if (committedHash === policy.outputSha256) {
+      if (committedHash === policy.outputSha256 && patch.length > 0) {
         execFileSync('git', ['apply', '--reverse', path.join(relative, 'report-lock.patch')], { cwd: root });
       }
       const input = await readFile(lock);
@@ -34,7 +43,7 @@ it.each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
       if (variant === 'changed-patch') await writeFile(path.join(relative, 'report-lock.patch'), 'changed');
       if (variant === 'wrong-output') { policy.outputSha256 = '0'.repeat(64); await writeFile(path.join(relative, 'report-lock.json'), JSON.stringify(policy)); }
       if (variant === 'valid') {
-        expect(await prepareReportLock(root)).toBe('reviewed-correction');
+        expect(await prepareReportLock(root)).toBe(noCorrection ? 'already-reviewed' : 'reviewed-correction');
         expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
         expect(await prepareReportLock(root)).toBe('already-reviewed');
         const reviewed = parse(await readFile(lock, 'utf8'));
@@ -46,6 +55,10 @@ it.each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
           expect(reviewed.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);
           expect(reviewed.snapshots, name).toHaveProperty(`${name}@${entry.version}`);
         }
+      } else if (variant === 'changed-patch' && noCorrection) {
+        // An already-reviewed lock does not need (or read) a correction patch.
+        expect(await prepareReportLock(root)).toBe('already-reviewed');
+        expect(await readFile(lock)).toEqual(input);
       } else {
         await expect(prepareReportLock(root)).rejects.toThrow();
         expect(await readFile(lock)).toEqual(variant === 'unknown-lock' ? Buffer.from('unknown\n') : input);
@@ -155,5 +168,38 @@ it('refuses a trusted hash that does not name the committed lock', async () => {
     await copyFile(path.join(import.meta.dirname, 'prepare-report-lock.mjs'), cli);
     expect(() => execFileSync(process.execPath, [cli, '--refresh', '--trusted-lock-sha256', 'not-a-hash'], { cwd: root, stdio: 'pipe' }))
       .toThrow();
+  });
+});
+
+it('RA2 refresh: excludes a changed provider lock from the reviewed root patch', async () => {
+  await trustedLockFixture('provider-lock', async (root, relative, hash, original, resolved) => {
+    const provider = path.join(root, 'scripts/typecheck-sandbox-providers/pnpm-lock.yaml');
+    await mkdir(path.dirname(provider), { recursive: true });
+    await writeFile(provider, original);
+    execFileSync('git', ['add', '.'], { cwd: root });
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'provider'], { cwd: root });
+    await writeFile(path.join(root, 'pnpm-lock.yaml'), resolved);
+    await writeFile(provider, resolved);
+    expect(await refreshReportLock(root, { trustedLockSha256: hash(original) })).toBe('refreshed');
+    const patch = await readFile(path.join(relative, 'report-lock.patch'), 'utf8');
+    expect(patch).toMatch(/^diff --git a\/pnpm-lock\.yaml b\/pnpm-lock\.yaml/m);
+    expect(patch).not.toContain('typecheck-sandbox-providers');
+  });
+});
+
+it('RA3 prepare: refuses a hash-pinned patch adding another file without changing the lock', async () => {
+  await trustedLockFixture('extra-file', async (root, relative, hash, original, resolved) => {
+    await writeFile(path.join(root, 'pnpm-lock.yaml'), resolved);
+    await writeFile(path.join(root, 'extra.txt'), 'extra\n');
+    execFileSync('git', ['add', '-N', 'extra.txt'], { cwd: root });
+    const patch = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD'], { cwd: root, encoding: 'utf8' });
+    await writeFile(path.join(root, 'pnpm-lock.yaml'), original);
+    await rm(path.join(root, 'extra.txt'));
+    await writeFile(path.join(relative, 'report-lock.patch'), patch);
+    await writeFile(path.join(relative, 'report-lock.json'), JSON.stringify({
+      inputSha256: hash(original), outputSha256: hash(resolved), patchSha256: hash(patch),
+    }));
+    await expect(prepareReportLock(root)).rejects.toThrow('only the lockfile');
+    expect(await readFile(path.join(root, 'pnpm-lock.yaml'), 'utf8')).toBe(original);
   });
 });
