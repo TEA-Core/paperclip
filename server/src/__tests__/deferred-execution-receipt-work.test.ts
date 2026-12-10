@@ -145,12 +145,15 @@ describe("deferred receipt durable dispatch", () => {
       // worker deadline. Follow that deadline rather than a guessed 500ms step.
       const next = coordinator.nextWakeAt();
       await vi.advanceTimersByTimeAsync(next === null ? 500 : Math.max(1, next - Date.now()));
-      await Promise.allSettled([...passes]); await immediate();
-      await heartbeat.drainActiveRunExecutions();
       const remaining = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.status, "scheduled_retry"));
       expect(remaining, JSON.stringify({ next: coordinator.nextWakeAt(), at: Date.now(),
         runs: remaining.map(run => ({ id: run.id, at: run.scheduledRetryAt, error: run.errorCode })) })).toHaveLength(0);
     });
+    // A busy backlog can continue after the cancellation is observable. Let
+    // that work settle outside the one-second state poll, then check again so
+    // a late worker cannot recreate a retry after the cancellation.
+    await Promise.allSettled([...passes]); await heartbeat.drainActiveRunExecutions();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.status, "scheduled_retry"))).toHaveLength(0);
   }
   it("is quiet after empty reconstruction and terminal receipt history", async () => {
     const f = await fixture();
