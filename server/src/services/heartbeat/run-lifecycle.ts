@@ -1341,44 +1341,58 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       };
     }
     // Fork seam (fold-s3d): cancelling a queued legacy run that never started
-    // commits before any issue-row wait, so a claim blocked on that row cannot
-    // start it afterwards. Nothing ran, so terminalizeLegacyExecution has no
-    // workspace to retain or reconcile. The write re-checks "still queued and
-    // never started"; a run claimed in between takes upstream's path below.
+    // need not reconcile a workspace. Claim its task row with the upstream
+    // one-second lock bound before the terminal write. A brief writer gets to
+    // finish; a persistent one rolls back all three attempts and Stop reports
+    // a retryable conflict. The write still re-checks "queued and never started".
     // Fold s3e: written through upstream's writeRunStatus so the cancellation
     // still registers its delivery work like every other status write.
-    const cancelledBeforeStart =
+    const canCancelBeforeStart =
       status === "cancelled" &&
       fromStatuses.includes("queued") &&
       previousStatus?.runtimeMode === "legacy" &&
       previousStatus.status === "queued" &&
       !previousStatus.startedAt &&
-      !previousStatus.processPid
-        ? await writeRunStatus(status, previousStatus, writer => writer
-            .update(heartbeatRuns)
-            .set({
-              status,
-              ...patch,
-              executionStatusDeliveryId: randomUUID(),
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(heartbeatRuns.id, runId),
-                eq(heartbeatRuns.status, "queued"),
-                eq(heartbeatRuns.runtimeMode, "legacy"),
-                isNull(heartbeatRuns.startedAt),
-                isNull(heartbeatRuns.processPid),
-                ...(cancellationCondition ? [cancellationCondition] : []),
-                nativeRunnerOwnershipNotHeldCondition(),
-              ),
-            )
-            .returning()
-            .then((rows) => rows[0] ?? null)
-            .catch((error: unknown) => {
-              if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
-              throw error;
-            }))
+      !previousStatus.processPid;
+    const cancelledBeforeStart = canCancelBeforeStart && previousStatus
+        ? await retryTransientLockContention(() => writeRunStatus(status, previousStatus, async writer => {
+            const contextIssueId = readNonEmptyString(parseObject(previousStatus.contextSnapshot).issueId);
+            const [settings] = await writer.execute(sql`select current_setting('lock_timeout') as lock_timeout`);
+            await writer.execute(sql`select set_config('lock_timeout', '1000', true)`);
+            await writer.execute(contextIssueId
+              ? sql`select id from issues where company_id = ${previousStatus.companyId}
+                  and (id = ${contextIssueId} or execution_run_id = ${runId} or checkout_run_id = ${runId})
+                  order by id for update`
+              : sql`select id from issues where company_id = ${previousStatus.companyId}
+                  and (execution_run_id = ${runId} or checkout_run_id = ${runId})
+                  order by id for update`);
+            await writer.execute(sql`select set_config('lock_timeout', ${String(settings.lock_timeout)}, true)`);
+            return writer
+              .update(heartbeatRuns)
+              .set({
+                status,
+                ...patch,
+                executionStatusDeliveryId: randomUUID(),
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(heartbeatRuns.id, runId),
+                  eq(heartbeatRuns.status, "queued"),
+                  eq(heartbeatRuns.runtimeMode, "legacy"),
+                  isNull(heartbeatRuns.startedAt),
+                  isNull(heartbeatRuns.processPid),
+                  ...(cancellationCondition ? [cancellationCondition] : []),
+                  nativeRunnerOwnershipNotHeldCondition(),
+                ),
+              )
+              .returning()
+              .then((rows) => rows[0] ?? null)
+              .catch((error: unknown) => {
+                if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
+                throw error;
+              });
+          }), LEGACY_TERMINALIZATION_LOCK_ATTEMPTS)
         : null;
     const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);
     const write = () => writeRunStatus(status, previousStatus, async writer => {
