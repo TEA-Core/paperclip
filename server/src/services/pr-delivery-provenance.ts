@@ -49,4 +49,3 @@ export function trustedMergedDelivery(
   if (typeof stamp.mergedAt !== "string" || !stamp.mergedAt.trim() || stamp.mergedAt !== metadata.mergedAt) return null;
   return stamp;
 }
-
