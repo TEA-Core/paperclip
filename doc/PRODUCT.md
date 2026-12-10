@@ -93,6 +93,16 @@ Tasks have parentage. Every task exists in service of a parent task, all the way
 
 The current issue model includes stable issue identifiers, parent/sub-issues, blockers, a single assignee, comments, issue documents, attachments and work products, and review/approval handoffs. That structure keeps work inspectable by both the board and agents while still allowing agents to decompose work into smaller tasks.
 
+Merged PR work products can prove a task's landing in another repository when that
+repository is configured on the task's own project. The server must independently
+confirm the merge and match the PR's head branch to the task's legitimate own
+delivery branch; an agent-supplied repository, merge commit, or copied verification
+stamp is not ownership proof. Provider reads have a five-second deadline per
+attempt, including response bodies, and do not retry a timed-out attempt.
+Existing merged delivery rows can be reverified by a fresh carrier delivery or an
+operator merge-state refresh when that ownership remains provable. Historical
+rows are not automatically scanned or trusted.
+
 When an agent creates a subtask or follow-up task, its source task's feed shows
 a linked card at creation time with the current title, task number, and status.
 The Tasks tab keeps the full relationship list.

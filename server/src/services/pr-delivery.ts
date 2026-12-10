@@ -10,6 +10,9 @@ import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import type { LogActivityInput } from "./activity-log.js";
 import { resolveCardDeliveryBranchOwnership } from "./merge-arming.js";
 import { SYSTEM_WORK_PRODUCT_WRITER, workProductLinkAuthorPatch } from "./work-product-links.js";
+import { prDeliveryServerProvenance, stripServerProvenance } from "./pr-delivery-provenance.js";
+import { withGitHubReadDeadline } from "./github-read-deadline.js";
+import type { PullRequestMergeDetails } from "./github-pull-request-merge.js";
 
 /**
  * Produce-side of the delivery-path PR work product (SUP-14645).
@@ -202,8 +205,41 @@ export function prDeliveryService(
   db: Db,
   opts: { resolvePullRequestDetails?: PullRequestMergeDetailsResolver } = {},
 ) {
-  const resolvePullRequestDetails =
-    opts.resolvePullRequestDetails ?? createPullRequestMergeDetailsResolver(db);
+  const resolveDetails = opts.resolvePullRequestDetails ?? createPullRequestMergeDetailsResolver(db);
+  const resolvePullRequestDetails: PullRequestMergeDetailsResolver = (companyId, reference) =>
+    withGitHubReadDeadline((signal) => resolveDetails(companyId, reference, signal));
+
+  async function mergedMetadata(
+    companyId: string,
+    issueId: string,
+    reference: GitHubPullRequestReference,
+    details: PullRequestMergeDetails,
+    metadata: Record<string, unknown> | null,
+    url: string | null,
+  ): Promise<Record<string, unknown>> {
+    const next: Record<string, unknown> = { ...stripServerProvenance(metadata) };
+    if (details.state !== "merged" || !details.mergedAt || !details.mergeCommitSha) return next;
+    const repository = `${reference.owner}/${reference.repo}`;
+    Object.assign(next, {
+      repository, prNumber: reference.number,
+      headRef: details.headRef, headSha: details.headSha,
+      mergedAt: details.mergedAt, mergeCommitSha: details.mergeCommitSha,
+    });
+    let providerUrl: URL;
+    try { providerUrl = new URL(url ?? ""); } catch { return next; }
+    if (providerUrl.protocol !== "https:" || providerUrl.username || providerUrl.password ||
+      !["github.com", "www.github.com"].includes(providerUrl.hostname) ||
+      providerUrl.pathname.replace(/\/$/, "").toLowerCase() !== `/${repository}/pull/${reference.number}`.toLowerCase()) return next;
+    const ownership = await resolveCardDeliveryBranchOwnership(db, companyId, issueId);
+    if (!ownership.legitimate || !ownership.branchIsOwn || !details.headRef || ownership.branch !== details.headRef) return next;
+    next.serverProvenance = prDeliveryServerProvenance({
+      companyId, issueId, host: reference.host, repository, prNumber: reference.number,
+      headRef: details.headRef,
+      ...(details.headSha ? { headSha: details.headSha } : {}),
+      mergedAt: details.mergedAt, mergeCommitSha: details.mergeCommitSha,
+    });
+    return next;
+  }
 
   /**
    * Carrier delivery tree: the source issue plus every descendant, matching
@@ -361,12 +397,8 @@ export function prDeliveryService(
           continue;
         }
         if (merged) {
-          const nextMetadata: Record<string, unknown> = {
-            prNumber: input.prNumber,
-            repository: input.repository,
-            ...((existing.metadata as Record<string, unknown> | null) ?? {}),
-            ...(mergedAt ? { mergedAt } : {}),
-            ...(mergeCommitSha ? { mergeCommitSha } : {}),
+          const nextMetadata = {
+            ...await mergedMetadata(input.companyId, issueId, referenceFor(input), details, existing.metadata, input.url),
             ...deliveredLocMetadata(details.additions, details.deletions),
           };
           const patch = { status: "merged", metadata: nextMetadata };
@@ -417,7 +449,7 @@ export function prDeliveryService(
    */
   async function recordCarrierFanOut(input: PrCarrierFanOutInput): Promise<PrCarrierFanOutResult> {
     const tree = await listCarrierIssueIds(input.companyId, input.sourceIssueId);
-    const metadata = input.metadata ?? {};
+    const metadata = { ...stripServerProvenance(input.metadata) };
     const headRef = typeof metadata.headRef === "string" ? metadata.headRef : null;
     const descendants = headRef
       ? await listBranchOwnerIssueIds(
@@ -426,18 +458,26 @@ export function prDeliveryService(
           headRef,
         )
       : [];
+    const reference = referenceFromRow({ url: input.url, metadata: null });
+    let details: PullRequestMergeDetails | null = null;
+    if (descendants.length > 0 && reference) {
+      details = await resolvePullRequestDetails(input.companyId, reference).catch(() => null);
+    }
     const title = input.title ?? `PR ${input.externalId}`;
     const writtenIssueIds: string[] = [];
 
     await db.transaction(async (tx) => {
       for (const issueId of descendants) {
+        const nextMetadata = reference && details
+          ? await mergedMetadata(input.companyId, issueId, reference, details, metadata, input.url)
+          : metadata;
         const existing = await findExistingRow(tx, issueId, input.externalId);
         if (existing) {
           // Never downgrade a descendant's recorded merge on a re-fan (same
           // rationale as recordAtOpen: a merged row must stay merged, not reset
           // to the open-time status). Only refresh non-merged rows.
-          if (existing.status !== "merged") {
-            const patch = { status: input.status, url: input.url, metadata };
+          if (existing.status !== "merged" || nextMetadata.serverProvenance) {
+            const patch = { status: existing.status === "merged" ? "merged" : input.status, url: input.url, metadata: nextMetadata };
             await tx
               .update(issueWorkProducts)
               .set({
@@ -473,7 +513,7 @@ export function prDeliveryService(
               reviewState: input.reviewState,
               isPrimary: false,
               healthStatus: "unknown",
-              metadata,
+              metadata: nextMetadata,
             })
             .returning({ id: issueWorkProducts.id });
           await logActivityInTransaction(
@@ -577,6 +617,7 @@ export function prDeliveryService(
         if (details.state === "merged") {
           if (details.mergedAt) nextMetadata.mergedAt = details.mergedAt;
           if (details.mergeCommitSha) nextMetadata.mergeCommitSha = details.mergeCommitSha;
+          Object.assign(nextMetadata, await mergedMetadata(row.companyId, row.issueId, reference, details, metadata, row.url));
           Object.assign(nextMetadata, deliveredLocMetadata(details.additions, details.deletions));
           await writeSweptRow(row.id, nextMetadata, { status: "merged", updatedAt: new Date(now) });
           flipped += 1;

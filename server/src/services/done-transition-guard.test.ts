@@ -23,6 +23,7 @@ import {
   issues as issuesTable,
   issueWorkProducts as issueWorkProductsTable,
   labels as labelsTable,
+  projectWorkspaces as projectWorkspacesTable,
   startEmbeddedPostgresTestDatabase,
   type Db,
   type EmbeddedPostgresTestDatabase,
@@ -188,7 +189,7 @@ function filterLabelRowsByName(
  * `select().from().where()` resolves to the `executionWorkspaces` rows exactly
  * as the legacy positional chain did, so pre-existing tests are untouched.
  */
-function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSourceComments?: Record<string, unknown>[]; mentionSourceRevisions?: Record<string, unknown>[]; executionWorkspaces?: Record<string, unknown>[]; projectWorkspaces?: Record<string, unknown>[]; projects?: Record<string, unknown>[]; issues?: Record<string, unknown>[]; blockedByIssues?: Record<string, unknown>[]; issueRelations?: Record<string, unknown>[]; agents?: Record<string, unknown>[]; issueExecutionDecisions?: Record<string, unknown>[]; labels?: Record<string, unknown>[]; issueLabels?: Record<string, unknown>[]; issueWorkProducts?: Record<string, unknown>[]; heartbeatRuns?: Record<string, unknown>[] }) {
+function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSourceComments?: Record<string, unknown>[]; mentionSourceRevisions?: Record<string, unknown>[]; executionWorkspaces?: Record<string, unknown>[]; projectWorkspaces?: Record<string, unknown>[]; projects?: Record<string, unknown>[]; issues?: Record<string, unknown>[]; blockedByIssues?: Record<string, unknown>[]; issueRelations?: Record<string, unknown>[]; agents?: Record<string, unknown>[]; issueExecutionDecisions?: Record<string, unknown>[]; labels?: Record<string, unknown>[]; issueLabels?: Record<string, unknown>[]; issueWorkProducts?: Record<string, unknown>[]; heartbeatRuns?: Record<string, unknown>[]; issueWorkProductsError?: Error; authorizedProjectWorkspaces?: Record<string, unknown>[]; authorizedProjectWorkspacesError?: Error }) {
   // SUP-15233: the guard reads the issues table twice inside
   // countLadderedChildren: read 1 is the parent_id edge (decomposition
   // children), read 2 is the inArray re-read (blockedBy edge, only present in
@@ -246,7 +247,7 @@ function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSour
   };
   const workProductsChain = {
     from: vi.fn().mockReturnThis(),
-    where: vi.fn().mockResolvedValue(rows.issueWorkProducts ?? []),
+    where: rows.issueWorkProductsError ? vi.fn().mockRejectedValue(rows.issueWorkProductsError) : vi.fn().mockResolvedValue(rows.issueWorkProducts ?? []),
     then: vi.fn().mockResolvedValue(rows.issueWorkProducts ?? []),
   };
   // SUP-23490: the tier evaluator reads the closing run's heartbeat row
@@ -279,6 +280,16 @@ function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSour
     where: vi.fn().mockReturnThis(),
     then: vi.fn().mockResolvedValue(rows.projectWorkspaces ?? []),
   };
+  const authorizedWorkspacesChain = {
+    where: rows.authorizedProjectWorkspacesError
+      ? vi.fn().mockRejectedValue(rows.authorizedProjectWorkspacesError)
+      : vi.fn(async (condition: unknown) => {
+          const params = requestedLabelNames(condition);
+          return (rows.authorizedProjectWorkspaces ?? []).filter((row) =>
+            !(params.has("project-1") && row.projectId && row.projectId !== "project-1") &&
+            !(params.has("company-1") && row.companyId && row.companyId !== "company-1"));
+        }),
+  };
   const activityLogChain = {
     from: vi.fn().mockReturnThis(),
     where: vi.fn().mockResolvedValue([]),
@@ -306,6 +317,7 @@ function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSour
         if (table === labelsTable) return labelsChain;
         if (table === issueLabelsTable) return issueLabelsChain;
         if (table === issueWorkProductsTable) return workProductsChain;
+        if (table === projectWorkspacesTable && (rows.authorizedProjectWorkspaces !== undefined || rows.authorizedProjectWorkspacesError !== undefined)) return authorizedWorkspacesChain;
         // Landing-debt probe (prepareLandingDebtClose): an unseeded card owes none.
         if (table === activityLogTable) return activityLogChain;
         if (table === heartbeatRunsTable) return heartbeatRunsChain;
@@ -328,6 +340,7 @@ function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSour
       },
     };
   });
+  return { workProductsChain, authorizedWorkspacesChain };
 }
 
 // Makes the card's PR work-product read fail, keeping every other seeded read.
@@ -9482,8 +9495,22 @@ describe("evaluateDoneTierDeclaration", () => {
       { tier: "tier2" as const, actorId: "test-backstop" },
     ])("returns $tier close audit provenance ($actorId) without writing before the close", async ({ tier, actorId }) => {
       if (tier === "tier1") {
-        setupTier2OriginMocks();
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow()],
+          issueWorkProducts: [{
+            metadata: {
+              repository: "TEA-Core/paperclip", prNumber: 4107, headRef: "issue-branch",
+              mergeCommitSha: T2_MERGE_SHA, mergedAt: T2_MERGED_AT,
+              serverProvenance: { actor: "pr-delivery", companyId: "company-1", issueId: "issue-1",
+                host: "github.com", repository: "TEA-Core/paperclip", prNumber: 4107,
+                headRef: "issue-branch", mergeCommitSha: T2_MERGE_SHA, mergedAt: T2_MERGED_AT },
+            },
+          }],
+        });
         mockResolveLinkedPullRequestsWithState.mockResolvedValue([]);
+        mockResolveGitHubToken.mockResolvedValue({
+          token: "test-token", scope: "company", secretName: "GITHUB_TOKEN",
+        });
         mockResolveGitHubTokenCandidatesForRepo.mockResolvedValue([
           { token: "test-token", scope: "company", secretName: "GITHUB_TOKEN" },
         ]);
@@ -9791,7 +9818,7 @@ describe("evaluateDoneTierDeclaration", () => {
         repo: "paperclip",
         number,
         nodeId: null,
-        headRefName: null,
+        headRefName: "issue-branch",
         displayName: `TEA-Core/paperclip#${number}`,
         title: null,
         cachedState,
@@ -9801,6 +9828,7 @@ describe("evaluateDoneTierDeclaration", () => {
     }
 
     beforeEach(() => {
+      vi.mocked(resolveCardDeliveryBranchOwnership).mockResolvedValue({ branch: "issue-branch", branchIsOwn: true, legitimate: true, carrier: false, ownerIssueId: null, refusalReason: null });
       ghFetchMock.mockReset();
       mockResolveLinkedPullRequestsWithState.mockReset();
       mockResolveLinkedPullRequestsWithState.mockResolvedValue([]);
@@ -9962,7 +9990,7 @@ describe("evaluateDoneTierDeclaration", () => {
         }
         if (String(url).includes("/pulls/4105")) {
           return new Response(
-            JSON.stringify({ state: "closed", merged: true, merge_commit_sha: MERGE_SHA, draft: false }),
+            JSON.stringify({ state: "closed", merged: true, merge_commit_sha: MERGE_SHA, draft: false, head: { ref: "issue-branch" } }),
             { status: 200 },
           );
         }
@@ -10006,7 +10034,7 @@ describe("evaluateDoneTierDeclaration", () => {
             return new Response("{}", { status: 403 });
           }
           return new Response(
-            JSON.stringify({ state: "closed", merged: true, merge_commit_sha: MERGE_SHA, draft: false }),
+            JSON.stringify({ state: "closed", merged: true, merge_commit_sha: MERGE_SHA, draft: false, head: { ref: "issue-branch" } }),
             { status: 200 },
           );
         }
@@ -10048,11 +10076,16 @@ describe("evaluateDoneTierDeclaration", () => {
       expect(urls.some((u) => u.includes("/pulls/4106"))).toBe(false);
     });
 
+    function ownedMergeMetadata() {
+      const facts = { repository: "TEA-Core/paperclip", prNumber: 4107, headRef: "issue-branch", headSha: MERGE_SHA,
+        mergeCommitSha: MERGE_SHA, mergedAt: "2026-11-04T00:00:00.000Z" };
+      return { ...facts, serverProvenance: { ...facts, actor: "pr-delivery", companyId: "company-1", issueId: "issue-1", host: "github.com" } };
+    }
     it("SUP-23031: accepts landed-at-tip when the named sha equals the issue's recorded work-product merge commit", async () => {
       compareAhead(0);
       setupDbMock({
         executionWorkspaces: [mockExecutionWorkspaceRow()],
-        issueWorkProducts: [{ metadata: { mergeCommitSha: MERGE_SHA, mergedAt: "2026-11-04T00:00:00.000Z" } }],
+        issueWorkProducts: [{ metadata: ownedMergeMetadata() }],
       });
       const result = await evaluateDoneTierDeclaration(
         mockDb,
@@ -10069,7 +10102,7 @@ describe("evaluateDoneTierDeclaration", () => {
       compareAhead(0);
       setupDbMock({
         executionWorkspaces: [mockExecutionWorkspaceRow()],
-        issueWorkProducts: [{ metadata: { headSha: MERGE_SHA, prNumber: 4107 } }],
+        issueWorkProducts: [{ metadata: ownedMergeMetadata() }],
       });
       const result = await evaluateDoneTierDeclaration(
         mockDb,
@@ -10098,6 +10131,502 @@ describe("evaluateDoneTierDeclaration", () => {
       expect(result.allowed).toBe(false);
       expect(result.tier).toBe(null);
       expect(result.reason).toContain("does not belong to this issue");
+    });
+    describe("external work-product repository", () => {
+      const EXTERNAL_SHA = "ce6f6ecfdb703ff3a0ead248c0b6abf2c7252485";
+      const agentToolsWorkspaceRow = (repoUrl: string) =>
+        mockExecutionWorkspaceRow({ repoUrl, baseRef: "main", branchName: "external-work" });
+
+      function serverProvenance(overrides: Record<string, unknown> = {}) {
+        return {
+          actor: "pr-delivery",
+          companyId: "company-1", issueId: "issue-1", host: "github.com", headRef: "issue-branch",
+          repository: "TEA-Core/paperclip",
+          prNumber: 1005,
+          mergeCommitSha: EXTERNAL_SHA,
+          mergedAt: "2026-10-26T18:00:20Z",
+          ...overrides,
+        };
+      }
+
+      function mergedProduct(metadata: Record<string, unknown>, status = "merged") {
+        return {
+          status,
+          metadata: {
+            headRef: "issue-branch",
+            repository: "TEA-Core/paperclip",
+            prNumber: "1005",
+            baseRef: "fold/tea-patches-v2026.722.0",
+            mergeCommitSha: EXTERNAL_SHA,
+            mergedAt: "2026-10-26T18:00:20Z",
+            serverProvenance: serverProvenance(),
+            ...metadata,
+          },
+          isPrimary: true,
+          updatedAt: new Date("2026-10-26T18:33:38.745Z"),
+        };
+      }
+
+      function authorizedWorkspace(repoUrl = "https://github.com/TEA-Core/paperclip") {
+        return { repoUrl };
+      }
+
+      function runLandedDeclaration(sha: string) {
+        if (sha === MERGE_SHA) mockResolveLinkedPullRequestsWithState.mockResolvedValue([{ ...linkedPr(4103, "merged"), merged: true, mergeCommitSha: MERGE_SHA }]);
+        return evaluateDoneTierDeclaration(
+          mockDb,
+          landedIssue(),
+          tier1Line(`landed-at-tip merge commit ${sha}.`),
+          null,
+          () => Promise.resolve([]),
+        );
+      }
+
+      function mockExternalGitHub(aheadBy: number) {
+        ghFetchMock.mockImplementation(async (url: string) => {
+          const u = String(url);
+          if (u.endsWith("/repos/TEA-Core/paperclip")) {
+            return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+          }
+          if (u.includes("/compare/")) {
+            return new Response(JSON.stringify({ ahead_by: aheadBy }), { status: 200 });
+          }
+          return new Response(JSON.stringify({}), { status: 404 });
+        });
+      }
+
+      function compareUrls() {
+        return ghFetchMock.mock.calls.map(([url]) => String(url)).filter((u) => u.includes("/compare/"));
+      }
+
+      it("verifies landed-at-tip against the external work-product repository", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({})],
+          authorizedProjectWorkspaces: [authorizedWorkspace()],
+        });
+        mockExternalGitHub(0);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(true);
+        expect(result.tier).toBe("tier1");
+        const urls = compareUrls();
+        expect(urls).toHaveLength(1);
+        expect(urls[0]).toContain("/repos/TEA-Core/paperclip/compare/main...");
+        expect(urls[0]).toContain(encodeURIComponent(EXTERNAL_SHA));
+        expect(urls.some((u) => u.includes("paperclip-agent-tools"))).toBe(false);
+      });
+
+      it("external product is ignored when its recorded repository is the project repository", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow()],
+          issueWorkProducts: [mergedProduct({
+            mergeCommitSha: MERGE_SHA,
+            serverProvenance: serverProvenance({ mergeCommitSha: MERGE_SHA }),
+          })],
+        });
+        compareAhead(0);
+        const result = await runLandedDeclaration(MERGE_SHA);
+        expect(result.allowed).toBe(true);
+        expect(result.tier).toBe("tier1");
+        const urls = compareUrls();
+        expect(urls).toHaveLength(1);
+        expect(urls[0]).toContain("fold%2Ftea-patches-v2026.722.0");
+        expect(ghFetchMock.mock.calls.map(([url]) => String(url)).some((u) => u.endsWith("/repos/TEA-Core/paperclip"))).toBe(false);
+      });
+
+      it("non-merged external products are not authoritative; existing refusal is preserved", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({}, "ready_for_review")],
+        });
+        mockExternalGitHub(1);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain(EXTERNAL_SHA);
+        expect(result.reason).toContain("ancestor");
+        expect(compareUrls().some((u) => u.includes("paperclip-agent-tools"))).toBe(true);
+      });
+
+      it("a merged product whose merge commit differs from the declaration is not authoritative", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({ mergeCommitSha: STRANGER_SHA })],
+        });
+        mockExternalGitHub(1);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain("ancestor");
+        expect(compareUrls().some((u) => u.includes("paperclip-agent-tools"))).toBe(true);
+      });
+
+      it("a merged product without a merged-at marker is not authoritative", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({ mergedAt: undefined })],
+        });
+        mockExternalGitHub(1);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(compareUrls().some((u) => u.includes("paperclip-agent-tools"))).toBe(true);
+      });
+
+      it("a merged product with a malformed repository is not authoritative", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({ repository: "https://github.com/TEA-Core/paperclip" })],
+        });
+        mockExternalGitHub(1);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(compareUrls().some((u) => u.includes("paperclip-agent-tools"))).toBe(true);
+      });
+
+      it("refuses when the external repository's default branch cannot be resolved", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({})],
+          authorizedProjectWorkspaces: [authorizedWorkspace()],
+        });
+        ghFetchMock.mockResolvedValue(new Response(JSON.stringify({}), { status: 404 }));
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain("TEA-Core/paperclip");
+        expect(compareUrls()).toHaveLength(0);
+      });
+
+      it("refuses when the named commit is not an ancestor of the external default branch", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({})],
+          authorizedProjectWorkspaces: [authorizedWorkspace()],
+        });
+        mockExternalGitHub(3);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain(EXTERNAL_SHA);
+        expect(result.reason).toContain("TEA-Core/paperclip");
+        expect(result.reason).toContain("ancestor");
+      });
+
+      it("a merged product without server provenance is not authoritative", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({ serverProvenance: undefined })],
+          authorizedProjectWorkspaces: [authorizedWorkspace()],
+        });
+        mockExternalGitHub(1);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain("ancestor");
+        expect(compareUrls().some((u) => u.includes("paperclip-agent-tools"))).toBe(true);
+        expect(compareUrls().some((u) => u.includes("/repos/TEA-Core/paperclip/compare/"))).toBe(false);
+      });
+
+      it("SUP-21818: a carrier-fan-out descendant carrying only agent merge facts authorizes no external repository", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({ serverProvenance: undefined })],
+          authorizedProjectWorkspaces: [authorizedWorkspace()],
+        });
+        mockExternalGitHub(1);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain("ancestor");
+        expect(compareUrls().some((u) => u.includes("/repos/TEA-Core/paperclip/compare/"))).toBe(false);
+        expect(compareUrls().some((u) => u.includes("paperclip-agent-tools"))).toBe(true);
+      });
+
+      it("a merged product whose provenance does not exactly match its declaration is not authoritative", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({ serverProvenance: serverProvenance({ prNumber: 999 }) })],
+          authorizedProjectWorkspaces: [authorizedWorkspace()],
+        });
+        mockExternalGitHub(1);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain("ancestor");
+        expect(compareUrls().some((u) => u.includes("paperclip-agent-tools"))).toBe(true);
+        expect(compareUrls().some((u) => u.includes("/repos/TEA-Core/paperclip/compare/"))).toBe(false);
+      });
+
+      it("an external product whose repository is not authorized in the company is not authoritative", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({})],
+          authorizedProjectWorkspaces: [authorizedWorkspace("https://github.com/TEA-Core/other-repo")],
+        });
+        mockExternalGitHub(1);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain("ancestor");
+        expect(compareUrls().some((u) => u.includes("paperclip-agent-tools"))).toBe(true);
+        expect(compareUrls().some((u) => u.includes("/repos/TEA-Core/paperclip/compare/"))).toBe(false);
+      });
+
+      it("refuses when loading authorization workspaces fails instead of falling back", async () => {
+        const error = new Error("authorization workspace query failed");
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProducts: [mergedProduct({})],
+          authorizedProjectWorkspacesError: error,
+        });
+        compareAhead(0);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain("authorization workspace query failed");
+        expect(compareUrls()).toHaveLength(0);
+      });
+
+      it("refuses when loading work products fails instead of falling back to the project repository", async () => {
+        const error = new Error("work product query failed");
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow("https://github.com/TEA-Core/paperclip-agent-tools")],
+          issueWorkProductsError: error,
+        });
+        compareAhead(0);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(result.tier).toBe(null);
+        expect(result.reason).toContain("work product query failed");
+        expect(compareUrls()).toHaveLength(0);
+      });
+
+      const PROJECT_REPO_URL = "https://github.com/TEA-Core/paperclip-agent-tools";
+
+      function mockGitHubPerRepo(aheadByRepo: Record<string, number | "reject-lookup" | "no-ahead">) {
+        ghFetchMock.mockImplementation(async (url: string) => {
+          const u = String(url);
+          const m = /\/repos\/([^/]+\/[^/?]+?)(?:\/compare\/.*)?$/.exec(u);
+          const key = m?.[1] ?? "";
+          const spec = aheadByRepo[key];
+          if (spec === undefined) return new Response("{}", { status: 404 });
+          if (u.includes("/compare/")) {
+            return new Response(JSON.stringify(spec === "no-ahead" ? {} : { ahead_by: spec === "reject-lookup" ? 0 : spec }), { status: 200 });
+          }
+          if (spec === "reject-lookup") throw new Error("network down");
+          return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+        });
+      }
+      const externalCompares = () => compareUrls().filter((u) => u.includes("/repos/TEA-Core/paperclip/compare/"));
+      const authorizedExternalSetup = (product: Record<string, unknown>) =>
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow(PROJECT_REPO_URL)],
+          issueWorkProducts: [product],
+          authorizedProjectWorkspaces: [authorizedWorkspace()],
+        });
+
+      it("RA: scopes the work-product read to this company, this issue and pull_request, and the workspace read to this company", async () => {
+        const { workProductsChain, authorizedWorkspacesChain } = authorizedExternalSetup(mergedProduct({})) as any;
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-agent-tools": 1 });
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(true);
+        const wp = requestedLabelNames(workProductsChain.where.mock.calls[0][0]);
+        expect(wp).toContain("company-1");
+        expect(wp).toContain("issue-1");
+        expect(wp).toContain("pull_request");
+        expect(requestedLabelNames(authorizedWorkspacesChain.where.mock.calls[0][0])).toContain("company-1");
+      });
+
+      it.each(["ready_for_review", "open", "closed", "draft"])(
+        "RA: a %s (not merged) product never routes verification to the external repository, even when authorized",
+        async (status) => {
+          authorizedExternalSetup(mergedProduct({}, status));
+          mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-agent-tools": 1 });
+          const result = await runLandedDeclaration(EXTERNAL_SHA);
+          expect(result.allowed).toBe(false);
+          expect(externalCompares()).toHaveLength(0);
+        },
+      );
+
+      it("RA: a row whose merge commit differs from the declaration is refused even when its stamp names the declared commit", async () => {
+        authorizedExternalSetup(mergedProduct({ mergeCommitSha: STRANGER_SHA }));
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-agent-tools": 1 });
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(externalCompares()).toHaveLength(0);
+      });
+
+      it.each([
+        ["stamp actor is not pr-delivery", { actor: "agent" }, {}],
+        ["stamp repository differs from the row repository (same PR number, other repo)", { repository: "other-org/paperclip" }, {}],
+        ["stamp merge commit differs from the declared commit", { mergeCommitSha: STRANGER_SHA }, {}],
+        ["stamp mergedAt differs from the row mergedAt", { mergedAt: "2026-10-26T18:00:21Z" }, {}],
+        ["numeric row prNumber differs from the stamp prNumber", {}, { prNumber: 1006 }],
+        ["row has no prNumber", {}, { prNumber: undefined }],
+      ])("RA: provenance is not authoritative when the %s", async (_label, stampOverride, metaOverride) => {
+        authorizedExternalSetup(mergedProduct({ serverProvenance: serverProvenance(stampOverride), ...metaOverride }));
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-agent-tools": 1 });
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(externalCompares()).toHaveLength(0);
+      });
+
+      it("RA: a workspace on a non-github.com host does not authorize a github.com repository of the same owner/name", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow(PROJECT_REPO_URL)],
+          issueWorkProducts: [mergedProduct({})],
+          authorizedProjectWorkspaces: [authorizedWorkspace("https://ghe.example.com/TEA-Core/paperclip")],
+        });
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-agent-tools": 1 });
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(externalCompares()).toHaveLength(0);
+      });
+
+      it("RA: refuses when the repository lookup itself rejects (network error is not proof)", async () => {
+        authorizedExternalSetup(mergedProduct({}));
+        mockGitHubPerRepo({ "TEA-Core/paperclip": "reject-lookup", "TEA-Core/paperclip-agent-tools": 1 });
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+        expect(externalCompares()).toHaveLength(0);
+      });
+
+      it("RA: refuses when the compare response carries no numeric ahead_by", async () => {
+        authorizedExternalSetup(mergedProduct({}));
+        mockGitHubPerRepo({ "TEA-Core/paperclip": "no-ahead", "TEA-Core/paperclip-agent-tools": 1 });
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(false);
+      });
+
+      it("RA: external verification talks to api.github.com only (repo lookup and compare)", async () => {
+        authorizedExternalSetup(mergedProduct({}));
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0 });
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed).toBe(true);
+        const urls = ghFetchMock.mock.calls.map(([u]) => String(u));
+        expect(urls).toHaveLength(2);
+        expect(urls[0]).toBe("https://api.github.com/repos/TEA-Core/paperclip");
+        expect(urls[1]).toMatch(/^https:\/\/api\.github\.com\/repos\/TEA-Core\/paperclip\/compare\/main\.\.\./);
+      });
+
+      it("RA: same-repository verification keeps the project repository host (GitHub Enterprise project repo)", async () => {
+        setupDbMock({ executionWorkspaces: [agentToolsWorkspaceRow("https://ghe.example.com/Acme/widgets")] });
+        ghFetchMock.mockImplementation(async () => new Response(JSON.stringify({ ahead_by: 0 }), { status: 200 }));
+        const result = await runLandedDeclaration(MERGE_SHA);
+        expect(result.allowed).toBe(true);
+        expect(compareUrls()).toHaveLength(1);
+        expect(compareUrls()[0]).toMatch(/^https:\/\/ghe\.example\.com\/api\/v3\/repos\/Acme\/widgets\/compare\//);
+      });
+
+      it("RA: with several verifiable candidates the primary row decides, then the most recently updated", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow(PROJECT_REPO_URL)],
+          issueWorkProducts: [
+            { ...mergedProduct({ repository: "TEA-Core/paperclip-b", serverProvenance: serverProvenance({ repository: "TEA-Core/paperclip-b" }) }), isPrimary: false, updatedAt: new Date("2026-10-27T00:00:00Z") },
+            { ...mergedProduct({}), isPrimary: true, updatedAt: new Date("2026-10-26T00:00:00Z") },
+            { ...mergedProduct({ repository: "TEA-Core/paperclip-c", serverProvenance: serverProvenance({ repository: "TEA-Core/paperclip-c" }) }), isPrimary: false, updatedAt: new Date("2026-10-28T00:00:00Z") },
+          ],
+          authorizedProjectWorkspaces: [authorizedWorkspace(), authorizedWorkspace("https://github.com/TEA-Core/paperclip-b"), authorizedWorkspace("https://github.com/TEA-Core/paperclip-c")],
+        });
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-b": 1, "TEA-Core/paperclip-c": 1 });
+        expect((await runLandedDeclaration(EXTERNAL_SHA)).allowed).toBe(true);
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow(PROJECT_REPO_URL)],
+          issueWorkProducts: [
+            { ...mergedProduct({}), isPrimary: false, updatedAt: new Date("2026-10-26T00:00:00Z") },
+            { ...mergedProduct({ repository: "TEA-Core/paperclip-c", serverProvenance: serverProvenance({ repository: "TEA-Core/paperclip-c" }) }), isPrimary: false, updatedAt: new Date("2026-10-28T00:00:00Z") },
+          ],
+          authorizedProjectWorkspaces: [authorizedWorkspace(), authorizedWorkspace("https://github.com/TEA-Core/paperclip-c")],
+        });
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-c": 1 });
+        expect((await runLandedDeclaration(EXTERNAL_SHA)).allowed).toBe(false);
+      });
+
+      it.each(["issueId", "companyId"])("refuses a server stamp bound to another %s", async (field) => {
+        authorizedExternalSetup(mergedProduct({ serverProvenance: serverProvenance({ [field]: "another-owner" }) }));
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-agent-tools": 1 });
+        expect((await runLandedDeclaration(EXTERNAL_SHA)).allowed).toBe(false);
+        expect(externalCompares()).toEqual([]);
+      });
+
+      it("does not authorize a repository from another project in the same company", async () => {
+        setupDbMock({
+          executionWorkspaces: [agentToolsWorkspaceRow(PROJECT_REPO_URL)],
+          issueWorkProducts: [mergedProduct({})],
+          authorizedProjectWorkspaces: [{ ...authorizedWorkspace(), projectId: "another-project", companyId: "company-1" }],
+        });
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-agent-tools": 1 });
+        expect((await runLandedDeclaration(EXTERNAL_SHA)).allowed).toBe(false);
+        expect(externalCompares()).toEqual([]);
+      });
+
+      it("scopes workspace authorization to the issue project as well as its company", async () => {
+        const { authorizedWorkspacesChain } = authorizedExternalSetup(mergedProduct({}));
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0 });
+        expect((await runLandedDeclaration(EXTERNAL_SHA)).allowed).toBe(true);
+        expect(requestedLabelNames(authorizedWorkspacesChain.where.mock.calls[0]![0])).toContain("project-1");
+      });
+
+      it("refuses a delivery stamp with an unknown forge host", async () => {
+        authorizedExternalSetup(mergedProduct({ serverProvenance: serverProvenance({ host: "" }) }));
+        mockGitHubPerRepo({ "TEA-Core/paperclip": 0, "TEA-Core/paperclip-agent-tools": 1 });
+        expect((await runLandedDeclaration(EXTERNAL_SHA)).allowed).toBe(false);
+        expect(externalCompares()).toEqual([]);
+      });
+
+      it("never verifies a GHE project commit against its public github.com homonym", async () => {
+        setupDbMock({ executionWorkspaces: [agentToolsWorkspaceRow("https://ghe.example.com/Acme/widgets")] });
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([{ ...linkedPr(4103, "merged"), merged: true, mergeCommitSha: MERGE_SHA }]);
+        ghFetchMock.mockImplementation(async (url) => new Response(JSON.stringify({ ahead_by: String(url).startsWith("https://api.github.com/") ? 0 : 1 }), { status: 200 }));
+        expect((await runLandedDeclaration(MERGE_SHA)).allowed).toBe(false);
+        expect(compareUrls()[0]).toMatch(/^https:\/\/ghe\.example\.com\/api\/v3\//);
+      });
+
+      it.each(["repository request", "compare request", "repository body", "compare body"])(
+        "fails closed and aborts a hanging %s", async (hang) => {
+          vi.useFakeTimers();
+          try {
+            authorizedExternalSetup(mergedProduct({}));
+            let hangingSignal: AbortSignal | null | undefined;
+            ghFetchMock.mockImplementation(async (url, init) => {
+              const compare = String(url).includes("/compare/");
+              const target = compare ? hang.startsWith("compare") : hang.startsWith("repository");
+              if (target) {
+                hangingSignal = init?.signal;
+                if (hang.endsWith("request")) return new Promise<Response>(() => {});
+                const response = new Response("{}");
+                response.json = () => new Promise<never>(() => {});
+                return response;
+              }
+              return new Response(JSON.stringify(compare ? { ahead_by: 0 } : { default_branch: "main" }), { status: 200 });
+            });
+            let allowed: boolean | undefined;
+            void runLandedDeclaration(EXTERNAL_SHA).then((result) => { allowed = result.allowed; });
+            await vi.advanceTimersByTimeAsync(5_001);
+            expect(allowed).toBe(false);
+            expect(hangingSignal?.aborted).toBe(true);
+            expect(ghFetchMock).toHaveBeenCalledTimes(hang.startsWith("repository") ? 1 : 2);
+          } finally { vi.useRealTimers(); }
+        },
+      );
+
+      it("agent-written same-repo merge facts cannot establish issue possession", async () => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow()],
+          issueWorkProducts: [{ metadata: { mergeCommitSha: EXTERNAL_SHA, headSha: EXTERNAL_SHA } }],
+        });
+        compareAhead(0);
+        expect((await runLandedDeclaration(EXTERNAL_SHA)).allowed).toBe(false);
+      });
+
+      it("a linked merged stranger PR cannot bypass possession through a mention", async () => {
+        setupDbMock({ executionWorkspaces: [mockExecutionWorkspaceRow()] });
+        mockResolveLinkedPullRequestsWithState.mockResolvedValue([{ ...linkedPr(4103, "merged"), headRefName: "another-issue-branch", merged: true, mergeCommitSha: EXTERNAL_SHA }]);
+        compareAhead(0);
+        expect((await runLandedDeclaration(EXTERNAL_SHA)).allowed).toBe(false);
+      });
     });
 
     describe("SUP-22973 cross-repo landed-at-tip via linked merged PR", () => {
@@ -10283,7 +10812,7 @@ describe("evaluateDoneTierDeclaration", () => {
           crossLinkedPr({ cachedState: "open", merged: undefined, mergeCommitSha: null }),
         ]);
         crossRepoFetch({
-          livePr: { state: "closed", merged: true, merge_commit_sha: CROSS_SHA, draft: false },
+          livePr: { state: "closed", merged: true, merge_commit_sha: CROSS_SHA, draft: false, head: { ref: "issue-branch" } },
         });
         const result = await evaluateDoneTierDeclaration(
           mockDb,

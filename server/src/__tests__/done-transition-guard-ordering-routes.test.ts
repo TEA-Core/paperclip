@@ -43,6 +43,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import * as hardenedGit from "../services/hardened-git-probe.js";
 import * as githubFetch from "../services/github-fetch.js";
 import { DONE_TIER_STRUCTURED_FORMS, TIER1_FORM } from "../services/done-transition-guard.js";
+import { prDeliveryServerProvenance } from "../services/pr-delivery-provenance.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { buildDiscoveryQuery, selectLandingCandidates } from "../services/done-close-landing-backstop.js";
 import { reapStrandedSummaryGenerationIssues, SUMMARIZER_AGENT_ID } from "../services/execution-control-reconciliation.js";
@@ -285,13 +286,14 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       .set({ sourceIssueId: issueId })
       .where(eq(executionWorkspaces.id, executionWorkspaceId));
     // SUP-21902: recorded delivery merge commit for the Tier 2 origin guard.
+    const metadata = { prNumber: 404, repository: "TEA-Core/paperclip", headRef: branchName, mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" };
     await db.insert(issueWorkProducts).values({
       companyId, issueId, type: "pull_request", provider: "github",
       externalId: "TEA-Core/paperclip#404", title: "PR #404 TEA-Core/paperclip",
       url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
       reviewState: "none", isPrimary: true, healthStatus: "unknown",
       authorType: "user", authorUserId: "board-user-1",
-      metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+      metadata: { ...metadata, serverProvenance: prDeliveryServerProvenance({ ...metadata, companyId, issueId, host: "github.com" }) },
     });
 
     return {

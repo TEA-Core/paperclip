@@ -36,14 +36,15 @@ function createWorkProductRow(overrides: Partial<Record<string, unknown>> = {}) 
   };
 }
 
-function retentionReads(insideTransaction: () => boolean) {
+function retentionReads(insideTransaction: () => boolean, issueIds: readonly string[] = ["issue-1"]) {
   return vi.fn(async (query: SQL) => {
     const statement = new PgDialect().sqlToQuery(query);
     expect(insideTransaction()).toBe(true);
     expect(statement.params).toContain("company-1");
-    expect(statement.params).toContain("issue-1");
-    if (statement.sql.includes("origin_kind")) return [{ id: "issue-1", originKind: null, originId: null }];
-    if (statement.sql.includes("with recursive affected")) return [{ issueId: "issue-1" }];
+    const issueId = statement.params.find((value) => typeof value === "string" && issueIds.includes(value));
+    expect(issueId).toBeDefined();
+    if (statement.sql.includes("origin_kind")) return [{ id: issueId, originKind: null, originId: null }];
+    if (statement.sql.includes("with recursive affected")) return [{ issueId }];
     throw new Error(`Unexpected work-product fixture query: ${statement.sql}`);
   });
 }
@@ -210,6 +211,66 @@ describe("workProductService", () => {
     expect(result?.id).toBe("work-product-1");
   });
 
+  it("RA: import strips server provenance from imported work-product metadata", async () => {
+    const insertValues = vi.fn(async (_values: unknown) => undefined);
+    const tx = { insert: vi.fn(() => ({ values: insertValues })) };
+    const transaction = vi.fn(async (callback: (input: typeof tx) => Promise<unknown>) => await callback(Object.assign(tx, { execute: retentionReads(() => true) })));
+    const svc = workProductService({ transaction } as any);
+    await svc.createManyForImport([
+      {
+        companyId: "company-1", issueId: "issue-1", projectId: null, type: "pull_request", provider: "github",
+        externalId: null, title: "PR 1", url: null, status: "merged", reviewState: "none", isPrimary: true,
+        healthStatus: "unknown", summary: null,
+        metadata: { repository: "TEA-Core/paperclip", serverProvenance: { actor: "pr-delivery" } },
+        executionWorkspaceId: null, runtimeServiceId: null, createdByRunId: null, sourceTrust: null,
+      } as any,
+    ]);
+    const inserted = insertValues.mock.calls[0]![0] as Array<Record<string, unknown>>;
+    expect(inserted[0]!.metadata).toEqual({ repository: "TEA-Core/paperclip" });
+  });
+
+  it("RA: update without a metadata patch leaves the stored metadata untouched", async () => {
+    const existing = createWorkProductRow({ metadata: { repository: "TEA-Core/paperclip" } });
+    const updateSet = vi.fn((_set: unknown) => ({
+      where: vi.fn(() => ({ returning: vi.fn(async () => [existing]) })),
+    }));
+    const tx = {
+      update: vi.fn(() => ({ set: updateSet })),
+      select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => ({ for: vi.fn(async () => [existing]) })) })) })),
+    };
+    const transaction = vi.fn(async (callback: (input: typeof tx) => Promise<unknown>) => await callback(Object.assign(tx, { execute: retentionReads(() => true) })));
+    const svc = workProductService({ transaction } as any);
+    await svc.update("work-product-1", { status: "merged" });
+    expect(updateSet.mock.calls[0]![0]).not.toHaveProperty("metadata");
+  });
+
+  it("strips reserved provenance on create and metadata update without discarding ordinary metadata", async () => {
+    const existing = createWorkProductRow();
+    const insertValues = vi.fn((_values: unknown) => ({ returning: vi.fn(async () => [existing]) }));
+    const updateSet = vi.fn((_set: unknown) => ({ where: vi.fn(() => ({ returning: vi.fn(async () => [existing]) })) }));
+    const tx = {
+      execute: retentionReads(() => true),
+      insert: vi.fn(() => ({ values: insertValues })),
+      update: vi.fn(() => ({ set: updateSet })),
+      select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => ({ for: vi.fn(async () => [existing]) })) })) })),
+    };
+    const svc = workProductService({ transaction: async (run: (value: typeof tx) => Promise<unknown>) => run(tx) } as unknown as Parameters<typeof workProductService>[0]);
+    const metadata = { repository: "TEA-Core/paperclip", serverProvenance: { actor: "pr-delivery" } };
+    await svc.createForIssue("issue-1", "company-1", { type: "pull_request", provider: "github", title: "PR 1", status: "merged", reviewState: "none", isPrimary: false, metadata });
+    expect((insertValues.mock.calls[0]![0] as { metadata: unknown }).metadata).toEqual({ repository: "TEA-Core/paperclip" });
+    await svc.update("work-product-1", { metadata });
+    expect((updateSet.mock.calls[0]![0] as { metadata: unknown }).metadata).toEqual({ repository: "TEA-Core/paperclip" });
+  });
+
+  it("moving a stamped work product to another issue invalidates its provenance", async () => {
+    const existing = createWorkProductRow({ metadata: { repository: "TEA-Core/paperclip", serverProvenance: { issueId: "issue-1" } } });
+    const updateSet = vi.fn((_set: unknown) => ({ where: vi.fn(() => ({ returning: vi.fn(async () => [existing]) })) }));
+    const tx = { execute: retentionReads(() => true, ["issue-1", "another-issue"]), update: vi.fn(() => ({ set: updateSet })),
+      select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => ({ for: vi.fn(async () => [existing]) })) })) })) };
+    const svc = workProductService({ transaction: async (run: (value: typeof tx) => Promise<unknown>) => run(tx) } as unknown as Parameters<typeof workProductService>[0]);
+    await svc.update("work-product-1", { issueId: "another-issue" });
+    expect((updateSet.mock.calls[0]![0] as { metadata: unknown }).metadata).toEqual({ repository: "TEA-Core/paperclip" });
+  });
   it("uses a transaction when promoting an existing work product to primary", async () => {
     const existingRow = createWorkProductRow({ isPrimary: false });
 

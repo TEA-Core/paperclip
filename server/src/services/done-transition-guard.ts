@@ -58,6 +58,9 @@ import {
   runLegacyWorktreeProbe,
 } from "./hardened-git-probe.js";
 import { ghFetch, gitHubApiBase } from "./github-fetch.js";
+import { withGitHubReadDeadline } from "./github-read-deadline.js";
+import { trustedDeliveryProvenance, trustedMergedDelivery } from "./pr-delivery-provenance.js";
+import { loadMergedExternalWorkProductRepository } from "./merged-work-product-repository.js";
 import { detectEvidence } from "./card-evidence.js";
 import { scanCardEvidence } from "./card-evidence-census.js";
 import {
@@ -818,6 +821,7 @@ async function githubCompareAheadBy(
   token: string,
   signal?: AbortSignal,
 ): Promise<number | null> {
+  return withGitHubReadDeadline(async (readSignal) => {
   const apiBase = gitHubApiBase(hostname);
   // baseRef is a local git ref (e.g. "origin/main", "origin/fold/tea-patches-...").
   // The GitHub compare API takes the bare remote branch name and 404s on the
@@ -834,7 +838,7 @@ async function githubCompareAheadBy(
     "x-github-api-version": "2022-11-28",
     authorization: `Bearer ${token}`,
   };
-  const response = await ghFetch(url, { headers, signal });
+  const response = await ghFetch(url, { headers, signal: readSignal });
   if (!response.ok) {
     if (response.status === 404) {
       throw new GitHubBranchNotFoundError(
@@ -850,6 +854,7 @@ async function githubCompareAheadBy(
   const ahead = (body as Record<string, unknown> | null)?.ahead_by;
   if (typeof ahead === "number") return ahead;
   return null;
+  }, signal);
 }
 
 /**
@@ -1752,6 +1757,7 @@ export async function writeGuardSkippedAuditLog(
 async function fetchPullRequestReviewDecision(
   pr: LinkedPullRequest,
   token: string,
+  signal: AbortSignal,
 ): Promise<string | null> {
   const query =
     "query prReviewDecision($owner: String!, $name: String!, $number: Int!) { " +
@@ -1759,6 +1765,7 @@ async function fetchPullRequestReviewDecision(
   try {
     const response = await ghFetch(GITHUB_GRAPHQL_URL, {
       method: "POST",
+      signal,
       headers: {
         "content-type": "application/json",
         "user-agent": "paperclip-done-transition-guard",
@@ -1954,6 +1961,7 @@ async function hydrateLinkedPrState(
   pr: LinkedPullRequest,
   token: string,
 ): Promise<HydratedLinkedPr> {
+  return withGitHubReadDeadline(async (signal) => {
   const url = `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(pr.owner)}/${encodeURIComponent(pr.repo)}/pulls/${pr.number}`;
   const headers: Record<string, string> = {
     accept: "application/vnd.github+json",
@@ -1963,7 +1971,7 @@ async function hydrateLinkedPrState(
   };
   const stale = (): HydratedLinkedPr => ({ pr: { ...pr, baseRefName: null }, hydrated: false });
   try {
-    const response = await ghFetch(url, { headers });
+    const response = await ghFetch(url, { headers, signal });
     if (!response.ok) {
       return stale();
     }
@@ -1977,7 +1985,7 @@ async function hydrateLinkedPrState(
       // hydration pass (SUP-14429) — a PR that is not open owes no decision
       // probe, and any probe failure degrades to null (fail open).
       const reviewDecision =
-        state === "open" ? await fetchPullRequestReviewDecision(pr, token) : null;
+        state === "open" ? await fetchPullRequestReviewDecision(pr, token, signal) : null;
       const head = body.head as Record<string, unknown> | null | undefined;
       const headRepo = head?.repo as Record<string, unknown> | null | undefined;
       const headRepoFullName = typeof headRepo?.full_name === "string" ? headRepo.full_name : null;
@@ -2006,6 +2014,7 @@ async function hydrateLinkedPrState(
   } catch {
     return stale();
   }
+  }).catch(() => ({ pr: { ...pr, baseRefName: null }, hydrated: false }));
 }
 
 type Tier2Parse =
@@ -2789,7 +2798,10 @@ async function landedAtTipShaPossession(
   } catch (err) {
     throw new Error(`linked-PR resolution failed: ${err instanceof Error ? err.message : "unknown"}`);
   }
+  const ownership = linked.length > 0 ? await resolveCardDeliveryBranchOwnership(db, issue.companyId, issue.id) : null;
   const corroborates = (pr: LinkedPullRequest): boolean =>
+    ownership?.legitimate === true && ownership.branchIsOwn && !!ownership.branch &&
+    pr.headRefName === ownership.branch &&
     (pr.merged === true || pr.cachedState === "merged") && corroboratesRecorded(pr.mergeCommitSha);
   for (const candidate of linked) {
     if (corroborates(candidate)) {
@@ -2839,8 +2851,10 @@ async function landedAtTipShaPossession(
   }
   for (const product of products) {
     const metadata = product.metadata ?? {};
-    if (corroboratesRecorded(metadata.mergeCommitSha)) return "recorded work-product merge commit";
-    if (corroboratesRecorded(metadata.headSha)) return "recorded work-product delivery head";
+    const stamp = trustedDeliveryProvenance(metadata, issue);
+    if (!stamp) continue;
+    if (trustedMergedDelivery(metadata, issue, namedSha)) return "recorded work-product merge commit";
+    if (stamp.headSha === metadata.headSha && corroboratesRecorded(stamp.headSha)) return "recorded work-product delivery head";
   }
   return null;
 }
@@ -2888,6 +2902,34 @@ async function proveLandedAtTip(
     );
   }
   let token: string | null;
+  try {
+    const fields = await loadTier1RepoFields(db, issue);
+    const external = await loadMergedExternalWorkProductRepository(db, { ...issue, projectId: fields.projectId }, sha, parsed);
+    if (external) {
+      const credentials = await resolveGitHubTokenCandidatesForRepo(db, issue.companyId, external.owner, external.repo);
+      for (const candidate of credentials) {
+        const lookup = await withGitHubReadDeadline(async (signal) => {
+          const response = await ghFetch(`${gitHubApiBase(external.hostname)}/repos/${encodeURIComponent(external.owner)}/${encodeURIComponent(external.repo)}`, {
+            headers: { accept: "application/vnd.github+json", authorization: `Bearer ${candidate.token}` },
+            signal,
+          });
+          const body = response.ok ? await response.json().catch(() => null) : null;
+          return { status: response.status, defaultBranch: body?.default_branch };
+        });
+        if ([401, 403].includes(lookup.status)) continue;
+        if (typeof lookup.defaultBranch !== "string" || !lookup.defaultBranch.trim()) {
+          return refuseTier1(`Tier 1 declaration could not be verified: the default branch of ${external.owner}/${external.repo} could not be resolved.`);
+        }
+        const ahead = await githubCompareAheadBy(external.hostname, external.owner, external.repo, lookup.defaultBranch, sha, candidate.token);
+        return ahead === 0
+          ? acceptTier1(reason, sameRun)
+          : refuseTier1(`Tier 1 declaration merge commit ${sha} is not an ancestor of the default branch ${lookup.defaultBranch} of ${external.owner}/${external.repo}.`);
+      }
+      return refuseTier1("Tier 1 declaration could not be verified: GitHub credential is not configured for the delivery repository.");
+    }
+  } catch (err) {
+    return refuseTier1(unverifiedTier1(err));
+  }
   try {
     const tokenResult = await resolveGitHubToken(db, issue.companyId);
     token = tokenResult.token;
@@ -2997,10 +3039,13 @@ async function proveLandedAtTipViaLinkedPrRepo(
       `Named PR #${number} is not a linked pull request on this card, so the landing cannot be verified against its repository.`,
     );
   }
+  const ownership = await resolveCardDeliveryBranchOwnership(db, issue.companyId, issue.id);
   const corroborates = (pr: LinkedPullRequest): string | null => {
     const merged = pr.merged === true || pr.cachedState === "merged";
     const recorded = (pr.mergeCommitSha ?? "").trim().toLowerCase();
-    return merged && recorded.startsWith(sha) ? recorded : null;
+    return ownership.legitimate && ownership.branchIsOwn && !!ownership.branch &&
+      pr.headRefName === ownership.branch && merged && /^[a-f0-9]{40}$/i.test(recorded) &&
+      recorded.startsWith(sha) ? recorded : null;
   };
   const matches: Array<{ pr: LinkedPullRequest; mergeCommit: string }> = [];
   const states: string[] = [];
@@ -3065,19 +3110,23 @@ async function proveLandedAtTipViaLinkedPrRepo(
   try {
     const tokenCandidates = await resolveGitHubTokenCandidatesForRepo(db, issue.companyId, pr.owner, pr.repo);
     for (const candidate of tokenCandidates) {
-      const repositoryResponse = await ghFetch(
-        `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(pr.owner)}/${encodeURIComponent(pr.repo)}`,
-        {
-          headers: {
-            accept: "application/vnd.github+json",
-            "user-agent": "paperclip-done-transition-guard",
-            "x-github-api-version": "2022-11-28",
-            authorization: `Bearer ${candidate.token}`,
+      const { repositoryResponse, repository } = await withGitHubReadDeadline(async (signal) => {
+        const repositoryResponse = await ghFetch(
+          `${gitHubApiBase("github.com")}/repos/${encodeURIComponent(pr.owner)}/${encodeURIComponent(pr.repo)}`,
+          {
+            headers: {
+              accept: "application/vnd.github+json",
+              "user-agent": "paperclip-done-transition-guard",
+              "x-github-api-version": "2022-11-28",
+              authorization: `Bearer ${candidate.token}`,
+            },
+            signal,
           },
-        },
-      );
+        );
+        const repository = repositoryResponse.ok ? await repositoryResponse.json().catch(() => null) as Record<string, unknown> | null : null;
+        return { repositoryResponse, repository };
+      });
       if (repositoryResponse.ok) {
-        const repository = (await repositoryResponse.json().catch(() => null)) as Record<string, unknown> | null;
         if (typeof repository?.default_branch === "string" && repository.default_branch.length > 0) {
           defaultBranch = repository.default_branch;
           compareToken = candidate.token;
