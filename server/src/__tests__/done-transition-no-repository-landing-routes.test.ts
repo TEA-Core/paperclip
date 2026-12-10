@@ -2597,6 +2597,21 @@ describeEmbeddedPostgres("record_only no-repository close (SUP-22570)", () => {
         await refusedForge(fixture, 409, "review_entry_forge_changed");
       });
 
+      it.each([
+        ["401", 401, "{}"],
+        ["403", 403, "{}"],
+        ["malformed response", 200, "{"],
+      ] as const)("reports a forge %s during the in-transaction recheck as unavailable", async (_name, status, body) => {
+        const fixture = await forgeFixture();
+        landBranch(fixture);
+        let snapshots = 0;
+        answerForge(undefined, (url) => {
+          if (!/\/git\/matching-refs\/?$/.test(url) || ++snapshots === 1) return null;
+          return new Response(body, { status });
+        });
+        await refusedForge(fixture, 409, "review_entry_published_base_unavailable");
+      });
+
       it("admits first entry after the card's branch was merged and deleted on the forge", async () => {
         answerForge();
         const fixture = await forgeFixture();

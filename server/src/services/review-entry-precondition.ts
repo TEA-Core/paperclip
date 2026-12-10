@@ -598,7 +598,9 @@ export async function verifyForgeReviewEntryAtTransition(
     githubForgeReader(credential.token),
     ZERO_DELTA_WRITE_BUDGET,
   );
-  if (!recheck.ok) fail("forge_changed", recheck.reason);
+  if (!recheck.ok) {
+    fail(recheck.failure === "unavailable" ? "published_base_unavailable" : "forge_changed", recheck.reason);
+  }
   return { transition: admission.transition, evidence: {
     kind: expected.kind, actor, stageId: admission.stageId, participant: admission.participant,
     policy: issue.executionPolicy, beforeState: issue.executionState, deliveryRequirement: "record_only",
