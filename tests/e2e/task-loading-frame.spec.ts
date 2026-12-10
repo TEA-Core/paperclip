@@ -1,4 +1,5 @@
-import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
+import { expect, type APIRequestContext, type APIResponse } from "@playwright/test";
+import { test } from "./helpers/routed-test";
 
 test.use({ serviceWorkers: "block" });
 
