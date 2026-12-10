@@ -140,12 +140,17 @@ export function formatReport(result, minAgeDays) {
   if (result.eligible) {
     lines.push(`All ${result.checked} added package versions are at least ${minAgeDays} days old. The lockfile bot merges this PR.`);
   } else {
+    const hasChangedIntegrity = result.held.some(({ reason }) => reason === 'integrity changed at an existing version');
     lines.push(
-      `The lockfile bot did not merge this PR. These added package versions are newer than ${minAgeDays} days or could not be verified:`,
+      hasChangedIntegrity
+        ? `The lockfile bot did not merge this PR. These lockfile changes require maintainer review; added package versions may also be newer than ${minAgeDays} days or unverifiable:`
+        : `The lockfile bot did not merge this PR. These added package versions are newer than ${minAgeDays} days or could not be verified:`,
       '',
       ...result.held.map(({ key, reason }) => `- \`${key}\`: ${reason}`),
       '',
-      'A maintainer can review and merge this PR. If no one does, the daily refresh tries again and merges it when every version is old enough.',
+      hasChangedIntegrity
+        ? 'A maintainer must review and merge this PR. Daily refreshes may recheck version-age holds, but integrity changes at existing versions remain held for human review.'
+        : 'A maintainer can review and merge this PR. If no one does, the daily refresh tries again and merges it when every version is old enough.',
     );
   }
   return `${lines.join('\n')}\n`;

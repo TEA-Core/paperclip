@@ -112,7 +112,9 @@ test('holds an integrity-only change at an existing version despite its old publ
   assert.deepEqual(result.held.map(({ key, reason }) => ({ key, reason })), [
     { key: 'left-pad@1.3.0', reason: 'integrity changed at an existing version' },
   ]);
-  assert.match(formatReport(result, 3), /left-pad@1\.3\.0.*integrity changed at an existing version/);
+  const report = formatReport(result, 3);
+  assert.match(report, /left-pad@1\.3\.0.*integrity changed at an existing version/);
+  assert.match(report, /integrity changes at existing versions remain held for human review/);
   // Identical integrity is not a new package, and an actual new version may age in.
   assert.deepEqual(addedPackageVersions(base, base), []);
   const sameIntegrity = await checkReleaseAge(addedPackageVersions(base,
