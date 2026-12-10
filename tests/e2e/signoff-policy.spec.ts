@@ -412,6 +412,10 @@ async function agentPatch(
 
   let res = await patchWith(runId);
   for (let attempt = 1; attempt < maxAttempts && res.status() === 409; attempt++) {
+    // A refused durable close is a final policy verdict, not a run-lock race.
+    // Repeating it gives asynchronous recovery time to change the card while
+    // this test is asserting that the refused write itself left it intact.
+    if ((await res.json())?.details?.code === "durable_approval_head_unproven") break;
     await new Promise((resolve) => setTimeout(resolve, Math.min(maxBackoffMs, backoffMs * 2 ** (attempt - 1))));
     const issueRunLock = await getIssueRunLockState(board, issueId);
     // A 409 on an issue no longer assigned to us is a genuine rejection, not a
