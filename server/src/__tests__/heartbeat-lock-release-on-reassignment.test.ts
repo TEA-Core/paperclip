@@ -16,6 +16,11 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
+  nativeRunFinalizations,
+  routines,
+  issueTreeHolds,
+  issueTreeHoldMembers,
+  issueRecoveryActions,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -26,9 +31,49 @@ import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { issueService } from "../services/issues.ts";
+import { createHeartbeatRunControl } from "../services/heartbeat/run-control.js";
+import { callbacks } from "../services/heartbeat/__tests__/run-control-fixtures.js";
+import * as heartbeatModule from "../services/heartbeat.ts";
+import * as executionBlocker from "../services/execution-blocker.js";
+import * as nativeReview from "../services/native-runtime/native-review-participant.js";
+import * as liveEvents from "../services/live-events.js";
+import { recoveryService } from "../services/recovery/service.js";
+import { setImmediate as immediateTurn } from "node:timers/promises";
+import * as durableChat from "../services/durable-chat-wakeup.js";
+import { HttpError } from "../errors.js";
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 const mockTrackAgentTaskRun = vi.hoisted(() => vi.fn());
+const mockRetryDelays = vi.hoisted(() => ({
+  armed: false,
+  calls: [] as number[],
+  onDelay: null as null | ((ms: number) => Promise<void>),
+  controlled: false,
+  onPending: null as null | ((entry: { ms: number; resolve: () => void }) => void),
+  pending: [] as Array<{ ms: number; resolve: () => void }>,
+}));
+
+vi.mock("node:timers/promises", async () => {
+  const actual = await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+  return {
+    ...actual,
+    setTimeout: async (...args: Parameters<typeof actual.setTimeout>) => {
+      if (mockRetryDelays.armed) {
+        mockRetryDelays.calls.push(args[0] as number);
+        if (mockRetryDelays.onDelay) await mockRetryDelays.onDelay(args[0] as number);
+        if (mockRetryDelays.controlled) {
+          const pending = Promise.withResolvers<void>();
+          const entry = { ms: args[0] as number, resolve: pending.resolve };
+          mockRetryDelays.pending.push(entry);
+          mockRetryDelays.onPending?.(entry);
+          return pending.promise;
+        }
+        return args[1];
+      }
+      return actual.setTimeout(...args);
+    },
+  };
+});
 
 vi.mock("../telemetry.js", () => ({
   getTelemetryClient: () => mockTelemetryClient,
@@ -233,9 +278,25 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     });
     // This PATCH does not access attachment storage.
     const unusedStorage = {} as Parameters<typeof issueRoutes>[1];
-    client.use("/api", issueRoutes(db, unusedStorage, {}));
+    const stageWake = Promise.withResolvers<{ ok: true } | { ok: false; error: unknown }>();
+    const createHeartbeat = heartbeatModule.heartbeatService;
+    const factory = vi.spyOn(heartbeatModule, "heartbeatService").mockImplementationOnce((owner, options) => {
+      const service = createHeartbeat(owner, options);
+      return {
+        ...service,
+        wakeup(...args) {
+          const work = service.wakeup(...args);
+          if (args[1]?.contextSnapshot?.source === "issue.execution_stage") {
+            void work.then(() => stageWake.resolve({ ok: true }), error => stageWake.resolve({ ok: false, error }));
+          }
+          return work;
+        },
+      };
+    });
+    try { client.use("/api", issueRoutes(db, unusedStorage, {})); }
+    finally { factory.mockRestore(); }
     client.use(errorHandler);
-    return { ...seeded, policy, busyRun, client };
+    return { ...seeded, policy, busyRun, client, stageWake: stageWake.promise };
   }
 
   it("retains the resolved unscoped issuer while real post-commit cancellation is blocked", async () => {
@@ -476,8 +537,14 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).not.toBe(holderRunId);
   });
 
-  it("retains a checkout-only saved handoff without borrowing header cancellation authority", async () => {
-    const { coderAgentId, reviewerAgentId, issueId, holderRunId, client } =
+  it.each([
+    ["without contention", 0, "40P01"],
+    ["after one deadlock", 1, "40P01"],
+    ["after two deadlocks", 2, "40P01"],
+    ["after exhausted deadlocks", 3, "40P01"],
+    ["after a non-retryable failure", 1, "P0001"],
+  ] as const)("retains a checkout-only saved handoff without borrowing header cancellation authority %s", async (_label, failures, code) => {
+    const { reviewerAgentId, issueId, holderRunId, client, stageWake } =
       await seedStageHandoff(() => ({ issueId: randomUUID(), wakeReason: "issue_assigned" }));
     await db.update(issues).set({
       checkoutRunId: holderRunId, executionRunId: null,
@@ -487,27 +554,897 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       status: "done", comment: "Review passed with a durable legacy checkout binding.",
     });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(await stageWake).toEqual({ ok: true });
     expect((await heartbeat.getRun(holderRunId))?.status).toBe("running");
     const [saved] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(saved).toMatchObject({
       status: "in_review", assigneeAgentId: reviewerAgentId,
       checkoutRunId: null, executionRunId: holderRunId,
     });
-    await heartbeat.wakeup(reviewerAgentId, {
-      source: "automation", reason: "issue_assigned", payload: { issueId },
-      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
-      requestedByActorType: "agent", requestedByActorId: coderAgentId,
-    });
     const [deferred] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.agentId, reviewerAgentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"),
     ));
     expect(deferred).toMatchObject({ status: "deferred_issue_execution", runId: null });
-    await heartbeat.cancelRun(holderRunId, "The legacy issuer stopped", { suppressImmediateRecovery: true });
-    const [promoted] = await db.select().from(agentWakeupRequests)
-      .where(eq(agentWakeupRequests.id, deferred!.id));
-    expect(promoted).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
-    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBe(promoted.runId);
+    if (failures) {
+      await db.execute(sql.raw("CREATE SEQUENCE test_checkout_promotion_faults"));
+      await db.execute(sql.raw(`CREATE FUNCTION test_checkout_promotion_failure() RETURNS trigger
+        LANGUAGE plpgsql AS $$ BEGIN
+          IF NEW.context_snapshot->>'issueId' = '${issueId}'
+            AND NEW.wakeup_request_id = '${deferred!.id}'
+            AND nextval('test_checkout_promotion_faults') <= ${failures} THEN
+            RAISE EXCEPTION USING ERRCODE = '${code}', MESSAGE = 'test promotion transaction failure';
+          END IF;
+          RETURN NEW;
+        END $$`));
+      await db.execute(sql.raw(`CREATE TRIGGER test_checkout_promotion_failure BEFORE INSERT ON heartbeat_runs
+        FOR EACH ROW EXECUTE FUNCTION test_checkout_promotion_failure()`));
+    }
+    try {
+      await heartbeat.cancelRun(holderRunId, "The legacy issuer stopped", { suppressImmediateRecovery: true });
+      expect((await heartbeat.getRun(holderRunId))?.status).toBe("cancelled");
+      const [promoted] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, deferred!.id));
+      const shouldPromote = failures < 3 && code === "40P01";
+      expect(promoted).toMatchObject(shouldPromote
+        ? { status: "queued", reason: "issue_execution_promoted" }
+        : { status: "deferred_issue_execution", reason: "issue_execution_deferred", runId: null });
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBe(promoted.runId);
+      const successors = await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.agentId, reviewerAgentId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+      ));
+      expect(successors).toEqual(shouldPromote
+        ? [expect.objectContaining({ id: promoted.runId, status: "queued" })]
+        : []);
+      if (failures) {
+        const [fault] = await db.execute(sql`SELECT last_value::int AS attempts FROM test_checkout_promotion_faults`);
+        expect(fault.attempts).toBe(code === "40P01" ? Math.min(failures + 1, 3) : 1);
+      }
+    } finally {
+      if (failures) {
+        await db.execute(sql.raw("DROP TRIGGER test_checkout_promotion_failure ON heartbeat_runs"));
+        await db.execute(sql.raw("DROP FUNCTION test_checkout_promotion_failure()"));
+        await db.execute(sql.raw("DROP SEQUENCE test_checkout_promotion_faults"));
+      }
+    }
+  });
+
+  async function seedSavedHandoff() {
+    const { coderAgentId, reviewerAgentId, issueId, holderRunId, client, stageWake } =
+      await seedStageHandoff(() => ({ issueId: randomUUID(), wakeReason: "issue_assigned" }));
+    await db.update(issues).set({
+      checkoutRunId: holderRunId, executionRunId: null,
+      executionAgentNameKey: null, executionLockedAt: null,
+    }).where(eq(issues.id, issueId));
+    const response = await request(client).patch(`/api/issues/${issueId}`).send({
+      status: "done", comment: "Review passed with a durable legacy checkout binding.",
+    });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(await stageWake).toEqual({ ok: true });
+    const [deferred] = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.agentId, reviewerAgentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    ));
+    expect(deferred).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    return { coderAgentId, reviewerAgentId, issueId, holderRunId, deferred };
+  }
+
+  async function installRetryFaults(issueId: string, wakeId: string, codes: string[]) {
+    const literals = codes.map(code => `'${code}'`).join(", ");
+    await db.execute(sql.raw("CREATE SEQUENCE test_retry_faults"));
+    await db.execute(sql.raw(`CREATE FUNCTION test_retry_fault() RETURNS trigger
+      LANGUAGE plpgsql AS $$ DECLARE n int;
+      BEGIN
+        IF NEW.context_snapshot->>'issueId' = '${issueId}' AND NEW.wakeup_request_id = '${wakeId}' THEN
+          n := nextval('test_retry_faults');
+          IF n <= ${codes.length} THEN
+            RAISE EXCEPTION USING ERRCODE = (ARRAY[${literals}])[n],
+              MESSAGE = 'retry fault attempt ' || n;
+          END IF;
+        END IF;
+        RETURN NEW;
+      END $$`));
+    await db.execute(sql.raw(`CREATE TRIGGER test_retry_fault BEFORE INSERT ON heartbeat_runs
+      FOR EACH ROW EXECUTE FUNCTION test_retry_fault()`));
+  }
+
+  async function dropRetryFaults() {
+    await db.execute(sql.raw("DROP TRIGGER test_retry_fault ON heartbeat_runs"));
+    await db.execute(sql.raw("DROP FUNCTION test_retry_fault()"));
+    await db.execute(sql.raw("DROP SEQUENCE test_retry_faults"));
+  }
+
+  async function retryFaultAttempts() {
+    const [fault] = await db.execute(sql`SELECT last_value::int AS attempts FROM test_retry_faults`);
+    return fault.attempts as number;
+  }
+
+  function armRetryDelays(onDelay?: (ms: number) => Promise<void>) {
+    mockRetryDelays.calls.length = 0;
+    mockRetryDelays.onDelay = onDelay ?? null;
+    mockRetryDelays.armed = true;
+    return () => {
+      mockRetryDelays.armed = false;
+      mockRetryDelays.onDelay = null;
+    };
+  }
+
+  function controlRetryDelays() {
+    const disarm = armRetryDelays();
+    const arrivals: Array<{ ms: number; resolve: () => void }> = [];
+    let waiting: ((entry: { ms: number; resolve: () => void }) => void) | undefined;
+    mockRetryDelays.controlled = true;
+    mockRetryDelays.onPending = entry => {
+      if (waiting) { const resolve = waiting; waiting = undefined; resolve(entry); }
+      else arrivals.push(entry);
+    };
+    return {
+      next(release: Promise<unknown>) {
+        const arrival = arrivals.shift();
+        if (arrival) return Promise.resolve(arrival);
+        const pending = Promise.withResolvers<{ ms: number; resolve: () => void }>();
+        waiting = pending.resolve;
+        return Promise.race([
+          pending.promise,
+          release.then(() => { throw new Error("expected a retry delay before release settlement"); }),
+        ]);
+      },
+      releaseAll() {
+        mockRetryDelays.controlled = false;
+        mockRetryDelays.onPending = null;
+        for (const entry of mockRetryDelays.pending.splice(0)) entry.resolve();
+      },
+      restore: disarm,
+    };
+  }
+
+
+  async function directPromotion(holderRunId: string, issueId: string) {
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, holderRunId));
+    const holder = await heartbeat.getRun(holderRunId);
+    return heartbeat.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true }, issueId);
+  }
+
+  function errorMessages(error: unknown): string {
+    const messages: string[] = [];
+    for (let cause: unknown = error; cause && typeof cause === "object"; cause = (cause as { cause?: unknown }).cause) {
+      const message = (cause as { message?: unknown }).message;
+      if (typeof message === "string") messages.push(message);
+    }
+    return messages.join(" | ");
+  }
+
+  function errorCodes(error: unknown): string[] {
+    const codes: string[] = [];
+    for (let cause: unknown = error; cause && typeof cause === "object"; cause = (cause as { cause?: unknown }).cause) {
+      const code = (cause as { code?: unknown }).code;
+      if (typeof code === "string") codes.push(code);
+    }
+    return codes;
+  }
+
+  it("retries a promotion-only release after exactly 25 ms and then 50 ms", async () => {
+    const { issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await installRetryFaults(issueId, deferred!.id, ["40P01", "40P01"]);
+    const disarm = armRetryDelays();
+    try {
+      await directPromotion(holderRunId, issueId);
+      expect(mockRetryDelays.calls).toEqual([25, 50]);
+      expect(await retryFaultAttempts()).toBe(3);
+      const [promoted] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, deferred!.id));
+      expect(promoted).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+    } finally { disarm(); await dropRetryFaults(); }
+  });
+
+  it("does not sleep after the third deadlocked promotion attempt and throws that attempt's error", async () => {
+    const { issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await installRetryFaults(issueId, deferred!.id, ["40P01", "40P01", "40P01"]);
+    const disarm = armRetryDelays();
+    try {
+      const error = await directPromotion(holderRunId, issueId)
+        .catch(caught => caught as Error);
+      expect(error).toBeInstanceOf(Error);
+      expect(errorMessages(error)).toContain("retry fault attempt 3");
+      expect(errorCodes(error)).toContain("40P01");
+      expect(mockRetryDelays.calls).toEqual([25, 50]);
+      expect(await retryFaultAttempts()).toBe(3);
+    } finally { disarm(); await dropRetryFaults(); }
+  });
+
+  it("throws the second attempt's error when a deadlock is followed by a serialization failure", async () => {
+    const { issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await installRetryFaults(issueId, deferred!.id, ["40P01", "40001"]);
+    const disarm = armRetryDelays();
+    try {
+      const error = await directPromotion(holderRunId, issueId)
+        .catch(caught => caught as Error);
+      expect(error).toBeInstanceOf(Error);
+      expect(errorMessages(error)).toContain("retry fault attempt 2");
+      expect(errorCodes(error)).toContain("40001");
+      expect(mockRetryDelays.calls).toEqual([25]);
+      expect(await retryFaultAttempts()).toBe(2);
+      const [promoted] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, deferred!.id));
+      expect(promoted).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    } finally { disarm(); await dropRetryFaults(); }
+  });
+
+  it("applies the closed-issue gate on a retry after a deadlock", async () => {
+    const { reviewerAgentId, issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await installRetryFaults(issueId, deferred!.id, ["40P01"]);
+    let closed = false;
+    const disarm = armRetryDelays(async () => {
+      if (closed) return;
+      closed = true;
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+    });
+    try {
+      await directPromotion(holderRunId, issueId);
+      expect(closed).toBe(true);
+      expect(mockRetryDelays.calls).toEqual([25]);
+      expect(await retryFaultAttempts()).toBe(1);
+      const [promoted] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, deferred!.id));
+      expect(promoted).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      expect(await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.agentId, reviewerAgentId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+      ))).toEqual([]);
+    } finally { disarm(); await dropRetryFaults(); }
+  });
+
+  function controlWithTransactionFaults(faults: unknown[], successfulPrefix = 0, commit?: () => Promise<unknown>) {
+    let calls = 0;
+    const pending = new Set<Promise<unknown>>();
+    const proxied = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "transaction") {
+          return (...args: unknown[]) => {
+            calls += 1;
+            const work = calls > successfulPrefix && calls <= successfulPrefix + faults.length
+              ? Promise.reject(faults[calls - successfulPrefix - 1])
+              : commit ? commit() : (target.transaction as (...inner: unknown[]) => Promise<unknown>)(...args);
+            pending.add(work);
+            void work.then(() => pending.delete(work), () => pending.delete(work));
+            return work;
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const dependencies = callbacks(db);
+    return {
+      control: createHeartbeatRunControl(proxied as unknown as typeof db, dependencies),
+      calls: () => calls,
+      dependencies,
+      async settle() {
+        let generation: number;
+        do {
+          generation = calls;
+          await Promise.allSettled([...pending]);
+          await immediateTurn();
+        } while (pending.size > 0 || calls !== generation);
+      },
+    };
+  }
+
+  async function seedPromotionOnlyRun() {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Promotion retry", issuePrefix: `P${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Holder", role: "general", status: "idle", adapterType: "process", adapterConfig: {} });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "cancelled", contextSnapshot: { issueId } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Promotion retry", status: "in_review", assigneeAgentId: agentId, executionRunId: runId });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    return { companyId, agentId, issueId, run: run! };
+  }
+
+  async function seedPromotionReceipt() {
+    const fixture = await seedPromotionOnlyRun();
+    await db.update(companies).set({ defaultResponsibleUserId: "responsible-user" })
+      .where(eq(companies.id, fixture.companyId));
+    await db.insert(companyMemberships).values({ companyId: fixture.companyId, principalType: "user",
+      principalId: "responsible-user", status: "active", membershipRole: "member" });
+    const [recipient] = await db.insert(agents).values({ companyId: fixture.companyId, name: "Recipient",
+      role: "general", status: "idle", adapterType: "process", adapterConfig: {} }).returning();
+    await db.update(issues).set({ assigneeAgentId: recipient!.id }).where(eq(issues.id, fixture.issueId));
+    await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.run.id));
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: fixture.companyId,
+      agentId: recipient!.id, source: "automation", reason: "issue_execution_deferred",
+      status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { issueId: fixture.issueId, _paperclipWakeContext: {
+        issueId: fixture.issueId, wakeReason: "issue_assigned" } } }).returning();
+    return { ...fixture, recipient: recipient!, wake: wake! };
+  }
+
+  it.each([
+    "hydrated source", "finalized native source", "queue interrupt", "terminated recipient",
+    "subtree pause", "mixed live comments", "consumed comment", "routine owner",
+  ] as const)("settles promotion policy for %s before returning its durable outcome", async scenario => {
+    const { companyId, issueId, run, recipient, wake } = await seedPromotionReceipt();
+    const { control } = controlWithTransactionFaults([]);
+    let liveCommentId: string | undefined;
+    if (scenario === "finalized native source") {
+      await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId,
+        errorCode: "external_chat_continuation" }).where(eq(heartbeatRuns.id, run.id));
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: run.id, phase: "committed" });
+    }
+    if (scenario === "queue interrupt") {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId,
+        authorUserId: "responsible-user", body: "Finish this interrupted queue" }).returning();
+      await db.update(agentWakeupRequests).set({ requestedByActorType: "user", requestedByActorId: "responsible-user",
+        payload: withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
+          issueId, wakeReason: "issue_commented", wakeCommentIds: [comment!.id] } }, [comment!.id]),
+      }).where(eq(agentWakeupRequests.id, wake.id));
+      await db.update(heartbeatRuns).set({ agentId: recipient.id,
+        resultJson: { queuedCommentInterruptQueueId: wake.id,
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, run.id));
+    }
+    if (scenario === "terminated recipient") {
+      await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, recipient.id));
+    }
+    if (scenario === "subtree pause") {
+      const [hold] = await db.insert(issueTreeHolds).values({ companyId, rootIssueId: issueId, mode: "pause" }).returning();
+      await db.insert(issueTreeHoldMembers).values({ companyId, holdId: hold!.id, issueId,
+        issueTitle: "Promotion retry", issueStatus: "in_review", assigneeAgentId: recipient.id });
+    }
+    if (scenario === "mixed live comments" || scenario === "consumed comment") {
+      const at = new Date("2026-01-01T00:00:00Z");
+      await db.update(heartbeatRuns).set({ createdAt: new Date("2025-12-31T00:00:00Z"),
+        startedAt: new Date("2025-12-31T00:00:00Z"), finishedAt: new Date("2026-01-01T01:00:00Z") })
+        .where(eq(heartbeatRuns.id, run.id));
+      const [live, discarded] = await db.insert(issueComments).values([
+        { companyId, issueId, authorUserId: scenario === "mixed live comments" ? null : "responsible-user",
+          createdByRunId: scenario === "mixed live comments" ? run.id : null, body: "Deliver this", createdAt: at, updatedAt: at },
+        { companyId, issueId, authorUserId: "responsible-user", body: "Discarded", deletedAt: at, createdAt: at, updatedAt: at },
+      ]).returning();
+      liveCommentId = live!.id;
+      const commentIds = scenario === "mixed live comments" ? [discarded!.id, live!.id] : [live!.id];
+      await db.update(agentWakeupRequests).set({
+        requestedByActorType: "user", requestedByActorId: "responsible-user",
+        payload: withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
+          issueId, wakeReason: "issue_commented", wakeCommentIds: commentIds } }, commentIds),
+      }).where(eq(agentWakeupRequests.id, wake.id));
+      if (scenario === "consumed comment") {
+        await db.insert(heartbeatRuns).values({ companyId, agentId: recipient.id, status: "succeeded",
+          retryOfRunId: run.id, startedAt: new Date("2026-01-02T00:00:00Z"), finishedAt: new Date("2026-01-03T00:00:00Z"),
+          contextSnapshot: { issueId, wakeCommentIds: [live!.id] } });
+      }
+    }
+    if (scenario === "routine owner") {
+      await db.insert(authUsers).values({ id: "routine-owner", name: "Routine owner", email: "routine-owner@example.test",
+        createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "routine-owner",
+        status: "active", membershipRole: "member" });
+      const [routine] = await db.insert(routines).values({ companyId, title: "Saved routine",
+        responsibleUserId: "routine-owner", assigneeAgentId: recipient.id }).returning();
+      await db.update(issues).set({ originKind: "routine_execution", originId: routine!.id, originRunId: null })
+        .where(eq(issues.id, issueId));
+    }
+    const source = await heartbeat.getRun(run.id);
+    await control.releaseIssueExecutionAndPromote(
+      scenario === "hydrated source" ? { id: run.id, companyId } : source!,
+      { suppressImmediateRecovery: true, resumeStrandedQueue: scenario === "finalized native source" }, issueId,
+    );
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+    const rejected = ["terminated recipient", "subtree pause", "consumed comment"].includes(scenario);
+    if (rejected) {
+      expect(saved).toMatchObject({ status: scenario === "terminated recipient" ? "failed" : "cancelled", runId: null });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake.id))).toEqual([]);
+    } else {
+      expect(saved).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, saved!.runId!));
+      expect(promoted).toMatchObject({ agentId: recipient.id, status: "queued", sessionIdBefore: null,
+        responsibleUserId: scenario === "routine owner" ? "routine-owner" : "responsible-user" });
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionRunId).toBe(promoted!.id);
+      if (scenario === "mixed live comments") expect(promoted!.contextSnapshot?.wakeCommentIds).toEqual([liveCommentId]);
+    }
+  });
+
+  it.each(["execution blocker", "native review provenance"] as const)(
+    "revalidates a saved wake when a deadlock at %s precedes a new no-replay hold", async dependency => {
+      const { companyId, issueId, run, wake } = await seedPromotionReceipt();
+      if (dependency === "native review provenance") {
+        await db.update(agentWakeupRequests).set({ payload: { issueId, _paperclipWakeContext: {
+          issueId, wakeReason: "issue_assigned", nativeReviewInteractionId: randomUUID(), nativeReviewDecisionId: randomUUID(),
+        } } }).where(eq(agentWakeupRequests.id, wake.id));
+      }
+      const source = await heartbeat.getRun(run.id);
+      const { control } = controlWithTransactionFaults([]);
+      const deadlock = { code: "40P01" };
+      const fault = dependency === "execution blocker"
+        ? vi.spyOn(executionBlocker, "getExecutionBlocker").mockRejectedValueOnce(deadlock)
+        : vi.spyOn(nativeReview, "bindNativeReviewCommitterWakeToRun").mockRejectedValueOnce(deadlock);
+      const disarm = armRetryDelays(async () => {
+        await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+          kind: "active_run_watchdog", ownerType: "board", cause: "uncertain_provider_action",
+          status: "resolved", fingerprint: randomUUID(), evidence: { automaticRecovery: { replay: "blocked" } },
+          nextAction: "Do not replay the stopped turn.",
+        });
+      });
+      try {
+        await control.releaseIssueExecutionAndPromote(source!, { suppressImmediateRecovery: true }, issueId);
+        expect(mockRetryDelays.calls).toEqual([25]);
+        expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0])
+          .toMatchObject({ status: "deferred_issue_execution", runId: null });
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wake.id))).toEqual([]);
+      } finally { fault.mockRestore(); disarm(); }
+    },
+  );
+
+  describe("CE counterexamples (reviewer-added, scratch)", () => {
+    const promote = async (control: ReturnType<typeof createHeartbeatRunControl>, runId: string, issueId: string, options: Record<string, unknown> = { suppressImmediateRecovery: true }) =>
+      control.releaseIssueExecutionAndPromote((await heartbeat.getRun(runId))!, options as never, issueId);
+    const wakeState = async (id: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
+    const deferredStays = async (id: string) => expect(await wakeState(id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+
+    it("CE:F01 refuses a hydration reference whose company differs from the run", async () => {
+      const { issueId, run, wake } = await seedPromotionReceipt();
+      const { control } = controlWithTransactionFaults([]);
+      await control.releaseIssueExecutionAndPromote({ id: run.id, companyId: randomUUID() } as never, { suppressImmediateRecovery: true }, issueId);
+      await deferredStays(wake.id);
+    });
+
+    it("CE:F02 does not promote an issue of another company", async () => {
+      const a = await seedPromotionReceipt();
+      const b = await seedPromotionReceipt();
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, b.issueId));
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, b.issueId);
+      await deferredStays(b.wake.id);
+    });
+
+    it("CE:F03 does not promote onto an issue locked by another run", async () => {
+      const { companyId, agentId, issueId, run, wake } = await seedPromotionReceipt();
+      await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+      const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", finishedAt: new Date(), contextSnapshot: { issueId } }).returning();
+      await db.update(issues).set({ executionRunId: other!.id }).where(eq(issues.id, issueId));
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, run.id, issueId);
+      await deferredStays(wake.id);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.executionRunId).toBe(other!.id);
+    });
+
+    it("CE:F04 ignores a deferred wake of another company that names this issue", async () => {
+      const a = await seedPromotionReceipt();
+      const b = await seedPromotionReceipt();
+      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, a.wake.id));
+      const [alien] = await db.insert(agentWakeupRequests).values({ companyId: b.companyId, agentId: b.recipient.id, source: "automation",
+        reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+        payload: { issueId: a.issueId, _paperclipWakeContext: { issueId: a.issueId, wakeReason: "issue_assigned" } } }).returning();
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      await deferredStays(alien!.id);
+    });
+
+    it("CE:F09 refuses a same-company wake row whose agent belongs to another company", async () => {
+      const a = await seedPromotionReceipt();
+      const b = await seedPromotionReceipt();
+      await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, a.wake.id));
+      const [alien] = await db.insert(agentWakeupRequests).values({ companyId: a.companyId, agentId: b.recipient.id, source: "automation",
+        reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+        payload: { issueId: a.issueId, _paperclipWakeContext: { issueId: a.issueId, wakeReason: "issue_assigned" } } }).returning();
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      expect(await wakeState(alien!.id)).toMatchObject({ status: "failed" });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, alien!.id))).toEqual([]);
+    });
+
+    it("CE:F07 promotes the oldest deferred wake first", async () => {
+      const a = await seedPromotionReceipt();
+      const [newer] = await db.insert(agentWakeupRequests).values({ companyId: a.companyId, agentId: a.recipient.id, source: "automation",
+        reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+        requestedAt: new Date(Date.now() + 60_000),
+        payload: { issueId: a.issueId, _paperclipWakeContext: { issueId: a.issueId, wakeReason: "issue_assigned" } } }).returning();
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      expect(await wakeState(a.wake.id)).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      await deferredStays(newer!.id);
+    });
+
+    it("CE:F08 keeps a paused recipient's wake deferred", async () => {
+      const a = await seedPromotionReceipt();
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, a.recipient.id));
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      await deferredStays(a.wake.id);
+    });
+
+    it("CE:F19 publishes the queued live event for the promoted run", async () => {
+      const a = await seedPromotionReceipt();
+      const publish = vi.spyOn(liveEvents, "publishLiveEvent");
+      try {
+        const { control } = controlWithTransactionFaults([]);
+        await promote(control, a.run.id, a.issueId);
+        const saved = await wakeState(a.wake.id);
+        expect(publish).toHaveBeenCalledWith(expect.objectContaining({ type: "heartbeat.run.queued",
+          payload: expect.objectContaining({ runId: saved.runId, wakeupRequestId: a.wake.id }) }));
+      } finally { publish.mockRestore(); }
+    });
+
+    it("CE:F20 stranded sweep skips an unfinished source", async () => {
+      const a = await seedPromotionReceipt();
+      await db.update(heartbeatRuns).set({ finishedAt: null }).where(eq(heartbeatRuns.id, a.run.id));
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
+      await deferredStays(a.wake.id);
+    });
+
+    it("CE:F21 stranded sweep skips a native source without a committed finalization", async () => {
+      const a = await seedPromotionReceipt();
+      await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: a.issueId }).where(eq(heartbeatRuns.id, a.run.id));
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
+      await deferredStays(a.wake.id);
+    });
+
+    it("CE:F22 stranded sweep skips a source with pending cleanup", async () => {
+      const a = await seedPromotionReceipt();
+      const pending = vi.spyOn(executionBlocker, "hasPendingRunCleanup").mockResolvedValue(true);
+      try {
+        const { control } = controlWithTransactionFaults([]);
+        await promote(control, a.run.id, a.issueId, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
+        await deferredStays(a.wake.id);
+      } finally { pending.mockRestore(); }
+    });
+
+    it("CE:F33 a promotion visit locks only the promoted issue", async () => {
+      const a = await seedPromotionReceipt();
+      const siblingId = randomUUID();
+      await db.insert(issues).values({ id: siblingId, companyId: a.companyId, title: "Sibling still pointing at the run",
+        status: "in_review", assigneeAgentId: a.agentId, executionRunId: a.run.id });
+      const barrier = new EventEmitter();
+      const entered = once(barrier, "entered");
+      const closer = db.transaction(async tx => {
+        const [backend] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+        await tx.execute(sql`select id from issues where id = ${siblingId} for update`);
+        const released = once(barrier, "release");
+        barrier.emit("entered", backend.pid);
+        await released;
+      });
+      const [closerPid] = await entered;
+      const { control } = controlWithTransactionFaults([]);
+      let settled = false;
+      const promotion = promote(control, a.run.id, a.issueId).then(() => { settled = true; });
+      let blocked = false;
+      try {
+        for (; !settled; ) {
+          const waiting = await db.execute(sql`SELECT pid FROM pg_stat_activity
+            WHERE datname = current_database() AND ${closerPid} = ANY(pg_blocking_pids(pid))`);
+          if (waiting.length > 0) { blocked = true; break; }
+          await immediateTurn();
+        }
+      } finally { barrier.emit("release"); await closer; await promotion; }
+      expect(blocked, "promotion of one issue must not wait on another issue's row lock").toBe(false);
+      expect(await wakeState(a.wake.id)).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+    });
+  });
+
+  it("F14 retains a deferred wake while the execution owner is active", async () => {
+    const a = await seedPromotionReceipt();
+    const owner = vi.spyOn(executionBlocker, "getExecutionBlocker").mockResolvedValue({
+      recoveryActionId: null, runId: a.run.id, agentId: a.agentId,
+      cause: "execution_owner_active", nextAction: "Wait for the execution owner to release.",
+    });
+    try {
+      const { control } = controlWithTransactionFaults([]);
+      await control.releaseIssueExecutionAndPromote((await heartbeat.getRun(a.run.id))!, { suppressImmediateRecovery: true }, a.issueId);
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, a.wake.id)))[0])
+        .toMatchObject({ status: "deferred_issue_execution", runId: null });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, a.wake.id))).toEqual([]);
+    } finally { owner.mockRestore(); }
+  });
+
+  it("F16 rejects an unresolved promoted responsible user before saving a run", async () => {
+    const a = await seedPromotionReceipt();
+    await db.update(companies).set({ defaultResponsibleUserId: null }).where(eq(companies.id, a.companyId));
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, a.companyId));
+    const { control } = controlWithTransactionFaults([]);
+    await expect(control.releaseIssueExecutionAndPromote((await heartbeat.getRun(a.run.id))!,
+      { suppressImmediateRecovery: true }, a.issueId)).rejects.toMatchObject({ status: 422 });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, a.wake.id)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, a.wake.id))).toEqual([]);
+  });
+
+  it("F18 leaves recovery to the primary release rather than a promotion-only visit", async () => {
+    const a = await seedPromotionReceipt();
+    await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.id, a.wake.id));
+    await db.update(issues).set({ status: "in_progress", assigneeAgentId: a.agentId, executionRunId: null })
+      .where(eq(issues.id, a.issueId));
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "workspace_validation_failed" })
+      .where(eq(heartbeatRuns.id, a.run.id));
+    const dependencies = callbacks(db);
+    const control = createHeartbeatRunControl(db, {
+      ...dependencies,
+      recovery: recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }),
+    });
+    const source = (await heartbeat.getRun(a.run.id))!;
+    await control.releaseIssueExecutionAndPromote(source, {}, a.issueId);
+    expect((await db.select().from(issues).where(eq(issues.id, a.issueId)))[0])
+      .toMatchObject({ status: "in_progress", executionRunId: null });
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, a.issueId))).toEqual([]);
+    await control.releaseIssueExecutionAndPromote(source, {});
+    expect((await db.select().from(issues).where(eq(issues.id, a.issueId)))[0])
+      .toMatchObject({ status: "blocked" });
+  });
+
+  it("recognizes a direct deadlock without a cause", async () => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const { control, calls } = controlWithTransactionFaults([{ code: "40P01" }, { code: "40P01" }]);
+    const disarm = armRetryDelays();
+    try {
+      await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId);
+      expect(calls()).toBe(3);
+      expect(mockRetryDelays.calls).toEqual([25, 50]);
+    } finally { disarm(); }
+  });
+
+  it.each([
+    ["a direct deadlock with an unrelated cause", { code: "40P01", cause: { code: "40001" } }, true],
+    ["a cause deadlock with an unrelated direct code", { code: "40001", cause: { code: "40P01" } }, true],
+    ["a serialization failure", { code: "40001" }, false],
+    ["an unrelated cause", { cause: { code: "40001" } }, false],
+    ["a missing code", {}, false],
+    ["a null error", null, false],
+    ["a primitive error", "40P01", false],
+    ["an array error", [{ code: "40P01" }], false],
+    ["an array with a code property", Object.assign([], { code: "40P01" }), false],
+    ["an array cause with a code property", { cause: Object.assign([], { code: "40P01" }) }, false],
+    ["a partial code", { code: "40P01-extra" }, false],
+    ["a null cause", { cause: null }, false],
+  ] as const)("preserves the retry outcome and error identity for %s", async (_label, fault, retryable) => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const { control, calls } = controlWithTransactionFaults([fault]);
+    const disarm = armRetryDelays();
+    try {
+      const outcome = await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId)
+        .then(() => ({ ok: true }), error => ({ ok: false, error }));
+      expect(outcome).toEqual(retryable ? { ok: true } : { ok: false, error: fault });
+      if (!retryable) expect("error" in outcome && outcome.error).toBe(fault);
+      expect(calls()).toBe(retryable ? 2 : 1);
+      expect(mockRetryDelays.calls).toEqual(retryable ? [25] : []);
+    } finally { disarm(); }
+  });
+
+  it("dispatches the committed promotion result after a retry", async () => {
+    const { reviewerAgentId, issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, holderRunId));
+    const holder = await heartbeat.getRun(holderRunId);
+    const { control, calls, dependencies } = controlWithTransactionFaults([{ code: "40P01" }]);
+    const disarm = armRetryDelays();
+    const dispatch = Promise.withResolvers<(typeof heartbeatRuns.$inferSelect)[]>();
+    const entered = Promise.withResolvers<void>();
+    vi.mocked(dependencies.startNextQueuedRunForAgent).mockImplementationOnce(() => {
+      entered.resolve();
+      return dispatch.promise;
+    });
+    let settled = false;
+    const release = control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true }, issueId)
+      .then(() => { settled = true; return null; }, error => { settled = true; return error; });
+    try {
+      await Promise.race([entered.promise,
+        release.then(() => { throw new Error("expected dispatch before release settlement"); })]);
+      await immediateTurn();
+      expect(settled).toBe(false);
+      expect(calls()).toBe(2);
+      const [promoted] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, deferred!.id));
+      expect(promoted).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      expect(promoted.runId).toBeTruthy();
+      expect(await heartbeat.getRun(promoted.runId!)).toMatchObject({
+        sessionIdBefore: null, responsibleUserId: "responsible-user",
+      });
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionRunId).toBe(promoted.runId);
+      expect(dependencies.startNextQueuedRunForAgent).toHaveBeenCalledExactlyOnceWith(reviewerAgentId);
+    } finally {
+      dispatch.resolve([]);
+      expect(await release).toBeNull();
+      disarm();
+    }
+  });
+
+  it("waits for the issue row before reading a concurrent close on a retry", async () => {
+    const { reviewerAgentId, issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, holderRunId));
+    const holder = await heartbeat.getRun(holderRunId);
+    const { control, calls } = controlWithTransactionFaults([{ code: "40P01" }]);
+    const barrier = new EventEmitter();
+    const entered = once(barrier, "entered");
+    const closer = db.transaction(async tx => {
+      const [backend] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+      await tx.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+      const released = once(barrier, "release");
+      barrier.emit("entered", backend.pid);
+      await released;
+    });
+    const [closerPid] = await entered;
+    const disarm = armRetryDelays();
+    const promotion = control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true }, issueId)
+      .then(() => null, error => error);
+    let promotionSettled = false;
+    void promotion.then(() => { promotionSettled = true; });
+    try {
+      for (;;) {
+        const waiting = await db.execute(sql`SELECT pid FROM pg_stat_activity
+          WHERE datname = current_database() AND ${closerPid} = ANY(pg_blocking_pids(pid))`);
+        if (waiting.length > 0) { expect(waiting).toHaveLength(1); break; }
+        expect(promotionSettled, "promotion must reach the held row before it settles").toBe(false);
+      }
+    } finally {
+      barrier.emit("release");
+      await closer;
+      await promotion;
+      disarm();
+    }
+    expect(await promotion).toBeNull();
+    expect(calls()).toBe(2);
+    expect(mockRetryDelays.calls).toEqual([25]);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("done");
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.agentId, reviewerAgentId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+    ))).toEqual([]);
+  });
+
+  it("applies the cancelled-issue gate on a retry after a deadlock", async () => {
+    const { issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await installRetryFaults(issueId, deferred!.id, ["40P01"]);
+    const disarm = armRetryDelays(async () => {
+      await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
+    });
+    try {
+      await directPromotion(holderRunId, issueId);
+      expect(await retryFaultAttempts()).toBe(1);
+      expect(mockRetryDelays.calls).toEqual([25]);
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)))[0])
+        .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    } finally { disarm(); await dropRetryFaults(); }
+  });
+
+  it.each(["sibling", "linked"] as const)("awaits %s retry settlement before completing the primary release", async kind => {
+    const { reviewerAgentId, issueId, holderRunId, deferred } = await seedSavedHandoff();
+    await db.update(heartbeatRuns).set({
+      status: "cancelled", finishedAt: new Date(),
+      ...(kind === "linked" ? { agentId: reviewerAgentId, contextSnapshot: {} } : {}),
+    }).where(eq(heartbeatRuns.id, holderRunId));
+    if (kind === "linked") {
+      await db.update(issues).set({ executionRunId: null, originRunId: holderRunId })
+        .where(eq(issues.id, issueId));
+    }
+    const holder = await heartbeat.getRun(holderRunId);
+    const { control, dependencies, settle } = controlWithTransactionFaults([{ code: "40P01" }], 1);
+    dependencies.getRun.mockResolvedValue(holder);
+    const delays = controlRetryDelays();
+    let settled = false;
+    const release = control.releaseIssueExecutionAndPromote(holder!, { suppressImmediateRecovery: true })
+      .then(() => { settled = true; return null; }, error => { settled = true; return error; });
+    try {
+      const delay = await delays.next(release);
+      expect(delay.ms).toBe(25);
+      await immediateTurn();
+      expect(settled).toBe(false);
+      delay.resolve();
+      expect(await release).toBeNull();
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, deferred!.id)))[0])
+        .toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+    } finally {
+      delays.releaseAll();
+      await release;
+      await settle();
+      delays.restore();
+    }
+  });
+
+  it("retries a promotion-only transaction when only the immediate cause is a deadlock", async () => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const { control, calls } = controlWithTransactionFaults([
+      { cause: { code: "40P01" } }, { cause: { code: "40P01" } },
+    ]);
+    const disarm = armRetryDelays();
+    try {
+      await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId);
+      expect(calls()).toBe(3);
+      expect(mockRetryDelays.calls).toEqual([25, 50]);
+    } finally { disarm(); }
+  });
+
+  it("throws the last synthetic error identity after a deadlock then a serialization failure", async () => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const first = { cause: { code: "40P01" } };
+    const second = { cause: { code: "40001" } };
+    const { control, calls } = controlWithTransactionFaults([first, second]);
+    const disarm = armRetryDelays();
+    try {
+      const error = await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId)
+        .catch(caught => caught);
+      expect(error).toBe(second);
+      expect(calls()).toBe(2);
+      expect(mockRetryDelays.calls).toEqual([25]);
+    } finally { disarm(); }
+  });
+
+  it("does not retry when a deadlock is only at cause depth two", async () => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const deep = { cause: { code: "57000", cause: { code: "40P01" } } };
+    const { control, calls } = controlWithTransactionFaults([deep]);
+    const disarm = armRetryDelays();
+    try {
+      const error = await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId)
+        .catch(caught => caught);
+      expect(error).toBe(deep);
+      expect(calls()).toBe(1);
+      expect(mockRetryDelays.calls).toEqual([]);
+    } finally { disarm(); }
+  });
+
+  it("does not retry the primary release transaction on a deadlock", async () => {
+    const { run } = await seedPromotionOnlyRun();
+    const deadlock = { cause: { code: "40P01" } };
+    const { control, calls } = controlWithTransactionFaults([deadlock]);
+    const disarm = armRetryDelays();
+    try {
+      const error = await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true })
+        .catch(caught => caught);
+      expect(error).toBe(deadlock);
+      expect(calls()).toBe(1);
+      expect(mockRetryDelays.calls).toEqual([]);
+    } finally { disarm(); }
+  });
+
+  it("does not start the next promotion attempt before the matching backoff sleep resolves", async () => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const { control, calls } = controlWithTransactionFaults([
+      { cause: { code: "40P01" } }, { cause: { code: "40P01" } },
+    ]);
+    const delays = controlRetryDelays();
+    const release = control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId)
+      .then(() => null, error => error);
+    try {
+      const first = await delays.next(release);
+      expect(first.ms).toBe(25);
+      await immediateTurn();
+      expect(calls()).toBe(1);
+      first.resolve();
+      const second = await delays.next(release);
+      expect(second.ms).toBe(50);
+      expect(mockRetryDelays.calls).toEqual([25, 50]);
+      await immediateTurn();
+      expect(calls()).toBe(2);
+      second.resolve();
+      expect(await release).toBeNull();
+      expect(calls()).toBe(3);
+    } finally {
+      delays.releaseAll();
+      await release;
+      delays.restore();
+    }
+  });
+
+  it("leaves no pending timer from the promotion retry after settlement", async () => {
+    const { issueId, run } = await seedPromotionOnlyRun();
+    const { control, calls } = controlWithTransactionFaults([
+      { cause: { code: "40P01" } }, { cause: { code: "40P01" } },
+    ], 0, async () => null);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const disarm = armRetryDelays();
+    try {
+      await control.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true }, issueId);
+      expect(calls()).toBe(3);
+      expect(mockRetryDelays.calls).toEqual([25, 50]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      disarm();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
   });
 
   // A resolved issuer without matching issue context still gets the normal
@@ -1960,4 +2897,279 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       );
     });
   });
+
+  describe("promotion guard depth: authority, sweep eligibility, and promoted state", () => {
+    const promote = async (control: ReturnType<typeof createHeartbeatRunControl>, runId: string, issueId: string, options: Record<string, unknown> = { suppressImmediateRecovery: true }) =>
+      control.releaseIssueExecutionAndPromote((await heartbeat.getRun(runId))!, options as never, issueId);
+    const wakeState = async (id: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
+    const deferredStays = async (id: string) => expect(await wakeState(id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    const issueRow = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0]!;
+    const blockerStub = (a: { run: { id: string }; agentId: string }, cause: string) => vi.spyOn(executionBlocker, "getExecutionBlocker").mockResolvedValue({
+      recoveryActionId: null, runId: a.run.id, agentId: a.agentId, cause, nextAction: "stub" } as never);
+
+    it("RA2:N01 a promotion visit never waits on another company's issue row", async () => {
+      const a = await seedPromotionReceipt();
+      const b = await seedPromotionReceipt();
+      const barrier = new EventEmitter();
+      const entered = once(barrier, "entered");
+      const closer = db.transaction(async tx => {
+        const [backend] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+        await tx.execute(sql`select id from issues where id = ${b.issueId} for update`);
+        const released = once(barrier, "release");
+        barrier.emit("entered", backend.pid);
+        await released;
+      });
+      const [closerPid] = await entered;
+      const { control } = controlWithTransactionFaults([]);
+      let settled = false;
+      const promotion = promote(control, a.run.id, b.issueId).then(() => { settled = true; });
+      let blocked = false;
+      try {
+        for (; !settled; ) {
+          const waiting = await db.execute(sql`SELECT pid FROM pg_stat_activity
+            WHERE datname = current_database() AND ${closerPid} = ANY(pg_blocking_pids(pid))`);
+          if (waiting.length > 0) { blocked = true; break; }
+          await immediateTurn();
+        }
+      } finally { barrier.emit("release"); await closer; await promotion; }
+      expect(blocked, "a promotion visit must not lock another company's issue row").toBe(false);
+      await deferredStays(b.wake.id);
+    });
+
+    it("RA2:N03 stranded sweep skips a finished-at source whose status is not terminal", async () => {
+      const a = await seedPromotionReceipt();
+      await db.update(issues).set({ assigneeAgentId: a.agentId }).where(eq(issues.id, a.issueId));
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, a.run.id));
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
+      await deferredStays(a.wake.id);
+    });
+
+    it("RA2:N05 stranded sweep ignores a finalization of a different native issue", async () => {
+      const a = await seedPromotionReceipt();
+      const otherIssueId = randomUUID();
+      await db.insert(issues).values({ id: otherIssueId, companyId: a.companyId, title: "Native source issue", status: "in_review", assigneeAgentId: a.agentId });
+      await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: otherIssueId }).where(eq(heartbeatRuns.id, a.run.id));
+      await db.insert(nativeRunFinalizations).values({ companyId: a.companyId, issueId: otherIssueId, runId: a.run.id, phase: "committed" });
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
+      await deferredStays(a.wake.id);
+    });
+
+    it("RA2:N06 stranded sweep waits for a committed native finalization", async () => {
+      const a = await seedPromotionReceipt();
+      await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: a.issueId }).where(eq(heartbeatRuns.id, a.run.id));
+      await db.insert(nativeRunFinalizations).values({ companyId: a.companyId, issueId: a.issueId, runId: a.run.id, phase: "applied" });
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
+      await deferredStays(a.wake.id);
+    });
+
+    it("RA2:N07 stranded sweep honours pending cleanup keyed by the source run", async () => {
+      const a = await seedPromotionReceipt();
+      const pending = vi.spyOn(executionBlocker, "hasPendingRunCleanup").mockImplementation(async (_db, _companyId, runId) => runId === a.run.id);
+      try {
+        const { control } = controlWithTransactionFaults([]);
+        await promote(control, a.run.id, a.issueId, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
+        await deferredStays(a.wake.id);
+      } finally { pending.mockRestore(); }
+    });
+
+    it("RA2:N08 a no-replay hold needs replay=blocked evidence", async () => {
+      const a = await seedPromotionReceipt();
+      await db.insert(issueRecoveryActions).values({ companyId: a.companyId, sourceIssueId: a.issueId,
+        kind: "active_run_watchdog", ownerType: "board", cause: "uncertain_provider_action", status: "resolved",
+        fingerprint: randomUUID(), evidence: { automaticRecovery: { replay: "allowed" } }, nextAction: "Replay is allowed." });
+      const blocker = blockerStub(a, "uncertain_provider_action");
+      try {
+        const { control } = controlWithTransactionFaults([]);
+        await promote(control, a.run.id, a.issueId);
+        expect(await wakeState(a.wake.id)).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      } finally { blocker.mockRestore(); }
+    });
+
+    it("RA2:N09 a no-replay hold on another issue does not hold this issue", async () => {
+      const a = await seedPromotionReceipt();
+      const otherIssueId = randomUUID();
+      await db.insert(issues).values({ id: otherIssueId, companyId: a.companyId, title: "Other issue", status: "in_review", assigneeAgentId: a.agentId });
+      await db.insert(issueRecoveryActions).values({ companyId: a.companyId, sourceIssueId: otherIssueId,
+        kind: "active_run_watchdog", ownerType: "board", cause: "uncertain_provider_action", status: "resolved",
+        fingerprint: randomUUID(), evidence: { automaticRecovery: { replay: "blocked" } }, nextAction: "Do not replay." });
+      const blocker = blockerStub(a, "uncertain_provider_action");
+      try {
+        const { control } = controlWithTransactionFaults([]);
+        await promote(control, a.run.id, a.issueId);
+        expect(await wakeState(a.wake.id)).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      } finally { blocker.mockRestore(); }
+    });
+
+    const interruptFixture = async (runAgentIsWakeAgent: boolean) => {
+      const a = await seedPromotionReceipt();
+      const [older] = await db.insert(agentWakeupRequests).values({ companyId: a.companyId, agentId: a.recipient.id, source: "automation",
+        reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+        requestedAt: new Date(Date.now() - 60_000),
+        payload: { issueId: a.issueId, _paperclipWakeContext: { issueId: a.issueId, wakeReason: "issue_assigned" } } }).returning();
+      await db.update(heartbeatRuns).set({ ...(runAgentIsWakeAgent ? { agentId: a.recipient.id } : {}),
+        resultJson: { queuedCommentInterruptQueueId: a.wake.id, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } })
+        .where(eq(heartbeatRuns.id, a.run.id));
+      return { a, older: older! };
+    };
+
+    it("RA2:N10 a queue interrupt promotes only its own pending queue", async () => {
+      const { a, older } = await interruptFixture(true);
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      expect(await wakeState(a.wake.id)).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      await deferredStays(older.id);
+    });
+
+    it("RA2:N11 a queue interrupt authorizes only the interrupted agent's queue", async () => {
+      const { a } = await interruptFixture(false);
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      await deferredStays(a.wake.id);
+    });
+
+    it("RA2:N15 a promoted wake for a non-assignee does not take the issue's execution lock", async () => {
+      const a = await seedPromotionReceipt();
+      await db.update(issues).set({ assigneeAgentId: a.agentId }).where(eq(issues.id, a.issueId));
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      const saved = await wakeState(a.wake.id);
+      expect(saved).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      expect((await issueRow(a.issueId)).executionRunId).not.toBe(saved.runId);
+    });
+
+    const withWakeContext = async (a: { issueId: string; wake: { id: string } }, extra: Record<string, unknown>) =>
+      db.update(agentWakeupRequests).set({ payload: { issueId: a.issueId, _paperclipWakeContext: { issueId: a.issueId, wakeReason: "issue_assigned", ...extra } } })
+        .where(eq(agentWakeupRequests.id, a.wake.id));
+
+    it("RA2:N16 a promoted run resumes the saved session", async () => {
+      const a = await seedPromotionReceipt();
+      await withWakeContext(a, { resumeSessionDisplayId: "ra2-session" });
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      const saved = await wakeState(a.wake.id);
+      const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, saved.runId!));
+      expect(promoted).toMatchObject({ sessionIdBefore: "ra2-session" });
+    });
+
+    it("RA2:N17 a promoted run keeps its continuation attempt", async () => {
+      const a = await seedPromotionReceipt();
+      await withWakeContext(a, { livenessContinuationAttempt: 2 });
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      const saved = await wakeState(a.wake.id);
+      const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, saved.runId!));
+      expect(promoted).toMatchObject({ continuationAttempt: 2 });
+    });
+
+    it("RA2:N18-19 a promotion stamps the lock time and agent name key", async () => {
+      const a = await seedPromotionReceipt();
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      const saved = await wakeState(a.wake.id);
+      const row = await issueRow(a.issueId);
+      expect(row.executionRunId).toBe(saved.runId);
+      expect(row.executionLockedAt).not.toBeNull();
+      expect(row.executionAgentNameKey).toBe("recipient");
+    });
+
+    it("RA2:N22 the queued live event names the promoted run's agent and source", async () => {
+      const a = await seedPromotionReceipt();
+      const publish = vi.spyOn(liveEvents, "publishLiveEvent");
+      try {
+        const { control } = controlWithTransactionFaults([]);
+        await promote(control, a.run.id, a.issueId);
+        const saved = await wakeState(a.wake.id);
+        expect(publish).toHaveBeenCalledWith(expect.objectContaining({ type: "heartbeat.run.queued", companyId: a.companyId,
+          payload: expect.objectContaining({ runId: saved.runId, agentId: a.recipient.id, invocationSource: "automation", wakeupRequestId: a.wake.id }) }));
+      } finally { publish.mockRestore(); }
+    });
+
+    it("RA2:N24 a server error from the retry authority rolls the promotion back", async () => {
+      const a = await seedPromotionReceipt();
+      const authorize = vi.spyOn(durableChat, "authorizeFailedChatRunRetryWake").mockRejectedValue(new HttpError(503, "authority unavailable"));
+      try {
+        const { control } = controlWithTransactionFaults([]);
+        await expect(promote(control, a.run.id, a.issueId)).rejects.toMatchObject({ status: 503 });
+        await deferredStays(a.wake.id);
+      } finally { authorize.mockRestore(); }
+    });
+
+    it("RA2:N25 a revoked failed-chat retry is cancelled, not rolled back", async () => {
+      const a = await seedPromotionReceipt();
+      const authorize = vi.spyOn(durableChat, "authorizeFailedChatRunRetryWake")
+        .mockRejectedValue(new durableChat.FailedChatRunRetryAuthorizationError());
+      try {
+        const { control } = controlWithTransactionFaults([]);
+        await promote(control, a.run.id, a.issueId);
+        expect(await wakeState(a.wake.id)).toMatchObject({ status: "cancelled", runId: null });
+      } finally { authorize.mockRestore(); }
+    });
+  });
+
+
+  describe("promotion guard depth: active holders and wake ordering", () => {
+    const promote = async (control: ReturnType<typeof createHeartbeatRunControl>, runId: string, issueId: string, options: Record<string, unknown> = { suppressImmediateRecovery: true }) =>
+      control.releaseIssueExecutionAndPromote((await heartbeat.getRun(runId))!, options as never, issueId);
+    const wakeState = async (id: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
+    const deferredStays = async (id: string) => expect(await wakeState(id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+
+    it("RA3:N27 a queued holder does not hold back a same-assignee promotion", async () => {
+      const a = await seedPromotionReceipt();
+      await db.insert(heartbeatRuns).values({ companyId: a.companyId, agentId: a.recipient.id, status: "queued", contextSnapshot: { issueId: a.issueId } });
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      expect(await wakeState(a.wake.id)).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+    });
+
+    it("RA3:N27c a running holder holds back a same-assignee promotion (control)", async () => {
+      const a = await seedPromotionReceipt();
+      await db.insert(heartbeatRuns).values({ companyId: a.companyId, agentId: a.recipient.id, status: "running", startedAt: new Date(), contextSnapshot: { issueId: a.issueId } });
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      await deferredStays(a.wake.id);
+    });
+
+    it("RA3:N28 an agent reporting to another company's agent is not invokable", async () => {
+      const a = await seedPromotionReceipt();
+      const b = await seedPromotionReceipt();
+      await db.update(agents).set({ reportsTo: b.recipient.id }).where(eq(agents.id, a.recipient.id));
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      expect(await wakeState(a.wake.id)).toMatchObject({ status: "failed" });
+    });
+
+    it("RA3:N30 the oldest requestedAt is promoted even when it was inserted later", async () => {
+      const a = await seedPromotionReceipt();
+      const [older] = await db.insert(agentWakeupRequests).values({ companyId: a.companyId, agentId: a.recipient.id, source: "automation",
+        reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "system",
+        requestedAt: new Date(Date.now() - 60_000),
+        payload: { issueId: a.issueId, _paperclipWakeContext: { issueId: a.issueId, wakeReason: "issue_assigned" } } }).returning();
+      const { control } = controlWithTransactionFaults([]);
+      await promote(control, a.run.id, a.issueId);
+      expect(await wakeState(older!.id)).toMatchObject({ status: "queued", reason: "issue_execution_promoted" });
+      await deferredStays(a.wake.id);
+    });
+
+    it("RA3:N13 a same-agent wake held for the execution owner replaces primary recovery", async () => {
+      const a = await seedPromotionReceipt();
+      await db.update(agentWakeupRequests).set({ agentId: a.agentId }).where(eq(agentWakeupRequests.id, a.wake.id));
+      await db.update(issues).set({ status: "in_progress", assigneeAgentId: a.agentId, executionRunId: null }).where(eq(issues.id, a.issueId));
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "adapter_failed" }).where(eq(heartbeatRuns.id, a.run.id));
+      const owner = vi.spyOn(executionBlocker, "getExecutionBlocker").mockResolvedValue({
+        recoveryActionId: null, runId: a.run.id, agentId: a.agentId, cause: "execution_owner_active", nextAction: "stub" } as never);
+      try {
+        const dependencies = callbacks(db);
+        const control = createHeartbeatRunControl(db, { ...dependencies, recovery: recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }) });
+        const source = (await heartbeat.getRun(a.run.id))!;
+        await control.releaseIssueExecutionAndPromote(source, {});
+        await deferredStays(a.wake.id);
+        expect((await db.select().from(issues).where(eq(issues.id, a.issueId)))[0]).toMatchObject({ status: "in_progress" });
+        expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, a.issueId))).toEqual([]);
+      } finally { owner.mockRestore(); }
+    });
+  });
+
 });

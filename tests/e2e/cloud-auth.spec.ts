@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
+import { test } from "./helpers/routed-test";
 
 test.use({ trace: "retain-on-failure" });
 
@@ -28,6 +29,8 @@ for (const cloudOrigin of ["https://my.paperclip.app", "https://my-staging.paper
           }
         }).observe(document, { childList: true, subtree: true });
       });
+      // Read health once: a fetch inside the route handler can still be in
+      // flight at teardown, where its response is disposed.
       const healthResponse = await request.get("/api/health");
       expect(healthResponse.ok()).toBe(true);
       const cloudHealth = {
