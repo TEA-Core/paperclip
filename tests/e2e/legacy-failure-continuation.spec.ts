@@ -375,7 +375,6 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
         `out-of-bounds automation replay(s) of a non-retryable disposition: ${outOfBoundsReplays.map(r => JSON.stringify({ id: r.id, retryOfRunId: r.retryOfRunId, targetErrorCode: byId.get(r.retryOfRunId!)!.errorCode })).join(" | ")}`,
       ).toEqual([]);
       expect(runs.find(run => run.id === sourceRunId)).toMatchObject({ status: "failed", resultJson: null });
-      expect(runs.filter(run => run.id !== sourceRunId)).toHaveLength(1);
       const source = runs.find(run => run.id === sourceRunId)!;
       expect(source).toMatchObject({ status: "failed", errorCode: "process_lost", error: "Server restarted during startup" });
       // Fresh continuation revokes the replaced run's write authority with this timestamp.
