@@ -693,6 +693,9 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     } else {
       await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.id, lease.id));
     }
+    // A lost provider reply is one ambiguous attempt here. The durable
+    // finalizer, rather than this run's failure handler, owns its replay.
+    if (failure === "lost reply") expect(dispatch).toHaveBeenCalledTimes(1);
     retry = true;
     await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, run.id));
     await expect(resumeNativeWorkspaceFinalization({ db, runId: run.id, pluginWorkerManager: workers })).resolves.toMatchObject({

@@ -303,6 +303,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   let adapterFinalizeOutcome: "succeeded" | "failed" | null = null;
   let preserveRunGatewayTokens = false;
   let pluginWorkspaceFinalization: Record<string, unknown> | null = null;
+  let pluginWorkspaceFinalizationAttempted = false;
   let pluginWorkspaceFinalizationPlan: Awaited<ReturnType<typeof resolvePluginWorkspaceFinalization>>;
   let pluginWorkspaceFinalizationRecord: typeof persistedExecutionWorkspace;
   let pluginWorkspacePlacementFailed = false;
@@ -310,6 +311,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     workspaceRecord: typeof persistedExecutionWorkspace,
     plan: Awaited<ReturnType<typeof resolvePluginWorkspaceFinalization>>,
   ) => {
+    if (workspaceRecord?.providerType === "plugin") pluginWorkspaceFinalizationAttempted = true;
     pluginWorkspaceFinalization = workspaceRecord
       ? await inspectPluginWorkspaceForFinalization(db, options.pluginWorkerManager, workspaceRecord, agent.id, run.id, { taskLease: null, plan })
       : null;
@@ -1276,7 +1278,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       : null;
     let settleAcceptedResult = acceptedResult !== null;
     try {
-      await recordWorkspaceFinalize(settleAcceptedResult ? "succeeded" : "failed", settleAcceptedResult
+      // The recorder has already terminalized an attempted plugin operation.
+      // Re-entering here would dispatch the same ambiguous finalize twice in
+      // one run, before the durable finalizer gets its bounded retry.
+      if (!pluginWorkspaceFinalizationAttempted) await recordWorkspaceFinalize(settleAcceptedResult ? "succeeded" : "failed", settleAcceptedResult
         ? { runnerSettlementDiagnostic: postResultFailure }
         : {
             errorMessage: identityRedactor.redact(
