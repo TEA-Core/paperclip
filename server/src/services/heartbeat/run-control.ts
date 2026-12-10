@@ -4056,7 +4056,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               : persistedCancellationRun && readNativeStartupCleanup(persistedCancellationRun) ? and(nativeRunnerOwnershipNotHeldCondition(),
                 sql`not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${run.id} and ${nativeRunFinalizations.resultId} is not null)`)
                 : undefined,
-              run.runtimeMode === "native" ? sql`coalesce(${heartbeatRuns.resultJson}->'nativeStartupCleanup'->>'state', '') <> 'pending'` : undefined),
+                run.runtimeMode === "native" ? sql`coalesce(${heartbeatRuns.resultJson}->'nativeStartupCleanup'->>'state', '') <> 'pending'` : undefined),
+            // The fork's ordinary-claim race commits an internal cancellation
+            // before waiting for the issue row. Board Stop remains bounded even
+            // when it suppresses automatic recovery after cancellation.
+            options.suppressImmediateRecovery && options.resultJson?.cancelledByActorType !== "user"
+              ? { commitQueuedCancellationBeforeIssueLock: true }
+              : undefined,
           );
         } catch (error) {
           if (processCancellationSettlement) {

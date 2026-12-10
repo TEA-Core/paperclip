@@ -191,7 +191,8 @@ describeEmbeddedPostgres("Stop on a task whose run is still waiting in line", ()
   const stopCallers = [
     { caller: "control plane", reason: "Cancelled by control plane", options: undefined },
     { caller: "board", reason: "Cancelled by a board operator",
-      options: { resultJson: { cancelledByActorType: "user", cancelledByUserId: "responsible-user" } } },
+      options: { suppressImmediateRecovery: true,
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: "responsible-user" } } },
   ] as const;
 
   it.each(stopCallers)("stops a waiting legacy run for the $caller when another writer briefly holds its task row past the lock timeout", async ({ reason, options }) => {

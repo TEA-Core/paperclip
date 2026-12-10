@@ -1295,6 +1295,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        * (`lockNativeExecutionLeaseForReacquire`), so exactly one side wins.
        */
       onlyWhileNativeLeaseLapsed?: true;
+      /** An internal cancellation must commit before a blocked ordinary claim can start. */
+      commitQueuedCancellationBeforeIssueLock?: true;
     },
   ) {
     // fromStatuses can name a terminal status as its own source (for example,
@@ -1356,17 +1358,19 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       !previousStatus.processPid;
     const cancelledBeforeStart = canCancelBeforeStart && previousStatus
         ? await retryTransientLockContention(() => writeRunStatus(status, previousStatus, async writer => {
-            const contextIssueId = readNonEmptyString(parseObject(previousStatus.contextSnapshot).issueId);
-            const [settings] = await writer.execute(sql`select current_setting('lock_timeout') as lock_timeout`);
-            await writer.execute(sql`select set_config('lock_timeout', '1000', true)`);
-            await writer.execute(contextIssueId
-              ? sql`select id from issues where company_id = ${previousStatus.companyId}
-                  and (id = ${contextIssueId} or execution_run_id = ${runId} or checkout_run_id = ${runId})
-                  order by id for update`
-              : sql`select id from issues where company_id = ${previousStatus.companyId}
-                  and (execution_run_id = ${runId} or checkout_run_id = ${runId})
-                  order by id for update`);
-            await writer.execute(sql`select set_config('lock_timeout', ${String(settings.lock_timeout)}, true)`);
+            if (!options?.commitQueuedCancellationBeforeIssueLock) {
+              const contextIssueId = readNonEmptyString(parseObject(previousStatus.contextSnapshot).issueId);
+              const [settings] = await writer.execute(sql`select current_setting('lock_timeout') as lock_timeout`);
+              await writer.execute(sql`select set_config('lock_timeout', '1000', true)`);
+              await writer.execute(contextIssueId
+                ? sql`select id from issues where company_id = ${previousStatus.companyId}
+                    and (id = ${contextIssueId} or execution_run_id = ${runId} or checkout_run_id = ${runId})
+                    order by id for update`
+                : sql`select id from issues where company_id = ${previousStatus.companyId}
+                    and (execution_run_id = ${runId} or checkout_run_id = ${runId})
+                    order by id for update`);
+              await writer.execute(sql`select set_config('lock_timeout', ${String(settings.lock_timeout)}, true)`);
+            }
             return writer
               .update(heartbeatRuns)
               .set({
