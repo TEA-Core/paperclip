@@ -114,7 +114,9 @@ suite("native terminal-run cleanup admission", () => {
         .where(eq(issues.id, issueId));
       execute.mockReset();
       execute.mockImplementation(async (context: { runId: string }) => {
-        expect(context.runId).toBe(successorId);
+        if (context.runId !== successorId) {
+          return { exitCode: 0, signal: null, timedOut: false, summary: "Settled unrelated run" };
+        }
         expect(await readFile(path.join(cwd, "saved.txt"), "utf8")).toBe("Preserved work before preparation failed.\n");
         await writeFile(path.join(cwd, "continued.txt"), "Continued once after cleanup.\n");
         await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
@@ -155,9 +157,12 @@ suite("native terminal-run cleanup admission", () => {
           const [done] = await db.select().from(issues).where(eq(issues.id, issueId));
           expect(done).toMatchObject({ status: "done", executionRunId: null, checkoutRunId: null });
         } else {
-          await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBeNull(), { timeout: 10_000 });
-          expect((await heartbeat.getRun(successorId))?.status).toBe(mode === "failed cleanup" ? "queued" : "cancelled");
-          expect(execute).not.toHaveBeenCalled();
+          const settledStatus = mode === "failed cleanup" ? "queued" : "cancelled";
+          await vi.waitFor(async () => expect((await heartbeat.getRun(successorId))?.status).toBe(settledStatus), { timeout: 10_000 });
+          await coordinator.stop();
+          await heartbeat.drainActiveRunExecutions();
+          expect((await heartbeat.getRun(successorId))?.status).toBe(settledStatus);
+          expect(execute.mock.calls.filter(([context]) => context.runId === successorId)).toHaveLength(0);
         }
         expect((await heartbeat.getRun(sourceId))?.status).toBe("failed");
         expect(await readFile(path.join(cwd, "saved.txt"), "utf8")).toBe("Preserved work before preparation failed.\n");

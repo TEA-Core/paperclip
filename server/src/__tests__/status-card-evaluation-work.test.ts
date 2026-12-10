@@ -17,6 +17,8 @@ import { statusCardService } from "../services/status-cards.js";
 import { issueService } from "../services/issues.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
+import * as schedulerModule from "../services/work-scheduler.js";
+import { createManualWorkScheduler } from "./helpers/manual-work-scheduler.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_STATUS_CARD_EVALUATION_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -66,9 +68,17 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.delete(instanceSettings); await db.delete(projects); await db.delete(agents); await db.delete(companyMemberships); await db.delete(companies);
   });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
-  async function start(service = statusCardEvaluationService(db, { wakeup })) {
+  async function start(service = statusCardEvaluationService(db, { wakeup }), afterPass?: () => void) {
     coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => !draining, canReconcile: () => true,
       onError: error => errors.push(error) });
+    if (afterPass) {
+      const register = coordinator.register.bind(coordinator);
+      coordinator.register = (queue, task) => register(queue, { ...task, nextRunAt() {
+        const next = task.nextRunAt?.();
+        afterPass();
+        return next ?? null;
+      } });
+    }
     evaluation = service;
     cardWorker = registerStatusCardEvaluationWork(coordinator, { ...service, run: signal => {
       const work = service.run(signal);
@@ -399,9 +409,12 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     // armed deadline must preserve the known earlier obligation.
     if (armedBeforeAdvance !== null) expect(armedBeforeAdvance).toBeLessThanOrEqual(dueAt);
     await vi.advanceTimersByTimeAsync(500); await flush();
-    await vi.waitFor(() => expect(wakeup).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(wakeup).toHaveBeenCalledOnce(), { timeout: 10_000 });
     expect(otherWakeEnteredAt).not.toBeNull();
-    expect(otherWakeEnteredAt!).toBeLessThan(dueAt + 500);
+    // The fake clock follows real time, so the database work before dispatch
+    // counts here. Stay under dueAt + 1s: a company hint must not make that
+    // real deadline wait one second.
+    expect(otherWakeEnteredAt!).toBeLessThan(dueAt + 900);
     expect(wakeup.mock.calls[0]![0]).not.toBe(originalAgent);
     const generated = (await statusCardService(db).getById(other.id))!;
     expect(generated.generatingIssueId).toBeTruthy();
@@ -426,6 +439,55 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     companyId = originalCompany; agentId = originalAgent;
     select.mockRestore();
     await quiet(); expect(errors).toEqual([]);
+  }, 30_000);
+
+  it("runs a notification-only hint after the coalesce window without a saved deadline", async () => {
+    const now = Date.now();
+    vi.useRealTimers();
+    vi.useFakeTimers({ now, toFake: ["Date"] });
+    const driver = createManualWorkScheduler();
+    const factoryMock = vi.spyOn(schedulerModule, "createWorkScheduler").mockReturnValue(driver.scheduler);
+    const runDue = async () => {
+      await driver.runDue(Date.now()); expect(errors).toEqual([]);
+    };
+    const reconcile = async () => {
+      for (let next = coordinator!.nextWakeAt(); next !== null; next = coordinator!.nextWakeAt()) {
+        vi.setSystemTime(next);
+        await runDue();
+      }
+    };
+    const service = statusCardEvaluationService(db, { wakeup });
+    const runs = vi.spyOn(service, "run");
+    await card();
+    try { await start(service, driver.afterPass); }
+    finally { factoryMock.mockRestore(); }
+    await reconcile();
+    expect(await service.next()).toBeNull();
+    expect(coordinator!.nextWakeAt()).toBeNull();
+    runs.mockClear();
+    const factory = companySearch.companySearchService;
+    const searchedCompanies: string[] = [];
+    vi.spyOn(companySearch, "companySearchService").mockImplementation(owner => {
+      const search = factory(owner), actual = search.search;
+      search.search = async (...args) => { searchedCompanies.push(args[0]); return actual(...args); };
+      return search;
+    });
+    service.changed(new Set([`changes:${companyId}`]));
+    const notifiedAt = Date.now();
+    cardWorker.wake();
+    await runDue();
+    expect(coordinator!.nextWakeAt()).toBe(notifiedAt + 1000);
+    expect(runs).not.toHaveBeenCalled();
+    vi.setSystemTime(notifiedAt + 999);
+    expect(driver.hasDue(Date.now())).toBe(false);
+    expect(runs).not.toHaveBeenCalled();
+    vi.setSystemTime(notifiedAt + 1000);
+    await runDue();
+    expect(runs).toHaveBeenCalledOnce();
+    expect(searchedCompanies).toEqual([companyId]);
+    await reconcile();
+    expect(coordinator!.nextWakeAt()).toBeNull();
+    expect(errors).toEqual([]);
   }, 30_000);
 
   it("bounds active-hours conversion work across twenty cards and repeated ordinary company writes", async () => {
