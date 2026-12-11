@@ -1121,6 +1121,7 @@ Create a checkbox confirmation:
 POST /api/issues/{issueId}/interactions
 {
   "kind": "request_checkbox_confirmation",
+  "addresseeUserId": "{responsibleUserId}",
   "idempotencyKey": "checkbox:{issueId}:cleanup-files:{planRevisionId}",
   "title": "Confirm files to delete",
   "summary": "Pick the files you want removed before I run the cleanup.",
@@ -1230,6 +1231,7 @@ Create an item-verdict request:
 POST /api/issues/{issueId}/interactions
 {
   "kind": "request_item_verdicts",
+  "addresseeUserId": "{responsibleUserId}",
   "idempotencyKey": "verdicts:{issueId}:generated-artifacts:{planRevisionId}",
   "title": "Review generated artifacts",
   "continuationPolicy": "wake_assignee",
