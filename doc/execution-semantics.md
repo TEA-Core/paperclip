@@ -448,6 +448,11 @@ Question-answer delivery records its interaction marker in the wake context.
 Queue enrichment backfills that marker for older question-answer payloads only.
 Plan confirmations retain their existing admission and handoff lifecycle.
 
+When an assignee has wake-on-demand disabled, question-answer delivery does not
+repeat the refused wake. The saved answer remains available to the next normal
+task run. An in-flight native question can still receive its answer. Temporary
+dispatch suppression remains retryable.
+
 An answered retry proves at most two saved pre-dispatch failure ancestors before
 reading the original user-owned answer receipt. It rechecks that receipt, its
 original delivery target and current chat permissions. The original receipt and
