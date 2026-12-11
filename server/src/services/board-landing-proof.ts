@@ -333,7 +333,7 @@ const WORK_PRODUCT_WRITE_ACTIONS = ["issue.work_product_created", "issue.work_pr
  * writers apart (both are null for a board write and for a default-trust
  * agent write, and an agent can leave `created_by_run_id` null).
  */
-async function boardWrittenWorkProductIds(db: Db, issue: { id: string; companyId: string }, productIds: string[]) {
+export async function boardWrittenWorkProductIds(db: Db, issue: { id: string; companyId: string }, productIds: string[]) {
   if (productIds.length === 0) return new Set<string>();
   const rows = await db
     .select({

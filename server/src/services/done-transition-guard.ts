@@ -78,6 +78,8 @@ import {
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { isTransactionHandle } from "./db-handle.js";
 import {
+  BOARD_LANDING_PROOF_ACTION,
+  boardWrittenWorkProductIds,
   BOARD_LANDING_PROOF_SOURCE,
   loadAttachedBoardLandingProof,
   verifyBoardLandingProof,
@@ -775,6 +777,7 @@ export interface DoneTierDeclarationResult {
   tier: "tier0" | "tier1" | "tier2" | null;
   skipped: boolean;
   skipReason: string | null;
+  refusalKind?: "unowned_landing";
   tier2Audit?: DoneTier2CloseAuditDetails;
   // SUP-22570: set when the accepted declaration is the record_only
   // no-repository form, with what it measured. The accepting door measures
@@ -2834,10 +2837,10 @@ async function landedAtTipShaPossession(
       // (which did not corroborate) stands and this candidate yields nothing.
     }
   }
-  let products: Array<{ metadata: Record<string, unknown> | null }>;
+  let products: Array<{ id: string; metadata: Record<string, unknown> | null }>;
   try {
     products = await db
-      .select({ metadata: issueWorkProducts.metadata })
+      .select({ id: issueWorkProducts.id, metadata: issueWorkProducts.metadata })
       .from(issueWorkProducts)
       .where(
         and(
@@ -2856,7 +2859,29 @@ async function landedAtTipShaPossession(
     if (trustedMergedDelivery(metadata, issue, namedSha)) return "recorded work-product merge commit";
     if (stamp.headSha === metadata.headSha && corroboratesRecorded(stamp.headSha)) return "recorded work-product delivery head";
   }
-  return null;
+  const legacyCandidates = products.filter((product) =>
+    corroboratesRecorded(product.metadata?.mergeCommitSha) || corroboratesRecorded(product.metadata?.headSha));
+  if (legacyCandidates.length === 0) return null;
+  const boardWritten = await boardWrittenWorkProductIds(db, issue, legacyCandidates.map((product) => product.id));
+  const proofActivityIds: string[] = [];
+  for (const product of legacyCandidates) {
+    if (boardWritten.has(product.id)) return "board-audited work-product commit";
+    const proofActivityId = product.metadata?.landingProofActivityId;
+    if (typeof proofActivityId === "string" && proofActivityId.length > 0) proofActivityIds.push(proofActivityId);
+  }
+  if (proofActivityIds.length === 0) return null;
+  const proofs = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+    eq(activityLog.companyId, issue.companyId),
+    eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, issue.id),
+    eq(activityLog.action, BOARD_LANDING_PROOF_ACTION),
+    eq(activityLog.actorType, "user"),
+    inArray(activityLog.id, proofActivityIds),
+  ));
+  return proofs.some((proof) =>
+    corroboratesRecorded(proof.details?.mergeCommitSha) || corroboratesRecorded(proof.details?.headSha))
+    ? "board-verified landing-proof commit"
+    : null;
 }
 
 async function proveLandedAtTip(
@@ -2974,9 +2999,12 @@ async function proveLandedAtTip(
     return refuseTier1(unverifiedTier1(err));
   }
   if (possession === null) {
-    return refuseTier1(
-      `Tier 1 declaration merge commit ${sha} is an ancestor of the default branch ${ctx.defaultRef} but does not belong to this issue: it matches no linked merged PR merge commit and no recorded delivery head or work-product commit on this card. Cite this issue's own landing commit.`,
-    );
+    return {
+      ...refuseTier1(
+        `Tier 1 declaration merge commit ${sha} is an ancestor of the default branch ${ctx.defaultRef} but does not belong to this issue: it matches no linked merged PR merge commit and no recorded delivery head or work-product commit on this card. Cite this issue's own landing commit.`,
+      ),
+      refusalKind: "unowned_landing",
+    };
   }
   return acceptTier1(reason, sameRun);
 }

@@ -6102,6 +6102,7 @@ export function issueRoutes(
     // the proof's verified merged PR head (approvalStampHeadSha). The reviewer
     // cannot attach a proof itself.
     pendingFinalAgentReviewApproval?: boolean;
+    beforeUnownedLandingRefusal?: () => Promise<void>;
   }): Promise<DoneTransitionGuardOutcome> {
     const {
       issue,
@@ -6312,6 +6313,7 @@ export function issueRoutes(
       });
     }
     if (!tierResult.allowed) {
+      if (tierResult.refusalKind === "unowned_landing") await input.beforeUnownedLandingRefusal?.();
       // Enforced on every door, including decision-carrying ones (SUP-14367): the
       // SUP-13290 carve-out scoped to the delivery guard only (ADR-074 D6 — a card
       // cannot observe its own merge). The tier declaration is a sentence the
@@ -25372,6 +25374,9 @@ export function issueRoutes(
             decision: transition.decision,
             nextExecutionState: transition.patch.executionState,
           }),
+        beforeUnownedLandingRefusal: terminalApprovalNeedsClassificationCheck
+          ? () => preflightTerminalApproval(finalDeliveryIssue, updateFields, transition.decision, nextExecutionPolicy)
+          : undefined,
       });
       if (!outcome.ok) {
         res.status(outcome.status).json(outcome.body);

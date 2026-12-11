@@ -189,7 +189,7 @@ function filterLabelRowsByName(
  * `select().from().where()` resolves to the `executionWorkspaces` rows exactly
  * as the legacy positional chain did, so pre-existing tests are untouched.
  */
-function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSourceComments?: Record<string, unknown>[]; mentionSourceRevisions?: Record<string, unknown>[]; executionWorkspaces?: Record<string, unknown>[]; projectWorkspaces?: Record<string, unknown>[]; projects?: Record<string, unknown>[]; issues?: Record<string, unknown>[]; blockedByIssues?: Record<string, unknown>[]; issueRelations?: Record<string, unknown>[]; agents?: Record<string, unknown>[]; issueExecutionDecisions?: Record<string, unknown>[]; labels?: Record<string, unknown>[]; issueLabels?: Record<string, unknown>[]; issueWorkProducts?: Record<string, unknown>[]; heartbeatRuns?: Record<string, unknown>[]; issueWorkProductsError?: Error; authorizedProjectWorkspaces?: Record<string, unknown>[]; authorizedProjectWorkspacesError?: Error }) {
+function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSourceComments?: Record<string, unknown>[]; mentionSourceRevisions?: Record<string, unknown>[]; executionWorkspaces?: Record<string, unknown>[]; projectWorkspaces?: Record<string, unknown>[]; projects?: Record<string, unknown>[]; issues?: Record<string, unknown>[]; blockedByIssues?: Record<string, unknown>[]; issueRelations?: Record<string, unknown>[]; agents?: Record<string, unknown>[]; issueExecutionDecisions?: Record<string, unknown>[]; labels?: Record<string, unknown>[]; issueLabels?: Record<string, unknown>[]; issueWorkProducts?: Record<string, unknown>[]; heartbeatRuns?: Record<string, unknown>[]; activityLogs?: Record<string, unknown>[]; issueWorkProductsError?: Error; authorizedProjectWorkspaces?: Record<string, unknown>[]; authorizedProjectWorkspacesError?: Error }) {
   // SUP-15233: the guard reads the issues table twice inside
   // countLadderedChildren: read 1 is the parent_id edge (decomposition
   // children), read 2 is the inArray re-read (blockedBy edge, only present in
@@ -292,8 +292,16 @@ function setupDbMock(rows: { prMentions?: Record<string, unknown>[]; mentionSour
   };
   const activityLogChain = {
     from: vi.fn().mockReturnThis(),
-    where: vi.fn().mockResolvedValue([]),
-    then: vi.fn().mockResolvedValue([]),
+    where: vi.fn(async (condition: unknown) => {
+      const params = requestedLabelNames(condition);
+      const actions = [...params].filter((value) => value.startsWith("issue."));
+      return (rows.activityLogs ?? []).filter((row) =>
+        [["id", "verified-board-proof"], ["companyId", "company-1"], ["entityType", "issue"], ["entityId", "issue-1"]]
+          .every(([field, value]) => !params.has(value!) || typeof row[field!] !== "string" || row[field!] === value) &&
+        (actions.length === 0 || typeof row.action !== "string" || params.has(row.action)) &&
+        (!params.has("user") || row.actorType === "user"));
+    }),
+    then: vi.fn().mockResolvedValue(rows.activityLogs ?? []),
   };
   const prMentionsJoin = { where: vi.fn().mockResolvedValue(rows.prMentions ?? []) };
   const seededChain = (seeded: Record<string, unknown>[]) => ({
@@ -10619,6 +10627,60 @@ describe("evaluateDoneTierDeclaration", () => {
         });
         compareAhead(0);
         expect((await runLandedDeclaration(EXTERNAL_SHA)).allowed).toBe(false);
+      });
+
+      it.each([
+        { creator: "user", updater: null, allowed: true },
+        { creator: "user", updater: "user", allowed: true },
+        { creator: "user", updater: "pr-delivery", allowed: true },
+        { creator: "agent", updater: null, allowed: false },
+        { creator: "user", updater: "agent", allowed: false },
+        { creator: "user", updater: "system", allowed: false },
+        { creator: null, updater: "user", allowed: false },
+      ])("board-audited legacy possession creator=$creator updater=$updater", async ({ creator, updater, allowed }) => {
+        const workProductId = "legacy-board-delivery";
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow()],
+          issueWorkProducts: [{ id: workProductId, metadata: { mergeCommitSha: EXTERNAL_SHA, headSha: EXTERNAL_SHA } }],
+          activityLogs: [
+            ...(creator ? [{ action: "issue.work_product_created", actorType: creator, actorId: "creator", details: { workProductId } }] : []),
+            ...(updater ? [{
+              action: "issue.work_product_updated",
+              actorType: updater === "pr-delivery" ? "system" : updater,
+              actorId: updater,
+              details: { workProductId, status: "merged" },
+            }] : []),
+          ],
+        });
+        compareAhead(0);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed, JSON.stringify(result)).toBe(allowed);
+      });
+
+      it.each([
+        { name: "verified merge", proof: {}, details: {}, allowed: true },
+        { name: "verified delivery head", proof: {}, details: { mergeCommitSha: STRANGER_SHA, headSha: EXTERNAL_SHA }, allowed: true },
+        { name: "agent actor", proof: { actorType: "agent" }, details: {}, allowed: false },
+        { name: "another company", proof: { companyId: "company-2" }, details: {}, allowed: false },
+        { name: "another issue", proof: { entityId: "issue-2" }, details: {}, allowed: false },
+        { name: "another audit record", proof: { id: "unrelated-proof" }, details: {}, allowed: false },
+        { name: "another action", proof: { action: "issue.work_product_created" }, details: {}, allowed: false },
+        { name: "another commit", proof: {}, details: { mergeCommitSha: STRANGER_SHA }, allowed: false },
+      ])("board-verified attachment possession rejects forged authority: $name", async ({ proof, details, allowed }) => {
+        setupDbMock({
+          executionWorkspaces: [mockExecutionWorkspaceRow()],
+          issueWorkProducts: [{
+            id: "board-attachment", metadata: { mergeCommitSha: EXTERNAL_SHA, landingProofActivityId: "verified-board-proof" },
+          }],
+          activityLogs: [{
+            id: "verified-board-proof", companyId: "company-1", entityType: "issue", entityId: "issue-1",
+            action: "issue.landing_proof_attached", actorType: "user", ...proof,
+            details: { mergeCommitSha: EXTERNAL_SHA, ...details },
+          }],
+        });
+        compareAhead(0);
+        const result = await runLandedDeclaration(EXTERNAL_SHA);
+        expect(result.allowed, JSON.stringify(result)).toBe(allowed);
       });
 
       it("a linked merged stranger PR cannot bypass possession through a mention", async () => {

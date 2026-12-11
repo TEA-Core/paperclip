@@ -102,6 +102,9 @@ attempt, including response bodies, and do not retry a timed-out attempt.
 Existing merged delivery rows can be reverified by a fresh carrier delivery or an
 operator merge-state refresh when that ownership remains provable. Historical
 rows are not automatically scanned or trusted.
+Same-repository possession also recognizes board-audited delivery records and
+server-verified board landing proofs. Final approval and close-time checks still
+apply.
 
 When an agent creates a subtask or follow-up task, its source task's feed shows
 a linked card at creation time with the current title, task number, and status.
