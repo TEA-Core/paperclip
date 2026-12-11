@@ -58,12 +58,13 @@ export function handleRecoverySweepIssueError(
 }
 
 /**
- * Per-card isolation for the startup recovery sweeps: one card whose recovery write is refused or
- * fails must not abort the sweep (and with it server startup) for every other card. Returns
+ * Per-card isolation for recovery sweeps: one card whose recovery write is refused or fails must
+ * not abort the sweep for every other card. Returns
  * `true` when `run` completed and `false` when the card was skipped for this sweep after an
  * error, so callers can count it. Writes made earlier in the same `run` (recovery action,
  * comment, wake) are not rolled back. A lost database connection is rethrown: that is not a
- * one-card problem, and startup should fail visibly instead of silently skipping every card.
+ * one-card problem, so the caller must handle the sweep-wide failure instead of silently skipping
+ * every card.
  */
 export async function runRecoverySweepIssue(
   issue: { id: string; identifier?: string | null },
