@@ -47,8 +47,12 @@ import { recordOnlyDispositionSchema } from "@paperclipai/shared";
 import {
   assertReviewEntryRequest,
   listReviewEntryBlockers,
+  prepareForgeReviewEntry,
   prepareReviewEntry,
+  verifyForgeReviewEntryAtTransition,
   verifyReviewEntryAtTransition,
+  type PreparedForgeReviewEntry,
+  type PreparedReviewEntry,
 } from "../services/review-entry-precondition.js";
 import { nulFreeTextSchema, setIssueTitleSchema } from "@paperclipai/shared";
 import type { DoneTierDeclaration } from "@paperclipai/shared/validators/issue";
@@ -24048,9 +24052,10 @@ export function issueRoutes(
       userId: actor.actorType === "user" ? actor.actorId : null,
       runId: actor.runId ?? null,
     };
-    const preparedReviewEntry = reviewEntryPrecondition === undefined ? null : await prepareReviewEntry(
-      db, existing, reviewEntryPrecondition, reviewEntryActor,
-    );
+    const preparedReviewEntry = reviewEntryPrecondition === undefined ? null
+      : reviewEntryPrecondition.kind === "defaultBranchLanding"
+        ? await prepareForgeReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor)
+        : await prepareReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor);
     const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
       ? { patch: {} }
       : applyIssueExecutionPolicyTransition({
@@ -26106,9 +26111,15 @@ export function issueRoutes(
             await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
             const locked = await svc.getByIdForUpdate(existing.id, tx);
             if (!locked) return null;
-            entryProof = await verifyReviewEntryAtTransition(
-              tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor, preparedReviewEntry, commentBody!,
-            );
+            entryProof = reviewEntryPrecondition.kind === "defaultBranchLanding"
+              ? await verifyForgeReviewEntryAtTransition(
+                  tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor,
+                  preparedReviewEntry as PreparedForgeReviewEntry, commentBody!,
+                )
+              : await verifyReviewEntryAtTransition(
+                  tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor,
+                  preparedReviewEntry as PreparedReviewEntry, commentBody!,
+                );
             // Recompute from the locked state; never persist an unlocked
             // stage selection even if its expected policy still matches.
             Object.assign(issueUpdateData, entryProof.transition.patch);
