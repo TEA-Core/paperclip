@@ -1,3 +1,4 @@
+import { assertConfirmationRecipientReachable, recordInteractionCreationRefusal } from "./interaction-addressability.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
@@ -177,6 +178,7 @@ export function createSecretProposalsService(db: Db) {
     txDb: Db,
     proposal: Proposal,
     sourceSecretLabel: string,
+    addresseeUserId: string | null,
   ) {
     if (!proposal.originIssueId || !proposal.targetId || !proposal.configPath) return proposal;
     const target = await txDb
@@ -204,6 +206,7 @@ export function createSecretProposalsService(db: Db) {
         summary: `Bind ${sourceSecretLabel} to ${target.name} as ${proposal.configPath}`,
         createdByAgentId: proposal.proposedByAgentId,
         addresseeAgentId: null,
+        addresseeUserId,
         payload: {
           version: 1,
           prompt: `Bind secret ${sourceSecretLabel} to ${target.name} as ${proposal.configPath}?`,
@@ -248,6 +251,7 @@ export function createSecretProposalsService(db: Db) {
         interactionStatus: "pending",
         continuationPolicy: "wake_assignee",
         addresseeAgentId: null,
+        addresseeUserId,
         requestedResolverPolicy: "board_only",
         effectiveResolverPolicy: "board_only",
         serverOwnedPayload: "secretProposal",
@@ -446,6 +450,9 @@ export function createSecretProposalsService(db: Db) {
     return createWithinQuota(
       { companyId: context.companyId, agentId: run.agentId, runId: run.id, issueId: originIssueId },
       async (txDb) => {
+        if (originIssueId) await assertConfirmationRecipientReachable(txDb, { id: originIssueId, companyId: context.companyId }, {
+          kind: "request_confirmation", effectiveResolverPolicy: "human_only", addresseeUserId: run.responsibleUserId,
+        });
         if (resolvedSecretId) {
           // Hold the secret against a concurrent delete: the delete marks it
           // deleted first, then settles the proposals that reference it.
@@ -485,9 +492,13 @@ export function createSecretProposalsService(db: Db) {
         }).returning().then((rows) => rows[0]);
         await recordCreated(proposal, txDb);
         if (!sourceSecretLabel) throw conflict("Binding proposal source secret label is unavailable");
-        return createBindingInteraction(txDb, proposal, sourceSecretLabel);
+        return createBindingInteraction(txDb, proposal, sourceSecretLabel, run.responsibleUserId);
       },
-    );
+    ).catch(async error => {
+      if (originIssueId) await recordInteractionCreationRefusal(db, { id: originIssueId, companyId: context.companyId },
+        { agentId: run.agentId, runId: run.id }, error);
+      throw error;
+    });
   }
 
   async function enrich(proposal: Proposal) {

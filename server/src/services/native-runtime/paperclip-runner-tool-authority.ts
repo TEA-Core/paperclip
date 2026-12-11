@@ -1,3 +1,4 @@
+import { recordInteractionCreationRefusal } from "../interaction-addressability.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { budgetServiceInTransaction } from "../budgets.js";
@@ -3281,6 +3282,8 @@ export class PaperclipRunnerToolAuthority {
           kind,
           idempotencyKey,
           sourceRunId: this.binding.runId,
+          addresseeUserId: kind === "request_confirmation" || kind === "request_checkbox_confirmation" || kind === "request_item_verdicts"
+            ? context.run.responsibleUserId : null,
           title: requiredString(input.title),
           summary: prompt,
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
@@ -3298,7 +3301,7 @@ export class PaperclipRunnerToolAuthority {
             } : {}),
           },
         } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
-        { replayAcceptedInteractionIds, requireAcceptedReplay });
+        { replayAcceptedInteractionIds, requireAcceptedReplay, recordRefusal: false });
         if (interaction.sourceRunId !== this.binding.runId) return { interaction, disposition: "duplicate" };
         const activity = await persistActivity(tx, {
           companyId: this.binding.companyId,
@@ -3330,7 +3333,11 @@ export class PaperclipRunnerToolAuthority {
           await apply(tx, context, true);
         }
       } },
-    );
+    ).catch(async error => {
+      await recordInteractionCreationRefusal(this.db, { id: this.binding.issueId, companyId: this.binding.companyId },
+        { agentId: this.binding.agentId, runId: this.binding.runId }, error);
+      throw error;
+    });
     if (publication) publishActivity(publication);
     return result;
   }

@@ -809,6 +809,7 @@ describe("iMessage Photon channel control plane", () => {
       { id: conversation.issueId, companyId: t.companyId },
       {
         kind: "request_confirmation",
+        addresseeUserId: t.userId,
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,
@@ -894,6 +895,7 @@ describe("iMessage Photon channel control plane", () => {
       { id: conversation.issueId, companyId: t.companyId },
       {
         kind: "request_confirmation",
+        addresseeUserId: t.userId,
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,

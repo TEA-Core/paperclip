@@ -1,3 +1,4 @@
+import { recordInteractionCreationRefusal, resolveConfirmationRunUser } from "../interaction-addressability.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { forbidden, HttpError } from "../../errors.js";
@@ -701,7 +702,9 @@ async function materializeDecisionEffect(input: {
       sourceRunId: input.runId,
       resolverPolicy: effect.ownerAgentId ? "anyone" : "human_only",
       addresseeAgentId: effect.ownerAgentId ?? null,
-      addresseeUserId: effect.ownerUserId,
+      addresseeUserId: effect.ownerAgentId ? null : effect.ownerUserId ?? await resolveConfirmationRunUser(input.tx, {
+        companyId: input.companyId, runId: input.runId,
+      }),
       title: "Review requested",
       summary:
         effect.prompt,
@@ -727,7 +730,7 @@ async function materializeDecisionEffect(input: {
       input.issue,
       reviewInput,
       { agentId: input.actorAgentId, systemId: "native-status-committer", runId: input.runId },
-      { supersedePendingSiblingInteractions: false },
+      { supersedePendingSiblingInteractions: false, recordRefusal: false },
     );
     // The card and its next actor commit together. The post-commit dispatcher
     // revalidates this exact review before granting a scoped reviewer run.
@@ -2717,6 +2720,8 @@ export async function commitNativeStatusDecision(input: {
       replayed: false,
     };
   }).catch(async (error: unknown) => {
+    await recordInteractionCreationRefusal(input.db, { id: input.issueId, companyId: input.companyId },
+      { systemId: "native-status-committer", runId: input.runId }, error);
     if (error instanceof HttpError && error.status === 403 && record(error.details).code === "agent_interaction_denied") {
       await input.db.transaction(async tx => {
         const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(

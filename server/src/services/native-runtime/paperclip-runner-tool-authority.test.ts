@@ -86,11 +86,16 @@ describe("PaperclipRunnerToolAuthority", () => {
       workMode: "standard",
       assigneeAgentId: agentId,
     });
+    await db.insert(authUsers).values({ id: "runner-user", name: "Runner owner", email: `${randomUUID()}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "runner-user",
+      status: "active", membershipRole: "owner" });
     await db.insert(heartbeatRuns).values({
       id: runId,
       companyId,
       agentId,
       status: "running",
+      responsibleUserId: "runner-user",
       runtimeMode: "native",
       nativeIssueId: issueId,
       invocationSource: "assignment",

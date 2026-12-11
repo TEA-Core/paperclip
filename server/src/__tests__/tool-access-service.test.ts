@@ -537,6 +537,8 @@ async function createIssueAndRun(
   companyId: string,
   agentId: string,
 ) {
+  await db.insert(authUsers).values({ id: "user-for-run", name: "OAuth reviewer", email: `${randomUUID()}@example.test`,
+    createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
   await db
     .insert(companyMemberships)
     .values({
