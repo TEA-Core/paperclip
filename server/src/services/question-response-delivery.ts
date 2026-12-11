@@ -25,6 +25,7 @@ import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 
 const DELIVERY_CLAIM_STALE_MS = 30_000;
 const DELIVERY_CLAIM_REFRESH_MS = 10_000;
@@ -1177,6 +1178,21 @@ export function questionResponseDeliveryService(
         companyId: interaction.companyId,
         idempotencyKey: wakeIdempotencyKey,
       });
+      if (!existingWake) {
+        const assignee = await db
+          .select({ runtimeConfig: agents.runtimeConfig })
+          .from(agents)
+          .where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, interaction.companyId)))
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+        if (assignee && !isHeartbeatWakeOnDemandEnabled(assignee)) {
+          // This policy is not transient dispatch suppression. Do not send the
+          // same refused wake on every sweep. Keep the answer for a normal task
+          // run or native input delivery, without claiming it was delivered.
+          await releaseForRetry(claimed, "heartbeat.wakeOnDemand.disabled", { bounded: false });
+          return null;
+        }
+      }
       const wakeRun =
         existingWake?.run ??
         (existingWake

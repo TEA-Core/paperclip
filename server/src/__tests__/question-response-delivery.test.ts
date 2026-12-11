@@ -33,6 +33,9 @@ import {
   formatQuestionResponseSteeringMessage,
   questionResponseDeliveryService,
 } from "../services/question-response-delivery.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { dispatchQuiesce } from "../services/dispatch-quiesce.js";
+import { buildExecutionContinuation } from "../services/execution-continuation.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_QUESTION_DELIVERY_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -73,6 +76,7 @@ describeEmbeddedPostgres("question response delivery", () => {
   }, 20_000);
 
   afterEach(async () => {
+    dispatchQuiesce.release();
     await db.delete(issueQuestionResponseDeliveries);
     await db.delete(issueThreadInteractions);
     await db.delete(issueComments);
@@ -528,6 +532,9 @@ describeEmbeddedPostgres("question response delivery", () => {
       sourceStatus: "running",
     });
     const wakeup = vi.fn();
+    await db.update(agents).set({
+      runtimeConfig: { heartbeat: { wakeOnDemand: false } },
+    }).where(eq(agents.id, seeded.agentId));
     const resolveNativeQuestion = vi.fn().mockResolvedValue("queued" as const);
 
     const outcome = await questionResponseDeliveryService(db, {
@@ -623,6 +630,61 @@ describeEmbeddedPostgres("question response delivery", () => {
       attemptCount: 1,
       lastErrorCode: "question_response_wake_skipped",
     });
+  });
+
+  it("does not re-enqueue a disabled question-response wake on repeated sweeps and preserves the next run's answer", async () => {
+    const seeded = await seed();
+    await db.update(agents).set({
+      runtimeConfig: { heartbeat: { enabled: true, intervalSec: 60, wakeOnDemand: false } },
+    }).where(eq(agents.id, seeded.agentId));
+    const heartbeat = heartbeatService(db);
+    const idempotencyKey = `question-response:${seeded.interaction.id}`;
+    // Reproduce an already refused wake, including receipts from before this fix.
+    await expect(heartbeat.wakeup(seeded.agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      idempotencyKey,
+      payload: { issueId: seeded.issueId, interactionId: seeded.interaction.id,
+        interactionKind: "ask_user_questions", interactionStatus: "answered", mutation: "interaction" },
+    })).resolves.toBeNull();
+    const service = questionResponseDeliveryService(db, { heartbeat });
+    for (let tick = 0; tick < 3; tick += 1) await service.sweepPending();
+    const wakes = await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.idempotencyKey, idempotencyKey));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]).toMatchObject({ status: "skipped", reason: "heartbeat.wakeOnDemand.disabled" });
+    expect(wakes[0]!.finishedAt).not.toBeNull();
+    const [delivery] = await db.select().from(issueQuestionResponseDeliveries);
+    expect(delivery).toMatchObject({ status: "pending", errorCount: 0 });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, seeded.agentId));
+    expect(agent!.runtimeConfig).toMatchObject({ heartbeat: { wakeOnDemand: false } });
+
+    // A normal task run reads saved human answers without an interaction wake.
+    const continuation = await buildExecutionContinuation({
+      db, companyId: seeded.companyId, issueId: seeded.issueId, agentId: seeded.agentId,
+      context: { wakeReason: "heartbeat_timer" }, summary: null, exposeLowTrustRaw: false,
+    });
+    expect(continuation.humanResponses).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: seeded.interaction.id,
+        result: expect.objectContaining({ answers: expect.arrayContaining([
+          expect.objectContaining({ questionId: "purpose", otherText: "Internal API" }),
+        ]) }) }),
+    ]));
+  });
+
+  it("still re-drives a question-response wake deferred by scheduling suppression", async () => {
+    const seeded = await seed();
+    const heartbeat = heartbeatService(db);
+    const service = questionResponseDeliveryService(db, { heartbeat });
+    dispatchQuiesce.engage({ reason: "question-response-test", ttlMs: 60_000 });
+    await service.deliver(seeded.interaction.id);
+    for (let tick = 0; tick < 3; tick += 1) await service.sweepPending();
+    const wakes = await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.idempotencyKey, `question-response:${seeded.interaction.id}`));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]).toMatchObject({ status: "skipped",
+      reason: "heartbeat.scheduling_suppressed", finishedAt: null, coalescedCount: 3 });
+    const [delivery] = await db.select().from(issueQuestionResponseDeliveries);
+    expect(delivery).toMatchObject({ status: "pending", attemptCount: 4, errorCount: 0 });
   });
 
   it("delivers after wake suppression outlasts the bounded error retry limit", async () => {
