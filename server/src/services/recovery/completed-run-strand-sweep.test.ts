@@ -383,6 +383,30 @@ function makeFakeDb(state: FakeDbState): Db {
 }
 
 describe("sweepCompletedRunStrandedIssues", () => {
+  it.each(["facts", "notice", "no-notice"] as const)("continues past a card with %s failure without reporting its escalation", async phase => {
+    const escalated: string[] = [];
+    const report = await sweepCompletedRunStrandedIssues({
+      db: makeFakeDb({
+        candidates: [makeCandidate({ id: "bad" }), makeCandidate({ id: "good" })],
+        liveRunQueue: [], latestRunRows: [makeLatestRun()], escalationRows: [], updates: 0,
+      }),
+      now: NOW,
+      gatherStrandSkipFacts: async (_db, candidate) => {
+        if (candidate.id === "bad" && phase === "facts") throw new Error("card fact failure");
+        return { ...NO_SKIP_FACTS };
+      },
+      escalateIssue: async (_db, candidate) => {
+        if (candidate.id === "bad") {
+          if (phase === "no-notice") return false;
+          throw new Error("notice transport failure");
+        }
+        escalated.push(candidate.id);
+        return true;
+      },
+    });
+    expect(escalated).toEqual(["good"]);
+    expect(report.escalated).toEqual(["good"]);
+  });
   it("escalates a matching card exactly once and never writes the issue row", async () => {
     const state: FakeDbState = {
       candidates: [makeCandidate({ id: "issue-1" })],

@@ -134,7 +134,7 @@ import {
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { HttpError, forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
-import { runRecoverySweepIssue as runIsolatedRecoverySweepIssue, type RecoverySweepName } from "../../lib/recovery-sweep-isolation.js";
+import { handleRecoverySweepIssueError, runRecoverySweepIssue as runIsolatedRecoverySweepIssue, type RecoverySweepName } from "../../lib/recovery-sweep-isolation.js";
 import { isRecoveryActionBoardParked, recoveryActionNotBoardParked } from "../recovery-carrier-park-state.js";
 import {
   isPidAlive,
@@ -10273,6 +10273,7 @@ export function recoveryService(
       );
 
       for (const candidate of companyCandidates) {
+        try {
         const readiness = readinessMap.get(candidate.id);
         if (!readiness?.isDependencyReady) {
           result.dependencyBlockedSkipped += 1;
@@ -10406,12 +10407,12 @@ export function recoveryService(
             },
           });
         } catch (err) {
+          handleRecoverySweepIssueError(candidate, "recovery.reconcile_pending_review_rearm", err);
           result.deferredOrFailed += 1;
           result.enqueueFailed += 1;
-          logger.warn(
-            { err, issueId: candidate.id, agentId, source },
-            "failed to enqueue pending review re-arm wake",
-          );
+        }
+        } catch (err) {
+          handleRecoverySweepIssueError(candidate, "recovery.reconcile_pending_review_rearm", err);
         }
       }
     }
@@ -11104,6 +11105,7 @@ export function recoveryService(
       ))).map(row => row.runId));
 
     for (const issue of candidates) {
+      await runRecoverySweepIssue(issue, "recovery.sweep_stale_issue_locks", async () => {
       const originalOwner = issue.executionRunId ? runById.get(issue.executionRunId) : undefined;
       // The pre-pass can lose its terminal write to the executor and observe a
       // newer terminal status. Do not test claim ownership using the old status.
@@ -11114,9 +11116,8 @@ export function recoveryService(
         // Re-enter the same policy rather than erasing its exact-owner proof.
         // That policy handles pending cleanup, newer input, and final denial.
         await deps.settleExplicitContinuationRetry?.(owner);
-        continue;
+        return;
       }
-      await runRecoverySweepIssue(issue, "recovery.sweep_stale_issue_locks", async () => {
       if (
         !isCleanable(issue.checkoutRunId, issue.id) ||
         !isCleanable(issue.executionRunId, issue.id)
@@ -12515,6 +12516,7 @@ export function recoveryService(
         eq(issueRecoveryActions.status, "active"),
         opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : sql`true`));
     for (const park of activeParks) {
+      try {
       let resolutionNote: string | null = null;
       if (park.issueStatus !== "blocked") {
         resolutionNote = "The issue left blocked status.";
@@ -12552,6 +12554,9 @@ export function recoveryService(
           entityId: park.issueId,
           details: { source, recoveryActionId: park.actionId, resolutionNote },
         });
+      }
+      } catch (err) {
+        handleRecoverySweepIssueError({ id: park.issueId }, "recovery.reconcile_dispatch_suppression_parks", err);
       }
     }
     const windowStart = new Date(now.getTime() - DISPATCH_SUPPRESSED_PARK_SUSTAINED_MS);
@@ -14038,6 +14043,7 @@ export function recoveryService(
         ),
       );
     for (const candidate of candidates) {
+      try {
       const parent = await db
         .select({ status: issues.status })
         .from(issues)
@@ -14139,6 +14145,9 @@ export function recoveryService(
           identifier: candidate.identifier,
         },
       });
+      } catch (err) {
+        handleRecoverySweepIssueError(candidate, "recovery.ingest_stale_in_review_child_issues", err);
+      }
     }
 
     if (result.archived > 0) {
@@ -14254,6 +14263,7 @@ export function recoveryService(
         ),
       );
     for (const action of openCancelledBlockerActions) {
+      try {
       const [source] = await db.select().from(issues).where(eq(issues.id, action.sourceIssueId));
       let resolutionNote: string | null = null;
       if (!source) {
@@ -14279,6 +14289,9 @@ export function recoveryService(
         outcome: "restored",
         resolutionNote,
       });
+      } catch (err) {
+        handleRecoverySweepIssueError({ id: action.sourceIssueId }, "recovery.reconcile_cancelled_only_blocker_dependents", err);
+      }
     }
 
     const candidates = await db
@@ -14306,6 +14319,7 @@ export function recoveryService(
       .limit(opts?.limit ?? CANCELLED_ONLY_BLOCKER_DEPENDENT_SWEEP_LIMIT);
 
     for (const candidate of candidates) {
+      try {
       if (seen.has(candidate.id)) continue;
       seen.add(candidate.id);
       const blockerIds = await db
@@ -14397,6 +14411,10 @@ export function recoveryService(
           monitorPolicy: null,
           maxAttempts: null,
         });
+      }
+      } catch (err) {
+        handleRecoverySweepIssueError(candidate, "recovery.reconcile_cancelled_only_blocker_dependents", err);
+        result.skipped += 1;
       }
     }
 
@@ -14558,6 +14576,7 @@ export function recoveryService(
         ),
       );
     for (const action of openUndispatchableActions) {
+      try {
       const [source] = await db
         .select()
         .from(issues)
@@ -14590,6 +14609,9 @@ export function recoveryService(
       if (resolvedAction) {
         result.resolved += 1;
         undispatchableAssignedSightCounts.delete(action.sourceIssueId);
+      }
+      } catch (err) {
+        handleRecoverySweepIssueError({ id: action.sourceIssueId }, "recovery.reconcile_undispatchable_assigned", err);
       }
     }
 
@@ -14638,6 +14660,7 @@ export function recoveryService(
     result.scanned = candidates.length;
 
     for (const candidate of candidates) {
+      try {
       // Every guard that clears the condition also resets the confirmation
       // counter, so a card that recovers between cycles counts first-sight
       // again from the next confirmed cycle.
@@ -14798,6 +14821,10 @@ export function recoveryService(
           recoveryActionId: escalatedAction.id,
         },
       });
+      } catch (err) {
+        handleRecoverySweepIssueError(candidate, "recovery.reconcile_undispatchable_assigned", err);
+        result.skipped += 1;
+      }
     }
 
     const shouldLog =

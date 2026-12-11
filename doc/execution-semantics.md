@@ -2549,6 +2549,8 @@ A `blocked` issue is stalled when the unresolved blocker leaf has no active run,
 
 Paperclip treats crash/restart recovery as a stranded-assigned-work problem, not just a stranded-run problem.
 
+All sixteen named card sweeps in `RECOVERY_SWEEP_NAMES` now isolate ordinary per-card errors, including fact gathering and action resolution, while preserving database-connection-loss failures; only the exact HTTP 422 Wiki-handoff non-canonical-assignee refusal receives the canonical refusal classification.
+
 The HTTP listener binds before startup recovery so surviving runners can
 reconnect. Inside the wrapped startup sweeps below, a per-card failure of any
 error class except a lost database connection is logged and that card is

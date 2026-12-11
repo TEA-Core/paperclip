@@ -15,16 +15,21 @@ import {
   issueWatchdogs,
   pluginManagedResources,
   plugins,
+  unWakeableArchives,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { RECOVERY_SWEEP_NAMES, type RecoverySweepName } from "../lib/recovery-sweep-isolation.js";
+import type { RecoverySweepName } from "../lib/recovery-sweep-isolation.js";
 import { logger } from "../middleware/logger.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { sweepHostRestartStrandedIssues } from "../services/recovery/host-restart-strand-sweep.js";
 import { taskWatchdogService } from "../services/task-watchdogs.js";
+import { sweepCompletedRunStrandedIssues } from "../services/recovery/completed-run-strand-sweep.js";
+import { TIMER_DISPATCH_PARK_RECOVERY_CAUSE, TIMER_DISPATCH_PARK_RECOVERY_KIND } from "../services/recovery/stranded-notice.js";
+
+process.env.PAPERCLIP_BIND = "loopback";
 
 const REFUSE_TITLE = "REFUSE_WRITE";
 
@@ -115,6 +120,7 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
     await db.execute(sql`alter table issue_watchdogs disable trigger fm_refuse_watchdogs`);
     await db.execute(sql`alter table agent_wakeup_requests disable trigger fm_refuse_wakeups`);
     await db.execute(sql`alter table activity_log disable trigger fm_refuse_activity`);
+    await db.delete(unWakeableArchives);
     await db.delete(issueWatchdogs);
     await db.delete(issueRecoveryActions);
     await db.delete(agentWakeupRequests);
@@ -168,7 +174,7 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
     prefix: string;
     extra?: Record<string, unknown>;
   }) {
-    const id = randomUUID();
+    const id = `${input.companyId.slice(0, 24)}${input.issueNumber.toString(16).padStart(12, "0")}`;
     await db.insert(issues).values({
       id,
       companyId: input.companyId,
@@ -237,6 +243,17 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
         return (
           await db.select({ attemptCount: issueRecoveryActions.attemptCount }).from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))
         ).some((row) => row.attemptCount > 0);
+      case "recovery.reconcile_pending_review_rearm":
+        return (await db.select().from(activityLog).where(
+          sql`${activityLog.entityId} = ${issueId} and ${activityLog.action} = 'issue.pending_review_rearm_wake_emitted'`,
+        )).length > 0;
+      case "recovery.ingest_stale_in_review_child_issues":
+        return issue?.hiddenAt != null;
+      case "recovery.reconcile_cancelled_only_blocker_dependents":
+      case "recovery.reconcile_undispatchable_assigned":
+        return (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).length > 0;
+      case "recovery.completed_run_strand_sweep":
+        return (await db.execute(sql`select id from issue_comments where issue_id = ${issueId}`)).length > 0;
       case "task_watchdogs.reconcile_task_watchdogs":
         return (
           await db.select({ triggerCount: issueWatchdogs.triggerCount }).from(issueWatchdogs).where(eq(issueWatchdogs.issueId, issueId))
@@ -248,7 +265,96 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
     }
   }
 
-  const SWEEP_CASES = RECOVERY_SWEEP_NAMES.flatMap((sweep) => [
+  it("isolates a failed pending-review cap action and still records the other card", async () => {
+    const seeded = await seedCompany();
+    const failing = await drive("recovery.reconcile_pending_review_rearm", seeded, "Failing card", 1);
+    const ordinary = await drive("recovery.reconcile_pending_review_rearm", seeded, "Ordinary card", 2);
+    await db.execute(sql`alter table issues disable trigger fm_refuse_issues`);
+    await db.update(issues).set({ title: REFUSE_TITLE, updatedAt: new Date(Date.now() - 3 * 60 * 60 * 1000) }).where(eq(issues.id, failing));
+    await db.execute(sql`alter table issues enable trigger fm_refuse_issues`);
+    const result = await assertSkipped("recovery.reconcile_pending_review_rearm", failing, () =>
+      recovery().reconcilePendingReviewRearm({ rearmWindowMs: 0, rearmMaxCount: 0 }),
+    );
+    expect(result).toMatchObject({ reArmCapExhausted: 1, reArmCapExhaustedIssueIds: [ordinary], reArmed: 0 });
+  });
+
+  it.each([
+    "recovery.reconcile_cancelled_only_blocker_dependents",
+    "recovery.reconcile_undispatchable_assigned",
+    "recovery.reconcile_dispatch_suppression_parks",
+  ] as const)("isolates a failed action resolution in %s and still resolves the other card", async sweep => {
+    const seeded = await seedCompany();
+    const actionIds: string[] = [];
+    const cardIds: string[] = [];
+    for (const n of [1, 2]) {
+      const id = await insertIssue({ ...seeded, title: n === 1 ? REFUSE_TITLE : "Ordinary", status: "done", issueNumber: n });
+      const actionId = randomUUID();
+      cardIds.push(id);
+      actionIds.push(actionId);
+      await db.execute(sql`alter table issue_recovery_actions disable trigger fm_refuse_actions`);
+      await db.insert(issueRecoveryActions).values({
+        id: actionId, companyId: seeded.companyId, sourceIssueId: id,
+        kind: sweep === "recovery.reconcile_undispatchable_assigned" ? "undispatchable_assignee"
+          : sweep === "recovery.reconcile_dispatch_suppression_parks" ? TIMER_DISPATCH_PARK_RECOVERY_KIND : "issue_graph_liveness",
+        cause: sweep === "recovery.reconcile_dispatch_suppression_parks" ? TIMER_DISPATCH_PARK_RECOVERY_CAUSE : "cancelled_blocker_dependent",
+        status: "active", ownerType: "board", fingerprint: `resolve:${id}`, nextAction: "Review",
+      });
+      await db.execute(sql`alter table issue_recovery_actions enable trigger fm_refuse_actions`);
+    }
+    await assertSkipped(sweep, cardIds[0], () => runSweep(sweep, seeded));
+    const actions = await db.select().from(issueRecoveryActions);
+    expect(actions.find(action => action.id === actionIds[0])?.status).toBe("active");
+    expect(actions.find(action => action.id === actionIds[1])?.status).toBe(
+      sweep === "recovery.reconcile_dispatch_suppression_parks" ? "cancelled" : "resolved",
+    );
+  });
+
+  it("isolates explicit retry settlement failure before stale-lock cleanup and still clears the ordinary lock", async () => {
+    const seeded = await seedCompany();
+    const failing = await drive("recovery.sweep_stale_issue_locks", seeded, "Retry claim", 1);
+    const ordinary = await drive("recovery.sweep_stale_issue_locks", seeded, "Ordinary", 2);
+    const [card] = await db.select().from(issues).where(eq(issues.id, failing));
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy", contextSnapshot: { issueId: failing, explicitUserContinuation: true },
+    }).where(eq(heartbeatRuns.id, card.checkoutRunId!));
+    await db.update(issues).set({ executionRunId: card.checkoutRunId }).where(eq(issues.id, failing));
+    const svc = recoveryService(db, {
+      enqueueWakeup: vi.fn(async () => null),
+      settleExplicitContinuationRetry: async () => { throw new Error("retry settlement failed"); },
+    });
+    await assertSkipped("recovery.sweep_stale_issue_locks", failing, () => svc.sweepStaleIssueLocks());
+    expect(await sweepEffectApplied("recovery.sweep_stale_issue_locks", failing, seeded)).toBe(false);
+    expect(await sweepEffectApplied("recovery.sweep_stale_issue_locks", ordinary, seeded)).toBe(true);
+  });
+
+  it("counts a null review wake once while two later cards still re-arm", async () => {
+    const seeded = await seedCompany();
+    const deferred = await drive("recovery.reconcile_pending_review_rearm", seeded, "Deferred", 1);
+    const live = await drive("recovery.reconcile_pending_review_rearm", seeded, "Live", 2);
+    const live2 = await drive("recovery.reconcile_pending_review_rearm", seeded, "Live2", 3);
+    const result = await recovery(async id => id === deferred ? null : { id: randomUUID() }).reconcilePendingReviewRearm();
+    expect(result).toMatchObject({ checked: 3, reArmed: 2, deferredOrFailed: 1, enqueueFailed: 0 });
+    expect([...result.issueIds].sort()).toEqual([live, live2].sort());
+  });
+
+  const SWEEP_CASES = ([
+    "task_watchdogs.reconcile_task_watchdogs",
+    "recovery.host_restart_strand_sweep",
+    "recovery.reconcile_unassigned_blocking_issue",
+    "recovery.reconcile_stranded_assigned_issues",
+    "recovery.sweep_stale_issue_locks",
+    "recovery.reconcile_exhausted_recovery_drain",
+    "recovery.reconcile_blocked_without_blockers",
+    "recovery.reconcile_dispatch_suppression_parks",
+    "recovery.reconcile_todo_stranded_cards",
+    "recovery.reconcile_stale_recovery_action_wakes",
+    "recovery.reconcile_stillborn_assigned_backlog",
+    "recovery.reconcile_pending_review_rearm",
+    "recovery.ingest_stale_in_review_child_issues",
+    "recovery.reconcile_cancelled_only_blocker_dependents",
+    "recovery.reconcile_undispatchable_assigned",
+    "recovery.completed_run_strand_sweep",
+  ] as const).flatMap((sweep) => [
     [sweep, true] as const,
     [sweep, false] as const,
   ]);
@@ -268,6 +374,9 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
     expect(await sweepEffectApplied(sweep, ordinary, seeded)).toBe(true);
     if (sweep === "task_watchdogs.reconcile_task_watchdogs") {
       expect(result).toMatchObject({ checked: 2, triggered: 1, skipped: 1 });
+    }
+    if (sweep === "recovery.reconcile_pending_review_rearm") {
+      expect(result).toMatchObject({ checked: 2, reArmed: 1, deferredOrFailed: 1, enqueueFailed: 1 });
     }
   });
 
@@ -466,6 +575,45 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
       });
       return id;
     }
+    if (sweep === "recovery.reconcile_pending_review_rearm" || sweep === "recovery.ingest_stale_in_review_child_issues") {
+      const parentId = sweep === "recovery.ingest_stale_in_review_child_issues"
+        ? await insertIssue({ ...seeded, title: `parent-${issueNumber}`, status: "blocked", issueNumber: 300 + issueNumber })
+        : null;
+      return insertIssue({
+        ...seeded, agentId: seeded.agentId, title, status: "in_review", issueNumber,
+        extra: {
+          parentId, updatedAt: veryOld,
+          executionState: {
+            status: "pending", currentStageId: randomUUID(), currentStageIndex: 0, currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: seeded.agentId, userId: null },
+            returnAssignee: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+            pendingSince: veryOld.toISOString(),
+          },
+        },
+      });
+    }
+    if (sweep === "recovery.reconcile_cancelled_only_blocker_dependents") {
+      const blockerId = await insertIssue({ ...seeded, title: `blocker-${issueNumber}`, status: "cancelled", issueNumber: 400 + issueNumber });
+      const id = await insertIssue({ ...seeded, agentId: seeded.agentId, title, status: "blocked", issueNumber });
+      await db.insert(issueRelations).values({ companyId: seeded.companyId, issueId: blockerId, relatedIssueId: id, type: "blocks" });
+      return id;
+    }
+    if (sweep === "recovery.reconcile_undispatchable_assigned") {
+      const pullAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: pullAgentId, companyId: seeded.companyId, name: "Pull Worker", role: "engineer", capabilities: "Pull work",
+        status: "active", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      return insertIssue({ ...seeded, agentId: pullAgentId, title, status: "todo", issueNumber });
+    }
+    if (sweep === "recovery.completed_run_strand_sweep") {
+      const id = await insertIssue({ ...seeded, agentId: seeded.agentId, title, status: "in_progress", issueNumber });
+      await db.insert(heartbeatRuns).values({
+        id: randomUUID(), companyId: seeded.companyId, agentId: seeded.agentId, invocationSource: "manual",
+        status: "succeeded", startedAt: old, finishedAt: old, updatedAt: old, contextSnapshot: { issueId: id },
+      });
+      return id;
+    }
     throw new Error(`no driver for ${sweep}`);
   }
 
@@ -489,6 +637,16 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
     }
     if (sweep === "task_watchdogs.reconcile_task_watchdogs") {
       return taskWatchdogService(db).reconcileTaskWatchdogs({ companyId: seeded.companyId });
+    }
+    if (sweep === "recovery.reconcile_pending_review_rearm") return svc.reconcilePendingReviewRearm({ now });
+    if (sweep === "recovery.ingest_stale_in_review_child_issues") return svc.ingestStaleInReviewChildIssues();
+    if (sweep === "recovery.reconcile_cancelled_only_blocker_dependents") return svc.reconcileCancelledOnlyBlockerDependents();
+    if (sweep === "recovery.reconcile_undispatchable_assigned") {
+      await svc.reconcileUndispatchableAssignedIssues();
+      return svc.reconcileUndispatchableAssignedIssues();
+    }
+    if (sweep === "recovery.completed_run_strand_sweep") {
+      return sweepCompletedRunStrandedIssues({ db, now, companyId: seeded.companyId });
     }
     throw new Error(`no runner for ${sweep}`);
   }
