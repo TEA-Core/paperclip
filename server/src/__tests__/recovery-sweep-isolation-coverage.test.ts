@@ -275,7 +275,13 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
     const result = await assertSkipped("recovery.reconcile_pending_review_rearm", failing, () =>
       recovery().reconcilePendingReviewRearm({ rearmWindowMs: 0, rearmMaxCount: 0 }),
     );
-    expect(result).toMatchObject({ reArmCapExhausted: 1, reArmCapExhaustedIssueIds: [ordinary], reArmed: 0 });
+    expect(result).toMatchObject({
+      reArmCapExhausted: 1,
+      reArmCapExhaustedIssueIds: [ordinary],
+      reArmed: 0,
+      deferredOrFailed: 1,
+      enqueueFailed: 0,
+    });
   });
 
   it.each([

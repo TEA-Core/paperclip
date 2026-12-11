@@ -10413,6 +10413,7 @@ export function recoveryService(
         }
         } catch (err) {
           handleRecoverySweepIssueError(candidate, "recovery.reconcile_pending_review_rearm", err);
+          result.deferredOrFailed += 1;
         }
       }
     }
