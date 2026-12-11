@@ -13,6 +13,7 @@ import {
   evaluateStrandSkipFacts,
   type StrandSkipFacts,
 } from "./strand-skip.js";
+import { runRecoverySweepIssue } from "../../lib/recovery-sweep-isolation.js";
 
 // Post-success strand sweep. When a run for an agent-assigned `in_progress`
 // card finishes on the success path WITHOUT writing a terminal disposition
@@ -538,6 +539,7 @@ export async function sweepCompletedRunStrandedIssues(
 
   const facts = new Map<string, CompletedRunStrandFacts>();
   for (const candidate of candidates) {
+    await runRecoverySweepIssue(candidate, "recovery.completed_run_strand_sweep", async () => {
     const liveRun = await hasLiveRun(db, candidate.companyId, candidate.id);
 
     const latestRunRow = await db
@@ -624,6 +626,7 @@ export async function sweepCompletedRunStrandedIssues(
       : null;
 
     facts.set(candidate.id, { ...cheapFacts, skipFacts });
+    });
   }
 
   const plan = planCompletedRunStrandEscalations({ candidates, facts, now, idleThresholdMs, cap });
@@ -633,25 +636,27 @@ export async function sweepCompletedRunStrandedIssues(
     const candidate = candidates.find((c) => c.id === item.issueId);
     if (!candidate) continue;
 
+    await runRecoverySweepIssue(candidate, "recovery.completed_run_strand_sweep", async () => {
     // Cheap pre-check only; the authoritative never-escalate guard lives inside
     // the escalation write (row lock + re-validated shape + no-live-run) and
     // cannot be raced.
-    if (await hasLiveRun(db, candidate.companyId, candidate.id)) continue;
+    if (await hasLiveRun(db, candidate.companyId, candidate.id)) return;
 
     const sourceRun = facts.get(candidate.id)?.latestRun ?? null;
-    if (!sourceRun) continue;
+    if (!sourceRun) return;
 
     const escalated = await (input.escalateIssue ?? defaultEscalateCompletedRunStrand)(
       db,
       candidate,
       { sourceRun },
     );
-    if (!escalated) continue;
+    if (!escalated) return;
     report.escalated.push(candidate.id);
     logger.info(
       { issueId: candidate.id, identifier: candidate.identifier, sourceRunId: sourceRun.id },
       "completed-run strand sweep escalated stranded card",
     );
+    });
   }
 
   if (report.skipped.capExceeded.length > 0) {
