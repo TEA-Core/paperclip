@@ -4,7 +4,7 @@ import path from "node:path";
 import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
 
 import { idle, json, send, setup } from "./agent-chat.shared";
-import { seedTier2Credential, seedTier2Project } from "./fixtures/tier2-delivery";
+import { registerTier2HandoffWorkspace, seedTier2Credential, seedTier2Project } from "./fixtures/tier2-delivery";
 
 test.use({ trace: "retain-on-failure" });
 test.setTimeout(120_000);
@@ -135,6 +135,7 @@ test("split handoff commits relevant plans before execution and never creates ch
       split: true,
       plan: "# Welcome plan\nWrite a friendly welcome.",
     });
+    await registerTier2HandoffWorkspace(request, f.chatPath);
     const chat = await idle(request, f.chatPath);
     await expect
       .poll(
@@ -465,6 +466,7 @@ test("plan approval hands the preserved revision to an assigned project task", a
       .getByRole("button", { name: "Approve handoff", exact: true })
       .last()
       .click();
+    await registerTier2HandoffWorkspace(request, f.chatPath);
     await idle(request, f.chatPath, 2);
     await expect
       .poll(

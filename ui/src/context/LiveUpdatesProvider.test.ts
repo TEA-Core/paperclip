@@ -260,11 +260,33 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("chat-1") });
     client.clear();
   });
+  it("fetches the open chat's saved comments when its conversation is updated, and not for other tasks", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
+    client.setQueryData(queryKeys.companies.list("user-1"), { companies: [{ id: "company-1", issuePrefix: "PAP" }], unauthorized: false });
+    client.setQueryData(queryKeys.agents.list("company-1"), [{ id: "agent-1", name: "Coder", urlKey: "coder" }]);
+    const chat = { id: "chat-1", companyId: "company-1", identifier: "PAP-1", assigneeAgentId: "agent-1" };
+    client.setQueryData(queryKeys.agentChats.detail("company-1", "user-1", "agent-1"), chat);
+    client.setQueryData(queryKeys.issues.detail("chat-1"), chat);
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    const deliver = (path: string, entityId: string, action: string) => __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1",
+      { entityType: "issue", entityId, action, actorType: "system", actorId: "system" }, { userId: "user-1", agentId: null }, { pathname: path, isForegrounded: true });
+    const commentCalls = (ref: string) => invalidate.mock.calls.filter(([arg]) => JSON.stringify((arg as { queryKey?: unknown }).queryKey) === JSON.stringify(queryKeys.issues.comments(ref)));
+    const commentInvalidations = (ref: string) => commentCalls(ref).length;
+    deliver("/PAP/chats/agent-1", "other-task", "issue.updated");
+    expect(commentInvalidations("other-task")).toBe(0);
+    deliver("/PAP/issues/PAP-9", "chat-1", "issue.updated");
+    expect(commentInvalidations("chat-1")).toBe(0);
+    deliver("/PAP/chats/agent-1", "chat-1", "issue.updated");
+    expect(commentInvalidations("chat-1")).toBe(1);
+    expect((commentCalls("chat-1")[0]![0] as { refetchType?: string }).refetchType).toBeUndefined();
+    client.clear();
+  });
   it.each(["ai_connection.default_changed", "ai_connection.reconnected", "connection_grant.revoked"])(
     "refreshes company AI account previews after %s", (action) => {
       const invalidateQueries = vi.fn();
       __liveUpdatesTestUtils.invalidateActivityQueries(
-        { invalidateQueries, getQueryData: () => undefined } as never,
+        { invalidateQueries, getQueryData: () => undefined, getQueryCache: () => ({ findAll: () => [] }) } as never,
         "company-1", { entityType: "connection_grant", entityId: "grant-1", action },
         { userId: "owner", agentId: null },
       );
@@ -276,6 +298,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("refreshes touched inbox queries and only the changed issue data for issue updates", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -336,6 +359,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("still refreshes comments when a comment activity event arrives", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -362,6 +386,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("keeps heartbeat progress invalidation scoped away from hot list queries", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -405,6 +430,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("refreshes the selected run detail after lifecycle events", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -510,6 +536,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       [JSON.stringify(queryKeys.issues.runs("DEMO-759")), [{ runId: "run-1" }]],
     ]);
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       getQueryData: (key: unknown) => cache.get(JSON.stringify(key)),
       setQueryData: (key: unknown, updater: unknown) => {
         const cacheKey = JSON.stringify(key);
@@ -614,6 +641,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("refreshes issue document caches when a document activity event arrives", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -679,6 +707,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("refreshes all issue document caches when document activity omits a document key", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -863,6 +892,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("refreshes document annotation caches when annotation activity arrives", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -902,6 +932,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("refreshes routine description annotation caches when routine annotation activity arrives", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1092,6 +1123,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("keeps self-authored comment events from refetching the active issue tree", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1129,6 +1161,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("treats self-authored comment-driven issue updates as inactive-only refreshes", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1167,6 +1200,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("keeps visible issue detail refetches inactive for downstream agent updates", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1214,6 +1248,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("still actively refetches visible issue detail for board-authored updates", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1263,6 +1298,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("actively refreshes interactions materialized by a visible native status decision", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1316,6 +1352,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("keeps visible issue comment updates inactive-only instead of active refetching", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1414,6 +1451,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       [JSON.stringify(queryKeys.issues.runs("issue-1")), [{ runId: "run-1" }]],
     ]);
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1489,6 +1527,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     (status) => {
       const invalidations: unknown[] = [];
       const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
         invalidateQueries: (input: unknown) => invalidations.push(input),
         getQueryData: (key: unknown) => {
           if (JSON.stringify(key) === JSON.stringify(queryKeys.issues.detail("PAP-759"))) {
@@ -1516,6 +1555,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
   it("ignores run status events for other issues", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -1596,6 +1636,7 @@ describe("LiveUpdatesProvider visible issue comment hydration", () => {
 
     const setCalls: Array<{ key: unknown; value: unknown }> = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       getQueryData: (key: unknown) => {
         if (JSON.stringify(key) === JSON.stringify(queryKeys.issues.detail("PAP-759"))) {
           return {
@@ -1677,6 +1718,7 @@ describe("LiveUpdatesProvider visible issue comment hydration", () => {
 describe("LiveUpdatesProvider visible issue toast suppression", () => {
   it("suppresses activity toasts for the issue page currently in view", () => {
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       getQueryData: (key: unknown) => {
         if (JSON.stringify(key) === JSON.stringify(queryKeys.issues.detail("PAP-759"))) {
           return {
@@ -1718,6 +1760,7 @@ describe("LiveUpdatesProvider visible issue toast suppression", () => {
 
   it("suppresses run and agent status toasts for the assignee of the visible issue", () => {
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       getQueryData: (key: unknown) => {
         if (JSON.stringify(key) === JSON.stringify(queryKeys.issues.activeRun("PAP-759"))) return { id: "run-1" };
         if (JSON.stringify(key) === JSON.stringify(queryKeys.issues.detail("PAP-759"))) {
@@ -1760,6 +1803,7 @@ describe("LiveUpdatesProvider visible issue toast suppression", () => {
 describe("LiveUpdatesProvider run lifecycle toasts", () => {
   it("does not build start or success toasts for agent runs", () => {
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       getQueryData: () => [],
     };
 
@@ -1796,6 +1840,7 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
 
   it("still builds failure toasts for agent errors and failed runs", () => {
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       getQueryData: () => [
         {
           id: "agent-1",
@@ -2007,6 +2052,7 @@ describe("LiveUpdatesProvider summary slot invalidation", () => {
   it("invalidates the slot and revisions queries on summary_slot.write", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -2041,6 +2087,7 @@ describe("LiveUpdatesProvider summary slot invalidation", () => {
   it("maps a null scopeId to a company-scoped slot key", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -2070,6 +2117,7 @@ describe("LiveUpdatesProvider summary slot invalidation", () => {
   it("skips slot invalidation when scope details are missing", () => {
     const invalidations: unknown[] = [];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -2130,6 +2178,7 @@ describe("LiveUpdatesProvider summary slot invalidation", () => {
       ],
     ] as unknown[];
     const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -2230,6 +2279,7 @@ describe("task subtree notification context", () => {
   const root = { id: "root", companyId: "company", identifier: "PAP-204", assigneeAgentId: "parent-agent" };
   const descendants = [{ id: "child", identifier: "PAP-205", assigneeAgentId: "child-agent", executionRunId: "child-run" }];
   const queryClient = {
+      getQueryCache: () => ({ findAll: () => [] }),
     getQueryData: (key: unknown) => {
       if (JSON.stringify(key) === JSON.stringify(queryKeys.issues.detail("PAP-204"))) return root;
       if (JSON.stringify(key) === JSON.stringify(queryKeys.issues.listByDescendantRoot("company", "root"))) return descendants;

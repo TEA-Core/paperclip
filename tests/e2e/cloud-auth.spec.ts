@@ -31,11 +31,13 @@ for (const cloudOrigin of ["https://my.paperclip.app", "https://my-staging.paper
       });
       // Read health once: a fetch inside the route handler can still be in
       // flight at teardown, where its response is disposed.
-      const health = await (await request.get("/api/health")).json();
-      await page.route("**/api/health", (route) => route.fulfill({ json: {
-        ...health, deploymentMode: "authenticated", bootstrapStatus: "ready",
+      const healthResponse = await request.get("/api/health");
+      expect(healthResponse.ok()).toBe(true);
+      const cloudHealth = {
+        ...await healthResponse.json(), status: "ok", deploymentMode: "authenticated", bootstrapStatus: "ready",
         cloud: { managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: cloudOrigin, stackSlug: "test-workspace" },
-      } }));
+      };
+      await page.route("**/api/health", (route) => route.fulfill({ json: cloudHealth }));
       await page.route("**/api/auth/get-session", (route) => route.fulfill(authenticated ? {
         json: { session: { id: "test-session", userId: "local-board" }, user: { id: "local-board", email: "test@example.test", name: "Test user", image: null }, sentryDsn: null },
       } : { status: 401, json: { error: "Board authentication required" } }));

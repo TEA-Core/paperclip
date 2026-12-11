@@ -1,6 +1,6 @@
 # Database
 
-### Better Auth 1.7.16 upgrade
+How to run Paperclip against PostgreSQL, change the schema, and write migrations.
 
 Better Auth 1.7.3 and later identify accounts by `provider_id` and `account_id`.
 They no longer write the `issuer` column that 1.7.0–1.7.2 required. Apply the
@@ -759,6 +759,10 @@ Queued-comment display filters wake requests by the current company, assigned
 agent, status, and exact JSON string task identity in SQL. Other tasks' comment
 identifiers stay in the database. The display projection, ordering, current run
 ownership checks, and persisted wake payloads retain their existing contract.
+This file holds database setup and the rules that apply to every schema change.
+It is not a record of individual tables or features. The schema in
+`packages/db/src/schema/` and its tests describe those. Put a note about one
+feature's tables in that feature's doc, or leave it in the PR description.
 
 ## 1. Embedded PostgreSQL — zero config
 
@@ -795,18 +799,6 @@ pnpm db:migrate
 ```
 
 When `DATABASE_URL` is unset, this command targets the current embedded PostgreSQL instance for your active Paperclip config/instance.
-
-Issue reference mentions follow the normal migration path: the schema migration creates the tracking table, but it does not backfill historical issue titles, descriptions, comments, or documents automatically.
-
-To backfill existing content manually after migrating, run:
-
-```sh
-pnpm issue-references:backfill
-# optional: limit to one company
-pnpm issue-references:backfill -- --company <company-id>
-```
-
-Future issue, comment, and document writes sync references automatically without running the backfill command.
 
 This mode is ideal for local development and one-command installs.
 
@@ -1039,31 +1031,49 @@ DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@...5432/postgres \
 
 See [Supabase pricing](https://supabase.com/pricing) for current details.
 
-## Connection loss and retries
+## Client tuning (optional)
 
-HTTP access logs distinguish a completed response from a connection that closes
-before or during the response. An aborted request has no success status in the
-log message. The structured response status is null when headers were not sent;
-after headers, it retains the status sent before the abort. These logs describe
-HTTP delivery, not database settlement. A disconnected issue PATCH may continue
-running, so an aborted response does not prove that its writes rolled back.
+All of these are optional; when unset, the driver defaults apply and behavior is unchanged — typical self-hosted setups need none of them:
 
-The database client does not replay arbitrary statements after a disconnect.
-PostgreSQL may have committed a statement before the connection loses its
-response. The postgres.js message `write CONNECTION_CLOSED` does not prove
-that the statement was never sent: the driver also uses it when an in-flight
-query loses its connection. SQL text cannot establish replay safety either;
-a `SELECT` can call a function with side effects.
+```sh
+DATABASE_PREPARED_STATEMENTS=false   # use false when the pooler does not support named prepared statements
+DATABASE_POOL_MAX=25                 # connection pool size; default: 10
+DATABASE_IDLE_TIMEOUT_SECONDS=60     # close idle pooled connections; default: 60 (0 = keep open)
+DATABASE_CONNECT_TIMEOUT_SECONDS=10  # default: 30
+DATABASE_MAX_LIFETIME_SECONDS=1800   # recycle a pooled connection after this long; default: 30-60 min (random)
+DATABASE_APPLICATION_NAME=paperclip  # application_name in pg_stat_activity; default: paperclip
+```
 
-The affected operation fails and a new operation can reconnect through the
-pool. Callers may retry only when the complete operation is idempotent or has
-a durable receipt that prevents duplicate effects. Some transient statement
-failures therefore reach the caller instead of being retried automatically.
+`withDedicatedDbConnection` gives an action exclusive use of one session outside
+the main pool (application name `paperclip-workspace-finalization-lock`). Each
+`createDb` owner keeps released single-connection clients idle for reuse: always
+up to `DEDICATED_CONNECTION_IDLE_MAX` (4), and more while idle plus in-use
+clients stay within `DATABASE_DEDICATED_CONNECTION_MAX`, so a recurring burst
+reuses the sessions the previous burst opened instead of reconnecting. They
+follow the same idle timeout and max lifetime as the main pool, so a retained
+client closes its session after `DATABASE_IDLE_TIMEOUT_SECONDS` without use. At most `DATABASE_DEDICATED_CONNECTION_MAX`
+(default 24) dedicated clients are in use at once per owner. A caller that
+finds the limit reached waits in a first-in, first-out queue. A caller that
+already holds a dedicated client, or runs inside an open transaction of the
+same process, is admitted at once, because its wait could deadlock with the
+holder that it blocks. A caller that holds another bounded resource that a
+holder can need passes `{ admitWithoutWaiting: true }` for the same reason; the
+skill package store does this while it holds one of its package I/O permits
+(at most 2 storage and 2 response permits). Such callers can take the in-use
+count above the limit.
+A caller that waits longer than `DATABASE_DEDICATED_CONNECTION_WAIT_MS`
+(default 30000) is admitted over the limit, so a lock cycle that the database
+cannot see ends in a delay, not a hang. A connection whose action throws is
+closed, never reused. Actions must keep
+session state transaction-scoped (`pg_advisory_xact_lock`,
+`set_config(..., true)`). Like the main pool, a retained session sees an
+`ALTER DATABASE` or `ALTER ROLE ... SET` change only after it reconnects; a test
+that changes such a setting calls `closeDedicatedDbConnections` first. Shutdown
+and ending the owner client close the idle set.
 
-When a database connection closes, its transaction fails. Paperclip does not
-replay that transaction. New requests can use a fresh connection from the pool.
-Queries from the failed transaction must keep failing, even after the pool
-reconnects.
+Connections per server process, at most (`databaseConnectionBudget` in
+`packages/db/src/client.ts` computes this, and a test keeps it equal to the
+pool settings):
 
 Source builds carry `patches/postgres@3.4.9.patch` for this behavior. It rejects
 queued and later queries from a disconnected transaction or reserved connection,
@@ -1201,25 +1211,24 @@ task; new provisioning and snapshot operations belong to the current run's task.
 Existing operation receipts keep their recorded attribution.
 
 | Owning transaction | Locks after company, current task and run |
+| Source | Connections |
 | --- | --- |
-| Workspace reservation | Shared-selection advisory lock when needed, workspace |
-| Preparation publication | Workspace, source lease, existing restore receipt |
-| Snapshot reservation and publication | Workspace, operation and snapshot rows |
-| Provisioning reservation | Workspace, existing operation or new receipt |
+| Main pool | `DATABASE_POOL_MAX` (driver default 10) |
+| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2 | 9 |
+| Notification listeners: plugin lifecycle 1, deployment notifications 1 | 2 |
+| Dedicated clients: 2 x `DATABASE_DEDICATED_CONNECTION_MAX` in use (one nested client per holder) + 4 idle | 52 with the default limit |
+| Total with defaults | 73 |
 
-`workspace_operations` has ordinary company, task, run and workspace foreign
-keys. An insert takes `KEY SHARE` locks on those parents even when the service
-does not explicitly select them. Locking the parents first prevents their
-foreign-key checks, or a later run-reference write, from reversing the order.
-File preservation already takes task, run, workspace and lease locks in that
-order. Confirmed lease destruction locks matching workspaces before the lease;
-its workspace-location update takes no task or run lock afterward.
+A separate `DATABASE_MIGRATION_URL` adds a second owner with its own pools.
+Admission over the limit after the wait bound can exceed this total.
 
-Provisioning settlement and save-invocation settlement lock the workspace and
-update existing receipt metadata. They neither add a parent foreign-key
-reference nor lock a task or run afterward. Snapshot upload and retention own
-snapshot rows; the snapshot ledger has no parent foreign keys. These paths do
-not need an otherwise unused parent lock.
+An explicit `DATABASE_PREPARED_STATEMENTS=true` enables named prepared statements
+for parameterized ORM queries, transactions, reserved connections, and dedicated
+clients. Postgres.js manages the statement cache. This does not cache query
+results. Bound values and returned data stay fresh. Explicit per-query options
+still apply, including `prepare: false` and simple-protocol execution. With the
+setting unset, ORM queries keep their existing unprepared behavior and tagged
+SQL uses the driver default. With `false`, preparation stays disabled.
 
 Administrative import reservation takes company `KEY SHARE`, original source
 task `UPDATE`, then workspace `UPDATE`, and rechecks that source binding. This
@@ -1335,6 +1344,25 @@ requests, the run, the external-admission advisory lock, the admission row and
 its charges, then budget reservations. Policy updates take the same project
 lock. Settlement takes no project lock. Only the project-set step is implemented
 so far; claim paths keep their current locks until they are integrated.
+With `true`, a database client and its private pools prepare at most 1,000
+distinct SQL texts, and never a text longer than 8 KB; other texts run
+unprepared. A transaction-mode pooler
+(PgBouncer 1.22 or later, Neon `-pooler` hosts) shares prepared statements by
+SQL text across clients, so after a migration changes a column type, the
+pooler's statement for an affected text keeps failing with `cached plan must
+not change result type` for every client and every process. When a statement
+fails with that error, `prepared statement does not exist` (26000), or a
+duplicate statement name (42P05), the client stops preparing that text for the
+rest of the process and retries once without preparation. A pooled statement
+is retried on its own. When the failed statement is the first one that the
+transaction ran (after `SET TRANSACTION` only), the client rolls back, begins
+again with the same options, repeats the `SET TRANSACTION` statements, and runs
+the statement unprepared on the same connection. The transaction callback does
+not run again and receives the result. A later statement in a transaction, or a
+statement in a savepoint, is not retried, so that transaction or savepoint fails
+once for each affected text in each process. `preparedStatementStats(db)`
+reports the prepared texts and the unprepared, demoted, retried, and restarted
+counts.
 
 ## Switching between modes
 
@@ -1451,6 +1479,7 @@ characters instead of trimming individual bytes. Its shipped hash remains a
 valid migration receipt; otherwise an upgrade could replay its older connector
 triggers over the replacements from `0389`. The encoding migration regression
 checks both selector behavior and preservation of that later trigger definition.
+both `SQL_ASCII` and UTF-8 databases.
 
 The 0126 issue comment attribution backfill showed the failure mode this checklist is meant to prevent: each batch looked for the next rows with an unindexed predicate, so PostgreSQL repeatedly scanned the same table and the migration became O(n²) as the table grew.
 
@@ -2221,6 +2250,21 @@ rate-limit deadlines retain Slack's Retry-After across setup retries.
 foreign key. Existing registrations remain customer owned with a null reference.
 Deleting one endpoint removes its registration credentials and attempts, but does
 not revoke grants used by other bots. See [Slack setup](connections/slack-setup.md).
+## Connection loss and retries
+The database client does not replay arbitrary statements after a disconnect.
+PostgreSQL may have committed a statement before the connection loses its
+response. The postgres.js message `write CONNECTION_CLOSED` does not prove
+that the statement was never sent: the driver also uses it when an in-flight
+query loses its connection. SQL text cannot establish replay safety either;
+a `SELECT` can call a function with side effects.
+The affected operation fails and a new operation can reconnect through the
+pool. Callers may retry only when the complete operation is idempotent or has
+a durable receipt that prevents duplicate effects. Some transient statement
+failures therefore reach the caller instead of being retried automatically.
+When a database connection closes, its transaction fails. Paperclip does not
+replay that transaction. New requests can use a fresh connection from the pool.
+Queries from the failed transaction must keep failing, even after the pool
+reconnects.
 
 ## Transaction-aware delivery work signals
 
@@ -2264,31 +2308,17 @@ register before writing, or they can remain unseen until the next startup or
 another notification. Tests should verify both the producer and its outer
 transaction boundary.
 
-### Installed skill packages
+## Plugin database namespaces
 
-`company_skill_repository_snapshots` retains its identity and company/content-hash
-uniqueness. Despite its historical name, it can also hold editable skill packages.
-Migration 0414 (`0414_sleepy_payback.sql`) adds `storage` (archive/manifest receipts) and `upload` (a bounded
-pending attempt). `file_inventory` remains the legacy payload, defaulting to `[]`.
-`company_skill_versions.package_snapshot_id` and `package_file_map` preserve the
-public version file inventory without storing its contents again. Existing repository
-snapshot/entrypoint references and version IDs remain unchanged. Reference indexes
-support bounded orphan checks; restrictive FKs protect retained version packages.
-Version mappings preserve kinds and encodings when identical bytes share a package.
-Authored saves mark the storage receipt `durable`; retirement atomically respects that
-marker even when the save joins a concurrent Git upload.
+The plugin runtime tracks plugin-owned database namespaces and migrations in `plugin_database_namespaces` and `plugin_migrations`. Hosted deployments that separate runtime and migration connections should set `DATABASE_MIGRATION_URL`; plugin namespace migration work uses the migration connection when present.
 
-`skill_package_deletions` is a durable object-deletion outbox populated by snapshot
-update/delete triggers. Its company ID deliberately has no cascading company FK:
-cleanup must retain exact object keys after company deletion. Upload promotion skips
-retirement; replacing a pending token retires only the old attempt's unique keys.
-The same migration adds exact-commit restore recipes and indexed conversion/maintenance
-deadlines. A bounded coordinator worker automatically converts and clears verified
-legacy payloads; no migration command is required. Warm reads exclude recipe manifests.
-See [package storage](skill-package-storage.md) for acquisition, retention, compatibility
-overrides, independent restore verification and coordinated backup policy.
+## Backups
 
-### Project repository skill synchronization
+Paperclip supports automatic and manual logical database backups. These dumps include
+non-system database schemas such as `public`, the Drizzle migration journal, and
+plugin-owned database schemas. See `doc/database-backups.md` for the current
+`paperclipai db:backup` / `pnpm db:backup` commands and backup retention
+configuration.
 
 `project_skill_sources` stores durable workspace import jobs and originating project
 access provenance. Active bindings track their repository/ref; inactive bindings retain
@@ -2302,17 +2332,11 @@ Migration 0374 limits repository/ref uniqueness to active sources. Removed sourc
 retain their original project audience; editable forks capture independent retained
 provenance so later attachments cannot expose their local edits. Membership and
 project visibility are still evaluated dynamically.
+Database backups do not include non-database instance files such as local-disk
+uploads, workspace files, or the local encrypted secrets master key. Back those paths
+up separately when you need full instance disaster recovery.
 
-`company_skill_sources` stores automatic-update and future-import preferences, setup
-user/agent and connection/grant IDs, next-check time, failure count and existing refresh
-leases. Existing sources default to automatic updates with their selection preserved.
-Credential values remain in the connection secret system. No project membership lists
-are copied into skills. Background publication uses normal immutable versions and
-transactional activity attribution. Setup agent and connection identifiers remain after
-those identities are deleted. Refresh then requires explicit repair; deletion cannot
-silently substitute board authority or another connection. Execution snapshots keep
-only the delivered skill keys and their immutable version IDs. New executions resolve
-the latest installed versions without an upstream fetch.
+## More documentation
 
 Project-derived sources retain `HEAD` for an unspecified repository ref. It follows
 GitHub's current default branch. An explicitly configured branch has a separate
@@ -2653,3 +2677,9 @@ If `0466` was already committed, `0467` adds the nullable column and its origina
 `ON DELETE SET NULL` foreign key normally; it cannot recover values previously
 removed by that committed migration. Deployments that pre-stage this pair must
 use this migration runner rather than execute the SQL files independently.
+| Area | Doc |
+| --- | --- |
+| Automatic backups and restore | [database-backups.md](database-backups.md) |
+| Response-size diagnostics, the postgres.js patch, transaction memory | [database-client-internals.md](database-client-internals.md) |
+| Remote workspace snapshot storage | [workspace-storage.md](workspace-storage.md#experimental-remote-workspace-snapshots) |
+| Execution admission tables | [server/src/modules/README.md](../server/src/modules/README.md#execution-admission-accounting) |

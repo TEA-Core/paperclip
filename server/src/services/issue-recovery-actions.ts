@@ -1,5 +1,5 @@
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
-import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyNativeRecoveryNotices } from "./native-recovery-notice-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
@@ -127,7 +127,10 @@ export type ResolveIssueRecoveryActionInput = {
    * post-ceiling action on the next upsert. (SUP-13698)
    */
   boardResolution?: boolean;
+  sourceTerminal?: boolean;
 };
+
+export const SOURCE_TERMINAL_RESOLUTION = "source_terminal";
 
 /** A spent saved-work recovery is described from its current state. Text saved
  * by an older release could ask a person to inspect the run's environment. */
@@ -307,6 +310,19 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
     const action = toReadModel(row);
     await projectNativeRunActivity(companyId, [action], dbOrTx);
     return action;
+  }
+
+  async function getActiveOwnershipForIssue(companyId: string, sourceIssueId: string) {
+    const [owner] = await db.select({ ownerType: issueRecoveryActions.ownerType, cause: issueRecoveryActions.cause })
+      .from(issueRecoveryActions)
+      .where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
+        inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+      ))
+      .orderBy(desc(issueRecoveryActions.updatedAt))
+      .limit(1);
+    return owner ?? null;
   }
 
   // ADR-093 D2: `getActiveForIssue` counts BOTH `active` and `escalated` rows
@@ -666,7 +682,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
     try {
       const created = await db.transaction(async (tx) => {
         await notifyAttentionRetentionWork(tx, { companyId: input.companyId });
-        await notifyIssueRecovery(tx, { companyId: input.companyId });
+        await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
@@ -710,7 +726,23 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
   ): Promise<IssueRecoveryAction> {
     const existing = await getActiveForIssue(input.companyId, input.sourceIssueId);
     const now = new Date();
+    const recoveryWorkScope = { companyId: input.companyId, issueId: input.sourceIssueId };
     if (existing && input.createOnly) return existing;
+    if (!existing) {
+      const [source] = await db.select({ status: issues.status }).from(issues)
+        .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.sourceIssueId))).limit(1);
+      if (source && (source.status === "done" || source.status === "cancelled")) {
+        const [settled] = await db.select().from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, input.companyId),
+          eq(issueRecoveryActions.sourceIssueId, input.sourceIssueId),
+          eq(issueRecoveryActions.status, "resolved"),
+          eq(issueRecoveryActions.cause, input.cause),
+          eq(issueRecoveryActions.fingerprint, input.fingerprint),
+          eq(issueRecoveryActions.resolutionNote, SOURCE_TERMINAL_RESOLUTION),
+        )).limit(1);
+        if (settled) return toReadModel(settled);
+      }
+    }
     const ownerType = input.ownerType ?? (input.ownerAgentId ? "agent" : "board");
     if (existing) {
       if (await isRecoveryActionBoardParked(db, input.companyId, existing.id)) return existing;
@@ -748,7 +780,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
           const [updated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx => tx.update(issueRecoveryActions).set({ nextAction: input.nextAction, updatedAt: now })
             .where(and(eq(issueRecoveryActions.id, existing.id),
               inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
-              sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`)).returning(), { companyId: input.companyId });
+              sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`)).returning(), { companyId: input.companyId, issueId: input.sourceIssueId });
           if (updated) return toReadModel(updated);
         }
         return existing;
@@ -774,7 +806,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
           Math.min(nextAttemptCount, effectiveMaxAttempts),
         );
         const [exhausted] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
-          await notifyIssueRecovery(tx, { companyId: input.companyId });
+          await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
           await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
           if ((!input.preserveExistingOwner && existing.cause !== input.cause)
             || (input.evidence?.runId !== undefined && input.evidence.runId !== existing.evidence?.runId)) {
@@ -829,14 +861,14 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
               ),
             )
             .returning();
-        }, { companyId: input.companyId });
+        }, { companyId: input.companyId, issueId: input.sourceIssueId });
         if (!exhausted) {
           return retryUpsertSourceScoped(input, retryCount);
         }
         return toReadModel(exhausted);
       }
       const [updated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
-        await notifyIssueRecovery(tx, { companyId: input.companyId });
+        await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         if ((!input.preserveExistingOwner && existing.cause !== input.cause)
           || (input.evidence?.runId !== undefined && input.evidence.runId !== existing.evidence?.runId)) {
@@ -914,7 +946,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
             ),
           )
           .returning();
-      }, { companyId: input.companyId });
+      }, { companyId: input.companyId, issueId: input.sourceIssueId });
       if (!updated) {
         return retryUpsertSourceScoped(input, retryCount);
       }
@@ -1052,7 +1084,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
           // Only suppress when the cited run really is the issue's latest run.
           if (latestIssueRunId != null && latestIssueRunId === staleRunId) {
             const [escalated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
-              await notifyIssueRecovery(tx, { companyId: input.companyId });
+              await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
               await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
               await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
               return tx
@@ -1092,7 +1124,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
                 resolvedAt: null,
               })
               .returning();
-            }, { companyId: input.companyId });
+            }, recoveryWorkScope);
             return toReadModel(escalated!);
           }
         } else {
@@ -1101,7 +1133,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
           // signal. Mint the same terminal board-facing shape, just without the
           // stale-run citation.
           const [escalated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
-            await notifyIssueRecovery(tx, { companyId: input.companyId });
+            await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
             await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
             await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
             return tx
@@ -1142,12 +1174,12 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
               resolvedAt: null,
             })
             .returning();
-          }, { companyId: input.companyId });
+          }, recoveryWorkScope);
           return toReadModel(escalated!);
         }
       }
       const [created] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
-        await notifyIssueRecovery(tx, { companyId: input.companyId });
+        await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         return tx
@@ -1169,7 +1201,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
           insertEvidenceExtra,
         ))
         .returning();
-      }, { companyId: input.companyId });
+      }, recoveryWorkScope);
       return toReadModel(created!);
     } catch (error) {
       if (!isUniqueRecoveryActionConflict(error)) throw error;
@@ -1255,12 +1287,11 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
       );
     }
 
-    const [updated] = await writeExecutionControl(dbOrTx, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
-      const pending = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
-        .where(and(...predicates)).limit(1);
-      if (!pending.length) return [];
-      // Resolving another attention releases this issue's preserved Native
-      // waiter to one normal inspection. No recurring monitor or new turn.
+    const [candidate] = await dbOrTx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      .where(and(...predicates)).limit(1);
+    if (!candidate) return null;
+
+    const releaseWaiter = async (tx: DbOrTransaction) => {
       const [waiter] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId)).where(and(
           eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.sourceIssueId),
@@ -1268,7 +1299,30 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
           isNotNull(nativeRunFinalizations.leaseOwner), inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted"]),
         )).limit(1);
       if (waiter) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionFinalization);
-      await notifyIssueRecovery(tx, { companyId: input.companyId });
+    };
+
+    if (input.sourceTerminal) {
+      const [settled] = await dbOrTx.transaction(async tx => {
+        await releaseWaiter(tx as unknown as DbOrTransaction);
+        await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
+        await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
+        return tx.update(issueRecoveryActions)
+          .set({ status: input.status, outcome: input.outcome, resolutionNote: input.resolutionNote ?? null, resolvedAt: now, updatedAt: now })
+          .where(and(...predicates, sql`exists (select 1 from ${issues} where ${issues.id} = ${issueRecoveryActions.sourceIssueId}
+            and ${issues.companyId} = ${issueRecoveryActions.companyId} and ${issues.status} in ('done', 'cancelled'))`))
+          .returning();
+      });
+      return settled ? toReadModel(settled) : null;
+    }
+
+    const [updated] = await writeExecutionControl(dbOrTx, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
+      const pending = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+        .where(and(...predicates)).limit(1);
+      if (!pending.length) return [];
+      // Resolving another attention releases this issue's preserved Native
+      // waiter to one normal inspection. No recurring monitor or new turn.
+      await releaseWaiter(tx as unknown as DbOrTransaction);
+      await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
       await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
       return tx
@@ -1283,13 +1337,14 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
         })
         .where(and(...predicates))
         .returning();
-    }, { companyId: input.companyId });
+    }, { companyId: input.companyId, issueId: input.sourceIssueId });
 
     return updated ? toReadModel(updated) : null;
   }
 
   return {
     getActiveForIssue,
+    getActiveOwnershipForIssue,
     getLiveContinuationForIssue,
     getLatestResolvedForIssue,
     getLatestForFingerprint,

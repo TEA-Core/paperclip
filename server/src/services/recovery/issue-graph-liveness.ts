@@ -1,4 +1,4 @@
-import { getAgentWorkEligibility, isAgentInvokable } from "@paperclipai/shared";
+import { getAgentWorkEligibility, isAgentInvokable, type AgentWorkEligibility } from "@paperclipai/shared";
 import { buildIssueGraphLivenessIncidentKey } from "./origins.js";
 
 export type IssueLivenessSeverity = "warning" | "critical";
@@ -150,6 +150,102 @@ function pathEntry(issue: IssueLivenessIssueInput): IssueLivenessDependencyPathE
   };
 }
 
+/**
+ * What one classification reads about a company, built once and shared by
+ * every task it classifies: the agents by id, whether each can be invoked,
+ * the invokable agents of each company in id order, and the execution and
+ * waiting paths of each task. Classifying a task then costs its own paths,
+ * not a pass over every agent and every path of the company.
+ */
+interface IssueGraphLivenessIndex {
+  nowMs: number;
+  participantGraceMs?: number;
+  queuedWakeStaleAfterMs?: number;
+  agentsById: Map<string, IssueLivenessAgentInput>;
+  eligibility(agent: IssueLivenessAgentInput): AgentWorkEligibility;
+  isInvokable(agent: IssueLivenessAgentInput | null | undefined): boolean;
+  invokableAgents(companyId: string): readonly IssueLivenessAgentInput[];
+  activeRuns(issue: IssueLivenessIssueInput): readonly IssueLivenessExecutionPathInput[];
+  queuedWakeRequests(issue: IssueLivenessIssueInput): readonly IssueLivenessExecutionPathInput[];
+  pendingInteractions(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
+  pendingApprovals(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
+  externalResponseWaits(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
+  openRecoveryIssues(issue: IssueLivenessIssueInput): readonly IssueLivenessWaitingPathInput[];
+}
+
+const NO_PATHS: readonly never[] = Object.freeze([]);
+
+/** The paths of one task, in the order the input lists them. */
+function pathsByIssue<Path extends { companyId: string; issueId: string | null }>(
+  paths: Path[] | undefined,
+): (issue: IssueLivenessIssueInput) => readonly Path[] {
+  let byIssueId: Map<string, Path[]> | null = null;
+  return (issue) => {
+    if (!paths || paths.length === 0) return NO_PATHS;
+    if (!byIssueId) {
+      byIssueId = new Map();
+      for (const path of paths) {
+        const issueId = path.issueId;
+        if (issueId === null) continue;
+        const list = byIssueId.get(issueId);
+        if (list) list.push(path);
+        else byIssueId.set(issueId, [path]);
+      }
+    }
+    const ofIssue = byIssueId.get(issue.id);
+    if (!ofIssue) return NO_PATHS;
+    return ofIssue.every((path) => path.companyId === issue.companyId)
+      ? ofIssue
+      : ofIssue.filter((path) => path.companyId === issue.companyId);
+  };
+}
+
+function createIssueGraphLivenessIndex(input: IssueGraphLivenessInput): IssueGraphLivenessIndex {
+  const agentsById = new Map(input.agents.map((agent) => [agent.id, agent]));
+  const agentList = [...agentsById.values()];
+  // Keyed by the agent record, not its id: the input may list an id twice.
+  const eligibilityByAgent = new Map<IssueLivenessAgentInput, AgentWorkEligibility>();
+  const invokableAgentsByCompanyId = new Map<string, IssueLivenessAgentInput[]>();
+
+  function eligibility(agent: IssueLivenessAgentInput) {
+    let result = eligibilityByAgent.get(agent);
+    if (!result) {
+      result = getAgentWorkEligibility({ agent, agents: agentList });
+      eligibilityByAgent.set(agent, result);
+    }
+    return result;
+  }
+
+  function isInvokable(agent: IssueLivenessAgentInput | null | undefined) {
+    return Boolean(agent && eligibility(agent).invokable);
+  }
+
+  return {
+    nowMs: readDateMs(input.now ?? new Date()) ?? Date.now(),
+    participantGraceMs: input.participantGraceMs,
+    queuedWakeStaleAfterMs: input.queuedWakeStaleAfterMs,
+    agentsById,
+    eligibility,
+    isInvokable,
+    invokableAgents(companyId) {
+      let result = invokableAgentsByCompanyId.get(companyId);
+      if (!result) {
+        result = input.agents
+          .filter((agent) => agent.companyId === companyId && isInvokable(agent))
+          .sort((left, right) => left.id.localeCompare(right.id));
+        invokableAgentsByCompanyId.set(companyId, result);
+      }
+      return result;
+    },
+    activeRuns: pathsByIssue(input.activeRuns),
+    queuedWakeRequests: pathsByIssue(input.queuedWakeRequests),
+    pendingInteractions: pathsByIssue(input.pendingInteractions),
+    pendingApprovals: pathsByIssue(input.pendingApprovals),
+    externalResponseWaits: pathsByIssue(input.externalResponseWaits),
+    openRecoveryIssues: pathsByIssue(input.openRecoveryIssues),
+  };
+}
+
 function isInvokableAgent(
   agent: IssueLivenessAgentInput | null | undefined,
   agentsById: Map<string, IssueLivenessAgentInput>,
@@ -157,24 +253,6 @@ function isInvokableAgent(
   return Boolean(agent && isAgentInvokable({ agent, agents: [...agentsById.values()] }));
 }
 
-function hasActiveExecutionPath(
-  companyId: string,
-  issueId: string,
-  activeRuns: IssueLivenessExecutionPathInput[],
-  queuedWakeRequests: IssueLivenessExecutionPathInput[],
-) {
-  return [...activeRuns, ...queuedWakeRequests].some(
-    (entry) => entry.companyId === companyId && entry.issueId === issueId,
-  );
-}
-
-function hasWaitingPath(
-  companyId: string,
-  issueId: string,
-  waitingPaths: IssueLivenessWaitingPathInput[],
-) {
-  return waitingPaths.some((entry) => entry.companyId === companyId && entry.issueId === issueId);
-}
 
 function readRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -265,32 +343,6 @@ function participantHasCardScopedLivePath(
   });
 }
 
-function executionParticipantPathIsFresh(
-  input: IssueGraphLivenessInput,
-  issue: IssueLivenessIssueInput,
-  nowMs: number,
-  participantAgentId: string,
-): boolean {
-  const graceMs = readNonNegativeMs(input.participantGraceMs);
-  // Grace not configured (e.g. callers that never set it): preserve the prior
-  // maintained-path behavior so only the review-attention scorer is gated.
-  if (graceMs === null) return true;
-  // The arm signal must be the immutable pendingSince set at stage arm. A
-  // missing pendingSince is an unknown arm time and resolves stale; the
-  // mutable updatedAt is deliberately NOT a fallback (SUP-15556 bounce #1).
-  const armedAtMs = readDateMs(issue.executionState?.pendingSince);
-  if (armedAtMs !== null && nowMs - armedAtMs <= graceMs) return true;
-  return participantHasCardScopedLivePath(
-    issue.companyId,
-    issue.id,
-    participantAgentId,
-    input.activeRuns ?? [],
-    input.queuedWakeRequests ?? [],
-    nowMs,
-    readNonNegativeMs(input.queuedWakeStaleAfterMs),
-  );
-}
-
 // SUP-15713: a card is review-liveness-eligible when it is in review, OR when
 // it is carrying a live pending stage decision awaiting an invokable agent
 // participant — regardless of its `status`. A reviewer's rejected
@@ -321,9 +373,27 @@ export function classifyIssueReviewPaths(
   input: IssueGraphLivenessInput,
   issue: IssueLivenessIssueInput,
 ): IssueReviewPathFact[] {
-  const agentsById = new Map(input.agents.map((agent) => [agent.id, agent]));
-  if (!isReviewLivenessEligible(issue, agentsById)) return [];
-  const nowMs = readDateMs(input.now ?? new Date()) ?? Date.now();
+  return reviewPaths(createIssueGraphLivenessIndex(input), issue);
+}
+
+/**
+ * Review paths for many tasks of one input. The agents and paths of the input
+ * are indexed once, so the cost of each task does not grow with the company.
+ * Each task gets the paths `classifyIssueReviewPaths` returns for it. The
+ * input must not change while the classifier is in use.
+ */
+export function createIssueReviewPathClassifier(
+  input: IssueGraphLivenessInput,
+): (issue: IssueLivenessIssueInput) => IssueReviewPathFact[] {
+  const index = createIssueGraphLivenessIndex(input);
+  return (issue) => reviewPaths(index, issue);
+}
+
+function reviewPaths(
+  index: IssueGraphLivenessIndex,
+  issue: IssueLivenessIssueInput,
+): IssueReviewPathFact[] {
+  if (!isReviewLivenessEligible(issue, index.agentsById)) return [];
   const paths: IssueReviewPathFact[] = [];
   if (issue.conversationAgentId && issue.conversationUserId && issue.conversationState === "waiting") {
     return [{ kind: "human_reviewer", ref: issue.conversationUserId, userId: issue.conversationUserId, agentId: null, since: null }];
@@ -344,21 +414,30 @@ export function classifyIssueReviewPaths(
     : null;
   const participantAgentId = readPrincipalAgentId(participant);
   if (participantAgentId) {
-    const participantAgent = agentsById.get(participantAgentId);
-    if (participantAgent?.companyId === issue.companyId && isInvokableAgent(participantAgent, agentsById)) {
-      // A live invokable participant only maintains the card while the stage is
-      // fresh for THIS card (armed within the grace window, or already holding
-      // a card-scoped live path). Otherwise it would keep the card `covered`
-      // indefinitely while busy on other assignments (SUP-15565).
-      if (executionParticipantPathIsFresh(input, issue, nowMs, participantAgentId)) {
-        paths.push({
-          kind: "execution_participant",
-          ref: participantAgentId,
-          agentId: participantAgentId,
-          userId: null,
-          since: null,
-        });
-      }
+    const participantAgent = index.agentsById.get(participantAgentId);
+    const participantFresh = (() => {
+      const graceMs = readNonNegativeMs(index.participantGraceMs);
+      if (graceMs === null) return true;
+      const armedAtMs = readDateMs(issue.executionState?.pendingSince);
+      if (armedAtMs !== null && index.nowMs - armedAtMs <= graceMs) return true;
+      return participantHasCardScopedLivePath(
+        issue.companyId,
+        issue.id,
+        participantAgentId,
+        index.activeRuns(issue) as IssueLivenessExecutionPathInput[],
+        index.queuedWakeRequests(issue) as IssueLivenessExecutionPathInput[],
+        index.nowMs,
+        readNonNegativeMs(index.queuedWakeStaleAfterMs),
+      );
+    })();
+    if (participantAgent?.companyId === issue.companyId && index.isInvokable(participantAgent) && participantFresh) {
+      paths.push({
+        kind: "execution_participant",
+        ref: participantAgentId,
+        agentId: participantAgentId,
+        userId: null,
+        since: null,
+      });
     }
   } else if (principalIsResolvableUser(participant)) {
     const userId = (participant as Record<string, unknown>).userId as string;
@@ -371,16 +450,15 @@ export function classifyIssueReviewPaths(
     });
   }
 
-  if (hasScheduledIssueMonitorPath(issue, nowMs)) {
+  if (hasScheduledIssueMonitorPath(issue, index.nowMs)) {
     paths.push({ kind: "monitor", ref: null, agentId: issue.assigneeAgentId ?? null, userId: null, since: null });
   }
 
   const appendExecutionPaths = (
-    entries: IssueLivenessExecutionPathInput[],
+    entries: readonly IssueLivenessExecutionPathInput[],
     kind: "active_run" | "queued_wake",
   ) => {
     for (const entry of entries) {
-      if (entry.companyId !== issue.companyId || entry.issueId !== issue.id) continue;
       paths.push({
         kind,
         ref: entry.id ?? null,
@@ -390,33 +468,23 @@ export function classifyIssueReviewPaths(
       });
     }
   };
-  appendExecutionPaths(input.activeRuns ?? [], "active_run");
-
-  // A queued wake that has not been delivered within the participant re-arm deferral
-  // window is not a maintained action path — it is evidence the review stage stopped
-  // advancing (SUP-15369). A wake with no readable age is kept, matching prior behavior.
-  const queuedWakeStaleAfterMs = readNonNegativeMs(input.queuedWakeStaleAfterMs);
-  for (const entry of input.queuedWakeRequests ?? []) {
-    if (entry.companyId !== issue.companyId || entry.issueId !== issue.id) continue;
-    if (queuedWakeStaleAfterMs !== null) {
-      const createdAtMs = readDateMs(entry.createdAt);
-      if (createdAtMs !== null && nowMs - createdAtMs > queuedWakeStaleAfterMs) continue;
-    }
-    paths.push({
-      kind: "queued_wake",
-      ref: entry.id ?? null,
-      agentId: entry.agentId ?? null,
-      userId: null,
-      since: entry.createdAt ?? null,
-    });
-  }
+  appendExecutionPaths(index.activeRuns(issue), "active_run");
+  const queuedWakeStaleAfterMs = readNonNegativeMs(index.queuedWakeStaleAfterMs);
+  appendExecutionPaths(
+    queuedWakeStaleAfterMs === null
+      ? index.queuedWakeRequests(issue)
+      : index.queuedWakeRequests(issue).filter((entry) => {
+          const createdAtMs = readDateMs(entry.createdAt);
+          return createdAtMs === null || index.nowMs - createdAtMs <= queuedWakeStaleAfterMs;
+        }),
+    "queued_wake",
+  );
 
   const appendWaitingPaths = (
-    entries: IssueLivenessWaitingPathInput[],
+    entries: readonly IssueLivenessWaitingPathInput[],
     kind: "interaction" | "approval" | "recovery" | "external_response",
   ) => {
     for (const entry of entries) {
-      if (entry.companyId !== issue.companyId || entry.issueId !== issue.id) continue;
       paths.push({
         kind,
         ref: entry.id ?? null,
@@ -426,10 +494,10 @@ export function classifyIssueReviewPaths(
       });
     }
   };
-  appendWaitingPaths(input.pendingInteractions ?? [], "interaction");
-  appendWaitingPaths(input.pendingApprovals ?? [], "approval");
-  appendWaitingPaths(input.externalResponseWaits ?? [], "external_response");
-  appendWaitingPaths(input.openRecoveryIssues ?? [], "recovery");
+  appendWaitingPaths(index.pendingInteractions(issue), "interaction");
+  appendWaitingPaths(index.pendingApprovals(issue), "approval");
+  appendWaitingPaths(index.externalResponseWaits(issue), "external_response");
+  appendWaitingPaths(index.openRecoveryIssues(issue), "recovery");
 
   return paths;
 }
@@ -451,15 +519,15 @@ function principalIsResolvableUser(principal: unknown): boolean {
 function addOwnerCandidate(
   candidates: IssueLivenessOwnerCandidate[],
   seen: Set<string>,
-  agentsById: Map<string, IssueLivenessAgentInput>,
+  index: IssueGraphLivenessIndex,
   companyId: string,
   agentId: string | null | undefined,
   reason: IssueLivenessOwnerCandidateReason,
   sourceIssueId: string,
 ) {
   if (!agentId || seen.has(agentId)) return;
-  const agent = agentsById.get(agentId);
-  if (!agent || agent.companyId !== companyId || !isInvokableAgent(agent, agentsById)) return;
+  const agent = index.agentsById.get(agentId);
+  if (!agent || agent.companyId !== companyId || !index.isInvokable(agent)) return;
   seen.add(agentId);
   candidates.push({ agentId, reason, sourceIssueId });
 }
@@ -468,38 +536,27 @@ function addAgentChainCandidates(
   candidates: IssueLivenessOwnerCandidate[],
   seen: Set<string>,
   startAgentId: string | null | undefined,
-  agentsById: Map<string, IssueLivenessAgentInput>,
+  index: IssueGraphLivenessIndex,
   companyId: string,
   reason: IssueLivenessOwnerCandidateReason,
   sourceIssueId: string,
 ) {
   const chainSeen = new Set<string>();
-  let current = startAgentId ? agentsById.get(startAgentId) : null;
+  let current = startAgentId ? index.agentsById.get(startAgentId) : null;
 
   while (current?.reportsTo) {
     if (chainSeen.has(current.reportsTo)) break;
     chainSeen.add(current.reportsTo);
-    const manager = agentsById.get(current.reportsTo);
+    const manager = index.agentsById.get(current.reportsTo);
     if (!manager || manager.companyId !== companyId) break;
-    addOwnerCandidate(candidates, seen, agentsById, companyId, manager.id, reason, sourceIssueId);
+    addOwnerCandidate(candidates, seen, index, companyId, manager.id, reason, sourceIssueId);
     current = manager;
   }
 }
 
-function orderedInvokableAgents(
-  agents: IssueLivenessAgentInput[],
-  agentsById: Map<string, IssueLivenessAgentInput>,
-  companyId: string,
-) {
-  return agents
-    .filter((agent) => agent.companyId === companyId && isInvokableAgent(agent, agentsById))
-    .sort((left, right) => left.id.localeCompare(right.id));
-}
-
 function ownerCandidatesForRecoveryIssue(
   issue: IssueLivenessIssueInput,
-  agents: IssueLivenessAgentInput[],
-  agentsById: Map<string, IssueLivenessAgentInput>,
+  index: IssueGraphLivenessIndex,
   options: {
     includeStalledAssignee?: boolean;
   } = {},
@@ -511,7 +568,7 @@ function ownerCandidatesForRecoveryIssue(
     addOwnerCandidate(
       candidates,
       seen,
-      agentsById,
+      index,
       issue.companyId,
       issue.assigneeAgentId,
       "stalled_blocker_assignee",
@@ -523,7 +580,7 @@ function ownerCandidatesForRecoveryIssue(
     candidates,
     seen,
     issue.assigneeAgentId,
-    agentsById,
+    index,
     issue.companyId,
     "assignee_reporting_chain",
     issue.id,
@@ -532,23 +589,23 @@ function ownerCandidatesForRecoveryIssue(
     candidates,
     seen,
     issue.createdByAgentId,
-    agentsById,
+    index,
     issue.companyId,
     "creator_reporting_chain",
     issue.id,
   );
 
-  const invokableAgents = orderedInvokableAgents(agents, agentsById, issue.companyId);
+  const invokableAgents = index.invokableAgents(issue.companyId);
   for (const agent of invokableAgents) {
     if (!agent.reportsTo) {
-      addOwnerCandidate(candidates, seen, agentsById, issue.companyId, agent.id, "root_agent", issue.id);
+      addOwnerCandidate(candidates, seen, index, issue.companyId, agent.id, "root_agent", issue.id);
     }
   }
   for (const agent of invokableAgents) {
     addOwnerCandidate(
       candidates,
       seen,
-      agentsById,
+      index,
       issue.companyId,
       agent.id,
       "ordered_invokable_fallback",
@@ -606,17 +663,12 @@ function finding(input: {
 }
 
 export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): IssueLivenessFinding[] {
-  const nowMs = readDateMs(input.now ?? new Date()) ?? Date.now();
+  const index = createIssueGraphLivenessIndex(input);
+  const { nowMs, agentsById } = index;
   const issuesById = new Map(input.issues.map((issue) => [issue.id, issue]));
-  const agentsById = new Map(input.agents.map((agent) => [agent.id, agent]));
   const blockersByBlockedIssueId = new Map<string, IssueLivenessRelationInput[]>();
   const unresolvedBlockers = new Set<string>();
   const findings: IssueLivenessFinding[] = [];
-  const activeRuns = input.activeRuns ?? [];
-  const queuedWakeRequests = input.queuedWakeRequests ?? [];
-  const pendingInteractions = input.pendingInteractions ?? [];
-  const pendingApprovals = input.pendingApprovals ?? [];
-  const openRecoveryIssues = input.openRecoveryIssues ?? [];
 
   for (const relation of input.relations) {
     const list = blockersByBlockedIssueId.get(relation.blockedIssueId) ?? [];
@@ -651,10 +703,11 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
   function hasExplicitWaitingPath(issue: IssueLivenessIssueInput) {
     return Boolean(issue.assigneeUserId) ||
       hasScheduledIssueMonitorPath(issue, nowMs) ||
-      hasActiveExecutionPath(issue.companyId, issue.id, activeRuns, queuedWakeRequests) ||
-      hasWaitingPath(issue.companyId, issue.id, pendingInteractions) ||
-      hasWaitingPath(issue.companyId, issue.id, pendingApprovals) ||
-      hasWaitingPath(issue.companyId, issue.id, openRecoveryIssues);
+      index.activeRuns(issue).length > 0 ||
+      index.queuedWakeRequests(issue).length > 0 ||
+      index.pendingInteractions(issue).length > 0 ||
+      index.pendingApprovals(issue).length > 0 ||
+      index.openRecoveryIssues(issue).length > 0;
   }
 
   function reviewFinding(
@@ -663,9 +716,9 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     dependencyPath: IssueLivenessIssueInput[],
   ): IssueLivenessFinding | null {
     if (!isReviewLivenessEligible(reviewIssue, agentsById)) return null;
-    if (classifyIssueReviewPaths(input, reviewIssue).length > 0) return null;
+    if (reviewPaths(index, reviewIssue).length > 0) return null;
 
-    const ownerCandidates = ownerCandidatesForRecoveryIssue(reviewIssue, input.agents, agentsById, {
+    const ownerCandidates = ownerCandidatesForRecoveryIssue(reviewIssue, index, {
       includeStalledAssignee: true,
     });
 
@@ -692,7 +745,6 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
           participantAgentId,
         });
       }
-
       return finding({
         issue: source,
         state: "invalid_review_participant",
@@ -746,7 +798,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
     blocker: IssueLivenessIssueInput,
     dependencyPath: IssueLivenessIssueInput[],
   ): IssueLivenessFinding | null {
-    const ownerCandidates = ownerCandidatesForRecoveryIssue(blocker, input.agents, agentsById, {
+    const ownerCandidates = ownerCandidatesForRecoveryIssue(blocker, index, {
       includeStalledAssignee: true,
     });
 
@@ -805,7 +857,7 @@ export function classifyIssueGraphLiveness(input: IssueGraphLivenessInput): Issu
 
     const blockerAgent = agentsById.get(blocker.assigneeAgentId);
     const blockerEligibility = blockerAgent
-      ? getAgentWorkEligibility({ agent: blockerAgent, agents: input.agents })
+      ? index.eligibility(blockerAgent)
       : null;
     if (!blockerAgent || blockerAgent.companyId !== source.companyId || !blockerEligibility?.invokable) {
       return finding({

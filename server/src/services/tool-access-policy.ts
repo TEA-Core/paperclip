@@ -55,6 +55,13 @@ import {
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { canonicalToolArguments, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
+import {
+  compilePolicySelector,
+  indexPoliciesBySelector,
+  listValues,
+  type CompiledPolicySelector,
+  type PolicySelectorIndex,
+} from "./tool-access/policy-selector-index.js";
 
 class RejectedInvocationAdmission extends Error {
   constructor(readonly decision: ToolAccessDecision) {
@@ -62,7 +69,7 @@ class RejectedInvocationAdmission extends Error {
   }
 }
 
-type ToolAccessContext = {
+export type ToolAccessContext = {
   companyId: string;
   actorType: "agent" | "user" | "system" | "plugin";
   actorId: string;
@@ -315,14 +322,15 @@ function trustRuleIsActive(policy: typeof toolPolicies.$inferSelect, now = new D
  * Derived side-effect key. Builds before full-argument hashing wrote the
  * unversioned `side_effect:` form over a truncated-argument hash; this build
  * writes only the `side_effect:v2:` form, which also names the calling
- * principal. The key format records which build wrote a row: a durable marker
+ * principal. Allowed MCP routing headers, when present, are represented by a
+ * digest in the scope. The key format records which build wrote a row: a durable marker
  * that survives restarts and rolling deploys, unlike any process-local clock.
  * Callers cannot supply keys in this namespace (see `recordInvocation`), so
  * only the server writes them.
  */
 const DERIVED_SIDE_EFFECT_KEY_PREFIX = "side_effect:";
 
-function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string, version: 1 | 2 = 2): string {
+function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string, version: 1 | 2 = 2, routingIdentity?: string | null): string {
   const format = version === 1 ? "legacy" : "v2";
   const scope = {
     companyId: ctx.companyId,
@@ -335,7 +343,8 @@ function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string,
     argumentsHash,
   };
   if (format === "legacy") return `${DERIVED_SIDE_EFFECT_KEY_PREFIX}${sha256(scope)}`;
-  return `${DERIVED_SIDE_EFFECT_KEY_PREFIX}v2:${sha256({ ...scope, actorType: ctx.actorType, actorId: ctx.actorId, agentId: ctx.agentId })}`;
+  return `${DERIVED_SIDE_EFFECT_KEY_PREFIX}v2:${sha256({ ...scope, actorType: ctx.actorType, actorId: ctx.actorId, agentId: ctx.agentId,
+    ...(routingIdentity ? { routingIdentity } : {}) })}`;
 }
 
 /**
@@ -519,12 +528,6 @@ export function isInvalidToolAccessContextDecision(
   );
 }
 
-function listValues(value: unknown): string[] {
-  if (typeof value === "string" && value.trim()) return [value.trim()];
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-}
-
 function asToolRiskLevel(value: unknown): ToolRiskLevel | null {
   if (
     value === "low"
@@ -540,7 +543,7 @@ function asToolRiskLevel(value: unknown): ToolRiskLevel | null {
   return null;
 }
 
-function selectorMatches(selector: ToolAccessSelector | Record<string, unknown> | null | undefined, ctx: ToolAccessContext): boolean {
+export function selectorMatches(selector: ToolAccessSelector | Record<string, unknown> | null | undefined, ctx: ToolAccessContext): boolean {
   if (!selector || Object.keys(selector).length === 0) return true;
   const s = selector as Record<string, unknown>;
   // Tool/action names are exact selectors. Glob-looking values are treated as literal names.
@@ -627,7 +630,7 @@ function timeWindowMatches(condition: Record<string, unknown>, now: Date): boole
   return true;
 }
 
-function policyConditions(policy: typeof toolPolicies.$inferSelect): ToolPolicyConditions | null {
+export function policyConditions(policy: typeof toolPolicies.$inferSelect): ToolPolicyConditions | null {
   return isRecord(policy.conditions) && Object.keys(policy.conditions).length > 0
     ? policy.conditions as ToolPolicyConditions
     : null;
@@ -637,7 +640,7 @@ function conditionGroupFail(group: string, reason: string): PolicyConditionEvalu
   return { matched: false, matchedGroups: [], failedGroup: group, reason };
 }
 
-function evaluatePolicyConditions(
+export function evaluatePolicyConditions(
   conditions: ToolPolicyConditions | null | undefined,
   ctx: ToolAccessContext,
   now = new Date(),
@@ -741,6 +744,61 @@ function evaluatePolicyConditions(
   }
 
   return { matched: true, matchedGroups };
+}
+
+type EnabledToolPolicy = {
+  policy: typeof toolPolicies.$inferSelect;
+  selector: CompiledPolicySelector;
+  conditions: ToolPolicyConditions | null;
+  conditionsCheck?: ReturnType<typeof toolPolicyConditionsSchema.safeParse>;
+};
+
+/**
+ * Compiles a company's enabled policies, already in priority and createdAt
+ * order, once per decision batch: selectors are parsed once and policies are
+ * indexed so that each decision checks only the policies that can match it.
+ */
+export function indexEnabledToolPolicies(
+  policies: ReadonlyArray<typeof toolPolicies.$inferSelect>,
+): PolicySelectorIndex<EnabledToolPolicy> {
+  return indexPoliciesBySelector(
+    policies.map((policy) => ({ policy, selector: compilePolicySelector(policy.selectors), conditions: policyConditions(policy) })),
+    (entry) => entry.selector,
+  );
+}
+
+export type EnabledToolPolicyMatch =
+  | { unsupportedConditions: { policy: typeof toolPolicies.$inferSelect; issues: Array<{ path: string; message: string }> } }
+  | { matching: Array<{ policy: typeof toolPolicies.$inferSelect; conditionEvaluation: PolicyConditionEvaluation }> };
+
+/**
+ * The enabled policies that apply to one call, in evaluation order. The first
+ * selected policy with conditions the runtime cannot evaluate wins over every
+ * match, so the caller denies the call.
+ */
+export function matchEnabledToolPolicies(
+  index: PolicySelectorIndex<EnabledToolPolicy>,
+  ctx: ToolAccessContext,
+): EnabledToolPolicyMatch {
+  const selected = index.candidates(ctx).filter((entry) => entry.selector.matches(ctx));
+  for (const entry of selected) {
+    if (!entry.conditions) continue;
+    entry.conditionsCheck ??= toolPolicyConditionsSchema.safeParse(entry.conditions);
+    if (!entry.conditionsCheck.success) {
+      return {
+        unsupportedConditions: {
+          policy: entry.policy,
+          issues: entry.conditionsCheck.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })),
+        },
+      };
+    }
+  }
+  const matching = [];
+  for (const { policy, conditions } of selected) {
+    const conditionEvaluation = evaluatePolicyConditions(conditions, ctx);
+    if (conditionEvaluation.matched) matching.push({ policy, conditionEvaluation });
+  }
+  return { matching };
 }
 
 function profileEntryMatches(entry: typeof toolProfileEntries.$inferSelect, ctx: ToolAccessContext): boolean {
@@ -1670,38 +1728,29 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       return !matchingEntries.some((entry) => entry.effect === "exclude")
         && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
     });
-    const policies = await cachedRead(cache, `enabled-policies:${ctx.companyId}`, async () =>
-      db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)));
-    for (const policy of policies) {
-      const conditions = policyConditions(policy);
-      if (conditions && selectorMatches(policy.selectors, ctx)) {
-        const parsed = toolPolicyConditionsSchema.safeParse(conditions);
-        if (!parsed.success) {
-          return decision(
-            "deny",
-            "deny_policy_block",
-            "Tool access denied because a matching policy uses unsupported runtime conditions.",
-            effectiveProfileIds,
-            [policy.id],
-            {
-              redactionPlan: redaction.redactionPlan,
-              policyExplanation: {
-                policyId: policy.id,
-                policyType: policy.policyType,
-                selectorMatched: true,
-                conditionsError: parsed.error.issues.map((issue) => ({
-                  path: issue.path.join("."),
-                  message: issue.message,
-                })),
-              },
-            },
-          );
-        }
-      }
+    const enabledPolicies = await cachedRead(cache, `enabled-policies:${ctx.companyId}`, async () => indexEnabledToolPolicies(
+      await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
+    const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
+    if ("unsupportedConditions" in policyMatch) {
+      const { policy, issues } = policyMatch.unsupportedConditions;
+      return decision(
+        "deny",
+        "deny_policy_block",
+        "Tool access denied because a matching policy uses unsupported runtime conditions.",
+        effectiveProfileIds,
+        [policy.id],
+        {
+          redactionPlan: redaction.redactionPlan,
+          policyExplanation: {
+            policyId: policy.id,
+            policyType: policy.policyType,
+            selectorMatched: true,
+            conditionsError: issues,
+          },
+        },
+      );
     }
-    const matchingPolicies = policies
-      .map((policy) => ({ policy, conditionEvaluation: evaluatePolicyConditions(policyConditions(policy), ctx) }))
-      .filter(({ policy, conditionEvaluation }) => selectorMatches(policy.selectors, ctx) && conditionEvaluation.matched);
+    const matchingPolicies = policyMatch.matching;
     const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
     for (const { policy, conditionEvaluation } of matchingPolicies) {
       const policyExplanation = {
@@ -1922,9 +1971,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    * actor type, actor id and agent id must equal the caller's. Any other
    * caller in the company gets a bare 409 that reveals nothing of the stored
    * outcome (no invocation id, result, provider links or failure text). The
-   * same principal's retry, in this or a later run, finds and replays its row.
+   * same principal and routing scope find and replay their row.
    */
-  async function callerInvocationByIdempotencyKey(ctx: ToolAccessContext, idempotencyKey: string, writer: InvocationWriter) {
+  async function callerInvocationByIdempotencyKey(ctx: ToolAccessContext, idempotencyKey: string, writer: InvocationWriter, routingIdentity?: string | null) {
     const [existing] = await writer.select().from(toolInvocations).where(and(
       eq(toolInvocations.companyId, ctx.companyId),
       eq(toolInvocations.idempotencyKey, idempotencyKey),
@@ -1932,6 +1981,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (!existing) return null;
     if (existing.actorType !== ctx.actorType || existing.actorId !== ctx.actorId || existing.agentId !== ctx.agentId) {
       throw conflict("This idempotency key is already used by another caller.", { reasonCode: "idempotency_key_conflict" });
+    }
+    if ((existing.argumentsSummary?.routingIdentity ?? null) !== (routingIdentity ?? null)) {
+      throw conflict("This idempotency key is already used for another routing scope.", { reasonCode: "idempotency_key_conflict" });
     }
     return existing;
   }
@@ -1943,17 +1995,21 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   /**
    * A stored row is replayed only once it has an outcome. A row still pending,
-   * authorized, awaiting approval or executing has none yet, so the caller gets 409 in-progress
-   * rather than a replay with no result; its retry after the outcome replays.
+   * authorized, awaiting approval or executing has none yet, so the caller gets 409 in-progress.
+   * An app question records awaiting_approval with elicitation_required; its
+   * matching retry must reach the gateway's durable question-round check.
    */
-  function replayRecorded(invocation: typeof toolInvocations.$inferSelect) {
-    if (["pending", "authorized", "awaiting_approval", "executing"].includes(invocation.status)) {
+  function replayRecorded(invocation: typeof toolInvocations.$inferSelect, allowExecutingMcpTaskReplay = false) {
+    if (["pending", "authorized"].includes(invocation.status)
+      || (invocation.status === "executing" && !allowExecutingMcpTaskReplay)
+      || (invocation.status === "awaiting_approval" && invocation.errorCode !== "elicitation_required")) {
       throw conflict("An identical call is still running; retry after it finishes.", { reasonCode: "tool_invocation_in_progress", invocationId: invocation.id });
     }
     return { invocation, replayed: true, actionRequest: null };
   }
 
-  async function recordInvocation(input: ToolAccessDecisionInput, accessDecision: ToolAccessDecision) {
+  async function recordInvocation(input: ToolAccessDecisionInput, accessDecision: ToolAccessDecision,
+    replayOptions: { allowExecutingMcpTaskReplay?: boolean } = {}) {
     const loaded = await loadContext(input);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
     const { ctx, redaction } = loaded;
@@ -1968,21 +2024,30 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (input.request.idempotencyKey?.startsWith(DERIVED_SIDE_EFFECT_KEY_PREFIX)) {
       throw badRequest("Idempotency keys starting with \"side_effect:\" are reserved for the server.", { reasonCode: "idempotency_key_reserved" });
     }
+    const routingIdentity = input.request.routingIdentity ?? null;
     const idempotencyKey = input.request.idempotencyKey
-      ?? (derivedKey ? sideEffectIdempotencyKey(ctx, requestIdentityHash!, 2) : null);
+      ?? (derivedKey ? sideEffectIdempotencyKey(ctx, requestIdentityHash!, 2, routingIdentity) : null);
     // Before key-name normalization, previews redacted only literal sensitive
     // key names. Fork builds before the complete request identity keyed derived
     // calls on that redaction's full-argument hash (same v2 format). A retry that
     // spans the upgrade must find that row rather than repeat the side effect.
     const legacyPreview = derivedKey ? summarizeAndRedact(input.request.arguments, false) : null;
-    const priorFullHashKey = legacyPreview?.summary.sha256
+    const priorFullHashKey = !routingIdentity && legacyPreview?.summary.sha256
       ? sideEffectIdempotencyKey(ctx, legacyPreview.summary.sha256, 2)
       : null;
     const store = async (writer: InvocationWriter) => {
+      if (derivedKey && routingIdentity) {
+        // Older rows did not record routing headers. Their tenant cannot be
+        // proved, so do not replay or silently repeat such an operation.
+        const unscopedKey = sideEffectIdempotencyKey(ctx, requestIdentityHash!, 2);
+        const unscoped = await callerInvocationByIdempotencyKey(ctx, unscopedKey, writer);
+        if (unscoped) throw conflict("A previous operation has unknown routing scope; reconcile it before retrying.",
+          { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: unscoped.id });
+      }
       if (idempotencyKey) {
-        const existing = await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer);
+        const existing = await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer, routingIdentity);
         if (existing && !(derivedKey && failureReplayExpired(existing))) {
-          return replayRecorded(existing);
+          return replayRecorded(existing, replayOptions.allowExecutingMcpTaskReplay);
         }
         if (existing) {
           // Release the derived key from the expired failure so this retry
@@ -1992,15 +2057,15 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             .set({ idempotencyKey: null, updatedAt: new Date() })
             .where(and(eq(toolInvocations.id, existing.id), eq(toolInvocations.idempotencyKey, idempotencyKey)))
             .returning({ id: toolInvocations.id });
-          const winner = released ? null : await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer);
-          if (winner) return replayRecorded(winner);
+          const winner = released ? null : await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer, routingIdentity);
+          if (winner) return replayRecorded(winner, replayOptions.allowExecutingMcpTaskReplay);
         }
       }
       if (derivedKey && priorFullHashKey && priorFullHashKey !== idempotencyKey) {
         const prior = await callerInvocationByIdempotencyKey(ctx, priorFullHashKey, writer);
-        if (prior && !failureReplayExpired(prior)) return replayRecorded(prior);
+        if (prior && !failureReplayExpired(prior)) return replayRecorded(prior, replayOptions.allowExecutingMcpTaskReplay);
       }
-      if (legacyPreview && requestIdentityHash) {
+      if (!routingIdentity && legacyPreview && requestIdentityHash) {
         // Before complete request identities, default keys used shortened and
         // redacted preview hashes. Check both historical key-redaction variants
         // (the summary digest and the display-preview digest earlier builds
@@ -2025,7 +2090,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             // principal or a legacy-hash collision) is a different call.
             if (marker !== idempotencyKey && marker !== priorFullHashKey) continue;
             // Replay only this run's own outcome; an expired failure re-executes.
-            if (ownsInvocation(ctx, legacy) && !failureReplayExpired(legacy)) return replayRecorded(legacy);
+            if (ownsInvocation(ctx, legacy) && !failureReplayExpired(legacy)) return replayRecorded(legacy, replayOptions.allowExecutingMcpTaskReplay);
             continue;
           }
           if (legacy.actorType !== ctx.actorType || legacy.actorId !== ctx.actorId || legacy.agentId !== ctx.agentId) {
@@ -2036,7 +2101,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           // Its digest covers the full request when it differs from its preview.
           if (legacy.argumentsSummary?.sha256 && legacy.argumentsHash === requestIdentityHash
               && legacy.argumentsHash !== legacy.argumentsSummary.sha256) {
-            return replayRecorded(legacy);
+            return replayRecorded(legacy, replayOptions.allowExecutingMcpTaskReplay);
           }
           const [actionRequest] = await writer.select({ signedArguments: toolActionRequests.signedArguments })
             .from(toolActionRequests).where(and(eq(toolActionRequests.companyId, input.companyId),
@@ -2050,7 +2115,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: legacy.id },
           );
           if (canonicalToolArguments(original.arguments) === canonicalToolArguments(input.request.arguments)) {
-            return replayRecorded(legacy);
+            return replayRecorded(legacy, replayOptions.allowExecutingMcpTaskReplay);
           }
         }
       }
@@ -2084,7 +2149,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         riskLevel: ctx.riskLevel,
         toolName: ctx.toolName,
         argumentsHash,
-        argumentsSummary: redaction.summary,
+        argumentsSummary: { ...redaction.summary, ...(routingIdentity ? { routingIdentity } : {}) },
         policyDecision: accessDecision.decision,
         policyExplanation: accessDecision.policyExplanation ?? null,
         matchedPolicyIds: accessDecision.matchedPolicyIds,
@@ -2095,8 +2160,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         completedAt: accessDecision.allowed || accessDecision.decision === "require_approval" ? null : new Date(),
       }).onConflictDoNothing({ target: [toolInvocations.companyId, toolInvocations.idempotencyKey] }).returning();
       if (!invocation) {
-        const winner = idempotencyKey && await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer);
-        if (winner) return replayRecorded(winner);
+        const winner = idempotencyKey && await callerInvocationByIdempotencyKey(ctx, idempotencyKey, writer, routingIdentity);
+        if (winner) return replayRecorded(winner, replayOptions.allowExecutingMcpTaskReplay);
         throw conflict("The invocation reservation changed; retry after it settles.", { reasonCode: "tool_invocation_in_progress" });
       }
       let actionRequest = null;

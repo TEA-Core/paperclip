@@ -186,11 +186,8 @@ if (command.action === "hold") {
 } else if (command.action === "project" || command.action === "handoff") {
   try {
     // An agent key may not choose the repository or ref a project workspace is
-    // measured against (board only). So the agent creates the project on the
-    // checkout it runs in (no clone), and the board registers the synthetic
-    // delivery repository on that workspace. The board here is an
-    // unauthenticated request, the local_trusted board the spec's own
-    // `request` is.
+    // measured against (board only). The test's board request registers the
+    // synthetic delivery repository after this agent creates the project.
     const needsDeliveryRepo =
       command.action === "handoff" && !command.projectId && !command.workspace && !command.urls && !command.ids;
     const args = {
@@ -211,13 +208,17 @@ if (command.action === "hold") {
         : await mcp("create_project", args);
     if (needsDeliveryRepo && !project.workspaces?.some((w) => w.repoUrl === DELIVERY_REPO_URL)) {
       const primary = project.workspaces.find((w) => w.isPrimary);
-      const registered = await fetch(`${base}/api/projects/${project.id}/workspaces/${primary.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repoUrl: DELIVERY_REPO_URL, repoRef: DELIVERY_DEFAULT_REF, defaultRef: DELIVERY_DEFAULT_REF }),
-      });
-      if (!registered.ok)
-        throw new Error(`Delivery repository registration failed: ${registered.status} ${await registered.text()}`);
+      await comment(`fixture-delivery-workspace:${project.id}:${primary.id}`);
+      const deadline = Date.now() + 45_000;
+      let registered = false;
+      while (Date.now() < deadline) {
+        const currentProject = await api(`/projects/${project.id}`);
+        registered = currentProject.workspaces?.some((w) => w.id === primary.id &&
+          w.repoUrl === DELIVERY_REPO_URL && w.repoRef === DELIVERY_DEFAULT_REF);
+        if (registered) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (!registered) throw new Error("Board did not register the delivery repository");
     }
     const retry = command.projectId
       ? project

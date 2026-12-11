@@ -1,450 +1,16 @@
 # Developing
 
-This project can run fully in local dev without setting up PostgreSQL manually.
+How to set up, run, and test Paperclip locally. The project runs fully in local
+dev without setting up PostgreSQL manually.
 
-## Persistent case handoffs
-
-The Cases experiment supports prompt-driven agent workflows on one ordinary task.
-The application service owns transaction/idempotency and assignment policy;
-`case-handoff-delivery.ts` owns durable retry/lease and wake admission;
-`heartbeat/case-handoff-lifecycle.ts` owns execution release proof and stale-run
-mutation fencing. Keep network/process work outside the acceptance transaction.
-`heartbeat/process-settlement.ts` checks local process-tree absence independently
-of scratch-directory preparation. A local process handoff stays pending while
-the owned PID or process group is alive, or termination evidence is missing.
-HTTP adapters use their awaited nonprocess invocation contract instead of host
-PID probes. Stopping a run cancels its own intents; cancelling an unbound
-terminal intent additionally requires fenced, current task ownership.
-`case-context.ts` builds the bounded authorized case snapshot shared by native
-and legacy task preparation, including resumed sessions.
-
-Native case tools are `create_case`, `read_case`, `update_case`, and
-`handoff_case`. Native creation requires `kickoff` and delegates to the same
-principal-idempotent handoff service. Both `kickoff` and nonblank
-`workflow_document_text` are mandatory; missing either fails before any writes.
-The text is preserved in ordinary Markdown task document `workflow`, title
-`Workflow`, in the acceptance transaction. New-case handoff API requests require
-the same field. The workflow plus optional document seeds share a 200,000-character
-budget; `workflow` cannot appear in `initialDocuments`. Later phase handoffs omit
-the text; normal revision tools manage changes. Read `workflow` before routing:
-its reference is prioritized in case context, without injecting its full body.
-Recommend both a Mermaid `stateDiagram-v2` map and prose defining each transition's
-trigger, evidence, next agent, human wait/resume behavior and correction/escalation
-limits. State IDs match phase names and prose defines named edge outcomes.
-This guidance adds no server-enforced transition semantics. There is
-no passive creation branch or `createOnly` REST extension. Historical
-generic REST upsert semantics remain compatible. `initialDocuments` is valid only for
-new first-task kickoff; ordinary task documents and audit are committed before
-delivery. Case detail/context roll up authorized task document metadata through
-`case-task-documents.ts`; system keys and inaccessible task documents are
-excluded before the document limit. Standard task document tools handle new
-documents; historical case document REST/storage remains intact.
-`read_case` keeps small responses structured. Large responses return bounded
-`readPage.text` JSON chunks with case/task routing versions on every page. Use
-`section: "fields"` to retrieve the entire fields object, including large keys,
-strings, and arrays. Continue with the same `section` and `snapshot`, passing
-`offsetBytes: readPage.nextOffsetBytes` until it is null; concatenate the text
-before parsing JSON. A 409 means facts, accessible references, or routing changed:
-restart at offset zero without the old snapshot. Each page reauthorizes current case access through
-`GET /api/cases/:id?agentRead=true`; no generic API tool or asset grant is needed.
-`limitBytes` is 4–8192 UTF-8 bytes. Ordinary REST reads retain their existing full
-response, and ordinary `update_case` mutation receipts remain unchanged.
-Use `section: "document"` and `documentKey` for a historical case-owned body;
-add `documentIssueId` for a primary or currently linked task document. This
-selection retains the same bounded JSON paging and does not enable generic API
-tools. Each page checks current case access, task access, linkage, and document
-trust. System and quarantined documents are excluded. Document edits and routing
-changes invalidate the snapshot; restart from zero after a 409.
-Each page reloads case metadata and the complete selected body to check access
-and compute its snapshot. These limits bound the response, not total database
-work; the read cost grows with source size and the number of pages.
-
-Keep native schemas aligned with their services/routes. Transactional source
-run checks must precede case writes, so Stop or an accepted handoff cannot race
-an HTTP request into a late mutation. Generic API rollout settings do not remove
-these dedicated tools; case, mode and resource authorization still apply.
-Company deletion removes cases before task/agent dependencies. Individual agent
-purge preserves handoff attribution and returns `agent_case_history_retained`
-before destructive cleanup when history references that agent. Termination stays available.
-
-The native constructor preserves full case context for bootstrap and resume
-failure. Compatible continuations carry a versioned case projection tied to the
-actual prior native input and exact agent/task/session. Stable facts fingerprints
-include document revisions and accessible references, while phase/version and
-incoming instructions are refreshed separately. Do not use a prepared
-`contextSnapshot.paperclipCase` as proof that a compact provider turn received
-those facts. Legacy adapters continue to receive their bounded case snapshot.
-
-Start work through `handoff_case` or
-`POST /api/companies/:companyId/case-handoffs`. Subsequent calls use the same
-primary task and observed case/task revisions. GET the case's `/handoffs` for
-history; `/handoffs/:handoffId/retry` retries delivery without creating new work,
-and `/cancel` cancels pending delivery without reversing an applied assignment.
-Ordinary task completion leaves the case unchanged. For an existing primary
-task, `to: "done"` records a non-yielding terminal handoff; its `awaiting_completion`
-intent is settled atomically by the normal issue-service completion transaction.
-The case remains open during review or user waits. Stop/cancel/reassignment
-invalidate the intent. Keep terminal intents outside agent-transfer mutation
-fencing, outgoing yield detection and recipient dispatch.
-
-The board case list/detail pages are read-only. URL query parameters retain
-search/status/type/project filters through detail navigation; list paging and
-the `GET /api/companies/:companyId/cases/types` read use authorized server data.
-Storybook's Cases / Read-only pages stories mount those same production pages
-with HTTP fixtures, including document previews, waiting handoffs and mobile.
-
-Cases do not have a quarantine/promotion contract. Low-trust runs must save
-findings through their governed task/review path rather than write case data.
-Historical low-trust case provenance also blocks automatic execution context
-and handoffs; operator reads remain available for review. Skill-test runs omit
-workflow context to preserve their task-only scope. Cancelled or unapplied
-handoff intent is history, not an incoming phase instruction.
-
-Focused verification lives in the case route, handoff service, native handoff,
-durable admission, and legacy process integration tests. Run the explicit-only
-case-handoffs Product E2E workflow for provider/browser qualification; fixture
-and service tests do not establish that a live model followed the workflow.
-See [implementation and acceptance](plans/2026-10-19-persistent-case-handoffs.md)
-and the [agent case reference](../skills/paperclip/references/cases.md).
-
-Task detail, heartbeat context, and closed-workspace admission guards read stored
-workspace metadata. They do not inspect Git or refresh live runtime health.
-Task context includes persisted runtime service state; delivery state is unknown
-until an explicit close-readiness or lifecycle inspection computes it. Workspace
-detail reads also return unknown delivery state without running Git or contacting
-a storage provider. Use close-readiness for current Git safety checks.
-
-## Deployment Modes
-
-For mode definitions and intended CLI behavior, see `doc/DEPLOYMENT-MODES.md`.
-
-For sandbox file synchronization, lock ownership, and the required upgrade
-procedure from directory locks, see [Workspace restore locks](workspace-restore-locks.md).
-
-Current implementation status:
-
-- canonical model: `local_trusted` and `authenticated` (with `private/public` exposure)
+This file holds setup, commands, and everyday workflow only. Notes on how a
+subsystem behaves belong in that subsystem's doc; see
+[More documentation](#more-documentation).
 
 ## Prerequisites
 
 - Node.js 24.11+
 - pnpm 9+
-
-## Dependency Lockfile Policy
-
-GitHub Actions owns every managed pnpm lockfile:
-
-- `pnpm-lock.yaml` at the repository root
-- `scripts/typecheck-sandbox-providers/pnpm-lock.yaml`, for the sandbox providers
-- `packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml`
-
-`LOCKFILES` in `.github/scripts/lockfile-trust.mjs` lists them.
-
-- Do not commit any of them in pull requests. Only the lockfile refresh workflow
-  and verified Dependabot commits may change them.
-- Pull request CI validates dependency resolution when manifests change. A stale
-  lockfile is resolved in place for that run.
-- Pushes to `master` run `.github/workflows/refresh-lockfile.yml`. It regenerates
-  each lockfile with `pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile`
-  and opens one `chore/refresh-lockfile` pull request for all of them. See
-  `doc/RELEASE-AUTOMATION-SETUP.md` for when the bot merges it.
-
-The Pi and Kimi distribution lockfiles under `packages/paperclip-runner/scripts/`
-are not on this list. They hold attested provider pins, so change them by hand
-(see `rules/acpx-profile-identity.mdc`).
-
-## Trusted PR Workflow
-
-The PR caller uses `paperclipai/paperclip/.github/workflows/pr-trusted.yml@master`.
-The AWS runner group `paperclip-public-pr` must allow
-`paperclipai/paperclip/.github/workflows/pr-trusted.yml@refs/heads/master`.
-New workflow versions merged into master then receive runner access without a
-separate SHA allowlist update. Dependabot leaves this first-party reference on
-master.
-
-Runner selection calls `ci-routing.yml@master`. Allowlisted maintainers use the
-reserved `paperclip-ci-routing-x64` AWS fleet for this bounded metadata job;
-other callers use GitHub-hosted capacity. The gate never checks out or executes
-PR code. The author, event sender and rerun actor must each be both
-in `AWS_CI_TRUSTED_USER_IDS` and a current owner of `.github/**` in CODEOWNERS.
-The resolver and CODEOWNERS are read from the same protected master revision;
-PR edits cannot change the trusted owner list. Documentation-only owners,
-unsupported owner rules and failed identity lookups do not authorize AWS.
-Repository, head and merge validation also apply. The gate validates this run's
-immutable event merge, including its PR head and a base snapshot between the
-event's base and the current branch tip. Normal base advancement and regeneration
-of GitHub's live merge ref do not move an authorized run to GitHub-hosted CI.
-Stacked synthetic bases must contain a validated base snapshot. Rewritten base
-history, changed PR heads and unverifiable ancestry still deny AWS execution.
-Missing or malformed settings
-and unverifiable authorization use GitHub-hosted runners. A maintainer rerunning
-an outside contributor's PR does not grant it AWS access.
-Both `full-ci` and `profile-ci` label events use this same authorization path.
-The labels request CI scope; they do not grant AWS access or move an authorized
-CODEOWNER run to GitHub-hosted capacity. Other label events do not request CI.
-Authorized test jobs and the final `verify` and `e2e` aggregates use the selected
-AWS fleet. A stale admission roster can allocate only the short metadata gate;
-the fresh CODEOWNERS check still denies PR execution for a removed owner.
-
-AWS runners are sometimes lost mid-job. `ci-runner-loss-rerun.yml` re-runs the
-failed jobs of a PR's first CI attempt once when every failed job lost its
-runner. A lost runner is recognized by the check-run annotation "lost
-communication with the server" or "received a shutdown signal". When the only
-annotation is "The operation was canceled.", the job log is checked for the
-same messages. The `verify` and `e2e` aggregates are not counted. Any other
-failure, a failed routing gate, or a PR whose head has moved prevents the
-automatic re-run. The workflow job summary lists each failed job and its
-evidence. Like a maintainer's "Re-run failed jobs", the re-run reuses the
-gate's successful outputs, including its AWS admission. Attempt 2's
-triggering actor is `github-actions[bot]`, so `profile-ci` does not export
-that attempt. Later attempts are never re-run automatically.
-
-The routing workflow also selects the CI scope. Middle PRs in a stack and PRs
-whose diff changes only release notes (`releases/v*.md` or
-`releases/beta/v*.md`) skip the build, test, and e2e lanes. The `policy` job
-and the `verify` and `e2e` aggregate checks still run. The release-notes check
-reads the diff between the event's base and head commits. If that lookup
-fails, or the diff is empty or may be truncated, the PR runs full CI. A
-notes-only PR stacked above other PRs also runs full CI, because its own diff
-does not include the lower PRs' code.
-
-For ordinary full-scope PRs, the routing job further selects affected suites
-using `turbo.json` and `.github/ci-task-matrix.json`. It downloads the planner
-and its helpers and definitions from one canonical master revision, without executing PR
-code. It fetches the exact tested merge commit and its parents into a temporary
-bare Git repository, validates the PR head, and compares the merge tree against
-its first parent. The event's base SHA can be stale. Git tree comparisons have
-no GitHub compare-API 300-file cap. Renames count as deletion plus addition;
-failed, empty, or malformed comparisons select the full suite. Unclassified files also select full CI. Stack verification retains the
-existing scope policy and runs all suites whenever that policy requires them.
-Changes to global inputs, including the task graph, package scripts, workflows,
-and execution helpers, force full execution and disable result-cache restore and
-save for the entire PR diff. Later pushes cannot reuse results created under
-changed cache definitions.
-
-The repository variable `CI_INCREMENTAL_MODE` accepts `enabled` (the default),
-`shadow` (report selections but execute everything), or `full`. Add the `full-ci`
-label to force all checks on one PR. Authorized `profile-ci` runs also execute
-everything. Forced and shadow runs disable local and remote task-result cache
-reads and writes. Every routing run
-with a valid plan publishes affected and scheduled job counts with input reasons
-in its job summary. Required aggregates reject failed, cancelled, and unexpectedly
-skipped selected suites; the verify aggregate includes serialized tests and the
-canary dry run.
-The uncached typecheck job also runs the repository-wide CLI guidance safety
-guard. It still scans UI changes when unrelated server shards are omitted.
-
-The shared policy in `.github/scripts/ci-inputs.mjs` exempts only audited prose:
-`doc/DEVELOPING.md`, `doc/DATABASE.md`, and Markdown under `doc/plans/`.
-The first two still select the uncached typecheck/guidance lane; historical plans
-need only the always-running policy checks. These inputs do not widen product
-test selection or enter product task cache hashes. All other docs, bundled
-skills, fixtures and unknown paths keep their existing conservative coverage.
-A source change plus exempt prose remains graph eligible. When adding a reader
-of exempt prose, update this policy as well as the task inputs.
-
-For ordinary source PRs (including the audited prose inputs above), a separate `Select Vitest files` job refines the
-general and serialized test lanes before their runners are allocated. It runs
-on the gate-approved test fleet, loads the real Vitest projects, and follows
-imports across workspace packages. Every project in the coarse plan is assessed,
-including unchanged consumers. Projects without affected tests drop out of the
-matrix; an unchanged directory alone does not prove independence. Filesystem, subprocess, network, CommonJS,
-dynamic-loader, unresolved, and unapproved external-package consumers are
-retained conservatively, including indirect consumers through local helpers.
-Module-relative filesystem reads add explicit dependency edges when the path and
-read API can be resolved without running code. This includes directory listings
-and transitive helper reads. Dynamic paths, writes, escaped filesystem APIs,
-mutable or shadowed bindings, generated inputs and paths outside the checkout
-remain opaque. Setup-file reads invalidate the whole project when their input
-changes. Object-valued constants, including URL objects, remain opaque even without
-an observed mutation; inline URL construction and immutable string constants can
-be resolved. Symlink reads track both the checked-in link and its physical target.
-Missing inputs retain coverage.
-The selector explicitly tracks setup/configuration dependencies as well as test
-imports. Ordinary source names such as `session-config-metadata.test.ts` or
-`setup-state.ts` remain eligible; the words `config` and `setup` alone do not
-force full CI. Conventional Vite/Vitest config and setup files remain broad
-inputs. Other resolved setup/config dependencies invalidate their entire project.
-The small pure-dependency allowlist lives in
-`scripts/ci/vitest-selection-graph.mjs`; new external packages remain opaque
-until reviewed. This is deliberately broader than `vitest related` alone.
-The reviewed Drizzle SQL/schema entry points have no ambient repository inputs.
-Their full import closures are content-hashed in
-`scripts/ci/reviewed-test-dependencies.mjs`; changed installed contents revoke the
-exception. CommonJS and dynamic loaders reject a fingerprint rather than leave
-unhashed children outside the closure. Database drivers and migration readers remain opaque. OS information,
-in-memory streams, timers and compression do not read repository files themselves;
-filesystem or process operations using their outputs retain their normal guards.
-The syntax audit distinguishes data keys and erased types from runtime globals.
-It examines the called member, not string arguments earlier in a chained call.
-For conservative retention, explicit complete local mock factories cut the
-mocked implementation's I/O edges. Partial mocks, spies, automocks, mock bypasses,
-and dynamic or escaped mocking APIs do not. Edits to a mocked module still use
-Vitest's unmodified related-file graph. Non-isolated projects run in full.
-Literal Vite globs use Vite's expanded dependency edges, including newly added
-members. Consumers of generated or untracked modules remain in the conservative
-set because the import graph does not describe their build inputs.
-The server's temporary-home and Supertest setup has a reviewed, content-hashed
-exception. It still follows local helper imports. Any change to the reviewed
-contents disables the exception until reviewed again; setup dependency changes
-invalidate the whole project. Unreviewed setup I/O uses the full task plan.
-
-Selected files are repartitioned within their existing owners using the current
-per-runner budgets and server timing weights. Small selections allocate fewer
-jobs; empty lanes allocate none. Serialized files remain serialized, and chat's
-line shards, native Runner lanes, Rust, builds, typechecking and E2E retain their
-existing selection/execution rules. The job summary reports files and jobs
-selected per lane, and the `vitest-selection` artifact records the manifest and
-dependency audit, including file-read edges and the first opaque dependency that
-retained each test. Selected jobs execute exact Vitest test specifications, so
-similarly named `.test.ts` and `.test.tsx` files cannot overlap between shards.
-The wrapper consumes and validates the selection before launching Vitest, then
-removes selection environment variables from the test process. Nested runner
-fixtures therefore use their own checkout and test inventory.
-
-Missing/deleted/renamed source files, non-exempt non-source inputs, unrecognized graph inputs,
-setup/config changes, failed dependency installs, graph errors and timeouts use
-the complete original task plan. Source mutations during dependency setup also
-disable narrowing. A published manifest must match the checked-out
-merge SHA and parent diff, its plan hash and the expected shard/project ownership. Missing or
-invalid manifests fail selected jobs and the required aggregate; they cannot
-turn reduced matrices green. Failed-job retries download the original artifact
-ID saved with the plan, even when GitHub increments the run attempt. Turbo hashes the selected file assignment through
-`PAPERCLIP_CI_SELECTION_HASH`, so a passing subset cannot satisfy a full run or a
-different selection.
-
-Graph discovery runs at most two isolated Node processes concurrently. Each
-project retains its own Vite configuration, aliases and module graph. Any worker
-error or timeout rejects the whole refinement and retains the original task plan.
-The selector checkout needs only the merge commit and its two parents, not the
-repository's complete history.
-
-Server test costs are recorded in CI with tests, hooks, collection, setup and
-environment preparation included. The weekly **Refresh CI test durations**
-workflow reads two successful protected-master Cloud readiness runs and opens a
-timing-only PR. It never executes code from logs, changes test selection rules,
-or grants AWS access. GitHub may require a maintainer to approve the bot PR's
-workflow runs; the refresh never merges itself. An outstanding refresh PR pauses
-new refreshes. Both timing manifests include source runs and measurement coverage.
-The refresh requires at least 90% coverage of each current lane and uses median
-measurements; missing files retain their old weights. Historical logs can bootstrap
-test/hook costs until structured loading/setup measurements are available.
-
-To reproduce a refresh from a full checkout with GitHub Actions read access:
-
-```sh
-node scripts/ci/refresh-test-durations.mjs [master-run-id ...]
-node --test scripts/ci/test-selection-timing*.test.mjs
-```
-
-Set the repository variable `CI_VITEST_SELECTION=off` to disable file selection
-while keeping the existing task-level optimization. Empty or `enabled` enables
-it; other values disable it. `full-ci`, profiling, and task-level `full`/`shadow`
-modes also bypass file selection. Qualification uses real Vitest graphs and real
-Turbo cache entries, including a filesystem contract omitted by the raw graph:
-
-```sh
-node --test scripts/ci/test-selection*.test.mjs scripts/ci/cache.integration.test.mjs
-```
-
-General and serialized test suites and the standalone Rust suite use Turbo's
-content-addressed cache. An execution adapter maps selected lanes to the existing
-package scripts and their declared inputs. It selects tracked and non-ignored
-source files, so generated build outputs do not invalidate later task results.
-The test scripts keep responsibility
-for their build prerequisites. GitHub Actions stores
-these results in the PR's own cache scope, so a later push can reuse unchanged
-tasks without giving PRs write access to master caches. Input hashes include
-the relevant source trees, fixtures, scripts, manifests, resolved lockfile,
-environment, toolchain, and checkout path. Unclassified tracked file contents
-also enter the execution key, including changes inherited from a newer base.
-Revision-stamped builds, registry smoke tests, browser suites, and Runner lanes
-that perform integration checks retain their original uncached commands. The
-post-merge release verification workflow continues to execute the full suite.
-
-Inspect a proposed selection locally with `node .github/scripts/ci-plan.mjs origin/master HEAD`.
-Run the planner and workflow-contract tests with
-`node --test .github/scripts/tests/ci-plan.test.mjs`, and the real cache proof
-with `node --test scripts/ci/cache.integration.test.mjs` after installing dependencies.
-The separate Incremental CI qualification workflow exercises candidate changes
-on GitHub-hosted runners before the trusted master workflows adopt them.
-
-When a suite starts reading another package, asset, or runtime prompt, update
-its inputs in `turbo.json`. This includes filesystem reads as well as imports.
-Server tests inspect selected UI files, shared tests inspect UI logos, and Runner
-static/Vitest lanes include server integration tests. Keep those dependencies
-explicit. When changing shard layout, update `.github/ci-task-matrix.json` and
-the full fallback matrices in `pr-trusted.yml`; the contract tests require them
-to agree. Add new cache-affecting environment settings to `globalEnv`.
-
-The `paperclip-ci-routing` runner group must allow
-`paperclipai/paperclip/.github/workflows/ci-routing.yml@refs/heads/master`.
-Keep `AWS_CI_ROUTING_USER_IDS_SOURCE` equal to the exact JSON value of
-`AWS_CI_TRUSTED_USER_IDS` and `AWS_CI_ROUTING_USER_IDS` as its delimiter-wrapped
-numeric IDs (for example, `|34892728|139239|`). Missing or mismatched admission
-settings use GitHub-hosted capacity for the gate. Current CODEOWNERS remain
-authoritative for PR execution regardless of these admission settings.
-A maintainer's manual dispatch of `ci-routing.yml` on master exercises the AWS
-metadata gate without launching the test matrix; its non-PR event returns the
-hosted test-runner output.
-
-Keep the `.github/**` rule in `.github/CODEOWNERS` and the active master ruleset's
-code-owner review requirement enabled. This covers the caller, the trusted
-workflow, and CODEOWNERS itself. Existing administrator pull-request bypasses
-remain governed by the repository ruleset.
-
-When changing the workflow path or branch, authorize the new reference before
-updating the caller. Retain older authorized SHA references while queued runs or
-supported reruns still use them.
-
-General server shards run at most three test files at a time in separate Vitest
-forks. Each file retains its own home, config and process state, and its test
-cases run serially. An explicit `PAPERCLIP_*_TEST_DATABASE_URL`, including
-`PAPERCLIP_TEST_DATABASE_URL`, keeps those shards serial because the database
-is shared. Native Runner suites use four isolated file workers. Their long
-lease, preparation, disk-loss and checkpoint tests have separate files so real
-observation windows can overlap. Issue recovery suites split by producer and
-recovery behavior for the same reason. Unsharded local tests and route/authz
-lanes retain their existing file concurrency. Maintenance server cases overlap
-two owned server/database fixtures within their file; an explicit shared
-maintenance database keeps them serial. Sharded chat jobs run
-two independent partitions, each with its own embedded PostgreSQL, home and
-config; an explicit shared test database retains one partition per job.
-The Runner transport lease-expiry and cold-admission regressions live in their
-own file so those real-clock waits overlap other files in the existing pool.
-
-Exact-source release verification uses the post-merge AWS fleet on the first
-attempt. Reruns of its verification and chaos jobs use GitHub-hosted runners.
-Exact-source cloud-migrator planning and package builds use the same policy.
-This gives interrupted jobs an independent recovery path. It keeps the same
-source, commands, assertions and required gates. A failed test still needs a fix;
-a successful rerun does not explain an earlier failure.
-
-The PR Runner Vitest jobs separate package tests from native server tests.
-Three `--package-lane=K/3` jobs each run one duration-balanced partition of the
-package inventory, and one `--native-server` job runs the complete native server
-group. `run-pr-vitest-lane.mjs` asks `vitest list` for the inventory, so it
-follows the `vitest.config.ts` includes. It partitions the files with the general
-server partitioner, using the weights in
-`packages/paperclip-runner/scripts/vitest-lane-durations.json`. Files missing
-from that manifest get the median weight. The legacy `--shard=1/2` and
-`--shard=2/2` commands keep their earlier PR behavior: the first runs the whole
-package inventory and the second runs the native group. Other workflow names and
-shard counts keep their existing coverage. Every lane still prepares debug
-binaries. A separate exact-key debug cache holds
-the workspace library and every Cargo binary target. Its key includes source,
-protocol and fixture content, Cargo configuration, compiler flags, toolchain
-and checkout path. Only the Rust lane of a verified master push saves it.
-PR jobs only restore it; a missing or incomplete entry rebuilds normally.
-
-Affected-test selection treats Vite's exact `?raw` imports as file inputs.
-Changing that file selects its consumers. Generated/untracked files and unknown
-query loaders retain their consumers conservatively. Other filesystem, process
-and network effects keep their existing fallback.
-
-For a full wall-clock profile of all main PR CI jobs, add `profile-ci` to the PR.
-See [CI profiling](ci-profiling.md) for the Honeycomb waterfall, coverage,
-operator setup, and activation requirements.
 
 ## Start Dev
 
@@ -464,7 +30,7 @@ This starts:
 
 `pnpm dev:once` auto-applies pending local migrations by default before starting the dev server.
 
-`pnpm dev` and `pnpm dev:once` are now idempotent for the current repo and instance: if the matching Paperclip dev runner is already alive, Paperclip reports the existing process instead of starting a duplicate.
+`pnpm dev` and `pnpm dev:once` are idempotent for the current repo and instance: if the matching Paperclip dev runner is already alive, Paperclip reports the existing process instead of starting a duplicate.
 
 To run against a separate local state root, pass `--data-dir`. The dev runner
 translates it to an isolated `PAPERCLIP_HOME` before migration checks or server
@@ -485,6 +51,15 @@ pnpm dev:stop --data-dir ./tmp/paperclip-dev
 
 Issue execution may also use project execution workspace policies and workspace runtime services for per-project worktrees, preview servers, and managed dev commands. Configure those through the project workspace/runtime surfaces rather than starting long-running unmanaged processes when a task needs a reusable service.
 
+Inspect or stop the current repo's managed dev runner:
+
+```sh
+pnpm dev:list
+pnpm dev:stop
+```
+
+`pnpm dev:once` tracks backend-relevant file changes and pending migrations. When the current boot is stale, the board UI shows a `Restart required` banner. You can also enable guarded auto-restart in `Instance Settings > Experimental`, which waits for queued/running local agent runs to finish before restarting the dev server.
+
 ### Mobile-friendly preview (`pnpm dev:mobile`)
 
 The vite dev server serves an unbundled module graph. This is fast to reload on a local machine but too heavy for phones and tablets on slow links (airplane wifi, mobile data, distant tailnet peers). `pnpm dev:mobile` builds the UI once and serves the small production bundle on port `3101` via `vite preview`, proxying `/api` requests to the dev API on `3100`.
@@ -500,375 +75,222 @@ byte-range responses retain their original representation. This reduces initial
 page downloads through bandwidth-limited HTTPS tunnels such as Tailscale Funnel.
 API responses and MCP transports keep their existing compression behavior.
 
-## Storybook
+## Quick Health Checks
 
-The board UI Storybook keeps stories and Storybook config under `ui/storybook/` so component review files stay out of the app source routes.
-
-Stories are grouped in `ui/storybook/stories/<feature-area>/`. Feature recipe
-navigation controls the sidebar. Shared fixtures live in `ui/storybook/support/`.
-Keep each suite's explicit meta `id` when changing titles or locations so existing
-review links remain valid. Author capability associations, implementation/data
-classification and durable limitations in the story's `parameters.paperclip`.
-
-Storybook start/build generates the catalog, feature Overview pages, and literal
-sidebar order from the checked-out sources. `ui/storybook/generated/` and
-`ui/storybook/.storybook/preview.tsx` are ignored build outputs. Shared preview
-fixtures and decorators live in `preview-base.tsx`; generation never edits it.
-UI typechecking also generates the inputs on a fresh checkout.
-
-Run `node scripts/storybook-catalog.mjs` to assemble the local Markdown indexes,
-verification routes and page inventory under `maps/generated/`. Use `--check`
-for validation without writes. These outputs are not committed. Use Git diffs to
-select affected sources for review; do not maintain review fingerprints or append
-a shared review journal. Record executed evidence in the PR, issue, or CI result.
-
-The [Storybook map contract](../maps/storybook-map/README.md) describes annotations
-and the [published guide](https://d1p6rlowie26tp.cloudfront.net/storybook/branches/master/?path=/story/overview-storybook-guide--coverage-guide).
-Use `maintain-storybook` for source alignment and `review-storybook` for rendering
-and interactions. Generated guides, example counts and structural checks do not
-establish production behavior. Feature recipes retain optional verification
-scope guidance; the feature/access structural check needs no Storybook runtime.
-
-**Chat & Comments → Human identity** covers other-human names and avatars on
-left-aligned task messages alongside agents; only the viewer’s own messages are blue/right-aligned. Its review guide explains the data flow; the task journey uses representative
-fixtures in the production shell and thread with an agent and two humans, both
-human viewer perspectives, light mode, and mobile.
+In another terminal:
 
 ```sh
-pnpm storybook
-pnpm build-storybook
+curl http://localhost:3100/api/health
+curl http://localhost:3100/api/companies
 ```
 
-These run the `@paperclipai/ui` Storybook on port `6006` and build the static output to `ui/storybook-static/`.
+Expected:
 
-**Inline links** mounts the shared Markdown renderer with GitHub repository,
-pull request, and issue references, custom labels, connected status metadata,
-generic URL fallbacks, and streaming playback. Pasted GitHub resource URLs use compact labels;
-the exact destination, query, and fragment stay intact. The presentation makes
-no remote metadata requests. Run its light/dark desktop/mobile checks with:
+- `/api/health` returns `{"status":"ok"}`
+- `/api/companies` returns a JSON array
+
+On `*.staging.paperclip.app`, the account menu shows the running server's
+short commit SHA below the user's email. Hover over it for the full SHA,
+or follow the link to inspect the commit on GitHub.
+Opening the menu refreshes `/api/health` so the label reflects recent deploys.
+The label is hidden on other hosts and when commit metadata is unavailable.
+
+## One-Command Local Run
+
+For a first-time local install, you can bootstrap and run in one command:
 
 ```sh
-STORYBOOK_TEST_BASE_URL=http://localhost:6006 pnpm exec playwright test inline-links.spec.ts --config=tests/storybook-visual/playwright.config.ts --project=stories
+pnpm paperclipai run
 ```
 
-**Link previews** mounts the same Markdown renderer with its production preview
-provider. A delayed hover or keyboard focus requests PR metadata. Repeated PR URLs,
-including diff links and fragments, share a viewer/company-scoped query. The card
-stays aligned with the link, and the exact navigation URL stays intact. The stories
-simulate the API response for open, merged, conflicts, draft, closed, loading,
-unavailable and failed reads, with a narrow long-title example. Run:
+> **Note: private npm registry `.npmrc` + first-run onboarding**
+>
+> The first-run experience often starts with `npx paperclipai onboard --yes` (before you have a repo checkout). If your global `~/.npmrc` sets `registry` to a private registry (for example GitHub Packages), `npx` may try to resolve `paperclipai` from that private registry and fail with `E404`.
+>
+> Diagnostic:
+>
+> ```sh
+> npm config get registry
+> ```
+>
+> Workaround (cross-platform; force the public npm registry for this command):
+>
+> ```sh
+> npx --registry https://registry.npmjs.org paperclipai onboard --yes
+> ```
+
+`paperclipai run` does:
+
+1. auto-onboard if config is missing
+2. `paperclipai doctor` with repair enabled
+3. starts the server when checks pass
+
+### One-command isolated manual test drive
+
+Use `test-drive` when you want to exercise the UI from a fresh checkout or SHA
+without completing onboarding by hand:
 
 ```sh
-STORYBOOK_TEST_BASE_URL=http://localhost:6006 pnpm exec playwright test link-previews.spec.ts --config=tests/storybook-visual/playwright.config.ts --project=stories
+ANTHROPIC_API_KEY=... node cli/node_modules/tsx/dist/cli.mjs cli/src/index.ts test-drive
+OPENAI_API_KEY=... node cli/node_modules/tsx/dist/cli.mjs cli/src/index.ts test-drive --harness codex --model gpt-5.4
+OPENROUTER_API_KEY=... node cli/node_modules/tsx/dist/cli.mjs cli/src/index.ts test-drive \
+  --harness opencode \
+  --model openrouter/anthropic/claude-sonnet-4.5
 ```
 
-The board-only `GET /api/companies/:companyId/link-preview?url=...` is optional
-enrichment, independent of the External Objects experiment. Its GitHub adapter
-uses the viewer's eligible managed connection, then the existing company/public
-credential path only when no managed connection is configured. Personal results
-remain in bounded, process-local viewer/company caches and are never persisted as
-company external objects. Successful responses live for one minute; unavailable
-responses use a short negative cache or GitHub's retry window. Reads have an
-abortable deadline and a bounded concurrency budget. Nothing polls while idle.
-The browser neither retries these reads nor refreshes them on window focus.
-These stories do not verify live GitHub authentication.
+The command creates a trusted-loopback instance in a unique OS temporary data
+directory, prints the absolute directory, runs onboarding and doctor
+non-interactively, creates `Test Company` with a `CEO` agent, then opens the
+browser. It runs in the foreground, does not install a background service, and
+does not create a goal, project, issue, task, or first heartbeat. Temporary
+directories are retained for inspection. Use `--data-dir <path>` to reuse one
+or `--no-browser` to suppress browser opening. Reused directories must use the
+embedded database: the command rejects database URL environment overrides and
+configs with `database.mode: postgres`, suppresses the invocation directory's
+`.env` when the server starts, and keeps the normal managed-service collision
+guard. The selected instance's own environment file still loads. The command
+selects the first available loopback port at or above `3100`.
 
-**Task chat → Failure notices** covers compact run errors and adjacent recovery
-notices in both presentation modes, with expanded details, fixture retry
-callbacks (including the legacy run retry when recovery retry is unavailable),
-unrelated system notices that quote error text, saved Automatic recovery blocked
-notices, light mode and mobile. Run the focused browser checks against an
-owned Storybook server:
+Source-checkout startup builds the shared and plugin SDK packages when needed
+and prints build progress. The command stays in the foreground after printing
+its ready URL; use Ctrl-C to stop it. An interrupted build is detected and
+rebuilt on the next start.
+
+Claude uses `ANTHROPIC_API_KEY`; Codex uses `OPENAI_API_KEY`; OpenCode uses
+`OPENROUTER_API_KEY` and requires an `openrouter/...` model. `--api-key-env`
+can name a different source variable while the agent still receives the
+canonical variable. `--api-key <value>` is also supported and is mutually
+exclusive with `--api-key-env`; Paperclip redacts it from its own output, but
+also removes it from the JavaScript argument view before telemetry, diagnostics,
+or server startup. Wrappers, operating-system process listings, and shell
+history may still expose argument values. This is an explicit local test-drive
+tradeoff; use an environment-backed input when that exposure is not acceptable. In a
+linked Git worktree the command sets worktree runtime mode and safely arms
+**Run tasks in this worktree** for the current isolated instance. Primary
+checkouts and non-Git directories leave that experimental setting unchanged.
+
+If the selected data directory already contains any company, `test-drive`
+preserves all companies, agents, and secrets and ignores the bootstrap flags.
+The worktree execution setting is the only value it may reconcile in that
+case.
+
+## Docker Quickstart (No local Node install)
+
+Build and run Paperclip in Docker:
 
 ```sh
-STORYBOOK_TEST_BASE_URL=http://localhost:6006 pnpm exec playwright test failure-notices.spec.ts --config=tests/storybook-visual/playwright.config.ts --project=stories
+docker build -t paperclip-local .
+docker run --name paperclip \
+  -p 3100:3100 \
+  -e HOST=0.0.0.0 \
+  -e PAPERCLIP_HOME=/paperclip \
+  -v "$(pwd)/data/docker-paperclip:/paperclip" \
+  paperclip-local
 ```
 
-The suite checks Storybook play and accessibility reports and saves screenshots.
-It does not compare visual baselines or dispatch real agent work.
-
-**Patch previews** mounts production inline document cards, attachment tabs,
-workspace source views, and Markdown diff fences. Use **Preview patch** to load
-an inline attachment preview. Opening the artifact list does not load patch bytes.
-The fixtures include long
-unbroken lines, multiple files, and literal HTML. The browser checks cover both
-themes at desktop and mobile widths, source preservation, and overflow:
+Or use Compose:
 
 ```sh
-STORYBOOK_TEST_BASE_URL=http://localhost:6006 pnpm exec playwright test patch-preview.spec.ts --config=tests/storybook-visual/playwright.config.ts --project=stories
+docker compose -f docker/docker-compose.quickstart.yml up --build
 ```
 
-These checks save screenshots. They do not compare external visual baselines or
-verify live file storage.
+See `doc/DOCKER.md` for API key wiring (`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`) and persistence details.
 
-**HTML artifacts** covers secure rendered/raw attachment previews, interactive
-reports, security probes, workspace previews, and opening a report from a task.
-See [HTML artifact previews](html-artifact-previews.md) for the security boundary,
-supported content, and browser verification command.
+## Docker For Untrusted PR Review
 
-**Composer → New task** includes agent/user/project/task mentions, skill and
-routine slash commands, and populated rich chips on desktop and mobile. Agent
-mentions use the same avatars in suggestions, inserted chips, and the mocked
-creation receipt. The creation stories preserve the original Markdown references;
-they do not create real tasks or run agents.
+For a separate review-oriented container that keeps `codex`/`claude` login state in Docker volumes and checks out PRs into an isolated scratch workspace, see `doc/UNTRUSTED-PR-REVIEW.md`.
 
-Use **Components → Agent setup prompt** to review the shared setup handoff:
-hover/focus logo motion, one-click copying with a prompt preview, animated
-confirmation, and manual-copy recovery. Opening the preview copies immediately;
-clicking its trigger again copies without closing. Close and Escape only dismiss;
-the inner copy button remains available for retries and later copies. Stories include Slack and API copy, a compact quick-access placement,
-light and mobile views, and a clipboard paste check. `AgentSetupPrompt` accepts
-the complete `prompt`, `title`, `description`, trigger `label`, and popover
-placement. Use it for prompts handed to an external agent: Slack and GitHub
-connections, MCP configuration help, routine webhook setup, external-agent
-invitations, and task continuation. The **App placements** story collects the
-production controls; **Inside MCP help** exercises the popover inside a dialog.
-Prompt generation can pass `initialCopyStatus` to preserve its automatic copy
-result, and `onCopied` to clear an earlier generation-time clipboard error.
+## Local Instance Layout
 
-Use **Design explorations → Agent chat sidebar** to review the production secondary
-agent navigation. **Components** covers selection, search, loading, empty results,
-and larger teams. **Pages** puts it beside the production agent chat inside the
-real app shell, including landing, conversation, plan panel, light, and mobile
-views. The plus button opens the existing agent picker; adding an agent creates
-one sidebar entry, and choosing them again reopens the same conversation. The
-**Add and reopen** component story exercises that constraint. Agent selection
-and sending use local fixtures. The live `/chats` and `/chats/:agentRef` routes
-use the same sidebar, picker, landing page, and existing chat surface for everyone.
-The **Switch agents · Unread chats** page stories cover per-agent unread badges
-in the chat header picker in dark, light, and mobile views. The header and Add
-chat pickers show numeric unread message counts from the shared account-scoped
-chat-list cache, with indexed lookups and no per-agent read-state requests.
-Chat endpoints return `unreadMessageCount` alongside `isUnreadForMe`; the count
-uses the same batched query and excludes human messages, deleted messages, system
-notices, and fast responses. Opening or selecting a chat does not mark unseen messages read.
+Every local install keeps runtime state directly under the selected instance root:
 
-Use **Chat & Comments → Issue Thread Interactions → Composer Questions Auto Advance**
-to try the paged composer form. A single selection shows a brief checked-state animation before advancing to the
-next question. Reduced-motion mode advances without animation.
-Multi-select and custom answers wait for Next, and the final page waits for
-Submit answers. The adjacent **Verified** story exercises the full flow.
+```text
+~/.paperclip/instances/default/                  # instance root
+  config.json                                    # runtime config
+  .env                                           # instance env file
+  db/                                            # embedded PostgreSQL data
+  data/
+    storage/                                     # local_disk uploads
+    backups/                                     # automatic DB backups
+  logs/
+  runtime-services/                             # managed local-service registry
+  runtime-service-logs/                         # append-only managed-service stdout/stderr
+  secrets/master.key                             # local_encrypted master key
+  workspaces/<agent-id>/                         # default agent workspaces
+  projects/                                      # project execution workspaces
+  companies/<company-id>/agents/<agent-id>/codex-home/
+                                                   # per-agent codex_local home
+```
 
-Use **Composer → Interaction above composer** to review the production
-pending-input layout. The stories cover questions, confirmations, checkbox
-choices, item verdicts, suggested tasks, tool reviews, runtime questions, and phone layouts with
-the bottom navigation. The normal message composer remains usable below the
-pending card.
+`PAPERCLIP_HOME` and `PAPERCLIP_INSTANCE_ID` override the home root and instance id respectively. `paperclipai onboard` echoes the resolved values in its banner (`Local home: <home> | instance: <id> | config: <path>`) so you can confirm where state will land before continuing.
 
-Plan reviews leave the composer and pending count when a newer saved plan
-revision is known. Document activity refreshes the interaction list, and a
-superseded or stale-target response refreshes it immediately. The UI keeps a
-newer review visible if its document query still has an older revision. These
-display rules do not resolve requests or change the server's approval checks.
-Recovery retry uses the same plan freshness check as the composer.
+Config updates preserve unrecognized top-level and nested keys so provider or
+plugin extensions survive `configure` and worktree port repair. Likely
+misspellings of known keys produce a warning but are not removed. If an
+existing `config.json` is malformed, `onboard` and `configure` first create a
+byte-for-byte sibling backup named `config.json.invalid-1` (then `-2`, and so
+on). Repair from defaults requires an interactive confirmation; non-interactive
+runs stop without replacing the original.
 
-Use **Chat & Comments → Task Chat Unanswered Questions → Test Drive** to
-try a regular task question: dismiss it, reload, reopen its compact feed entry,
-and submit the preserved draft. The composer has no question pending badge.
-The **Completion review** story exercises the same dismissal and reopening
-behavior for review cards. Its dismissal save and decisions are simulated;
-server persistence and permission boundaries have separate regression tests.
-The demo uses real thread/form components with fixture response callbacks.
-The Agent Chat stories share the same component fixture.
-The **Send instead of confirming** and **Reopen skipped confirmation** stories
-exercise sending a separate message while a completion review is open, then
-opening that unchanged request from the feed. These use the production thread
-with simulated message saves and decision callbacks.
+## Database in Dev (Auto-Handled)
 
-Use **Composer → New task** to review task creation through the production
-`TaskChatComposer`. The editor, file menu, work modes, assignee/model picker,
-and send control are shared with task chat. An inset bar above the composer uses
-the queued-message container and holds Project on the left. Its searchable picker
-shows project colors. Worktrees sits beside Project when the selected project has
-isolation enabled. Choose a new worktree, reuse an eligible worktree from that
-project, or keep the shared project workspace. Reuse carries the worktree's source
-checkout, including a non-primary checkout. Changing projects clears the
-previous worktree choice. Switching from reuse to a new worktree or the project
-workspace restores the project default checkout. Task creation uses the selected company and has
-no separate heading or settings control.
+For local development, leave `DATABASE_URL` unset.
+The server will automatically use embedded PostgreSQL and persist data at:
 
-Task execution-policy controls apply the shared schema defaults when stages or
-participants are omitted. An invalid policy shows an unavailable notice and
-disables policy edits while leaving other task properties usable. Refresh to
-retry. Optional browser error monitoring reports only a fixed field category,
-once per mounted control; it never includes the policy or task identifiers.
-Edits in the reviewer and monitor controls retain an explicitly configured
-review-round limit when the last reviewer or monitor is removed, so adding a
-reviewer later uses the saved limit.
+- `~/.paperclip/instances/default/db`
 
-Fresh tasks start with an empty request and the last task assignee chosen in that
-company, including a human. If that assignee is unavailable, the CEO is the
-default, or the first eligible agent when the company has no CEO. Explicit launch
-assignees and saved drafts keep their selection. Selecting an assignee never
-inserts a mention. Clicking the assignee opens its searchable list directly;
-model and effort have a separate trigger and appear only for agents whose
-harness supports those settings.
-Fresh tasks also keep the company's last project (including No project); launch
-context and saved drafts take precedence. New projects receive a random palette
-color and become the remembered project. The shared composer remembers the last
-effort within the company and applies it only when the selected model supports
-that level. Explicit task overrides and drafts take precedence. Default model
-labels show the configured or known adapter model, otherwise simply Default.
-Claude defaults supplied by the server's host environment remain Default unless
-the agent explicitly configures the model. Project edits on an existing task
-become the remembered project only after the task update succeeds.
-Clicking or tapping outside either selector dismisses it and preserves the task
-draft and selections. Mobile sheets return focus to the trigger without reopening.
-Stories cover empty and prefilled drafts, remembered, human, and unassigned
-selections, the direct assignee picker, sub-tasks, planning, files, saving,
-retryable failures, creation, light theme, and mobile, plus worktree reuse,
-loading, empty, error, and isolation-disabled states. Story submissions use local
-fixtures and never start an agent.
-
-Use **Composer → Model and effort picker** to review harness-specific model
-choices. Codex uses the curated adapter catalog unless the instance declares
-`PAPERCLIP_ADAPTER_MODELS`; general OpenAI API models are not Codex choices.
-The Paperclip Runner Codex profile shows the same known model effort levels.
-Its selected effort is saved with the run and sent to Codex for each turn.
-When Codex reports that a selected model is not supported with a ChatGPT account,
-the task shows **Model unavailable**, the provider's account restriction, and
-guidance to choose a supported model or clear the task's model override before
-retrying. The run retains this reason even when the runner saves a generic
-failure result.
-When a committed Codex terminal reports `serverOverloaded`, the task displays
-the model capacity error and **Model at capacity** on its scheduled retry card.
-Automatic retries wait one and two minutes, then stop. Use
-**Tasks → Model capacity retry** in Storybook to inspect the waiting state.
-Claude Code uses model-specific effort levels; Haiku has no effort slider.
-Grok uses its adapter's reasoning levels, including for its default model.
-Kimi shows effort only when its agent uses the CLI engine, including with its
-default model, because the default ACP engine ignores effort.
-
-Mobile entity picker sheets use a modal popover so touch scrolling stays inside
-the sheet even when it is portalled outside the new-task dialog. Run
-`pnpm exec playwright test --config tests/e2e/playwright.config.ts tests/e2e/new-task-picker-touch.spec.ts`
-to verify native touch scrolling and selection in both assignee and model lists.
-The test uses a fixed model catalog and a reduced viewport to cover limited
-space while the phone keyboard is open; it does not require a provider login.
-
-The Storybook visual regression suite uses external PNG baselines instead of
-committed screenshots:
+Override home or instance:
 
 ```sh
-pnpm test:storybook-visual
-pnpm test:storybook-visual:update
+PAPERCLIP_HOME=/custom/path PAPERCLIP_INSTANCE_ID=dev pnpm paperclipai run
 ```
 
-`pnpm test:storybook-visual` downloads and verifies the baseline archive from
-`tests/storybook-visual/baseline-manifest.json` before running Playwright.
-Accepted visual changes should update the manifest metadata and publish a new
-immutable archive with `pnpm storybook-visual:baseline pack` and
-`pnpm storybook-visual:baseline upload`; do not commit generated PNG snapshots.
+No Docker or external database is required for this mode.
 
-Known limitation: Storybook visual baselines are Linux/Ubuntu-only. The manifest
-pins the capture environment to `ubuntu-24.04` and the Playwright suite uses
-pixel-exact comparison, so local runs on macOS, Windows, or other non-matching
-platforms can report false-positive diffs from font rasterization and subpixel
-rendering. Use the `Storybook Visual` GitHub Actions workflow on `ubuntu-latest`
-as the source of truth, or run locally in a matching Linux environment before
-accepting or updating baselines.
+## Reset Local Dev Database
 
-PR visual checks are opt-in while the suite stabilizes. Add the
-`storybook-visual` label to a PR, or run the `Storybook Visual` GitHub Actions
-workflow manually, to produce downloadable Playwright report/test-result
-artifacts. Normal PR visual runs use read-only repository permissions and do not
-upload or mutate baseline objects.
-
-### Publish a branch Storybook
-
-CODEOWNERS can publish a repository branch through **Actions → Storybook Deploy →
-Run workflow**. Keep the workflow branch on `master` and enter the source branch
-in `branch`. The source branch does not need to contain the workflow. Leaving
-`branch` empty publishes the selected workflow branch's dispatched commit.
+To wipe local dev data and start fresh:
 
 ```sh
-gh workflow run storybook-deploy.yml --ref master -f branch=your-branch
+rm -rf ~/.paperclip/instances/default/db
+pnpm dev
 ```
 
-The existing **Storybook Visual** workflow also offers a `deploy_preview` checkbox,
-which publishes through the same workflow instead of running visual tests:
+## Optional: Use External Postgres
+
+If you set `DATABASE_URL`, the server will use that instead of embedded PostgreSQL.
+
+## Storage in Dev (Auto-Handled)
+
+For local development, the default storage provider is `local_disk`, which persists uploaded images/attachments at:
+
+- `~/.paperclip/instances/default/data/storage`
+
+Configure storage provider/settings:
 
 ```sh
-gh workflow run storybook-visual.yml --ref master -f deploy_preview=true -f branch=your-branch
+pnpm paperclipai configure --section storage
 ```
 
-Approve the `storybook-deploy` environment as a CODEOWNER. The workflow summary
-links the **stable branch URL** and **this build**. The run also uploads a
-`storybook-deployment-<run-id>-<attempt>` artifact containing
-`storybook-deployment.md` with both links and the source commit. Different branches have
-different URLs; publishing one never replaces another. Redeploying the same
-branch updates its stable URL only after all files for the new build are uploaded.
-Previous build links keep working. The branch entry preserves Storybook query
-parameters and fragments when redirecting to the completed build.
+## Secrets in Dev
 
-Bookmark URLs use `storybook/branches/<branch>/`, for example
-`https://d1p6rlowie26tp.cloudfront.net/storybook/branches/master/`.
-Copy the **stable branch URL** from the run summary when saving a bookmark;
-opening it redirects to the latest published build. Branch names preserve case.
-Characters other than letters, digits, `_`, and `-` use `~HH` UTF-8 escapes, so
-`feature/foo` becomes `feature~2Ffoo` and stays distinct from `feature-foo`.
-Names ending in a hyphen and 16 lowercase hex digits escape that hyphen to
-reserve the existing build directories. Very long names use a hash suffix.
-Existing hashed branch URLs keep updating and remain valid. Build files remain
-under `storybook/branches/<readable-branch>-<hash>/builds/<run-id>-<attempt>/`.
-`deployment.json` in each build records its branch, source commit and URLs.
-Builds run independently; publication is serialized per branch. Retained builds
-are not automatically deleted and will accumulate until an operator prunes them.
+Agent env vars support secret references. By default, secret values are stored with local encryption and only secret refs are persisted in agent config.
 
-Publishing requires both the original actor and the current rerunner to be
-individual GitHub accounts named in `.github/CODEOWNERS` on the current default
-branch. Individual accounts from every ownership rule are included, regardless
-of which paths they own. Comments, teams and email entries do not grant access.
-Authorization runs before the build and again before deployment, including
-deployment-only reruns.
-GitHub also requires a CODEOWNER environment approval, so editing authorization
-code on a branch cannot grant AWS access without an authorized reviewer.
-CODEOWNERS membership does not automatically add an account to the environment's
-required reviewers; a configured reviewer must approve each deployment.
+- Default local key path: `~/.paperclip/instances/default/secrets/master.key`
+- Override key material directly: `PAPERCLIP_SECRETS_MASTER_KEY`
+- Override key file path: `PAPERCLIP_SECRETS_MASTER_KEY_FILE`
+- Back up the key file and database together; either one alone is not enough to restore local encrypted secrets.
 
-The build downloads the public source archive with no GitHub token permissions,
-AWS credentials or repository secrets. Dependency caching and install lifecycle
-scripts are disabled. The separate publisher uses GitHub OIDC to assume a role limited to
-`storybook/branches/*`. It treats the build artifact as static files and runs only
-the publisher from the workflow checkout. It cannot delete objects, change AWS
-settings, or overwrite the runner dashboard. The Storybook site itself is public.
-Pushes and PR events never publish it.
-
-The existing S3 bucket and CloudFront distribution also serve runner reports in
-separate prefixes. GitHub Pages and its dashboard workflow are independent.
-See [Storybook deployment setup](STORYBOOK-DEPLOYMENT.md) for the environment,
-repository variables, AWS policies and one-time operator setup.
-
-GitHub requires a new dispatch workflow to exist on the default branch before
-it becomes a manual entry point.
-
-## UI Fonts And Screenshots
-
-The board UI ships its own sans-serif webfont assets in `ui/public/fonts/`.
-`ui/src/index.css` declares Inter v4.1 variable regular and italic faces and wires
-the Tailwind `font-sans` token to those bundled files before system fallbacks.
-Linux screenshot or Storybook capture jobs should not install host Inter packages
-or inject external font CSS to make Paperclip text render correctly.
-
-Font assets live in Vite's public directory so `pnpm --filter @paperclipai/ui build`
-emits them under `ui/dist/fonts/`. The server package copies the same output into
-`server/ui-dist/fonts/` through `scripts/prepare-server-ui-dist.sh`.
-
-Inspect or stop the current repo's managed dev runner:
+Strict mode (recommended outside local trusted machines):
 
 ```sh
-pnpm dev:list
-pnpm dev:stop
+PAPERCLIP_SECRETS_STRICT_MODE=true
 ```
 
-`pnpm dev:once` now tracks backend-relevant file changes and pending migrations. When the current boot is stale, the board UI shows a `Restart required` banner. You can also enable guarded auto-restart in `Instance Settings > Experimental`, which waits for queued/running local agent runs to finish before restarting the dev server.
+When strict mode is enabled, sensitive env keys (for example `*_API_KEY`, `*_TOKEN`, `*_SECRET`) must use secret references instead of inline plain values.
+Authenticated deployments default strict mode on unless explicitly overridden.
 
-Worktree dependency provisioning records its fingerprint only after a successful
-install. Frozen installs with outdated lockfiles or patched-dependency hash
-mismatches retry once without `--frozen-lockfile`; other failures retain their
-exit status. Patch contents are part of the install fingerprint. Generated
-lockfile changes remain local to the worktree; the repository's lockfile bot
-owns committed updates.
+CLI configuration support:
 
 Worktree installs only fetch the optional platform binaries (codex,
 claude-agent-sdk, opencode) of the host they run on, about 3 GB per worktree.
@@ -888,284 +310,81 @@ issue on the first failure. Reusing an existing worktree is never refused. Set
 disables the guard.
 
 ## Hot-Restart Deploys
+- `pnpm paperclipai onboard` writes a default `secrets` config section (`local_encrypted`, strict mode off, key file path set) and creates a local key file when needed.
+- `pnpm paperclipai configure --section secrets` lets you update provider/strict mode/key path and creates the local key file when needed.
+- `pnpm paperclipai doctor` validates secrets adapter configuration, can create a missing local key file with `--repair`, and reports missing AWS Secrets Manager bootstrap env when that provider is selected.
+- Provider health is available at `GET /api/companies/:companyId/secret-providers/health` and reports local key permission warnings plus backup guidance.
 
-During a restart, the UI's connectivity store (`ui/src/lib/connectivity.ts`)
-confirms an outage with a `/api/health` probe, then polls health with backoff
-(1s, 2s, 5s, 10s, then every 15s; a longer `Retry-After` wins). While the server
-is unreachable, React Query pauses reads and `meta.replay = "idempotent"`
-mutations instead of failing them; on recovery they resume and live queries
-refresh once. Other mutations fail fast with readable copy and are not replayed.
-Transient errors (network drops, non-JSON responses, 408/425/429/502/503/504,
-and gateway codes such as `tenant_app_unavailable` in any status) are classified
-in `ui/src/api/errors.ts`.
+Per-company provider vaults are configured in the board UI under
+`Company Settings → Secrets → Vaults`, backed by
+`/api/companies/{companyId}/secret-provider-configs`. The CLI does not own
+vault lifecycle today. See `docs/deploy/secrets.md` (`Provider Vaults` section)
+for the operator model.
 
-A new page shows **Reconnecting to Paperclip** with a **Try again** action and
-waits for startup health to become ready. Valid startup metadata remains
-available to sign-in and invitation pages. An already open page stays mounted
-during temporary background failures so unsaved edits survive; after about two
-seconds of continuous trouble, one app-level **Connection interrupted** banner
-appears, followed briefly by **Back online**. Recovery does not reload the
-browser. Authorization failures still require sign-in or an explicit retry.
-Storybook **App / Connection recovery** shows the startup screens and banner.
-
-Writes keep the user's text through an outage:
-
-- Comments, new tasks, and board sends store the request and its key
-  (`clientRequestId` or `idempotencyKey`) before they send
-  (`ui/src/lib/pending-send.ts`, `ui/src/hooks/useDurableSubmit.ts`). After a
-  transient failure or a lost response, the composer shows **Sending when
-  reconnected…** with **Resend now** and **Cancel**, and resends with the same
-  key on recovery. The server dedupes by that key. Restored board publications
-  wait for an explicit retry. Restored plain comments and keyed requests resend
-  after their initial backoff. A combined comment that also reassigns, reopens,
-  or changes run settings waits for a matching server receipt or Cancel: comment
-  deduplication alone cannot safely replay those task changes. Cancel returns
-  the text for a fresh, intentional send. A new task restored without its staged
-  files is not sent; the dialog asks for the files again. Restored subtasks keep
-  their saved parent and goal defaults even when reopened from the normal New
-  Task action. Successful staged-file
-  uploads are identified by content digest as well as metadata, so distinct files
-  with identical names, sizes and timestamps are both uploaded. Without browser
-  hashing support, uploads proceed without receipt-based deduplication.
-- Document and inline-editor autosave (`ui/src/hooks/useDurableAutosave.ts`)
-  keeps unsaved edits in browser storage, shows **Will save when reconnected**,
-  and saves the newest draft for each task or document on recovery. A `409`
-  whose server copy equals the draft counts as saved. A temporary failure of
-  that verification stays pending. Exhausted attempts show a manual retry action.
-  Admitted edits can finish after route navigation unmounts the editor. That
-  work waits for recovery events while offline, uses bounded backoff while
-  online, and verifies the current account before each retry. The latest admitted
-  save is shared by account and target across editor mounts, so a superseded
-  detached retry cannot overwrite a newer edit after reopening the same task.
-  Replayable task-field updates and interaction resolutions bind the original
-  account, account generation and operation at dispatch. A sign-out or account
-  change cancels that intent before it can send, including after waiting behind
-  another write; callbacks cannot apply an old result to the next account.
-  Stored document drafts and mounted editors belong to the signed-in user.
-  Storage failure shows a warning to keep the tab open or copy the text.
-- Issue field updates go through `useUpdateIssueMutation`: optimistic, rolled
-  back with readable copy on failure, and replayed on reconnect for absolute
-  fields. Updates run in order, so an older update that retries cannot
-  overwrite a newer one.
-- Uploads and other non-idempotent requests never resend on their own; they
-  keep the input and offer **Retry**.
-
-The banner counts every write that waits for the connection.
-
-To reproduce a deploy blip in a dev or QA build, set the outage simulator in the
-browser console and remove it to end the outage:
-
-```js
-localStorage.paperclipSimulateOutage = "503:tenant_app_unavailable"    // until removed
-localStorage.paperclipSimulateOutage = "503:tenant_app_unavailable@20" // for 20 seconds
-localStorage.paperclipSimulateOutage = "network"                       // dropped connection
-localStorage.removeItem("paperclipSimulateOutage")
-```
-
-Reads render through `useQueryView(query)` or `<QueryView>`
-(`ui/src/components/QueryView.tsx`). The view state is one of `loading`,
-`ready`, `stale` (data plus a transient failure: render the data, no red
-text), `reconnecting` (no data yet while the app-wide connectivity state is
-not `online`: a quiet placeholder that fills in by itself when the probe loop
-recovers), or `error` (a real failure: `describeError` copy with a Retry
-button). A transient failure with no data while the server is reachable (a
-429, one plugin worker restarting, a 504 on one slow route) is also `error`
-once the retry policy gives up, because no recovery loop would refetch it.
-"Not found" renders only when `classifyError` says `not_found`, never for an
-outage. `<QueryErrorState>` is the error presentation on its own, in `page`,
-`panel`, and `inline` sizes. Plugin chrome (`usePluginSlots`,
-`usePluginLaunchers`) is the one exception: it never reports a transient
-failure and stays collapsed instead.
-
-`node scripts/check-query-error-rendering.mjs --summary` reports UI code that renders raw query errors
-(`{error.message}`, `isError ?`) or sets `retry: false`. It is report-only for
-the long tail; pass `--enforce` to fail on every finding. Files listed in
-`ENFORCED_FILES` in the script have already migrated, and a finding in one of
-them fails the check in every mode. Add a file to that list when you migrate
-it. For an intentional exception (a mutation result rendered inline, a
-prop that is already outage-aware), end the line with `// query-error-ok:
-<reason>`. Reads that must fail fast use `retry: retryTransientOnly(0)`
-instead of `retry: false`.
-
-Primary-instance rebuilds that restart `paperclip.service` can request one-shot live-run adoption instead of using the normal graceful shutdown drain. Before restarting the service, write the marker from the newly staged app with the current service PID:
+Migration helper for existing inline env secrets:
 
 ```sh
-old_main_pid="$(systemctl show paperclip.service -p MainPID --value)"
-pnpm --filter @paperclipai/server exec tsx ../scripts/request-hot-restart.ts --server-pid "$old_main_pid"
-systemctl restart paperclip.service
+pnpm secrets:migrate-inline-env         # dry run
+pnpm secrets:migrate-inline-env --apply # apply migration
 ```
 
-The staged command records the target server's boot identity and operating
-system process start time with the PID. It reads process metadata through
-`/proc` on Linux, `ps` on macOS and BSD, and PowerShell on Windows. These
-identities let a later request reclaim an abandoned marker after the operating
-system recycles the numeric PID. Older markers stay compatible and use process
-start metadata when available. When OS metadata is unavailable, the current
-server's health-reported boot time can still prove that a legacy marker predates
-the process now using its PID. Paperclip refuses to create a new request without
-at least one identity source. Supported-platform process probes fail explicitly
-instead of silently treating a live PID as either the original owner or a
-recycled process when identity cannot be established.
+## Deployment Modes
 
-Use `--drain-required` only when the deploy intentionally requires the old terminate-and-retry behavior. Without that flag, the old server verifies that the marker targets its own PID, stops new scheduler work, waits for any queue-claim callback already in flight, snapshots currently running heartbeat run IDs and child PIDs, and skips the shutdown drain so eligible detached local-agent processes can keep running. ACP-backed local runs use server-owned stdio and cannot survive their parent server, so the old server instead persists their complete snapshot, changes the marker to `drainRequired` with `drainReason: "active_acp_run"`, and drains only those runs to bounded conversation retries. These retries resume the prior session when compatible, otherwise carry the full task conversation into a fresh session. They do not automatically replay tool calls or require receipts for every prior action. Detached CLI runs remain eligible for adoption during the same mixed restart. If an ACP process terminates but its terminal run update does not persist, startup classifies it as lost with reason `selective_drain_not_finalized` rather than treating the drain as successful. On startup the new server writes `$PAPERCLIP_HOME/instances/${PAPERCLIP_INSTANCE_ID:-default}/hot-restart-report.json` with `previousServerPid`, `newServerPid`, `previousServerVersion`, `newServerVersion`, `drainReason`, `adoptedRunIds`, `finalizedWhileDownRunIds`, `lostRunIds`, and per-run classifications before the normal orphan reaper runs.
+For mode definitions and intended CLI behavior, see `doc/DEPLOYMENT-MODES.md`.
 
-When Paperclip manages embedded PostgreSQL, it suppresses that dependency's eager
-`SIGINT`/`SIGTERM` cleanup hooks. Paperclip owns signal ordering so the heartbeat
-snapshot and any required drain complete while the database is still available;
-the coordinated shutdown path stops embedded PostgreSQL afterward.
+For sandbox file synchronization, lock ownership, and the required upgrade
+procedure from directory locks, see [Workspace restore locks](workspace-restore-locks.md).
 
-The request command records the preflight set of running heartbeat IDs and writes
-an instance-scoped marker plus a PID-targeted legacy home-root handoff marker.
-This lets a previous server version capture its snapshot at the old path while
-the new server correlates that snapshot back to the authoritative instance
-request. If any preflight run ID is absent from the shutdown snapshot, the
-startup report includes it in `lostRunIds`; a missing snapshot therefore cannot
-look like a zero-loss restart.
+Current implementation status:
 
-A healthy guarded deploy must compare the report against `/api/health` (`version` or `serverVersion`) and treat any `lostRunIds` entry as a continuity failure that needs recovery before marking deployment complete.
+- canonical model: `local_trusted` and `authenticated` (with `private/public` exposure)
 
-### Recovering a deploy blocked by missing process metadata
+## Worktree-local Instances
 
-If the currently installed version already has a running local-agent heartbeat
-whose `processPid` and `processGroupId` are both null, that pre-fix run cannot be
-made adoptable retroactively. Cross that version boundary once with the normal
-drain-and-retry path:
+When developing from multiple git worktrees, do not point two Paperclip servers at the same embedded PostgreSQL data directory.
+
+Instead, create a repo-local Paperclip config plus an isolated instance for the worktree:
 
 ```sh
-old_main_pid="$(systemctl show paperclip.service -p MainPID --value)"
-pnpm --filter @paperclipai/server exec tsx ../scripts/request-hot-restart.ts \
-  --server-pid "$old_main_pid" --drain-required
-systemctl restart paperclip.service
+paperclipai worktree init
+# or create the git worktree and initialize it in one step:
+npx paperclipai worktree:make paperclip-pr-432
 ```
 
-After the fixed server starts, wait for the replacement `codex_local` heartbeat
-to spawn, then confirm its run record has an identity (use an authenticated API
-request in authenticated mode):
+This command:
 
-```sh
-PAPERCLIP_API_BASE="${PAPERCLIP_API_URL:-http://127.0.0.1:3100}"
-PAPERCLIP_API_BASE="${PAPERCLIP_API_BASE%/api}"
-curl -fsS "$PAPERCLIP_API_BASE/api/heartbeat-runs/$RUN_ID" \
-  | jq -e '.status == "running" and (.processPid != null or .processGroupId != null)'
-```
+- writes repo-local files at `.paperclip/config.json` and `.paperclip/.env`
+- creates an isolated instance under `~/.paperclip-worktrees/instances/<worktree-id>/`
+- when run inside a linked git worktree, mirrors the effective git hooks into that worktree's private git dir
+- picks a free app port and embedded PostgreSQL port
+- disables automatic database backups for the isolated instance
+- by default seeds the isolated DB in `minimal` mode from the current effective Paperclip instance/config (repo-local worktree config when present, otherwise the default instance) via a logical SQL snapshot
 
-The next continuity check should use the ordinary marker without
-`--drain-required`. After restart, require both an empty loss list and an
-explicit outcome for the run that was live before restart:
+Seed modes:
 
-```sh
-jq -e --arg run "$RUN_ID" \
-  '(.lostRunIds | length) == 0 and ((.adoptedRunIds + .finalizedWhileDownRunIds) | index($run) != null)' \
-  "$PAPERCLIP_HOME/hot-restart-report.json"
-```
+- `minimal` keeps core app state like companies, projects, issues, comments, approvals, and auth state, preserves schema for all tables, but omits row data from heavy operational history such as heartbeat runs, wake requests, activity logs, runtime services, and agent session state
+- `full` makes a full logical clone of the source instance
+- `--no-seed` defers database copying until the worktree is first used
+- `--empty` creates an empty isolated instance, with fresh signing secrets and no deferred copy; use this for synthetic test drives
 
-An alive child appears in `adoptedRunIds`; a child that completed during the
-restart window appears in `finalizedWhileDownRunIds`. Either is continuous. A
-`lostRunIds` entry remains a failed deploy and must not be waived.
+`--empty` persists a `.paperclip/seed-empty` marker before writing the instance config.
+The CLI and managed runtime provisioner honor it even when a registered source
+instance is present. An explicit successful `worktree reseed`, or a replacement
+`worktree init --force` without `--empty`, clears the choice.
+While that marker exists, startup uses the instance's saved JWT and tool-action
+signing keys even if the shell inherited another instance's keys. Better Auth
+uses its saved key or the fresh instance JWT key. Missing saved keys stop startup.
 
-For a recovery from a version that can stop embedded PostgreSQL before writing
-its shutdown snapshot, use `--drain-required` once to cross the broken boundary.
-After the fixed server is live, perform another ordinary hot restart. Require
-`lostRunIds` to be empty and every preflight run to appear in either
-`adoptedRunIds` or `finalizedWhileDownRunIds`; an ACP-backed original should be
-finalized and have a queued retry rather than be adopted.
+Seeded worktree instances quarantine copied live execution by default for both `minimal` and `full` seeds. During restore, Paperclip disables copied agent timer heartbeats, resets copied `running` agents to `idle`, blocks and unassigns copied agent-owned `in_progress` issues, and unassigns copied agent-owned `todo`/`in_review` issues. This keeps a freshly booted worktree from starting agents for work already owned by the source instance. Pass `--preserve-live-work` only when you intentionally want the isolated worktree to resume copied assignments.
 
-Tailscale/private-auth dev mode:
+The same quarantine stops copied project/execution-workspace runtime desired states and clears copied runtime process claims. Without this reset, booting the cloned Paperclip database could restart a source workspace's dev service from the isolated instance, creating duplicate runners, port reassignment, and stale public URLs.
 
-```sh
-pnpm dev --bind lan
-```
+After `worktree init`, both the server and the CLI auto-load the repo-local `.paperclip/.env` when run inside that worktree, so normal commands like `pnpm dev`, `paperclipai doctor`, and `paperclipai db:backup` stay scoped to the worktree instance.
 
-This runs dev as `authenticated/private` with a private-network bind preset.
-On a fresh authenticated/private instance, open the app, sign in or create an
-account, and use the setup screen to claim the first instance admin from the
-browser. The CLI fallback remains:
+`pnpm dev` fails fast in a linked git worktree when `.paperclip/.env` is missing, instead of silently booting against the default instance/port. If that happens, run `paperclipai worktree init` in the worktree first.
 
-```sh
-pnpm paperclipai auth bootstrap-ceo
-```
-
-For Tailscale-only reachability on a detected tailnet address:
-
-```sh
-pnpm dev --bind tailnet
-```
-
-Legacy aliases still map to the old broad private-network behavior:
-
-```sh
-pnpm dev --tailscale-auth
-pnpm dev --authenticated-private
-```
-
-Allow additional private hostnames (for example custom Tailscale hostnames):
-
-```sh
-npx paperclipai allowed-hostname dotta-macbook-pro
-```
-
-## Agent status recovery
-
-Lifecycle verification stops automatic attempts after missing authentication,
-an unavailable model or command, an invalid working directory, unexpected
-probe output, or an owned AI account selection refusal. Account selection guidance
-names missing defaults, unavailable accounts, incompatible bindings, missing
-responsible users, or credential sharing requirements without provider error text. A generic failed test gets up to three failures before automatic
-checks stop. The saved `verificationFailures` count only advances when the host
-verification test fails; claims deferred before the test do not spend that budget.
-An explicit retry or execution configuration change resets that count.
-The agent stays in `verifying`
-with execution paused and a safe error message. Its saved lifecycle operation
-records `retryRequired`; process restarts and queue scans retain that wait.
-Changing execution configuration or using **Retry now** clears it and runs the
-normal verification again. Name and title edits do not restart verification.
-Timeouts, unavailable test environments, plugin outages and unclassified runtime
-failures retain automatic retry. Pause, termination, resource cleanup and idle
-sleep checks keep their existing safety gates.
-
-Remote directory and command checks preserve timeout, interruption and transport
-failures as typed execution-target failures. Adapters carry that signal in the
-optional `AdapterEnvironmentCheck.retryable` field. A retryable error becomes
-`test_environment_unavailable` before configuration classification, so it neither
-parks verification nor consumes the generic failed-test budget. A completed check
-that confirms a missing directory or command still waits for configuration repair.
-
-The retry persistence tests can use a dedicated local PostgreSQL database ending
-in `_test` through `PAPERCLIP_LIFECYCLE_VERIFICATION_RETRY_TEST_DATABASE_URL` when
-embedded PostgreSQL is unavailable. The test validates that URL before use.
-
-Heartbeat completion locks the agent row before it reads remaining running work
-and writes the agent status. A concurrent execution start cannot be overwritten
-by a completion that read older run state. Run terminalization and agent status
-finalization remain separate steps. If the process exits between them, the
-existing startup and periodic orphan-run recovery pass repairs stranded agent
-statuses after a five-minute grace period, at most 25 agents per pass.
-
-The repair requires finished runs and wake requests, expired controller ownership,
-settled accounting and retries, and no pending resource or instruction cleanup.
-It also checks the shared local execution sets. It rechecks under an agent row
-lock, preserves pause and retirement, and records the correction in the same
-transaction. It preserves run history and does not invent a heartbeat timestamp.
-The latest failed or timed-out run produces an error status. This adds no timer,
-provider call, or automatic workspace wake. Idle sleep checks remain independent.
-Failed lease history uses the same exact cleanup proof as idle sleep. Cleanup
-queues are checked separately from retained run metadata. Recovery queries have
-a two-second statement timeout, and the repair stops starting new candidates
-after five seconds. A repair failure is logged without rejecting the rest of
-orphan recovery.
-
-```sh
-pnpm exec vitest run server/src/services/heartbeat/agent-status.test.ts server/src/__tests__/heartbeat-agent-status-recovery.test.ts
-```
-
-## Task document bodies
-
-The native `write_document` tool preserves the supplied Markdown body, including
-leading whitespace, hard-break spaces, line endings, and final newlines. It still
-requires a nonblank body and normalizes key/title fields. `write_task_document`
-and REST document PUT also retain surrounding whitespace. Those REST-backed
-paths keep their existing escaped-line-break normalization: a body with no real
-line breaks can have literal `\n` sequences converted to newlines.
+See [the worktree reference](worktrees.md) for deferred seeding, reseeding,
+repair, and every `paperclipai worktree` option.
 
 ## Test Commands
 
@@ -1203,7 +422,8 @@ the Runner's `ensure:eval-build-deps`, `build:rust`, `build` and
   shared cache.
 - **Runner build** is skipped when the Runner's build stamp is current. When another
   worktree built the same inputs (the build-input digest described under
-  "Reused Runner build in the server build", plus the compiler), the Runner and eval
+  [Reused Runner build in the server build](test-infrastructure.md#reused-runner-build-in-the-server-build),
+  plus the compiler), the Runner and eval
   kernel `dist` are cloned from the shared cache. A restore skips the build's lint
   checks; CI runs them.
 - **Runner debug binaries** (`runner/target/debug`) are reused the same way, keyed
@@ -1243,6 +463,14 @@ final committed revision. The task/input policy, conservative import and file-re
 graph, exact Vitest specifications, and stable test runner are shared with CI.
 Serialized server tests retain their owner. Native server tests remain in local
 coverage. Selected chat tests retain six sequential isolated line shards.
+
+When the change touches `packages/shared/src`, `packages/plugins/sdk/src`, or an
+SDK build input such as `pnpm-lock.yaml`, the command first checks the committed
+SDK public input pins (`tests/runner-e2e/source-sdk-public-inputs.json`) against
+the working tree. If they are stale it exits 1 and prints the refresh command:
+commit the change, run
+`node tests/runner-e2e/source-sdk-public-inputs.mjs $(git rev-parse HEAD) --write`,
+and commit the updated registry. Otherwise the Runner support suite fails in CI.
 
 Successful selected checks with complete input graphs are reusable in this
 worktree. Opaque filesystem, subprocess, network, generated/untracked-module, and
@@ -1323,20 +551,38 @@ For normal issue work, start with the smallest targeted check that proves the ch
 Use the incremental command above and required final-revision CI for PR handoff.
 Run broad local checks when an unresolved risk or explicit qualification needs them.
 
-The Runner transport suite keeps attachment recovery, warm attachment, live
-adoption, and suspension in separate test files. Vitest can schedule these
-independent fixtures on its existing file workers; cases within each file stay
-serial. The package sequencer starts the ten files measured above 50 seconds in
-the November 4, 2026 AWS run first, ordered by approximate duration. This includes
-transport deadlines, settlement, provider launch, recovery, and streaming waits,
-so fresh CI runners do not have to infer duration from file size. Package CI uses
-up to four workers, bounded by available CPUs; local runs retain Vitest defaults.
-Vitest's file selection and shard membership are unchanged. Real lease/deadline
-waits and assertions are unchanged. Run the complete
-family, including the separate deadline and settlement regressions, with:
+## Storybook
+
+The board UI Storybook keeps stories and Storybook config under `ui/storybook/` so component review files stay out of the app source routes.
+
+Stories are grouped in `ui/storybook/stories/<feature-area>/`. Feature recipe
+navigation controls the sidebar. Shared fixtures live in `ui/storybook/support/`.
+Keep each suite's explicit meta `id` when changing titles or locations so existing
+review links remain valid. Author capability associations, implementation/data
+classification and durable limitations in the story's `parameters.paperclip`.
+
+Storybook start/build generates the catalog, feature Overview pages, and literal
+sidebar order from the checked-out sources. `ui/storybook/generated/` and
+`ui/storybook/.storybook/preview.tsx` are ignored build outputs. Shared preview
+fixtures and decorators live in `preview-base.tsx`; generation never edits it.
+UI typechecking also generates the inputs on a fresh checkout.
+
+Run `node scripts/storybook-catalog.mjs` to assemble the local Markdown indexes,
+verification routes and page inventory under `maps/generated/`. Use `--check`
+for validation without writes. These outputs are not committed. Use Git diffs to
+select affected sources for review; do not maintain review fingerprints or append
+a shared review journal. Record executed evidence in the PR, issue, or CI result.
+
+The [Storybook map contract](../maps/storybook-map/README.md) describes annotations
+and the [published guide](https://d1p6rlowie26tp.cloudfront.net/storybook/branches/master/?path=/story/overview-storybook-guide--coverage-guide).
+Use `maintain-storybook` for source alignment and `review-storybook` for rendering
+and interactions. Generated guides, example counts and structural checks do not
+establish production behavior. Feature recipes retain optional verification
+scope guidance; the feature/access structural check needs no Storybook runtime.
 
 ```sh
-pnpm --filter @paperclipai/paperclip-runner exec vitest run runnerd-codex-transport
+pnpm storybook
+pnpm build-storybook
 ```
 
 ### Test Worker Limits
@@ -1353,141 +599,23 @@ This limit bounds how many workers run, not how large each one grows. A per-work
 
 `pnpm test` runs through `scripts/run-vitest-stable.mjs`, which shards deliberately and keeps the server lane serial. That path is unaffected by this limit.
 #### PR Vitest retry
+These run the `@paperclipai/ui` Storybook on port `6006` and build the static output to `ui/storybook-static/`.
 
-PR CI retries a failing Vitest case once, so a single contention flake does not
-force a re-run of the whole workflow. `scripts/ci/vitest-retry.mjs` owns the gate.
-The default is one retry when `GITHUB_ACTIONS=true` and `GITHUB_WORKFLOW=PR`.
-Reusable workflows inherit the caller's name, so `pr-trusted.yml` gets the retry
-through `pr.yml`. Release, release verify, cloud readiness, master and local runs
-keep zero retries. `PAPERCLIP_VITEST_RETRY` overrides the default in any context.
-For example, set the `CI_VITEST_RETRY` repository variable to `0` to turn the retry
-off, or set `PAPERCLIP_VITEST_RETRY=1` locally to reproduce the CI behavior.
-
-`scripts/run-vitest-stable.mjs` passes `--retry` to every `vitest run`. This
-covers the general, workspace, chat, native Runner and serialized lanes and the
-selected-file path. The Runner package config sets `retry` itself, because its
-lane runs Vitest directly. A test that passes only on a retry is still a flake.
-`scripts/ci/retry-reporter.mjs` adds a `Flaky test passed on retry` warning
-annotation for each such test, and a row to the step summary with the file, test,
-retry count and job. Fix a test that this reporter reports. Do not treat the
-retry as the fix. Playwright retries stay at zero.
-
-#### Embedded Postgres template cache
-
-To run the suite with one owned PostgreSQL server and a separate disposable
-database for each fixture, use:
+Run one story suite's browser checks against a running Storybook with:
 
 ```sh
-node cli/node_modules/tsx/dist/cli.mjs packages/db/src/test-postgres-command.ts
-node cli/node_modules/tsx/dist/cli.mjs packages/db/src/test-postgres-command.ts -- pnpm exec vitest run --project @paperclipai/db
+STORYBOOK_TEST_BASE_URL=http://localhost:6006 pnpm exec playwright test <name>.spec.ts --config=tests/storybook-visual/playwright.config.ts --project=stories
 ```
 
-The command starts an embedded server, prepares a migrated database template,
-passes it to the child command, and waits for server shutdown before returning.
-It preserves the child command's exit status. On cancellation it stops and waits
-for the test process group before shutting down PostgreSQL. Database, server,
-and CLI fixtures all use the common implementation. Tests of embedded startup itself continue to
-start dedicated clusters.
+To publish a branch's Storybook, see
+[Publish a branch Storybook](STORYBOOK-DEPLOYMENT.md#publish-a-branch-storybook).
 
-To reuse a disposable server that you already manage, set
-`PAPERCLIP_TEST_POSTGRES_ADMIN_URL` to its administrative PostgreSQL URL. The role
-must be able to create databases. Each fixture creates a random database and
-closes only its clients before dropping it. It never stops the external server.
-`DATABASE_URL` does not select this test path. The optional
-`PAPERCLIP_TEST_POSTGRES_TEMPLATE` can name an existing migrated database with
-the form `paperclip_test_template_<hex>`; `0` disables template reuse.
-
-On a supported platform, PostgreSQL startup failures fail test collection.
-Resource exhaustion, unavailable configured servers, and broken native binaries
-do not make integration tests skip. A genuinely unsupported platform or CPU can
-still skip embedded PostgreSQL coverage. Startup retries apply only to port
-collisions. Teardown waits for process exit, requests fast shutdown first, and
-uses immediate PostgreSQL shutdown if needed. A failed stop fails the hook and
-retains its data directory. Worker termination also requests owned server
-shutdown. A forced `SIGKILL` can bypass these handlers; the separate host cleanup
-job remains the backstop for stale macOS semaphore sets.
-Database and CLI hooks use the same 30-second deadline as server hooks. This
-allows the ten-second shutdown protocol and client/database cleanup to finish
-before the test runner ends a worker. A shutdown timeout still fails the hook.
-Template publication uses `pg_ctl` to request clean fast shutdown on every
-supported platform and allows thirty seconds for it. A template is never
-published after immediate shutdown or a crash. Cancelling the shared-server
-command also waits for its owned cluster-directory cleanup after the test
-processes and PostgreSQL exit. Direct worker termination stops PostgreSQL but
-retains its disposable files for inspection; the synchronous exit guard cannot
-await directory removal.
-Stopped cluster directories are removed asynchronously, and cleanup awaits their
-removal. Large suites can leave many relation files; deleting them must not block
-the worker's event loop. The idle-sleep suite uses the existing 90-second fixture
-budget for its final directory cleanup after hundreds of table truncations.
-
-Suites that call `startEmbeddedPostgresTestDatabase` (from `@paperclipai/db`)
-without an administrative URL get their own embedded Postgres cluster. The first such suite on a host builds
-one fully migrated cluster and publishes its data directory under
-`$TMPDIR/paperclip-embedded-postgres-templates-<uid>/<key>`. Every later suite
-copies that template and starts Postgres on the copy instead of running
-`initdb` and all migrations again, and the `getEmbeddedPostgresTestSupport`
-probe reuses it instead of starting a throwaway cluster. The key hashes the
-embedded-postgres version, the initdb flags, and every migration file, so a
-changed migration builds a new template. Each suite still runs
-`applyPendingMigrations` on its copy, which is a no-op when the template is
-current. Templates for other keys are removed after seven days without use.
-
-A template is a Postgres data directory, and starting it executes its
-configuration, so the cache is private to the current OS user: the root is
-created with mode `0700` and is only used when it is a real directory (not a
-symlink) owned by the current user with no group or world write bit, and each
-template is checked the same way before it is copied. A root that fails those
-checks (for example one pre-created by another user in a shared `/tmp`) is left
-alone and every suite in that process uses a fresh cluster.
-
-Set `PAPERCLIP_TEST_POSTGRES_TEMPLATE=0` to bypass the cache and give every
-suite a fresh `initdb`, for example when debugging cluster startup itself. A
-failure on the template path (root checks, build, copy, start, or publish)
-falls back to the fresh path automatically, so the cache can make a suite
-slower but never fail it or skip it: a migration that cannot apply still fails
-the suite on the fresh path.
-
-#### Typecheck memory
-
-TypeScript 7 is a native binary, so `NODE_OPTIONS=--max-old-space-size` does not
-limit `tsc`. Its peak memory depends on how much source one process checks and on
-the number of checkers, because each checker keeps its own copy of the types.
-
-`pnpm --filter @paperclipai/server typecheck` does not check one program.
-`server/scripts/typecheck-layers.mjs` reads the import graph and runs one `tsc`
-process per layer. Each layer reads the earlier layers as declarations:
-
-| Layer | Files |
-| --- | --- |
-| `below` | Files the largest import cycle depends on, and unrelated files |
-| `cycle` | The largest import cycle |
-| `above` | Files that depend on the cycle |
-| `tests` | Test files outside `src/__tests__` |
-| `test-tree-0` to `test-tree-2` | `src/__tests__`, in shards |
-
-The generated configs and declarations go in
-`server/node_modules/.cache/paperclip-typecheck`. You do not maintain a layer list.
-`server/tsconfig.json` remains the single program for editors and `pnpm build`.
-The server typecheck builds only the Runner's TypeScript output. Use
-`pnpm --filter @paperclipai/paperclip-runner build` when a local check needs the
-Runner binary.
-
-If a compiler child terminates on a signal, the wrapper reports the signal,
-layer, command, and working directory on stderr, then stops with a nonzero exit.
-Compiler stdout and stderr remain visible. A signal such as `SIGKILL` alone does
-not establish that the process ran out of memory.
-
-`src/__tests__/tsconfig.json` holds the options for the test-tree layers, so an
-editor and the typecheck report the same errors. Server tests reach Daytona plugin
-source, but the root install does not install that plugin's dependencies. So this
-config maps `@daytonaio/sdk` to `server/scripts/typecheck-stubs/daytona-sdk.d.ts`.
-The plugin's own project checks that source against the real package.
-
-If the memory available to the task is limited, use this command:
+The Storybook visual regression suite uses external PNG baselines instead of
+committed screenshots:
 
 ```sh
-node scripts/typecheck-low-memory.mjs
+pnpm test:storybook-visual
+pnpm test:storybook-visual:update
 ```
 
 It peaks at about 3.8 GiB, against about 5.5 GiB for `pnpm -r typecheck` on 16
@@ -4679,10 +3807,27 @@ Default behavior:
 
 - `local_trusted`: enabled
 - `authenticated`: disabled
+`pnpm test:storybook-visual` downloads and verifies the baseline archive from
+`tests/storybook-visual/baseline-manifest.json` before running Playwright.
+Accepted visual changes should update the manifest metadata and publish a new
+immutable archive with `pnpm storybook-visual:baseline pack` and
+`pnpm storybook-visual:baseline upload`; do not commit generated PNG snapshots.
+Known limitation: Storybook visual baselines are Linux/Ubuntu-only. The manifest
+pins the capture environment to `ubuntu-24.04` and the Playwright suite uses
+pixel-exact comparison, so local runs on macOS, Windows, or other non-matching
+platforms can report false-positive diffs from font rasterization and subpixel
+rendering. Use the `Storybook Visual` GitHub Actions workflow on `ubuntu-latest`
+as the source of truth, or run locally in a matching Linux environment before
+accepting or updating baselines.
+PR visual checks are opt-in while the suite stabilizes. Add the
+`storybook-visual` label to a PR, or run the `Storybook Visual` GitHub Actions
+workflow manually, to produce downloadable Playwright report/test-result
+artifacts. Normal PR visual runs use read-only repository permissions and do not
+upload or mutate baseline objects.
 
 ## CLI Client Operations
 
-Paperclip CLI now includes client-side control-plane commands in addition to setup commands.
+Paperclip CLI includes client-side control-plane commands in addition to setup commands.
 
 Quick examples:
 
@@ -4707,9 +3852,10 @@ pnpm paperclipai dashboard get
 
 See full command reference in `doc/CLI.md`.
 
-## Agent Invite Onboarding Endpoints
+## More documentation
 
-Agent-oriented invite onboarding now exposes machine-readable API docs:
+Background on how each area works. These can be out of date; the code and its
+tests are the source of truth.
 
 The board UI generates agent onboarding prompts from the add-agent modal (`+` in the agent sidebar), so agent onboarding sits with the rest of agent creation rather than company member invite settings.
 
@@ -5494,233 +4640,23 @@ An enabled subscription without new events or unfinished deliveries is quiet,
 including when delivery history remains in the database.
 
 | Obligation | Source and wake path |
+| Area | Doc |
 | --- | --- |
-| Task status, comments, documents, prototype work | Existing activity rows; issue activity writes in `persistActivity`, the activity service, and wake recovery notify before their transaction commits |
-| Dot task follow-up discovery | Existing comments and assignments; `insertIssueComment` centralizes committed comment notifications, and assignment acceptance wakes the scanner |
-| Dot mailbox delivery | Existing mailbox rows; native broker events, explicit challenges, fencing, follow-up publication/consumption, and subscription reconnection notify through their owning transactions |
-| Subscription creation, renewal, removal | The subscription transaction wakes its worker; renewal can recover unreceived Dot assignment references |
-| Feature disable/reenable | The experimental settings transaction wakes both workers; disabled workers remain quiet until another change |
-| Delivery retries and abandoned claims | Existing `mcp_event_deliveries.next_attempt_at` drives the next deadline, reconstructed on startup |
-| Admission and old subscription cleanup | Opportunistic on startup and subsequent enabled sweeps; expiry remains enforced on use |
-
-The scanner preserves durable delivery receipts instead of advancing a timestamp
-cursor that could skip a late commit. Subscription scans use pages of 20; full source/delivery batches schedule another
-sweep until caught up. Subscription creation, refresh, and removal target their
-subscription ID (or the shared Dot binding for reconnect mailbox entries). Issue
-activity targets its task; comment discovery targets its company; mailbox and
-assignment changes target their Dot binding. Delivery retries do not rescan
-unchanged subscriptions. Only startup and instance-wide settings changes request
-a full scan. Settings changes retain an explicit wildcard when a transaction also
-contains scoped hints. A fresh request or failed sweep survives warm standby and
-idle drain; skipped dispatch never marks it complete. Shutdown stops admission of
-new batches and waits for the current bounded webhook attempt to settle.
-
-Automatic Dot readiness challenges are issued once for a connected subscription.
-A pending or expired challenge does not imply periodic renewal; an explicit retest
-creates and signals another challenge. The worker keeps the existing challenge and
-authorization checks. No schema, OAuth, or webhook contract changes are required.
-
-Notifications require supported writers in the same live server/database scope.
-Independent SQL writers and separate live server replicas do not wake this process;
-startup reconstructs their durable records, but continuous multi-writer discovery
-would require an ingress or notification contract before removing its backstop.
-The host sleep-safety checks remain conservative for MCP/Dot state. These retry
-deadlines are not yet exported to Paperclip Cloud's scheduled-wake contract.
-
-`events-work.test.ts` exercises real PostgreSQL commits, rollback, startup/drain,
-retry restoration, producer reactivation, large batches, and SQL/network quiet.
-When embedded PostgreSQL is unavailable, use separate disposable databases ending
-in `_test` for `PAPERCLIP_MCP_SLEEP_TEST_DATABASE_URL`,
-`PAPERCLIP_PUBLIC_MCP_TEST_DATABASE_URL`, and
-`PAPERCLIP_DOT_RUNNER_TEST_DATABASE_URL`. The interaction-service regression suite
-also accepts `PAPERCLIP_INTERACTIONS_TEST_DATABASE_URL`. The suites migrate and write to those
-URLs; the sleep suite truncates company data between tests.
-
-## S3-backed run evidence
-
-New logs and opted-in provider traces automatically use the instance's existing
-S3 storage configuration, bucket, credentials and prefix, under `run-logs/` and
-`provider-traces/`. No extra storage switches are needed. Local-disk instances
-remain local. See [run evidence storage](run-evidence-storage.md) for required provider
-capabilities, stable keys, operating limits, automatic history migration and qualification.
-Do not remove a web volume until its complete retained evidence inventory and
-the independent disposable-server requirements are satisfied.
-
-## Volume-free execution admission
-
-With `PAPERCLIP_EPHEMERAL_SERVER=true`, workspace preparation requires Paperclip
-Runner and remote workspace storage. A fresh run still has its initial `legacy`
-label at this phase; that label is not the selected execution mode. The runtime
-selector checks the resolved native warm lifecycle before admission and rejects
-legacy or per-turn execution. External conversation providers keep their existing
-exemption because they own no task filesystem. Source resolution checks this
-contract again before a configured host folder can fall back to local storage.
-
-A replacement controller reconstructs an active remote agent-directory cache
-from the registered sandbox, including unsaved files. The remote directory,
-lease and save baseline remain unchanged; current canonical files are never
-uploaded over the retained execution. Remote collection and cleanup serialize
-through Postgres across controller homes. A missing remote collector retains a
-pending save instead of treating an empty local cache as the agent's files.
-A run whose instruction preparation finds another operation on the same
-agent's directory holding that lock does not fail. Before native admission it
-is cancelled as an expected wait and a `agent_directory_busy` retry is
-scheduled 5 to 15 seconds later; this lane spends no failure retries and stops
-after 30 attempts. A native run resuming on its own saved state instead stays
-on the same run and is rescheduled through the same-run retry schedule; its
-count is kept on the run's context so a resume claim does not reset it, and a
-Stop, a lost lease or a moved task leave it to normal settlement. A busy lock
-met while collecting files after a turn is not deferred this way.
-
-Agent configuration writes refuse external instructions on a volume-free
-server. An agent's managed instruction paths are saved as absolute paths under
-the home of the server that wrote them, and each replacement server can have a
-new home. When a configuration change keeps the saved `instructionsFilePath`
-of a managed bundle, the bundle stays managed and its paths are rewritten under
-the current server's managed root. A change that sets a different
-`instructionsFilePath` is classified from that path and is still refused when
-it points outside the managed root.
-
-### Runner controller state on a restarted volume-free server
-
-A volume-free server keeps Runner controller files under
-`runtime/paperclip-runner/durable-sessions/` while it runs. Its durable record is
-the Postgres checkpoint, so those files are disposable. Early in startup, before
-any controller can write, a volume-free server claims an empty (or absent) state
-directory by writing `.volume-free-owner.json` there. A later start that finds
-this marker treats every file in the directory as its own, and the data
-eligibility gate does not count it as legacy volume data; normal restart
-recovery reconciles it as it would after a crash of a volume-backed server. A
-server started without `PAPERCLIP_EPHEMERAL_SERVER` removes the marker, because
-from then on it may write files that exist only on that disk.
-
-A volume-free server that finds files it did not claim (a mounted legacy volume,
-or a directory written before this marker existed) logs a warning and keeps the
-existing protection: if the native controller check finds state the database does
-not prove, startup refuses and the error names the run, the task and the file,
-because that file may be the only copy of the run's progress. Adopt it with the
-native controller migration first.
-
-## Cloud startup configuration
-
-Cloud stores nonsecret startup choices in a private PostgreSQL singleton.
-Bootstrap connection credentials stay in the supplied environment. A bounded
-one-time config-file seed preserves existing choices, then later starts use the
-database without loading home `.env` files or repairing worktree config. See
-[Cloud runtime configuration](cloud-runtime-configuration.md) for field ownership,
-secret handling, initialization order and migration interfaces.
-
-
-### Dedicated native recovery test database
-
-The native idle continuation fixture reads `PAPERCLIP_RECOVERY_TEST_DATABASE_URL`
-and passes it through `nativeRestartFixture({ dedicatedDatabaseUrl })`. The URL
-must name a dedicated PostgreSQL database ending in `_test`, without database-name
-or connection-option overrides. This explicit option applies pending migrations
-and closes registered clients at cleanup; it does not create or drop that
-database. Its provisioning owner remains responsible for disposal. The environment
-variable alone does not opt other `startRecoveryPostgres()` callers into shared
-storage: they retain their existing fresh-database allocation and cleanup.
-
-The native idle-sleep continuation integration uses a controlled local provider
-with the real heartbeat queue, authorized comment wake, native session
-checkpoint, files, retained secret encryption and fresh resolution, and owned
-idle preflight. Credential resolution through the secret owner does not prove
-production backend credential injection. It uses an explicit two-connection
-main pool, alongside the production auxiliary pools, and verifies the driver's
-actual setting. It does not
-exercise the remote Runner harness backup transport or a live provider.
-
-The workspace runtime lifecycle test uses the actual local runtime owner and an
-ephemeral HTTP child. Normal run release must remove the original PID, listener,
-and service registry entry before the same owner starts another useful service
-from the retained workspace files. This is physical local resource retirement
-and next-use coverage; it does not establish global tenant quiet.
-
-The plugin idle manager lifecycle test uses a real SDK worker process and a
-controlled host state handler that persists worker requests to a temporary file.
-It checks the actual manifest generation, refusal of work under the owned hold,
-and a second useful write after release. This boundary does not exercise the
-production plugin database loader or plugin jobs. Unsupported manifests, active
-manual resources, and missing completion receipts remain sleep blockers.
-
-### Read resilience during deploys
-
-Read surfaces use `useQueryView` and `QueryErrorState`. Transient refetch failures keep loaded data visible. An initial outage keeps a quiet placeholder until recovery. Authorization, missing resources and validation failures still show readable errors. Exhausted first reads on a reachable server offer Retry, including task filters and hierarchy reads. Health probes and the socket own app-wide recovery; a successful component load may be an older in-flight response or a local no-op. Sensitive manual reads use `useResilientFetch`; browser viewer URLs and pairing previews remain in component memory and never enter a shared cache.
-
-Run `node scripts/check-query-error-rendering.mjs`. The guard now enforces across `ui/src`, including multiline expressions, and CI runs it as a policy check. Its small allowlist covers standalone preview/performance fixtures, transcript protocol result flags, and the existing account-resolution and Copilot discovery retry owners. These are not ordinary read-error renders. Additions require a specific reason; do not allowlist a page to hide an outage regression.
-
-The browser saves a small read cache in `paperclip:query-cache:v1:*` local storage records. It contains session display identity, health and shell preferences, company and sidebar data, agent/project lists, plugin UI contribution metadata, the first inbox page (including up to 100 rows per legacy Inbox query), and up to 20 recently opened tasks. Records belong to one user and company, expire 24 hours after each read, and are discarded when the build changes. Normal in-memory query garbage collection does not erase saved recent tasks or extend their expiry. Builds without a source commit stamp skip read-cache hydration and persistence, but still revoke and clear saved reads on sign-out. Plugin contributions use the existing instance-wide query inside the user's root record. Session tokens, bootstrap payloads, documents, comments, browser viewer capabilities, pairing data, other queries and mutations are excluded. Task content in this allowlist remains on the browser until expiry or sign-out; use the normal sign-out action to clear it across tabs. Account changes also detach pending shared GETs so a new user cannot join the previous user’s private reads. Editors that need fields excluded from the display cache, including bulk agent settings, fetch complete current data before opening.
-
-Restored identity permits cached display only. Restored inline task drafts compare their saved base with a fresh field read before each replay; conflicting edits stay in the editor for review. Account-bound writes wait for a fresh server session and are cancelled if its user changes. A definitive session denial removes saved account reads. Service-worker updates reload hidden tabs only after connectivity is online and mutations, durable sends and autosaves have settled. Durable queues synchronously report each unresolved operation, including the intervals between online rate-limit retries. Sign-out revocation also works on plain-HTTP installs without `crypto.randomUUID`.
-
-The read cache also retains up to 100 learned link previews for the current user
-and accessible companies, including unavailable results. Reloading restores the
-last known PR status without a provider request. Preview timestamps keep their
-original age: hover or keyboard focus reuses a fresh result and refreshes a stale
-one. Stale status stays visible until then. Preview retention uses the same
-24-hour expiry, build boundary, membership checks, and sign-out cleanup as other
-saved reads. It does not add polling or fetch every PR on page load.
-
-Embedded plan documents and preview work products are stripped from saved payloads. A denied task clears its UUID and identifier projections. Sign-out revocation markers contain no task content and remain after sign-out to reject stale records and delayed writes from older tabs. Session responses started before revocation cannot restore those reads, even before the storage event reaches the other tab.
-
-Cached agents retain only safe adapter display fields and an empty runtime configuration. Their configuration objects remain present for existing display consumers; provider credentials and environment values are excluded.
-
-A restored task shows its header and properties while uncached history is still loading. History is not persisted, and its normal placeholder remains until reads recover. The header stays visible across recovery.
-
-Query-cache cleanup snapshots storage keys before deletion because native storage can reorder them as records are removed. Flush cleanup affects only its owning account and yields if another account becomes active.
-
-Run `pnpm exec playwright test -c tests/e2e/playwright.config.ts tests/e2e/disconnect-resilience.spec.ts` for the built-UI outage regressions. The suite uses fresh isolated local data, 20-second API interceptions, and a controlled sign-out session response. It covers retained tasks, comment and document recovery, queued-comment reloads, cached settings/sidebar/task reads, legacy Inbox reloads, real error status handling and sign-out clearing across several company records. The existing CI e2e shards discover it automatically. A real hosted restart or deploy remains a separate acceptance check.
-
-### Chat and task navigation caching
-
-Task-link intent warms the compact core and recent-comments queries used by the
-thread, rather than fetching full enrichment and an unused older-history page.
-Classic and already-expanded tasks keep their full-history prefetch.
-The mounted reads reuse the normal 30-second freshness window; live invalidation
-and background revalidation still apply. Recent-window catch-up retains messages
-observed before navigation. Agent Chat can render from the current person's
-company-scoped navigation list, carrying its original fetch timestamp so stale
-conversations refresh in the background. No conversation is created by a read.
-
-### Remote repository admission saves
-
-Remote admission validates each registered repository against its current sandbox,
-origin, and pinned commit. A matching descriptor in the committed snapshot receipt
-allows admission without another archive upload. New repositories and legacy
-repositories without that receipt require one workspace snapshot for the admission
-batch. Repository ready receipts publish after the snapshot commits. An upload
-failure remains retryable even when the clone directory already exists. Later
-workspace saves retain repository coverage only for directories present in the
-captured archive. Deleted checkouts lose coverage and can be acquired again.
-A failed batch upload marks the affected repository rows as needing repair.
-
-### Native Runner credential refreshes
-
-Core handles PRP `auth.credentials.updated` notifications for managed Codex and
-Grok subscriptions across local, SSH, sandbox, and supported plugin Runner tasks.
-After validating the company, agent, run, session, and Runner binding, it exports
-the selected account and writes newer credentials directly to the tenant secret.
-Grant, secret, version-selector, session-epoch, and provider freshness checks are
-shared across execution targets. Explicit reconnects and revoked grants win over
-old refreshes. Providers that do not emit this event keep their existing flow;
-operator-owned homes do not acquire tenant writeback authority.
-
-The transport's credential handler rebinds with each warm invocation, including
-its current target exporter. Idle refreshes and recovered controller handles do
-not depend on a completed invocation's temporary home. Detached handles cannot
-process new updates. Native/ACPX Codex and Grok use bounded, descriptor-based file
-reads; SSH and sandbox readers use the Node runtime already required by remote
-isolated-home preparation. Plugin tasks use their account-bound export operation.
-
-A notification is acknowledged only after writeback succeeds or its authority is
-intentionally discarded. Export and database failures replay through PRP. An
-unchanged managed-subscription turn does no credential export or database write.
-Retirement keeps a final export for legacy and recovery paths; a failed final
-export retains the provider's credential files for retry. After verified provider
-exit, ACPX Codex and Grok preserve a private `auth-refresh.json` handoff before
-scrubbing `auth.json`; Core removes it after retirement writeback. Plugin retirement also
-records rotation, unchanged credential, changed binding, undispatched task, or a
-null export. No secret bytes appear in PRP events or lease metadata. The plugin
-provider must support live account-bound exports before enabling the paired Core
-handler.
+| Schema, migrations, DB clients | [DATABASE.md](DATABASE.md), [database-backups.md](database-backups.md) |
+| CI routing, trusted PR workflow, lockfiles, typecheck lane | [ci-workflows.md](ci-workflows.md) |
+| Test tooling internals, typecheck memory, benchmarks, smoke tests | [test-infrastructure.md](test-infrastructure.md) |
+| Worktree commands and seeding | [worktrees.md](worktrees.md) |
+| Restarts and deploys | [hot-restart-deploys.md](hot-restart-deploys.md) |
+| Heartbeat service and background workers | [heartbeat-internals.md](heartbeat-internals.md) |
+| Paperclip Runner | [RUNNER-INTEGRATION-PLAYBOOK.md](RUNNER-INTEGRATION-PLAYBOOK.md), [runner-internals.md](runner-internals.md) |
+| Workspace directories, repositories, caches | [workspace-repositories.md](workspace-repositories.md) |
+| Managed-cloud and remote workspace storage | [workspace-storage.md](workspace-storage.md) |
+| Skills and teams catalogs | [skills-and-teams-catalog.md](skills-and-teams-catalog.md) |
+| Board UI internals, saved read cache | [ui-internals.md](ui-internals.md) |
+| Storybook publishing | [STORYBOOK-DEPLOYMENT.md](STORYBOOK-DEPLOYMENT.md) |
+| Cases experiment | [case-handoffs.md](case-handoffs.md) |
+| Slack chat in local dev, connector diagnostics | [chat-connector-development.md](chat-connector-development.md) |
+| Environment switches and Cloud startup configuration | [instance-configuration.md](instance-configuration.md) |
+| Small integration API contracts | [integration-api-notes.md](integration-api-notes.md) |
+| Private tasks and projects | [ISSUE-PRIVACY.md](ISSUE-PRIVACY.md) |
+| Agent deliverables | [AGENT-ARTIFACTS.md](AGENT-ARTIFACTS.md) |

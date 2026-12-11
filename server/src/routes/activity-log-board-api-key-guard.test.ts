@@ -129,6 +129,13 @@ const ALLOWLIST: AllowlistEntry[] = [
   // MCP connection management admits only session / cloud-tenant board users
   // (routes/public-mcp.ts `realUser`), so a board API key cannot reach it.
   { file: "oauth.ts", action: "mcp.connection_revoked", actorType: '"user"', reason: "session-only management route" },
+  // MCP App view interactions require a signed-in person; the route rejects
+  // board API keys before the audit call.
+  { file: "mcp-apps.ts", action: "issue.mcp_app_context_updated", actorType: '"user"', reason: "session-only view interaction" },
+  { file: "mcp-apps.ts", action: "issue.mcp_app_message_sent", actorType: '"user"', reason: "session-only view interaction" },
+  // Device authorization finishes on a later callback with the user id from
+  // the earlier request, so it has no live request key to attribute.
+  { file: "device-login.ts", action: "tailscale.connected", actorType: '"user"', reason: "request-less device authorization callback" },
   // KNOWN LIMIT (SUP-23998): these two user-capable secret-proposal resolution
   // writes were hidden from the guard by the old scanner (blind past a regex
   // literal) and surfaced when it was fixed. `InteractionActor` carries no board

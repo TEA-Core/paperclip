@@ -24,6 +24,7 @@ const staleDispatchReconciliationExemptions = {
   // Fork queued-run gate codes: both cancel a queued run before it is dispatched.
   queued_run_expired: true,
   retry_lineage_invalid: true,
+  issue_in_backlog: true,
   // This code requires its own executionWait receipt in pre-dispatch-execution-wait.ts.
   execution_reconciliation_required: false,
 } satisfies Record<QueuedRunStalenessErrorCode, boolean>;

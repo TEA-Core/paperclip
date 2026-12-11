@@ -12,8 +12,8 @@ const execFileAsync = promisify(execFile);
 // must equal.
 export const TIER2_RECORDED_MERGE_COMMIT = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
 const TIER2_GITHUB_TOKEN_VALUE = "paperclip-e2e-signoff-fixture";
-const TIER2_REPO_URL = "https://github.com/TEA-Core/paperclip";
-const TIER2_DEFAULT_REF = "fold/tea-patches-v2026.722.0";
+export const TIER2_REPO_URL = "https://github.com/TEA-Core/paperclip";
+export const TIER2_DEFAULT_REF = "fold/tea-patches-v2026.722.0";
 
 async function json(response: APIResponse) {
   expect(response.ok(), `${response.url()}: ${response.status()} ${await response.text()}`).toBe(true);
@@ -38,6 +38,29 @@ export async function seedTier2Credential(request: APIRequestContext, companyId:
       data: { name: "GITHUB_TOKEN", value: TIER2_GITHUB_TOKEN_VALUE },
     }),
   );
+}
+
+export async function registerTier2HandoffWorkspace(request: APIRequestContext, chatPath: string) {
+  const prefix = "fixture-delivery-workspace:";
+  let chat: { id: string; companyId: string; conversationAgentId: string } | null = null;
+  let marker: string | undefined;
+  await expect.poll(async () => {
+    const currentChat = await json(await request.get(chatPath)) as typeof chat;
+    if (!currentChat?.id) return false;
+    chat = currentChat;
+    const comments = await json(await request.get(`/api/issues/${currentChat.id}/comments`));
+    marker = comments.find((comment: { authorAgentId?: string; body?: string }) =>
+      comment.authorAgentId === currentChat.conversationAgentId && comment.body?.startsWith(prefix))?.body;
+    return Boolean(marker);
+  }, { timeout: 30_000 }).toBe(true);
+  const [projectId, workspaceId] = marker!.slice(prefix.length).split(":");
+  expect(projectId).toMatch(/^[0-9a-f-]{36}$/);
+  expect(workspaceId).toMatch(/^[0-9a-f-]{36}$/);
+  const project = await json(await request.get(`/api/projects/${projectId}`));
+  expect(project.companyId).toBe(chat!.companyId);
+  await json(await request.patch(`/api/projects/${projectId}/workspaces/${workspaceId}`, {
+    data: { repoUrl: TIER2_REPO_URL, repoRef: TIER2_DEFAULT_REF, defaultRef: TIER2_DEFAULT_REF },
+  }));
 }
 
 export async function seedTier2Project(request: APIRequestContext, companyId: string, name: string, cwd: string) {

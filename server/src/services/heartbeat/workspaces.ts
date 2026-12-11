@@ -1,4 +1,5 @@
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
+import { isGitMountBoundaryMessage } from "../git-mount-boundary-message.js";
 import { localWorkspaceSourcePaths } from "../execution-workspace-source-roots.js";
 import { effectiveProjectWorkspacePolicy } from "../project-workspace-provider.js";
 import { canonicalRepositoryRoot } from "../execution-workspace-source-roots.js";
@@ -1022,7 +1023,8 @@ async function probeGitWorktreeBase(cwd: string) {
     // corruption and I/O failures must remain reportable in Sentry.
     const notRepository = failure.code === 128 && failure.signal == null &&
       typeof failure.stderr === "string" &&
-      /^fatal: not a git repository \(or any of the parent directories\): \.git\r?\n?$/.test(failure.stderr) &&
+      (/^fatal: not a git repository \(or any of the parent directories\): \.git\r?\n?$/.test(failure.stderr) ||
+        isGitMountBoundaryMessage(failure.stderr)) &&
       !process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_COMMON_DIR &&
       await hasNoGitMetadataInWorkspaceAncestors(cwd);
     return { isCheckout: false, notRepository };
@@ -3711,8 +3713,26 @@ export function stripPaperclipSessionMetadataFromSessionParams(
 // pass the model as an independent per-run flag), so routine model swaps must
 // preserve it. Genuine config drift (adapter, instructions, secrets,
 // envBindings, runtimeSkills, workspace) still resets via the category diff.
+function readConfiguredModelFromSessionParams(
+  sessionParams: Record<string, unknown> | null | undefined,
+) {
+  return readNonEmptyString(sessionParams?.[SESSION_CONFIGURED_MODEL_KEY]);
+}
+
+export function shouldResetTaskSessionForModelChange(input: {
+  configuredModel?: string | null;
+  taskSessionParams: Record<string, unknown> | null | undefined;
+}) {
+  const { configuredModel, taskSessionParams } = input;
+  if (!configuredModel || !taskSessionParams) return false;
+  const sessionModel = readConfiguredModelFromSessionParams(taskSessionParams);
+  return !!sessionModel && sessionModel !== configuredModel;
+}
+
+
 export function resolveTaskSessionConfigFreshness(input: {
   hasTaskSession: boolean;
+  configuredModel?: string | null;
   taskSessionParams: Record<string, unknown> | null | undefined;
   configMetadata: EffectiveRunSessionConfigMetadata | null;
   compatibleConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
@@ -3730,7 +3750,11 @@ export function resolveTaskSessionConfigFreshness(input: {
   }
 
   const reasons: string[] = [];
-  const storedConfig = readConfigFingerprintFromSessionParams(input.taskSessionParams);
+  const storedConfig = readConfigFingerprintFromSessionParams(
+    input.taskSessionParams,
+  );
+  // SUP-13734: a configured-model change alone never resets (see above); the
+  // category diff below is the only config-drift reset path.
 
   let changedCategories: EffectiveRunSessionConfigCategory[] = [];
   if (input.configMetadata) {

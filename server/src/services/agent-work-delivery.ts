@@ -48,6 +48,12 @@ export function isExternalPullAgent(agent: AgentWorkDeliveryInput) {
   return parseAgentWorkDelivery(agent) === "external_pull";
 }
 
+export function isExternalPullAgentSql(): SQL<boolean> {
+  const declared = sql`lower(btrim(coalesce(${agents.runtimeConfig} ->> ${AGENT_WORK_DELIVERY_RUNTIME_CONFIG_KEY}, '')))`;
+  const spellings = sql.join([...EXTERNAL_PULL_SPELLINGS].map((spelling) => sql`${spelling}`), sql`, `);
+  return sql<boolean>`${declared} in (${spellings})`;
+}
+
 /**
  * The `lastHeartbeatAt` value for a run-side stamp (run finalization, timer
  * skips) in an `UPDATE agents` statement. An `external_pull` agent keeps its
@@ -56,9 +62,7 @@ export function isExternalPullAgent(agent: AgentWorkDeliveryInput) {
  * pull agent look live. Mirrors `parseAgentWorkDelivery`.
  */
 export function runStampedLastHeartbeatAt(at: Date): SQL<Date | null> {
-  const declared = sql`lower(btrim(coalesce(${agents.runtimeConfig} ->> ${sql.raw(`'${AGENT_WORK_DELIVERY_RUNTIME_CONFIG_KEY}'`)}, '')))`;
-  const spellings = sql.join([...EXTERNAL_PULL_SPELLINGS].map((spelling) => sql`${spelling}`), sql`, `);
-  return sql<Date | null>`case when ${declared} in (${spellings}) then ${agents.lastHeartbeatAt} else ${at.toISOString()}::timestamptz end`;
+  return sql<Date | null>`case when ${isExternalPullAgentSql()} then ${agents.lastHeartbeatAt} else ${at.toISOString()}::timestamptz end`;
 }
 
 /**

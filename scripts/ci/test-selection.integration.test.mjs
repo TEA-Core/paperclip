@@ -88,9 +88,12 @@ test("real graph retains direct and indirect filesystem, process and opaque depe
   write("ui/src/environment.ts", 'import {readFileSync} from "node:fs"; readFileSync(process.env.INPUT);');
   await assert.rejects(select(["ui/src/leaf.ts"]), /Opaque setup builtin/, "setup filesystem reads can affect every test outside the import graph");
   mkdirSync(path.join(directory, "server/src/__tests__/helpers"), { recursive: true });
+  mkdirSync(path.join(directory, "server/src/services"), { recursive: true });
   for (const file of ["server/src/__tests__/setup-supertest.ts", "server/src/__tests__/helpers/isolated-test-home.ts"]) {
     write(file, readFileSync(path.join(root, file), "utf8"));
   }
+  // The reviewed setup lazily imports the instance-settings cache; a pure stand-in keeps the fixture closure resolvable.
+  write("server/src/services/instance-settings-cache.ts", "export function invalidateInstanceSettingsCache() {}");
   write("ui/setup.ts", 'import "../server/src/__tests__/setup-supertest.ts";');
   const reviewed = await select(["ui/src/leaf.ts"]);
   assert.ok(!reviewed.selected.includes("ui/src/independent.test.ts"), "reviewed isolated setup permits file selection");
