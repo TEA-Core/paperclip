@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueThreadInteractions, issues } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueThreadInteractions, issues } from "@paperclipai/db";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
@@ -26,13 +26,15 @@ describe("native accepted confirmation replay", () => {
 
   async function fixture(withPlan = false, interactionKind: "confirmation" | "checkbox" = "confirmation") {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
-    const sourceRunId = randomUUID(), runId = randomUUID();
+    const sourceRunId = randomUUID(), runId = randomUUID(), responsibleUserId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Confirmation replay", issuePrefix: `R${companyId.slice(0, 6).toUpperCase()}` });
+    await db.insert(authUsers).values({ id: responsibleUserId, name: "Artifact reviewer", email: `${responsibleUserId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: responsibleUserId, status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Operator", adapterType: "paperclip_runner", status: "active" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Create the approved artifact", status: "in_progress",
-      workMode: "standard", originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, assigneeAgentId: agentId });
+      workMode: "standard", originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, assigneeAgentId: agentId, responsibleUserId });
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, runtimeMode: "native", nativeIssueId: issueId,
-      status: "running", invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId } });
+      responsibleUserId, status: "running", invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId } });
     await db.update(issues).set({ executionRunId: sourceRunId }).where(eq(issues.id, issueId));
     const payload: Record<string, unknown> = { acceptLabel: "Approve", rejectLabel: "Request changes", rejectRequiresReason: false, supersedeOnUserComment: false };
     if (interactionKind === "checkbox") Object.assign(payload, {
@@ -54,9 +56,9 @@ describe("native accepted confirmation replay", () => {
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const accepted = await issueThreadInteractionService(db).acceptInteraction(issue, created.interaction.id,
-      interactionKind === "checkbox" ? { selectedOptionIds: ["artifact"] } : {}, { userId: "local-board" });
+      interactionKind === "checkbox" ? { selectedOptionIds: ["artifact"] } : {}, { userId: responsibleUserId });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, runtimeMode: "native", nativeIssueId: issueId,
-      status: "running", invocationSource: "automation", triggerDetail: "system",
+      responsibleUserId, status: "running", invocationSource: "automation", triggerDetail: "system",
       contextSnapshot: { issueId, interactionId: created.interaction.id, source: "issue.interaction.accept" } });
     const responses = await materializeNativeInteractionResponses({ db, companyId, agentId, issueId, runId,
       interactionIds: [created.interaction.id] });
@@ -69,7 +71,7 @@ describe("native accepted confirmation replay", () => {
         contract: { revision: "1", objective: "Deliver the requested artifact", criteria: [{ id: "artifact", requirement: "Publish the requested artifact." }] } } });
     await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
-    return { companyId, agentId, issueId, sourceRunId, runId, input, execution, accepted: accepted.interaction, plan,
+    return { companyId, agentId, issueId, sourceRunId, runId, responsibleUserId, input, execution, accepted: accepted.interaction, plan,
       authority: new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }) };
   }
 
@@ -81,7 +83,7 @@ describe("native accepted confirmation replay", () => {
     const call = { tool: "request_human_input", callId: randomUUID(), arguments: f.input };
     const result = await f.authority.execute(call);
     expect(result).toMatchObject({ disposition: "duplicate", interaction: { id: f.accepted.id, status: "accepted", sourceRunId: f.sourceRunId,
-      resolvedByUserId: "local-board", result: { outcome: "accepted" } } });
+      resolvedByUserId: f.responsibleUserId, result: { outcome: "accepted" } } });
     if (interactionKind === "checkbox") expect(result).toMatchObject({ interaction: { result: { selectedOptionIds: ["artifact"] } } });
     const rows = await db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, f.companyId), eq(issueThreadInteractions.issueId, f.issueId)));
     expect(rows).toHaveLength(1);
