@@ -103,11 +103,25 @@ describeDatabase("confirmation addressability", () => {
   });
 
   it.each(["local_trusted", "authenticated"])("uses implicit local-board authority only in local_trusted: %s", async mode => {
-    vi.stubEnv("PAPERCLIP_DEPLOYMENT_MODE", mode);
-    const f = await fixture();
-    const result = issueThreadInteractionService(db).create(scope(f), confirmation({ resolverPolicy: "human_only", addresseeUserId: "local-board" }), { systemId: "addressability-test" });
-    if (mode === "local_trusted") expect(await result).toMatchObject({ addresseeUserId: "local-board", status: "pending" });
-    else await expect(result).rejects.toMatchObject({ status: 422, details: { code: "interaction_unaddressable" } });
+    const cloudEnvKeys = ["PAPERCLIP_MANAGED_CONFIG", "PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN"] as const;
+    const previousCloudEnv = mode === "local_trusted" ? cloudEnvKeys.map(key => ({
+      key,
+      defined: Object.prototype.hasOwnProperty.call(process.env, key),
+      value: process.env[key],
+    })) : [];
+    if (mode === "local_trusted") for (const key of cloudEnvKeys) delete process.env[key];
+    try {
+      vi.stubEnv("PAPERCLIP_DEPLOYMENT_MODE", mode);
+      const f = await fixture();
+      const result = issueThreadInteractionService(db).create(scope(f), confirmation({ resolverPolicy: "human_only", addresseeUserId: "local-board" }), { systemId: "addressability-test" });
+      if (mode === "local_trusted") expect(await result).toMatchObject({ addresseeUserId: "local-board", status: "pending" });
+      else await expect(result).rejects.toMatchObject({ status: 422, details: { code: "interaction_unaddressable" } });
+    } finally {
+      for (const { key, defined, value } of previousCloudEnv) {
+        if (defined) process.env[key] = value!;
+        else delete process.env[key];
+      }
+    }
   });
 
   it("requires a human for human_only, but keeps an addressed anyone agent reviewer working", async () => {
