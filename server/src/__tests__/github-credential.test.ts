@@ -868,6 +868,58 @@ describe("resolveAppInstallationToken — App identity selection", () => {
     }
   });
 
+  it.each([
+    ["legacy", { contents: "read", metadata: "read" }],
+    ["assurance", { contents: "read", metadata: "read", pull_requests: "read" }],
+  ])("refuses every response permission mismatch for the %s read-only shape", async (_name, requested) => {
+    useAppKey();
+    const mismatches = [
+      { ...requested, issues: "read" },
+      Object.fromEntries(Object.entries(requested).slice(0, -1)),
+      { ...requested, contents: "write" },
+    ];
+
+    for (const permissions of mismatches) {
+      appTokenCache.clear();
+      const originalFetch = global.fetch;
+      global.fetch = vi.fn((input: string | URL) => {
+        const target = typeof input === "string" ? input : input.toString();
+        if (target.endsWith("/installation")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ id: Number(FIXTURE_INSTALLATION_ID) }), { status: 200 }),
+          );
+        }
+        if (target.includes("/access_tokens")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({
+              token: FIXTURE_APP_TOKEN,
+              expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+              permissions,
+              repositories: [{ name: repo, full_name: `${owner}/${repo}` }],
+            }), { status: 200 }),
+          );
+        }
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }) as any;
+
+      try {
+        await expect(
+          resolveAppInstallationToken(
+            company,
+            mockSecretService,
+            owner,
+            repo,
+            undefined,
+            DEFAULT_GITHUB_APP,
+            requested,
+          ),
+        ).resolves.toBeNull();
+      } finally {
+        global.fetch = originalFetch;
+      }
+    }
+  });
+
   it("never shares a token between owner/repo pairs whose joined text is identical", async () => {
     useAppKey();
     const fetchStub = installMintingFetch("ghs_split");
