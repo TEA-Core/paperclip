@@ -1007,6 +1007,10 @@ describe("resolveAppInstallationToken — wire encoding, name limits, response s
       mint: { ...exactMint("TEA-Core", "paperclip"), repositories: [{ id: 2, name: "other", full_name: "TEA-Core/other" }] },
     },
     {
+      name: "names a different repository while full_name matches",
+      mint: { ...exactMint("TEA-Core", "paperclip"), repositories: [{ id: 2, name: "other", full_name: "TEA-Core/paperclip" }] },
+    },
+    {
       name: "names the same repo name under a different owner",
       mint: { ...exactMint("TEA-Core", "paperclip"), repositories: [{ id: 3, name: "paperclip", full_name: "evil/paperclip" }] },
     },
