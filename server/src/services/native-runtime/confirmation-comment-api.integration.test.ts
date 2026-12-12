@@ -17,11 +17,11 @@ describe("confirmation reply through the native API tool", () => {
     f: Awaited<ReturnType<typeof server.fixture>>,
     idempotencyKey: string,
     prompt: string,
-    resolverPolicy?: "human_only",
+    resolverPolicy: "human_only" = "human_only",
   ) {
     const result = await f.authority.execute({ tool: "request_human_input", callId: randomUUID(), arguments: {
       idempotencyKey, interactionKind: "confirmation", title: "Approve child task", prompt,
-      continuationPolicy: "wake_assignee", ...(resolverPolicy === undefined ? {} : { resolverPolicy }),
+      continuationPolicy: "wake_assignee", resolverPolicy,
       payload: { version: 1, supersedeOnUserComment: false, acceptLabel: "Approve", rejectLabel: "Revise", rejectRequiresReason: true },
     } });
     const [card] = await server.db.select().from(issueThreadInteractions).where(and(
@@ -40,7 +40,7 @@ describe("confirmation reply through the native API tool", () => {
   }
   it("advertises and executes the real authenticated route, including retry", async () => {
     const { f, card, comment, call } = await seed();
-    expect(card).toMatchObject({ requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone", resolverPolicyProvenance: "inherited" });
+    expect(card).toMatchObject({ requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "explicit" });
     const first = await f.authority.execute(call);
     expect(first).toMatchObject({ status: 200, data: { deduplicated: false, interaction: {
       id: card.id, status: "accepted", result: { outcome: "accepted", commentId: comment.id },
@@ -68,7 +68,7 @@ describe("confirmation reply through the native API tool", () => {
       .toMatchObject({ status: "pending", result: null });
     const other = await seed();
     const foreignAnswer = { ...other.call, arguments: { ...other.call.arguments, body: { ...other.call.arguments.body, commentId: comment.id } } };
-    expect(await other.f.authority.execute(foreignAnswer)).toMatchObject({ status: 422 });
+    expect(await other.f.authority.execute(foreignAnswer)).toMatchObject({ status: 403 });
   });
   it("records acceptance on the revised native proposal without accepting its superseded predecessor", async () => {
     const { f, card: original } = await seed();
@@ -158,7 +158,7 @@ describe("confirmation reply through the native API tool", () => {
     const f = await server.fixture({ conversation: true, disableWakeOnDemand: true });
     const service = issueThreadInteractionService(server.db);
     const card = await service.create({ id: f.issueId, companyId: f.companyId }, {
-      kind: "request_confirmation", sourceRunId: f.runId, resolverPolicy: "human_only", continuationPolicy: "none",
+      kind: "request_confirmation", sourceRunId: f.runId, resolverPolicy: "human_only", addresseeUserId: f.userId, continuationPolicy: "none",
       payload: { version: 1, prompt: "Review the completed work.",
         target: { type: "custom", key: "native_completion_review", revisionId: randomUUID() } },
     }, { agentId: f.agentId, runId: f.runId });
