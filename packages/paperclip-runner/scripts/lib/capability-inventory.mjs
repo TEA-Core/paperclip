@@ -265,13 +265,14 @@ export function validateInventories(inventories) {
   // legacyMcpAliases was a literal 42 upstream. This fork ships its own MCP tools, so the
   // count is derived from the fold-target table above — the one place a new tool must be
   // registered — instead of being a second number to edit and to re-resolve on every fold.
-  // capabilities stays upstream's literal and moves with upstream: 153 came from #13038
+  // capabilities stays a literal and moves with the merged skill references: 153 came from #13038
   // ("server-verified external chat turns"), then slice 2d took it to 155 — #13284
   // (experimental persistent agent chat) and #13317 (chief-of-staff hiring) each added one
   // skill/reference heading — #14613 (conversational confirmation answers) took it to 157,
   // fold-s3b took it to upstream's 161, fold-s3c took it to upstream's 162, and fold-s3e
-  // takes it to upstream's 166.
-  const expectedCounts = { capabilities: 166, evaluations: 106, legacyMcpAliases: LEGACY_MCP_ALIAS_COUNT };
+  // took it to upstream's 166. The fork's additional headings and this fold's
+  // expanded responsibility and routine references bring the merged source to 176.
+  const expectedCounts = { capabilities: 176, evaluations: 106, legacyMcpAliases: LEGACY_MCP_ALIAS_COUNT };
   const normativeNames = ["capabilities", "evaluations"];
   const normativeRows = new Map();
   const globalNormativeIds = new Set();

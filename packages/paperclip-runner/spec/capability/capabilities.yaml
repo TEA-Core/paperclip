@@ -1575,9 +1575,84 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:approvals-costs-activity-dashboard:1509",
+      "id": "skill:skills/paperclip/references/api-reference.md:areas-and-responsibilities:1517",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1509",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1517",
+      "title": "Areas and responsibilities",
+      "expectedSemantics": "Skill guidance headed “Areas and responsibilities”.",
+      "primaryDisposition": "optional_agent_tool",
+      "requiredGrants": [],
+      "assertionClasses": [
+        "control_plane_invariant"
+      ],
+      "evidenceIds": [
+        "skill:skills/paperclip/references/api-reference.md:1517"
+      ]
+    },
+    {
+      "id": "skill:skills/paperclip/references/api-reference.md:responsibility-bars:1538",
+      "sourceKind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1538",
+      "title": "Responsibility bars",
+      "expectedSemantics": "Skill guidance headed “Responsibility bars”.",
+      "primaryDisposition": "optional_agent_tool",
+      "requiredGrants": [],
+      "assertionClasses": [
+        "control_plane_invariant"
+      ],
+      "evidenceIds": [
+        "skill:skills/paperclip/references/api-reference.md:1538"
+      ]
+    },
+    {
+      "id": "skill:skills/paperclip/references/api-reference.md:automation-conversations-and-standing-checks:1561",
+      "sourceKind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1561",
+      "title": "Automation conversations and standing checks",
+      "expectedSemantics": "Skill guidance headed “Automation conversations and standing checks”.",
+      "primaryDisposition": "optional_agent_tool",
+      "requiredGrants": [],
+      "assertionClasses": [
+        "control_plane_invariant"
+      ],
+      "evidenceIds": [
+        "skill:skills/paperclip/references/api-reference.md:1561"
+      ]
+    },
+    {
+      "id": "skill:skills/paperclip/references/api-reference.md:dashboard-conversations:1577",
+      "sourceKind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1577",
+      "title": "Dashboard conversations",
+      "expectedSemantics": "Skill guidance headed “Dashboard conversations”.",
+      "primaryDisposition": "optional_agent_tool",
+      "requiredGrants": [],
+      "assertionClasses": [
+        "control_plane_invariant"
+      ],
+      "evidenceIds": [
+        "skill:skills/paperclip/references/api-reference.md:1577"
+      ]
+    },
+    {
+      "id": "skill:skills/paperclip/references/api-reference.md:responsibility-status:1592",
+      "sourceKind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1592",
+      "title": "Responsibility status",
+      "expectedSemantics": "Skill guidance headed “Responsibility status”.",
+      "primaryDisposition": "optional_agent_tool",
+      "requiredGrants": [],
+      "assertionClasses": [
+        "control_plane_invariant"
+      ],
+      "evidenceIds": [
+        "skill:skills/paperclip/references/api-reference.md:1592"
+      ]
+    },
+    {
+      "id": "skill:skills/paperclip/references/api-reference.md:approvals-costs-activity-dashboard:1608",
+      "sourceKind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1608",
       "title": "Approvals, Costs, Activity, Dashboard",
       "expectedSemantics": "Skill guidance headed “Approvals, Costs, Activity, Dashboard”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1586,13 +1661,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1509"
+        "skill:skills/paperclip/references/api-reference.md:1608"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:secrets:1531",
+      "id": "skill:skills/paperclip/references/api-reference.md:secrets:1630",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1531",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1630",
       "title": "Secrets",
       "expectedSemantics": "Skill guidance headed “Secrets”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1601,13 +1676,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1531"
+        "skill:skills/paperclip/references/api-reference.md:1630"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-proposals:1544",
+      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-proposals:1643",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1544",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1643",
       "title": "Agent secret proposals",
       "expectedSemantics": "Skill guidance headed “Agent secret proposals”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1616,13 +1691,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1544"
+        "skill:skills/paperclip/references/api-reference.md:1643"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-access:1644",
+      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-access:1743",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1644",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1743",
       "title": "Agent secret access",
       "expectedSemantics": "Skill guidance headed “Agent secret access”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1631,13 +1706,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1644"
+        "skill:skills/paperclip/references/api-reference.md:1743"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:common-mistakes:1684",
+      "id": "skill:skills/paperclip/references/api-reference.md:common-mistakes:1783",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1684",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1783",
       "title": "Common Mistakes",
       "expectedSemantics": "Skill guidance headed “Common Mistakes”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1646,7 +1721,7 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1684"
+        "skill:skills/paperclip/references/api-reference.md:1783"
       ]
     },
     {
@@ -2310,9 +2385,9 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:concurrency-policies:65",
+      "id": "skill:skills/paperclip/references/routines.md:concurrency-policies:67",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:65",
+      "sourceAnchor": "skills/paperclip/references/routines.md:67",
       "title": "Concurrency Policies",
       "expectedSemantics": "Skill guidance headed “Concurrency Policies”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2321,13 +2396,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:65"
+        "skill:skills/paperclip/references/routines.md:67"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:catch-up-policies:77",
+      "id": "skill:skills/paperclip/references/routines.md:catch-up-policies:79",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:77",
+      "sourceAnchor": "skills/paperclip/references/routines.md:79",
       "title": "Catch-Up Policies",
       "expectedSemantics": "Skill guidance headed “Catch-Up Policies”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2336,13 +2411,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:77"
+        "skill:skills/paperclip/references/routines.md:79"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:activity-gated-scheduled-runs:88",
+      "id": "skill:skills/paperclip/references/routines.md:activity-gated-scheduled-runs:90",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:88",
+      "sourceAnchor": "skills/paperclip/references/routines.md:90",
       "title": "Activity-Gated Scheduled Runs",
       "expectedSemantics": "Skill guidance headed “Activity-Gated Scheduled Runs”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2351,13 +2426,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:88"
+        "skill:skills/paperclip/references/routines.md:90"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:example-skip-quiet-nights:108",
+      "id": "skill:skills/paperclip/references/routines.md:example-skip-quiet-nights:110",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:108",
+      "sourceAnchor": "skills/paperclip/references/routines.md:110",
       "title": "Example: skip quiet nights",
       "expectedSemantics": "Skill guidance headed “Example: skip quiet nights”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2366,13 +2441,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:108"
+        "skill:skills/paperclip/references/routines.md:110"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:adding-triggers:127",
+      "id": "skill:skills/paperclip/references/routines.md:adding-triggers:129",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:127",
+      "sourceAnchor": "skills/paperclip/references/routines.md:129",
       "title": "Adding Triggers",
       "expectedSemantics": "Skill guidance headed “Adding Triggers”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2381,13 +2456,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:127"
+        "skill:skills/paperclip/references/routines.md:129"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:schedule-cron:137",
+      "id": "skill:skills/paperclip/references/routines.md:schedule-cron:139",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:137",
+      "sourceAnchor": "skills/paperclip/references/routines.md:139",
       "title": "Schedule (cron)",
       "expectedSemantics": "Skill guidance headed “Schedule (cron)”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2396,13 +2471,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:137"
+        "skill:skills/paperclip/references/routines.md:139"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:webhook:151",
+      "id": "skill:skills/paperclip/references/routines.md:webhook:153",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:151",
+      "sourceAnchor": "skills/paperclip/references/routines.md:153",
       "title": "Webhook",
       "expectedSemantics": "Skill guidance headed “Webhook”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2411,13 +2486,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:151"
+        "skill:skills/paperclip/references/routines.md:153"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:api-manual-only:168",
+      "id": "skill:skills/paperclip/references/routines.md:api-manual-only:170",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:168",
+      "sourceAnchor": "skills/paperclip/references/routines.md:170",
       "title": "API (manual only)",
       "expectedSemantics": "Skill guidance headed “API (manual only)”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2426,13 +2501,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:168"
+        "skill:skills/paperclip/references/routines.md:170"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:updating-and-deleting-triggers:180",
+      "id": "skill:skills/paperclip/references/routines.md:updating-and-deleting-triggers:182",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:180",
+      "sourceAnchor": "skills/paperclip/references/routines.md:182",
       "title": "Updating and Deleting Triggers",
       "expectedSemantics": "Skill guidance headed “Updating and Deleting Triggers”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2441,13 +2516,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:180"
+        "skill:skills/paperclip/references/routines.md:182"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:manual-run:197",
+      "id": "skill:skills/paperclip/references/routines.md:manual-run:199",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:197",
+      "sourceAnchor": "skills/paperclip/references/routines.md:199",
       "title": "Manual Run",
       "expectedSemantics": "Skill guidance headed “Manual Run”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2456,13 +2531,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:197"
+        "skill:skills/paperclip/references/routines.md:199"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:updating-a-routine:213",
+      "id": "skill:skills/paperclip/references/routines.md:updating-a-routine:215",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:213",
+      "sourceAnchor": "skills/paperclip/references/routines.md:215",
       "title": "Updating a Routine",
       "expectedSemantics": "Skill guidance headed “Updating a Routine”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2471,13 +2546,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:213"
+        "skill:skills/paperclip/references/routines.md:215"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:reading-routines-and-runs:224",
+      "id": "skill:skills/paperclip/references/routines.md:reading-routines-and-runs:226",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md:224",
+      "sourceAnchor": "skills/paperclip/references/routines.md:226",
       "title": "Reading Routines and Runs",
       "expectedSemantics": "Skill guidance headed “Reading Routines and Runs”.",
       "primaryDisposition": "optional_agent_tool",
@@ -2486,7 +2561,7 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/routines.md:224"
+        "skill:skills/paperclip/references/routines.md:226"
       ]
     },
     {
