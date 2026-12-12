@@ -8294,9 +8294,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A resumed receipt already passed admission under this issue lock.
           // Consume it with its successor even when chat keeps other messages
           // in separate turns, or finalization will deliver it a second time.
+          // A verified /new reset must pass the same blocker exception here.
           const pendingComments =
             (executionWaitRequestId || canCoalesceComments) &&
-            (ownsReconstructionContinuation || !(await getExecutionBlocker(tx as unknown as Db, issue.companyId, issue.id)))
+            (ownsReconstructionContinuation || !(await getExecutionBlocker(tx as unknown as Db, issue.companyId, issue.id,
+              { conversationResetCommentId: verifiedConversationReset ? wakeCommentId : null })))
               ? await tx
                   .select()
                   .from(agentWakeupRequests)
