@@ -637,6 +637,7 @@ function githubRepoNameProblem(owner: string, repo: string): string | null {
 export const GITHUB_READ_ONLY_REPO_PERMISSIONS: Readonly<Record<string, string>> = Object.freeze({
   contents: "read",
   metadata: "read",
+  pull_requests: "read",
 });
 
 /** True when `permissions` is exactly {@link GITHUB_READ_ONLY_REPO_PERMISSIONS}: no other key, no other level. */

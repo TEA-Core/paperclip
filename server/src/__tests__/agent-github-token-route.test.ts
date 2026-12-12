@@ -189,7 +189,7 @@ describe("POST /api/agents/me/github/installation-tokens", () => {
       name: "requests contents write",
       body: { owner: "owner", repo: "repo", permissions: { contents: "write" } },
     },
-  ])("mints contents-read for writer-Auditor on a registered but unassigned repo when it $name", async ({ body }) => {
+  ])("mints contents, metadata, and pull requests read for writer-Auditor on a registered but unassigned repo when it $name", async ({ body }) => {
     const { deps, resolveToken } = fakeDeps();
     const app = createApp(agentActor({ agentId: WRITER_AUDITOR_AGENT_ID }), deps, {
       issues: [{ projectId: "project-x" }],
@@ -204,7 +204,7 @@ describe("POST /api/agents/me/github/installation-tokens", () => {
       "repo",
       undefined,
       DEFAULT_GITHUB_APP,
-      { contents: "read", metadata: "read" },
+      { contents: "read", metadata: "read", pull_requests: "read" },
     );
   });
 
@@ -290,11 +290,11 @@ describe("POST /api/agents/me/github/installation-tokens", () => {
       expect(resolveToken).not.toHaveBeenCalled();
     });
 
-    it("mints with the canonical registered owner/repo and exactly contents+metadata read on an exact match", async () => {
+    it("mints with the canonical registered owner/repo and exactly contents+metadata+pull_requests read on an exact match", async () => {
       const { deps, resolveToken } = fakeDeps();
       const app = createApp(agentActor({ agentId: WRITER_AUDITOR_AGENT_ID }), deps, assuranceRows);
       // Requested permissions are ignored on the assurance path: the mint is
-      // pinned to contents-read + metadata-read regardless.
+      // pinned to contents-read + metadata-read + pull_requests-read regardless.
       const res = await request(app)
         .post("/api/agents/me/github/installation-tokens")
         .send({ owner: "TEA-Core", repo: "paperclip", permissions: { contents: "write" } });
@@ -307,7 +307,7 @@ describe("POST /api/agents/me/github/installation-tokens", () => {
         "paperclip",
         undefined,
         DEFAULT_GITHUB_APP,
-        { contents: "read", metadata: "read" },
+        { contents: "read", metadata: "read", pull_requests: "read" },
       );
     });
 
@@ -330,7 +330,7 @@ describe("POST /api/agents/me/github/installation-tokens", () => {
         "paperclip",
         undefined,
         DEFAULT_GITHUB_APP,
-        { contents: "read", metadata: "read" },
+        { contents: "read", metadata: "read", pull_requests: "read" },
       );
     });
 
@@ -446,7 +446,7 @@ describe("POST /api/agents/me/github/installation-tokens", () => {
         "paperclip",
         undefined,
         DEFAULT_GITHUB_APP,
-        { contents: "read", metadata: "read" },
+        { contents: "read", metadata: "read", pull_requests: "read" },
       );
     });
 
@@ -893,11 +893,11 @@ describe("resolveAppInstallationToken — wire encoding, name limits, response s
       name === GITHUB_APP_PRIVATE_KEY_SECRET_NAME ? { id: "app-key-1" } : null,
     resolveSecretValue: async () => FIXTURE_PRIVATE_KEY,
   };
-  const READ_ONLY = { contents: "read", metadata: "read" };
+  const READ_ONLY = { contents: "read", metadata: "read", pull_requests: "read" };
   const exactMint = (owner: string, repo: string) => ({
     token: FIXTURE_TOKEN,
     expires_at: "2026-08-17T13:00:00.000Z",
-    permissions: { contents: "read", metadata: "read" },
+    permissions: { contents: "read", metadata: "read", pull_requests: "read" },
     repository_selection: "selected",
     repositories: [{ id: 1, name: repo, full_name: `${owner}/${repo}` }],
   });
@@ -1026,11 +1026,19 @@ describe("resolveAppInstallationToken — wire encoding, name limits, response s
     },
     {
       name: "grants contents write",
-      mint: { ...exactMint("TEA-Core", "paperclip"), permissions: { contents: "write", metadata: "read" } },
+      mint: { ...exactMint("TEA-Core", "paperclip"), permissions: { contents: "write", metadata: "read", pull_requests: "read" } },
     },
     {
       name: "grants an extra permission",
-      mint: { ...exactMint("TEA-Core", "paperclip"), permissions: { contents: "read", metadata: "read", issues: "read" } },
+      mint: { ...exactMint("TEA-Core", "paperclip"), permissions: { contents: "read", metadata: "read", pull_requests: "read", issues: "read" } },
+    },
+    {
+      name: "omits pull requests read",
+      mint: { ...exactMint("TEA-Core", "paperclip"), permissions: { contents: "read", metadata: "read" } },
+    },
+    {
+      name: "grants pull requests write",
+      mint: { ...exactMint("TEA-Core", "paperclip"), permissions: { contents: "read", metadata: "read", pull_requests: "write" } },
     },
     {
       name: "omits the permissions",
@@ -1071,7 +1079,7 @@ describe("resolveAppInstallationToken — wire encoding, name limits, response s
 
   it("route: the writer-Auditor gets 502 and no token when GitHub's mint is wider than read-only on one repo", async () => {
     stubGitHubApi({
-      mintResponse: { ...exactMint("TEA-Core", "paperclip"), permissions: { contents: "write", metadata: "read" } },
+      mintResponse: { ...exactMint("TEA-Core", "paperclip"), permissions: { contents: "write", metadata: "read", pull_requests: "read" } },
     });
     const { secrets, log } = fakeDeps();
     const app = createApp(agentActor({ agentId: WRITER_AUDITOR_AGENT_ID }), { secrets, log }, {
