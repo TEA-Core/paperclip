@@ -21,6 +21,7 @@ export interface InteractionRecipient {
   effectiveResolverPolicy: string;
   addresseeUserId?: string | null;
   addresseeAgentId?: string | null;
+  createdByUserId?: string | null;
   idempotencyKey?: string | null;
 }
 
@@ -68,6 +69,12 @@ export async function assertConfirmationRecipientReachable(
   if (!recipient.addresseeUserId && (humanOnly || !recipient.addresseeAgentId)) {
     throw unprocessable(humanOnly ? "This confirmation requires a reachable human addressee" : "This confirmation requires a reachable addressee", {
       ...details, reason: humanOnly ? "missing_human_addressee" : "missing_addressee",
+    });
+  }
+  if (recipient.effectiveResolverPolicy === "not_creator"
+    && recipient.addresseeUserId && recipient.addresseeUserId === recipient.createdByUserId) {
+    throw unprocessable("The confirmation creator cannot be its only addressee", {
+      ...details, reason: "creator_is_addressee",
     });
   }
   if (!recipient.addresseeUserId) return;

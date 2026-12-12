@@ -1,4 +1,4 @@
-import { resolveConfirmationRunUser } from "../interaction-addressability.js";
+import { isInteractionCreationRefusal, resolveConfirmationRunUser } from "../interaction-addressability.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { settleReattachRun } from "../heartbeat/run-admission.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
@@ -2349,7 +2349,11 @@ export async function synchronizeCompletedProviderPlan(input: {
       },
     );
     confirmationId = confirmation.id;
-  } catch {
+  } catch (error) {
+    // A plan revision is already durable. If its human approval cannot be
+    // addressed, fail the run through the existing error/recovery path instead
+    // of reporting a successful turn with no actionable review card.
+    if (isInteractionCreationRefusal(error)) throw error;
     return {
       eventId: input.event.sourceEventId,
       planId,

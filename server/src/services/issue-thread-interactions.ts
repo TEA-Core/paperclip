@@ -664,11 +664,21 @@ function isEquivalentCreateRequest(
   actor: InteractionActor,
   defaultAddresseeUserId: string | null = null,
 ) {
+  // Before plan approvals acquired a responsible human, this exact producer
+  // persisted anyone-policy cards without an addressee. Replaying the same
+  // provider revision may reuse that row, but no new row may use this shape.
+  const legacyPlanReplay = row.idempotencyKey?.startsWith("runner-plan-approval:v1:")
+    && row.idempotencyKey === input.idempotencyKey
+    && row.kind === "request_confirmation"
+    && row.requestedResolverPolicy === "anyone"
+    && row.addresseeUserId === null
+    && input.resolverPolicy === "human_only"
+    && Boolean(input.addresseeUserId);
   return (
     row.kind === input.kind &&
-    row.requestedResolverPolicy === input.resolverPolicy &&
+    (row.requestedResolverPolicy === input.resolverPolicy || legacyPlanReplay) &&
     (row.addresseeAgentId ?? null) === (input.addresseeAgentId ?? null) &&
-    (row.addresseeUserId ?? defaultAddresseeUserId) === (input.addresseeUserId ?? defaultAddresseeUserId) &&
+    (legacyPlanReplay || (row.addresseeUserId ?? defaultAddresseeUserId) === (input.addresseeUserId ?? defaultAddresseeUserId)) &&
     row.continuationPolicy === input.continuationPolicy &&
     (row.sourceCommentId ?? null) === (input.sourceCommentId ?? null) &&
     (row.sourceRunId ?? null) === (input.sourceRunId ?? null) &&
@@ -4945,6 +4955,7 @@ export function issueThreadInteractionService(
           }
           await assertConfirmationRecipientReachable(tx as unknown as Db, issue, {
             ...normalizedData, effectiveResolverPolicy: policy.effectiveResolverPolicy,
+            createdByUserId: actor.userId ?? null,
           }, issueRow);
           if (data.addresseeUserId && !(TARGET_BOUND_INTERACTION_KINDS as readonly string[]).includes(data.kind)) {
             await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);

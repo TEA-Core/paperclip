@@ -22,6 +22,7 @@ import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool
 import { toolAccessService } from "../services/tool-access.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { synchronizeCompletedProviderPlan } from "../services/native-runtime/native-session-executor.js";
+import { documentService } from "../services/documents.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -115,6 +116,17 @@ describeDatabase("confirmation addressability", () => {
     expect(await issueThreadInteractionService(db).create(scope(f), confirmation({ resolverPolicy: "anyone", addresseeAgentId: reviewer!.id }), { systemId: "addressability-test" })).toMatchObject({ addresseeAgentId: reviewer!.id, status: "pending" });
   });
 
+  it("refuses a not_creator confirmation addressed to its creator", async () => {
+    const f = await fixture(); const creator = await member(f); const other = await member(f);
+    const service = issueThreadInteractionService(db);
+    await expect(service.create(scope(f), confirmation({ resolverPolicy: "not_creator", addresseeUserId: creator }), { userId: creator }))
+      .rejects.toMatchObject({ status: 422, details: { code: "interaction_unaddressable", reason: "creator_is_addressee" } });
+    expect(await cards(f)).toEqual([]);
+    expect(await refusals(f)).toHaveLength(1);
+    expect(await service.create(scope(f), confirmation({ resolverPolicy: "not_creator", addresseeUserId: other }), { userId: creator }))
+      .toMatchObject({ addresseeUserId: other, status: "pending" });
+  });
+
   it("replays a legacy ownerless card without minting or refusing again", async () => {
     const f = await fixture(); const key = `legacy:${f.issueId}`;
     const userId = await member(f);
@@ -193,9 +205,25 @@ describeDatabase("confirmation addressability", () => {
   it.each([null, "active"])("synchronized provider plans fail closed against the real service: %s", async owner => {
     const f = await fixture(); const userId = owner ? await member(f) : null;
     await db.update(heartbeatRuns).set({ responsibleUserId: userId }).where(eq(heartbeatRuns.id, f.runId));
-    const result = await synchronizeCompletedProviderPlan({ db, execution: { binding: { ...f, issueId: f.issueId }, task: { workMode: "planning" }, executionMode: "plan", planningContext: { baseRevisionId: null }, provider: { kind: "codex" } } as unknown as NativeExecutionInput, event: { sourceEventId: randomUUID(), turnId: "turn", eventType: "plan.updated", payload: { complete: true, planId: "plan", revision: 1, markdown: "# Plan\n\nDo the work." } } });
-    if (userId) { expect(result).toMatchObject({ status: "synchronized", confirmationId: expect.any(String) }); expect(await cards(f)).toEqual([expect.objectContaining({ addresseeUserId: userId, effectiveResolverPolicy: "human_only" })]); }
-    else { expect(result).toMatchObject({ status: "approval_failed", confirmationId: null }); expect(await cards(f)).toEqual([]); expect(await refusals(f)).toHaveLength(1); }
+    const synchronize = () => synchronizeCompletedProviderPlan({ db, execution: { binding: { ...f, issueId: f.issueId }, task: { workMode: "planning" }, executionMode: "plan", planningContext: { baseRevisionId: null }, provider: { kind: "codex" } } as unknown as NativeExecutionInput, event: { sourceEventId: randomUUID(), turnId: "turn", eventType: "plan.updated", payload: { complete: true, planId: "plan", revision: 1, markdown: "# Plan\n\nDo the work." } } });
+    if (userId) { expect(await synchronize()).toMatchObject({ status: "synchronized", confirmationId: expect.any(String) }); expect(await cards(f)).toEqual([expect.objectContaining({ addresseeUserId: userId, effectiveResolverPolicy: "human_only" })]); }
+    else { await expect(synchronize()).rejects.toMatchObject({ status: 422, details: { code: "interaction_unaddressable" } }); expect(await cards(f)).toEqual([]); expect(await refusals(f)).toHaveLength(1); }
+    expect((await documentService(db).getIssueDocumentByKey(f.issueId, "plan"))?.body).toBe("# Plan\n\nDo the work.");
+  });
+
+  it("replays the same provider revision through its legacy unaddressed plan card", async () => {
+    const f = await fixture(); const owner = await member(f);
+    await db.update(heartbeatRuns).set({ responsibleUserId: owner }).where(eq(heartbeatRuns.id, f.runId));
+    const execution = { binding: { ...f, issueId: f.issueId }, task: { workMode: "planning" }, executionMode: "plan", planningContext: { baseRevisionId: null }, provider: { kind: "codex" } } as unknown as NativeExecutionInput;
+    const event = { sourceEventId: randomUUID(), turnId: "turn", eventType: "plan.updated", payload: { complete: true, planId: "legacy-plan", revision: 1, markdown: "# Plan\n\nDo the work." } };
+    const first = await synchronizeCompletedProviderPlan({ db, execution, event });
+    const existingId = first?.confirmationId;
+    expect(existingId).toEqual(expect.any(String));
+    await db.update(issueThreadInteractions).set({ addresseeUserId: null, requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone" })
+      .where(eq(issueThreadInteractions.id, existingId!));
+    const replay = await synchronizeCompletedProviderPlan({ db, execution, event });
+    expect(replay).toMatchObject({ status: "already_synchronized", confirmationId: existingId });
+    expect(await cards(f)).toHaveLength(1);
   });
 
 

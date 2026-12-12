@@ -2854,13 +2854,37 @@ export function createToolGatewayService(
   }): Promise<never> {
     const canonicalArguments = canonicalToolArguments(input.parameters);
     const canonicalArgumentsHash = toolRequestIdentityHash(input.parameters, options.toolActionSigningSecret);
+    const settleInteractionRefusal = async (error: unknown, formalApprovalId: string | null): Promise<never> => {
+      if (!isInteractionCreationRefusal(error)) throw error;
+      await db.transaction(async tx => {
+        if (input.actionRequest) {
+          await writeToolReviewChange(tx as unknown as Db, input.session.companyId, client => client.update(toolActionRequests)
+            .set({ status: "cancelled", resolvedAt: new Date(), updatedAt: new Date() })
+            .where(and(eq(toolActionRequests.id, input.actionRequest!.id), eq(toolActionRequests.status, "pending"))));
+        }
+        await tx.update(toolInvocations).set({ status: "denied", approvalState: "required",
+          errorCode: "interaction_unaddressable", errorMessage: error.message, completedAt: new Date(), updatedAt: new Date() })
+          .where(eq(toolInvocations.id, input.invocation.id));
+        if (formalApprovalId && input.session.issueId) {
+          await writeApprovalChange(tx as unknown as Db, input.session.companyId, async client => {
+            await client.delete(issueApprovals).where(and(eq(issueApprovals.approvalId, formalApprovalId), eq(issueApprovals.companyId, input.session.companyId)));
+            await client.update(approvals).set({ status: "cancelled", decisionNote: error.message, decidedAt: new Date(), updatedAt: new Date() })
+              .where(and(eq(approvals.id, formalApprovalId), eq(approvals.companyId, input.session.companyId), inArray(approvals.status, ["pending", "revision_requested"])));
+          }, { approvalId: formalApprovalId, issueIds: [input.session.issueId] });
+        }
+      });
+      throw new ToolGatewayHttpError(422, error.message, "interaction_unaddressable", {
+        ...error.details as Record<string, unknown>, invocationId: input.invocation.id,
+        actionRequestId: input.actionRequest?.id ?? null,
+      });
+    };
     const approvalSnapshot = await connectedRemoteApprovalSnapshot(
       input.session,
       input.tool,
       {
         requireResolvedCredentials: true,
       },
-    );
+    ).catch(error => settleInteractionRefusal(error, null));
 
     if (!input.session.issueId) {
       await db
@@ -3095,27 +3119,7 @@ export function createToolGatewayService(
         },
       },
       { agentId: input.session.agentId, runId: input.session.runId },
-    ).catch(async error => {
-      if (!isInteractionCreationRefusal(error)) throw error;
-      await db.transaction(async tx => {
-        await writeToolReviewChange(tx as unknown as Db, input.session.companyId, client => client.update(toolActionRequests)
-          .set({ status: "cancelled", resolvedAt: new Date(), updatedAt: new Date() })
-          .where(and(eq(toolActionRequests.id, actionRequest.id), eq(toolActionRequests.status, "pending"))));
-        await tx.update(toolInvocations).set({ status: "denied", approvalState: "required",
-          errorCode: "interaction_unaddressable", errorMessage: error.message, completedAt: new Date(), updatedAt: new Date() })
-          .where(eq(toolInvocations.id, input.invocation.id));
-        if (formalApprovalId) {
-          await writeApprovalChange(tx as unknown as Db, input.session.companyId, async client => {
-            await client.delete(issueApprovals).where(and(eq(issueApprovals.approvalId, formalApprovalId!), eq(issueApprovals.companyId, input.session.companyId)));
-            await client.update(approvals).set({ status: "cancelled", decisionNote: error.message, decidedAt: new Date(), updatedAt: new Date() })
-              .where(and(eq(approvals.id, formalApprovalId!), eq(approvals.companyId, input.session.companyId), inArray(approvals.status, ["pending", "revision_requested"])));
-          }, { approvalId: formalApprovalId, issueIds: [input.session.issueId!] });
-        }
-      });
-      throw new ToolGatewayHttpError(422, error.message, "interaction_unaddressable", {
-        ...error.details as Record<string, unknown>, invocationId: input.invocation.id, actionRequestId: actionRequest.id,
-      });
-    });
+    ).catch(error => settleInteractionRefusal(error, formalApprovalId));
 
     // Sign the row only while it is still pending. A concurrent matching call can
     // expire this row when the create runs longer than the abandon grace time.
