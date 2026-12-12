@@ -1,3 +1,4 @@
+import { assertConfirmationRecipientReachable, isInteractionCreationRefusal, recordInteractionCreationRefusal, resolveConfirmationRunUser } from "./interaction-addressability.js";
 import { assertAgentToolAssignmentInteractions, connectionManagementService, type ConnectionManagementContext } from "./connection-management.js";
 import { isNewHumanIntentAfterToolRejection } from "./tool-action-replay-intent.js";
 import { approvalSnapshotsMatch, approvalTargetChangeMessage, oauthApprovalConfig,
@@ -3037,6 +3038,7 @@ export function createToolGatewayService(
         .onConflictDoNothing(), { issueIds: [approvalIssueId] });
     }
 
+    const addresseeUserId = await resolveConfirmationRunUser(db, input.session);
     const interaction = await interactions.create(
       { id: input.session.issueId, companyId: input.session.companyId },
       {
@@ -3044,6 +3046,7 @@ export function createToolGatewayService(
         idempotencyKey: `tool-action:${actionRequest.id}`,
         title: "Approve tool action",
         resolverPolicy: "human_only",
+        addresseeUserId,
         sourceRunId: input.session.runId ?? undefined,
         summary: "This action needs your approval before it runs.",
         continuationPolicy: "wake_assignee",
@@ -3091,8 +3094,28 @@ export function createToolGatewayService(
           },
         },
       },
-      { agentId: input.session.agentId },
-    );
+      { agentId: input.session.agentId, runId: input.session.runId },
+    ).catch(async error => {
+      if (!isInteractionCreationRefusal(error)) throw error;
+      await db.transaction(async tx => {
+        await writeToolReviewChange(tx as unknown as Db, input.session.companyId, client => client.update(toolActionRequests)
+          .set({ status: "cancelled", resolvedAt: new Date(), updatedAt: new Date() })
+          .where(and(eq(toolActionRequests.id, actionRequest.id), eq(toolActionRequests.status, "pending"))));
+        await tx.update(toolInvocations).set({ status: "denied", approvalState: "required",
+          errorCode: "interaction_unaddressable", errorMessage: error.message, completedAt: new Date(), updatedAt: new Date() })
+          .where(eq(toolInvocations.id, input.invocation.id));
+        if (formalApprovalId) {
+          await writeApprovalChange(tx as unknown as Db, input.session.companyId, async client => {
+            await client.delete(issueApprovals).where(and(eq(issueApprovals.approvalId, formalApprovalId!), eq(issueApprovals.companyId, input.session.companyId)));
+            await client.update(approvals).set({ status: "cancelled", decisionNote: error.message, decidedAt: new Date(), updatedAt: new Date() })
+              .where(and(eq(approvals.id, formalApprovalId!), eq(approvals.companyId, input.session.companyId), inArray(approvals.status, ["pending", "revision_requested"])));
+          }, { approvalId: formalApprovalId, issueIds: [input.session.issueId!] });
+        }
+      });
+      throw new ToolGatewayHttpError(422, error.message, "interaction_unaddressable", {
+        ...error.details as Record<string, unknown>, invocationId: input.invocation.id, actionRequestId: actionRequest.id,
+      });
+    });
 
     // Sign the row only while it is still pending. A concurrent matching call can
     // expire this row when the create runs longer than the abandon grace time.
@@ -4990,59 +5013,68 @@ export function createToolGatewayService(
         href,
       },
     });
-    const [existing] = await db
-      .select({ id: issueThreadInteractions.id })
-      .from(issueThreadInteractions)
-      .where(
-        and(
-          eq(issueThreadInteractions.companyId, session.companyId),
-          eq(issueThreadInteractions.issueId, session.issueId),
-          eq(issueThreadInteractions.idempotencyKey, idempotencyKey),
-        ),
-      )
-      .limit(1);
-    if (existing) {
-      await db
-        .update(issueThreadInteractions)
-        .set({
-          status: "pending",
-          continuationPolicy: "wake_assignee",
-          requestedResolverPolicy: "human_only",
-          effectiveResolverPolicy: "human_only",
-          resolverPolicyProvenance: "explicit",
-          effectiveResolverPolicySource: "requested",
-          addresseeUserId: userId,
-          payload,
-          result: null,
-          resolvedAt: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(issueThreadInteractions.id, existing.id));
-      return;
-    }
-    await db.insert(issueThreadInteractions).values({
-      companyId: session.companyId,
-      issueId: session.issueId,
-      kind: "request_confirmation",
-      status: "pending",
-      continuationPolicy: "wake_assignee",
-      requestedResolverPolicy: "human_only",
-      effectiveResolverPolicy: "human_only",
-      resolverPolicyProvenance: "explicit",
-      effectiveResolverPolicySource: "requested",
-      idempotencyKey,
-      sourceRunId: session.runId,
-      title:
-        grantKind === "organization"
-          ? `Reconnect ${connection.name}`
-          : `Connect your ${connection.name}`,
-      summary:
-        grantKind === "organization"
-          ? "Organization authorization is required before this run can continue."
-          : "Personal authorization is required before this run can continue.",
-      createdByAgentId: session.agentId,
-      addresseeUserId: userId,
-      payload,
+    await db.transaction(async tx => {
+      await assertConfirmationRecipientReachable(tx as unknown as Db, { id: session.issueId!, companyId: session.companyId }, {
+        kind: "request_confirmation", effectiveResolverPolicy: "human_only", addresseeUserId: userId, idempotencyKey,
+      });
+      const [existing] = await tx
+        .select({ id: issueThreadInteractions.id })
+        .from(issueThreadInteractions)
+        .where(
+          and(
+            eq(issueThreadInteractions.companyId, session.companyId),
+            eq(issueThreadInteractions.issueId, session.issueId!),
+            eq(issueThreadInteractions.idempotencyKey, idempotencyKey),
+          ),
+        )
+        .limit(1);
+      if (existing) {
+        await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "pending",
+            continuationPolicy: "wake_assignee",
+            requestedResolverPolicy: "human_only",
+            effectiveResolverPolicy: "human_only",
+            resolverPolicyProvenance: "explicit",
+            effectiveResolverPolicySource: "requested",
+            addresseeUserId: userId,
+            payload,
+            result: null,
+            resolvedAt: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(issueThreadInteractions.id, existing.id));
+        return;
+      }
+      await tx.insert(issueThreadInteractions).values({
+        companyId: session.companyId,
+        issueId: session.issueId!,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        requestedResolverPolicy: "human_only",
+        effectiveResolverPolicy: "human_only",
+        resolverPolicyProvenance: "explicit",
+        effectiveResolverPolicySource: "requested",
+        idempotencyKey,
+        sourceRunId: session.runId,
+        title:
+          grantKind === "organization"
+            ? `Reconnect ${connection.name}`
+            : `Connect your ${connection.name}`,
+        summary:
+          grantKind === "organization"
+            ? "Organization authorization is required before this run can continue."
+            : "Personal authorization is required before this run can continue.",
+        createdByAgentId: session.agentId,
+        addresseeUserId: userId,
+        payload,
+      });
+    }).catch(async error => {
+      await recordInteractionCreationRefusal(db, { id: session.issueId!, companyId: session.companyId },
+        { agentId: session.agentId, runId: session.runId }, error);
+      throw error;
     });
   }
 

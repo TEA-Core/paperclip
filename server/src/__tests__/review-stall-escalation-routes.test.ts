@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   activityLog,
   agents,
+  authUsers,
   companies,
   companyMemberships,
   createDb,
@@ -55,6 +56,7 @@ const lockInterleave = vi.hoisted(() => ({
   beforeSecondLock: null as null | (() => Promise<void>),
   lockReads: 0,
   beforeResolve: null as null | (() => Promise<void>),
+  beforeCreate: null as null | (() => Promise<void>),
 }));
 vi.mock("../services/index.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/index.js")>();
@@ -94,6 +96,12 @@ vi.mock("../services/index.js", async (importOriginal) => {
       };
       return {
         ...svc,
+        create: async (...createArgs: Parameters<typeof svc.create>) => {
+          const hook = lockInterleave.beforeCreate;
+          lockInterleave.beforeCreate = null;
+          if (hook) await hook();
+          return svc.create(...createArgs);
+        },
         acceptInteraction: async (...resolveArgs: Parameters<typeof svc.acceptInteraction>) => {
           await beforeResolve();
           return svc.acceptInteraction(...resolveArgs);
@@ -144,6 +152,7 @@ describeEmbeddedPostgres("review stall escalation through the routes (R20)", () 
     lockInterleave.beforeSecondLock = null;
     lockInterleave.lockReads = 0;
     lockInterleave.beforeResolve = null;
+    lockInterleave.beforeCreate = null;
     if (seededRunIds.length > 0) {
       await db.update(heartbeatRuns).set({ status: "cancelled" }).where(inArray(heartbeatRuns.id, seededRunIds));
       seededRunIds.length = 0;
@@ -187,6 +196,8 @@ describeEmbeddedPostgres("review stall escalation through the routes (R20)", () 
       agent(ids.otherId, "Other", "idle"),
       agent(ids.terminatedId, "Gone", "terminated"),
     ]);
+    await db.insert(authUsers).values({ id: ids.userId, name: "Reviewer", email: `${randomUUID()}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({
       companyId, principalType: "user", principalId: ids.userId, status: "active", membershipRole: "operator",
     });
@@ -928,6 +939,41 @@ describeEmbeddedPostgres("review stall escalation through the routes (R20)", () 
 
   const plainFinding = { status: "in_progress", comment: "finding" };
 
+  it.each(["active", "ghost", "foreign", "archived", "suspended", "agent-membership"] as const)(
+    "mints a round-cap confirmation only for a reachable human: %s", async variant => {
+      const seeded = await seedCompany();
+      const other = await seedCompany();
+      const { issueId } = await seedPlainPendingReview(seeded, { maxReviewRounds: 2, changesRequestedCount: 1 });
+      const runId = await liveRun(seeded, seeded.reviewerId, issueId);
+      lockInterleave.beforeCreate = async () => {
+        if (variant === "ghost") await db.delete(authUsers).where(eq(authUsers.id, seeded.userId));
+        else if (variant !== "active") {
+          await db.update(companyMemberships).set({
+            status: variant === "archived" || variant === "suspended" ? variant : "active",
+            companyId: variant === "foreign" ? other.companyId : seeded.companyId,
+            principalType: variant === "agent-membership" ? "agent" : "user",
+          }).where(eq(companyMemberships.principalId, seeded.userId));
+        }
+      };
+      const res = await request(app(agentActor(seeded, seeded.reviewerId, runId)))
+        .patch(`/api/issues/${issueId}`).send(plainFinding);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(lockInterleave.beforeCreate).toBeNull();
+      const row = await issueRow(issueId);
+      expect(row).toMatchObject({ status: "in_review", assigneeUserId: seeded.userId, assigneeAgentId: null });
+      const cards = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+      const refused = (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId)))
+        .filter(entry => entry.action === "issue.thread_interaction_create_refused");
+      if (variant === "active") {
+        expect(cards).toEqual([expect.objectContaining({ addresseeUserId: seeded.userId, effectiveResolverPolicy: "human_only", status: "pending" })]);
+        expect(refused).toEqual([]);
+      } else {
+        expect(cards).toEqual([]);
+        expect(refused).toEqual([expect.objectContaining({ details: expect.objectContaining({ code: "interaction_unaddressable" }) })]);
+      }
+    }, 60_000,
+  );
+
   it("records an ordinary bounce on a plain card when the snapshot is still current", async () => {
     const seeded = await seedCompany();
     const { issueId } = await seedPlainPendingReview(seeded, { maxReviewRounds: 50 });
@@ -1310,6 +1356,7 @@ describeEmbeddedPostgres("review stall escalation through the routes (R20)", () 
         title: "Review round cap reached — your decision is needed",
         summary: "Review stage hit the round cap and was escalated to you.",
         addresseeAgentId: null,
+        ...(resolverPolicy === "anyone" ? { addresseeAgentId: seeded.reviewerId } : { addresseeUserId: seeded.userId }),
         resolverPolicy,
         continuationPolicy: "wake_assignee",
         sourceRunId: null,

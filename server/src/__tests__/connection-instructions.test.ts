@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeSystemInstructions } from "../../../packages/paperclip-runner/src/backends/runtime-context.js";
@@ -209,6 +210,8 @@ async function createRemoteMcpToolFixture(db: ReturnType<typeof createDb>, compa
 
   it("invalidates a pending approval when the configured Honcho workspace changes", async () => {
     const f = await fixture();
+    await seedReachableUser(db, f.company.id, "reviewer");
+    await db.update(heartbeatRuns).set({ responsibleUserId: "reviewer" }).where(eq(heartbeatRuns.id, f.run.id));
     const config = { ...f.connection.config, sourceTemplateKey: "honcho", connectionMethodKey: "mcp-api-key", methodConfig: { workspaceId: "before" } };
     await f.service.updateConnection(f.connection.id, { config });
     await db.update(toolCatalogEntries).set({ inputSchema: { type: "object", properties: { workspace_id: { type: "string" }, query: { type: "string" } }, required: ["workspace_id"] } }).where(eq(toolCatalogEntries.id, f.catalogEntry.id));
@@ -231,6 +234,7 @@ async function createRemoteMcpToolFixture(db: ReturnType<typeof createDb>, compa
     await db.update(connectionGrants).set({ kind: "user", subjectUserId: "instruction-owner", isDefault: false }).where(eq(connectionGrants.connectionId, f.connection.id));
     expect(await f.resolve()).toBeNull();
     await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "user", principalId: "instruction-owner", membershipRole: "member", status: "active" });
+    await seedReachableUser(db, f.company.id, "instruction-owner");
     await db.update(heartbeatRuns).set({ responsibleUserId: "instruction-owner" }).where(eq(heartbeatRuns.id, f.run.id));
     expect(await f.resolve()).not.toBeNull();
     await db.update(companyMemberships).set({ status: "inactive" }).where(eq(companyMemberships.companyId, f.company.id));

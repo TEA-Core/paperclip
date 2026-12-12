@@ -1768,8 +1768,10 @@ const DELETE_METHOD = "DELETE" as never;
     const f = await seed(), p = await mcp(f), oldKey = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
     process.env.PAPERCLIP_SECRETS_MASTER_KEY = "a".repeat(64);
     try {
-      await db.update(tables.heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(tables.heartbeatRuns.id, f.runId));
-      await db.update(tables.issues).set({ status: "in_progress", executionRunId: f.runId }).where(eq(tables.issues.id, f.issueId));
+      await db.insert(tables.companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: p.userId,
+        status: "active", membershipRole: "member" });
+      await db.update(tables.heartbeatRuns).set({ status: "running", finishedAt: null, responsibleUserId: p.userId }).where(eq(tables.heartbeatRuns.id, f.runId));
+      await db.update(tables.issues).set({ status: "in_progress", executionRunId: f.runId, responsibleUserId: p.userId }).where(eq(tables.issues.id, f.issueId));
       const service = createSecretProposalsService(db);
       const context = { companyId: f.companyId, heartbeatRunId: f.runId, registerForRedaction: () => {} };
       const secret = await service.createSecret(context, { name: "history/token", key: "HISTORY_TOKEN", value: "synthetic-history-secret", justification: "Retained completed approval" });

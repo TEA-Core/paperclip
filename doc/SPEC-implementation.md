@@ -1512,7 +1512,9 @@ administrator remediation rather than promising a nonexistent approval step.
 
 Issue-thread interactions are coordination records, not grants of authority. Every
 interaction kind defaults to resolver policy `anyone` when the create request omits
-`resolverPolicy`. Restrictions are opt-in.
+`resolverPolicy`. Restrictions are opt-in, but confirmations, checkbox
+confirmations, and item verdicts must name a reachable user or agent even under
+`anyone`; `human_only` requires a reachable user.
 
 Question, confirmation, checkbox confirmation, and item verdict cards stay pending
 when a user sends an ordinary task comment. Their `supersedeOnUserComment` flag
@@ -1548,7 +1550,9 @@ interaction; a human does not override a user addressee. Explicit user recipient
 must exist and be authorized to respond in the issue's company before creation.
 Ordinary Agent Chat questions derive their user recipient from the persisted
 conversation owner. A conflicting explicit user recipient is rejected; IDs are
-never guessed or repaired. Ordinary task questions keep optional addressing.
+never guessed or repaired. Ordinary task questions keep optional addressing. A
+new unaddressable confirmation is refused with `422 interaction_unaddressable`,
+records a refusal activity, and does not leave a pending interaction.
 A cap never widens the requested audience. Tool-action confirmations and
 other hard-governed action cards remain `human_only` (or move to the formal approval
 system) regardless of a requested open audience.

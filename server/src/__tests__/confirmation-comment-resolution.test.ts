@@ -26,10 +26,8 @@ const support = await getEmbeddedPostgresTestSupport();
   async function seed(checkbox = false, conversation = false) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Replies", issuePrefix: companyId.slice(0, 8) });
-    if (conversation) {
-      await db.insert(authUsers).values({ id: "operator", name: "Operator", email: "operator@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
-      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "operator", status: "active", membershipRole: "member" });
-    }
+    await db.insert(authUsers).values({ id: "operator", name: "Operator", email: "operator@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "operator", status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Planner", adapterType: "paperclip_runner" });
     const [issue] = await db.insert(issues).values({ id: issueId, companyId, title: "Proposal", status: "in_progress", assigneeAgentId: agentId,
       ...(conversation ? { conversationAgentId: agentId, conversationUserId: "operator", conversationState: "active", conversationSessionGeneration: 1 } : {}) }).returning();
@@ -37,8 +35,12 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     const svc = issueThreadInteractionService(db);
     const card = await svc.create(issue, checkbox ? {
-      kind: "request_checkbox_confirmation", payload: { version: 1, prompt: "Approve selected work?", options: [{ id: "note", label: "Welcome note" }, { id: "poster", label: "Poster" }], minSelected: 1, defaultSelectedOptionIds: ["poster"] },
-    } : { kind: "request_confirmation", payload: { version: 1, prompt: "Approve the welcome note?" } }, { agentId });
+      kind: "request_checkbox_confirmation", addresseeUserId: "operator", payload: { version: 1, prompt: "Approve selected work?", options: [{ id: "note", label: "Welcome note" }, { id: "poster", label: "Poster" }], minSelected: 1, defaultSelectedOptionIds: ["poster"] },
+    } : { kind: "request_confirmation", addresseeUserId: "operator", payload: { version: 1, prompt: "Approve the welcome note?" } }, { agentId });
+    // Resolution tests also cover cards persisted before creation required an
+    // addressee. Keep that historical row shape without creating one through
+    // the current service's guarded door.
+    await db.update(issueThreadInteractions).set({ addresseeUserId: null }).where(eq(issueThreadInteractions.id, card.id));
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: "operator", authorType: "user", body: "Yes, write the welcome note." }).returning();
     const args = { companyId, issueId, interactionId: card.id, actor: { agentId, runId }, input: { commentId: comment.id, decision: "accept" as const, ...(checkbox ? { selectedOptionIds: ["note"] } : {}) } };
     return { args, card, issue, comment, svc, companyId, issueId, agentId, runId };
@@ -275,7 +277,7 @@ const support = await getEmbeddedPostgresTestSupport();
   it("keeps a requested human-only card on its card when the company cap ties at human_only", async () => {
     const f = await seed(false, true);
     await db.update(companies).set({ interactionResolverGovernance: { request_confirmation: { cap: "human_only" } } }).where(eq(companies.id, f.companyId));
-    const capped = await f.svc.create(f.issue, { kind: "request_confirmation", resolverPolicy: "human_only",
+    const capped = await f.svc.create(f.issue, { kind: "request_confirmation", resolverPolicy: "human_only", addresseeUserId: "operator",
       payload: { version: 1, prompt: "Approve the capped proposal?" } }, { agentId: f.agentId });
     expect(capped).toMatchObject({ effectiveResolverPolicy: "human_only", effectiveResolverPolicySource: "requested", resolverPolicyProvenance: "explicit" });
     const [reply] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: "operator", authorType: "user",

@@ -3867,7 +3867,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       vi.stubGlobal("fetch", f.providerFetch);
       onTestFinished(() => { vi.unstubAllGlobals(); });
       await initializeRunIdentity(db, { companyId: f.companyId, runId: f.run.id, issueId: f.conversation.issueId!,
-        responsibleUserId: null, cause: "company_default" });
+        responsibleUserId: "owner-user", messageIds: [String(f.run.contextSnapshot?.wakeCommentId)], cause: "instruction" });
       const { createToolGatewayService } = await import("../services/tool-gateway.js");
       const gateway = createToolGatewayService(db, { toolActionSigningSecret: "github-approval-retry-test-secret" });
       const session = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: f.run.id });
@@ -4370,7 +4370,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         inputTokens: 100, outputTokens: 10, costCents: "0.001", costStatus: "reported", providerRequestId: "fixture",
         pricingProvenance: { source: "provider_reported" },
       } });
-      await initializeRunIdentity(db, { companyId: f.companyId, runId: f.run.id, issueId: f.conversation.issueId!, responsibleUserId: null, cause: "company_default" });
+      await initializeRunIdentity(db, { companyId: f.companyId, runId: f.run.id, issueId: f.conversation.issueId!,
+        responsibleUserId: "owner-user", messageIds: [String(f.run.contextSnapshot?.wakeCommentId)], cause: "instruction" });
       const gateway = createToolGatewayService(db, { toolActionSigningSecret: "classifier-replay-test", promptInjectionProvider: provider });
       const session = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: f.run.id });
       const tool = (await githubBotToolsForSession(db, f.session)).find(t => t.upstreamToolName === "submit_review")!;
@@ -35929,7 +35930,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           const interaction = await issueThreadInteractionService(db).create(
             { id: f.conversation.issueId, companyId: f.companyId },
                 kind === "request_confirmation"
-                  ? { kind, continuationPolicy: "wake_assignee", sourceRunId: f.runId, payload: { version: 1, prompt: "Proceed with the operation?" } }
+                  ? { kind, continuationPolicy: "wake_assignee", addresseeUserId: "owner-user", sourceRunId: f.runId, payload: { version: 1, prompt: "Proceed with the operation?" } }
                   : { kind, continuationPolicy: "wake_assignee", sourceRunId: f.runId, payload: {
                       version: 1,
                       questions: [
@@ -36009,6 +36010,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             kind: "request_confirmation",
             continuationPolicy: "wake_assignee",
             sourceRunId: otherRunId,
+            addresseeUserId: "owner-user",
             payload: { version: 1, prompt: "Another run's confirmation" },
           },
           { agentId: f.assignedAgentId, runId: otherRunId },
@@ -36086,6 +36088,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
                 kind: "request_confirmation",
                 continuationPolicy: "wake_assignee",
                 sourceRunId: f.runId,
+                addresseeUserId: "owner-user",
                 payload: { version: 1, prompt: "Preserve this confirmation?" },
               },
               { agentId: f.assignedAgentId, runId: f.runId },
@@ -37332,6 +37335,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         companyId: fixture.companyId,
         agentId: fixture.assignedAgentId,
         status: "succeeded",
+        responsibleUserId: "owner-user",
         contextSnapshot: {
           issueId: conversation.issueId,
           source: "chat:telegram",
@@ -37346,6 +37350,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       {
         kind: "request_confirmation",
         continuationPolicy: "wake_assignee",
+        addresseeUserId: "owner-user",
         sourceRunId: sourceRun.id,
         payload: {
           version: 1,
@@ -44437,7 +44442,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const [issue] = await readIssuesById(conversation.issueId);
       const interaction = kind === "connection_intent"
         ? await interactions.createConnectionIntent(issue, { sourceRunId, addresseeUserId: "owner-user", idempotencyKey: `slack-review:${sourceRunId}`, payload: { version: 1, serviceSlug: "notion", serviceName: "Notion", requestingAgentId: fixture.assignedAgentId, requestingAgentName: "Maya", phase: "requested" } })
-        : await interactions.create(issue, { kind, sourceRunId, payload: kind === "suggest_tasks" ? { version: 1, tasks: [{ clientKey: "docs", title: "Review migration notes" }] } : { version: 1, prompt: "Review migration notes", ...(kind === "request_checkbox_confirmation" ? { options: [{ id: "docs", label: "Migration notes" }], supersedeOnUserComment: decision === "supersede" } : {}) } } as Parameters<typeof interactions.create>[1], { agentId: fixture.assignedAgentId });
+        : await interactions.create(issue, { kind, sourceRunId, addresseeUserId: "owner-user", payload: kind === "suggest_tasks" ? { version: 1, tasks: [{ clientKey: "docs", title: "Review migration notes" }] } : { version: 1, prompt: "Review migration notes", ...(kind === "request_checkbox_confirmation" ? { options: [{ id: "docs", label: "Migration notes" }], supersedeOnUserComment: decision === "supersede" } : {}) } } as Parameters<typeof interactions.create>[1], { agentId: fixture.assignedAgentId });
       await service.processPendingPublications();
       const rows = () => db.select().from(chatPublications).where(and(eq(chatPublications.endpointId, endpoint.id), eq(sql<string>`${chatPublications.payload}->>'interactionId'`, interaction.id)));
       const [original] = await rows();
@@ -44520,7 +44525,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const issue = { id: conversation.issueId, companyId: fixture.companyId };
       const interaction = kind === "connection_intent"
         ? await interactions.createConnectionIntent(issue, { sourceRunId, addresseeUserId: "owner-user", idempotencyKey: `slack-review:${sourceRunId}`, payload: { version: 1, serviceSlug: "notion", serviceName: "Notion", requestingAgentId: fixture.assignedAgentId, requestingAgentName: "Maya", phase: "requested" } })
-        : await interactions.create(issue, { kind, sourceRunId, payload: kind === "suggest_tasks" ? { version: 1, tasks: [{ clientKey: "docs", title: "Review migration notes" }] } : kind === "request_item_verdicts" ? { version: 1, prompt: "Review migration notes", items: [{ id: "docs", label: "Migration notes" }] } : { version: 1, prompt: "Review migration notes", ...(kind === "request_checkbox_confirmation" ? { options: [{ id: "docs", label: "Migration notes" }] } : {}) } } as Parameters<typeof interactions.create>[1], { agentId: fixture.assignedAgentId });
+        : await interactions.create(issue, { kind, sourceRunId, addresseeUserId: "owner-user", payload: kind === "suggest_tasks" ? { version: 1, tasks: [{ clientKey: "docs", title: "Review migration notes" }] } : kind === "request_item_verdicts" ? { version: 1, prompt: "Review migration notes", items: [{ id: "docs", label: "Migration notes" }] } : { version: 1, prompt: "Review migration notes", ...(kind === "request_checkbox_confirmation" ? { options: [{ id: "docs", label: "Migration notes" }] } : {}) } } as Parameters<typeof interactions.create>[1], { agentId: fixture.assignedAgentId });
       await service.processPendingPublications();
       const rows = () => db.select().from(chatPublications).where(and(eq(chatPublications.endpointId, endpoint.id), eq(sql<string>`${chatPublications.payload}->>'interactionId'`, interaction.id)));
       const [original] = await rows();
@@ -47241,6 +47246,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       companyId: fixture.companyId,
       agentId: fixture.assignedAgentId,
       status: "running",
+      responsibleUserId: "owner-user",
       contextSnapshot: await chatWakeContext({
         endpointId: endpoint.id,
         issueId: conversation.issueId,
@@ -47278,6 +47284,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         kind: "request_confirmation",
         continuationPolicy: "wake_assignee",
         sourceRunId,
+        addresseeUserId: "owner-user",
         title: "Release check",
         payload: {
           version: 1,
@@ -48237,6 +48244,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         kind: "request_confirmation",
         continuationPolicy: "wake_assignee",
         title: "Release check",
+        addresseeUserId: linkedUserId,
         payload: {
           version: 1,
           prompt: "Proceed with Telegram production qualification?",
@@ -48578,6 +48586,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     const next = await issueThreadInteractionService(db).create(
       { id: context.conversation.issueId, companyId: context.fixture.companyId },
       { kind: "request_confirmation", continuationPolicy: "wake_assignee", title: "Next decision",
+        addresseeUserId: context.linkedUserId,
         payload: { version: 1, prompt: "A second decision after the accepted response?" } },
       { agentId: context.fixture.assignedAgentId },
     );
@@ -49201,6 +49210,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       {
         kind: "request_confirmation",
         continuationPolicy: "wake_assignee",
+        addresseeUserId: linkedUserId,
         payload: {
           version: 1,
           prompt: "Let the board resolve after Telegram claims this action?",
@@ -49561,6 +49571,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       {
         kind: "request_confirmation",
         continuationPolicy: "wake_assignee",
+        addresseeUserId: linkedUserId,
         payload: {
           version: 1,
           prompt: "Explain why this should be rejected",
@@ -50000,6 +50011,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         kind: "request_confirmation",
         continuationPolicy: "wake_assignee",
         sourceCommentId,
+        addresseeUserId: "owner-user",
         payload: { version: 1, prompt: "Ship this release?" },
       },
       { agentId: fixture.assignedAgentId },

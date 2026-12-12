@@ -1,3 +1,4 @@
+import { isInteractionCreationRefusal } from "../interaction-addressability.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE } from "../remote-workspace-transport.js";
@@ -2097,6 +2098,13 @@ export async function finalizeNativeRun(input: {
         supersedesAssessmentId = assessmentRow.id;
         await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
         continue;
+      }
+      if (isInteractionCreationRefusal(error)) {
+        return recordRetryableFailure({
+          db: input.db, run, coordinator, failureCode: "interaction_unaddressable", message: error.message,
+          nextAction: "Assign a reachable responsible user before requesting this approval again.",
+          projectRunStatus: input.projectRunStatus, permanent: true,
+        });
       }
       return recordRetryableFailure({
         db: input.db,

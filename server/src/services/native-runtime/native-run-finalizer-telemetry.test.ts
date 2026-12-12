@@ -2,7 +2,7 @@ import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external
 import { enableRunFailureReporting } from "../../__tests__/helpers/run-failure-reporting.js";
 import { randomUUID } from "node:crypto";
 import { verifyCommittedReplayPayloadReads } from "./__tests__/helpers/committed-replay.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -11,6 +11,7 @@ import {
   createDb,
   heartbeatRuns,
   heartbeatRunEvents,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
   nativeRunResults,
@@ -124,6 +125,7 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
       title: "Native telemetry fixture",
       status: "in_progress",
       assigneeAgentId: agentId,
+      responsibleUserId: "local-board",
       workMode: "standard",
     });
     await db.insert(completionContracts).values({
@@ -150,6 +152,7 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
       companyId,
       agentId,
       status: "running",
+      responsibleUserId: "local-board",
       runtimeMode: "native",
       nativeIssueId: issueId,
       nativeSessionId: sessionId,
@@ -198,6 +201,36 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
       callerResultId: `${fixture.runId}:result`,
     });
   }
+
+  it("rolls back an unaddressable native reviewer before recording one durable refusal", async () => {
+    const fixture = await seedNativeRun();
+    await db.update(issues).set({ responsibleUserId: null, executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+    await db.update(heartbeatRuns).set({ responsibleUserId: null }).where(eq(heartbeatRuns.id, fixture.runId));
+    const resultId = randomUUID(); const assessmentId = randomUUID();
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId: fixture.issueId, runId: fixture.runId,
+      completionContractId: fixture.contractId, serverFingerprint: `fp-${resultId}`, schemaStatus: "accepted",
+      resultJson: {}, canonicalSha256: `sha-${resultId}` });
+    await db.insert(workAssessments).values({ id: assessmentId, companyId, issueId: fixture.issueId, runId: fixture.runId,
+      contractId: fixture.contractId, resultId, triggerKind: "native_result", triggerActorCompanyId: companyId,
+      priorIssueStatus: "in_progress", priorStatusVersion: 0, policyVersion: "telemetry-v1", assessmentJson: {},
+      inputDigest: `digest-${assessmentId}` });
+    await db.insert(nativeRunFinalizations).values({ runId: fixture.runId, companyId, issueId: fixture.issueId,
+      phase: "arbitrating", attempt: 0, resultId });
+    await expect(commitNativeStatusDecision({ db, companyId, issueId: fixture.issueId, runId: fixture.runId, assessmentId,
+      priorStatus: "in_progress", priorStatusVersion: 0, priorDecisionId: null, decision: {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, statusAction: "in_review", toStatus: "in_review",
+        reasonCode: "completion_review_required", unblockDescriptor: null,
+        effects: [{ kind: "bind_reviewer", prompt: "Review the release.", ownerUserId: null }],
+      } })).rejects.toMatchObject({ status: 422, details: { code: "interaction_unaddressable", reason: "missing_human_addressee" } });
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, fixture.issueId))).toEqual([{ status: "in_progress" }]);
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, fixture.runId))).toEqual([]);
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, fixture.issueId))).toEqual([]);
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, fixture.issueId),
+      eq(activityLog.action, "issue.thread_interaction_create_refused")))).toEqual([expect.objectContaining({
+        actorType: "system", actorId: "native-status-committer", runId: fixture.runId,
+        details: expect.objectContaining({ reason: "missing_human_addressee" }),
+      })]);
+  });
 
   it("finishes an accepted result after shutdown failed and workspace repair succeeded", async () => {
     const fixture = await seedNativeRun();

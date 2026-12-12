@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -56,6 +57,7 @@ describe("tool OAuth over local HTTP", () => {
       companyId: company.id, principalType: "user", principalId: userId,
       status: "active", membershipRole: "admin",
     });
+    await seedReachableUser(db, company.id, userId);
     const calls: Array<{ path: string; authorization?: string; body: string }> = [];
     let origin: string;
     let currentAccessToken = "fixture-access";

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, assets, companies, createDb, documents, heartbeatRuns, issueAttachments, issueThreadInteractionIdempotencyKeys, issueThreadInteractions, issues } from "@paperclipai/db";
+import { agents, assets, authUsers, companies, companyMemberships, createDb, documents, heartbeatRuns, issueAttachments, issueThreadInteractionIdempotencyKeys, issueThreadInteractions, issues } from "@paperclipai/db";
 import { requiredQualityReviewSchema } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -32,6 +32,8 @@ const support = await getEmbeddedPostgresTestSupport();
   async function fixture(required = true) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = "local-board";
     await db.insert(companies).values({ id: companyId, name: "Quality", issuePrefix: `Q${companyId.slice(0, 7)}` });
+    await db.insert(authUsers).values({ id: userId, name: "Local reviewer", email: "local-board@quality.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Writer", status: "idle", adapterType: "paperclip_runner" });
     const [task] = await db.insert(issues).values({ id: issueId, companyId, title: "Review outputs", status: "in_progress", assigneeAgentId: agentId,
       createdByUserId: userId, reviewPolicy: null,
@@ -44,7 +46,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const visual = { type: "issue_attachment" as const, attachmentId, assetId, sha256 };
     const service = issueThreadInteractionService(db);
     const approve = async (key: "copy" | "visual", target = key === "copy" ? copy : visual) => {
-      const card = await service.create(task, { kind: "request_confirmation", idempotencyKey: randomUUID(), payload: { version: 1, prompt: "Approve this output?", target, qualityReview: { key } } }, { userId });
+      const card = await service.create(task, { kind: "request_confirmation", addresseeUserId: userId, idempotencyKey: randomUUID(), payload: { version: 1, prompt: "Approve this output?", target, qualityReview: { key } } }, { userId });
       await service.acceptInteraction(task, card.id, {}, { userId }); return card;
     };
     return { task, companyId, agentId, issueId, userId, saved, copy, visual, service, approve };
@@ -61,7 +63,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("rejects completion from file presence and unrelated accepted plan/confirmation", async () => {
     const f = await fixture();
-    const unrelated = await f.service.create(f.task, { kind: "request_confirmation", payload: { version: 1, prompt: "Accept plan?", target: f.copy } }, { userId: f.userId });
+    const unrelated = await f.service.create(f.task, { kind: "request_confirmation", addresseeUserId: f.userId, payload: { version: 1, prompt: "Accept plan?", target: f.copy } }, { userId: f.userId });
     await f.service.acceptInteraction(f.task, unrelated.id, {}, { userId: f.userId });
     expect(await readRequiredQualityReview(db, f.task)).toMatchObject({ satisfied: false, missing: [{ key: "copy", reason: "missing" }, { key: "visual", reason: "missing" }] });
     await expect(issueService(db).create(f.companyId, { title: "Bypass review at creation", status: "done", executionPolicy: f.task.executionPolicy })).rejects.toThrow("cannot start completed");
@@ -106,7 +108,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("evaluates each item verdict: copy rejection cannot be masked by visual approval or answered status", async () => {
     const f = await fixture();
-    const card = await f.service.create(f.task, { kind: "request_item_verdicts", resolverPolicy: "anyone", payload: { version: 1, prompt: "Review copy and visual", items: [
+    const card = await f.service.create(f.task, { kind: "request_item_verdicts", addresseeUserId: f.userId, resolverPolicy: "anyone", payload: { version: 1, prompt: "Review copy and visual", items: [
       { id: "copy", label: "Copy", qualityReview: { key: "copy", requirementHash: "f".repeat(64) }, target: f.copy },
       { id: "visual", label: "Visual", qualityReview: { key: "visual" }, target: f.visual },
     ] } }, { userId: f.userId });
@@ -122,7 +124,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it.each(["document", "attachment"])("refuses an ordinary item-review batch when its %s target becomes stale", async stale => {
     const f = await fixture(false);
-    const card = await f.service.create(f.task, { kind: "request_item_verdicts", payload: { version: 1, prompt: "Review outputs", items: [
+    const card = await f.service.create(f.task, { kind: "request_item_verdicts", addresseeUserId: f.userId, payload: { version: 1, prompt: "Review outputs", items: [
       { id: "copy", label: "Copy", target: f.copy }, { id: "visual", label: "Visual", target: f.visual },
     ] } }, { userId: f.userId });
     if (stale === "document") {
@@ -140,7 +142,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("records ordinary item verdicts when both bound outputs are still current", async () => {
     const f = await fixture(false);
-    const card = await f.service.create(f.task, { kind: "request_item_verdicts", payload: { version: 1, prompt: "Review outputs", items: [
+    const card = await f.service.create(f.task, { kind: "request_item_verdicts", addresseeUserId: f.userId, payload: { version: 1, prompt: "Review outputs", items: [
       { id: "copy", label: "Copy", target: f.copy }, { id: "visual", label: "Visual", target: f.visual },
     ] } }, { userId: f.userId });
     const saved = await f.service.submitItemVerdicts(f.task, card.id, { verdicts: [
@@ -151,7 +153,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("stamps quality bindings before idempotent replay and rejects cross-task targets", async () => {
     const f = await fixture(), other = await fixture();
-    const request = { kind: "request_confirmation" as const, idempotencyKey: "same", payload: { version: 1 as const, prompt: "Approve copy?", target: f.copy, qualityReview: { key: "copy" } } };
+    const request = { kind: "request_confirmation" as const, addresseeUserId: f.userId, idempotencyKey: "same", payload: { version: 1 as const, prompt: "Approve copy?", target: f.copy, qualityReview: { key: "copy" } } };
     const first = await f.service.create(f.task, request, { userId: f.userId });
     expect((await f.service.create(f.task, request, { userId: f.userId })).id).toBe(first.id);
     await expect(f.service.create(f.task, { ...request, idempotencyKey: "cross", payload: { ...request.payload, target: { ...other.copy, issueId: other.issueId } } }, { userId: f.userId })).rejects.toThrow("on this task");
@@ -169,9 +171,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const retryKeys = Array.from({ length: 12 }, () => randomUUID());
     const repeats = await Promise.all(retryKeys.map(idempotencyKey => f.service.create(f.task, { ...request, idempotencyKey }, actor)));
     expect(new Set(repeats.map(card => card.id))).toEqual(new Set([first.id]));
-    const visual = await f.service.create(f.task, { kind: "request_confirmation", payload: { version: 1, prompt: "Approve visual?", target: f.visual, qualityReview: { key: "visual" } } }, actor);
+    const visual = await f.service.create(f.task, { kind: "request_confirmation", addresseeUserId: f.userId, payload: { version: 1, prompt: "Approve visual?", target: f.visual, qualityReview: { key: "visual" } } }, actor);
     await expect(f.service.create(f.task, { ...request, payload: { ...request.payload, prompt: "Another copy request" } }, actor)).rejects.toMatchObject({ details: { code: "quality_review_already_pending", interactionId: first.id } });
-    await expect(f.service.create(f.task, { kind: "request_item_verdicts", payload: { version: 1, prompt: "Duplicate copy", items: [{ id: "copy", label: "Copy", qualityReview: { key: "copy" }, target: f.copy }] } }, actor)).rejects.toMatchObject({ details: { code: "quality_review_already_pending" } });
+    await expect(f.service.create(f.task, { kind: "request_item_verdicts", addresseeUserId: f.userId, payload: { version: 1, prompt: "Duplicate copy", items: [{ id: "copy", label: "Copy", qualityReview: { key: "copy" }, target: f.copy }] } }, actor)).rejects.toMatchObject({ details: { code: "quality_review_already_pending" } });
     const rows = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
     expect(rows.filter(row => row.status === "pending").map(row => row.id).sort()).toEqual([first.id, visual.id].sort());
     await f.service.acceptInteraction(f.task, first.id, {}, { userId: f.userId });
@@ -194,7 +196,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("bounds acknowledged retry keys while preserving already-acknowledged replay", async () => {
     const f = await fixture();
-    const request = { kind: "request_confirmation" as const, idempotencyKey: "original", payload: { version: 1 as const, prompt: "Approve copy?", target: f.copy, qualityReview: { key: "copy" } } };
+    const request = { kind: "request_confirmation" as const, addresseeUserId: f.userId, idempotencyKey: "original", payload: { version: 1 as const, prompt: "Approve copy?", target: f.copy, qualityReview: { key: "copy" } } };
     const actor = { agentId: f.agentId };
     const first = await f.service.create(f.task, request, actor);
     await db.insert(issueThreadInteractionIdempotencyKeys).values(Array.from({ length: 100 }, (_, index) => ({ companyId: f.companyId, issueId: f.issueId, interactionId: first.id, idempotencyKey: `retry-${index}` })));
@@ -205,14 +207,14 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("allows a fresh review for an answered item while another output in its batch remains pending", async () => {
     const f = await fixture();
-    const batch = await f.service.create(f.task, { kind: "request_item_verdicts", payload: { version: 1, prompt: "Review outputs", items: [
+    const batch = await f.service.create(f.task, { kind: "request_item_verdicts", addresseeUserId: f.userId, payload: { version: 1, prompt: "Review outputs", items: [
       { id: "copy", label: "Copy", qualityReview: { key: "copy" }, target: f.copy },
       { id: "visual", label: "Visual", qualityReview: { key: "visual" }, target: f.visual },
     ] } }, { agentId: f.agentId });
     await f.service.submitItemVerdicts(f.task, batch.id, { verdicts: [{ id: "copy", verdict: "reject", reason: "Revise opening" }] }, { userId: f.userId });
-    const next = await f.service.create(f.task, { kind: "request_confirmation", payload: { version: 1, prompt: "Review copy again", qualityReview: { key: "copy" }, target: f.copy } }, { agentId: f.agentId });
+    const next = await f.service.create(f.task, { kind: "request_confirmation", addresseeUserId: f.userId, payload: { version: 1, prompt: "Review copy again", qualityReview: { key: "copy" }, target: f.copy } }, { agentId: f.agentId });
     expect(next.id).not.toBe(batch.id);
-    await expect(f.service.create(f.task, { kind: "request_confirmation", payload: { version: 1, prompt: "Duplicate visual", qualityReview: { key: "visual" }, target: f.visual } }, { agentId: f.agentId })).rejects.toMatchObject({ details: { code: "quality_review_already_pending", interactionId: batch.id } });
+    await expect(f.service.create(f.task, { kind: "request_confirmation", addresseeUserId: f.userId, payload: { version: 1, prompt: "Duplicate visual", qualityReview: { key: "visual" }, target: f.visual } }, { agentId: f.agentId })).rejects.toMatchObject({ details: { code: "quality_review_already_pending", interactionId: batch.id } });
   });
   it("caps pending quality cards task-wide even when previous requirement keys or reviewers differ", async () => {
     const f = await fixture();
@@ -226,7 +228,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("locks the task before a verdict output and rechecks closure after a concurrent task transition", async () => {
     const f = await fixture();
-    const card = await f.service.create(f.task, { kind: "request_item_verdicts", payload: { version: 1, prompt: "Review outputs", items: [
+    const card = await f.service.create(f.task, { kind: "request_item_verdicts", addresseeUserId: f.userId, payload: { version: 1, prompt: "Review outputs", items: [
       { id: "copy", label: "Copy", qualityReview: { key: "copy" }, target: f.copy },
       { id: "visual", label: "Visual", qualityReview: { key: "visual" }, target: f.visual },
     ] } }, { userId: f.userId });
@@ -267,7 +269,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("carries the same contract through native explicit task creation without waking a provider", async () => {
     const f = await fixture(false), runId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId, status: "running", runtimeMode: "native", contextSnapshot: { issueId: f.issueId } });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId, nativeIssueId: f.issueId, status: "running", runtimeMode: "native", contextSnapshot: { issueId: f.issueId } });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, f.issueId));
     const authority = new PaperclipRunnerToolAuthority(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runId, workMode: "standard", enqueueWakeup: async () => null });
     const result = await authority.execute({ tool: "create_task", callId: "create", arguments: { idempotencyKey: "create", title: "Write approved blog", requiredQualityReview: requirement } }) as { task: { id: string } };
@@ -276,7 +278,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it.each(["confirmation", "item_verdicts"] as const)("preserves exact quality binding through the advertised native %s tool", async interactionKind => {
     const f = await fixture(), runId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId, status: "running", runtimeMode: "native", contextSnapshot: { issueId: f.issueId } });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId, nativeIssueId: f.issueId, status: "running", runtimeMode: "native", contextSnapshot: { issueId: f.issueId } });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, f.issueId));
     const authority = new PaperclipRunnerToolAuthority(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runId, workMode: "standard", enqueueWakeup: async () => null });
     const definition = authority.definitions().find(tool => tool.name === "request_human_input")!;

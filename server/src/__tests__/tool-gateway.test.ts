@@ -15,6 +15,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   activityLog,
   agents,
+  authUsers,
   agentWakeupRequests,
   companySecretBindings,
   companySecrets,
@@ -84,7 +85,7 @@ type Db = ReturnType<typeof createDb>;
 type ToolGatewayServiceOptions = NonNullable<Parameters<typeof createToolGatewayService>[1]>;
 
 async function createCompany(db: Db) {
-  return db
+  const company = await db
     .insert(companies)
     .values({
       name: `Gateway ${randomUUID()}`,
@@ -92,6 +93,8 @@ async function createCompany(db: Db) {
     })
     .returning()
     .then((rows) => rows[0]!);
+  await createActiveMember(db, company.id, "board-user");
+  return company;
 }
 
 async function createAgent(db: Db, companyId: string, permissions: Record<string, unknown> = {}) {
@@ -134,6 +137,7 @@ async function createIssueAndRun(db: Db, companyId: string, agentId: string) {
       agentId,
       invocationSource: "assignment",
       status: "running",
+      responsibleUserId: "board-user",
       contextSnapshot: { issueId: issue.id, projectId: project.id },
     })
     .returning()
@@ -142,6 +146,8 @@ async function createIssueAndRun(db: Db, companyId: string, agentId: string) {
 }
 
 async function createActiveMember(db: Db, companyId: string, userId: string) {
+  await db.insert(authUsers).values({ id: userId, name: "Gateway reviewer", email: `${randomUUID()}@example.test`,
+    createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
   await db.insert(companyMemberships).values({
     companyId,
     principalType: "user",

@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import {
   materializeLegacyQuestionResponseWakeProjection,
   materializeNativeInteractionResponses,
@@ -51,6 +52,7 @@ describe("P6-19 native interaction bridge", () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-native-interaction-");
     db = createDb(temporary.connectionString);
     await db.insert(companies).values({ id: companyId, name: "Native interaction", issuePrefix: "NIB" });
+    await seedReachableUser(db, companyId, "board-user");
     await db.insert(agents).values({
       id: agentId,
       companyId,
@@ -407,6 +409,7 @@ describe("P6-19 native interaction bridge", () => {
         id: scenario.runId,
         companyId,
         agentId,
+        responsibleUserId: scenario.key === "human" ? "board-user" : null,
         status: "running",
         runtimeMode: "native",
         runtimeModeResolverVersion: "phase6-v1",

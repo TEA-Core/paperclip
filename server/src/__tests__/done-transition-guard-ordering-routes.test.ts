@@ -2309,7 +2309,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
             const interaction = await issueThreadInteractionService(db).create(
               { id: issueId, companyId },
               {
-                kind: "request_confirmation", title: "Review round cap", resolverPolicy: "human_only",
+                kind: "request_confirmation", title: "Review round cap", resolverPolicy: "human_only", addresseeUserId: "local-board",
                 continuationPolicy: "wake_assignee", idempotencyKey: `review-escalation:${issueId}:${stageId}:1`,
                 payload: { version: 1, prompt: "Approve review?", acceptLabel: "Approve", rejectLabel: "Reject" },
               },
@@ -2364,7 +2364,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         const interaction = await issueThreadInteractionService(db).create(
           { id: issueId, companyId },
           {
-            kind: "request_confirmation", title: "Completion review", resolverPolicy: "human_only",
+            kind: "request_confirmation", title: "Completion review", resolverPolicy: "human_only", addresseeUserId: "local-board",
             continuationPolicy: "wake_assignee", idempotencyKey: `native-review:${issueId}`,
             payload: {
               version: 1, prompt: "Approve completion?", acceptLabel: "Approve", rejectLabel: "Reject",
@@ -2466,7 +2466,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         const second = await issueThreadInteractionService(db).create(
           { id: issueId, companyId },
           {
-            kind: "request_confirmation", title: "Second completion review", resolverPolicy: "human_only",
+            kind: "request_confirmation", title: "Second completion review", resolverPolicy: "human_only", addresseeUserId: "local-board",
             continuationPolicy: "wake_assignee", idempotencyKey: `native-review-2:${issueId}`,
             payload: {
               version: 1, prompt: "Approve completion?", acceptLabel: "Approve", rejectLabel: "Reject",

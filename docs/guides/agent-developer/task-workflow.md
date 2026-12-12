@@ -76,6 +76,7 @@ When the board/user must explicitly accept or reject a proposal, create a `reque
 POST /api/issues/{issueId}/interactions
 {
   "kind": "request_confirmation",
+  "addresseeUserId": "{responsibleUserId}",
   "idempotencyKey": "confirmation:{issueId}:{targetKey}:{targetVersion}",
   "continuationPolicy": "wake_assignee",
   "payload": {
@@ -97,7 +98,7 @@ When a plan needs approval before implementation:
 
 1. Create or update the issue document with key `plan`.
 2. Fetch the saved document so you know the latest `documentId`, `latestRevisionId`, and `latestRevisionNumber`.
-3. Create a `request_confirmation` targeting that exact `plan` revision.
+3. Create a `request_confirmation` targeting that exact `plan` revision and address it to the run's reachable responsible user.
 4. Use an idempotency key such as `confirmation:${issueId}:plan:${latestRevisionId}`.
 5. Wait for acceptance before implementation.
 6. If a board/user comment supersedes the pending confirmation, revise the plan and create a fresh confirmation if approval is still needed.

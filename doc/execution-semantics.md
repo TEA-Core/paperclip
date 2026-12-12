@@ -3146,8 +3146,10 @@ Automatic productivity reviews are retired. Run counts, missing comments, and el
 ### Issue-thread interaction resolution
 
 Every issue-thread interaction kind inherits resolver policy `anyone` when the
-creator omits a policy. Restrictions are opt-in; the canonical policies, addressee
-rules, and company caps are listed below. The legacy input aliases
+creator omits a policy. Restrictions are opt-in, but confirmations, checkbox
+confirmations, and item verdicts must name a reachable user or agent even under
+`anyone`; `human_only` requires a reachable user. The canonical policies,
+addressee rules, and company caps are listed below. The legacy input aliases
 `board_or_agents` and `board_only` normalize to `anyone` and `human_only` for new
 writes.
 
@@ -3185,7 +3187,9 @@ interaction; a human does not override a user addressee. Explicit user recipient
 must exist and be authorized to respond in the issue's company before creation.
 Ordinary Agent Chat questions derive their user recipient from the persisted
 conversation owner. A conflicting explicit user recipient is rejected; IDs are
-never guessed or repaired. Ordinary task questions keep optional addressing.
+never guessed or repaired. Ordinary task questions keep optional addressing. A
+new unaddressable confirmation is refused with `422 interaction_unaddressable`,
+records a refusal activity, and does not leave a pending interaction.
 A cap never widens the requested audience. Tool-action confirmations and
 other hard-governed action cards remain `human_only` (or move to the formal approval
 system) regardless of a requested open audience.
