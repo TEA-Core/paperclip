@@ -145,6 +145,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       resolverPolicy: "board_only",
       title: "Private confirmation title",
       summary: "Private confirmation summary",
@@ -172,6 +173,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "none",
       payload: {
         version: 1,
@@ -267,6 +269,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
       companyId,
     }, {
       kind: "request_checkbox_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -327,6 +330,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeAgentId: resolverAgentId,
       resolverPolicy: "board_or_agents",
       payload: {
         version: 1,
@@ -520,6 +524,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Approve the plan?",
@@ -566,6 +571,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Approve this plan?",
