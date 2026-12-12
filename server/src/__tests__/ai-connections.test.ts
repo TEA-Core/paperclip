@@ -73,6 +73,19 @@ beforeAll(async () => {
   database = await startEmbeddedPostgresTestDatabase("paperclip-ai-db-");
   db = createDb(database.connectionString);
   service = aiConnectionService(db);
+  // Every user membership in this suite represents a real person. Keep the
+  // fixture's auth identity in sync with memberships inserted by each case.
+  await db.execute(sql`CREATE FUNCTION seed_ai_connection_fixture_user() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.principal_type = 'user' THEN
+        INSERT INTO "user" (id, name, email, created_at, updated_at)
+          VALUES (NEW.principal_id, NEW.principal_id, md5(NEW.principal_id) || '@example.test', now(), now())
+          ON CONFLICT (id) DO NOTHING;
+      END IF;
+      RETURN NEW;
+    END $$`);
+  await db.execute(sql`CREATE TRIGGER seed_ai_connection_fixture_user
+    BEFORE INSERT ON company_memberships FOR EACH ROW EXECUTE FUNCTION seed_ai_connection_fixture_user()`);
   await db.insert(companies).values([{ id: companyId, name: "AI connection tests", issuePrefix: "AIT" }, { id: otherCompanyId, name: "Other", issuePrefix: "AIO" }]);
   await db.insert(agents).values({ id: agentId, companyId, name: "Nova", adapterType: "claude_local" });
   await db.insert(companyMemberships).values(["alice", "bob"].map(principalId => ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "member" })));

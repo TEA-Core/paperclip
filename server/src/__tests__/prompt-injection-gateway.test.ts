@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -136,6 +137,7 @@ const safe = { verdict: { violation: false, findings: [] }, receipt: { ...provid
 async function fixture(gatewayDb?: (run: typeof heartbeatRuns.$inferSelect) => typeof db) {
   const f = await createRunFixture(db);
   await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "user", principalId: "alice", membershipRole: "owner", status: "active" });
+  await seedReachableUser(db, f.company.id, "alice");
   const binding = await aiConnectionService(db).save(f.company.id, "alice", { provider: "openrouter", method: "api_key", name: "Classifier", ownership: "shared", apiKey: "fixture-key", agentIds: [], allAgents: true }, "fixture-key");
   await promptInjectionPreventionService(db).configure(f.company.id, "alice", { ...binding, enabled: true, model: PROMPT_INJECTION_DEFAULT_MODEL });
   const classifier = vi.fn().mockResolvedValue(safe);
@@ -264,7 +266,7 @@ describe("model classification at gateway result boundaries", () => {
     await db.insert(connectionGrants).values({ companyId: f.company.id, connectionId: f.remote.connection.id,
       kind: "agent", subjectAgentId: f.agent.id, status: "active", credentialSecretRefs: [] });
     await initializeRunIdentity(db, { companyId: f.company.id, runId: f.run.id, issueId: f.issue.id,
-      responsibleUserId: null, cause: "company_default" });
+      responsibleUserId: path === "approved" ? "alice" : null, cause: path === "approved" ? "instruction" : "company_default" });
     const tool = (await f.gateway.listToolsForSession(f.session.token)).find(t => t.connectionId === f.remote.connection.id)!;
     f.remoteHttpRequest.mockImplementation(async (_url, init) => {
       const request = JSON.parse(String(init.body));
@@ -463,7 +465,7 @@ describe("model classification at gateway result boundaries", () => {
   });
   it("classifies an approved built-in action using its signed identity after the original run ends", async () => {
     const f = await fixture();
-    await initializeRunIdentity(db, { companyId: f.company.id, runId: f.run.id, issueId: f.issue.id, responsibleUserId: null, cause: "company_default" });
+    await initializeRunIdentity(db, { companyId: f.company.id, runId: f.run.id, issueId: f.issue.id, responsibleUserId: "alice", cause: "instruction" });
     await db.insert(toolPolicies).values({ companyId: f.company.id, name: "Ask first", policyType: "require_approval", selectors: { toolName: "mcp-remote-fixture:update_note" } });
     await expect(f.gateway.executeTool({ sessionToken: f.session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "one", body: "hello" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
     const [action] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.company.id));
@@ -641,8 +643,8 @@ describe("model classification at gateway result boundaries", () => {
       companyId: f.company.id,
       runId: f.run.id,
       issueId: f.issue.id,
-      responsibleUserId: null,
-      cause: "company_default",
+      responsibleUserId: "alice",
+      cause: "instruction",
     });
     const executePublication = vi.fn().mockResolvedValue({
       actionId: "github-publication-fixture",

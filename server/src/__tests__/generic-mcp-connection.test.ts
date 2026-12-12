@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -361,6 +362,7 @@ async function createCompany(db: ReturnType<typeof createDb>) {
     status: "active",
     membershipRole: "admin",
   });
+  await seedReachableUser(db, company.id, "board-user");
   return company;
 }
 

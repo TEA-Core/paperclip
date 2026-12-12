@@ -1,4 +1,5 @@
 import { runIsIssueAuthor } from "../services/issue-execution-lease.js";
+import { resolveConfirmationRunUser } from "../services/interaction-addressability.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../services/agent-interaction-delivery.js";
@@ -29625,10 +29626,24 @@ export function issueRoutes(
       // transaction (see assertRequestConfirmationTargetIsCurrent). We deliberately
       // do not pre-check the revision here: a separate route-level read would be
       // non-atomic with the insert and only duplicate the service gate.
+      const planAddresseeUserId = req.actor.type === "agent"
+        && req.body.kind === "request_confirmation"
+        && req.body.payload.target?.type === "issue_document"
+        && req.body.payload.target.key === "plan"
+        && !req.body.addresseeUserId
+        && !req.body.addresseeAgentId
+          ? await resolveConfirmationRunUser(db, {
+              companyId: issue.companyId,
+              runId: agentSourceRunId,
+              identityContextId: req.actor.identityContextId,
+              responsibleUserId: req.actor.identityContextId ? req.actor.onBehalfOfUserId : null,
+            })
+          : undefined;
       const interaction = await issueThreadInteractionService(db).create(
         issue,
         {
           ...req.body,
+          ...(planAddresseeUserId !== undefined ? { addresseeUserId: planAddresseeUserId } : {}),
           sourceRunId:
             req.actor.type === "agent"
               ? agentSourceRunId
@@ -29636,6 +29651,7 @@ export function issueRoutes(
         },
         {
           identityContextId: req.actor.identityContextId,
+          boardApiKeyId: actor.boardApiKeyId,
           agentId: actor.agentId,
           userId: actor.actorType === "user" ? actor.actorId : null,
         },

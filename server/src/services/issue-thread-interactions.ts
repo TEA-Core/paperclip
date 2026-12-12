@@ -189,6 +189,7 @@ export type { GitHubPullRequestReference } from "./github-pull-request-merge.js"
 
 type InteractionActor = {
   identityContextId?: string | null;
+  boardApiKeyId?: string | null;
   agentId?: string | null;
   runId?: string | null;
   userId?: string | null;

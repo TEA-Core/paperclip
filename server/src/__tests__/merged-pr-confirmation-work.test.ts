@@ -3,7 +3,7 @@ import { createPullRequestMergeStateResolver } from "../services/github-pull-req
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { eq, sql } from "drizzle-orm";
-import { activityLog, agents, chatActions, chatConversations, chatEndpoints, chatPublications, companies, createDb, issues, issueThreadInteractions, toolApplications, toolConnections, type Db } from "@paperclipai/db";
+import { activityLog, agents, authUsers, chatActions, chatConversations, chatEndpoints, chatPublications, companies, companyMemberships, createDb, issues, issueThreadInteractions, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -33,6 +33,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     provider.mockReset().mockResolvedValue("merged"); wakeup.mockClear();
     companyId = randomUUID(); agentId = randomUUID(); issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Merge worker", issuePrefix: `M${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: companyId, name: "Merge reviewer", email: `${companyId}@merge.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: companyId, status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", status: "idle", adapterType: "codex_local" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Merge task", status: "todo", assigneeAgentId: agentId });
     await Promise.all(Array.from({ length: 6 }, () => db.execute(sql`select pg_sleep(0.01)`)));
@@ -44,11 +46,12 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.delete(chatActions); await db.delete(chatPublications); await db.delete(chatConversations); await db.delete(chatEndpoints);
     await db.delete(toolConnections); await db.delete(toolApplications);
     await db.delete(activityLog); await db.delete(issueThreadInteractions); await db.delete(issues);
-    await db.delete(agents); await db.delete(companies);
+    await db.delete(agents); await db.delete(companyMemberships); await db.delete(companies); await db.delete(authUsers);
   });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
   const service = (database: Db = db) => issueThreadInteractionService(database, { resolvePullRequestState: provider, wakeup });
   const input = (number = 39) => ({ kind: "request_confirmation" as const, title: `Merge paperclipai/paperclip#${number}?`,
+    addresseeUserId: companyId,
     resolverPolicy: "human_only" as const, continuationPolicy: "wake_assignee_on_accept" as const,
     payload: { version: 1 as const, prompt: "Merge the PR?" } });
   const create = (database: Db = db, number = 39) => service(database).create({ id: issueId, companyId }, input(number), { agentId });
@@ -251,11 +254,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("preserves manual acceptance without cancellation and rolls back a failed caller mutation", async () => {
     const card = await create();
     const issue = { id: issueId, companyId, projectId: null, goalId: null };
-    await expect(service().acceptInteraction(issue, card.id, {}, { userId: "board" }, {
+    await expect(service().acceptInteraction(issue, card.id, {}, { userId: companyId }, {
       afterResolveInTransaction: async () => { throw new Error("manual acceptance rollback"); },
     })).rejects.toThrow("manual acceptance rollback");
     expect((await stored(card.id)).status).toBe("pending");
-    const accepted = await service().acceptInteraction(issue, card.id, {}, { userId: "board" });
+    const accepted = await service().acceptInteraction(issue, card.id, {}, { userId: companyId });
     expect(accepted.interaction.status).toBe("accepted");
     expect((await stored(card.id)).status).toBe("accepted");
   });
@@ -432,8 +435,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     provider.mockResolvedValue("open"); const own = await create();
     const foreignCompany = randomUUID(), foreignIssue = randomUUID();
     await db.insert(companies).values({ id: foreignCompany, name: "Other company", issuePrefix: "OTH" });
+    await db.insert(authUsers).values({ id: foreignCompany, name: "Other reviewer", email: `${foreignCompany}@merge.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: foreignCompany, principalType: "user", principalId: foreignCompany, status: "active", membershipRole: "member" });
     await db.insert(issues).values({ id: foreignIssue, companyId: foreignCompany, title: "Other", status: "todo" });
-    const foreign = await service().create({ id: foreignIssue, companyId: foreignCompany }, input(), { userId: "board" });
+    const foreign = await service().create({ id: foreignIssue, companyId: foreignCompany }, { ...input(), addresseeUserId: foreignCompany }, { userId: foreignCompany });
     const local = service();
     const hint = [{ companyId, owner: "PAPERCLIPAI", repo: "paperclip", number: 39 }];
     expect((await local.sweepMergedPullRequestConfirmations(hint)).accepted).toBe(1);

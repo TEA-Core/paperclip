@@ -14,6 +14,7 @@ export interface InteractionCreationActor {
   agentId?: string | null;
   userId?: string | null;
   runId?: string | null;
+  boardApiKeyId?: string | null;
 }
 export interface InteractionRecipient {
   kind: IssueThreadInteractionKind;
@@ -95,6 +96,7 @@ export async function recordInteractionCreationRefusal(db: Db, issue: IssueScope
     companyId: issue.companyId,
     actorType: actor.systemId ? "system" : actor.agentId ? "agent" : actor.userId ? "user" : "system",
     actorId: actor.systemId ?? actor.agentId ?? actor.userId ?? "issue-thread-interactions",
+    boardApiKeyId: actor.boardApiKeyId ?? null,
     agentId: actor.agentId ?? null,
     runId: actor.runId ?? null,
     action: "issue.thread_interaction_create_refused",

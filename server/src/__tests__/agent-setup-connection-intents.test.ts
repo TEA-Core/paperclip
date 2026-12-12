@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { activityLog, agents, companies, companyMemberships, heartbeatRuns, issues, issueThreadInteractions,
+import { activityLog, agents, companies, heartbeatRuns, issues, issueThreadInteractions,
   connectionIntentDeliveries, toolApplications, toolConnections, connectionGrants, aiProviderDefaults, plugins, aiConnectionTaskPins, aiConnectionRouterCursors, createDb } from "@paperclipai/db";
 import type { AiConnectionRouterRequest } from "@paperclipai/shared";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -16,6 +16,7 @@ import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.
 import { evaluateAgentInvokabilityFromDb } from "../services/agent-invokability.js";
 import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { seedReachableUser } from "./helpers/reachable-user.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("queued agent setup uses task connection cards", () => {
@@ -27,8 +28,8 @@ describe.skipIf(!support.supported)("queued agent setup uses task connection car
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), userId = randomUUID();
     const setupUserId = separateSetupUser ? randomUUID() : userId;
     await db.insert(companies).values({ id: companyId, name: "Setup card", issuePrefix: `S${companyId.slice(0, 7)}` });
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
-    if (setupUserId !== userId) await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: setupUserId, status: "active", membershipRole: "member" });
+    await seedReachableUser(db, companyId, userId);
+    if (setupUserId !== userId) await seedReachableUser(db, companyId, setupUserId);
     const binding = { mode: "responsible_user", provider: "openrouter", method: "api_key" } as const;
     await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer", status: "paused", lifecycleState: "verifying", lifecycleHolds: [],
       lifecycleRequiredPluginIds: [], lifecycleOperation: { responsibleUserId: setupUserId, id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 1, retryRequired: true },
