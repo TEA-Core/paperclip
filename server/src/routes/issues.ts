@@ -21712,9 +21712,24 @@ export function issueRoutes(
       // Do not auto-wake the onboarding first task. Nothing should run and no
       // token should be spent until the user types: the greeting is posted above
       // (deterministic, no LLM) and the user's first comment wakes the assignee
+      // through the normal comment path. Cloud trial work can be created in a
+      // held state until its owner connects a model.
+      const cloudTrialWorkHeld =
+        !isOnboardingFirstTask &&
+        !issue.conversationAgentId &&
+        isCloudTrialWorkGateExecutableStatus(issue.status) &&
+        !isCloudTrialWorkGateExemptOriginKind(issue.originKind)
+          ? (await getDefaultCloudTrialInferenceController().holdIssueForWorkGate(db, companyId, {
+              id: issue.id,
+              identifier: issue.identifier ?? null,
+              title: issue.title,
+              assigneeAgentId: issue.assigneeAgentId ?? null,
+            })).held
+          : false;
       if (
         !isOnboardingFirstTask &&
         !isClosedIssueStatus(issue.status) &&
+        !cloudTrialWorkHeld &&
         !(await shouldSuppressCreatorSelfAssignmentWake(
           companyId,
           actor,
@@ -30739,6 +30754,15 @@ export function issueRoutes(
       }
 
       for (const createdIssue of createdIssues) {
+        const heldByTrialGate = isCloudTrialWorkGateExecutableStatus(createdIssue.status)
+          ? (await getDefaultCloudTrialInferenceController().holdIssueForWorkGate(db, issue.companyId, {
+              id: createdIssue.id,
+              identifier: null,
+              title: "Suggested task",
+              assigneeAgentId: createdIssue.assigneeAgentId ?? null,
+            })).held
+          : false;
+        if (heldByTrialGate) continue;
         if (
           await shouldSuppressCreatorSelfAssignmentWake(
             issue.companyId,
@@ -31987,10 +32011,32 @@ export function issueRoutes(
     };
   };
 
-  router.post("/issues/:id/comments", validate(addIssueCommentSchema), async (req, res) => {
+  router.post("/issues/:id/comments", (req, res, next) => validate(
+    req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : addIssueCommentSchema,
+  )(req, res, next), async (req, res) => {
     const id = req.params.id as string;
     const issue = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
     if (!issue) return;
+    const targetTrialAgentId = issue.conversationAgentId ?? issue.assigneeAgentId;
+    if (req.actor.type === "board" && targetTrialAgentId) {
+      await getDefaultCloudTrialInferenceController().assertTrialLlmNotBlocked(db, issue.companyId, targetTrialAgentId);
+    }
+    const swarmRequested = req.body.nativeCommand === ANTIGRAVITY_SWARM_COMMAND;
+    if (swarmRequested) {
+      if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Only a signed-in user can start a swarm");
+      const [accepted] = req.body.clientRequestId ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+        eq(issueComments.authorUserId, req.actor.userId), eq(issueComments.clientRequestId, req.body.clientRequestId),
+      )) : [];
+      const refusal = accepted ? null : issue.conversationAgentId
+        ? "Swarm works in task comments, not in chats."
+        : await antigravitySwarmCommentRefusal(db, issue)
+          ?? antigravitySwarmRequestRefusal(antigravitySwarmRequestFromComment(String(req.body.body ?? "")));
+      if (refusal) {
+        res.status(422).json({ error: refusal, code: ANTIGRAVITY_SWARM_UNAVAILABLE });
+        return;
+      }
+    }
     const validatedCommentKvLabels = req.body.kvLabels !== undefined
       ? validateIssueKvLabelsOrThrow(req.body.kvLabels)
       : undefined;
@@ -32088,7 +32134,10 @@ export function issueRoutes(
           }),
         });
         await externalObjectsSvc.syncCommentSafely(receipt.id);
-        res.status(201).json(receipt);
+        const [response] = swarmRequested
+          ? await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [receipt])
+          : [receipt];
+        res.status(201).json(response);
         return;
       }
     }
@@ -32632,6 +32681,11 @@ export function issueRoutes(
             { ...commentOptions, authorizationReason: commentAuthorizationReason },
             tx,
           );
+          if (swarmRequested && actor.actorType === "user") {
+            await recordAntigravitySwarmRequest(tx as unknown as Db, {
+              companyId: currentIssue.companyId, issueId: currentIssue.id, commentId: insertedComment.id, userId: actor.actorId,
+            });
+          }
           const updated = actor.actorType === "user" && currentIssue.status !== "done"
             ? await svc.update(id, updatePatch, tx, postCommitActivityPublications, postCommitIssueActions)
             : await svc.update(id, updatePatch, tx, undefined, postCommitIssueActions);
@@ -32788,8 +32842,13 @@ export function issueRoutes(
           onBehalfOfUserId: authenticatedActorResponsibleUserId(req),
         }, commentOptions, dbOrTx);
       const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
-      comment = needsFastResponse ? await db.transaction(async tx => {
+      comment = needsFastResponse || swarmRequested ? await db.transaction(async tx => {
         const saved = await add(tx as unknown as Db);
+        if (swarmRequested && actor.actorType === "user") {
+          await recordAntigravitySwarmRequest(tx as unknown as Db, {
+            companyId: currentIssue.companyId, issueId: currentIssue.id, commentId: saved.id, userId: actor.actorId,
+          });
+        }
         if (actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
           await enqueueFastResponse(tx as unknown as Db, { companyId: currentIssue.companyId, issueId: currentIssue.id, agentId: currentIssue.assigneeAgentId,
             responsibleUserId: actor.actorId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt) });
@@ -32942,6 +33001,7 @@ export function issueRoutes(
       comment,
       currentIssue.assigneeAgentId,
     );
+    const swarmWakeContext = swarmRequested ? { antigravitySwarmCommentId: comment.id } : {};
 
     await revalidateActiveSourceRecoveryAfterCommittedWrite({
       issue: currentIssue,
@@ -33101,6 +33161,7 @@ export function issueRoutes(
               commentId: comment.id,
               reopenedFrom: reopenFromStatus,
               mutation: "comment",
+              ...swarmWakeContext,
               ...(resumeRequested === true ? { resumeIntent: true, followUpRequested: true } : {}),
               ...(interruptedRunId ? { interruptedRunId } : {}),
             },
@@ -33113,6 +33174,7 @@ export function issueRoutes(
               wakeCommentId: comment.id,
               source: "issue.comment.reopen",
               wakeReason: "issue_reopened_via_comment",
+              ...swarmWakeContext,
               reopenedFrom: reopenFromStatus,
               ...(resumeRequested === true ? { resumeIntent: true, followUpRequested: true } : {}),
               ...(interruptedRunId ? { interruptedRunId } : {}),
@@ -33127,6 +33189,7 @@ export function issueRoutes(
               issueId: currentIssue.id,
               commentId: comment.id,
               mutation: "comment",
+              ...swarmWakeContext,
               ...(resumeRequested === true ? { resumeIntent: true, followUpRequested: true } : {}),
               ...(interruptedRunId ? { interruptedRunId } : {}),
               ...(lostReviewPathRef
@@ -33146,6 +33209,7 @@ export function issueRoutes(
               wakeCommentId: comment.id,
               source: "issue.comment",
               wakeReason: "issue_commented",
+              ...swarmWakeContext,
               ...(resumeRequested === true ? { resumeIntent: true, followUpRequested: true } : {}),
               ...(interruptedRunId ? { interruptedRunId } : {}),
               ...(lostReviewPathRef
@@ -33302,7 +33366,10 @@ export function issueRoutes(
 
     await queueTaskWatchdogEvaluation(currentIssue, actor.runId);
     const wakeReceipt = await assigneeWakeReceipt;
-    res.status(201).json(wakeReceipt ? { ...comment, wakeReceipt } : comment);
+    const [response] = swarmRequested
+      ? await withAntigravitySwarmMarkers(db, currentIssue.companyId, currentIssue.id, [comment])
+      : [comment];
+    res.status(201).json(wakeReceipt ? { ...response, wakeReceipt } : response);
   });
 
   router.post(
