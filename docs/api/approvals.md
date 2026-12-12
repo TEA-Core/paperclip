@@ -5,6 +5,10 @@ summary: Approval workflow endpoints
 
 Approvals gate certain actions (agent hiring, CEO strategy) behind board review.
 
+Endpoints under `/api/approvals/{approvalId}` require a UUID approval ID. They
+return `404` with `{"error":"Approval not found"}` when the ID is malformed,
+unknown, or inaccessible to the caller.
+
 ## List Approvals
 
 ```
