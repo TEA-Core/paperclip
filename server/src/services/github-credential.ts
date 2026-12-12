@@ -274,7 +274,8 @@ export async function resolveAppInstallationToken(
       return null;
     }
   }
-  const requireExactScope = Boolean(owner && repo) && isReadOnlyRepoPermissions(permissions);
+  const exactReadOnlyPermissions = isReadOnlyRepoPermissions(permissions) ? permissions : null;
+  const requireExactScope = Boolean(owner && repo) && exactReadOnlyPermissions !== null;
 
   const cached = appTokenCache.get(cacheKey);
   if (cached && !isExpired(cached, now)) {
@@ -409,7 +410,10 @@ export async function resolveAppInstallationToken(
   // A read-only single-repo mint (the writer-Auditor assurance shape) is only as narrow as
   // GitHub actually made it: the response must name exactly the requested repository and
   // exactly the requested permissions, or the token is refused — neither returned nor cached.
-  if (requireExactScope && !mintResponseMatchesReadOnlyRepo(tokenResponse, owner!, repo!)) {
+  if (
+    requireExactScope &&
+    !mintResponseMatchesReadOnlyRepo(tokenResponse, owner!, repo!, exactReadOnlyPermissions!)
+  ) {
     logger.warn(
       { companyId, secretName: app.privateKeySecretName, owner, repo },
       "GitHub App minted a token whose scope is not exactly the requested read-only single repo; refusing it",
@@ -640,14 +644,26 @@ export const GITHUB_READ_ONLY_REPO_PERMISSIONS: Readonly<Record<string, string>>
   pull_requests: "read",
 });
 
-/** True when `permissions` is exactly {@link GITHUB_READ_ONLY_REPO_PERMISSIONS}: no other key, no other level. */
-function isReadOnlyRepoPermissions(permissions: unknown): boolean {
+const GITHUB_LEGACY_READ_ONLY_REPO_PERMISSIONS: Readonly<Record<string, string>> = Object.freeze({
+  contents: "read",
+  metadata: "read",
+});
+
+function permissionsExactlyMatch(permissions: unknown, expected: Readonly<Record<string, string>>): boolean {
   if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) return false;
   const entries = Object.entries(permissions);
-  const expected = Object.entries(GITHUB_READ_ONLY_REPO_PERMISSIONS);
+  const expectedEntries = Object.entries(expected);
   return (
-    entries.length === expected.length &&
-    expected.every(([name, level]) => (permissions as Record<string, unknown>)[name] === level)
+    entries.length === expectedEntries.length &&
+    expectedEntries.every(([name, level]) => (permissions as Record<string, unknown>)[name] === level)
+  );
+}
+
+/** True for exactly the legacy or assurance read-only permission shape: no other key, no other level. */
+function isReadOnlyRepoPermissions(permissions: unknown): boolean {
+  return (
+    permissionsExactlyMatch(permissions, GITHUB_LEGACY_READ_ONLY_REPO_PERMISSIONS) ||
+    permissionsExactlyMatch(permissions, GITHUB_READ_ONLY_REPO_PERMISSIONS)
   );
 }
 
@@ -660,6 +676,7 @@ function mintResponseMatchesReadOnlyRepo(
   response: { repositories?: unknown; permissions?: unknown },
   owner: string,
   repo: string,
+  requestedPermissions: Readonly<Record<string, unknown>>,
 ): boolean {
   const repositories = response.repositories;
   if (!Array.isArray(repositories) || repositories.length !== 1) return false;
@@ -667,7 +684,7 @@ function mintResponseMatchesReadOnlyRepo(
   if (typeof granted?.name !== "string" || typeof granted.full_name !== "string") return false;
   if (granted.name.toLowerCase() !== repo.toLowerCase()) return false;
   if (granted.full_name.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) return false;
-  return isReadOnlyRepoPermissions(response.permissions);
+  return permissionsExactlyMatch(response.permissions, requestedPermissions as Readonly<Record<string, string>>);
 }
 
 export async function resolveGitHubTokenCandidatesForRepo(
