@@ -287,6 +287,7 @@ import {
 } from "../services/issue-structured-fields.js";
 import { dedupeSchemaBlocks, scanSchemaFences } from "../services/schema-fence-scanner.js";
 import { getTelemetryClient } from "../telemetry.js";
+import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { isPullOnlyAdapterType } from "../adapters/builtin-adapter-types.js";
 import { isUniqueViolation } from "../db-errors.js";
 import type { StorageService } from "../storage/types.js";
@@ -28251,13 +28252,18 @@ export function issueRoutes(
         const actorAgent = await agentsSvc.getById(actor.agentId);
         if (actorAgent) {
           const model = typeof actorAgent.adapterConfig?.model === "string" ? actorAgent.adapterConfig.model : undefined;
-          trackAgentTaskCompleted(tc, {
+          const person = resolveTelemetryPerson({
+            taskCreatedByUserId: issue.createdByUserId,
+            taskAssignedByUserId: issue.responsibleUserId,
+            runOwnerUserId: req.actor.type === "agent" ? req.actor.onBehalfOfUserId : null,
+          });
+          withTelemetryActor({ companyId: issue.companyId, person }, () => trackAgentTaskCompleted(tc, {
             agentRole: actorAgent.role,
             agentId: actorAgent.id,
-            adapterType: actorAgent.adapterType,
+            adapterType: telemetryAdapterType(actorAgent),
             model,
             taskId: issue.id,
-          });
+          }));
         }
       }
     }

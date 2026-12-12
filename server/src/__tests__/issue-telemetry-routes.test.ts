@@ -261,9 +261,13 @@ describe("issue telemetry routes", () => {
   // request itself takes under 60ms. The pin is dropped so the test uses the
   // config's 15s budget.
   it("emits task-completed telemetry with the agent role, adapter type, and model", async () => {
-    const { scopedTelemetryCompanyId } = await import("../telemetry-company-scope.js");
+    const { scopedTelemetryCompanyId, scopedTelemetryPerson } = await import("../telemetry-company-scope.js");
     const scopedCompanies: Array<string | undefined> = [];
-    mockTrackAgentTaskCompleted.mockImplementationOnce(() => scopedCompanies.push(scopedTelemetryCompanyId()));
+    const scopedPeople: Array<ReturnType<typeof scopedTelemetryPerson>> = [];
+    mockTrackAgentTaskCompleted.mockImplementationOnce(() => {
+      scopedCompanies.push(scopedTelemetryCompanyId());
+      scopedPeople.push(scopedTelemetryPerson());
+    });
     mockAgentService.getById.mockResolvedValue({
       id: "agent-1",
       companyId: "company-1",
@@ -271,6 +275,10 @@ describe("issue telemetry routes", () => {
       adapterType: "codex_local",
       adapterConfig: { model: "claude-sonnet-4-6" },
     });
+    mockIssueService.getById.mockResolvedValue({ ...makeIssue("todo"), createdByUserId: "user-owner" });
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...makeIssue("todo"), createdByUserId: "user-owner", ...patch,
+    }));
 
     const app = await createApp({
       type: "agent",
@@ -292,6 +300,8 @@ describe("issue telemetry routes", () => {
         taskId: "11111111-1111-4111-8111-111111111111",
       });
     });
+    expect(scopedCompanies).toEqual(["company-1"]);
+    expect(scopedPeople).toEqual([{ userId: "user-owner", attributedVia: "task_creator" }]);
   });
 
   it("does not emit agent task-completed telemetry for board-driven completions", async () => {
