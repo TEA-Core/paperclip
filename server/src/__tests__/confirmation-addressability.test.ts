@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, approvals, authUsers, companies, companyMemberships, companySecretProposals,
+  activityLog, agents, approvals, authUsers, chatConversations, chatEndpoints, chatPublications, companies, companyMemberships, companySecretProposals, companySecrets,
   createDb, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractionIdempotencyKeys, issueThreadInteractions, issues, toolActionRequests,
-  toolInvocations, toolOauthStates, toolPolicies,
+  toolApplications, toolConnections, toolInvocations, toolOauthStates, toolPolicies,
 } from "@paperclipai/db";
 import type { Db, EmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import type { NativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -177,6 +177,21 @@ describeDatabase("confirmation addressability", () => {
     expect(await cards(f)).toEqual([expect.objectContaining({ addresseeUserId: variant === "live" ? live : captured })]);
   });
 
+  it("creates an addressed gateway tool approval and refuses the wrong human", async () => {
+    const f = await fixture(); const owner = await member(f); const other = await member(f);
+    await db.update(heartbeatRuns).set({ responsibleUserId: owner }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(toolPolicies).values({ companyId: f.companyId, name: "Ask first", policyType: "require_approval", selectors: { toolName: "mcp-remote-fixture:update_note" } });
+    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "addressability-test-key" });
+    const session = await gateway.createSession({ companyId: f.companyId, agentId: f.agentId, runId: f.runId });
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "n1", body: "review me" } }))
+      .rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [card] = await cards(f);
+    expect(card).toMatchObject({ kind: "request_confirmation", status: "pending", addresseeUserId: owner });
+    await expect(issueThreadInteractionService(db).acceptInteraction({ ...scope(f), goalId: null, projectId: null }, card!.id, {}, { userId: other }))
+      .rejects.toMatchObject({ status: 403 });
+    expect(await cards(f)).toEqual([expect.objectContaining({ id: card!.id, status: "pending", addresseeUserId: owner })]);
+  });
+
   it.each([null, "ghost-owner"])("refuses secret-binding cards before storing an unanswerable proposal: %s", async owner => {
     const f = await fixture(owner); const service = createSecretProposalsService(db);
     const [dependency] = await db.insert(companySecretProposals).values({ companyId: f.companyId, kind: "secret", proposedName: "test/source", proposedKey: "SOURCE", justification: "Test", proposedByAgentId: f.agentId, originRunId: f.runId, expiresAt: new Date(Date.now() + 60_000) }).returning();
@@ -184,6 +199,31 @@ describeDatabase("confirmation addressability", () => {
     expect(await cards(f)).toEqual([]);
     expect(await db.select().from(companySecretProposals).where(and(eq(companySecretProposals.companyId, f.companyId), eq(companySecretProposals.kind, "binding")))).toEqual([]);
     expect(await refusals(f)).toHaveLength(1);
+  });
+
+  it("refuses an ownerless secret binding before the proposal insert is attempted", async () => {
+    const f = await fixture();
+    const [dependency] = await db.insert(companySecretProposals).values({ companyId: f.companyId, kind: "secret", proposedName: "test/source", proposedKey: "SOURCE", justification: "Test", proposedByAgentId: f.agentId, originRunId: f.runId, expiresAt: new Date(Date.now() + 60_000) }).returning();
+    await db.execute(sql`CREATE FUNCTION reject_binding_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.kind = 'binding' THEN RAISE EXCEPTION 'binding insert reached before addressability check'; END IF;
+        RETURN NEW;
+      END $$`);
+    await db.execute(sql`CREATE TRIGGER reject_binding_insert BEFORE INSERT ON company_secret_proposals
+      FOR EACH ROW EXECUTE FUNCTION reject_binding_insert()`);
+    try {
+      await expect(createSecretProposalsService(db).createBinding({ companyId: f.companyId, heartbeatRunId: f.runId }, {
+        secretProposalId: dependency!.id, configPath: "access.SOURCE", justification: "Bind", bindingTargetPolicy: "self_and_reports",
+      })).rejects.toMatchObject({ status: 422, details: { code: "interaction_unaddressable" } });
+      expect(await db.select().from(companySecrets).where(eq(companySecrets.companyId, f.companyId))).toEqual([]);
+      expect(await db.select().from(companySecretProposals).where(and(eq(companySecretProposals.companyId, f.companyId), eq(companySecretProposals.kind, "binding")))).toEqual([]);
+      expect(await cards(f)).toEqual([]);
+      expect(await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.companyId))).toEqual([]);
+      expect(await refusals(f)).toHaveLength(1);
+    } finally {
+      await db.execute(sql`DROP TRIGGER reject_binding_insert ON company_secret_proposals`);
+      await db.execute(sql`DROP FUNCTION reject_binding_insert()`);
+    }
   });
 
   it("allows an ownerless binding proposal with no origin issue and no confirmation", async () => {
@@ -271,6 +311,45 @@ describeDatabase("confirmation addressability", () => {
     expect(await synchronizeCompletedProviderPlan({ db, execution, event }))
       .toMatchObject({ status: "approval_failed", confirmationId: null });
     expect(await cards(f)).toEqual([expect.objectContaining({ id: first!.confirmationId, addresseeUserId: owner })]);
+  });
+
+  it("does not replay an addressed legacy-shaped plan row after its owner disappears", async () => {
+    const f = await fixture(); const owner = await member(f);
+    await db.update(heartbeatRuns).set({ responsibleUserId: owner }).where(eq(heartbeatRuns.id, f.runId));
+    const execution = { binding: { ...f, issueId: f.issueId }, task: { workMode: "planning" }, executionMode: "plan", planningContext: { baseRevisionId: null }, provider: { kind: "codex" } } as unknown as NativeExecutionInput;
+    const event = { sourceEventId: randomUUID(), turnId: "turn", eventType: "plan.updated", payload: { complete: true, planId: "addressed-legacy-shape", revision: 1, markdown: "# Plan\n\nDo the work." } };
+    const first = await synchronizeCompletedProviderPlan({ db, execution, event });
+    await db.update(issueThreadInteractions).set({ requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone" })
+      .where(eq(issueThreadInteractions.id, first!.confirmationId!));
+    await db.update(heartbeatRuns).set({ responsibleUserId: null }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await synchronizeCompletedProviderPlan({ db, execution, event }))
+      .toMatchObject({ status: "approval_failed", confirmationId: null });
+    expect(await cards(f)).toEqual([expect.objectContaining({ id: first!.confirmationId, addresseeUserId: owner })]);
+  });
+
+  it("does not enqueue chat publication for an ownerless legacy plan replay", async () => {
+    const f = await fixture(); const owner = await member(f);
+    const applicationId = randomUUID(); const connectionId = randomUUID();
+    await db.insert(toolApplications).values({ id: applicationId, companyId: f.companyId, applicationKey: `chat:slack:${f.issueId}`, name: "Review channel", type: "chat", status: "active" });
+    await db.insert(toolConnections).values({ id: connectionId, companyId: f.companyId, applicationId, name: "Review channel", uid: `chat-${connectionId}`, connectionPurpose: "channel", transport: "chat_sdk", status: "active", enabled: true });
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId: f.companyId, connectionId, provider: "slack", publicId: randomUUID(), assignedAgentId: f.agentId, status: "active", capabilities: {
+      threads: true, directMessages: true, nativeStreaming: false, messageEdits: true, messageDeletes: false,
+      reactions: true, files: true, cards: true, actions: true, modals: true, slashCommands: true,
+      ephemeralMessages: true, proactiveDirectMessages: true,
+    } }).returning();
+    await db.insert(chatConversations).values({ companyId: f.companyId, endpointId: endpoint!.id, issueId: f.issueId,
+      externalConversationId: `review-${f.issueId}`, externalThreadId: `review:thread:${f.issueId}`, externalLabel: "Review thread", state: "active" });
+    const service = issueThreadInteractionService(db);
+    const input = confirmation({ idempotencyKey: `runner-plan-approval:v1:${f.runId}:1`, resolverPolicy: "human_only",
+      addresseeUserId: owner, sourceRunId: f.runId });
+    const actor = { agentId: f.agentId, runId: f.runId };
+    const card = await service.create(scope(f), input, actor);
+    expect(await db.select().from(chatPublications).where(eq(chatPublications.issueId, f.issueId))).toHaveLength(1);
+    await db.delete(chatPublications).where(eq(chatPublications.issueId, f.issueId));
+    await db.update(issueThreadInteractions).set({ requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone", addresseeUserId: null })
+      .where(eq(issueThreadInteractions.id, card.id));
+    expect(await service.create(scope(f), { ...input, addresseeUserId: null }, actor)).toMatchObject({ id: card.id });
+    expect(await db.select().from(chatPublications).where(eq(chatPublications.issueId, f.issueId))).toEqual([]);
   });
 
 
