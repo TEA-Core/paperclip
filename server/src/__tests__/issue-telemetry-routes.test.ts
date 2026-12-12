@@ -261,6 +261,9 @@ describe("issue telemetry routes", () => {
   // request itself takes under 60ms. The pin is dropped so the test uses the
   // config's 15s budget.
   it("emits task-completed telemetry with the agent role, adapter type, and model", async () => {
+    const { scopedTelemetryCompanyId } = await import("../telemetry-company-scope.js");
+    const scopedCompanies: Array<string | undefined> = [];
+    mockTrackAgentTaskCompleted.mockImplementationOnce(() => scopedCompanies.push(scopedTelemetryCompanyId()));
     mockAgentService.getById.mockResolvedValue({
       id: "agent-1",
       companyId: "company-1",

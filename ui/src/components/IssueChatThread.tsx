@@ -1,4 +1,5 @@
 import { createUuid } from "@/lib/uuid";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
 import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 import { useCurrentWorkspaceRetry, useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "./WorkspaceBaseRefRecovery";
@@ -279,7 +280,15 @@ import {
 } from "./IssueRecoveryActionCard";
 import { SourceTrustBadge } from "./SourceTrustBadge";
 import { CommentAttributionChip } from "./CommentAttributionChip";
+import {
+  ActorProfileIdentity,
+  CommentKvLabelsBar,
+  resolveActorProfileAttribution,
+} from "./CommentStructuredMeta";
+import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { resolveCommentAttribution } from "../lib/comment-attribution";
+import { safeExternalHttpUrl } from "../lib/safe-url";
 
 interface IssueChatMessageContext {
   feedbackDataSharingPreference: FeedbackDataSharingPreference;
@@ -568,6 +577,7 @@ interface IssueChatThreadProps {
   hasOlderComments?: boolean;
   comments: IssueChatComment[];
   interactions?: IssueThreadInteraction[];
+  onboardingWelcomeAnimation?: import("@/lib/onboarding-chat").WelcomeAnimation;
   /** App-authoritative resources interleaved by the default task thread. */
   documents?: IssueDocumentSummary[];
   workProducts?: IssueWorkProduct[];
@@ -644,6 +654,7 @@ interface IssueChatThreadProps {
     attachmentIds?: string[],
     clientRequestId?: string,
     runSettings?: ComposerRunSettings,
+    nativeCommand?: "swarm",
   ) => Promise<void>;
   onCancelRun?: () => Promise<void>;
   stopPending?: boolean;
@@ -1910,11 +1921,7 @@ function IssueChatProviderActivity({
                 typeof entry === "object" && entry !== null
                   ? (entry as Record<string, unknown>)
                   : {};
-              const href =
-                typeof source.url === "string" &&
-                /^https?:\/\//.test(source.url)
-                  ? source.url
-                  : null;
+              const href = safeExternalHttpUrl(source.url);
               return (
                 <div key={String(source.sourceId ?? index)}>
                   {href ? (
@@ -2075,6 +2082,7 @@ function IssueChatUserMessage({
     onCancelQueued,
     onDeleteComment,
     currentUserId,
+    userLabelMap,
     userProfileMap,
   } = useContext(IssueChatCtx);
   const custom = message.metadata.custom as Record<string, unknown>;
@@ -2086,6 +2094,15 @@ function IssueChatUserMessage({
     typeof custom.authorName === "string" ? custom.authorName : null;
   const authorUserId =
     typeof custom.authorUserId === "string" ? custom.authorUserId : null;
+  const actorProfile =
+    typeof custom.actorProfile === "string" ? custom.actorProfile : null;
+  const commentKvLabels =
+    custom.kvLabels && typeof custom.kvLabels === "object" && !Array.isArray(custom.kvLabels)
+      ? (custom.kvLabels as Record<string, string>)
+      : null;
+  const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
+    ? (custom.schemaBlocks as SchemaBlock[])
+    : null;
   const queued =
     custom.queueState === "queued" || custom.clientStatus === "queued";
   const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
@@ -2114,7 +2131,14 @@ function IssueChatUserMessage({
   } = resolveIssueChatHumanAuthor({
     authorName,
     authorUserId,
+    actorProfile,
     currentUserId,
+    userProfileMap,
+  });
+  const profileAttribution = resolveActorProfileAttribution({
+    actorProfile,
+    authorUserId,
+    userLabelMap,
     userProfileMap,
   });
   const authorAvatar = (
@@ -2150,9 +2174,13 @@ function IssueChatUserMessage({
           isCurrentUser ? "justify-end" : "justify-start",
         )}
       >
-        <span className="text-sm font-medium text-foreground">
-          {resolvedAuthorName}
-        </span>
+        {profileAttribution ? (
+          <ActorProfileIdentity attribution={profileAttribution} showAvatar={false} />
+        ) : (
+          <span className="text-sm font-medium text-foreground">
+            {resolvedAuthorName}
+          </span>
+        )}
         <SourceTrustBadge sourceTrust={sourceTrust} artifactLabel="comment" />
         {followUpRequested ? (
           <Badge
@@ -2222,6 +2250,11 @@ function IssueChatUserMessage({
               message={message}
               onAccent={isCurrentUser && !queued}
             />
+            <StandaloneSchemaBlockList
+              markdown={getThreadMessageCopyText(message)}
+              schemaBlocks={commentSchemaBlocks}
+            />
+            <CommentKvLabelsBar kvLabels={commentKvLabels} />
           </div>
         )}
       </div>
@@ -2405,6 +2438,13 @@ function IssueChatAssistantMessage({
   const agentIcon = agentId ? agentMap?.get(agentId)?.icon : undefined;
   const commentId =
     typeof custom.commentId === "string" ? custom.commentId : null;
+  const commentKvLabels =
+    custom.kvLabels && typeof custom.kvLabels === "object" && !Array.isArray(custom.kvLabels)
+      ? (custom.kvLabels as Record<string, string>)
+      : null;
+  const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
+    ? (custom.schemaBlocks as SchemaBlock[])
+    : null;
   const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
     ? custom.sourceTrust
     : null;
@@ -2674,6 +2714,11 @@ function IssueChatAssistantMessage({
             ) : (
               <div className="min-w-0 max-w-full space-y-3">
                 <IssueChatAssistantParts message={message} hasCoT={false} />
+                <StandaloneSchemaBlockList
+                  markdown={copyText}
+                  schemaBlocks={commentSchemaBlocks}
+                />
+                <CommentKvLabelsBar kvLabels={commentKvLabels} />
                 {notices.length > 0 ? (
                   <div className="space-y-2">
                     {notices.map((notice, index) => (
@@ -6233,12 +6278,14 @@ export function IssueChatThread({
     onRefresh: onRefreshLatestComments,
   });
   const sendComposerComment = useCallback<IssueChatThreadProps["onAdd"]>(
-    async (body, reopen, reassignment, attachmentIds, clientRequestId, runSettings) => {
+    async (body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand) => {
       pendingSubmitScrollRef.current = true;
       clientRequestId ??= createUuid();
       const attempt = beginSubmission(clientRequestId, undefined, reopen);
       try {
-        await (runSettings
+        await (nativeCommand
+          ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand)
+          : runSettings
           ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings)
           : onAdd(body, reopen, reassignment, attachmentIds, clientRequestId));
       } catch (error) {
@@ -6714,7 +6761,7 @@ export function IssueChatThread({
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <IssueChatCtx.Provider value={chatCtx}>
-        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4")}>
+        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4", ANALYTICS_MASK_CLASS)}>
           {resolvedShowJumpToLatest ? (
             <div className="flex justify-end">
               <button

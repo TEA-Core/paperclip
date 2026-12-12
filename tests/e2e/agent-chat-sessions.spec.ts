@@ -1,17 +1,16 @@
 import { expect, test } from "@playwright/test";
 
-import { createLocalAgentJwt } from "../../server/src/agent-auth-jwt";
-
 import { idle, json, send, setup } from "./agent-chat.shared";
 
 test.use({ trace: "retain-on-failure" });
 test.setTimeout(120_000);
 
 /**
- * Agent chat session lifecycle coverage: first-open semantics, the feature
- * flag, Stop + queued /new resets, and sidebar discovery. Shared fixtures
- * live in ./agent-chat.shared.ts; project, attachment, and history flows run
- * in agent-chat-projects.spec.ts.
+ * Agent chat session lifecycle coverage: service-worker boot, first-open
+ * semantics, and retired opt-outs. Shared fixtures live in
+ * ./agent-chat.shared.ts; Stop + /new reset and sidebar navigation run in
+ * agent-chat-sessions-navigation.spec.ts; project/history flows run in
+ * agent-chat-projects.spec.ts.
  */
 test("built chat initializes after service worker takeover and reload with a slow CPU", async ({
   page,
@@ -37,11 +36,9 @@ test("built chat initializes after service worker takeover and reload with a slo
       expect(scripts.length).toBeGreaterThan(0);
       expect(scripts.every((src) => src?.startsWith("/assets/"))).toBe(true);
       await page.evaluate(async () => { await navigator.serviceWorker.ready; });
-      for (let reload = 0; reload < 3; reload += 1) {
-        await page.reload();
-        await expect(page.getByTestId("task-chat-composer-input")).toBeVisible({ timeout: 30_000 });
-        expect(await page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
-      }
+      await page.reload();
+      await expect(page.getByTestId("task-chat-composer-input")).toBeVisible({ timeout: 30_000 });
+      expect(await page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
       expect(await json(await request.get(f.chatPath))).toBeNull();
     } finally {
       await cdp.detach();

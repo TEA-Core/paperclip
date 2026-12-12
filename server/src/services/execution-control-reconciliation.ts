@@ -1,3 +1,4 @@
+import { settledHeartbeat } from "./heartbeat/agent-status.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -1028,7 +1029,10 @@ export async function reconcileAbandonedExecutionControl(
           }
           await tx
             .update(agents)
-            .set({ status: "idle", updatedAt: now })
+            // A run settling records a heartbeat, as finalizeAgentStatus does, so
+            // the changed-rows agent rule (recovery/changed-tasks.ts) does not
+            // read it as a pause or resume and re-check the agent's whole backlog.
+            .set({ status: "idle", lastHeartbeatAt: settledHeartbeat(now), updatedAt: now })
             .where(
               and(
                 eq(agents.id, run.agentId),

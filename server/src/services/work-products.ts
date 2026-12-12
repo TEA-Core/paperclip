@@ -1,9 +1,12 @@
+import { logger } from "../middleware/logger.js";
+import { emitArtifactCreatedAfterCommit } from "./product-telemetry.js";
+import { or } from "drizzle-orm";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { executionWorkspaces, heartbeatRunEvents, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRunEvents, issues, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
 import type { IssueWorkProduct } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
@@ -24,6 +27,14 @@ import { stripServerProvenance } from "./pr-delivery-provenance.js";
 
 type IssueWorkProductRow = typeof issueWorkProducts.$inferSelect;
 type WorkProductTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+async function lockWorkProductIssues(tx: WorkProductTransaction, scopes: Array<{ companyId: string; issueId: string }>) {
+  const unique = [...new Map(scopes.map(scope => [`${scope.companyId}:${scope.issueId}`, scope])).values()];
+  const rows = await tx.select({ id: issues.id }).from(issues).where(or(...unique.map(scope =>
+    and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId)))))
+    .orderBy(issues.id).for("update");
+  if (rows.length !== unique.length) throw unprocessable("Work product tasks must exist in their bound companies.");
+}
 
 async function validateExecutionWorkspace(
   tx: WorkProductTransaction,
@@ -327,7 +338,7 @@ export function workProductService(
               ),
             );
         }
-        return await tx
+        const created = await tx
           .insert(issueWorkProducts)
           .values({
             ...data,
@@ -337,6 +348,18 @@ export function workProductService(
           })
           .returning()
           .then((rows) => rows[0] ?? null);
+        if (created) {
+          const task = await tx.transaction(async (read) => (await read
+            .select({ createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
+            .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))))[0] ?? null)
+            .catch((err: unknown) => {
+              logger.warn({ err, issueId }, "failed to read task owner for artifact telemetry");
+              return null;
+            });
+          emitArtifactCreatedAfterCommit({ companyId, type: created.type, provider: created.provider, creationFlow: "direct",
+            task, runOwnerUserId: null });
+        }
+        return created;
       });
       return row ? toIssueWorkProduct(row) : null;
     },

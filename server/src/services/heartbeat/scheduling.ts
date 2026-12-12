@@ -76,6 +76,12 @@ import type { createHeartbeatQueue } from "./queue.js";
 import type { createHeartbeatRetries, HeartbeatRetryDependencies } from "./retries.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { NativeSessionGoalControl } from "../../vendor/paperclip-runner/index.js";
+import {
+  eligibleDeferredMonitorCondition,
+  nextIssueMonitorAtSelectSql,
+  nextIssueMonitorWhereCondition,
+  resolveScheduledMonitorDeferralUpdate,
+} from "./issue-monitor-deferral.js";
 
 type HeartbeatQueue = ReturnType<typeof createHeartbeatQueue>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -442,6 +448,7 @@ export function createHeartbeatScheduling(
     agentId: string | null;
     runId: string | null;
     activitySource: "manual" | "scheduled";
+    onExecutionDeferred?: (cause: string, recoveryActionId?: string | null) => void;
   }) {
     const episodeKey = `${input.claimed.id}:${input.clearReason}:${input.scheduledAtIso}:${input.claim.armGeneration}`;
     const reviewPathLost =
@@ -646,6 +653,7 @@ export function createHeartbeatScheduling(
       wakeOutcome = input.claim.recoveryOutcome;
     } else {
       const ownerWakeKey = `issue-monitor-recovery:${episodeKey}`;
+      let executionDeferredCause: string | null = null;
       const ownerWakeAlreadySent = await issueMonitorRecoveryWakeAlreadySent({
         companyId: input.claimed.companyId,
         agentId: input.claimed.assigneeAgentId!,
@@ -667,6 +675,16 @@ export function createHeartbeatScheduling(
           }
         }
         return enqueueWakeup(input.claimed.assigneeAgentId!, {
+          issueStateGuard: {
+            statuses: [input.claimed.status],
+            assigneeAgentId: input.claimed.assigneeAgentId!,
+            monitorNextCheckAt: input.scheduledAtIso,
+            monitorWakeRequestedAt: input.claimed.monitorWakeRequestedAt!.toISOString(),
+            onExecutionDeferred: (cause, recoveryActionId) => {
+              executionDeferredCause = cause;
+              input.onExecutionDeferred?.(cause, recoveryActionId);
+            },
+          },
           source: "automation",
           triggerDetail: "system",
           reason: "issue_monitor_recovery",
@@ -706,6 +724,11 @@ export function createHeartbeatScheduling(
         if (isPermanentIssueMonitorOwnerRefusal(err)) return null;
         throw err;
       });
+      // A recovery hold is temporary. Keep the episode claim retryable so the
+      // monitor can wake its owner once reconciliation releases the hold.
+      if (!wakeResult && executionDeferredCause) {
+        return { recoveryOutcome: "owner_wake_deferred" as const };
+      }
       // enqueueWakeup returns null when it skipped the wake (e.g. the owner does not accept
       // on-demand wakes). Never record or report a queued wake that was not queued.
       wakeOutcome = wakeResult ? "owner_wake_queued" : "owner_wake_not_queued";
@@ -770,6 +793,8 @@ export function createHeartbeatScheduling(
     // on this transaction, so they commit or roll back with the clear and the
     // exhaustion row. Realtime publications wait until the transaction commits.
     const postCommitPublications: ActivityPublication[] = [];
+    let recoveryDeferredCause: string | null = null;
+    let recoveryDeferredActionId: string | null = null;
     try {
       const result = await db.transaction(async (tx) => {
         await tx.execute(
@@ -810,7 +835,15 @@ export function createHeartbeatScheduling(
           agentId: input.agentId,
           runId: input.runId,
           activitySource: input.activitySource,
+          onExecutionDeferred: (cause, recoveryActionId) => {
+            recoveryDeferredCause = cause;
+            recoveryDeferredActionId = recoveryActionId ?? null;
+          },
         });
+
+        if (recovery.recoveryOutcome === "owner_wake_deferred") {
+          return { outcome: "skipped" as const, reason: "monitor_recovery_deferred" };
+        }
 
         await notifyIssueReviewState(tx, { companyId: input.claimed.companyId, issueId: input.claimed.id });
         const cleared = await tx
@@ -863,19 +896,29 @@ export function createHeartbeatScheduling(
         }, postCommitPublications);
         return { outcome: "skipped" as const, reason: input.clearReason };
       });
+      if (result.reason === "monitor_recovery_deferred") {
+        const blockerCause = recoveryDeferredCause &&
+          ([...EXECUTION_RECONCILIATION_CAUSES, "execution_owner_active"] as readonly string[]).includes(recoveryDeferredCause)
+          ? recoveryDeferredCause : undefined;
+        await releaseIssueMonitorWithDiagnostic(input.claimed, input, {
+          action: "issue.monitor_deferred",
+          reason: "monitor_recovery_deferred",
+          ...(blockerCause ? { blockerCause } : {}),
+          blockerRecoveryActionId: recoveryDeferredActionId,
+          timeoutAt: parseMonitorDate(input.monitor?.timeoutAt ?? null),
+        });
+      }
       for (const publication of postCommitPublications) publishActivity(publication);
       return result;
     } catch (err) {
       if (err instanceof IssueMonitorRearmedDuringRecovery) {
         return { outcome: "skipped" as const, reason: "monitor_rearmed" };
       }
-      await db.transaction(async (tx) => {
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await notifyStatusCardIssueChange(tx, input.claimed.companyId);
-        await tx
-          .update(issues)
-          .set({ monitorWakeRequestedAt: null, updatedAt: new Date() })
-          .where(eq(issues.id, input.claimed.id));
+      await releaseIssueMonitorWithDiagnostic(input.claimed, input, {
+        action: "issue.monitor_dispatch_failed",
+        reason: "monitor_recovery_failed",
+        ...(err instanceof HttpError ? { httpStatus: err.status } : {}),
+        timeoutAt: parseMonitorDate(input.monitor?.timeoutAt ?? null),
       });
       // Unlike a normal fire, which clears on a client error, a recovery refused with a
       // client error defers: the monitor stays armed and a later tick retries. Permanent
@@ -904,7 +947,7 @@ export function createHeartbeatScheduling(
     return {
       ...patch,
       executionPolicy: sql`nullif(${issues.executionPolicy} - 'monitor', '{}'::jsonb)`,
-      executionState: sql`jsonb_set(coalesce(${issues.executionState}, ${JSON.stringify(patch.executionState)}::jsonb),
+      executionState: sql`jsonb_set(coalesce(${issues.executionState}, ${JSON.stringify(patch.executionState)}::jsonb) - 'monitorDeferral',
         '{monitor}', ${JSON.stringify(patch.executionState?.monitor ?? null)}::jsonb)`,
     };
   }
@@ -921,15 +964,31 @@ export function createHeartbeatScheduling(
     input: Pick<Parameters<typeof dispatchClaimedIssueMonitor>[1],
       "now" | "actorType" | "actorId" | "boardApiKeyId" | "agentId" | "runId" | "activitySource">,
     diagnostic: { action: "issue.monitor_deferred" | "issue.monitor_dispatch_failed";
-      reason: string; blockerCause?: string; httpStatus?: number },
+      reason: string; blockerCause?: string; blockerRecoveryActionId?: string | null;
+      httpStatus?: number; timeoutAt?: Date | null },
   ) {
     const publications: ActivityPublication[] = [];
+    const scheduledAtIso = claimed.monitorNextCheckAt!.toISOString();
+    const resolveReleaseUpdate = (tx: Pick<Db, "select">) =>
+      resolveScheduledMonitorDeferralUpdate(tx, {
+        companyId: claimed.companyId,
+        issueId: claimed.id,
+        executionState: claimed.executionState,
+        scheduledAtIso,
+        now: input.now,
+        activitySource: input.activitySource,
+        reason: diagnostic.reason,
+        blockerRecoveryActionId: diagnostic.blockerRecoveryActionId,
+        timeoutAt: diagnostic.timeoutAt,
+      });
+
     try {
       await db.transaction(async (tx) => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         await notifyStatusCardIssueChange(tx, claimed.companyId);
+        const { patch, quietWindowMs } = await resolveReleaseUpdate(tx as unknown as Db);
         const released = await tx.update(issues)
-          .set({ monitorWakeRequestedAt: null, updatedAt: input.now })
+          .set(patch)
           .where(issueMonitorClaimCondition(claimed)).returning({ id: issues.id });
         if (released.length === 0) return;
         // The issue lock serializes diagnostics from competing scheduler instances.
@@ -937,8 +996,8 @@ export function createHeartbeatScheduling(
         const [recent] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
           eq(activityLog.companyId, claimed.companyId), eq(activityLog.entityType, "issue"),
           eq(activityLog.entityId, claimed.id), eq(activityLog.action, diagnostic.action),
-          gte(activityLog.createdAt, new Date(Date.now() - 5 * 60_000)),
-          sql`${activityLog.details}->>'nextCheckAt' = ${claimed.monitorNextCheckAt!.toISOString()}`,
+          gte(activityLog.createdAt, new Date(Date.now() - quietWindowMs)),
+          sql`${activityLog.details}->>'nextCheckAt' = ${scheduledAtIso}`,
           sql`${activityLog.details}->>'reason' = ${diagnostic.reason}`,
           sql`coalesce(${activityLog.details}->>'blockerCause', '') = ${diagnostic.blockerCause ?? ""}`,
         )).limit(1);
@@ -947,7 +1006,7 @@ export function createHeartbeatScheduling(
           companyId: claimed.companyId, actorType: input.actorType, actorId: input.actorId,
           boardApiKeyId: input.boardApiKeyId ?? null, agentId: input.agentId, runId: input.runId, action: diagnostic.action,
           entityType: "issue", entityId: claimed.id,
-          details: { nextCheckAt: claimed.monitorNextCheckAt!.toISOString(),
+          details: { nextCheckAt: scheduledAtIso,
             checkedAt: input.now.toISOString(), attemptCount: claimed.monitorAttemptCount ?? 0,
             reason: diagnostic.reason, source: input.activitySource,
             ...(diagnostic.blockerCause ? { blockerCause: diagnostic.blockerCause } : {}),
@@ -962,7 +1021,8 @@ export function createHeartbeatScheduling(
       await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         await notifyStatusCardIssueChange(tx, claimed.companyId);
-        await tx.update(issues).set({ monitorWakeRequestedAt: null, updatedAt: input.now })
+        const { patch } = await resolveReleaseUpdate(tx as unknown as Db);
+        await tx.update(issues).set(patch)
           .where(issueMonitorClaimCondition(claimed));
       });
       logger.warn({ err, issueId: claimed.id }, "issue monitor diagnostic could not be recorded");
@@ -1117,10 +1177,14 @@ export function createHeartbeatScheduling(
         }
       } else {
         let executionDeferredCause: string | null = null;
+        let executionDeferredRecoveryActionId: string | null = null;
         const wake = await enqueueWakeup(targetAgentId, {
           issueStateGuard: { statuses: [claimed.status], assigneeAgentId: claimed.assigneeAgentId,
             monitorNextCheckAt: scheduledAtIso, monitorWakeRequestedAt: claimed.monitorWakeRequestedAt!.toISOString(),
-            onExecutionDeferred: cause => { executionDeferredCause = cause; } },
+            onExecutionDeferred: (cause, recoveryActionId) => {
+              executionDeferredCause = cause;
+              executionDeferredRecoveryActionId = recoveryActionId ?? null;
+            } },
           source: input.source,
           triggerDetail: input.triggerDetail,
           reason: wakeReason,
@@ -1156,7 +1220,11 @@ export function createHeartbeatScheduling(
             ? executionDeferredCause : undefined;
           const reason = executionDeferredCause ? "execution_reconciliation_required" : "monitor_dispatch_deferred";
           await releaseIssueMonitorWithDiagnostic(claimed, input, {
-            action: "issue.monitor_deferred", reason, ...(blockerCause ? { blockerCause } : {}),
+            action: "issue.monitor_deferred",
+            reason,
+            ...(blockerCause ? { blockerCause } : {}),
+            blockerRecoveryActionId: executionDeferredRecoveryActionId,
+            timeoutAt: parseMonitorDate(monitor?.timeoutAt ?? null),
           });
           return { outcome: "skipped" as const, reason };
         }
@@ -1255,8 +1323,10 @@ export function createHeartbeatScheduling(
         }
       }
       await releaseIssueMonitorWithDiagnostic(claimed, input, {
-        action: "issue.monitor_dispatch_failed", reason: "monitor_dispatch_failed",
+        action: "issue.monitor_dispatch_failed",
+        reason: "monitor_dispatch_failed",
         ...(err instanceof HttpError ? { httpStatus: err.status } : {}),
+        timeoutAt: parseMonitorDate(monitor?.timeoutAt ?? null),
       });
       throw err;
     }
@@ -1329,7 +1399,6 @@ export function createHeartbeatScheduling(
         .update(issues)
         .set({
           monitorWakeRequestedAt: now,
-          updatedAt: now,
         })
         .where(
           and(
@@ -1534,6 +1603,7 @@ export function createHeartbeatScheduling(
     return and(
       sql`${issues.monitorNextCheckAt} is not null`,
       lte(issues.monitorNextCheckAt, now),
+      eligibleDeferredMonitorCondition(now),
       issueMonitorEligibleSql(),
       issueMonitorClaimableSql(now),
     )!;
@@ -1671,7 +1741,6 @@ export function createHeartbeatScheduling(
           .update(issues)
           .set({
             monitorWakeRequestedAt: now,
-            updatedAt: now,
           })
           .where(and(eq(issues.id, due.id), noActiveNativeMonitorRun(), issueMonitorFireableSql(now)))
           .returning();
@@ -1731,11 +1800,10 @@ export function createHeartbeatScheduling(
   // was not reported yet (SUP-25400) is due now so the tick records it.
   async function nextIssueMonitorAt(): Promise<number | null> {
     if ((await getSchedulingSuppression(true)).suppressed) return null;
-    const [row] = await db.select({ at: sql<string | null>`min(greatest(${issues.monitorNextCheckAt},
-      ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond'))` })
+    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql() })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
       .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
-        sql`${issues.monitorNextCheckAt} is not null`, issueMonitorEligibleSql()));
+        sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(), issueMonitorEligibleSql()));
     const [unfireable] = await db.select({ at: sql<string | null>`min(${issues.monitorNextCheckAt})` })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
       .where(and(eq(companies.status, "active"), sql`${issues.monitorNextCheckAt} is not null`,

@@ -47,6 +47,7 @@ import { adapterExecutionControls, createAdapterExecutionControl, registerAdapte
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { promptInjectionCorpus } from "./fixtures/prompt-injection-corpus.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
 let db: ReturnType<typeof createDb>, database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, home: string;
 beforeAll(async () => {
   home = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-guard-gateway-")));

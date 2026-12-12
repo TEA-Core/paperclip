@@ -1,3 +1,4 @@
+import { excludeRuntimeFromRemoteGit } from "./agent-instruction-files.js";
 import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -321,11 +322,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     }
     try {
       if (input.target?.kind === "remote") {
-        const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
-        const excluded = await runAdapterExecutionTargetShellCommand(input.runId, input.target,
-          `node -e ${quote(instructionGitExcludeProgram)} ${quote(input.target.remoteCwd)}`,
-          { cwd: input.target.remoteCwd, env: {}, timeoutSec: 15 });
-        if (excluded.exitCode !== 0 || excluded.timedOut) throw new Error("Could not exclude agent files from task Git staging");
+        await excludeRuntimeFromRemoteGit(input.runId, input.target, "Could not exclude agent files from task Git staging");
         const runtime = await transport(row, input.target, false);
         transports.set(key(row), runtime);
         if (input.target.transport === "sandbox") {

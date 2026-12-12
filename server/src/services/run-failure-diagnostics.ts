@@ -46,6 +46,16 @@ export interface RunFailureReportOptions {
    * decision; a scheduled retry owns recovery and reports its own outcome.
    */
   reviewedChatRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a saved-sandbox resume that the provider
+   * answered with an HTTP 5xx, with the same `pending` handshake.
+   */
+  sandboxResumeRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a workspace provider that reported project
+   * storage still pending before any workspace effect, with the same handshake.
+   */
+  workspaceStoragePendingRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {
@@ -415,6 +425,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     if (entry.code === undefined) {
       const reasonCode = read(error, "reasonCode");
       if (typeof reasonCode === "string") entry.code = reasonCode;
+    }
+    if (entry.code === undefined) {
+      const detailCode = read(read(error, "details"), "code");
+      if (typeof detailCode === "string" && /^[a-z][a-z0-9_]{1,99}$/.test(detailCode)) entry.code = detailCode;
     }
     const status = read(error, "status") ?? read(error, "statusCode");
     if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) entry.status = status;

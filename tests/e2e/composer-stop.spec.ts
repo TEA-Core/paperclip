@@ -739,11 +739,24 @@ for (const adapter of ["process", "paperclip_runner"] as const) {
         });
     });
     try {
-      await json(
-        await request.patch("/api/instance/settings/experimental", {
-          data: { enableClassicTaskInterface: false, enableNativeRunner: true },
-        }),
-      );
+      const needsSettingsPatch =
+        originalSettings.enableClassicTaskInterface !== false ||
+        originalSettings.enableNativeRunner !== true;
+      if (needsSettingsPatch) {
+        await json(
+          await request.patch("/api/instance/settings/experimental", {
+            data: { enableClassicTaskInterface: false, enableNativeRunner: true },
+          }),
+        );
+      }
+      await page.route("**/api/instance/settings/experimental", async (route) => {
+        const response = await route.fetch();
+        const settings = await response.json();
+        await route.fulfill({
+          response,
+          json: { ...settings, enableClassicTaskInterface: false, enableNativeRunner: true },
+        });
+      });
       async function agent(name: string) {
         return json(
           await request.post(`/api/companies/${company.id}/agents`, {
@@ -950,7 +963,13 @@ for (const adapter of ["process", "paperclip_runner"] as const) {
         } as ResumeEvidence);
       }
       await menu(page, "Resume subtree");
-      const resumeWake = page.getByRole("dialog").getByRole("checkbox");
+      const resumeDialog = page.getByRole("dialog");
+      const resumeApply = resumeDialog.getByRole("button", {
+        name: "Resume subtree",
+        exact: true,
+      });
+      await expect(resumeApply).toBeEnabled();
+      const resumeWake = resumeDialog.getByRole("checkbox");
       if (adapter === "process") {
         // Stopped legacy work is blocked pending reconciliation. Removing the
         // pause must not promise or request a wake through that recovery gate.
@@ -1158,13 +1177,18 @@ for (const adapter of ["process", "paperclip_runner"] as const) {
       await request.patch(`/api/companies/${company.id}`, {
         data: { status: "archived" },
       });
-      await request.patch("/api/instance/settings/experimental", {
-        data: {
-          enableClassicTaskInterface:
-            originalSettings.enableClassicTaskInterface,
-          enableNativeRunner: originalSettings.enableNativeRunner,
-        },
-      });
+      if (
+        originalSettings.enableClassicTaskInterface !== false ||
+        originalSettings.enableNativeRunner !== true
+      ) {
+        await request.patch("/api/instance/settings/experimental", {
+          data: {
+            enableClassicTaskInterface:
+              originalSettings.enableClassicTaskInterface,
+            enableNativeRunner: originalSettings.enableNativeRunner,
+          },
+        });
+      }
       await testInfo.attach("owned-company-status-metadata", {
         body: statusEvidence,
         contentType: "application/json",

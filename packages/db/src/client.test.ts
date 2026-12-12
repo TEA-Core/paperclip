@@ -499,7 +499,6 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     async () => {
       const connectionString = await createTempDatabase();
 
-
       const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
       try {
         const richMagnetoHash = await migrationHash("0030_rich_magneto.sql");

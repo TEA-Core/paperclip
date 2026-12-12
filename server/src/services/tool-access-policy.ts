@@ -62,6 +62,11 @@ import {
   type CompiledPolicySelector,
   type PolicySelectorIndex,
 } from "./tool-access/policy-selector-index.js";
+import {
+  agentAccessConfiguredSql,
+  readConnectionAccessBoundaries,
+  type ConnectionAccessBoundary,
+} from "./tool-access/connection-access-boundary.js";
 
 class RejectedInvocationAdmission extends Error {
   constructor(readonly decision: ToolAccessDecision) {
@@ -86,6 +91,8 @@ export type ToolAccessContext = {
   catalogVersionHash: string | null;
   catalogSchemaHash: string | null;
   providerType: string | null;
+  connectionTransport: string | null;
+  agentAccessConfigured: boolean;
   applicationKey: string | null;
   upstreamToolName: string | null;
   toolName: string;
@@ -1281,6 +1288,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let upstreamToolName = typeof input.request.upstreamToolName === "string" ? input.request.upstreamToolName : null;
     let riskLevel = asToolRiskLevel(input.request.riskLevel);
     let connectionTransport: string | null = null;
+    let agentAccessConfigured = false;
     let applicationType: string | null = null;
 
     if (catalogEntryId) {
@@ -1323,6 +1331,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             enabled: toolConnections.enabled,
             status: toolConnections.status,
             transport: toolConnections.transport,
+            agentAccessConfigured: agentAccessConfiguredSql(),
           })
           .from(toolConnections)
           .where(eq(toolConnections.id, contextConnectionId)));
@@ -1334,6 +1343,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       applicationId = connection.applicationId;
       connectionTransport = connection.transport;
+      agentAccessConfigured = Boolean(connection.agentAccessConfigured);
     }
     if (applicationId) {
       const contextApplicationId = applicationId;
@@ -1386,6 +1396,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         catalogVersionHash,
         catalogSchemaHash,
         providerType,
+        connectionTransport,
+        agentAccessConfigured,
         applicationKey,
         upstreamToolName,
         toolName: input.request.toolName,
@@ -1440,6 +1452,26 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, ctx.companyId), inArray(toolProfileEntries.profileId, activeProfileIds))))
       : [];
     return { profiles: activeProfiles, entries };
+  }
+
+  async function connectionAccessBoundary(
+    ctx: ToolAccessContext,
+    cache?: ToolAccessDecisionCache,
+  ): Promise<ConnectionAccessBoundary | null> {
+    if (ctx.actorType !== "agent" || !ctx.connectionId) return null;
+    const connectionId = ctx.connectionId;
+    return cachedRead(cache, `connection-access-boundary:${ctx.companyId}:${ctx.agentId ?? "none"}:${connectionId}`, async () => {
+      const boundaries = await readConnectionAccessBoundaries(db, {
+        companyId: ctx.companyId,
+        agentId: ctx.agentId,
+        connectionIds: [connectionId],
+        knownConnections: new Map([[connectionId, {
+          transport: ctx.connectionTransport,
+          agentAccessConfigured: ctx.agentAccessConfigured,
+        }]]),
+      });
+      return boundaries.get(connectionId) ?? null;
+    });
   }
 
   async function explicitGrant(ctx: ToolAccessContext, cache?: ToolAccessDecisionCache, options: { toolTargetedOnly?: boolean } = {}): Promise<boolean> {
@@ -1721,9 +1753,18 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       return decision("deny", "deny_policy_block", "Tool invocation no longer matches this admission.", [], []);
     }
     if (input.consumeRateLimit === true) consumedRateAdmissions.push(...(admittedRates ?? []));
+    const connectionBoundary = await connectionAccessBoundary(ctx, cache);
+    if (ctx.actorType === "agent" && ctx.connectionId && ctx.connectionTransport === "plugin"
+      && !connectionBoundary?.installedForAgent) {
+      return decision("deny", "deny_connection_not_installed",
+        "This connection is not installed for this agent.", [], [], { redactionPlan: redaction.redactionPlan });
+    }
+    const blockedByConnectionInstall = Boolean(
+      connectionBoundary && connectionBoundary.requiresInstall && !connectionBoundary.installedForAgent,
+    );
     const profileState = await effectiveProfiles(ctx, cache);
     const effectiveProfileIds = profileState.profiles.map((profile) => profile.id);
-    const permittedByProfile = profileState.profiles.some((profile) => {
+    const permittedByProfile = !blockedByConnectionInstall && profileState.profiles.some((profile) => {
       const matchingEntries = profileState.entries.filter((entry) => entry.profileId === profile.id && profileEntryMatches(entry, ctx));
       return !matchingEntries.some((entry) => entry.effect === "exclude")
         && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
@@ -1802,6 +1843,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         continue;
       }
       if (policy.policyType === "trust_rule") {
+        if (blockedByConnectionInstall) continue;
         const rule = trustRuleConfig(policy);
         if (!rule || !trustRuleIsActive(policy)) continue;
         if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
@@ -1828,6 +1870,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         // The connection's Ask first control restricts an existing action grant;
         // it must never grant access to agents outside that connection's profile.
         if (["app_gallery_finish", "connection_intent"].includes(String(policy.config?.source)) && !permittedByProfile) continue;
+        if (blockedByConnectionInstall) {
+          if (explicitBlock) {
+            return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+          }
+          return decision("deny", "deny_connection_not_installed",
+            "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+        }
         if (policy.config?.source === "connection_intent" && explicitBlock) {
           return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
         }
@@ -1846,11 +1895,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // application. A grant that names the action, connection or application
     // still applies. Board users keep their operator grants.
     const governedByConnectionProfile = ctx.actorType === "agent" && !!ctx.connectionId && (
-      profileState.profiles.some((profile) => isConnectionAccessProfile(profile, ctx.connectionId))
+      Boolean(connectionBoundary?.requiresInstall || connectionBoundary?.hasManagedProfile)
+      || profileState.profiles.some((profile) => isConnectionAccessProfile(profile, ctx.connectionId))
       || profileState.entries.some((entry) => entry.connectionId === ctx.connectionId || profileEntryMatches(entry, ctx))
     );
     if (await explicitGrant(ctx, cache, { toolTargetedOnly: governedByConnectionProfile })) {
       return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+    }
+    if (blockedByConnectionInstall) {
+      return decision("deny", "deny_connection_not_installed",
+        "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
     const entriesByProfile = new Map<string, Array<typeof toolProfileEntries.$inferSelect>>();
@@ -2237,6 +2291,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         projectId: invocation.issueId ? issueProjectById.get(invocation.issueId) ?? null : null,
         routineId: null,
         gatewayId: null,
+        connectionTransport: null,
+        agentAccessConfigured: false,
         applicationId: invocation.applicationId,
         connectionId: invocation.connectionId,
         catalogEntryId: invocation.catalogEntryId,

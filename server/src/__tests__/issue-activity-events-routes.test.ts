@@ -1,7 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { getTableName } from "drizzle-orm";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildIssueChanges } from "../services/issue-change-receipt.ts";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.ts";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
@@ -159,6 +159,9 @@ function createEmptyRelationReadDb() {
   };
 }
 
+let loadedIssueRoutes!: (typeof import("../routes/issues.js"))["issueRoutes"];
+let loadedErrorHandler!: (typeof import("../middleware/index.js"))["errorHandler"];
+
 async function createApp(db: unknown = createEmptyRelationReadDb()) {
   const { issueRoutes } = await vi.importActual<typeof import("../routes/issues.js")>(
     "../routes/issues.js",
@@ -227,7 +230,7 @@ function issueUpdateWithReceipt<T extends Record<string, unknown>>(issue: T, pat
 }
 
 describe("issue activity event routes", () => {
-  beforeEach(() => {
+  beforeAll(async () => {
     vi.resetModules();
     vi.doUnmock("../services/access.js");
     vi.doUnmock("../services/activity-log.js");
@@ -241,6 +244,15 @@ describe("issue activity event routes", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     registerModuleMocks();
+    const [{ issueRoutes }, { errorHandler }] = await Promise.all([
+      vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
+      vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
+    ]);
+    loadedIssueRoutes = issueRoutes;
+    loadedErrorHandler = errorHandler;
+  }, 30_000);
+
+  beforeEach(() => {
     vi.clearAllMocks();
     mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
@@ -440,6 +452,7 @@ describe("issue activity event routes", () => {
             "to": "high",
           },
         },
+        "channelPath": null,
         "comment": null,
         "companyId": "company-1",
         "createdByUserId": "local-board",

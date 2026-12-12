@@ -1,7 +1,9 @@
+import { trackCloudPostHogEvent, trackCloudTrialExposure } from "../telemetry.js";
 import { and, eq, ne, sql, notInArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, companyOnboardingSeeds, goals, issues, projects } from "@paperclipai/db";
-import type { ApplyOnboardingSeed } from "@paperclipai/shared";
+import { agents, companyOnboardingSeeds, goals, toolConnections, issues, projects } from "@paperclipai/db";
+import { resolveCloudTrialModel, type ApplyOnboardingSeed } from "@paperclipai/shared";
+import { getDefaultCloudTrialInferenceController } from "./cloud-trial-inference.js";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { findActiveServerAdapter } from "../adapters/registry.js";
 import { agentService } from "./agents.js";
@@ -9,17 +11,10 @@ import { createAgentLifecycle, scheduleAgentLifecycle } from "./agent-lifecycle.
 import { withDedicatedDbConnection } from "@paperclipai/db";
 import { PAPERCLIP_CORE_SKILL_KEYS } from "./company-skills.js";
 import { goalService } from "./goals.js";
-import { projectService } from "./projects.js";
 import { issueService } from "./issues.js";
+import { projectService } from "./projects.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
-
-/**
- * The project the seeded first task lands in, matching the name the tenant's
- * own first-run wizard uses so a later manual run reuses it instead of
- * creating a second "Onboarding" project.
- */
-export const ONBOARDING_SEED_PROJECT_NAME = "Onboarding";
 
 /**
  * Role assigned to the seeded lead agent. The seed's own `agent.role` is
@@ -27,6 +22,7 @@ export const ONBOARDING_SEED_PROJECT_NAME = "Onboarding";
  * structural `ceo` key the org chart and default-instructions lookup read.
  */
 const SEEDED_AGENT_ROLE = "ceo";
+export const ONBOARDING_SEED_PROJECT_NAME = "Onboarding";
 
 /**
  * Adapter the seeded agent is created with. Mirrors the teams-catalog default
@@ -188,27 +184,59 @@ export function onboardingSeedService(db: Db) {
     const agentSvc = agentService(dbx);
     const agentName = seed.agent?.name.trim() || null;
     const agentRole = seed.agent?.role?.trim() || null;
-    // 2. Agent → the customer's first hire, the lead the first task is
-    //    assigned to.
+    // Agent → the customer's first hire and initial chat partner.
     let agentId = await resolveTargetAgentId(dbx, companyId, existing?.agentId ?? null);
     if (agentName) {
       if (agentId) {
         await agentSvc.update(agentId, { name: agentName, title: agentRole });
       } else {
-        const adapterType = seededAgentAdapterType();
+        const effectiveOnboarding = await getDefaultCloudTrialInferenceController().resolveOnboardingConfig(dbx);
+        const actorUserId = audit?.actorType === "user" ? audit.actorId : null;
+        trackCloudTrialExposure({
+          surface: "onboarding_seed",
+          userId: actorUserId,
+          companyId,
+          enabledOverride: effectiveOnboarding.trialInferenceEnabled,
+          onboardingVariantOverride: effectiveOnboarding.onboardingVariant,
+        });
+        const existingAiConnections = effectiveOnboarding.trialInferenceEnabled
+          ? await dbx
+              .select({ id: toolConnections.id })
+              .from(toolConnections)
+              .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.connectionPurpose, "ai")))
+              .limit(1)
+          : [];
+        const useCloudTrial =
+          effectiveOnboarding.trialInferenceEnabled && existingAiConnections.length === 0;
+        const adapterType = useCloudTrial ? "paperclip_runner" : seededAgentAdapterType();
+        const trialModel = resolveCloudTrialModel(process.env.PAPERCLIP_CLOUD_TRIAL_MODEL);
+        const adapterConfig = useCloudTrial
+          ? {
+              ...seededAgentAdapterConfig("paperclip_runner"),
+              provider: "opencode",
+              model: trialModel,
+            }
+          : seededAgentAdapterConfig(adapterType);
         const created = await createAgentLifecycle(dbx).requestHire(companyId, {
           name: agentName,
           role: SEEDED_AGENT_ROLE,
           title: agentRole,
           adapterType,
-          adapterConfig: seededAgentAdapterConfig(adapterType),
-          runtimeConfig: {},
+          adapterConfig,
+          runtimeConfig: useCloudTrial ? { cloudTrialInference: true } : {},
           permissions: {},
           status: "idle",
           spentMonthlyCents: 0,
           lastHeartbeatAt: null,
-        }, { createdByUserId: audit?.actorType === "user" ? audit.actorId : null });
+        }, { createdByUserId: actorUserId });
         agentId = created.id;
+        if (useCloudTrial) {
+          trackCloudPostHogEvent(
+            "cloud_trial.started",
+            { source: "onboarding_seed", model: trialModel },
+            { userId: actorUserId, companyId },
+          );
+        }
       }
     }
 

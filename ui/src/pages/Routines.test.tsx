@@ -6,7 +6,8 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { FolderListResult, Issue, RoutineListItem } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Routines, buildRoutineGroups, buildRoutineSections, sortRoutines } from "./Routines";
+import { Routines, buildRoutineGroups, buildRoutineSections } from "./Routines";
+import { sortRoutines } from "../lib/routine-list-data";
 
 let currentSearch = "";
 

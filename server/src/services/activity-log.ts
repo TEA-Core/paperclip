@@ -1,3 +1,4 @@
+import { isDashboardActivity } from "./responsibility-privacy.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isTransactionHandle } from "./db-handle.js";
@@ -82,7 +83,15 @@ export interface LogActivityInput {
 }
 
 
-export async function createActivityDetailsRedactor(db: Db) {
+export type ActivityDetailsRedactor = (
+  details: Record<string, unknown> | null,
+) => Record<string, unknown> | null;
+
+export interface PersistActivityOptions {
+  redactor?: ActivityDetailsRedactor;
+}
+
+export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDetailsRedactor> {
   const currentUserRedactionOptions = {
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   };
@@ -178,20 +187,33 @@ export async function resolveResponsibleUserIdForActivity(db: Db, input: LogActi
 export function publishActivity(publication: ActivityPublication) {
   const finish = beginRunPhase("execution.realtime");
   try {
-  publishLiveEvent({
-    companyId: publication.companyId,
-    type: "activity.logged",
-    payload: publication.payload,
-  });
-  if (publication.pluginEvent) publishPluginDomainEvent(publication.pluginEvent);
-  } catch (error) {
-    finish(true);
-    throw error;
+    if (isDashboardActivity(publication.payload.entityType)) {
+      // The company bus carries only an invalidation. Each viewer fetches their own data.
+      publishLiveEvent({
+        companyId: publication.companyId,
+        type: "activity.logged",
+        payload: { action: "responsibility.dashboard_changed", entityType: "responsibility" },
+      });
+      return;
+    }
+    publishLiveEvent({
+      companyId: publication.companyId,
+      type: "activity.logged",
+      payload: publication.payload,
+    });
+    if (publication.pluginEvent) publishPluginDomainEvent(publication.pluginEvent);
   } finally { finish(); }
 }
 
-export async function persistActivity(db: Db, input: LogActivityInput, receipt?: { id: string }) {
-  const redactedDetails = await redactActivityDetails(db, input.authorization ? { ...input.details, permissionDecision: input.authorization, ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}) } : input.details ?? null);
+async function prepareActivityRow(
+  db: Db,
+  input: LogActivityInput,
+  redactor?: ActivityDetailsRedactor,
+) {
+  const rawDetails = input.authorization
+    ? { ...input.details, permissionDecision: input.authorization, ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}) }
+    : input.details ?? null;
+  const redactedDetails = redactor ? redactor(rawDetails) : await redactActivityDetails(db, rawDetails);
   const run = await lookupActivityRun(db, input);
   // An issue.updated run id is ownership proof, so only an authenticated run
   // claim is stamped there: an agent JWT is minted for one run, and
@@ -224,39 +246,32 @@ export async function persistActivity(db: Db, input: LogActivityInput, receipt?:
   }
   // Only stamp board_api_key_id when it is a real key id; a dangling reference would trip the
   // `activity_log_board_api_key_id_board_api_keys_id_fk` foreign key and cost us the whole audit row.
-  const boardApiKeyId = isUuidLike(input.boardApiKeyId ?? "") ? input.boardApiKeyId : null;
-  const insert = (runner: Db) => runner.insert(activityLog).values({
-    ...(receipt ? { id: receipt.id } : {}),
-    companyId: input.companyId,
-    actorType: input.actorType,
-    actorId: input.actorId,
-    action: input.action,
-    entityType: input.entityType,
-    entityId: input.entityId,
-    agentId: input.agentId ?? null,
-    runId,
-    boardApiKeyId,
-    responsibleUserId,
-    details: redactedDetails,
-  }).returning({ id: activityLog.id });
-  // On a caller-owned transaction the audit shares the caller's fate: a nested
-  // db.transaction would only open a savepoint, letting a failed insert roll back
-  // alone while a caller that swallows the error still commits its mutation.
-  const [activity] = input.entityType === "issue"
-    ? isTransactionHandle(db)
-      ? await notifyDeliveryWork(db, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`).then(async () => {
-        if (input.runId && input.action === "issue.updated" && ["done", "cancelled"].includes(String(input.details?.status)))
-          await notifyActiveRunSilence(db, { companyId: input.companyId, runId: input.runId });
-        return insert(db);
-      })
-      : await db.transaction(async tx => {
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
-        if (input.runId && input.action === "issue.updated" && ["done", "cancelled"].includes(String(input.details?.status)))
-          await notifyActiveRunSilence(tx, { companyId: input.companyId, runId: input.runId });
-        return insert(tx as unknown as Db);
-      })
-    : await insert(db);
+  const boardApiKeyId = isUuidLike(input.boardApiKeyId ?? "") ? input.boardApiKeyId ?? null : null;
+  return { input, redactedDetails, responsibleUserId, runId, boardApiKeyId };
+}
 
+async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInput) {
+  if (input.entityType !== "issue") return;
+  await notifyDeliveryWork(runner, DELIVERY_QUEUES.mcpEvents, `task:${input.entityId}`);
+  if (
+    input.runId &&
+    input.action === "issue.updated" &&
+    ["done", "cancelled"].includes(String(input.details?.status))
+  ) {
+    await notifyActiveRunSilence(runner, {
+      companyId: input.companyId,
+      runId: input.runId,
+    });
+  }
+}
+
+function buildActivityPublication(
+  input: LogActivityInput,
+  redactedDetails: Record<string, unknown> | null,
+  responsibleUserId: string | null,
+  runId: string | null,
+  boardApiKeyId: string | null,
+): ActivityPublication {
   const payload = {
     issueId: input.issueId ?? (input.entityType === "issue" ? input.entityId : null),
     actorType: input.actorType,
@@ -289,14 +304,70 @@ export async function persistActivity(db: Db, input: LogActivityInput, receipt?:
         },
       }
     : null;
+  return {
+    companyId: input.companyId,
+    payload,
+    pluginEvent,
+  };
+}
+
+function buildActivityLogRow(
+  prepared: Awaited<ReturnType<typeof prepareActivityRow>>,
+  receipt?: { id: string },
+) {
+  const { input, redactedDetails, responsibleUserId, runId, boardApiKeyId } = prepared;
+  return {
+    ...(receipt ? { id: receipt.id } : {}),
+    companyId: input.companyId,
+    actorType: input.actorType,
+    actorId: input.actorId,
+    action: input.action,
+    entityType: input.entityType,
+    entityId: input.entityId,
+    agentId: input.agentId ?? null,
+    runId,
+    boardApiKeyId,
+    responsibleUserId,
+    details: redactedDetails,
+  };
+}
+
+export async function persistActivity(
+  db: Db,
+  input: LogActivityInput,
+  receipt?: { id: string },
+  options?: PersistActivityOptions,
+) {
+  const prepared = await prepareActivityRow(
+    db,
+    input,
+    options?.redactor,
+  );
+  const insert = (runner: Db) =>
+    runner
+      .insert(activityLog)
+      .values(buildActivityLogRow(prepared, receipt))
+      .returning({ id: activityLog.id });
+  const insertIssueActivity = async (runner: Db) => {
+    await notifyIssueActivitySideEffects(runner, input);
+    return insert(runner);
+  };
+  const [activity] =
+    input.entityType === "issue"
+      ? isTransactionHandle(db)
+        ? await insertIssueActivity(db)
+        : await db.transaction(async (tx) => insertIssueActivity(tx as unknown as Db))
+      : await insert(db);
 
   return {
     activity,
-    publication: {
-      companyId: input.companyId,
-      payload,
-      pluginEvent,
-    } satisfies ActivityPublication,
+    publication: buildActivityPublication(
+      input,
+      prepared.redactedDetails,
+      prepared.responsibleUserId,
+      prepared.runId,
+      prepared.boardApiKeyId,
+    ),
   };
 }
 
@@ -319,6 +390,7 @@ export async function logActivity(
   db: Db,
   input: LogActivityInput,
   postCommitPublications?: ActivityPublication[],
+  options?: PersistActivityOptions,
 ) {
   try {
     const { activity, publication } = await persistBestEffortActivity(db, input);
@@ -411,4 +483,43 @@ export async function logActivityInTransactionBestEffort(
       "activity log write failed; the audited mutation is unaffected",
     );
   }
+}
+
+export async function logActivitiesBatch(
+  db: Db,
+  inputs: LogActivityInput[],
+  postCommitPublications?: ActivityPublication[],
+  options?: PersistActivityOptions,
+) {
+  if (inputs.length === 0) return [];
+  if (inputs.length === 1) {
+    const single = await logActivity(db, inputs[0]!, postCommitPublications, options);
+    return single ? [single] : [];
+  }
+
+  const redactor = options?.redactor ?? await createActivityDetailsRedactor(db);
+  const preparedRows = await Promise.all(inputs.map((input) => prepareActivityRow(db, input, redactor)));
+  const insertBatch = async (runner: Db) => {
+    for (const { input } of preparedRows) await notifyIssueActivitySideEffects(runner, input);
+    return runner.insert(activityLog)
+      .values(preparedRows.map((prepared) => buildActivityLogRow(prepared)))
+      .returning({ id: activityLog.id });
+  };
+  const hasIssueEntity = preparedRows.some(({ input }) => input.entityType === "issue");
+  const insertedActivities = hasIssueEntity && !isTransactionHandle(db)
+    ? await db.transaction(async (tx) => insertBatch(tx as unknown as Db))
+    : await insertBatch(db);
+
+  for (const prepared of preparedRows) {
+    const publication = buildActivityPublication(
+      prepared.input,
+      prepared.redactedDetails,
+      prepared.responsibleUserId,
+      prepared.runId,
+      prepared.boardApiKeyId,
+    );
+    if (postCommitPublications) postCommitPublications.push(publication);
+    else publishActivity(publication);
+  }
+  return insertedActivities;
 }
