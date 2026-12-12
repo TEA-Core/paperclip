@@ -47,6 +47,13 @@ async function settleClock(server: Awaited<ReturnType<typeof startMaintenanceSer
   }
   return server.settled();
 }
+async function seedDecisionUser(fixture: ReturnType<typeof createDb>, companyId: string) {
+  const userId = randomUUID();
+  await fixture.insert(authUsers).values({ id: userId, name: "Maintenance decision owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+  await fixture.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
+    status: "active", membershipRole: "member" });
+  return userId;
+}
 function receipt(queries: Array<{ protocol: string; sql: string; fingerprint: string }>) {
   const groups = new Map<string, { fingerprint: string; protocol: string; calls: number; tables: string[] }>();
   for (const query of queries) {
@@ -257,8 +264,12 @@ describeDatabase("assembled maintenance server production wiring", () => {
         if new.title = 'Attention after goal failure' then new.updated_at = now() - interval '91 days'; end if; return new; end$$`);
       await fixture.$client.unsafe(`create trigger maintenance_age_isolation_attention before insert on issue_thread_interactions for each row execute function maintenance_age_isolation_attention()`);
       const issue = await server.api<{ id: string }>("POST", `/companies/${companyId}/issues`, { title: "Independent attention owner", status: "todo" });
+      const decisionUserId = await seedDecisionUser(fixture, companyId);
       const card = await server.api<{ id: string }>("POST", `/issues/${issue.id}/interactions`, { kind: "request_confirmation", title: "Attention after goal failure",
-        resolverPolicy: "human_only", continuationPolicy: "none", payload: { version: 1, prompt: "Choose a color?" } });
+        resolverPolicy: "human_only", addresseeUserId: decisionUserId, continuationPolicy: "none", payload: { version: 1, prompt: "Choose a color?" } });
+      // Retention scans legacy pool cards. First prove the HTTP producer requires a reachable user,
+      // then model the historical unaddressed row that the retention worker must still archive.
+      await fixture.$client`update issue_thread_interactions set addressee_user_id=null where id=${card.id}`;
       await server.advance(1_000); await settleClock(server);
       const [archived] = await fixture.$client`select archived_reason, archived_at is not null as archived from decision_retention where source_id=${card.id}`;
       expect(archived).toMatchObject({ archived_reason: "idle_ttl", archived: true });
@@ -735,14 +746,17 @@ describeDatabase("assembled maintenance server production wiring", () => {
       await server.settled();
       const company = await server.api<{ id: string }>("POST", "/companies", { name: "Attention ingress" });
       const issue = await server.api<{ id: string }>("POST", `/companies/${company.id}/issues`, { title: "Await human decision", status: "todo" });
+      const decisionUserId = await seedDecisionUser(fixture, company.id);
       await fixture.$client.unsafe(`create or replace function maintenance_age_attention() returns trigger language plpgsql as $$begin
         if new.title = 'Overdue ordinary human decision' then new.updated_at = now() - interval '91 days'; end if;
         return new; end$$`);
       await fixture.$client.unsafe(`create trigger maintenance_age_attention before insert on issue_thread_interactions for each row execute function maintenance_age_attention()`);
       const card = await server.api<{ id: string }>("POST", `/issues/${issue.id}/interactions`, {
-        kind: "request_confirmation", title: "Overdue ordinary human decision", resolverPolicy: "human_only",
+        kind: "request_confirmation", title: "Overdue ordinary human decision", resolverPolicy: "human_only", addresseeUserId: decisionUserId,
         continuationPolicy: "none", payload: { version: 1, prompt: "Choose the preferred color?" },
       });
+      // Existing pool cards remain eligible for retention after the guarded HTTP producer runs.
+      await fixture.$client`update issue_thread_interactions set addressee_user_id=null where id=${card.id}`;
       await server.advance(30_000); await settleClock(server);
       const [archived] = await fixture.$client`select company_id, source_kind, archived_reason, archived_by_type,
         archived_at is not null as archived, archive_version from decision_retention where source_id=${card.id}`;
@@ -782,8 +796,9 @@ describeDatabase("assembled maintenance server production wiring", () => {
         await server.settled();
         const company = await server.api<{ id: string }>("POST", "/companies", { name: "Merge ingress" });
         const issue = await server.api<{ id: string }>("POST", `/companies/${company.id}/issues`, { title: "Merge task", status: "todo" });
+        const decisionUserId = await seedDecisionUser(fixture, company.id);
         const card = await server.api<{ id: string }>("POST", `/issues/${issue.id}/interactions`, {
-          kind: "request_confirmation", title: "Merge maintenance/example#39?", resolverPolicy: "human_only",
+          kind: "request_confirmation", title: "Merge maintenance/example#39?", resolverPolicy: "human_only", addresseeUserId: decisionUserId,
           continuationPolicy: "none", payload: { version: 1, prompt: "Merge the PR?" },
         });
         await server.advance(30_000); await settleClock(server);
