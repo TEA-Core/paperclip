@@ -20,6 +20,7 @@ import {
 } from "./github-commit-details.js";
 import type { ImportIssueWorkProductRow } from "./import-write-types.js";
 import { workProductLinkAuthorPatch, type WorkProductLinkAuthor } from "./work-product-links.js";
+import { stripServerProvenance } from "./pr-delivery-provenance.js";
 
 type IssueWorkProductRow = typeof issueWorkProducts.$inferSelect;
 type WorkProductTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -330,6 +331,7 @@ export function workProductService(
           .insert(issueWorkProducts)
           .values({
             ...data,
+            metadata: stripServerProvenance(data.metadata),
             companyId,
             issueId,
           })
@@ -401,7 +403,16 @@ export function workProductService(
 
         return await tx
           .update(issueWorkProducts)
-          .set({ ...patch, ...workProductLinkAuthorPatch(existing, patch, writer), updatedAt: new Date() })
+          .set({
+            ...patch,
+            ...workProductLinkAuthorPatch(existing, patch, writer),
+            ...(patch.metadata !== undefined
+              ? { metadata: stripServerProvenance(patch.metadata) }
+              : patch.issueId !== undefined || patch.companyId !== undefined || patch.url !== undefined || patch.externalId !== undefined
+                ? { metadata: stripServerProvenance(existing.metadata) }
+                : {}),
+            updatedAt: new Date(),
+          })
           .where(eq(issueWorkProducts.id, id))
           .returning()
           .then((rows) => rows[0] ?? null);
@@ -439,7 +450,7 @@ export function workProductService(
           : false,
         healthStatus: row.healthStatus,
         summary: row.summary ?? null,
-        metadata: row.metadata ?? null,
+        metadata: stripServerProvenance(row.metadata),
         executionWorkspaceId: row.executionWorkspaceId ?? null,
         runtimeServiceId: row.runtimeServiceId ?? null,
         createdByRunId: row.createdByRunId ?? null,

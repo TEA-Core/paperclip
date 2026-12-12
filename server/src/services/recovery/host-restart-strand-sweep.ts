@@ -712,6 +712,7 @@ export async function sweepHostRestartStrandedIssues(input: HostRestartStrandSwe
 
   const facts = new Map<string, HostRestartStrandFacts>();
   for (const candidate of candidates) {
+    await runRecoverySweepIssue(candidate, "recovery.host_restart_strand_sweep", async () => {
     const liveRun = await hasLiveRun(db, candidate.companyId, candidate.id);
 
     const latestRunRow = await db
@@ -788,6 +789,7 @@ export async function sweepHostRestartStrandedIssues(input: HostRestartStrandSwe
         : null;
 
     facts.set(candidate.id, { ...cheapFacts, skipFacts });
+    });
   }
 
   const plan = planHostRestartStrandRepairs({ candidates, facts, now, cap, detectedBootId: bootId });

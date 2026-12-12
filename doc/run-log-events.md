@@ -1097,49 +1097,24 @@ row lock is skipped. Reporting is best effort under the existing 60-second contr
 bound; the sink can finish later and emit a late event. The `native_session_lease_lost`
 control classification stays unchanged. The labels grant no recovery, result,
 Stop, provider-work or payment authority and do not establish a hosted failure cause.
+Run-log events are rows in the `heartbeat_run_events` table
+(`packages/db/src/schema/heartbeat_run_events.ts`). They stay in the instance
+database. They are not Paperclip Telemetry events and not OpenTelemetry
+exports, and they need no operator endpoint. See `rules/data-paths.mdc` for how
+the three data paths differ.
+This file does not list events or their payloads. Each event is defined where
+it is written: search for the event name as a quoted string under `server/src`
+and `packages` to find its producer and payload. Payload limits are defined in
+`server/src/services/heartbeat/run-log.ts`; the storage codec lives in
+`packages/db/src/run-event-payload.ts`. The server appends events through
+`appendRunEvent` in `server/src/services/heartbeat.ts`.
 
 ## Payload storage
 
-Structured events in this guide remain in `heartbeat_run_events`. When the
-instance's existing file storage uses S3, new stdout/stderr NDJSON logs use the
-same stack bucket and configured prefix under `run-logs/`, with existing run
-references in Postgres. Local-disk instances remain local. Raw provider
-traces have their own restricted, encrypted object path. See
+Structured events remain in `heartbeat_run_events`. When the instance's existing
+file storage uses S3, new stdout/stderr NDJSON logs use the same stack bucket
+and configured prefix under `run-logs/`, with existing run references in
+Postgres. Local-disk instances remain local. Raw provider traces have their own
+restricted, encrypted object path. See
 [run evidence storage](run-evidence-storage.md) for batching, durability,
 configuration, migration, retention, and qualification boundaries.
-
-### Event commit stall diagnostics
-
-A Runner event commit stall records the first safe error code in the error and
-up to three nested `cause` objects. This retains database and transport codes
-when an adapter wraps the original error. Each code has the existing 80-character
-identifier limit. If no safe code exists, the diagnostic uses the outer error's
-safe name. It never copies exception messages, SQL, or query arguments. Cyclic or
-long cause chains stop at the same four-object limit.
-
-This only improves the recorded cause. Event acknowledgement, replay integrity,
-the bounded stall policy, and operator recovery requirements stay unchanged.
-
-A later successful continuation does not establish the cause of an earlier
-failure that recorded only `Error`.
-
-### Failure cause of generic run failures
-
-A run that fails with a generic code (`adapter_failed`, `setup_failed`) keeps
-that code, because callers compare against it, and records
-`resultJson.failureCause`: one identifier of at most 80 characters
-(`[A-Za-z0-9_.:-]`). For a thrown error it is the provider's HTTP status
-(`provider_http_429`) or category, else the first safe code in the error and up
-to three nested `cause` objects (`40001`, `ECONNRESET`, the same extraction as
-the Runner's event commit stall diagnostics), else the error's class name. For
-an adapter result without a code it is the error family, `signal_<name>`,
-`process_cancellation_failed`, `exit_code_<n>` or `adapter_reported_error`. It
-never copies message text. The server's failure log line carries the same
-cause, and the board's run list shows it, for example "adapter failed (40001)".
-Older rows have no cause and read as before.
-
-Run error text keeps SQL statements off the board: a Drizzle `Failed query:`
-statement and its parameters, or unwrapped statement text with `$n`
-placeholders, is replaced with "Database query failed (<cause>)". The wrapper
-text before the statement is kept.
-

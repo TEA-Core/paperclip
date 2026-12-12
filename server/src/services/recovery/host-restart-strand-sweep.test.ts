@@ -341,6 +341,30 @@ describe("planHostRestartStrandRepairs", () => {
   });
 });
 
+describe("host-restart per-card fact isolation", () => {
+  it.each([true, false])("continues after fact gathering fails (bad card first: %s)", async failingFirst => {
+    const bad = makeCandidate({
+      id: "bad", executionState: executionStateWithMonitor({ attemptCount: 5, maxAttempts: 5 }), monitorAttemptCount: 5,
+    });
+    const good = { ...bad, id: "good" };
+    const escalated: string[] = [];
+    const report = await sweepHostRestartStrandedIssues({
+      db: makeFakeDb({
+        candidates: failingFirst ? [bad, good] : [good, bad],
+        liveRunQueue: [], latestRunRows: [makeLatestRun()], escalationRows: [],
+      }),
+      now: NOW, resolveBootId: async () => BOOT_NEW,
+      gatherStrandSkipFacts: async (_db, candidate) => {
+        if (candidate.id === "bad") throw new Error("card fact failure");
+        return { ...NO_SKIP_FACTS };
+      },
+      escalateIssue: async (_db, candidate) => { escalated.push(candidate.id); return true; },
+    });
+    expect(escalated).toEqual(["good"]);
+    expect(report.escalated).toEqual(["good"]);
+  });
+});
+
 describe("buildHostRestartStrandEscalationComment", () => {
   it("names the reason and boot, and keys the notice to the source run", () => {
     const comment = buildHostRestartStrandEscalationComment({

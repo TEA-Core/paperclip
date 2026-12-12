@@ -35,6 +35,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createAuthorityGuard, ladderIsTerminallyApproved } from "../services/merge-arming.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+import { prDeliveryServerProvenance } from "../services/pr-delivery-provenance.js";
 
 const mockResolveSecretValue = vi.hoisted(() => vi.fn());
 const mockGetByName = vi.hoisted(() => vi.fn());
@@ -386,12 +387,13 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       .set({ sourceIssueId: issueId })
       .where(eq(executionWorkspaces.id, executionWorkspaceId));
     // SUP-21902: recorded delivery merge commit for the Tier 2 origin guard.
+    const metadata = { prNumber: 404, repository: "TEA-Core/paperclip", headRef: branchName, mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" };
     await db.insert(issueWorkProducts).values({
       companyId, issueId, type: "pull_request", provider: "github",
       externalId: "TEA-Core/paperclip#404", title: "PR #404 TEA-Core/paperclip",
       url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
       reviewState: "none", isPrimary: true, healthStatus: "unknown",
-      metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+      metadata: { ...metadata, serverProvenance: prDeliveryServerProvenance({ ...metadata, companyId, issueId, host: "github.com" }) },
       authorType: "user", authorUserId: "board-user-1",
     });
 
@@ -570,12 +572,13 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       .set({ sourceIssueId: parentIssueId })
       .where(eq(executionWorkspaces.id, executionWorkspaceId));
     // SUP-21902: recorded delivery merge commit for the Tier 2 origin guard.
+    const metadata = { prNumber: 404, repository: "TEA-Core/paperclip", headRef: branchName, mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" };
     await db.insert(issueWorkProducts).values({
       companyId, issueId: parentIssueId, type: "pull_request", provider: "github",
       externalId: "TEA-Core/paperclip#404", title: "PR #404 TEA-Core/paperclip",
       url: "https://github.com/TEA-Core/paperclip/pull/404", status: "merged",
       reviewState: "none", isPrimary: true, healthStatus: "unknown",
-      metadata: { prNumber: 404, repository: "TEA-Core/paperclip", mergedAt: "2026-08-29T00:11:06Z", mergeCommitSha: "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19" },
+      metadata: { ...metadata, serverProvenance: prDeliveryServerProvenance({ ...metadata, companyId, issueId: parentIssueId, host: "github.com" }) },
       authorType: "user", authorUserId: "board-user-1",
     });
 
@@ -1100,6 +1103,45 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
     expect(await statusOf(issueId)).toBe("in_review");
     expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toHaveLength(0);
     expect(await auditRows(companyId, issueId, "issue.done_tier_declaration_skipped")).toHaveLength(0);
+  });
+
+  it.each(["agent", "system"] as const)("PATCH: resolved final preflight cannot authorize a legacy landing tainted by %s", async (taint) => {
+    const { companyId, reviewerAgentId, issueId, identifier } = await seedIssueAwaitingReview(`F3${taint.toUpperCase()}`);
+    const [product] = await db.select().from(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+    const metadata = { ...product!.metadata };
+    delete metadata.serverProvenance;
+    await db.update(issueWorkProducts).set({ metadata }).where(eq(issueWorkProducts.id, product!.id));
+    await db.insert(activityLog).values([
+      {
+        companyId, actorType: "user", actorId: "board-user-1",
+        action: "issue.work_product_created", entityType: "issue", entityId: issueId,
+        details: { workProductId: product!.id },
+      },
+      {
+        companyId, actorType: taint, actorId: taint === "agent" ? reviewerAgentId : "fixture-system",
+        action: "issue.work_product_updated", entityType: "issue", entityId: issueId,
+        details: { workProductId: product!.id, status: "merged" },
+      },
+    ]);
+    currentActor = agentActor(companyId, reviewerAgentId, await seedRun(companyId, reviewerAgentId, issueId));
+    mockMergedBranch();
+    const before = await db.select().from(issues).where(eq(issues.id, issueId));
+
+    const res = await request(app).patch(`/api/issues/${identifier}`).send({
+      status: "done",
+      comment: "Final review.\n\nkind: review\ndecision: approved",
+      doneTier: {
+        tier: "tier1", reason: "Landing recorded; no consumer probe.",
+        landing: { mode: "landedAtTip", mergeCommit: metadata.mergeCommitSha },
+      },
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toContain("does not belong to this issue");
+    const after = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(after.map(({ updatedAt: _clock, ...row }) => row))
+      .toEqual(before.map(({ updatedAt: _clock, ...row }) => row));
+    expect(await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId))).toEqual([]);
   });
 
   it("PATCH: record_only board close without a participant decision still refuses mechanism C (SUP-23347)", async () => {

@@ -5,6 +5,13 @@ summary: Approval workflow endpoints
 
 Approvals gate certain actions (agent hiring, CEO strategy) behind board review.
 
+Endpoints under `/api/approvals/{approvalId}` require a UUID approval ID.
+After authentication and request-origin checks, a malformed ID returns `404`
+with `{"error":"Approval not found"}` before the approval access lookup. An
+unknown ID returns the same `404` response. An authorized GET of a readable
+approval returns `200`. An invalid or empty bearer token returns `401`.
+A forbidden action returns `403`.
+
 ## List Approvals
 
 ```

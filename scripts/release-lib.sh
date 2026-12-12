@@ -561,6 +561,20 @@ require_on_release_source_branch() {
   fi
 }
 
+require_runner_lockfile_current() {
+  if ! node "$REPO_ROOT/scripts/check-release-runner-lockfile.mjs"; then
+    release_fail "a beta or stable release needs a pnpm-lock.yaml that matches the Runner's manifests at HEAD."
+  fi
+}
+
+require_on_master_branch() {
+  local current_branch
+  current_branch="$(git_current_branch)"
+  if [ "$current_branch" != "master" ]; then
+    release_fail "this release step must run from branch master, but current branch is ${current_branch:-<detached>}."
+  fi
+}
+
 # Promotion channels only republish commits that already shipped on the
 # previous lane, so the source commit must carry that lane's release tag.
 require_channel_tag_at_head() {

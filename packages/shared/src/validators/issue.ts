@@ -53,6 +53,7 @@ import { objectWithoutDefaults } from "./partial.js";
 import { questionSetToAskUserQuestionsPayload } from "../question-set.js";
 
 export const issueSummariesQuerySchema = z.object({
+  navigation: z.literal("true").optional(),
   ids: z.string().transform((value) => value.split(",").map((id) => id.trim().toLowerCase()))
     .pipe(z.array(z.string().guid()).min(1).max(ISSUE_SUMMARIES_MAX_IDS))
     .transform((ids) => [...new Set(ids)]),
@@ -783,6 +784,7 @@ export const retryWorkspaceExportSchema = z.object({
 export const taskRetrySchema = z.object({
   idempotencyKey: z.string().guid(),
   observedRunId: z.string().guid().nullable(),
+  retryAction: z.literal("move_forward").optional(),
 }).strict();
 
 export const recoverWorkspaceSchema = z.object({
@@ -1350,7 +1352,7 @@ export type RecordOnlyDisposition = z.infer<typeof recordOnlyDispositionSchema>;
 
 // This is a request to prove first-review admission, never a close declaration.
 const reviewEntryPreconditionSchema = z.object({
-  kind: z.literal("noRepositoryDelivery"),
+  kind: z.enum(["noRepositoryDelivery", "defaultBranchLanding"]),
   expectedStatusVersion: z.number().int().nonnegative(),
   expectedExecutionWorkspaceId: z.string().uuid(),
   expectedExecutionPolicy: z.record(z.string(), z.unknown()).nullable(),

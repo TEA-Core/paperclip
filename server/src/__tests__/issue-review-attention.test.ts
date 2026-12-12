@@ -23,6 +23,7 @@ import { issueService } from "../services/issues.js";
 import {
   classifyIssueGraphLiveness,
   classifyIssueReviewPaths,
+  createIssueReviewPathClassifier,
 } from "../services/recovery/issue-graph-liveness.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -871,6 +872,39 @@ describe("review liveness status widening (SUP-15713)", () => {
     expect(paths).toEqual(
       expect.arrayContaining([expect.objectContaining({ kind: "execution_participant", agentId: "support-cr" })]),
     );
+  });
+
+  it.each(["in_progress", "todo", "backlog", "blocked"])(
+    "keeps batched and single review paths aligned for a pending stage on %s",
+    (status) => {
+      const now = new Date("2026-11-16T12:00:00Z");
+      const issue = card({ status, executionState: pendingReviewState("support-cr", now.toISOString()) });
+      const input = { issues: [issue], relations: [], agents: [supportCR, cto], participantGraceMs: graceMs, now };
+      const expected = [{ kind: "execution_participant", ref: "support-cr", agentId: "support-cr", userId: null, since: null }];
+      expect(createIssueReviewPathClassifier(input)(issue)).toEqual(expected);
+      expect(classifyIssueReviewPaths(input, issue)).toEqual(expected);
+    },
+  );
+
+  it.each([
+    { status: "paused", companyId },
+    { status: "idle", companyId: "other-company" },
+  ])("does not widen review paths for an unavailable or foreign participant: %j", (participant) => {
+    const now = new Date("2026-11-16T12:00:00Z");
+    const issue = card({ executionState: pendingReviewState("support-cr", now.toISOString()) });
+    const input = { issues: [issue], relations: [], agents: [{ ...supportCR, ...participant }, cto], now };
+    expect(createIssueReviewPathClassifier(input)(issue)).toEqual([]);
+    expect(classifyIssueReviewPaths(input, issue)).toEqual([]);
+    expect(classifyIssueGraphLiveness(input)).toEqual([]);
+  });
+
+  it.each(["done", "cancelled"])("does not return review paths for a fresh pending stage on %s", (status) => {
+    const now = new Date("2026-11-16T12:00:00Z");
+    const issue = card({ status, executionState: pendingReviewState("support-cr", now.toISOString()) });
+    const input = { issues: [issue], relations: [], agents: [supportCR, cto], now };
+    expect(createIssueReviewPathClassifier(input)(issue)).toEqual([]);
+    expect(classifyIssueReviewPaths(input, issue)).toEqual([]);
+    expect(classifyIssueGraphLiveness(input)).toEqual([]);
   });
 
   it("does not produce a review finding when a blocked card still has an unresolved first-class blocker", () => {

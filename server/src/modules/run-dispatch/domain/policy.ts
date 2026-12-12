@@ -106,6 +106,7 @@ export type ScheduledRetryFacts = {
   dispositionRepair: DispositionRepairFacts | null;
   /** A conversation retry must wait for unresolved questions and approvals. */
   pendingResponse?: "interaction" | "approval" | null;
+  continuesNoWorkRunOnBlockedTask?: boolean;
 };
 
 export const MAX_QUEUED_ISSUE_RUN_AGE_MS = 24 * 60 * 60 * 1000;
@@ -123,7 +124,8 @@ export type QueuedRunStalenessErrorCode =
   | "issue_blocked"
   | "issue_review_participant_changed"
   | "issue_continuation_waiting_on_review"
-  | "retry_lineage_invalid";
+  | "retry_lineage_invalid"
+  | "issue_in_backlog";
 
 export type StalenessDecision =
   | { stale: false }
@@ -140,6 +142,7 @@ export type QueuedRunFacts = {
   hasActiveExecutionLease?: boolean;
   hasActiveCheckoutLease?: boolean;
   pendingResponse?: "interaction" | "approval" | null;
+  continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
   dependenciesBlocked?: DependencyBlockFacts | null;
   /** Armed worktree cutoff; a queued run created before it must not dispatch. */
@@ -388,7 +391,7 @@ export function decideScheduledRetryGate(
     };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked") {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask) {
     return { allowed: false, issueId: facts.issueId, errorCode: "issue_blocked",
       reason: "Scheduled replacement suppressed because the task was blocked after recovery",
       details: { issueId: facts.issueId } };
@@ -684,7 +687,16 @@ export function decideQueuedRunStaleness(
     };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.dependenciesBlocked) {
+  if (facts.wakeReason === "issue_assigned" && facts.issueStatus === "backlog") {
+    return {
+      stale: true,
+      errorCode: "issue_in_backlog",
+      reason: "Cancelled because the task moved to backlog before its assignment run could start",
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus },
+    };
+  }
+
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.dependenciesBlocked && !facts.continuesNoWorkRunOnBlockedTask) {
     return { stale: true, errorCode: "issue_dependencies_blocked",
       reason: "Cancelled because issue dependencies became blocked before replacement dispatch",
       details: { issueId: facts.issueId,
@@ -692,7 +704,7 @@ export function decideQueuedRunStaleness(
         unresolvedBlockerCount: facts.dependenciesBlocked.unresolvedBlockerCount } };
   }
 
-  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked") {
+  if (facts.retryReasonKind === "native_safe_replacement" && facts.issueStatus === "blocked" && !facts.continuesNoWorkRunOnBlockedTask) {
     return { stale: true, errorCode: "issue_blocked",
       reason: "Cancelled because the task was blocked before replacement dispatch",
       details: { issueId: facts.issueId } };

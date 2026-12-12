@@ -1,6 +1,6 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
-import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding, taskWorkspaceSelectionSchema, type TaskWorkspaceSelection, type TaskWorkspaceIntent, hasWorkspaceRestoreFailure, deriveProjectUrlKey, WORKSPACE_OVERVIEW_LINKED_ISSUE_LIMIT } from "@paperclipai/shared";
 import { cleanupRemoteWorkspaceAllocation, inspectRemoteWorkspacePersistence, type DestroyRemoteWorkspaceLease } from "./remote-workspace-lifecycle.js";
 import { inspectPluginWorkspace, removePluginWorkspace, restorePluginWorkspace, pluginWorkspaceSupportsMergeAncestry, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { acquireExecutionWorkspaceLifecycleLock, withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
@@ -32,14 +32,12 @@ import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js"
 import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings } from "./task-workspace-lineage.js";
 import { executionWorkspaceRepositoryService, canonicalRepositoryRoot } from "./execution-workspace-repositories.js";
 import { assertSelectedWorkspaceTrust, type TaskWorkspaceCreationTrustContext } from "./task-repository-acquisition.js";
-import { forbidden } from "../errors.js";
+import { forbidden, conflict, notFound, unprocessable } from "../errors.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
-import { taskWorkspaceSelectionSchema, type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import { authorizationService, executionWorkspaceReadSqlCondition, projectReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import type { SQL } from "drizzle-orm";
 import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
+import { notifyTerminalWorkspaceWork, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
 import {
   clearTerminalWorkspaceRetry, readTerminalWorkspaceRetry, recordTerminalWorkspaceFailure, terminalWorkspaceFailure,
   TERMINAL_WORKSPACE_RETRY_KEY, type TerminalWorkspaceFailure,
@@ -92,8 +90,6 @@ import type {
   GitWorktreeBranchAncestryVerdict,
   IssueRecoveryAction,
 } from "@paperclipai/shared";
-import { deriveProjectUrlKey, WORKSPACE_OVERVIEW_LINKED_ISSUE_LIMIT } from "@paperclipai/shared";
-import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import {
   applyIssueExecutionPolicyTransition,
@@ -109,8 +105,11 @@ import {
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import {
+  createPullRequestMergeDetailsResolver,
   extractGitHubPullRequestReferences,
   type GitHubPullRequestReference,
+  setBoundedPullRequestCacheEntry,
+  type PullRequestMergeDetailsResolver,
 } from "./github-pull-request-merge.js";
 import { createGitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryResult } from "./github-workspace-delivery.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -604,6 +603,20 @@ export function clearMetadataReopenPendingConsumption(
   return next;
 }
 
+function terminalWorkspaceTargetFilter(targets: TerminalWorkspaceTargets) {
+  const ids = (values: string[]) => sql.join(values.map(id => sql`${id}::uuid`), sql`, `);
+  const byWorkspace = targets.workspaceIds.length ? sql`${executionWorkspaces.id} in (${ids(targets.workspaceIds)})` : undefined;
+  const byIssue = targets.issueIds.length ? sql`(${executionWorkspaces.sourceIssueId} in (
+      with recursive ancestry(id, parent_id) as (
+        select id, parent_id from ${issues} where id in (${ids(targets.issueIds)})
+        union
+        select parent.id, parent.parent_id from ${issues} parent inner join ancestry on parent.id = ancestry.parent_id
+      ) select id from ancestry)
+    or ${executionWorkspaces.id} in (select execution_workspace_id from ${issues}
+      where id in (${ids(targets.issueIds)}) and execution_workspace_id is not null))` : undefined;
+  return or(byWorkspace, byIssue) ?? sql`false`;
+}
+
 const workspaceSourceKeys = ["providerType", "cwd", "providerRef", "projectId", "projectWorkspaceId", "sourceIssueId", "mode", "strategyType", "branchName", "repoUrl", "baseRef"] as const;
 
 function preserveWorkspaceMetadataForPatch(
@@ -629,7 +642,7 @@ function preserveWorkspaceMetadataForPatch(
     }
     if (patch.metadata !== undefined) {
       nextPatch.metadata = { ...nextPatch.metadata };
-      for (const key of ["workspaceProvider", "workspaceProviderOwner", "workspaceProviderSource", "workspaceProviderDestinationRef", "workspaceProviderBaseSha", "workspaceProviderRemoved", "workspaceProviderBranchMode", "workspaceProviderRemoval", "workspaceProviderRetired", "workspaceProviderRestoration", "lifecycleGeneration", "reopenPendingConsumption", "reopenPendingConsumptionSince"] as const) {
+      for (const key of ["workspaceProvider", "workspaceProviderOwner", "workspaceProviderSource", "workspaceProviderPreparationPlacement", "workspaceProviderDestinationRef", "workspaceProviderBaseSha", "workspaceProviderRemoved", "workspaceProviderBranchMode", "workspaceProviderRemoval", "workspaceProviderRetired", "workspaceProviderRestoration", "lifecycleGeneration", "reopenPendingConsumption", "reopenPendingConsumptionSince"] as const) {
         if (current.metadata?.[key] !== undefined) nextPatch.metadata[key] = current.metadata[key];
         else delete nextPatch.metadata[key];
       }
@@ -713,6 +726,7 @@ export type ExecutionWorkspaceServiceOptions = {
   // before it re-checks the guard under the lifecycle lock.
   afterWorkspaceCompactionMove?: (workspace: ExecutionWorkspaceRow) => Promise<void>;
   inspectGitCloseReadiness?: typeof inspectGitCloseReadiness;
+  resolvePullRequestDetails?: PullRequestMergeDetailsResolver;
 };
 
 function parseGitHubRepository(repoUrl: string | null) {
@@ -1737,6 +1751,11 @@ function toExecutionWorkspace(
   runtimeServices: WorkspaceRuntimeService[] = [],
   deliveryState: ExecutionWorkspaceDeliveryState = "unknown",
 ): ExecutionWorkspace {
+  let metadata = row.metadata ?? null;
+  if (metadata?.workspaceProviderPreparationPlacement !== undefined) {
+    metadata = { ...metadata };
+    delete metadata.workspaceProviderPreparationPlacement;
+  }
   return {
     id: row.id,
     companyId: row.companyId,
@@ -1761,7 +1780,7 @@ function toExecutionWorkspace(
     cleanupEligibleAt: row.cleanupEligibleAt ?? null,
     cleanupReason: row.cleanupReason ?? null,
     config: readExecutionWorkspaceConfig((row.metadata as Record<string, unknown> | null) ?? null),
-    metadata: (row.metadata as Record<string, unknown> | null) ?? null,
+    metadata,
     runtimeServices,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -2389,6 +2408,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
   const recoveryActionsSvc = issueRecoveryActionService(db);
   const resolveWorkspaceDelivery = opts.resolveWorkspaceDelivery ?? createGitHubWorkspaceDeliveryResolver(db);
+  const resolvePullRequestDetails = opts.resolvePullRequestDetails ?? createPullRequestMergeDetailsResolver(db);
   const now = opts.now ?? (() => new Date());
   // The reaper waits this long after an issue tree becomes terminal before it
   // archives the workspace. A value of 0 disables the cooldown, so the reaper
@@ -2478,6 +2498,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // sweep and starves eligible rows behind them. The cursor resets to the start
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: string; id: string } | null = null;
+  const pullRequestStateCache = new Map<
+    string,
+    {
+      details: Awaited<ReturnType<PullRequestMergeDetailsResolver>>;
+      checkedAtMs: number;
+    }
+  >();
+  const pullRequestStateCacheTtlMs = 5 * 60 * 1000;
   const terminalInspections = new Map<string, { revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean }>();
   const terminalWorkspaceDeadlines = new Map<string, number>();
   const isolatedRehomeDeadlines = new Map<string, number>();
@@ -2653,6 +2681,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     ])).filter(reference => pullRequestMatchesWorkspaceRepository(reference, workspace));
   }
 
+  async function cachedDeliveryPullRequestDetails(workspace: ExecutionWorkspaceRow, reference: GitHubPullRequestReference) {
+    const key = `${workspace.companyId}:${reference.owner.toLowerCase()}/${reference.repo.toLowerCase()}#${reference.number}`;
+    const cached = pullRequestStateCache.get(key);
+    if (cached && now().getTime() - cached.checkedAtMs < pullRequestStateCacheTtlMs) return cached.details;
+    const details = await resolvePullRequestDetails(workspace.companyId, reference);
+    setBoundedPullRequestCacheEntry(pullRequestStateCache, key, { details, checkedAtMs: now().getTime() });
+    return details;
+  }
+
   async function workspaceDeliveryCandidate(workspace: ExecutionWorkspaceRow) {
     const binding = readWorkspaceProviderBinding(workspace.metadata);
     if (!binding) return null;
@@ -2709,6 +2746,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     workspace: ExecutionWorkspaceRow,
     git: ExecutionWorkspaceCloseGitReadiness | null,
     precomputedIssueTree?: Awaited<ReturnType<typeof listWorkspaceIssueTree>>,
+    deliveryProof?: Extract<GitHubWorkspaceDeliveryResult, { status: "delivered" }>,
   ) {
     const issueTree = precomputedIssueTree ?? await listWorkspaceIssueTree(workspace);
     const sourceIssue = issueTree.find((issue) => issue.id === workspace.sourceIssueId) ?? null;
@@ -2739,13 +2777,38 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // ancestry inference feed the verdict; absent a PR record the state fails
     // safe to unknown downstream.
     const deliveryPullRequestProducts = await listDeliveryPullRequestProducts(workspace);
+    // Upstream live resolution: a delivered proof, or PR details that name a
+    // merged PR whose head matches this workspace, also proves delivery. The
+    // recorded-marker path below remains for rows that carry the marker.
+    let liveMergedPullRequest = false;
+    if (deliveryProof) {
+      liveMergedPullRequest = deliveryProof.evidence.kind === "merged_pr" && deliveryProof.headSha === workspaceHeadSha;
+    } else if (sourceIssueTerminal) {
+      const references = deliveryPullRequestProducts.flatMap(product => extractGitHubPullRequestReferences([
+        product.url, product.externalId, product.title, product.summary,
+        product.metadata ? JSON.stringify(product.metadata) : null,
+      ])).filter(reference => pullRequestMatchesWorkspaceRepository(reference, workspace));
+      for (const reference of references) {
+        const details = await cachedDeliveryPullRequestDetails(workspace, reference);
+        if (
+          details.state === "merged"
+          && details.headRef === workspace.branchName
+          && details.headSha === workspaceHeadSha
+          && workspaceHeadSha !== null
+        ) {
+          liveMergedPullRequest = true;
+          break;
+        }
+      }
+    }
     // readNullableString returns null for non-strings and for blank/
     // whitespace-only strings, so only a genuine non-blank string mergedAt
     // satisfies the marker (a `false`/`0`/object or "   " must not).
     const hasMergedMarker = (product: (typeof deliveryPullRequestProducts)[number]): boolean =>
       product.status === "merged"
       && readNullableString(product.metadata?.mergedAt) !== null;
-    const hasMergedPullRequestProduct = deliveryPullRequestProducts.some((product) => hasMergedMarker(product));
+    const hasMergedPullRequestProduct = liveMergedPullRequest
+      || deliveryPullRequestProducts.some((product) => hasMergedMarker(product));
     const hasUnmergedPullRequestProduct = deliveryPullRequestProducts.some((product) => !hasMergedMarker(product));
     const aheadOfBase = typeof git?.aheadCount === "number" && git.aheadCount > 0;
     // Head SHAs that recorded merged PRs carry. Terminal cleanup accepts one as
@@ -2754,6 +2817,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       .filter((product) => hasMergedMarker(product))
       .map((product) => readNullableString(product.metadata?.headSha))
       .filter((sha): sha is string => sha !== null);
+    if (liveMergedPullRequest && workspaceHeadSha && !mergedPullRequestHeadShas.includes(workspaceHeadSha)) {
+      mergedPullRequestHeadShas.push(workspaceHeadSha);
+    }
 
     return {
       deliveryState: deriveExecutionWorkspaceDeliveryState({
@@ -2761,6 +2827,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         hasUnmergedPullRequestProduct,
         aheadOfBase,
       }),
+      liveMergedPullRequest,
       sourceIssueTerminal,
       subtreeTerminal,
       cooldownAnchor,
@@ -2904,6 +2971,67 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     }
   }
 
+  type IssueTreeRow = Awaited<ReturnType<typeof listWorkspaceIssueTree>>[number];
+
+  async function readPageIssueTrees(workspaces: Array<Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">>) {
+    const trees = new Map<string, IssueTreeRow[]>();
+    const roots = workspaces.filter(workspace => workspace.sourceIssueId)
+      .map(workspace => ({ companyId: workspace.companyId, issueId: workspace.sourceIssueId! }));
+    if (roots.length === 0) return trees;
+    const rows = await retryIdempotentDatabaseOperation(() => db
+      .select({ id: issues.id, companyId: issues.companyId, parentId: issues.parentId, status: issues.status,
+        completedAt: issues.completedAt, cancelledAt: issues.cancelledAt, updatedAt: issues.updatedAt })
+      .from(issues)
+      .where(sql<boolean>`(${issues.companyId}, ${issues.id}) IN (
+        WITH RECURSIVE issue_tree(company_id, id) AS (
+          SELECT (root->>'companyId')::uuid, (root->>'issueId')::uuid FROM jsonb_array_elements(${JSON.stringify(roots)}::jsonb) root
+          UNION
+          SELECT child.company_id, child.id FROM ${issues} child
+          JOIN issue_tree parent ON child.parent_id = parent.id AND child.company_id = parent.company_id
+        )
+        SELECT company_id, id FROM issue_tree
+      )`));
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const children = new Map<string, typeof rows>();
+    for (const row of rows) {
+      if (!row.parentId) continue;
+      const siblings = children.get(row.parentId);
+      if (siblings) siblings.push(row); else children.set(row.parentId, [row]);
+    }
+    for (const workspace of workspaces) {
+      const root = workspace.sourceIssueId ? byId.get(workspace.sourceIssueId) : undefined;
+      if (!root || root.companyId !== workspace.companyId) { trees.set(workspace.id, []); continue; }
+      const tree: IssueTreeRow[] = [];
+      const seen = new Set<string>();
+      const stack = [root];
+      while (stack.length) {
+        const row = stack.pop()!;
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        tree.push({ id: row.id, status: row.status, completedAt: row.completedAt, cancelledAt: row.cancelledAt, updatedAt: row.updatedAt });
+        for (const child of children.get(row.id) ?? []) if (child.companyId === workspace.companyId) stack.push(child);
+      }
+      trees.set(workspace.id, tree);
+    }
+    return trees;
+  }
+
+  async function readPageActiveRunWorkspaces(workspaces: Array<Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">>) {
+    if (workspaces.length === 0) return new Set<string>();
+    const pairs = workspaces.map(workspace => ({ id: workspace.id, companyId: workspace.companyId, sourceIssueId: workspace.sourceIssueId }));
+    const rows = await db.execute<{ id: string }>(sql`SELECT workspace.id::text AS id
+      FROM jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS workspace(id uuid, "companyId" uuid, "sourceIssueId" uuid)
+      WHERE EXISTS (
+        SELECT 1 FROM ${issues} linked
+        JOIN ${heartbeatRuns} live_run ON live_run.company_id = linked.company_id
+          AND live_run.id IN (linked.checkout_run_id, linked.execution_run_id)
+          AND live_run.status IN ('queued', 'running')
+        WHERE linked.company_id = workspace."companyId"
+          AND (linked.execution_workspace_id = workspace.id OR linked.id = workspace."sourceIssueId")
+      )`);
+    return new Set(rows.map(row => row.id));
+  }
+
   async function workspaceHasActiveRun(workspace: Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">) {
     const linkedIssues = await db
       .select({
@@ -2955,6 +3083,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     isWriteTarget: (fresh: FenceableWorkspaceRow) => boolean;
     onSkip: () => T;
     skipLog?: { event: string; message: string };
+    sweepOwned?: boolean;
     write: (context: { tx: DbTransaction; fresh: FenceableWorkspaceRow }) => Promise<T>;
   }): Promise<T> {
     return withExecutionWorkspaceLifecycleLock(db, input.workspaceId, async (tx) => {
@@ -2987,7 +3116,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         }
         return input.onSkip();
       }
-      await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.workspaceId}`));
+      if (!input.sweepOwned) await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.workspaceId}`));
       return input.write({ tx, fresh });
     });
   }
@@ -3007,11 +3136,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // snapshot.
   async function clearReopenPendingConsumptionUnderLock(
     workspaceId: string,
-    options: { expectedGeneration: number; requireStaleSinceBefore?: Date; requireNonTerminalSourceIssueId?: string },
+    options: { expectedGeneration: number; requireStaleSinceBefore?: Date; requireNonTerminalSourceIssueId?: string; sweepOwned?: boolean },
   ): Promise<boolean> {
     return fenceLifecycleGenerationWrite<boolean>({
       workspaceId,
       expectedGeneration: options.expectedGeneration,
+      sweepOwned: options.sweepOwned,
       isWriteTarget: (fresh) => {
         if (!metadataHasReopenPendingConsumption(fresh.metadata)) return false;
         if (options.requireStaleSinceBefore) {
@@ -3302,6 +3432,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return fenceLifecycleGenerationWrite<{ cleaned: boolean; warnings: string[]; skippedReopened?: boolean }>({
       workspaceId: workspace.id,
       expectedGeneration: capturedGeneration,
+      sweepOwned: true,
       isWriteTarget: (fresh) => isClosedExecutionWorkspaceStatus(fresh.status),
       skipLog: {
         event: "execution_workspace.cleanup_skipped",
@@ -3455,6 +3586,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return fenceLifecycleGenerationWrite<boolean>({
       workspaceId: input.workspaceId,
       expectedGeneration: input.capturedGeneration,
+      sweepOwned: true,
       isWriteTarget: (fresh) => isClosedExecutionWorkspaceStatus(fresh.status),
       skipLog: {
         event: "execution_workspace.cleanup_failed_write_skipped",
@@ -4621,7 +4753,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // `compact: false` skips workspace compaction and compaction-trash deletion
     // for this sweep only. Pending compactions keep their deadlines, so a later
     // sweep runs them.
-    sweepTerminalWorkspaces: async (limit = 500, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean } = {}) => {
+    sweepTerminalWorkspaces: async (limit = 500, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => {
       // Skip this sweep while another sweep runs. A concurrent sweep would share
       // the cursor and the boundary and could corrupt the rotation state. A
       // skipped tick is safe: the next tick runs the sweep with intact state.
@@ -4720,13 +4852,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       // predicate uses the same (updatedAt, id) order as the query, so each
       // sweep advances past the rows it already inspected instead of re-reading
       // the oldest ineligible candidates.
-      const cursor = terminalSweepCursor;
+      const targets = options.targets;
+      const cursor = targets ? null : terminalSweepCursor;
       // Freeze an upper bound on updatedAt at the start of each rotation. Without
       // a bound, a steady stream of newer candidates keeps every page full, so
       // the cursor never reaches the end and never resets, and older candidates
       // that became eligible are never revisited. The frozen bound makes the
       // rotation cover a finite set, so the cursor always reaches a short page.
-      if (!cursor) {
+      if (!targets && !cursor) {
         terminalSweepBoundary = now();
         terminalWorkspaceDeadlines.clear();
         isolatedRehomeDeadlines.clear();
@@ -4776,17 +4909,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             eq(executionWorkspaces.strategyType, "git_worktree"))
           : undefined,
       );
-      const scanFilter = and(
-        baseCandidateFilter,
-        boundaryFilter,
-        cursorFilter,
-        or(
+      const scanFilter = targets ? and(baseCandidateFilter, terminalWorkspaceTargetFilter(targets))
+        : and(baseCandidateFilter, boundaryFilter, cursorFilter, or(
           sourceTerminal,
           sql<boolean>`${executionWorkspaces.metadata}->>${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY} = 'true'`,
           nonTerminalMaintenanceFilter,
-        ),
-      );
-      const candidates = await db
+        ));
+      const candidateQuery = db
         .select({ workspace: executionWorkspaces, cursorAt: sql<string>`${executionWorkspaces.updatedAt}::text`, sourceIssueStatus: issues.status })
         .from(executionWorkspaces)
         .innerJoin(issues, and(
@@ -4794,15 +4923,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           eq(issues.companyId, executionWorkspaces.companyId),
         ))
         .where(scanFilter)
-        .orderBy(asc(executionWorkspaces.updatedAt), asc(executionWorkspaces.id))
-        .limit(limit);
+        .orderBy(asc(executionWorkspaces.updatedAt), asc(executionWorkspaces.id));
+      const candidates = await (targets ? candidateQuery : candidateQuery.limit(limit));
       // Advance the cursor to this page's last row. A short page means the scan
       // reached the end of the bounded candidate set, so reset the cursor and
       // the bound to start a new rotation on the next sweep.
-      if (candidates.length < limit) {
+      if (!targets && candidates.length < limit) {
         terminalSweepCursor = null;
         terminalSweepBoundary = null;
-      } else {
+      } else if (!targets) {
         const lastCandidate = candidates[candidates.length - 1]!;
         terminalSweepCursor = { updatedAt: lastCandidate.cursorAt, id: lastCandidate.workspace.id };
       }
@@ -4839,7 +4968,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         for (const counter of counters) result[counter] += 1;
         logDryRun(workspace, "keep", reason);
       };
+      if (targets) for (const id of [...targets.workspaceIds, ...candidates.map(candidate => candidate.workspace.id)]) terminalWorkspaceDeadlines.delete(id);
       const readinessByWorkingTree = new Map<string, ReturnType<typeof inspectWorkspace>>();
+      const pageWorkspaces = candidates.map(candidate => candidate.workspace);
+      const [pageIssueTrees, pageActiveRunWorkspaces] = await Promise.all([
+        readPageIssueTrees(pageWorkspaces), readPageActiveRunWorkspaces(pageWorkspaces)]);
       const backOffTerminalWorkspace = async (snapshot: ExecutionWorkspaceRow, failure: TerminalWorkspaceFailure) => {
         const [target] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, snapshot.id));
         if (!target) return;
@@ -4966,7 +5099,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           await expireTaskDirectory(workspace, now());
           continue;
         }
-        const issueTree = await listWorkspaceIssueTree(workspace);
+        const issueTree = workspace.sourceIssueId === candidate.workspace.sourceIssueId
+          ? pageIssueTrees.get(workspace.id) ?? await listWorkspaceIssueTree(workspace) : await listWorkspaceIssueTree(workspace);
         const sourceIssue = issueTree.find((issue) => issue.id === workspace.sourceIssueId);
         const reopenPending = metadataHasReopenPendingConsumption(
           workspace.metadata as Record<string, unknown> | null,
@@ -4994,7 +5128,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             // Candidate selection is a snapshot. While the source issue is live,
             // confirm it is still non-terminal under the lifecycle lock before
             // clearing its fence.
-            await clearReopenPendingConsumptionUnderLock(workspace.id, {
+            await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true,
               expectedGeneration: readExecutionWorkspaceLifecycleGeneration(
                 workspace.metadata as Record<string, unknown> | null,
               ),
@@ -5139,9 +5273,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedBackoff += 1;
           continue;
         }
-        if (await workspaceHasActiveRun(workspace)) {
+        if (pageActiveRunWorkspaces.has(workspace.id)) {
           if (reopenPending) keep(workspace, "reopen fence held by an active run", "skippedReopened");
           else keep(workspace, "active run", "skippedActiveRun");
+          terminalWorkspaceDeadlines.delete(workspace.id);
           continue;
         }
         if (remoteWorkspace && isClosedExecutionWorkspaceStatus(workspace.status)) {
@@ -5284,10 +5419,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedUndelivered += 1;
           continue;
         }
-        const assessment = await assessDelivery(workspace, git, issueTree);
+        const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
         if (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal) {
           if (reopenPending) {
-            await clearReopenPendingConsumptionUnderLock(workspace.id, {
+            // The source issue left the terminal state, so the reopen transition
+            // committed. Clear the reopen-pending flag under the lifecycle lock so
+            // a later terminal cycle can archive the workspace again. Pass the
+            // generation from this snapshot, so the clear skips a newer reopen that
+            // raised the generation and installed its own fence after this read.
+            await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true,
               expectedGeneration: readExecutionWorkspaceLifecycleGeneration(
                 workspace.metadata as Record<string, unknown> | null,
               ),
@@ -5406,7 +5546,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           // the rebuilt worktree. Pass this snapshot's generation and re-confirm
           // staleness against the fresh row under the lock, so a newer reopen that
           // raised the generation or refreshed the timestamp keeps its live fence.
-          const cleared = await clearReopenPendingConsumptionUnderLock(workspace.id, {
+          const cleared = await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true,
             expectedGeneration: readExecutionWorkspaceLifecycleGeneration(
               workspace.metadata as Record<string, unknown> | null,
             ),
@@ -5427,8 +5567,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
           continue;
         }
-        if (await workspaceHasActiveRun(workspace)) {
+        if (pageActiveRunWorkspaces.has(workspace.id)) {
           keep(workspace, "active run", "skippedActiveRun");
+          terminalWorkspaceDeadlines.delete(workspace.id);
           continue;
         }
         const reclaimEnabled = opts.reclaimCleanWorktrees
@@ -5445,7 +5586,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // fails or commits are missing. Record-only archives change no work
         // tree. A missing worktree has no repo root, so the check skips and the
         // leftover admin entry still prunes through the inherited cleanup.
-        if (!recordOnlyReason && workspace.providerType !== "plugin" && git?.repoRoot && git.workspacePath) {
+        if (!assessment.liveMergedPullRequest && !recordOnlyReason && workspace.providerType !== "plugin" && git?.repoRoot && git.workspacePath) {
           const commitsMissing = await countCommitsMissingFromRemote(git.workspacePath);
           if (commitsMissing === null) {
             keep(workspace, "remote check failed", "skippedUndelivered", "skippedRemoteCheckFailed");
@@ -5796,9 +5937,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }
       return result;
       } catch (error) {
-        terminalSweepCursor = previousCursor;
-        terminalSweepBoundary = previousBoundary;
-        terminalSweepRescanRequested = true;
+        if (!options.targets) {
+          terminalSweepCursor = previousCursor;
+          terminalSweepBoundary = previousBoundary;
+          terminalSweepRescanRequested = true;
+        }
         throw error;
       } finally {
         terminalSweepInProgress = false;
@@ -5809,8 +5952,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
     hasTerminalWorkspaceSweepContinuation: () => terminalSweepCursor !== null || terminalSweepRescanRequested,
 
-    terminalWorkspaceWorkSettled: (hints?: ReadonlySet<string>) => {
-      if (terminalSweepInProgress || terminalSweepCursor !== null) terminalSweepRescanRequested = true;
+    terminalWorkspaceWorkSettled: (hints?: ReadonlySet<string>, options: { targeted?: boolean } = {}) => {
+      if ((terminalSweepInProgress || terminalSweepCursor !== null) && !options.targeted) {
+        terminalSweepRescanRequested = true;
+      }
+      pullRequestStateCache.clear();
       if (opts.taskDirectoryRetention) {
         if (!hints) taskDirectoryRowSkips.clear();
         for (const hint of hints ?? []) {
@@ -5828,6 +5974,26 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           terminalInspections.delete(id);
         }
       }
+    },
+
+    listPluginTerminalWorkspaceIds: async () => {
+      const rows = await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.providerType, "plugin"),
+        sql<boolean>`${executionWorkspaces.sourceIssueId} IS NOT NULL`,
+        or(and(inArray(executionWorkspaces.status, ["active", "idle", "in_review"]), isNull(executionWorkspaces.closedAt)),
+          and(inArray(executionWorkspaces.status, ["archived", "cleanup_failed"]),
+            sql`(${executionWorkspaces.metadata}->>'workspaceProviderRemoved') IS DISTINCT FROM 'true'`)),
+      ));
+      return rows.map(row => row.id);
+    },
+
+    takeDueTerminalWorkspaceTargets: (): { workspaceIds: string[]; rotation: boolean } => {
+      const at = now().getTime();
+      const due = (deadlines: Map<string, number>) => [...deadlines].filter(([, deadline]) => deadline <= at).map(([id]) => id);
+      const workspaceKey = (key: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key);
+      const migrations = [...due(isolatedRehomeDeadlines), ...due(nestedCloneMigrationDeadlines)];
+      const rotation = due(taskDirectoryDeadlines).length > 0 || migrations.some(key => !workspaceKey(key));
+      return { workspaceIds: [...new Set([...due(terminalWorkspaceDeadlines), ...migrations.filter(workspaceKey)])], rotation };
     },
 
     nextTerminalWorkspaceSweepAt: async () => {

@@ -162,6 +162,7 @@ describe("issueRecoveryActionService", () => {
     // The fork locks the source issue row first (`.for("update")`) to serialize
     // action creation with restore-participant, reads the active action, then
     // reads the fingerprint's cumulative history (SUP-15847) before inserting.
+    // Upstream's terminal-source guard adds one more select in between.
     const query = { from() { return this; }, where() { return this; }, orderBy() { return this; },
       for() { return Promise.resolve([{ id: "issue" }]); }, limit() { return Promise.resolve([]); },
       then(onFulfilled?: (rows: unknown[]) => unknown) { return Promise.resolve([]).then(onFulfilled); } };
@@ -174,7 +175,7 @@ describe("issueRecoveryActionService", () => {
     await expect(issueRecoveryActionService(fakeDb as never).upsertSourceScoped({ companyId: "company", sourceIssueId: "issue",
       kind: "missing_disposition", cause: "saved-debt", fingerprint: "same-source", nextAction: "Restore existing work." }))
       .rejects.toBe(error);
-    expect(fakeDb.select).toHaveBeenCalledTimes(3);
+    expect(fakeDb.select).toHaveBeenCalledTimes(4);
     expect(fakeDb.insert).toHaveBeenCalledOnce();
   });
   it("does not reactivate an action resolved between the active read and update", async () => {

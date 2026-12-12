@@ -5,6 +5,7 @@ import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
   createApprovalSchema,
+  isUuidLike,
   requestApprovalRevisionSchema,
   resolveApprovalSchema,
   resubmitApprovalSchema,
@@ -314,7 +315,7 @@ export function approvalRoutes(
   const router = Router();
   router.param("id", async (req, res, next, id) => {
     try {
-      if (!(await canActorReadApproval(db, req.actor, id))) {
+      if (id !== id.trim() || !isUuidLike(id) || !(await canActorReadApproval(db, req.actor, id))) {
         res.status(404).json({ error: "Approval not found" });
         return;
       }

@@ -89,6 +89,8 @@ A managed service that runs Paperclip itself needs one canonical origin for Bett
 
 The exposed URL must describe the route the operator's browser actually uses. Non-loopback callbacks require HTTPS. Loopback HTTP such as `http://127.0.0.1:45439` is supported for local browser QA. A non-loopback hostname rendered from workspace data must remain inside the stable domain suffix configured by `expose.urlTemplate`; branch names cannot replace that domain. Bind addresses, internal-only single-label names such as `paperclip-dev`, reserved/non-resolving names, and non-loopback HTTP origins fail service startup with configuration guidance instead of silently producing an unusable redirect URI.
 
+Forcing a managed Paperclip dev runtime to bind to loopback does not rewrite `expose.urlTemplate` when managed HTTPS exposure is unavailable or disabled. Configure the template for a route the browser can reach: local loopback, port forwarding, or a proxy. A remote browser's loopback address points to its own machine, not the runtime host.
+
 Keep readiness and browser exposure separate when a proxy or tailnet route fronts the process:
 
 ```json

@@ -1,5 +1,6 @@
 import { runIsIssueAuthor } from "../services/issue-execution-lease.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../services/agent-interaction-delivery.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
@@ -13,18 +14,21 @@ import { readInboxMine } from "../services/inbox-mine-read.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
-import { taskInterruptionPresentation, taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
+import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import { readIssueChatBootstrapItems } from "../services/issue-chat-bootstrap.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
-import { listIssueSummaries } from "../services/issue-summaries.js";
+import { listIssueNavigationState, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-lifecycle.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
+import { recordChildTaskRead } from "../services/native-runtime/native-child-completion-delivery.js";
+import { recordCompletedHandoffRead } from "../services/chat-completion-delivery.js";
+import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import { withConversationReadState } from "../services/agent-chat-read-state.js";
 import { markIssueReadSchema } from "@paperclipai/shared";
@@ -47,8 +51,12 @@ import { recordOnlyDispositionSchema } from "@paperclipai/shared";
 import {
   assertReviewEntryRequest,
   listReviewEntryBlockers,
+  prepareForgeReviewEntry,
   prepareReviewEntry,
+  verifyForgeReviewEntryAtTransition,
   verifyReviewEntryAtTransition,
+  type PreparedForgeReviewEntry,
+  type PreparedReviewEntry,
 } from "../services/review-entry-precondition.js";
 import { nulFreeTextSchema, setIssueTitleSchema } from "@paperclipai/shared";
 import type { DoneTierDeclaration } from "@paperclipai/shared/validators/issue";
@@ -730,10 +738,14 @@ const updateIssueRouteSchema = stripCreateOnlyIssueAttribution(updateIssueObject
  * only one who can discard it, and no board, admin or agent override exists. Say so with the task link, so an agent that tried can
  * relay the human route at once instead of searching for another endpoint.
  */
-function queuedCommentAuthorOnlyDenial(issue: { identifier?: string | null }) {
+function queuedCommentDiscardDenial(issue: { identifier?: string | null }, comment: { authorAgentId: string | null }) {
   const identifier = issue.identifier ?? null;
   const prefix = identifier && /^[A-Z][A-Z0-9]*-\d+$/.test(identifier) ? identifier.split("-")[0] : null;
   const where = identifier && prefix ? `[${identifier}](/${prefix}/issues/${identifier})` : "its task";
+  if (comment.authorAgentId) {
+    return `A board user with access to ${where} can discard this agent-authored queued message from its queue. `
+      + "The authoring agent can also cancel its own message. Do not try other agent routes.";
+  }
   return `Only the author of a queued comment can discard it, from that queued message's menu on ${where}. `
     + "This denial is final: no board, admin or agent override exists, so do not try other routes. "
     + `Tell the author to discard it there.`;
@@ -2159,6 +2171,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "missing_issue_comment",
   "process_lost_retry",
   "run_liveness_continuation",
+  "execution_reconciliation_required",
   "heartbeat.disabled",
   "heartbeat.timer.no_actionable_work",
   "heartbeat.wakeOnDemand.disabled",
@@ -2187,7 +2200,7 @@ function projectWakeDiagnosticSource(value: string | null) {
   return ISSUE_WAKE_DIAGNOSTIC_KNOWN_SOURCES.has(value) ? value : "other";
 }
 
-function projectWakeDiagnosticReason(value: string | null) {
+export function projectWakeDiagnosticReason(value: string | null) {
   if (!value) return null;
   return ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS.has(value) ? value : "other";
 }
@@ -4201,6 +4214,9 @@ function toCompactIssue(issue: any): CompactIssue {
     ...(issue.liveDescendantCount !== undefined
       ? { liveDescendantCount: issue.liveDescendantCount }
       : {}),
+    ...(issue.runningDescendantCount !== undefined
+      ? { runningDescendantCount: issue.runningDescendantCount }
+      : {}),
     ...(issue.myLastTouchAt !== undefined
       ? { myLastTouchAt: issue.myLastTouchAt }
       : {}),
@@ -4775,6 +4791,18 @@ function finalDeliveryRefusalDisposition(
       "final verdict after a server fix for this refusal deploys.",
   };
 }
+async function recordAgentChildTaskRead(db: Db, req: Request, issue: { id: string; companyId: string; parentId: string | null; status: string; updatedAt: Date; lastStatusDecisionId?: string | null; statusVersion?: number | null }) {
+  if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || issue.status !== "done") return;
+  await recordCompletedHandoffRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId, task: issue })
+    .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the completed handoff a run read"));
+  if (!issue.parentId) return;
+  await recordChildTaskRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
+    parentIssueId: issue.parentId, children: [issue] })
+    .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the child task a run read"));
+}
+
+/** How long a Retry answer waits for admission before it reports the saved request as accepted. */
+const TASK_RETRY_ANSWER_ADMISSION_WAIT_MS = 5_000;
 
 export function issueRoutes(
   db: Db,
@@ -6103,6 +6131,7 @@ export function issueRoutes(
     // the proof's verified merged PR head (approvalStampHeadSha). The reviewer
     // cannot attach a proof itself.
     pendingFinalAgentReviewApproval?: boolean;
+    beforeUnownedLandingRefusal?: () => Promise<void>;
   }): Promise<DoneTransitionGuardOutcome> {
     const {
       issue,
@@ -6313,6 +6342,7 @@ export function issueRoutes(
       });
     }
     if (!tierResult.allowed) {
+      if (tierResult.refusalKind === "unowned_landing") await input.beforeUnownedLandingRefusal?.();
       // Enforced on every door, including decision-carrying ones (SUP-14367): the
       // SUP-13290 carve-out scoped to the delivery guard only (ADR-074 D6 — a card
       // cannot observe its own merge). The tier declaration is a sentence the
@@ -10187,6 +10217,21 @@ export function issueRoutes(
     });
     return false;
   }
+  async function resolveQueuedOutgoingAssigneeRun(issue: {
+    id: string;
+    companyId: string;
+    assigneeAgentId: string | null;
+    executionRunId?: string | null;
+  }) {
+    if (!issue.assigneeAgentId) return null;
+    const run = issue.executionRunId ? await heartbeat.getRun(issue.executionRunId) : null;
+    if (run && run.status === "queued" && run.companyId === issue.companyId && run.agentId === issue.assigneeAgentId) return run;
+    if (run && ["queued", "running", "scheduled_retry"].includes(run.status)) return null;
+    const assignmentRun = await heartbeat.getQueuedAssignmentRunForIssue({
+      companyId: issue.companyId, agentId: issue.assigneeAgentId, issueId: issue.id,
+    });
+    return assignmentRun ? await heartbeat.getRun(assignmentRun.id) : null;
+  }
 
   /** The addressee's display name, so a denial relayed in chat can name who resolves the card. */
   async function addresseeDisplayName(userId: string) {
@@ -10268,6 +10313,238 @@ export function issueRoutes(
     return runId;
   }
 
+  const QUEUED_INTERRUPT_HANDOFF_WAIT = { reason: "interrupt_handoff", message: "Sending your messages." } as const;
+
+  type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
+  type IssueQueueTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+  type IssueQueueWake = typeof agentWakeupRequests.$inferSelect;
+  type IssueQueueRun = typeof heartbeatRuns.$inferSelect;
+  type IssueQueueState = {
+    wake: Pick<IssueQueueWake, "id" | "companyId" | "payload" | "status" | "runId" | "agentId" | "reason"
+      | "requestedByActorType" | "requestedByActorId">;
+    state: "deferred" | "queued";
+    queueRun: Pick<IssueQueueRun, "runtimeMode"> | null;
+    /** The receipt already read for an interaction wake, reused by the queue builder. */
+    response?: QueuedInteractionResponse | null;
+  };
+
+  async function findQueuedCommentWake(
+    executor: IssueQueueDb,
+    issue: { id: string; companyId: string; assigneeAgentId: string | null },
+  ): Promise<IssueQueueState | null> {
+    if (!issue.assigneeAgentId) return null;
+    const rows = await executor
+      .select({
+        id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
+        status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
+        ...firstTurnWakeColumns,
+        payload: sql<Record<string, unknown>>`jsonb_build_object(
+          ${firstTurnWakePayloadFields(agentWakeupRequests.payload)},
+          'issueId', ${agentWakeupRequests.payload}->'issueId',
+          'mutation', ${agentWakeupRequests.payload}->'mutation',
+          'interactionStatus', ${agentWakeupRequests.payload}->'interactionStatus',
+          'externalChatContinuation', ${agentWakeupRequests.payload}->'externalChatContinuation',
+          'executionWait', jsonb_build_object(
+            'reason', ${agentWakeupRequests.payload}->'executionWait'->'reason',
+            'message', ${agentWakeupRequests.payload}->'executionWait'->'message'),
+          '_paperclipWakeContext', jsonb_build_object(
+            ${firstTurnWakeContextFields(agentWakeupRequests.payload)},
+            'wakeCommentIds', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds',
+            'forceFreshSession', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'forceFreshSession')
+        )`,
+      })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, issue.companyId),
+          eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
+          sql`${agentWakeupRequests.payload}->'issueId' = to_jsonb(${issue.id}::text)`,
+          inArray(agentWakeupRequests.status, [
+            "deferred_issue_execution",
+            "queued",
+          ]),
+        ),
+      )
+      .orderBy(asc(agentWakeupRequests.requestedAt));
+
+    // A saved card response (an approval, an answer, a declined connection)
+    // is a read-only receipt. It must never hide the user's own later
+    // messages, which are separately queued and remain editable and sendable.
+    let receipt: IssueQueueState | null = null;
+    let agentOnly: IssueQueueState | null = null;
+    const hasPersonMessage = async (wake: { payload: unknown }) => {
+      const ids = queuedCommentIdsFromWakePayload(wake.payload);
+      if (ids.length === 0) return false;
+      const [row] = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+        inArray(issueComments.id, ids), eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt),
+      )).limit(1);
+      return Boolean(row);
+    };
+    const pendingMessages = async (state: IssueQueueState) => {
+      if (await hasPersonMessage(state.wake)) return state;
+      agentOnly = state;
+      return null;
+    };
+    for (const wake of rows) {
+      if (
+        readObject(wake.payload).issueId !== issue.id ||
+        (queuedCommentIdsFromWakePayload(wake.payload).length === 0 && !queuedInteractionId(wake.payload))
+      )
+        continue;
+      const isReceipt = Boolean(queuedInteractionId(wake.payload));
+      if (isReceipt && receipt) continue;
+      if (!isReceipt && agentOnly) continue;
+      const readReceipt = () => readQueuedInteractionResponse(executor as Db, wake.companyId, issue.id, wake.payload);
+      if (wake.status === "deferred_issue_execution") {
+        if (isReceipt) {
+          const response = await readReceipt();
+          if (response && !response.toolActionOutcome) receipt = { wake, state: "deferred", queueRun: null, response };
+          continue;
+        }
+        const messages = await pendingMessages({ wake, state: "deferred", queueRun: null });
+        if (messages) return messages;
+        continue;
+      }
+      if (!wake.runId) continue;
+      const queueRun = await executor
+        .select({ runtimeMode: heartbeatRuns.runtimeMode })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.id, wake.runId),
+            eq(heartbeatRuns.companyId, issue.companyId),
+            eq(heartbeatRuns.agentId, issue.assigneeAgentId),
+            eq(heartbeatRuns.wakeupRequestId, wake.id),
+            eq(heartbeatRuns.status, "queued"),
+          ),
+        )
+        .limit(1)
+        .then((runRows) => runRows[0] ?? null);
+      if (queueRun && isReceipt) {
+        const response = await readReceipt();
+        if (response && !response.toolActionOutcome) receipt = { wake, state: "queued", queueRun, response };
+      }
+      else if (queueRun) {
+        const messages = await pendingMessages({ wake, state: "queued", queueRun });
+        if (messages) return messages;
+      }
+    }
+    return receipt ?? agentOnly;
+  }
+
+
+  async function queueCommentsForWake(
+    executor: IssueQueueDb,
+    issueId: string,
+    wake: Pick<IssueQueueWake, "companyId" | "payload"> | null,
+    response: QueuedInteractionResponse | null,
+  ) {
+    if (wake && queuedInteractionId(wake.payload)) return response ? [response.comment] : [];
+    const ids = queuedCommentIdsFromWakePayload(wake?.payload);
+    if (ids.length === 0) return [];
+    const rows = await executor
+      .select()
+      .from(issueComments)
+      .where(
+        and(eq(issueComments.issueId, issueId), inArray(issueComments.id, ids)),
+      );
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    return ids.flatMap((id) => {
+      const row = byId.get(id);
+      return row && !row.deletedAt ? [{ ...row, authorType: row.authorType ?? (row.authorAgentId ? "agent" as const : "user" as const) }] : [];
+    });
+  }
+
+  async function buildQueuedCommentQueue(input: {
+    executor: IssueQueueDb;
+    issue: { id: string; companyId: string; assigneeAgentId: string | null; conversationAgentId?: string | null };
+    activeRun: Awaited<ReturnType<typeof resolveActiveIssueRun>>;
+    actor: ReturnType<typeof getActorInfo>;
+    queueState?: IssueQueueState | null;
+    steeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
+  }): Promise<IssueQueuedCommentQueue> {
+    const queueState =
+      input.queueState === undefined
+        ? await findQueuedCommentWake(input.executor, input.issue)
+        : input.queueState;
+    const wake = queueState?.wake ?? null;
+    // Read an interaction receipt once per snapshot.
+    const response = wake && queuedInteractionId(wake.payload)
+      ? queueState?.response !== undefined
+        ? queueState.response
+        : await readQueuedInteractionResponse(input.executor as Db, input.issue.companyId, input.issue.id, wake.payload)
+      : null;
+    // Messages the active run took into its first turn are no longer queued.
+    const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(input.activeRun) : new Set<string>();
+    const comments = (await queueCommentsForWake(
+      input.executor,
+      input.issue.id,
+      wake,
+      response,
+    )).filter((comment) => !claimedByFirstTurn.has(comment.id));
+    const assignedAgent = input.issue.assigneeAgentId
+      ? await input.executor
+          .select({ adapterType: agents.adapterType })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.id, input.issue.assigneeAgentId),
+              eq(agents.companyId, input.issue.companyId),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : null;
+    const steering = decideQueuedCommentQueueSteering({
+      state: queueState?.state ?? null,
+      queueRunRuntimeMode: queueState?.state === "queued" ? queueState.queueRun?.runtimeMode ?? null : null,
+      activeRun: input.activeRun,
+      assignedAgentAdapterType: assignedAgent?.adapterType ?? null,
+      queuedCommentCount: comments.length,
+    });
+    const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
+      input.issue.conversationAgentId ? "unsupported" : steering.kind !== "probe"
+        ? steering.kind
+        : input.steeringDisposition
+          ?? (await getNativeSessionSteeringState(steering.steeringRunId)
+            .then((state) => state.disposition)
+            .catch(() => "temporarily_unavailable" as const));
+    const wait = queueState?.state === "deferred" ? readObject(readObject(wake?.payload).executionWait) : {};
+    // The user's Interrupt click is delivering these messages. Its stopped run
+    // settling is not something to read about under the composer; the task
+    // notice owns any wait that needs the user.
+    const interruptHandoff = queueState?.state === "deferred" && readObject(wake?.payload).queuedCommentInterrupt != null;
+    const queue = buildQueuedCommentQueueSnapshot({
+      issueId: input.issue.id,
+      executionWait: interruptHandoff ? QUEUED_INTERRUPT_HANDOFF_WAIT
+        : typeof wait.reason === "string" && typeof wait.message === "string"
+          ? { reason: wait.reason, message: wait.message } : null,
+      queueId: wake?.id ?? null,
+      state: queueState?.state ?? null,
+      activeRunId: input.activeRun?.id ?? null,
+      protocol: steering.protocol,
+      steeringDisposition,
+      comments,
+      actorType: input.actor.actorType,
+      actorId: input.actor.actorId,
+    });
+    if (wake && queuedInteractionId(wake.payload)) {
+      if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
+      queue.entries = response ? [{ comment: response.comment, source: response.source, position: 0, canEdit: false, canDiscard: false }] : [];
+    } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
+      // A starting run (a booting sandbox, say) cannot be steered yet, but its
+      // first turn takes these messages. The view shows them as sent.
+      const firstTurnCommentIds = await firstTurnQueuedCommentIds(input.executor, {
+        companyId: input.issue.companyId, issueId: input.issue.id, runId: input.activeRun.id, wake,
+      });
+      if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
+    }
+    return queue;
+  }
+
+
+
   async function assertIssueThreadInteractionContainmentAllowed(
     req: Request,
     res: Response,
@@ -10332,6 +10609,7 @@ export function issueRoutes(
     }
     return true;
   }
+
 
   async function assertIssueThreadInteractionResolutionAllowed(
     req: Request,
@@ -10902,7 +11180,6 @@ export function issueRoutes(
       watchdogParent.status !== "blocked"
     )
       return;
-
     const relations = await svc.getRelationSummaries(watchdogParent.id);
     const nextBlockedByIssueIds = mergeIssueBlockerIds(
       relations.blockedBy?.map((relation) => relation.id) ?? [],
@@ -10933,6 +11210,40 @@ export function issueRoutes(
         blockedByIssueIds: nextBlockedByIssueIds,
       },
     });
+  }
+
+  async function resolveIssueProjectAndGoal(issue: {
+    companyId: string;
+    projectId: string | null;
+    goalId: string | null;
+  }, options: { workspaceProvider?: boolean } = {}) {
+    const projectPromise = issue.projectId
+      ? projectsSvc.getById(issue.projectId, options)
+      : Promise.resolve(null);
+    const directGoalPromise = issue.goalId
+      ? goalsSvc.getById(issue.goalId)
+      : Promise.resolve(null);
+    const [project, directGoal] = await Promise.all([
+      projectPromise,
+      directGoalPromise,
+    ]);
+
+    if (directGoal) {
+      return { project, goal: directGoal };
+    }
+
+    const projectGoalId = project?.goalId ?? project?.goalIds[0] ?? null;
+    if (projectGoalId) {
+      const projectGoal = await goalsSvc.getById(projectGoalId);
+      return { project, goal: projectGoal };
+    }
+
+    if (!issue.projectId) {
+      const defaultGoal = await goalsSvc.getDefaultCompanyGoal(issue.companyId);
+      return { project, goal: defaultGoal };
+    }
+
+    return { project, goal: null };
   }
 
   function normalizeWatchdogDiscovery(input: unknown): {
@@ -11548,6 +11859,7 @@ export function issueRoutes(
     }
     if (!issue.assigneeAgentId && !activeRecoveryAction.ownerAgentId) return true;
     if (activeRecoveryAction.ownerAgentId === actorAgentId) return true;
+
     // The issue's declared unblock owner is the one agent the card's own
     // nextAction asks to "unblock it to resume work". When the liveness sweeper
     // routes the recovery action to an escalation-ladder owner, that declared
@@ -11966,220 +12278,6 @@ export function issueRoutes(
             )
           : null,
     });
-  }
-
-  async function resolveQueuedOutgoingAssigneeRun(issue: {
-    companyId: string;
-    assigneeAgentId: string | null;
-    executionRunId?: string | null;
-  }) {
-    if (!issue.executionRunId || !issue.assigneeAgentId) return null;
-    const run = await heartbeat.getRun(issue.executionRunId);
-    return run && run.status === "queued" && run.companyId === issue.companyId &&
-      run.agentId === issue.assigneeAgentId ? run : null;
-  }
-
-  type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
-  type IssueQueueTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
-  type IssueQueueWake = typeof agentWakeupRequests.$inferSelect;
-  type IssueQueueRun = typeof heartbeatRuns.$inferSelect;
-  type IssueQueueState = {
-    wake: Pick<IssueQueueWake, "id" | "companyId" | "payload" | "status" | "runId" | "agentId" | "reason"
-      | "requestedByActorType" | "requestedByActorId">;
-    state: "deferred" | "queued";
-    queueRun: Pick<IssueQueueRun, "runtimeMode"> | null;
-    /** The receipt already read for an interaction wake, reused by the queue builder. */
-    response?: QueuedInteractionResponse | null;
-  };
-
-  async function findQueuedCommentWake(
-    executor: IssueQueueDb,
-    issue: { id: string; companyId: string; assigneeAgentId: string | null },
-  ): Promise<IssueQueueState | null> {
-    if (!issue.assigneeAgentId) return null;
-    const rows = await executor
-      .select({
-        id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
-        status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
-        ...firstTurnWakeColumns,
-        payload: sql<Record<string, unknown>>`jsonb_build_object(
-          ${firstTurnWakePayloadFields(agentWakeupRequests.payload)},
-          'issueId', ${agentWakeupRequests.payload}->'issueId',
-          'mutation', ${agentWakeupRequests.payload}->'mutation',
-          'interactionStatus', ${agentWakeupRequests.payload}->'interactionStatus',
-          'externalChatContinuation', ${agentWakeupRequests.payload}->'externalChatContinuation',
-          'executionWait', jsonb_build_object(
-            'reason', ${agentWakeupRequests.payload}->'executionWait'->'reason',
-            'message', ${agentWakeupRequests.payload}->'executionWait'->'message'),
-          '_paperclipWakeContext', jsonb_build_object(
-            ${firstTurnWakeContextFields(agentWakeupRequests.payload)},
-            'wakeCommentIds', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds',
-            'forceFreshSession', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'forceFreshSession')
-        )`,
-      })
-      .from(agentWakeupRequests)
-      .where(
-        and(
-          eq(agentWakeupRequests.companyId, issue.companyId),
-          eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
-          sql`${agentWakeupRequests.payload}->'issueId' = to_jsonb(${issue.id}::text)`,
-          inArray(agentWakeupRequests.status, [
-            "deferred_issue_execution",
-            "queued",
-          ]),
-        ),
-      )
-      .orderBy(asc(agentWakeupRequests.requestedAt));
-
-    // A saved card response (an approval, an answer, a declined connection)
-    // is a read-only receipt. It must never hide the user's own later
-    // messages, which are separately queued and remain editable and sendable.
-    let receipt: IssueQueueState | null = null;
-    for (const wake of rows) {
-      if (
-        readObject(wake.payload).issueId !== issue.id ||
-        (queuedCommentIdsFromWakePayload(wake.payload).length === 0 && !queuedInteractionId(wake.payload))
-      )
-        continue;
-      const isReceipt = Boolean(queuedInteractionId(wake.payload));
-      if (isReceipt && receipt) continue;
-      // A receipt a run already received is not pending; a later one may be.
-      const readReceipt = () => readQueuedInteractionResponse(executor as Db, wake.companyId, issue.id, wake.payload);
-      if (wake.status === "deferred_issue_execution") {
-        if (isReceipt) {
-          const response = await readReceipt();
-          // A tool action's outcome is delivered, never listed (approve = run).
-          if (response && !response.toolActionOutcome) receipt = { wake, state: "deferred", queueRun: null, response };
-          continue;
-        }
-        return { wake, state: "deferred", queueRun: null };
-      }
-      if (!wake.runId) continue;
-      const queueRun = await executor
-        .select({ runtimeMode: heartbeatRuns.runtimeMode })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.id, wake.runId),
-            eq(heartbeatRuns.companyId, issue.companyId),
-            eq(heartbeatRuns.agentId, issue.assigneeAgentId),
-            eq(heartbeatRuns.wakeupRequestId, wake.id),
-            eq(heartbeatRuns.status, "queued"),
-          ),
-        )
-        .limit(1)
-        .then((runRows) => runRows[0] ?? null);
-      if (queueRun && isReceipt) {
-        const response = await readReceipt();
-        if (response && !response.toolActionOutcome) receipt = { wake, state: "queued", queueRun, response };
-      }
-      else if (queueRun) return { wake, state: "queued", queueRun };
-    }
-    return receipt;
-  }
-
-  async function queueCommentsForWake(
-    executor: IssueQueueDb,
-    issueId: string,
-    wake: Pick<IssueQueueWake, "companyId" | "payload"> | null,
-    response: QueuedInteractionResponse | null,
-  ) {
-    if (wake && queuedInteractionId(wake.payload)) return response ? [response.comment] : [];
-    const ids = queuedCommentIdsFromWakePayload(wake?.payload);
-    if (ids.length === 0) return [];
-    const rows = await executor
-      .select()
-      .from(issueComments)
-      .where(
-        and(eq(issueComments.issueId, issueId), inArray(issueComments.id, ids)),
-      );
-    const byId = new Map(rows.map((row) => [row.id, row]));
-    return ids.flatMap((id) => {
-      const row = byId.get(id);
-      return row && !row.deletedAt ? [{ ...row, authorType: row.authorType ?? (row.authorAgentId ? "agent" as const : "user" as const) }] : [];
-    });
-  }
-
-  async function buildQueuedCommentQueue(input: {
-    executor: IssueQueueDb;
-    issue: { id: string; companyId: string; assigneeAgentId: string | null; conversationAgentId?: string | null };
-    activeRun: Awaited<ReturnType<typeof resolveActiveIssueRun>>;
-    actor: ReturnType<typeof getActorInfo>;
-    queueState?: IssueQueueState | null;
-    steeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
-  }): Promise<IssueQueuedCommentQueue> {
-    const queueState =
-      input.queueState === undefined
-        ? await findQueuedCommentWake(input.executor, input.issue)
-        : input.queueState;
-    const wake = queueState?.wake ?? null;
-    // Read an interaction receipt once per snapshot.
-    const response = wake && queuedInteractionId(wake.payload)
-      ? queueState?.response !== undefined
-        ? queueState.response
-        : await readQueuedInteractionResponse(input.executor as Db, input.issue.companyId, input.issue.id, wake.payload)
-      : null;
-    // Messages the active run took into its first turn are no longer queued.
-    const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(input.activeRun) : new Set<string>();
-    const comments = (await queueCommentsForWake(
-      input.executor,
-      input.issue.id,
-      wake,
-      response,
-    )).filter((comment) => !claimedByFirstTurn.has(comment.id));
-    const assignedAgent = input.issue.assigneeAgentId
-      ? await input.executor
-          .select({ adapterType: agents.adapterType })
-          .from(agents)
-          .where(
-            and(
-              eq(agents.id, input.issue.assigneeAgentId),
-              eq(agents.companyId, input.issue.companyId),
-            ),
-          )
-          .limit(1)
-          .then((rows) => rows[0] ?? null)
-      : null;
-    const steering = decideQueuedCommentQueueSteering({
-      state: queueState?.state ?? null,
-      queueRunRuntimeMode: queueState?.state === "queued" ? queueState.queueRun?.runtimeMode ?? null : null,
-      activeRun: input.activeRun,
-      assignedAgentAdapterType: assignedAgent?.adapterType ?? null,
-      queuedCommentCount: comments.length,
-    });
-    const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
-      input.issue.conversationAgentId ? "unsupported" : steering.kind !== "probe"
-        ? steering.kind
-        : input.steeringDisposition
-          ?? (await getNativeSessionSteeringState(steering.steeringRunId)
-            .then((state) => state.disposition)
-            .catch(() => "temporarily_unavailable" as const));
-    const wait = queueState?.state === "deferred" ? readObject(readObject(wake?.payload).executionWait) : {};
-    const queue = buildQueuedCommentQueueSnapshot({
-      issueId: input.issue.id,
-      executionWait: typeof wait.reason === "string" && typeof wait.message === "string"
-        ? { reason: wait.reason, message: wait.message } : null,
-      queueId: wake?.id ?? null,
-      state: queueState?.state ?? null,
-      activeRunId: input.activeRun?.id ?? null,
-      protocol: steering.protocol,
-      steeringDisposition,
-      comments,
-      actorType: input.actor.actorType,
-      actorId: input.actor.actorId,
-    });
-    if (wake && queuedInteractionId(wake.payload)) {
-      if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
-      queue.entries = response ? [{ comment: response.comment, source: response.source, position: 0, canEdit: false, canDiscard: false }] : [];
-    } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
-      // A starting run (a booting sandbox, say) cannot be steered yet, but its
-      // first turn takes these messages. The view shows them as sent.
-      const firstTurnCommentIds = await firstTurnQueuedCommentIds(input.executor, {
-        companyId: input.issue.companyId, issueId: input.issue.id, runId: input.activeRun.id, wake,
-      });
-      if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
-    }
-    return queue;
   }
 
   function assertQueueMutationTarget(input: {
@@ -12783,40 +12881,6 @@ export function issueRoutes(
     return rawId;
   }
 
-  async function resolveIssueProjectAndGoal(issue: {
-    companyId: string;
-    projectId: string | null;
-    goalId: string | null;
-  }) {
-    const projectPromise = issue.projectId
-      ? projectsSvc.getById(issue.projectId)
-      : Promise.resolve(null);
-    const directGoalPromise = issue.goalId
-      ? goalsSvc.getById(issue.goalId)
-      : Promise.resolve(null);
-    const [project, directGoal] = await Promise.all([
-      projectPromise,
-      directGoalPromise,
-    ]);
-
-    if (directGoal) {
-      return { project, goal: directGoal };
-    }
-
-    const projectGoalId = project?.goalId ?? project?.goalIds[0] ?? null;
-    if (projectGoalId) {
-      const projectGoal = await goalsSvc.getById(projectGoalId);
-      return { project, goal: projectGoal };
-    }
-
-    if (!issue.projectId) {
-      const defaultGoal = await goalsSvc.getDefaultCompanyGoal(issue.companyId);
-      return { project, goal: defaultGoal };
-    }
-
-    return { project, goal: null };
-  }
-
   function compactIssueProjectWorkspace(
     workspace: ProjectWorkspace | null | undefined,
   ) {
@@ -13217,6 +13281,7 @@ export function issueRoutes(
     "oneChildPerParent",
     "includeAgentCreatedTasks",
     "includeParticipatedTasks",
+    "includeReadState",
   ]);
 
   router.get("/companies/:companyId/issues/summaries", async (req, res) => {
@@ -13228,11 +13293,20 @@ export function issueRoutes(
     }
     const parsed = issueSummariesQuerySchema.safeParse(req.query);
     if (!parsed.success) {
-      res.status(400).json({ error: `ids must be the only query parameter and contain one to ${ISSUE_SUMMARIES_MAX_IDS} comma-separated UUIDs` });
+      res.status(400).json({ error: `ids must contain one to ${ISSUE_SUMMARIES_MAX_IDS} comma-separated UUIDs; navigation=true is the only optional parameter` });
       return;
     }
-    const rows = await listIssueSummaries(db, companyId, parsed.data.ids, await issueReadSqlCondition(db, req.actor));
+    if (parsed.data.navigation && req.actor.type !== "board") {
+      res.status(403).json({ error: "Navigation summaries require board authentication" });
+      return;
+    }
+    const readCondition = await issueReadSqlCondition(db, req.actor);
+    const rows = await listIssueSummaries(db, companyId, parsed.data.ids, readCondition);
     const visible = await filterIssuesForActor(req, rows);
+    const navigation = parsed.data.navigation ? await listIssueNavigationState(
+      db, companyId, visible.map(row => row.id), readCondition,
+      getActorInfo(req).actorId,
+    ) : null;
     // Blocked rows carry glyph-only blocker state so every task view resolves
     // the same glyph (covered → "in queue") as the task pane. At most ISSUE_SUMMARIES_MAX_IDS IDs.
     const blockerAttention = await listIssueStatusBlockerAttention(db, companyId, visible, async (ids) => new Set(
@@ -13250,6 +13324,7 @@ export function issueRoutes(
         displayStatus: row.displayStatus,
         updatedAt: row.updatedAt,
         externalConversationState: row.externalConversationState,
+        ...(navigation ? { parentId: row.parentId, ...navigation.get(row.id) } : {}),
         ...(attention ? { blockerAttention: attention } : {}),
       };
     });
@@ -13338,7 +13413,7 @@ export function issueRoutes(
           recentComments.comments.map((comment) => comment.id).sort(),
         ),
       })),
-      activitySvc.forIssue(issue.id, 50),
+      activitySvc.forIssue(issue.id, 50).then(rows => activitySvc.withActorNames(rows)),
       activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true }),
       issueThreadInteractionService(db).listForIssue(issue.id),
       svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
@@ -13583,6 +13658,15 @@ export function issueRoutes(
       unreadForUserFilterRaw === "me" && req.actor.type === "board"
         ? req.actor.userId
         : unreadForUserFilterRaw;
+    if (req.query.includeReadState !== undefined && !["true", "false"].includes(req.query.includeReadState as string)) {
+      res.status(400).json({ error: "includeReadState must be true or false" });
+      return;
+    }
+    const includeReadState = req.query.includeReadState === "true";
+    if (includeReadState && req.actor.type !== "board") {
+      res.status(403).json({ error: "includeReadState requires board authentication" });
+      return;
+    }
     const rawLimit = req.query.limit as string | undefined;
     const parsedLimit =
       rawLimit !== undefined && /^\d+$/.test(rawLimit)
@@ -13885,6 +13969,7 @@ export function issueRoutes(
       touchedByUserId,
       inboxArchivedByUserId,
       unreadForUserId,
+      readStateForUserId: includeReadState ? getActorInfo(req).actorId : undefined,
       projectId: uuidFilters.projectId,
       workspaceId: uuidFilters.workspaceId,
       executionWorkspaceId: uuidFilters.executionWorkspaceId,
@@ -16086,6 +16171,7 @@ export function issueRoutes(
     // and related-task enrichment. This never refreshes external providers.
     if (req.query.view === "core") {
       const core = await readIssueCore(issue, timing.time);
+      await recordAgentChildTaskRead(db, req, issue);
       res.setHeader("Server-Timing", timing.header());
       res.json(core);
       return;
@@ -16112,20 +16198,20 @@ export function issueRoutes(
       workProducts,
       createdFrom,
     ] = await Promise.all([
-      timing.time("project_goal", () => resolveIssueProjectAndGoal(issue)),
-      timing.time("ancestors", () => svc.getAncestors(issue.id)),
-      timing.time("mentions", () => svc.findMentionedProjectIds(issue.id, { includeCommentBodies: false })),
+      timing.time("project_goal", () => resolveIssueProjectAndGoal(issue, { workspaceProvider: false })),
+      timing.time("ancestors", () => svc.getAncestors(issue.id, { parentId: issue.parentId })),
+      timing.time("mentions", () => svc.findMentionedProjectIds(issue.id, { includeCommentBodies: false, issue })),
       timing.time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
-      timing.time("relations", () => svc.getRelationSummaries(issue.id)),
+      timing.time("relations", () => svc.getRelationSummaries(issue.id, { companyId: issue.companyId })),
       timing.time("blockers", () => svc
         .listBlockerAttention(issue.companyId, [issue])
         .then((map) => map.get(issue.id) ?? null)),
       timing.time("review", () => svc
         .listReviewAttention(issue.companyId, [issue])
         .then((map) => map.get(issue.id) ?? null)),
-      timing.time("references", () => issueReferencesSvc.listIssueReferenceSummary(issue.id)),
+      timing.time("references", () => issueReferencesSvc.listIssueReferenceSummary(issue.id, undefined, { companyId: issue.companyId })),
       timing.time("handoff", () => listSuccessfulRunHandoffStates(db, issue.companyId, [issue.id])),
-      timing.time("retry", () => svc.getCurrentScheduledRetry(issue.id)),
+      timing.time("retry", () => svc.getCurrentScheduledRetry(issue.id, { companyId: issue.companyId })),
       timing.time("recovery", () => recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id)),
       inboxArchiveFieldsPromise,
       timing.time("channel", () => getExternalChannelBindingSummary(db, issue.companyId, issue.id)),
@@ -16167,6 +16253,7 @@ export function issueRoutes(
     const visibleMentionedProjects = mentionedProjects.filter((_, index) => mentionedProjectVisibility[index]);
     // Recovery revalidation may change the blocker; read it afterwards.
     const executionBlocker = await timing.time("execution_blocker", () => getExecutionBlocker(db, issue.companyId, issue.id));
+    await recordAgentChildTaskRead(db, req, issue);
     res.setHeader("Server-Timing", timing.header());
     res.json({
       ...issue,
@@ -16643,13 +16730,39 @@ export function issueRoutes(
         runId: scheduledRetry.scheduledRetry?.runId ?? scheduledRetryRunId ?? null,
         details: { outcome: scheduledRetry.outcome, message: scheduledRetry.message, source: "task_retry" } });
     }
-    res.status(receipt.accepted ? 202 : 200).json({ ...receipt,
-      ...(scheduledRetry ? { scheduledRetry: { outcome: scheduledRetry.outcome, message: scheduledRetry.message } } : {}),
-      presentation: await taskInterruptionPresentation(db, issue) });
-    // The receipt commits before dispatch. Maintenance redelivers it after a
-    // crash or a lost response; this nudge only reduces perceived latency.
     const chatActionId = "chatActionId" in receipt ? receipt.chatActionId : undefined;
     const finalizeRunId = "finalizeRunId" in receipt ? receipt.finalizeRunId : undefined;
+    // Admit a plain Retry before answering, so the answer never reports as
+    // accepted a request that admission refused for a reason another click
+    // cannot change. The receipt is already committed. Admission that waits
+    // (for example on the agent's start lock) keeps running after the answer,
+    // which then stays "accepted"; maintenance redelivers it after a crash.
+    let refused: { reason: string; message: string } | null = null;
+    let admissionSettled: string | null = null;
+    if (receipt.accepted && receipt.requestId && !finalizeRunId && !chatActionId) {
+      const requestId = receipt.requestId;
+      const admitted = heartbeat.resumeTaskRetry(issue.companyId, requestId).then(() => true, err => {
+        logger.warn({ err, issueId: issue.id }, "Task Retry remains queued");
+        return false;
+      });
+      let timer: NodeJS.Timeout | undefined;
+      const answeredInTime = await Promise.race([admitted, new Promise<false>(resolve => {
+        timer = setTimeout(() => resolve(false), TASK_RETRY_ANSWER_ADMISSION_WAIT_MS);
+        timer.unref?.();
+      })]);
+      if (timer) clearTimeout(timer);
+      if (answeredInTime) admissionSettled = requestId;
+    }
+    const presentation = await taskInterruptionPresentation(db, issue);
+    if (admissionSettled) refused = await Promise.resolve()
+      .then(() => taskRetryRefusal(db, issue.companyId, admissionSettled!, presentation)).catch(err => {
+        logger.warn({ err, issueId: issue.id }, "Task Retry admission state could not be read");
+        return null;
+      });
+    res.status(receipt.accepted && !refused ? 202 : 200).json({ ...receipt,
+      ...(refused ? { accepted: false, refused } : {}),
+      ...(scheduledRetry ? { scheduledRetry: { outcome: scheduledRetry.outcome, message: scheduledRetry.message } } : {}),
+      presentation });
     if (finalizeRunId) {
       // The saved result is applied again; no provider run starts. The
       // result-commit worker repeats this if the process stops first.
@@ -16658,8 +16771,6 @@ export function issueRoutes(
         logger.warn({ err, issueId: issue.id, runId: finalizeRunId }, "Saved result finalization remains queued"));
     } else if (chatActionId) void opts.chatRunRetries?.processFailedChatRunRetry(chatActionId).catch(err =>
       logger.warn({ err, issueId: issue.id }, "Connected task Retry remains queued"));
-    else if (receipt.accepted && receipt.requestId) void heartbeat.resumeTaskRetry(issue.companyId, receipt.requestId).catch(err =>
-      logger.warn({ err, issueId: issue.id }, "Task Retry remains queued"));
   });
 
   router.post("/issues/:id/recovery-actions/recover-workspace", validate(recoverWorkspaceSchema), async (req, res) => {
@@ -18348,6 +18459,7 @@ export function issueRoutes(
     const docs = await documentsSvc.listIssueDocuments(issue.id, {
       includeSystem: req.query.includeSystem === "true",
     });
+    await recordAgentChildTaskRead(db, req, issue);
     res.json(docs);
   });
 
@@ -18388,6 +18500,7 @@ export function issueRoutes(
       });
       return;
     }
+    await recordAgentChildTaskRead(db, req, issue);
     if (!shouldIncludeDocumentAnnotations(req)) {
       res.json(doc);
       return;
@@ -24049,9 +24162,10 @@ export function issueRoutes(
       userId: actor.actorType === "user" ? actor.actorId : null,
       runId: actor.runId ?? null,
     };
-    const preparedReviewEntry = reviewEntryPrecondition === undefined ? null : await prepareReviewEntry(
-      db, existing, reviewEntryPrecondition, reviewEntryActor,
-    );
+    const preparedReviewEntry = reviewEntryPrecondition === undefined ? null
+      : reviewEntryPrecondition.kind === "defaultBranchLanding"
+        ? await prepareForgeReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor)
+        : await prepareReviewEntry(db, existing, reviewEntryPrecondition, reviewEntryActor);
     const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
       ? { patch: {} }
       : applyIssueExecutionPolicyTransition({
@@ -25373,6 +25487,9 @@ export function issueRoutes(
             decision: transition.decision,
             nextExecutionState: transition.patch.executionState,
           }),
+        beforeUnownedLandingRefusal: terminalApprovalNeedsClassificationCheck
+          ? () => preflightTerminalApproval(finalDeliveryIssue, updateFields, transition.decision, nextExecutionPolicy)
+          : undefined,
       });
       if (!outcome.ok) {
         res.status(outcome.status).json(outcome.body);
@@ -26107,9 +26224,15 @@ export function issueRoutes(
             await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
             const locked = await svc.getByIdForUpdate(existing.id, tx);
             if (!locked) return null;
-            entryProof = await verifyReviewEntryAtTransition(
-              tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor, preparedReviewEntry, commentBody!,
-            );
+            entryProof = reviewEntryPrecondition.kind === "defaultBranchLanding"
+              ? await verifyForgeReviewEntryAtTransition(
+                  tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor,
+                  preparedReviewEntry as PreparedForgeReviewEntry, commentBody!,
+                )
+              : await verifyReviewEntryAtTransition(
+                  tx as unknown as Db, locked, reviewEntryPrecondition, reviewEntryActor,
+                  preparedReviewEntry as PreparedReviewEntry, commentBody!,
+                );
             // Recompute from the locked state; never persist an unlocked
             // stage selection even if its expected policy still matches.
             Object.assign(issueUpdateData, entryProof.transition.patch);
@@ -28367,6 +28490,22 @@ export function issueRoutes(
       details: deletedIssueActivityDetails(issue),
     });
 
+    // The removed child can no longer pass live read authorization. Notify
+    // its parent separately; delivery authorizes that parent and exposes no
+    // deleted-child identity or content to people who can only read the parent.
+    if (issue.parentId) await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: actor.actorType,
+      boardApiKeyId: actor.boardApiKeyId,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: "issue.child_deleted",
+      entityType: "issue",
+      entityId: issue.parentId,
+    });
+
     await queueTaskWatchdogEvaluation(existing, actor.runId);
     res.json(issue);
   });
@@ -29306,7 +29445,7 @@ export function issueRoutes(
               + `DELETE /api/issues/${issue.id}/comments/${comment.id}?mode=cancel, not this board route.`,
           );
         }
-        throw forbidden(queuedCommentAuthorOnlyDenial(issue));
+        throw forbidden(queuedCommentDiscardDenial(issue, comment));
       }
       assertBoard(req);
       if (!req.actor.userId) throw forbidden("Board user context required");
@@ -29319,6 +29458,7 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      if (!(await assertIssueReadAllowed(req, res, issue))) return;
       const actor = getActorInfo(req);
       const result = await runQueuedCommentMutation(() =>
         queuedCommentQueue.discardQueuedComment({
@@ -29403,7 +29543,12 @@ export function issueRoutes(
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const interactions =
-      await issueThreadInteractionService(db).listForIssue(id);
+      await issueThreadInteractionService(db).listForIssue(issue.id, issue);
+    if (req.actor.type === "agent" && req.actor.agentId && req.actor.runId) {
+      await recordDeclinedInteractionRead(db, { companyId: issue.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
+        issue, interactions: interactions as Parameters<typeof recordDeclinedInteractionRead>[1]["interactions"] })
+        .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the declined actions a run read"));
+    }
     res.json(interactions);
   });
 
@@ -30884,6 +31029,18 @@ export function issueRoutes(
 
       // Skip intentionally does not enqueue an interaction continuation. A
       // subsequent ordinary message uses the existing comment steering path.
+      // An app's question is the exception: skipping is the person's "no",
+      // which only reaches the app on the agent's next call, so wake it.
+      if (isAppQuestionCardKey(interaction.idempotencyKey)) {
+        await queueResolvedInteractionContinuationWakeup({
+          db,
+          heartbeat,
+          issue,
+          interaction,
+          actor,
+          source: "issue.interaction.skip",
+        });
+      }
       res.json(interaction);
     },
   );
@@ -31098,7 +31255,7 @@ export function issueRoutes(
       if (!actorOwnsComment) {
         if (!(await assertIssueReadAllowed(req, res, issue))) return;
         res.status(403).json({
-          error: queuedCommentAuthorOnlyDenial(issue),
+          error: queuedCommentDiscardDenial(issue, comment),
         });
         return;
       }

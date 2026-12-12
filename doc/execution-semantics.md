@@ -448,6 +448,11 @@ Question-answer delivery records its interaction marker in the wake context.
 Queue enrichment backfills that marker for older question-answer payloads only.
 Plan confirmations retain their existing admission and handoff lifecycle.
 
+When an assignee has wake-on-demand disabled, question-answer delivery does not
+repeat the refused wake. The saved answer remains available to the next normal
+task run. An in-flight native question can still receive its answer. Temporary
+dispatch suppression remains retryable.
+
 An answered retry proves at most two saved pre-dispatch failure ancestors before
 reading the original user-owned answer receipt. It rechecks that receipt, its
 original delivery target and current chat permissions. The original receipt and
@@ -2543,6 +2548,8 @@ A `blocked` issue is stalled when the unresolved blocker leaf has no active run,
 ## 9. Crash and Restart Recovery
 
 Paperclip treats crash/restart recovery as a stranded-assigned-work problem, not just a stranded-run problem.
+
+All sixteen named card sweeps in `RECOVERY_SWEEP_NAMES` now isolate ordinary per-card errors, including fact gathering and action resolution, while preserving database-connection-loss failures; only the exact HTTP 422 Wiki-handoff non-canonical-assignee refusal receives the canonical refusal classification.
 
 The HTTP listener binds before startup recovery so surviving runners can
 reconnect. Inside the wrapped startup sweeps below, a per-card failure of any
