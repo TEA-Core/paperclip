@@ -658,22 +658,25 @@ function isUserCommentSupersedableKind(
 }
 
 
+function isLegacyPlanReplay(row: IssueThreadInteractionRow, input: CreateIssueThreadInteraction) {
+  // Before plan approvals acquired a responsible human, this exact producer
+  // persisted anyone-policy cards without an addressee. Replaying the same
+  // provider revision may reuse that row, but no new row may use this shape.
+  return row.idempotencyKey?.startsWith("runner-plan-approval:v1:") === true
+    && row.idempotencyKey === input.idempotencyKey
+    && row.kind === "request_confirmation"
+    && row.requestedResolverPolicy === "anyone"
+    && row.addresseeUserId === null
+    && input.resolverPolicy === "human_only";
+}
+
 function isEquivalentCreateRequest(
   row: IssueThreadInteractionRow,
   input: CreateIssueThreadInteraction,
   actor: InteractionActor,
   defaultAddresseeUserId: string | null = null,
 ) {
-  // Before plan approvals acquired a responsible human, this exact producer
-  // persisted anyone-policy cards without an addressee. Replaying the same
-  // provider revision may reuse that row, but no new row may use this shape.
-  const legacyPlanReplay = row.idempotencyKey?.startsWith("runner-plan-approval:v1:")
-    && row.idempotencyKey === input.idempotencyKey
-    && row.kind === "request_confirmation"
-    && row.requestedResolverPolicy === "anyone"
-    && row.addresseeUserId === null
-    && input.resolverPolicy === "human_only"
-    && Boolean(input.addresseeUserId);
+  const legacyPlanReplay = isLegacyPlanReplay(row, input);
   return (
     row.kind === input.kind &&
     (row.requestedResolverPolicy === input.resolverPolicy || legacyPlanReplay) &&
@@ -4815,7 +4818,10 @@ export function issueThreadInteractionService(
             }
           } else if (!options.requireAcceptedReplay) {
             const interaction = hydrateInteraction(existing);
-            await enqueueIssueInteractionChatPublications(db, interaction);
+            // An ownerless legacy replay only reads back the existing card.
+            if (normalizedData.addresseeUserId || !isLegacyPlanReplay(existing, normalizedData)) {
+              await enqueueIssueInteractionChatPublications(db, interaction);
+            }
             return interaction;
           }
         }
@@ -4943,7 +4949,9 @@ export function issueThreadInteractionService(
                 throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
               }
               if (acceptedReplay) return { row: existing, supersededRows: [], reused: true };
-              await enqueueIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(existing));
+              if (normalizedData.addresseeUserId || !isLegacyPlanReplay(existing, normalizedData)) {
+                await enqueueIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(existing));
+              }
               return { row: existing, supersededRows: [], reused: true };
             }
           }
