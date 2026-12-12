@@ -28,6 +28,27 @@ describeEmbeddedPostgres("approval route id validation", () => {
     app = routeApp(pg.db, actor, approvalRoutes);
   });
 
+  function approvalRequest(method: "get" | "post", id: string, suffix = "") {
+    return request(app)[method](`/api/approvals/${encodeURIComponent(id)}${suffix}`);
+  }
+
+  it("rejects an eight-character approval ID with not-found", async () => {
+    const response = await approvalRequest("get", "1234abcd");
+    expect(response.status).toBe(404);
+  });
+
+  it("returns the exact not-found body for a malformed approval action", async () => {
+    const response = await approvalRequest("post", "not-a-uuid", "/approve").send({});
+    expect(response.status).toBe(404);
+    expect(response.body).toEqual({ error: "Approval not found" });
+  });
+
+  it("keeps a reserved path delimiter inside the approval ID", async () => {
+    const response = await approvalRequest("get", "bad/id");
+    expect(response.status).toBe(404);
+    expect(response.body).toEqual({ error: "Approval not found" });
+  });
+
   for (const id of ["1234abcd", "not-a-uuid", ` ${approvalId} `, randomUUID()]) {
     it.each([
       ["get", ""],
@@ -40,7 +61,7 @@ describeEmbeddedPostgres("approval route id validation", () => {
       ["post", "/cancel"],
       ["post", "/resubmit"],
     ] as const)(`returns not-found for %s /approvals/${id}%s`, async (method, suffix) => {
-      const response = await request(app)[method](`/api/approvals/${encodeURIComponent(id)}${suffix}`).send({});
+      const response = await approvalRequest(method, id, suffix).send({});
       expect(response.status).toBe(404);
       expect(response.body).toEqual({ error: "Approval not found" });
     });
