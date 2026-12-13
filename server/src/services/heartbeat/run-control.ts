@@ -1569,6 +1569,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       //   2. at shouldBlockImmediately below: any other chat-owned failed run is blocked instead
       //      of receiving generic continuation recovery (upstream sourceRequiresExplicitRecovery).
       // The D9 port replaces both with the module's rules; delete them in that change.
+      const [promotionSource] = await tx.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
+      )).for("update");
+      if (!promotionSource) return { kind: "released" as const };
+
       const findChatOwnedRecoverySource = () =>
         run.wakeupRequestId
           ? tx
@@ -1588,13 +1593,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // queue interrupt authorizes only its original pending queue for the interrupted agent.
       // Replays after dispatch, a discarded queue, or a stale queue id cannot launch other work.
       const interruptQueueId =
-        run.runtimeMode !== "native" && run.status === "cancelled"
-          ? readNonEmptyString(parseObject(run.resultJson).queuedCommentInterruptQueueId)
+        promotionSource.runtimeMode !== "native" && promotionSource.status === "cancelled"
+          ? readNonEmptyString(parseObject(promotionSource.resultJson).queuedCommentInterruptQueueId)
           : null;
       // A queue interrupt takes the same exit: its saved messages stay deferred until
       // resumeQueuedCommentInterrupt re-enters admission, which waits for the stopped
       // execution's receipt (for example a preparer that is still unwinding).
-      if ((await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, run)) &&
+      if ((await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, promotionSource)) &&
           (interruptQueueId || (await findChatOwnedRecoverySource()))) {
         return { kind: "released" as const };
       }
@@ -1602,10 +1607,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // Upstream (wake-queue decidePreDrain), ported for fold D9: an operator stop never promotes
       // old queued work or queues recovery by itself. The next explicit wake adopts those messages
       // atomically when it queues a run. A queue interrupt still releases its own pending queue.
-      const runCancellation = readRunCancellation(run.resultJson);
-      const queuedOperatorStop = run.runtimeMode === "legacy" && run.status === "cancelled" &&
-        run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
-        run.processPid === null && run.processGroupId === null &&
+      const runCancellation = readRunCancellation(promotionSource.resultJson);
+      const queuedOperatorStop = promotionSource.runtimeMode === "legacy" && promotionSource.status === "cancelled" &&
+        promotionSource.runtimeModeResolvedAt === null && promotionSource.startedAt === null && promotionSource.processStartedAt === null &&
+        promotionSource.processPid === null && promotionSource.processGroupId === null &&
         runCancellation?.source === "operator" && runCancellation.expected;
       const [interruptedQueue] = interruptQueueId
         ? await tx
@@ -1621,13 +1626,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             .limit(1)
         : [];
       if (
-        !promotionOnly &&
-        (isAcknowledgedNativeReassignmentStop(run) ||
-          (run.status === "cancelled" &&
-            (queuedOperatorStop ||
-              parseObject(run.resultJson?.executionCancellation).state === "acknowledged" ||
-              isAcknowledgedNativeStop(run)) &&
-            !interruptedQueue))
+        isAcknowledgedNativeReassignmentStop(promotionSource) ||
+        (promotionSource.status === "cancelled" &&
+          (queuedOperatorStop ||
+            parseObject(promotionSource.resultJson?.executionCancellation).state === "acknowledged" ||
+            isAcknowledgedNativeStop(promotionSource)) &&
+          !interruptedQueue)
       ) {
         return { kind: "released" as const };
       }

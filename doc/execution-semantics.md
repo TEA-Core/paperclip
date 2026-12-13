@@ -5924,14 +5924,17 @@ trigger comment fields, so recovery still verifies the original source actor.
 Same-named agents with different IDs retain separate authority;
 their new input is deferred without changing the other agent's queued work.
 
-### Queued input after a native Stop
+### Queued input after a Stop
 
 A run-only Stop ends the current response. It does not discard queued user
-messages or require a recovery incident. After the controller releases ownership
-and the old local process or remote environment has a verified stop record,
-Paperclip submits saved input through normal task admission, once, with the
-original user's authority. Pauses, task ownership, budgets, approvals, and
-execution recovery holds still apply. Unconfirmed cleanup does not start work.
+messages or require a recovery incident. Once Paperclip acknowledges an operator
+Stop, releasing the controller cannot promote the saved input or create a
+successor run. The input remains held until **Send** or a later explicit user wake
+submits it through normal task admission, once, with the original user's
+authority. This applies to legacy and native runs, including a delayed release
+that began before the Stop acknowledgement. Pauses, task ownership, budgets,
+approvals, execution recovery holds, and verified cleanup still apply.
+Unconfirmed cleanup does not start work.
 
 An admitted connected-task Retry keeps its existing successor queued while the
 exact native predecessor still owes cleanup, even when the task already points
