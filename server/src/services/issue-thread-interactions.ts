@@ -908,6 +908,50 @@ function hydrateInteraction(
           row,
         ),
       } satisfies ConnectionIntentInteraction;
+    case "suggest_routine":
+      return {
+        ...base,
+        kind: "suggest_routine",
+        payload: suggestRoutinePayloadSchema.parse(row.payload),
+        result: parseStoredInteractionResult(
+          suggestRoutineResultSchema,
+          row.result,
+          row,
+        ),
+      } satisfies SuggestRoutineInteraction;
+    case "propose_responsibility_bar":
+      return {
+        ...base,
+        kind: "propose_responsibility_bar",
+        payload: proposeResponsibilityBarPayloadSchema.parse(row.payload),
+        result: parseStoredInteractionResult(
+          proposeResponsibilityBarResultSchema,
+          row.result,
+          row,
+        ),
+      } satisfies ProposeResponsibilityBarInteraction;
+    case "propose_automation":
+      return {
+        ...base,
+        kind: "propose_automation",
+        payload: proposeAutomationPayloadSchema.parse(row.payload),
+        result: parseStoredInteractionResult(
+          proposeAutomationResultSchema,
+          row.result,
+          row,
+        ),
+      } satisfies ProposeAutomationInteraction;
+    case "propose_dashboard_changes":
+      return {
+        ...base,
+        kind: "propose_dashboard_changes",
+        payload: proposeDashboardChangesPayloadSchema.parse(row.payload),
+        result: parseStoredInteractionResult(
+          proposeDashboardChangesResultSchema,
+          row.result,
+          row,
+        ),
+      } satisfies ProposeDashboardChangesInteraction;
     case "request_board_approval":
       return {
         ...base,
