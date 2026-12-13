@@ -1251,10 +1251,14 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
     });
 
     it.each([
-      ["on a different branch", { checkoutBranch: "fm/something-else" }, "is on 'fm/something-else'"],
-      ["on the recorded branch", {}, `is on '${DELIVERY_BRANCH}'`],
-      ["detached", { detachCheckout: true }, "is detached, bare or unreadable"],
-      ["bare", { bareCheckoutBranch: DELIVERY_BRANCH }, "is detached, bare or unreadable"],
+      [
+        "on a different branch",
+        { checkoutBranch: "fm/something-else" },
+        "was observed on 'fm/something-else' during re-provisioning",
+      ],
+      ["on the recorded branch", {}, `was observed on '${DELIVERY_BRANCH}' during re-provisioning`],
+      ["detached", { detachCheckout: true }, "was observed as detached, bare or unreadable during re-provisioning"],
+      ["bare", { bareCheckoutBranch: DELIVERY_BRANCH }, "was observed as detached, bare or unreadable during re-provisioning"],
     ])("explains the final-approve and publish refusals when the checkout is %s", async (_label, opts, checkoutState) => {
       const { issueId, issueIdentifier, companyId } = await provisionAfterPriorRows(
         [{ owner: "self", branchName: DELIVERY_BRANCH }],

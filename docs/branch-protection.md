@@ -328,8 +328,9 @@ branch, a `delivery_identity_unresolved` refusal that the missing branch already
 causes then says, in place of "no delivery branch recorded on this card's
 execution workspace": "this card's delivery branch '<recordedBranch>' is
 recorded only on an earlier execution workspace row of this card, and
-re-provisioning does not carry it onto the current row (the project checkout is
-on '<checkoutBranch>')" (or "is detached, bare or unreadable"), "; record
+re-provisioning does not carry it onto the current row (the project checkout was
+observed on '<checkoutBranch>' during re-provisioning)" (or "was observed as
+detached, bare or unreadable during re-provisioning"), "; record
 '<recordedBranch>' on the card's current execution workspace row, then submit
 the final verdict again without a further reviewer wake (a new wake saves
 another branchless row)". Row metadata can be written by others, so the note is

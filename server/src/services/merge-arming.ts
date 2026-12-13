@@ -2631,7 +2631,9 @@ async function readDeliveryBranchCarryRefusal(
     .limit(1);
   if (!ownRecord) return null;
   const checkoutState =
-    checkoutBranch === null ? "is detached, bare or unreadable" : `is on '${checkoutBranch}'`;
+    checkoutBranch === null
+      ? "was observed as detached, bare or unreadable during re-provisioning"
+      : `was observed on '${checkoutBranch}' during re-provisioning`;
   return `this card's delivery branch '${recordedBranch}' is recorded only on an earlier execution workspace row of this card, and re-provisioning does not carry it onto the current row (the project checkout ${checkoutState}); record '${recordedBranch}' on the card's current execution workspace row, then submit the final verdict again without a further reviewer wake (a new wake saves another branchless row)`;
 }
 
