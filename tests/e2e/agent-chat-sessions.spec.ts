@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { createLocalAgentJwt } from "../../server/src/agent-auth-jwt";
 
 import { idle, json, send, setup } from "./agent-chat.shared";
 
@@ -266,7 +267,7 @@ test("Stop then queued /new resets unpause the conversation without losing histo
 });
 
 test("Coordinator agent switching preserves drafts and opens one conversation only on send", async ({ page, request }) => {
-  const f = await setup(request);
+  const f = await setup(request, { agentCount: 2 });
   try {
     await page.goto(f.route);
     await expect(page.getByRole("navigation", { name: "Workspace navigation" })).toBeVisible();
@@ -307,7 +308,7 @@ test("secondary chat navigation preserves layout, unique conversations, history,
   request,
 }) => {
   const originalExperimental = await json(await request.get("/api/instance/settings/experimental"));
-  const f = await setup(request);
+  const f = await setup(request, { agentCount: 6 });
   // Removes the network-dependent announcement card so the sidebar does not
   // depend on a live feed. The card was present in the failing local run; it
   // is not shown to be the cause of the focus failure.
