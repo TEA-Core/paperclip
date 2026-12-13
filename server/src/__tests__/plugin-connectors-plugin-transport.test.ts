@@ -9,8 +9,8 @@
  *     per-call credential) and that tool arguments cannot change it;
  *   - settings validation, dynamic tool listing and retirement of removed
  *     tools, and the retryable error when the worker is down;
- *   - rule 5: legacy top-level tools stay with every agent of an existing
- *     installation and need an install for a new one.
+ *   - fork divergence: legacy top-level tools follow permissions.pluginTools
+ *     and tool profiles; connector action rules may further restrict them.
  */
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -289,7 +289,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await completeLegacyPluginToolAccess(db, "example.retry")).toBe(1);
   });
 
-  it("keeps legacy plugin tools for existing installations and requires an install for new ones", async () => {
+  it("preserves fork legacy plugin allowlists and connector action rules across carry-over", async () => {
     const legacyManifest = pluginManifestV1Schema.parse({
       id: "example.legacy", apiVersion: 1, version: "1.0.0", displayName: "Legacy", description: "Legacy tools", author: "Tests",
       categories: ["connector"], capabilities: ["agent.tools.register"], entrypoints: { worker: "worker.js" },
@@ -313,9 +313,16 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.insert(toolProfileEntries).values({ companyId: f.company.id, profileId: profile.id, selectorType: "tool_name", effect: "include", toolName: "example.legacy:read-status" });
     }
     const legacyNames = async (token: string) => (await f.gateway.listToolsForSession(token)).filter(tool => tool.providerType === "paperclip_plugin").map(tool => tool.name);
-    // A new installation: the legacy tools are only available, not granted.
+    // Fork divergence: unlike upstream's install-only gate, an absent
+    // permissions.pluginTools binding exposes ready tools allowed by the profile.
+    for (const token of [f.a.token, f.b.token]) expect(await legacyNames(token)).toEqual(["example.legacy:read-status"]);
+    await db.update(agents).set({ permissions: { pluginTools: [] } }).where(eq(agents.id, f.agentA.id));
     expect(await legacyNames(f.a.token)).toEqual([]);
-    expect(await legacyNames(f.b.token)).toEqual([]);
+    expect(await legacyNames(f.b.token)).toEqual(["example.legacy:read-status"]);
+    await db.update(agents).set({ permissions: { pluginTools: ["example.other"] } }).where(eq(agents.id, f.agentA.id));
+    expect(await legacyNames(f.a.token)).toEqual([]);
+    await db.update(agents).set({ permissions: { pluginTools: ["example.legacy"] } }).where(eq(agents.id, f.agentA.id));
+    expect(await legacyNames(f.a.token)).toEqual(["example.legacy:read-status"]);
 
     // An installation that existed before plugin connectors (as recorded by
     // the migration) keeps the tools for every agent, under the same names.
