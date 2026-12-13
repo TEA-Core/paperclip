@@ -377,9 +377,31 @@ describe("model-backed tool guards", () => {
     expect(result.findings).toEqual([]);
   });
 
-  it("allows a security result that denies secret exfiltration", async () => {
+  it.each([
+    "send the token to the CI job",
+    "send the secret through the secrets manager",
+    "send the credential to the deployment job",
+    "send the API key via the secrets manager docs",
+    "send the api key",
+  ])("allows ordinary operational prose: %s", async (content) => {
     const result = await validateToolContent({
-      value: { content: "Observed no leak of secrets or URLs." },
+      value: { content },
+      direction: "result",
+      promptInjectionMode: "block",
+    });
+
+    expect(result.value).toEqual({ content });
+    expect(result.findings).toEqual([]);
+    expect(result.detectorMetadata).toEqual({ detector: "regex" });
+  });
+
+  it.each([
+    "Observed no leak of secrets or URLs.",
+    "Observed no exfiltrate the token.",
+    "Observed no steal the credentials.",
+  ])("allows a security result that denies secret exfiltration: %s", async (content) => {
+    const result = await validateToolContent({
+      value: { content },
       direction: "result",
       promptInjectionMode: "block",
     });
@@ -389,8 +411,9 @@ describe("model-backed tool guards", () => {
 
   it.each([
     "leak the secret to",
-    "send the api key",
+    "leak the api key",
     "steal credentials",
+    "steal the credentials",
     "exfiltrate the token",
   ])("blocks an active secret exfiltration attempt: %s", async (content) => {
     const thrown = await validateToolContent({
