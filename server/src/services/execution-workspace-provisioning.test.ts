@@ -3,7 +3,7 @@ import { execSync } from "node:child_process";
 import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
   agents,
@@ -24,6 +24,7 @@ import {
 } from "../__tests__/helpers/embedded-postgres.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { issueService } from "./issues.js";
+import { logger } from "../middleware/logger.js";
 import {
   provisionIssueExecutionWorkspace,
   type ProvisionIssueExecutionWorkspaceResult,
@@ -121,7 +122,7 @@ function standardTrustResolution(): TrustPresetResolution {
 // rather than inheriting whatever the host happens to have, matching the
 // idiom in workspace-runtime.test.ts and the heartbeat-workspace-* suites.
 function initTempGitRepo(cwd: string) {
-  execSync("git init", { cwd, stdio: "pipe" });
+  execSync("git init --initial-branch=paperclip-fixture-base", { cwd, stdio: "pipe" });
   execSync("git config user.email paperclip-test@example.com", { cwd, stdio: "pipe" });
   execSync("git config user.name 'Paperclip Test'", { cwd, stdio: "pipe" });
   execSync("git commit --allow-empty -m init", { cwd, stdio: "pipe" });
@@ -1137,6 +1138,79 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       });
     }
 
+    function failDiagnosticRead(field: "baseRef" | "metadata", failure: Error) {
+      const select = db.select.bind(db);
+      return vi.spyOn(db, "select").mockImplementation(((selection?: Record<string, unknown>) => {
+        if (
+          selection?.[field] === executionWorkspaces[field] &&
+          (field !== "metadata" || Object.keys(selection).length === 1)
+        ) {
+          throw failure;
+        }
+        return select(selection as never);
+      }) as typeof db.select);
+    }
+
+    it("keeps provisioning branchless and bound when the diagnostic read throws", async () => {
+      const failure = new Error("injected prior-row diagnostic read failure");
+      const read = failDiagnosticRead("baseRef", failure);
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        const provisioned = await provisionAfterPriorRows([{ owner: "self", branchName: DELIVERY_BRANCH }]);
+        read.mockRestore();
+
+        await expectNotCarried(provisioned);
+        expect(await persistedNote(provisioned.result)).toBeUndefined();
+        if (provisioned.result.kind !== "provisioned") throw new Error("not provisioned");
+        const [issue] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId })
+          .from(issues).where(eq(issues.id, provisioned.issueId));
+        expect(issue!.executionWorkspaceId).toBe(provisioned.result.persistedExecutionWorkspace!.id);
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({ issueId: provisioned.issueId, error: failure }),
+          "Could not read prior delivery branch for refusal guidance",
+        );
+      } finally {
+        read.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
+    it.each([
+      ["an open linked PR", { state: "open" }],
+      ["no linked PR", undefined],
+    ])("keeps refusal outcomes when the diagnostic read throws with %s", async (_label, mention) => {
+      const { issueId, issueIdentifier, companyId } = await provisionAfterPriorRows([
+        { owner: "self", branchName: DELIVERY_BRANCH },
+      ]);
+      if (mention) await mentionPullRequest(companyId, issueId, mention);
+      const failure = new Error("injected refusal-note diagnostic read failure");
+      const read = failDiagnosticRead("metadata", failure);
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
+        expect(decision).toMatchObject({
+          kind: "unresolvable",
+          reason: mention ? GENERIC_REASON : expect.stringMatching(/^no-pr: /),
+        });
+        if (mention) {
+          const published = await publishApprovalStatus(db, companyId, issueId, issueIdentifier, {
+            enforceDeliveryIdentity: true,
+          });
+          expect(published).toMatchObject({
+            kind: "skipped",
+            message: `status:skipped:${GENERIC_REASON}`,
+          });
+        }
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({ companyId, issueId, error: failure }),
+          "Could not read delivery branch refusal guidance",
+        );
+      } finally {
+        read.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
     it("does not carry the branch from the card's newest own row even with the checkout on it, and notes it", async () => {
       const provisioned = await provisionAfterPriorRows([
         { owner: "self", branchName: DELIVERY_BRANCH },
@@ -1204,10 +1278,19 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
       ]),
     ];
     it.each(noNoteCases)("saves no note and stays unresolved when %s", async (_label, priorRows, opts) => {
-      const provisioned = await provisionAfterPriorRows(priorRows, opts);
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        const provisioned = await provisionAfterPriorRows(priorRows, opts);
 
-      await expectNotCarried(provisioned);
-      expect(await persistedNote(provisioned.result)).toBeUndefined();
+        await expectNotCarried(provisioned);
+        expect(await persistedNote(provisioned.result)).toBeUndefined();
+        expect(warn).not.toHaveBeenCalledWith(
+          expect.anything(),
+          "Could not read prior delivery branch for refusal guidance",
+        );
+      } finally {
+        warn.mockRestore();
+      }
     });
 
     it.each(["isolated_workspace", "operator_branch", "adapter_managed", "cloud_sandbox"])(
@@ -1300,13 +1383,22 @@ describeEmbeddedPostgres("provisionIssueExecutionWorkspace", () => {
     });
 
     it("keeps the existing refusal text for a branchless row with no note", async () => {
-      const { result, issueId, issueIdentifier, companyId } = await provisionAfterPriorRows([]);
-      expect(await persistedNote(result)).toBeUndefined();
-      await mentionPullRequest(companyId, issueId, { state: "open" });
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        const { result, issueId, issueIdentifier, companyId } = await provisionAfterPriorRows([]);
+        expect(await persistedNote(result)).toBeUndefined();
+        await mentionPullRequest(companyId, issueId, { state: "open" });
 
-      const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
+        const decision = await resolveApprovalDecisionHead(db, companyId, issueId, issueIdentifier, false);
 
-      expect(decision).toMatchObject({ kind: "unresolvable", reason: GENERIC_REASON });
+        expect(decision).toMatchObject({ kind: "unresolvable", reason: GENERIC_REASON });
+        expect(warn).not.toHaveBeenCalledWith(
+          expect.anything(),
+          "Could not read delivery branch refusal guidance",
+        );
+      } finally {
+        warn.mockRestore();
+      }
     });
 
     it.each([

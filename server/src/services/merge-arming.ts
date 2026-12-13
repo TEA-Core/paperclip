@@ -19,6 +19,7 @@ import {
   projectWorkspaces,
 } from "@paperclipai/db";
 import { ghFetch, gitHubApiBase } from "./github-fetch.js";
+import { logger } from "../middleware/logger.js";
 import {
   isGitHubTokenResolution,
   resolveControlPlaneGitHubToken,
@@ -2587,6 +2588,13 @@ export async function resolveDeliveryIdentity(
   const carryRefusalNote =
     branch === null
       ? await readDeliveryBranchCarryRefusal(db, companyId, issueId, issueRow?.executionWorkspaceId ?? null)
+          .catch((error: unknown) => {
+            logger.warn(
+              { companyId, issueId, executionWorkspaceId: issueRow?.executionWorkspaceId ?? null, error },
+              "Could not read delivery branch refusal guidance",
+            );
+            return null;
+          })
       : null;
   return {
     branch,

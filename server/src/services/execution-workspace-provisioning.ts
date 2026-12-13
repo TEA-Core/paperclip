@@ -980,6 +980,12 @@ export async function provisionIssueExecutionWorkspace(
           projectId: resolvedProjectId,
           repoUrl: readNonEmptyString(executionWorkspace.repoUrl),
           baseRef: executionWorkspace.repoRef,
+        }).catch((error: unknown) => {
+          logger.warn(
+            { runId: run.id, companyId: agent.companyId, issueId, error },
+            "Could not read prior delivery branch for refusal guidance",
+          );
+          return null;
         })
       : null;
   let deliveryBranchCarryRefusal: { recordedBranch: string; checkoutBranch: string | null; at: string } | undefined;

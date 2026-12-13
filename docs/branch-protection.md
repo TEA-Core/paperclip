@@ -338,7 +338,14 @@ wording only: it changes no verdict (a card with no open linked PR still
 resolves `no-pr:` or `head_draft:`) and never resolves an identity. It is
 echoed only when `recordedBranch` is a valid git branch name that one of this
 card's own rows in the company records and `checkoutBranch` is `null` or a valid
-git branch name. Any other note keeps the generic wording.
+git branch name. Any other note keeps the generic wording. If the branch guidance
+cannot be read, provisioning still completes and the existing refusal remains
+unchanged; the server logs a warning.
+
+The note describes the provisioning snapshot. At approval, the reader repeats
+the company and own-row checks, but not the competing-claim check. A competing
+claim recorded after provisioning is not reflected in the saved guidance. The
+note never supplies a delivery identity or authorizes a merge.
 
 A `deliveryIdentity` write is validated against the workspace the card holds at
 the time of the request, so a `PATCH` that carries `deliveryIdentity` and also
