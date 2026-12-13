@@ -1684,7 +1684,7 @@ function extractWikiLinks(contents: string): string[] {
   for (const match of contents.matchAll(obsidianLinkPattern)) {
     addLink(match[1]!.split("|")[0]!);
   }
-  const wikiTokenPattern = /\[\[[^\]]{0,200}\]\]|\[[^\]]{1,200}\]\(|(\bwiki\/[A-Za-z0-9._/-]+\.md\b)/g;
+  const wikiTokenPattern = /\[\[[^\]\n]{0,200}\]\]|\[[^\]]{1,200}\]\(|(\bwiki\/[A-Za-z0-9._/-]+\.md\b)/g;
   let match: RegExpExecArray | null;
   while ((match = wikiTokenPattern.exec(contents)) !== null) {
     if (match[1]) {

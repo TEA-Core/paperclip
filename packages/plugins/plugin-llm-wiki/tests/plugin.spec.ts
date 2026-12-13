@@ -1578,6 +1578,7 @@ Duplicate headings receive stable suffixes.
     ["code sample", "regex [a](b\n# Real section\n[k](wiki/a.md)\nwiki/b.md", ["wiki/a.md", "wiki/b.md"]],
     ["stray brackets", "see [[ broken and later [ok](wiki/a.md) and wiki/b.md", ["wiki/a.md", "wiki/b.md"]],
     ["brackets before bare tokens", "[[ broken wiki/a.md wiki/b.md", ["wiki/a.md", "wiki/b.md"]],
+    ["multiline brackets", "[[ broken\nwiki/a.md ]]", ["wiki/a.md"]],
     ["parenthesized title quote", '[outside](https://example.com (say "hello)) wiki/after.md', ["wiki/after.md"]],
   ])("keeps later backlinks after a stray opener: %s", async (_kind, contents, expected) => {
     const harness = createTestHarness({ manifest });
