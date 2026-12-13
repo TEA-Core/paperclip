@@ -1715,14 +1715,14 @@ function extractWikiLinks(contents: string): string[] {
       if (char === "(") depth++;
       if (char === ")" && --depth === 0) break;
     }
-    if (depth === 0) {
-      wikiTokenPattern.lastIndex = end + 1;
-      const rawTarget = contents.slice(start, targetEnd < 0 ? end : targetEnd);
-      const target = (wrapped ? rawTarget.slice(1, -1) : rawTarget)
-        .replace(/\\([\\()])/g, "$1").split(/[?#]/)[0]!.trim();
-      if (target && (target.startsWith("wiki/") || target === "index.md" || target === "log.md" || target === "AGENTS.md" || target === "IDEA.md")) {
-        addLink(target, true);
-      }
+    // An unfinished destination consumed the remaining input; never rescan that suffix.
+    if (depth !== 0) break;
+    wikiTokenPattern.lastIndex = end + 1;
+    const rawTarget = contents.slice(start, targetEnd < 0 ? end : targetEnd);
+    const target = (wrapped ? rawTarget.slice(1, -1) : rawTarget)
+      .replace(/\\([\\()])/g, "$1").split(/[?#]/)[0]!.trim();
+    if (target && (target.startsWith("wiki/") || target === "index.md" || target === "log.md" || target === "AGENTS.md" || target === "IDEA.md")) {
+      addLink(target, true);
     }
   }
   return [...links].sort();

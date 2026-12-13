@@ -1562,6 +1562,83 @@ Duplicate headings receive stable suffixes.
     expect(result.data.backlinks).toEqual([target, "wiki/standalone.md"]);
   });
 
+  it.each(["concepts/a.md", "NOTES.md"])("ignores non-wiki Markdown destinations: %s", async (target) => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
+      companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md",
+      contents: `[x](${target}) [x](${target} "wiki/hidden.md") wiki/standalone.md`, create: true,
+    });
+    expect(result.data.backlinks).toEqual(["wiki/standalone.md"]);
+  });
+
+  it("preserves a generated corpus of closed wiki destinations", async () => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const links: string[] = [];
+    const expected = new Set(["index.md", "log.md", "AGENTS.md", "IDEA.md", "wiki/long-tail.md"]);
+    for (let i = 0; i < 32; i++) {
+      const path = `wiki/generated/p${i}.md`;
+      const balanced = `wiki/generated/p${i}(part).md`;
+      links.push(`[plain](${path})`, `[title](${path} "caption ) wiki/ignored${i}.md")`, `[angle](<${path}>)`,
+        `[balanced](${balanced})`, String.raw`[escaped](wiki/generated/p${i}\(part\).md)`, `[[generated/obs${i}#Section|Label]]`);
+      expected.add(path);
+      expected.add(balanced);
+      expected.add(`wiki/generated/obs${i}.md`);
+      for (const root of ["https://example.com/", "../", "/", "concepts/"]) {
+        links.push(`[outside](${root}(section)/wiki/hidden${i}.md "wiki/title${i}.md")`);
+      }
+    }
+    for (const root of ["index.md", "log.md", "AGENTS.md", "IDEA.md"]) links.push(`[root](${root}#top)`);
+    links.push(`[long](https://example.com/${"segment/".repeat(400)}wiki/hidden-long.md) wiki/long-tail.md`);
+    const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
+      companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md", contents: links.join("\n"), create: true,
+    });
+    expect(result.data.backlinks).toEqual([...expected].sort());
+    console.info("wiki closed corpus", JSON.stringify({
+      links: links.length, backlinks: result.data.backlinks.length,
+      sha256: createHash("sha256").update(JSON.stringify(result.data.backlinks)).digest("hex"),
+    }));
+  });
+
+  it("bounds unterminated Markdown destination scaling", async () => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const measure = async (bytes: number) => {
+      const samples: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        const start = performance.now();
+        const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
+          companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md", contents: "[a](".repeat(bytes / 4), create: true,
+        });
+        samples.push(performance.now() - start);
+        expect(result.data.backlinks).toEqual([]);
+      }
+      return samples.sort((a, b) => a - b)[1]!;
+    };
+    await measure(256);
+    const smallMs = await measure(16 * 1024);
+    const largeMs = await measure(64 * 1024);
+    const timing = JSON.stringify({ smallMs, largeMs, ratio: largeMs / smallMs });
+    console.info("wiki unterminated scaling", timing);
+    expect(largeMs, timing).toBeLessThan(500);
+    expect(largeMs, timing).toBeLessThan(smallMs * 8 + 25);
+  }, 15_000);
+
+  it("stops at an unterminated wiki destination without losing earlier tokens", async () => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const start = performance.now();
+    const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
+      companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md",
+      contents: `wiki/before.md [x](wiki/unclosed.md${"[a](".repeat(16 * 1024)}`, create: true,
+    });
+    const elapsedMs = performance.now() - start;
+    console.info("wiki unterminated target", JSON.stringify({ elapsedMs }));
+    expect(result.data.backlinks).toEqual(["wiki/before.md"]);
+    expect(elapsedMs).toBeLessThan(500);
+  }, 15_000);
+
   it.each([
     ["empty or fragment-only", "[[]] [[#Heading]] [[ |label]]"],
     ["absolute", "[[/outside]]"],
