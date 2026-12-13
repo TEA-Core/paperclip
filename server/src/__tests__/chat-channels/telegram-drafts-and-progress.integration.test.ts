@@ -489,7 +489,7 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
           const interaction = await issueThreadInteractionService(db).create(
             { id: f.conversation.issueId, companyId: f.companyId },
                 kind === "request_confirmation"
-                  ? { kind, continuationPolicy: "wake_assignee", sourceRunId: f.runId, payload: { version: 1, prompt: "Proceed with the operation?" } }
+                  ? { kind, addresseeUserId: "owner-user", continuationPolicy: "wake_assignee", sourceRunId: f.runId, payload: { version: 1, prompt: "Proceed with the operation?" } }
                   : { kind, continuationPolicy: "wake_assignee", sourceRunId: f.runId, payload: {
                       version: 1,
                       questions: [
@@ -567,6 +567,7 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
           { id: f.conversation.issueId, companyId: f.companyId },
           {
             kind: "request_confirmation",
+            addresseeUserId: "owner-user",
             continuationPolicy: "wake_assignee",
             sourceRunId: otherRunId,
             payload: { version: 1, prompt: "Another run's confirmation" },
@@ -644,6 +645,7 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
               { id: f.conversation.issueId, companyId: f.companyId },
               {
                 kind: "request_confirmation",
+                addresseeUserId: "owner-user",
                 continuationPolicy: "wake_assignee",
                 sourceRunId: f.runId,
                 payload: { version: 1, prompt: "Preserve this confirmation?" },

@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, toolActionRequests,
+  agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, toolActionRequests,
   plugins, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -98,6 +98,8 @@ const support = await getEmbeddedPostgresTestSupport();
 
   async function setup(manifestJson: PaperclipPluginManifestV1 = manifest, dispatcher?: PluginToolDispatcher) {
     const [company] = await db.insert(companies).values({ name: "Plugin transport", issuePrefix: `PT${randomUUID().slice(0, 6)}` }).returning();
+    await db.insert(authUsers).values({ id: actor.actorId, name: "Plugin admin", email: `${actor.actorId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
     await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" });
     const [agentA, agentB] = await db.insert(agents).values([
       { companyId: company.id, name: "Inspector", role: "engineer", adapterType: "process" },

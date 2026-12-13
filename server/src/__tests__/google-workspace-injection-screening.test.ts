@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createDb, companies, companyMemberships, agents, issues, heartbeatRuns, toolApplications, toolConnections, connectionGrants,
+import { createDb, companies, companyMemberships, authUsers, agents, issues, heartbeatRuns, toolApplications, toolConnections, connectionGrants,
   toolCatalogEntries, toolConnectionInstalls, toolPolicies, toolInvocations, toolActionRequests, toolProfiles, toolProfileEntries,
   promptInjectionInvocations } from "@paperclipai/db";
 import { GOOGLE_WORKSPACE_TOOL_TRANSPORT, PROMPT_INJECTION_DEFAULT_MODEL } from "@paperclipai/shared";
@@ -59,6 +59,8 @@ const support = await getEmbeddedPostgresTestSupport();
 
   async function fixture(options: { modelCheck?: boolean } = {}) {
     const [company] = await db.insert(companies).values({ name: `Google ${randomUUID()}`, issuePrefix: `GW${randomUUID().slice(0, 6).toUpperCase()}` }).returning();
+    await db.insert(authUsers).values({ id: "alice", name: "Alice", email: "alice@example.test",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
     await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: "alice", membershipRole: "owner", status: "active" });
     const [agent] = await db.insert(agents).values({ companyId: company!.id, name: "Inbox agent", role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company!.id, title: "Triage the inbox", status: "in_progress", assigneeAgentId: agent!.id }).returning();
@@ -209,7 +211,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   describe("approved actions", () => {
     async function askFirst(f: Awaited<ReturnType<typeof fixture>>) {
-      await initializeRunIdentity(db, { companyId: f.company.id, runId: f.run.id, issueId: f.issue.id, responsibleUserId: null, cause: "company_default" });
+      await initializeRunIdentity(db, { companyId: f.company.id, runId: f.run.id, issueId: f.issue.id, responsibleUserId: "alice", cause: "assignment" });
       await db.insert(toolPolicies).values({ companyId: f.company.id, name: "Ask before reading files", policyType: "require_approval",
         selectors: { connectionId: f.connection.id }, priority: 10 });
       await expect(f.call("drive__read_file_content")).rejects.toMatchObject({ reasonCode: "approval_required" });

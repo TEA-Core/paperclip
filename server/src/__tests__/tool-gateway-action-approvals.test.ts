@@ -188,7 +188,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     // Real runner calls carry immutable identity in their signed approval.
     await initializeRunIdentity(db, {
       companyId: company.id, runId: run.id, issueId: issue.id,
-      responsibleUserId: null, cause: "company_default",
+      responsibleUserId: "board-user", cause: "assignment",
     });
     await db.insert(toolPolicies).values(reviewNotePolicyRow(company));
     const gateway = createTestToolGatewayService(db);
@@ -260,7 +260,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     const session = await gateway.createSession(runSessionInput(company, agent, run));
     await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "n1", body: "repo" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
     const [request] = await db.select().from(toolActionRequests);
-    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "reviewer" } });
+    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "board-user" } });
     // Record the outcome staging saw: GitHub's integration 403 on the approved
     // create_repository call, classified as github_access_denied.
     const denied = "failed to create repository: POST https://api.github.com/user/repos: 403 Resource not accessible by integration []";
@@ -333,9 +333,9 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     const session = await gateway.createSession(runSessionInput(company, agent, run));
     await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "n1", body: "receipt" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
     const [request] = await db.select().from(toolActionRequests);
-    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "reviewer" } });
+    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "board-user" } });
     const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, request.interactionId!));
-    expect(interaction).toMatchObject({ issueId: issue.id, status: "accepted", resolvedByUserId: "reviewer", result: { outcome: "accepted", toolAction: { status: "executed", rememberedAction: false } } });
+    expect(interaction).toMatchObject({ issueId: issue.id, status: "accepted", resolvedByUserId: "board-user", result: { outcome: "accepted", toolAction: { status: "executed", rememberedAction: false } } });
     const nativeResponses = await materializeNativeInteractionResponses({ db, companyId: company.id, issueId: issue.id, runId: randomUUID(), agentId: agent.id, interactionIds: [interaction.id] });
     expect(nativeResponses).toMatchObject([{ interactionId: interaction.id, response: { status: "accepted", result: { toolAction: { status: "executed", resultSummary: expect.stringContaining("bodyLength") } } } }]);
     expect(wakeup).not.toHaveBeenCalled();
@@ -352,12 +352,15 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     await deliveries.deliverForRun({ companyId: company.id, runId: run.id });
     expect(wakeup).toHaveBeenCalledTimes(1);
     await Promise.all([restarted.sweepPending(), deliveries.sweepPending()]);
-    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "second-reviewer" } });
+    // Fork: only the addressed user may resolve even an already-settled review.
+    await expect(gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "second-reviewer" } }))
+      .rejects.toThrow("Only the addressed user");
+    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "board-user" } });
     await restarted.sweepPending();
     expect(wakeup).toHaveBeenCalledTimes(1);
     expect(wakeup.mock.calls[0][1].payload.toolAction).toMatchObject({ executionStatus: "executed", resultSummary: expect.stringContaining("bodyLength"), instructions: expect.stringContaining("Do not call it again") });
     expect((await db.select().from(toolActionDeliveries))[0].deliveredAt).not.toBeNull();
-    expect((await db.select().from(toolActionRequests))[0].decidedByUserId).toBe("reviewer");
+    expect((await db.select().from(toolActionRequests))[0].decidedByUserId).toBe("board-user");
     const message = wakeup.mock.calls[0][1].payload.paperclipAgentMessage;
     expect(message.text).toContain("Do not call it again");
     expect(message.text).not.toContain("bodyLength");
@@ -376,11 +379,11 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     expect(requests).toHaveLength(2);
     await expect(issueService(db).update(issue.id, { status: "done", actorAgentId: agent.id })).rejects.toThrow("waiting for a connection review");
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
-    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: requests[0].id, actor: { userId: "reviewer" } });
+    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: requests[0].id, actor: { userId: "board-user" } });
     expect(wakeup).not.toHaveBeenCalled();
     expect((await db.select().from(issueThreadInteractions)).filter(row => row.status === "pending")).toHaveLength(1);
-    await expect(gateway.declineActionRequest({ companyId: company.id, issueId: issue.id, interactionId: requests[0].interactionId!, actionRequestId: requests[1].id, actor: { userId: "reviewer" } })).rejects.toThrow("does not belong to this interaction");
-    await gateway.declineActionRequest({ companyId: company.id, issueId: issue.id, interactionId: requests[1].interactionId!, actionRequestId: requests[1].id, reason: "Not needed", actor: { userId: "reviewer" } });
+    await expect(gateway.declineActionRequest({ companyId: company.id, issueId: issue.id, interactionId: requests[0].interactionId!, actionRequestId: requests[1].id, actor: { userId: "board-user" } })).rejects.toThrow("does not belong to this interaction");
+    await gateway.declineActionRequest({ companyId: company.id, issueId: issue.id, interactionId: requests[1].interactionId!, actionRequestId: requests[1].id, reason: "Not needed", actor: { userId: "board-user" } });
     await delivery.sweepPending();
     expect(wakeup).toHaveBeenCalledTimes(1);
     const payload = wakeup.mock.calls[0][1].payload;
@@ -394,7 +397,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
   it("keeps reviewed results from different source runs in separate non-coalescing wakes", async () => {
     const { company, agent, issue, run } = await createRunFixture(db);
     const [secondRun] = await db.insert(heartbeatRuns).values({ companyId: company.id,
-      agentId: agent.id, status: "running", contextSnapshot: { issueId: issue.id } }).returning();
+      agentId: agent.id, responsibleUserId: "board-user", status: "running", contextSnapshot: { issueId: issue.id } }).returning();
     await db.insert(toolPolicies).values({ companyId: company.id, name: "Ask first", policyType: "require_approval", selectors: { toolName: "mcp-remote-fixture:update_note" } });
     const gateway = createTestToolGatewayService(db);
     for (const sourceRun of [run, secondRun]) {
@@ -403,7 +406,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     }
     const requests = await db.select().from(toolActionRequests);
     for (const action of requests) await gateway.declineActionRequest({ companyId: company.id, issueId: issue.id,
-      interactionId: action.interactionId!, actionRequestId: action.id, actor: { userId: "reviewer" } });
+      interactionId: action.interactionId!, actionRequestId: action.id, actor: { userId: "board-user" } });
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.companyId, company.id));
     const wakeup = vi.fn(async (agentId: string, input: any) => (await db.insert(agentWakeupRequests).values({ companyId: company.id,
       agentId, source: input.source, idempotencyKey: input.idempotencyKey, payload: input.payload }).returning())[0] as any);
@@ -426,7 +429,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
       await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: `note-${n}`, body: "review me" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
     }
     const requests = await db.select().from(toolActionRequests);
-    for (const request of requests) await gateway.declineActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "reviewer" }, reason: "😀\n\\".repeat(4000) });
+    for (const request of requests) await gateway.declineActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "board-user" }, reason: "😀\n\\".repeat(4000) });
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
     const wakeup = vi.fn(async (agentId: string, input: any) => {
       await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId, source: input.source, idempotencyKey: input.idempotencyKey, payload: input.payload });
@@ -454,7 +457,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     const session = await gateway.createSession(runSessionInput(company, agent, run));
     await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "reassigned" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
     const [request] = await db.select().from(toolActionRequests);
-    await gateway.declineActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "reviewer" } });
+    await gateway.declineActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "board-user" } });
     const [replacement] = await db.insert(agents).values({ companyId: company.id, name: "Replacement", role: "engineer", adapterType: "process" }).returning();
     await db.update(issues).set({ assigneeAgentId: replacement.id }).where(eq(issues.id, issue.id));
     const wakeup = vi.fn();
@@ -505,7 +508,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     expect(await materializeNativeInteractionResponses({ db, companyId: company.id, issueId: issue.id, runId: randomUUID(), agentId: agent.id, interactionIds: [expiring.interactionId!] })).toMatchObject([{ response: { status: "expired", executionStatus: "expired" } }]);
     await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "uncertain" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
     const pending = (await db.select().from(toolActionRequests)).find(row => row.status === "pending")!;
-    await commitToolActionReview(db, { companyId: company.id, actionRequestId: pending.id, decision: "approved", actor: { userId: "reviewer" } });
+    await commitToolActionReview(db, { companyId: company.id, actionRequestId: pending.id, decision: "approved", actor: { userId: "board-user" } });
     await db.update(toolActionRequests).set({ status: "executing", updatedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(toolActionRequests.id, pending.id));
     await db.update(toolInvocations).set({ status: "executing" }).where(eq(toolInvocations.id, pending.invocationId));
     await gateway.sweepActionReviews();
@@ -542,7 +545,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     expect(requests).toHaveLength(1);
     const [interaction] = await db.select().from(issueThreadInteractions);
     expect(interaction.payload).toMatchObject({ supersedeOnUserComment: false, toolAction: { risk: "read", rememberActionScope: expect.any(String) } });
-    const approve = () => gateway.approveActionRequest({ companyId: company.id, actionRequestId: requests[0].id, rememberAction: true, actor: { userId: "reviewer" } });
+    const approve = () => gateway.approveActionRequest({ companyId: company.id, actionRequestId: requests[0].id, rememberAction: true, actor: { userId: "board-user" } });
     await Promise.all([approve(), approve()]);
     expect(calls).toBe(1);
     const rules = await db.select().from(toolPolicies).where(eq(toolPolicies.policyType, "trust_rule"));
@@ -553,7 +556,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     const [otherAgent] = await db.insert(agents).values({ companyId: company.id, name: "Other agent", role: "engineer", adapterType: "process" }).returning();
     for (const boundary of [{ agentId: agent.id, projectId: null }, { agentId: otherAgent.id, projectId: project.id }]) {
       const [otherIssue] = await db.insert(issues).values({ companyId: company.id, title: "Other scope", status: "in_progress", assigneeAgentId: boundary.agentId, projectId: boundary.projectId }).returning();
-      const [otherRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: boundary.agentId, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: otherIssue.id } }).returning();
+      const [otherRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: boundary.agentId, responsibleUserId: "board-user", invocationSource: "assignment", status: "running", contextSnapshot: { issueId: otherIssue.id } }).returning();
       const otherSession = await gateway.createSession({ companyId: company.id, agentId: boundary.agentId, runId: otherRun.id });
       await expect(gateway.executeTool({ sessionToken: otherSession.token, tool: tool.name, parameters: { limit: 25 } })).rejects.toMatchObject({ reasonCode: "approval_required" });
     }
@@ -575,7 +578,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
     await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "n1" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
     const [request] = await db.select().from(toolActionRequests);
     // This internal fixture has no connection and cannot grant action-wide access.
-    await expect(gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, rememberAction: true, actor: { userId: "reviewer" } })).rejects.toThrow();
+    await expect(gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, rememberAction: true, actor: { userId: "board-user" } })).rejects.toThrow();
     expect((await db.select().from(toolActionRequests))[0].status).toBe("pending");
     expect((await db.select().from(issueThreadInteractions))[0].status).toBe("pending");
     expect((await db.select().from(toolActionDeliveries))[0].deliveredAt).toBeNull();

@@ -126,6 +126,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
       },
       {
         kind: "request_confirmation",
+        addresseeUserId: linkedUserId,
         continuationPolicy: "wake_assignee",
         title: "Release check",
         payload: {

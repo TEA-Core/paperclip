@@ -120,6 +120,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       },
       {
         kind: "request_confirmation",
+        addresseeUserId: linkedUserId,
         continuationPolicy: "wake_assignee",
         title: "Release check",
         payload: {
@@ -3165,6 +3166,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { id: conversation.issueId, companyId: fixture.companyId },
       {
         kind: "request_confirmation",
+        addresseeUserId: "owner-user",
         continuationPolicy: "wake_assignee",
         sourceRunId: sourceRun.id,
         payload: {
@@ -4569,6 +4571,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { id: conversation.issueId, companyId: fixture.companyId },
       {
         kind: "request_confirmation",
+        addresseeUserId: linkedUserId,
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,
@@ -4929,6 +4932,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { id: conversation.issueId, companyId: fixture.companyId },
       {
         kind: "request_confirmation",
+        addresseeUserId: linkedUserId,
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,

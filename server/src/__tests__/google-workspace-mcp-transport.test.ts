@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, companies, companyMemberships, createDb, heartbeatRuns, issues, issueThreadInteractions,
+  agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, issueThreadInteractions,
   toolAccessAuditEvents, toolActionRequests, toolCallEvents, toolCatalogEntries, toolInvocations, toolPolicies, toolProfileEntries,
 } from "@paperclipai/db";
 import {
@@ -209,6 +209,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const permissions = (options.permissions ?? DEFAULT_PERMISSIONS).map(scope);
     const [company] = await db.insert(companies).values({ name: `Google MCP ${randomUUID()}`, issuePrefix: `GM${randomUUID().slice(0, 6).toUpperCase()}` }).returning();
     const userId = `google-mcp-${randomUUID()}`;
+    await db.insert(authUsers).values({ id: userId, name: "Workspace owner", email: `${userId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     const actor = { actorType: "user" as const, actorId: userId };
     const credentials = () => ({
@@ -252,7 +254,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const [issue] = await db.insert(issues).values({ companyId: company!.id, title: "Tidy the plan", status: "in_progress", assigneeAgentId: agent!.id }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company!.id, agentId: agent!.id, invocationSource: "assignment",
       status: "running", contextSnapshot: { issueId: issue!.id } }).returning();
-    await initializeRunIdentity(db, { companyId: company!.id, runId: run!.id, issueId: issue!.id, responsibleUserId: null, cause: "company_default" });
+    await initializeRunIdentity(db, { companyId: company!.id, runId: run!.id, issueId: issue!.id, responsibleUserId: userId, cause: "assignment" });
     const gateway = createToolGatewayService(db, { toolActionSigningSecret: "google-mcp-signing", remoteHttpRequest, oauthGrantRefresher: service.refreshOAuthGrantCredentials });
     const session = await gateway.createSession({ companyId: company!.id, agentId: agent!.id, runId: run!.id });
     const listed = async () => (await gateway.listToolsForSession(session.token)).filter((tool) => tool.connectionId === connected.connectionId);
