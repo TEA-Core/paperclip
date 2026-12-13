@@ -5,6 +5,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { captureOperatorEnv, resetBootEnvForTests } from "@paperclipai/shared/boot-env";
 import {
   createInMemoryPaperclipBackend,
   type InMemoryPaperclipBackend,
@@ -844,6 +845,9 @@ describe("headless board CLI (pc)", () => {
         delete process.env.PAPERCLIP_CONTEXT;
         delete process.env.PAPERCLIP_INSTANCE_ID;
         delete process.env.PORT;
+        // Each parse models a fresh CLI entrypoint, before its preAction hook.
+        resetBootEnvForTests();
+        captureOperatorEnv();
 
         const updateContextCalls: Array<{ contextPath?: string }> = [];
         const testProgram = new Command();
@@ -948,6 +952,7 @@ describe("headless board CLI (pc)", () => {
       else process.env.PAPERCLIP_INSTANCE_ID = prevInstance;
       if (prevPort === undefined) delete process.env.PORT;
       else process.env.PORT = prevPort;
+      resetBootEnvForTests();
       fs.rmSync(repoDir, { recursive: true, force: true });
     }
   });
