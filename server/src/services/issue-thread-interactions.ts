@@ -45,7 +45,6 @@ import {
   agents,
   assets,
   chatVoiceSessions,
-  authUsers,
   companySecretProposals,
   companies,
   documents,
@@ -136,9 +135,7 @@ import { logger } from "../middleware/logger.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { unpaidLandingDebt, type LandingDebtCloseRow } from "./done-transition-guard.js";
-import { authorizationService } from "./authorization.js";
-import { isCloudManagedInstance } from "./cloud-instance.js";
-import { resolveDeploymentMode } from "../config-file.js";
+import { assertInteractionAddresseeUserAvailable, assertConfirmationRecipientReachable, recordInteractionCreationRefusal } from "./interaction-addressability.js";
 import {
   REQUEST_CONFIRMATION_INTERACTION_KINDS,
   TARGET_BOUND_INTERACTION_KINDS,
@@ -192,6 +189,7 @@ export type { GitHubPullRequestReference } from "./github-pull-request-merge.js"
 
 type InteractionActor = {
   identityContextId?: string | null;
+  boardApiKeyId?: string | null;
   agentId?: string | null;
   runId?: string | null;
   userId?: string | null;
@@ -224,6 +222,7 @@ type CreateInteractionOptions = {
   supersedePendingSiblingInteractions?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
+  recordRefusal?: boolean;
 };
 
 type InteractionWakeup = (
@@ -659,17 +658,30 @@ function isUserCommentSupersedableKind(
 }
 
 
+function isLegacyPlanReplay(row: IssueThreadInteractionRow, input: CreateIssueThreadInteraction) {
+  // Before plan approvals acquired a responsible human, this exact producer
+  // persisted anyone-policy cards without an addressee. Replaying the same
+  // provider revision may reuse that row, but no new row may use this shape.
+  return row.idempotencyKey?.startsWith("runner-plan-approval:v1:") === true
+    && row.idempotencyKey === input.idempotencyKey
+    && row.kind === "request_confirmation"
+    && row.requestedResolverPolicy === "anyone"
+    && row.addresseeUserId === null
+    && input.resolverPolicy === "human_only";
+}
+
 function isEquivalentCreateRequest(
   row: IssueThreadInteractionRow,
   input: CreateIssueThreadInteraction,
   actor: InteractionActor,
   defaultAddresseeUserId: string | null = null,
 ) {
+  const legacyPlanReplay = isLegacyPlanReplay(row, input);
   return (
     row.kind === input.kind &&
-    row.requestedResolverPolicy === input.resolverPolicy &&
+    (row.requestedResolverPolicy === input.resolverPolicy || legacyPlanReplay) &&
     (row.addresseeAgentId ?? null) === (input.addresseeAgentId ?? null) &&
-    (row.addresseeUserId ?? defaultAddresseeUserId) === (input.addresseeUserId ?? defaultAddresseeUserId) &&
+    (legacyPlanReplay || (row.addresseeUserId ?? defaultAddresseeUserId) === (input.addresseeUserId ?? defaultAddresseeUserId)) &&
     row.continuationPolicy === input.continuationPolicy &&
     (row.sourceCommentId ?? null) === (input.sourceCommentId ?? null) &&
     (row.sourceRunId ?? null) === (input.sourceRunId ?? null) &&
@@ -914,36 +926,6 @@ function isTerminalIssueStatus(status: string) {
  * flag plus the stored issue and interaction state below. It is never
  * inferred from prompt, label, or title text.
  */
-export async function assertInteractionAddresseeUserAvailable(
-  db: Db,
-  issue: { id: string; companyId: string },
-  issueRow: Record<string, unknown> | undefined,
-  userId: string,
-) {
-  const [user] = await db.select({ id: authUsers.id }).from(authUsers)
-    .where(eq(authUsers.id, userId));
-  const cloudManaged = isCloudManagedInstance();
-  // No-login installs have an implicit board, which need not have an
-  // auth row. Never infer this authority in authenticated/Cloud mode.
-  const localImplicit = userId === "local-board"
-    && !cloudManaged && resolveDeploymentMode() === "local_trusted";
-  // Use the normal board mutation policy, including viewer restrictions,
-  // local/instance-admin eligibility and Cloud's no-stale-admin rule.
-  const decision = user || localImplicit ? await authorizationService(db).decide({
-    actor: {
-      type: "board",
-      userId,
-      source: localImplicit ? "local_implicit" : cloudManaged ? "cloud_tenant" : "session",
-    },
-    action: "issue:mutate",
-    resource: { type: "issue", companyId: issue.companyId, issueId: issue.id, ...issueRow },
-  }) : null;
-  if (!decision?.allowed) {
-    throw unprocessable("addresseeUserId must identify a user authorized to respond in this company", {
-      code: "interaction_addressee_user_unavailable",
-    });
-  }
-}
 
 export async function assertInteractionRoutingRecipientAllowed(
   db: Db,
@@ -3933,6 +3915,10 @@ export function issueThreadInteractionService(
         if (!issueRow || isTerminalIssueStatus(issueRow.status) || issueRow.assigneeAgentId !== payload.requestingAgentId) {
           throw conflict("Cannot create an interaction on a closed issue");
         }
+        await assertConfirmationRecipientReachable(tx as unknown as Db, issue, {
+          kind: "connection_intent", effectiveResolverPolicy: "human_only",
+          addresseeUserId: input.addresseeUserId, idempotencyKey: input.idempotencyKey,
+        });
 
         const [qualityAlias] = await tx.select({ id: issueThreadInteractionIdempotencyKeys.id }).from(issueThreadInteractionIdempotencyKeys)
           .where(and(eq(issueThreadInteractionIdempotencyKeys.companyId, issue.companyId), eq(issueThreadInteractionIdempotencyKeys.issueId, issue.id),
@@ -4055,6 +4041,9 @@ export function issueThreadInteractionService(
         await enqueueIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(row));
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
         return row;
+      }).catch(async error => {
+        await recordInteractionCreationRefusal(db, issue, { agentId: payload.requestingAgentId, runId: input.sourceRunId }, error);
+        throw error;
       });
 
       const interaction = hydrateInteraction(created) as ConnectionIntentInteraction;
@@ -4829,7 +4818,10 @@ export function issueThreadInteractionService(
             }
           } else if (!options.requireAcceptedReplay) {
             const interaction = hydrateInteraction(existing);
-            await enqueueIssueInteractionChatPublications(db, interaction);
+            // An ownerless legacy replay only reads back the existing card.
+            if (normalizedData.addresseeUserId || !isLegacyPlanReplay(existing, normalizedData)) {
+              await enqueueIssueInteractionChatPublications(db, interaction);
+            }
             return interaction;
           }
         }
@@ -4957,7 +4949,9 @@ export function issueThreadInteractionService(
                 throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
               }
               if (acceptedReplay) return { row: existing, supersededRows: [], reused: true };
-              await enqueueIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(existing));
+              if (normalizedData.addresseeUserId || !isLegacyPlanReplay(existing, normalizedData)) {
+                await enqueueIssueInteractionChatPublications(tx as unknown as Db, hydrateInteraction(existing));
+              }
               return { row: existing, supersededRows: [], reused: true };
             }
           }
@@ -4967,7 +4961,11 @@ export function issueThreadInteractionService(
           if (!issueRow || isTerminalIssueStatus(issueRow.status)) {
             throw conflict("Cannot create an interaction on a closed issue");
           }
-          if (data.addresseeUserId) {
+          await assertConfirmationRecipientReachable(tx as unknown as Db, issue, {
+            ...normalizedData, effectiveResolverPolicy: policy.effectiveResolverPolicy,
+            createdByUserId: actor.userId ?? null,
+          }, issueRow);
+          if (data.addresseeUserId && !(TARGET_BOUND_INTERACTION_KINDS as readonly string[]).includes(data.kind)) {
             await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);
           }
           if (
@@ -5222,6 +5220,7 @@ export function issueThreadInteractionService(
         created = result.row;
         superseded = result.supersededRows;
       } catch (error) {
+        if (options.recordRefusal !== false) await recordInteractionCreationRefusal(db, issue, actor, error);
         if (
           !normalizedData.idempotencyKey ||
           !isUniqueViolation(error, ISSUE_THREAD_INTERACTION_IDEMPOTENCY_CONSTRAINT)

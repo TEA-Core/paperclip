@@ -625,6 +625,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       ? (await db.insert(agents).values({ companyId: f.companyId, name: "Reviewer", adapterType: "paperclip_runner" }).returning())[0] : null;
     const createInteraction = (sourceRunId: string, supersedePendingSiblingInteractions = true) => interactions.create(issue, kind === "confirmation" ? {
       kind: "request_confirmation", continuationPolicy: "wake_assignee", sourceRunId, addresseeAgentId: addressee?.id,
+      addresseeUserId: addressee ? undefined : f.userId,
       title: "Confirm", payload: { version: 1, prompt: "Continue?", supersedeOnUserComment: true },
     } : {
       kind: "ask_user_questions", continuationPolicy: "wake_assignee", sourceRunId, addresseeAgentId: addressee?.id,
@@ -691,7 +692,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const input = { issueId: f.issueId, key: "plan", format: "markdown", body: "First plan", createdByUserId: f.userId };
     const { document } = await docs.upsertIssueDocument(input);
     const interaction = await interactions.create(issue, {
-      kind: "request_confirmation", continuationPolicy: "wake_assignee", sourceRunId: source.id,
+      kind: "request_confirmation", continuationPolicy: "wake_assignee", sourceRunId: source.id, addresseeUserId: f.userId,
       payload: { version: 1, prompt: "Apply this plan?", target: { type: "issue_document", issueId: f.issueId,
         documentId: document.id, key: document.key, revisionId: document.latestRevisionId!, revisionNumber: document.latestRevisionNumber } },
     }, { agentId: f.agentId, runId: source.id });

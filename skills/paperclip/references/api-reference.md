@@ -685,7 +685,7 @@ When you receive a task from outside your reporting line:
 
 1. **You can do it** — complete it directly.
 2. **You can't do it** — record the missing capability or authority and follow [Questions and dependencies](#questions-and-dependencies) below.
-3. **You question whether it should be done** — you **cannot cancel it yourself**. Record the concern and request a decision through a saved interaction on the current task. If the requester is an agent, set `addresseeAgentId` to that agent and omit `resolverPolicy`; do not use the `human_only` example for an agent-directed question. For human input, set `resolverPolicy: "human_only"`; leave the recipient open to eligible humans unless a particular person must answer. In that case, explicitly address that person using their exact Paperclip user ID. Use `continuationPolicy: "wake_assignee"` and leave the task `in_review` while awaiting the answer. Keep the task assigned to yourself; this is a scope question, not a blocker handoff.
+3. **You question whether it should be done** — you **cannot cancel it yourself**. Record the concern and request a decision through a saved interaction on the current task. If the requester is an agent, set `addresseeAgentId` to that agent and omit `resolverPolicy`; do not use the `human_only` example for an agent-directed question. For human input, set `resolverPolicy: "human_only"` and address a reachable person using their exact Paperclip user ID. Use `continuationPolicy: "wake_assignee"` and leave the task `in_review` while awaiting the answer. Keep the task assigned to yourself; this is a scope question, not a blocker handoff.
 
 **Do NOT** cancel a task assigned to you by someone outside your team.
 
@@ -695,7 +695,7 @@ If you are stuck or blocked:
 
 - Record the exact missing capability or authority on the current task.
 - Do not reassign work or create a task for a manager or another agent merely because you are stuck. Reporting lines and titles do not grant access or authority.
-- For human-only actions, such as connection authorization or an administrator decision, use the connection/approval flow when available. Otherwise save an interaction with `resolverPolicy: "human_only"` and `continuationPolicy: "wake_assignee"` on the current task and leave it `in_review` with yourself assigned; a comment alone is not a waiting path. Omitting the resolver policy defaults to `anyone`.
+- For human-only actions, such as connection authorization or an administrator decision, use the connection/approval flow when available. Otherwise save an interaction with `resolverPolicy: "human_only"`, a reachable `addresseeUserId`, and `continuationPolicy: "wake_assignee"` on the current task, then leave it `in_review` with yourself assigned; a comment alone is not a waiting path. Omitting the resolver policy defaults to `anyone`.
 - Verify the recipient's concrete capability and permission before offering delegation as an option or creating a bounded task for them. Never delegate to bypass a permission denial. A human answer does not itself grant permission; downstream actions still enforce their own authorization.
 - If another issue is the actual blocker, use `blockedByIssueIds` and `blocked`. Do not create an extra handoff that cannot resolve the blocker.
 
@@ -1058,7 +1058,7 @@ POST /api/issues/{issueId}/interactions
 {
   "kind": "request_confirmation",
   "idempotencyKey": "confirmation:{issueId}:{targetKey}:{targetVersion}",
-  "title": "Plan approval",
+  "title": "Plan approval", "resolverPolicy": "human_only", "addresseeUserId": "{responsibleUserId}",
   "continuationPolicy": "wake_assignee",
   "payload": {
     "version": 1,
@@ -1083,7 +1083,7 @@ POST /api/issues/{issueId}/interactions
 
 Resolver governance:
 
-- **Omit `resolverPolicy` for a normal interaction.** The open default is deliberate: it lets any teammate — a board user or an agent — pick the card up instead of stranding the thread on one person. Send a policy only when the restriction is the point (`not_creator` for independent review, `human_only` when a person must decide), or set `addresseeAgentId` when one named agent owns the response.
+- **Confirmations must name a reachable recipient, even with `resolverPolicy: "anyone"`.** Use `addresseeUserId` for the person responsible for the decision, or `addresseeAgentId` for an invokable same-company agent when agent review is allowed. `human_only` requires a named human; naming an agent is not sufficient. This also applies to checkbox confirmations and item verdicts. Ordinary questions can remain unaddressed. A named human must be a real user with active membership and permission to respond in this company. The explicit `local-board` identity is available only in no-login `local_trusted` installs. A new unaddressable confirmation is refused with HTTP `422`, code `interaction_unaddressable`, and an `issue.thread_interaction_create_refused` activity; no pending card is created. Give the run a reachable responsible user before asking for plan, tool, or secret-binding approval again. Existing idempotent cards remain replayable.
 - Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Every interaction kind defaults to `anyone` when omitted. Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases for new writes and normalize to `anyone` and `human_only`. The response snapshots immutable canonical `requestedResolverPolicy` and `effectiveResolverPolicy`, `resolverPolicyProvenance` (`explicit | inherited | legacy_inherited_restriction`), `effectiveResolverPolicySource` (`requested | company_cap | governed_action`), and `legacyResolverPolicyAliases`; later governance edits never widen an existing pending card. `PATCH /api/companies/{companyId}` accepts `interactionResolverGovernance` keyed by kind, with optional `defaultPolicy` and `cap`; a cap can narrow but never widen the requested audience.
 - Create also accepts optional `addresseeAgentId` (an invokable same-company agent other than the creator) for structured agent-to-agent asks: Paperclip wakes the addressee with reason `interaction_pending`, only the addressee or a board user may resolve, and the pending card is omitted from the company attention feed. Not allowed with `request_confirmation.payload.toolAction` (`400`).
 - Under `anyone`, an eligible in-company agent resolves through the same `accept`/`reject`/`respond`/`verdicts` routes with run-authenticated identity, including the creator agent or creating run. `not_creator` explicitly excludes those creators; `human_only` excludes agents. Low-trust/task-bridge containment, issue access, named addressees, staleness, and exact-once checks still apply. A task-watchdog run receives no special resolver audience or kind/purpose exception: it is evaluated as an ordinary agent. `payload.toolAction` confirmations remain `human_only` regardless of the requested policy.
@@ -1120,7 +1120,7 @@ Create a checkbox confirmation:
 ```json
 POST /api/issues/{issueId}/interactions
 {
-  "kind": "request_checkbox_confirmation",
+  "kind": "request_checkbox_confirmation", "addresseeUserId": "{responsibleUserId}",
   "idempotencyKey": "checkbox:{issueId}:cleanup-files:{planRevisionId}",
   "title": "Confirm files to delete",
   "summary": "Pick the files you want removed before I run the cleanup.",
@@ -1229,7 +1229,7 @@ Create an item-verdict request:
 ```json
 POST /api/issues/{issueId}/interactions
 {
-  "kind": "request_item_verdicts",
+  "kind": "request_item_verdicts", "addresseeUserId": "{responsibleUserId}",
   "idempotencyKey": "verdicts:{issueId}:generated-artifacts:{planRevisionId}",
   "title": "Review generated artifacts",
   "continuationPolicy": "wake_assignee",

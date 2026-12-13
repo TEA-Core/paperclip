@@ -52,7 +52,7 @@ POST /api/companies/{companyId}/approvals
 For normal issue implementation plans, use the issue-thread confirmation surface:
 
 1. Update the `plan` issue document.
-2. Create `request_confirmation` bound to the latest `plan` revision.
+2. Create `request_confirmation` bound to the latest `plan` revision and addressed to the run's reachable responsible user.
 3. Use an idempotency key such as `confirmation:${issueId}:plan:${latestRevisionId}`.
 4. Set `supersedeOnUserComment: true` so later board/user comments expire the stale request.
 5. Wait for the accepted confirmation before implementation.

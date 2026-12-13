@@ -1,3 +1,4 @@
+import { assertConfirmationRecipientReachable, isInteractionCreationRefusal, recordInteractionCreationRefusal } from "../../interaction-addressability.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { vercelConnectHttpError, vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
 import { credentialScope, managedConnectorProfile } from "./client-settings.js";
@@ -609,6 +610,9 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
       };
       const issueId = input.issueId;
       await db.transaction(async tx => {
+        await assertConfirmationRecipientReachable(tx as unknown as Db, { id: issueId, companyId }, {
+          kind: "request_confirmation", effectiveResolverPolicy: "human_only", addresseeUserId: authorizationSubjectUserId, idempotencyKey,
+        });
         await notifyIssueReviewState(tx, { companyId, issueId });
         const [existingInteraction] = await tx
           .select()
@@ -669,6 +673,13 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
             .set({ interactionId: interaction.id })
             .where(eq(toolOauthStates.state, state));
         }
+      }).catch(async error => {
+        if (isInteractionCreationRefusal(error)) {
+          await db.delete(toolOauthStates).where(and(eq(toolOauthStates.companyId, companyId), eq(toolOauthStates.state, state)));
+          await recordInteractionCreationRefusal(db, { id: issueId, companyId },
+            { agentId: binding.actorId, runId: input.actor.sessionId }, error);
+        }
+        throw error;
       });
     }
 

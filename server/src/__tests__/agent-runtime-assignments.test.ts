@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
@@ -311,6 +312,7 @@ describeDatabase("connection assignment synchronization", () => {
     try {
       await db.update(toolConnections).set({ config: { url: "https://mcp.example.test/mcp" } }).where(eq(toolConnections.id, connectionId));
       await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
+      await seedReachableUser(db, companyId, userId);
       await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).where(eq(agents.id, higher));
       await db.insert(issues).values({ id: issueId, companyId, title: "Legacy AI adoption", status: "in_progress", assigneeAgentId: higher, responsibleUserId: userId });
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: higher, nativeIssueId: issueId, status: "failed", errorCode: "acpx_auth_required", responsibleUserId: userId, contextSnapshot: {} });

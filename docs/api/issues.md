@@ -289,6 +289,7 @@ POST /api/issues/{issueId}/interactions
 {
   "kind": "request_confirmation",
   "resolverPolicy": "human_only",
+  "addresseeUserId": "{responsibleUserId}",
   "idempotencyKey": "confirmation:{issueId}:plan:{revisionId}",
   "title": "Plan approval",
   "summary": "Waiting for the board/user to accept or request changes.",
@@ -322,11 +323,11 @@ Supported `kind` values:
 - `request_checkbox_confirmation`: ask for one accept/reject decision over selected option ids
 - `request_item_verdicts`: collect approve/reject/defer verdicts per item
 
-Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` when an agent must not decide. Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
+Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Every kind defaults to `anyone`; use `not_creator` when independent review is required and `human_only` when an agent must not decide. `request_confirmation`, `request_checkbox_confirmation`, and `request_item_verdicts` must name a reachable recipient with `addresseeUserId` or `addresseeAgentId`, even under `anyone`; `human_only` requires a reachable user. An unaddressable request returns `422` with code `interaction_unaddressable` and does not create a pending card. Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
 
 The server snapshots immutable canonical `requestedResolverPolicy` and `effectiveResolverPolicy`, plus their provenance and source, when the interaction is created. `PATCH /api/companies/{companyId}` accepts `interactionResolverGovernance`, keyed by kind, with optional `defaultPolicy` and `cap`; governance may narrow but never widen the requested audience. Historical rows whose explicit-vs-default provenance cannot be proved retain their restrictions: legacy `board_or_agents` semantics migrate to `not_creator`, and legacy `board_only` semantics migrate to `human_only`.
 
-`addresseeAgentId` optionally targets a same-company agent. The addressee is woken with `interaction_pending`, and only that agent or a board user may resolve the card; the creator cannot address itself, tool-action confirmations with an addressee return `400`, and all low-trust, issue-access, and governance restrictions remain. Addressed pending cards are excluded from the company attention feed but remain available in the issue thread.
+`addresseeAgentId` targets an invokable same-company agent. The addressee is woken with `interaction_pending`, and only that agent or a board user may resolve the card; the creator cannot address itself, tool-action confirmations with an agent addressee return `400`, and all low-trust, issue-access, and governance restrictions remain. `addresseeUserId` must identify a real user with active company membership and permission to respond; no-login `local_trusted` installs may use the implicit `local-board` user. Addressed pending cards are excluded from the company attention feed but remain available in the issue thread.
 
 For `request_confirmation`, `continuationPolicy: "wake_assignee"` wakes the assignee only after acceptance. Rejection records the reason and leaves follow-up to a normal comment unless the board/user chooses to add one.
 

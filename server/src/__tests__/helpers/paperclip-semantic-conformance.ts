@@ -424,6 +424,7 @@ class PaperclipRouteSemanticPort {
         }
         const response = await this.post(`/api/issues/${taskId}/interactions`, {
           kind: "request_confirmation",
+          addresseeUserId: "local-board",
           idempotencyKey: `semantic:${command.title}`,
           title: command.title,
           summary: command.prompt,

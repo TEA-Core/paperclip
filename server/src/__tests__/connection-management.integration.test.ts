@@ -1752,6 +1752,15 @@ describe("connection management with production default agents", () => {
       if (!mode.startsWith("ask")) return;
       const [action] = await server.db.select().from(toolActionRequests).where(eq(toolActionRequests.invocationId, invocation.id));
       expect(action.requestedByAgentId).toBe(mode === "ask-board" ? null : f.agentId);
+      if (mode === "ask-board") {
+        // A board-issued gateway token has no run owner to receive a human-only card.
+        expect(called.status).toBe(422);
+        expect(JSON.stringify(called.body)).toContain("interaction_unaddressable");
+        expect(action.status).toBe("cancelled");
+        expect(invocation.status).toBe("denied");
+        expect(await server.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.idempotencyKey, `tool-action:${action.id}`))).toHaveLength(0);
+        return;
+      }
       if (mode.startsWith("ask-new-")) {
         await server.db.insert(toolPolicies).values({ companyId: f.companyId, name: "New admission after review", policyType: "rate_limit",
           selectors: { connectionId: connection.body.id, ...(mode === "ask-new-shared-rate" ? {} : { agentId: f.agentId }) },

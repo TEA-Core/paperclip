@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -101,6 +102,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   async function createCompany() {
     const [company] = await db.insert(companies).values({ name: "Deployment fixture", issuePrefix: `D${randomUUID().slice(0, 6)}` }).returning();
     await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: actor.actorId, membershipRole: "admin", status: "active" });
+    await seedReachableUser(db, company.id, actor.actorId);
     return company;
   }
 
@@ -524,6 +526,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       f.request.mockClear();
       await expect(f.gateway.executeTool({ sessionToken: session.token, tool: deploy.name, parameters: provider.deploy.parameters })).rejects.toThrow();
       await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "user", principalId: "another-user", membershipRole: "admin", status: "active" });
+      await seedReachableUser(db, f.company.id, "another-user");
       await expect(f.service.reconnectGalleryApp(f.connected.connectionId, f.company.id, {
         credentialValues: { "credentials.authorization": "synthetic-foreign-replacement" },
       }, { actorType: "user", actorId: "another-user" })).rejects.toMatchObject({ status: 403 });

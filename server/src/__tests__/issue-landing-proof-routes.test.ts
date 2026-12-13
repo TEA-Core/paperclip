@@ -610,7 +610,7 @@ describeEmbeddedPostgres("SUP-25193 board landing proof route", () => {
     const review = await issueThreadInteractionService(db).create(
       { id: issueId, companyId },
       {
-        kind: "request_confirmation", title: "Completion review", resolverPolicy: "human_only",
+        kind: "request_confirmation", title: "Completion review", resolverPolicy: "human_only", addresseeUserId: "local-board",
         continuationPolicy: "wake_assignee", idempotencyKey: `native-review:${issueId}`,
         payload: {
           version: 1, prompt: "Approve completion?", acceptLabel: "Approve", rejectLabel: "Reject",

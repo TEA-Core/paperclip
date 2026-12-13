@@ -105,10 +105,10 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
     })).document : null;
     const svc = issueThreadInteractionService(server.db);
     const card = await svc.create(issue, checkbox ? {
-      kind: "request_checkbox_confirmation", payload: { version: 1, prompt: "Approve this plan?",
+      kind: "request_checkbox_confirmation", addresseeUserId: f.responsibleUserId!, payload: { version: 1, prompt: "Approve this plan?",
         options: [{ id: "execute", label: "Execute the plan" }], defaultSelectedOptionIds: ["execute"], minSelected: 1,
         target: { type: "issue_document", key: "plan", issueId: f.issueId, documentId: plan!.id, revisionId: plan!.latestRevisionId! } },
-    } : { kind: "request_confirmation", payload: { version: 1, prompt: "Create one task for the agreed deliverable?" } }, { agentId: f.agentId });
+    } : { kind: "request_confirmation", addresseeUserId: f.responsibleUserId!, payload: { version: 1, prompt: "Create one task for the agreed deliverable?" } }, { agentId: f.agentId });
     return { issue, card, svc, plan };
   };
   const accept = async (f: Awaited<ReturnType<typeof fixture>>, p: Awaited<ReturnType<typeof proposal>>) => {
@@ -443,10 +443,16 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
       expect(interaction.kind).toBe(kind === "confirmation" ? "request_confirmation" : "request_checkbox_confirmation");
       await expect(create(f)).rejects.toThrow(/proposal.*accept/i);
       const selectedOptionIds = kind === "checkbox" ? ((args.payload as { options: { id: string }[] }).options.map(option => option.id)) : undefined;
-      await issueThreadInteractionService(server.db).acceptInteraction({ id: f.issueId, companyId: f.companyId, projectId: null, goalId: null }, interaction.id,
+      const decision = issueThreadInteractionService(server.db).acceptInteraction(
+        { id: f.issueId, companyId: f.companyId, projectId: null, goalId: null }, interaction.id,
         selectedOptionIds ? { selectedOptionIds } : {}, actor === "human" ? { userId: f.responsibleUserId! } : { agentId: f.agentId, runId: f.runId });
-      if (actor === "human") await expect(create(f)).resolves.toMatchObject({ task: { parentId: f.issueId } });
-      else await expect(create(f)).rejects.toThrow(/proposal.*accept/i);
+      if (actor === "human") {
+        await decision;
+        await expect(create(f)).resolves.toMatchObject({ task: { parentId: f.issueId } });
+      } else {
+        await expect(decision).rejects.toMatchObject({ status: 403 });
+        await expect(create(f)).rejects.toThrow(/proposal.*accept/i);
+      }
     }
   });
 
@@ -488,6 +494,9 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
   it("admits a persisted conversational acceptance with actual same-task human comment provenance", async () => {
     const f = await fixture();
     const p = await proposal(f);
+    // Exercise historical unaddressed cards through the current guarded
+    // creator, then retain the legacy row shape for the provenance reader.
+    await server.db.update(issueThreadInteractions).set({ addresseeUserId: null }).where(eq(issueThreadInteractions.id, p.card.id));
     const [comment] = await server.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
       authorUserId: f.responsibleUserId!, authorType: "user", body: "Yes, create that task." }).returning();
     await resolveConfirmationFromComment(server.db, { companyId: f.companyId, issueId: f.issueId,
@@ -509,6 +518,9 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
     const p = await proposal(f);
     if (kind === "card") await accept(f, p);
     else {
+      // Older unaddressed cards remain resolvable by verified conversational
+      // provenance; current creation still requires a named recipient.
+      await server.db.update(issueThreadInteractions).set({ addresseeUserId: null }).where(eq(issueThreadInteractions.id, p.card.id));
       const [comment] = await server.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
         authorUserId: f.responsibleUserId!, authorType: "user", body: "Yes, create that task." }).returning();
       await resolveConfirmationFromComment(server.db, { companyId: f.companyId, issueId: f.issueId,
@@ -540,7 +552,11 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
         await server.db.update(issueThreadInteractions).set({ kind: "ask_user_questions", status: "answered",
           result: { version: 1, answers: [] }, resolvedByUserId: f.responsibleUserId!, resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, p.card.id));
       } else if (kind === "agent-self-accept") {
-        await p.svc.acceptInteraction(p.issue, p.card.id, {}, { agentId: f.agentId, runId: f.runId });
+        // Model an accepted legacy agent-only row; current addressed cards
+        // reject this attempted resolution before admission is considered.
+        await server.db.update(issueThreadInteractions).set({ addresseeUserId: null, status: "accepted",
+          result: { version: 1, outcome: "accepted" }, resolvedByAgentId: f.agentId,
+          resolvedByRunId: f.runId, resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, p.card.id));
       } else if (kind === "governed-accept") {
         await accept(f, p);
         await server.db.update(issueThreadInteractions).set({ payload: { ...p.card.payload, toolAction: {} } as never }).where(eq(issueThreadInteractions.id, p.card.id));
@@ -584,7 +600,7 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
   });
 
   const acceptFollowUp = async (f: Awaited<ReturnType<typeof fixture>>, p: Awaited<ReturnType<typeof proposal>>) => {
-    const card = await p.svc.create(p.issue, { kind: "request_confirmation",
+    const card = await p.svc.create(p.issue, { kind: "request_confirmation", addresseeUserId: f.responsibleUserId!,
       payload: { version: 1, prompt: "Create the first read-only discovery task from the approved plan?" },
       sourceRunId: f.runId,
     }, { agentId: f.agentId, runId: f.runId });
@@ -604,7 +620,7 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
     const f = await fixture();
     const p = await proposal(f, true);
     await accept(f, p);
-    const card = await p.svc.create(p.issue, { kind: "request_confirmation",
+    const card = await p.svc.create(p.issue, { kind: "request_confirmation", addresseeUserId: f.responsibleUserId!,
       payload: { version: 1, prompt: "Create the next execution task?" },
     }, { agentId: f.agentId });
     if (status === "rejected") await p.svc.rejectInteraction(p.issue, card.id, {}, { userId: f.responsibleUserId! });
@@ -616,7 +632,9 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
       const f = await fixture();
       const p = await proposal(f, true);
       if (scenario === "rejected") await p.svc.rejectInteraction(p.issue, p.card.id, {}, { userId: f.responsibleUserId! });
-      else if (scenario === "agent-only") await p.svc.acceptInteraction(p.issue, p.card.id, { selectedOptionIds: ["execute"] }, { agentId: f.agentId, runId: f.runId });
+      else if (scenario === "agent-only") await server.db.update(issueThreadInteractions).set({ addresseeUserId: null,
+        status: "accepted", result: { version: 1, outcome: "accepted", selectedOptionIds: ["execute"] },
+        resolvedByAgentId: f.agentId, resolvedByRunId: f.runId, resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, p.card.id));
       else if (scenario !== "pending") await accept(f, p);
       if (scenario === "invalid-selection") await server.db.update(issueThreadInteractions)
         .set({ result: { version: 1, outcome: "accepted", selectedOptionIds: ["unapproved"] } }).where(eq(issueThreadInteractions.id, p.card.id));
@@ -639,7 +657,7 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
     const f = await fixture();
     const p = await proposal(f, true);
     await accept(f, p);
-    const replacement = await p.svc.create(p.issue, { kind: "request_confirmation", payload: {
+    const replacement = await p.svc.create(p.issue, { kind: "request_confirmation", addresseeUserId: f.responsibleUserId!, payload: {
       version: 1, prompt: "Approve this plan again?", target: {
         type: "issue_document", key: "plan", issueId: f.issueId,
         documentId: p.plan!.id, revisionId: p.plan!.latestRevisionId!,
@@ -680,7 +698,7 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
       format: "markdown", body: "First: read-only discovery. Later: implementation, only if approved." })).document;
     const svc = issueThreadInteractionService(server.db);
     const selected = { id: "discovery", label: "Read-only discovery", description: "Inspect and write the architecture document." };
-    const card = await svc.create(issue, { kind: "request_checkbox_confirmation", payload: {
+    const card = await svc.create(issue, { kind: "request_checkbox_confirmation", addresseeUserId: f.responsibleUserId!, payload: {
       version: 1, prompt: "Which plan steps may start?", minSelected: 1, maxSelected: 2,
       defaultSelectedOptionIds: ["discovery", "implementation"],
       options: [selected, { id: "implementation", label: "Change the application" }],

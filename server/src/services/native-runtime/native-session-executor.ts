@@ -1,3 +1,4 @@
+import { isInteractionCreationRefusal, resolveConfirmationRunUser } from "../interaction-addressability.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { settleReattachRun } from "../heartbeat/run-admission.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
@@ -2306,6 +2307,7 @@ export async function synchronizeCompletedProviderPlan(input: {
     };
   }
   let confirmationId: string;
+  const addresseeUserId = await resolveConfirmationRunUser(input.db, input.execution.binding);
   try {
     const confirmation = await issueThreadInteractionService(input.db).create(
       {
@@ -2316,6 +2318,8 @@ export async function synchronizeCompletedProviderPlan(input: {
         kind: "request_confirmation",
         idempotencyKey: `runner-plan-approval:v1:${input.execution.binding.runId}:${planId}:${providerRevision}:${digest}`,
         sourceRunId: input.execution.binding.runId,
+        addresseeUserId,
+        resolverPolicy: "human_only",
         title: `Review plan revision ${revision.revisionNumber}`,
         summary: "Review the synchronized Paperclip plan.",
         continuationPolicy: "wake_assignee",
@@ -2345,7 +2349,11 @@ export async function synchronizeCompletedProviderPlan(input: {
       },
     );
     confirmationId = confirmation.id;
-  } catch {
+  } catch (error) {
+    // A plan revision is already durable. If its human approval cannot be
+    // addressed, fail the run through the existing error/recovery path instead
+    // of reporting a successful turn with no actionable review card.
+    if (isInteractionCreationRefusal(error)) throw error;
     return {
       eventId: input.event.sourceEventId,
       planId,

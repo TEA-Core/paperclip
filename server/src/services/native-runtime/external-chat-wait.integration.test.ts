@@ -183,6 +183,7 @@ describe("native external-chat response wait", () => {
       status: "in_progress",
       workMode: "standard",
       assigneeAgentId: agentId,
+      responsibleUserId: userId,
     });
     await db.insert(completionContracts).values({
       id: contractId,
@@ -212,6 +213,7 @@ describe("native external-chat response wait", () => {
       agentId,
       status: "running",
       runtimeMode: "native",
+      responsibleUserId: userId,
       nativeIssueId: issueId,
       nativeSessionId: sessionId,
       runnerInstanceId,
@@ -1943,7 +1945,8 @@ describe("native external-chat response wait", () => {
           }
           await expect(invoke()).rejects.toThrow(
             mutation === "membership_revoked"
-              ? "paperclip_runner_chat_attachment_principal_denied"
+              // The responsible run user's suspension now rejects the tool at run admission.
+              ? "The task is no longer available to this run"
               : "paperclip_runner_chat_attachment_binding_denied",
           );
           expect(
@@ -2893,6 +2896,7 @@ describe("native external-chat response wait", () => {
       agentId: fixture.agentId,
       status: "running",
       runtimeMode: "native",
+      responsibleUserId: fixture.userId,
       nativeIssueId: fixture.issueId,
       nativeSessionId: sessionId,
       runnerInstanceId,
@@ -3361,7 +3365,7 @@ describe("native external-chat response wait", () => {
             payload: { version: 1, serviceSlug: "notion", serviceName: "Notion", serviceLogoUrl: null,
               requestingAgentId: fixture.agentId, requestingAgentName: "Agent", phase: "requested" } })
         : action === "complete_verdicts"
-          ? await service.create(issue, { kind: "request_item_verdicts", payload: { version: 1,
+          ? await service.create(issue, { kind: "request_item_verdicts", addresseeUserId: fixture.userId, payload: { version: 1,
               prompt: "Review this item", items: [{ id: "one", label: "One" }] } }, actor)
           : await service.create(issue, { kind: "suggest_tasks", payload: { version: 1,
               tasks: [{ clientKey: "child", title: "A suggested task" }] } }, actor);
@@ -3414,7 +3418,7 @@ describe("native external-chat response wait", () => {
     const fixture = await seedRecoverableReviewResponse();
     const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.companyId, fixture.companyId));
     const competing = await issueThreadInteractionService(db).create({ id: fixture.issueId, companyId: fixture.companyId },
-      { kind: "request_confirmation", payload: { version: 1, prompt: "Connect your account", target: {
+      { kind: "request_confirmation", addresseeUserId: fixture.userId, payload: { version: 1, prompt: "Connect your account", target: {
         type: "custom", key: `connection:${connection.id}`, revisionId: randomUUID(), label: "Connect account" } } },
       { userId: fixture.userId });
     const [state] = await db.insert(toolOauthStates).values({ state: randomUUID(), companyId: fixture.companyId,

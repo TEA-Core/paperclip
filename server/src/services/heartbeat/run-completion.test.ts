@@ -523,7 +523,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     if (hold === "earlier turn's question card") {
       const [earlier] = await db.insert(heartbeatRuns).values({ companyId: f.run.companyId, agentId: f.agent.id,
         status: "succeeded", runtimeMode: "native", responsibleUserId: "local-board" }).returning();
-      await issueThreadInteractionService(db).create(issue, { kind: "request_confirmation", sourceRunId: earlier.id,
+      await issueThreadInteractionService(db).create(issue, { kind: "request_confirmation", sourceRunId: earlier.id, addresseeUserId: "local-board",
         resolverPolicy: "human_only", continuationPolicy: "wake_assignee",
         payload: { version: 1, prompt: "Create the website implementation task?" } },
         { agentId: f.agent.id, runId: earlier.id });
