@@ -1805,7 +1805,7 @@ export function createToolGatewayService(
     await connectionManagementService(database).authorize(actor, "connections:test", resource, { mutation: false });
   }
   async function recordToolInvocation(input: ToolAccessDecisionInput, decision: ToolAccessDecision,
-    options: { allowExecutingMcpTaskReplay?: boolean } = {}) {
+    options: { allowExecutingMcpTaskReplay?: boolean; claimIdempotencyKey?: boolean } = {}) {
     try {
       return await policyService.recordInvocation(input, decision, options);
     } catch (error) {
@@ -3721,8 +3721,13 @@ export function createToolGatewayService(
     const pluginToolAllowlist = session.agentId
       ? await pluginToolAllowlistForAgent(session.companyId, session.agentId)
       : null;
-    const connectedTools = (await connectedMcpToolsForCompany(session.companyId)).filter(isModelVisibleTool);
-    const hasOnDemandTargets = connectedTools.some(isOnDemandRemoteTool);
+    const exact = exactConnectedToolScope(toolName);
+    let connectedTools = (await connectedMcpToolsForCompany(session.companyId, undefined, exact)).filter(isModelVisibleTool);
+    if (exact && connectedTools.filter((candidate) => candidate.name === toolName).length > 1) {
+      // Duplicate canonical aliases retain their established lookup order.
+      connectedTools = (await connectedMcpToolsForCompany(session.companyId)).filter(isModelVisibleTool);
+    }
+    const hasOnDemandTargets = !exact && connectedTools.some(isOnDemandRemoteTool);
     const virtualTools = hasOnDemandTargets ? VIRTUAL_TOOLS : [];
     const githubBotTools = await githubBotToolsForSession(db, session);
     const tool = [
@@ -14440,12 +14445,24 @@ export function createToolGatewayService(
         if (accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && SLACK_TOOLS.some(t => t.name === tool.upstreamToolName && t.risk === "approval")) {
           accessDecision = { ...accessDecision, allowed: false, decision: "require_approval", reasonCode: "requires_approval_policy", explanation: "Slack destructive actions, channel creation and invitations require approval." };
         }
+        const unreachableGitHubTarget = accessDecision.decision === "require_approval" && tool.risk !== "read"
+          ? await checkManagedGitHubWriteReachability(session, governedRemote, effectiveParameters)
+          : null;
+        if (unreachableGitHubTarget) {
+          accessDecision = {
+            ...accessDecision,
+            allowed: false,
+            decision: "deny",
+            reasonCode: "github_repo_outside_app_installations",
+            explanation: unreachableGitHubTarget.message,
+          };
+        }
         assertRecordableAccessDecision(accessDecision, { tool: tool.name });
         const allowExecutingMcpTaskReplay = accessDecision.allowed && tool.providerType === "mcp_remote_http" && Boolean(input.idempotencyKey);
         const recorded = await recordToolInvocation(
           decisionInput,
           accessDecision,
-          { allowExecutingMcpTaskReplay },
+          { allowExecutingMcpTaskReplay, claimIdempotencyKey: !unreachableGitHubTarget },
         );
         await policyService.writeAudit(decisionInput, accessDecision);
         invocationId = recorded.invocation.id;
