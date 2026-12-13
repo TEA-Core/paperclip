@@ -19,6 +19,7 @@ import {
   projectWorkspaces,
 } from "@paperclipai/db";
 import { ghFetch, gitHubApiBase } from "./github-fetch.js";
+import { logger } from "../middleware/logger.js";
 import {
   isGitHubTokenResolution,
   resolveControlPlaneGitHubToken,
@@ -2310,6 +2311,7 @@ export async function resolveDeliveryIdentity(
    repo: { owner: string; repo: string; hostname?: string } | null;
    binding?: DeliveryBinding;
    recordedUnusable?: string;
+   carryRefusalNote?: string;
    /**
     * ADR-091 D1 (SUP-14783): false ONLY when the execution-workspace row backing
     * `branch` provably belongs to a DIFFERENT issue — a `shared_workspace` row
@@ -2582,12 +2584,65 @@ export async function resolveDeliveryIdentity(
       identifier,
     };
   }
+  const branch = ctx?.branch ?? null;
+  const carryRefusalNote =
+    branch === null
+      ? await readDeliveryBranchCarryRefusal(db, companyId, issueId, issueRow?.executionWorkspaceId ?? null)
+          .catch((error: unknown) => {
+            logger.warn(
+              { companyId, issueId, executionWorkspaceId: issueRow?.executionWorkspaceId ?? null, error },
+              "Could not read delivery branch refusal guidance",
+            );
+            return null;
+          })
+      : null;
   return {
-    branch: ctx?.branch ?? null,
+    branch,
     repo: projectRepo,
+    ...(carryRefusalNote ? { carryRefusalNote } : {}),
     branchIsOwn: branchOwnership.branchIsOwn,
     identifier,
   };
+}
+
+async function readDeliveryBranchCarryRefusal(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  executionWorkspaceId: string | null,
+): Promise<string | null> {
+  if (!executionWorkspaceId) return null;
+  const [row] = await db
+    .select({ metadata: executionWorkspaces.metadata })
+    .from(executionWorkspaces)
+    .where(and(eq(executionWorkspaces.id, executionWorkspaceId), eq(executionWorkspaces.companyId, companyId)));
+  const note = row?.metadata?.deliveryBranchCarryRefusal;
+  if (!note || typeof note !== "object" || Array.isArray(note)) return null;
+  const { recordedBranch, checkoutBranch } = note as Record<string, unknown>;
+  const isBranchName = (value: unknown): value is string =>
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 255 &&
+    !value.startsWith("refs/") &&
+    isValidGitBranchName(value);
+  if (!isBranchName(recordedBranch) || !(checkoutBranch === null || isBranchName(checkoutBranch))) return null;
+  const [ownRecord] = await db
+    .select({ id: executionWorkspaces.id })
+    .from(executionWorkspaces)
+    .where(
+      and(
+        eq(executionWorkspaces.companyId, companyId),
+        eq(executionWorkspaces.sourceIssueId, issueId),
+        eq(executionWorkspaces.branchName, recordedBranch),
+      ),
+    )
+    .limit(1);
+  if (!ownRecord) return null;
+  const checkoutState =
+    checkoutBranch === null
+      ? "was observed as detached, bare or unreadable during re-provisioning"
+      : `was observed on '${checkoutBranch}' during re-provisioning`;
+  return `this card's delivery branch '${recordedBranch}' is recorded only on an earlier execution workspace row of this card, and re-provisioning does not carry it onto the current row (the project checkout ${checkoutState}); record '${recordedBranch}' on the card's current execution workspace row, then submit the final verdict again without a further reviewer wake (a new wake saves another branchless row)`;
 }
 
 /**
@@ -2890,13 +2945,14 @@ function deliveryIdentityUnresolvedOutcome(
   branch: string | null,
   recordedUnusable?: string,
   missingIdentifier?: boolean,
+  carryRefusalNote?: string,
 ): ArmingOutcome {
   const missing = recordedUnusable
     ? recordedUnusable
     : missingIdentifier
       ? "this card's execution-workspace branch belongs to another issue and the card has no readable identifier to authorize against"
       : !branch
-      ? "no delivery branch recorded on this card's execution workspace"
+      ? carryRefusalNote ?? "no delivery branch recorded on this card's execution workspace"
       : "no delivery repo resolvable for this card's execution workspace";
   return {
     kind: "skipped",
@@ -2986,7 +3042,13 @@ function notDeliveredOutcome(
  */
 export type DeliveryNarrow<T> =
   | { outcome: "narrowed"; delivered: T[]; deliveryBranch: string }
-  | { outcome: "identity-unresolved"; branch: string | null; recordedUnusable?: string; missingIdentifier?: boolean }
+  | {
+      outcome: "identity-unresolved";
+      branch: string | null;
+      recordedUnusable?: string;
+      missingIdentifier?: boolean;
+      carryRefusalNote?: string;
+    }
   | {
       outcome: "not-delivered";
       rejected: T[];
@@ -3007,9 +3069,10 @@ export async function narrowToDelivered<
     cachedState?: string | null;
   },
 >(db: Db, companyId: string, issueId: string, candidates: T[]): Promise<DeliveryNarrow<T>> {
-  const { branch, repo, binding, recordedUnusable, branchIsOwn, identifier } = await resolveDeliveryIdentity(db, companyId, issueId);
+  const { branch, repo, binding, recordedUnusable, carryRefusalNote, branchIsOwn, identifier } =
+    await resolveDeliveryIdentity(db, companyId, issueId);
   if (recordedUnusable) return { outcome: "identity-unresolved", branch: null, recordedUnusable };
-  if (!branch || !repo) return { outcome: "identity-unresolved", branch };
+  if (!branch || !repo) return { outcome: "identity-unresolved", branch, carryRefusalNote };
   if (binding) {
     if (binding.sourceIssueId && binding.sourceIssueId !== issueId) {
       return {
@@ -3181,7 +3244,12 @@ export async function publishApprovalStatus(
     // ADR-091 D4: fail closed when the card's delivery identity cannot be
     // positively resolved — refuse to stamp on an unverified branch.
     if (narrowed.outcome === "identity-unresolved") {
-      return deliveryIdentityUnresolvedOutcome(narrowed.branch, narrowed.recordedUnusable, narrowed.missingIdentifier);
+      return deliveryIdentityUnresolvedOutcome(
+        narrowed.branch,
+        narrowed.recordedUnusable,
+        narrowed.missingIdentifier,
+        narrowed.carryRefusalNote,
+      );
     }
     if (narrowed.outcome === "not-delivered") {
       return notDeliveredOutcome(
@@ -3239,7 +3307,12 @@ export async function publishApprovalStatus(
       // ADR-091 D4: no branch (or no repo) recorded → refuse, never fall back to
       // identifier-substring authorization.
        if (narrowed.outcome === "identity-unresolved") {
-         return deliveryIdentityUnresolvedOutcome(narrowed.branch, narrowed.recordedUnusable, narrowed.missingIdentifier);
+         return deliveryIdentityUnresolvedOutcome(
+           narrowed.branch,
+           narrowed.recordedUnusable,
+           narrowed.missingIdentifier,
+           narrowed.carryRefusalNote,
+         );
        }
       if (narrowed.outcome === "not-delivered") {
         return notDeliveredOutcome(
@@ -3623,7 +3696,13 @@ export type DecisionHeadResolution =
  */
 function unresolvableFromNarrowing(
   narrowed:
-    | { outcome: "identity-unresolved"; branch: string | null; recordedUnusable?: string; missingIdentifier?: boolean }
+    | {
+        outcome: "identity-unresolved";
+        branch: string | null;
+        recordedUnusable?: string;
+        missingIdentifier?: boolean;
+        carryRefusalNote?: string;
+      }
     | {
         outcome: "not-delivered";
         rejected: Array<{
@@ -3643,7 +3722,7 @@ function unresolvableFromNarrowing(
       : narrowed.missingIdentifier
         ? "this card's execution-workspace branch belongs to another issue and the card has no readable identifier to authorize against"
         : !narrowed.branch
-          ? "no delivery branch recorded on this card's execution workspace"
+          ? narrowed.carryRefusalNote ?? "no delivery branch recorded on this card's execution workspace"
           : "no delivery repo resolvable for this card's execution workspace";
     return {
       kind: "unresolvable",
