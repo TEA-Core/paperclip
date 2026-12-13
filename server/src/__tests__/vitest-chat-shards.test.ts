@@ -65,7 +65,7 @@ it("runs every split chat integration suite exactly once through the real chat s
     const emptyShard = run(4, 5);
     expect(emptyShard.error, emptyShard.stderr).toBeUndefined();
     expect(emptyShard.status, emptyShard.stdout + emptyShard.stderr).toBe(0);
-    expect(emptyShard.stdout).toContain("running 0 of 3 suites");
+    expect(emptyShard.stdout).toContain("running 0 file suites and 0 monolith line workers");
 
     // A real assertion failure must fail the wrapper.
     writeFileSync(
