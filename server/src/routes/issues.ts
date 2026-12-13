@@ -28802,6 +28802,15 @@ export function issueRoutes(
         });
       }
 
+      let assigneeWakeHeld: Promise<boolean> | null = null;
+      const assigneeWakeHeldByWorkspace = (assigneeAgentId: string) =>
+        (assigneeWakeHeld ??= agentWakeHeldByWorkspace(db, {
+          actorType: actor.actorType,
+          companyId: issue.companyId,
+          issueId: issue.id,
+          assigneeAgentId,
+        }));
+
       if (
         !assigneeChanged &&
         (
@@ -28810,7 +28819,8 @@ export function issueRoutes(
           statusChangedFromClosedToTodo ||
           userResumedFromReviewToTodo
         ) &&
-        issue.assigneeAgentId
+        issue.assigneeAgentId &&
+        !(await assigneeWakeHeldByWorkspace(issue.assigneeAgentId))
       ) {
         addWakeup(issue.assigneeAgentId, {
           source: "automation",
@@ -28857,7 +28867,8 @@ export function issueRoutes(
           assigneeId &&
           !assigneeChanged &&
           !goalCommentSteered &&
-          shouldWakeAssigneeForComment
+          shouldWakeAssigneeForComment &&
+          !(await assigneeWakeHeldByWorkspace(assigneeId))
         ) {
           addWakeup(assigneeId, {
             source: "automation",
@@ -33156,7 +33167,17 @@ export function issueRoutes(
         reopened,
         currentStatus: wakeIssueSnapshot.status,
       });
-      if (assigneeId && !goalCommentSteered && shouldWakeAssigneeForComment) {
+      if (
+        assigneeId &&
+        !goalCommentSteered &&
+        shouldWakeAssigneeForComment &&
+        !(await agentWakeHeldByWorkspace(db, {
+          actorType: actor.actorType,
+          companyId: currentIssue.companyId,
+          issueId: currentIssue.id,
+          assigneeAgentId: assigneeId,
+        }))
+      ) {
         if (reopened) {
           addWakeup(assigneeId, {
             source: "automation",

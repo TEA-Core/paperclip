@@ -299,7 +299,7 @@ export function healthRoutes(
               commit,
               serverInfo,
               ...sweepLivenessDetails,
-              ...(cloud ? { cloud } : {}),
+              ...(Object.keys(preferredOnboardingModels).length ? { onboardingModels: preferredOnboardingModels } : {}),
               ...(cloud ? { cloud } : {}),
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
             }
@@ -352,7 +352,6 @@ export function healthRoutes(
         // "when did sweep X last run?" answer does not vanish just because the
         // DB probe failed. Omitted (byte-identical) when the tracker is un-armed.
         ...(exposeFullDetails ? { serverInfo, ...sweepLivenessDetails } : {}),
-        ...(exposeFullDetails ? { serverInfo } : {}),
         ...(workspace ? { workspace } : {}),
         ...(cloud ? { cloud } : {}),
       });
@@ -516,7 +515,6 @@ export function healthRoutes(
       ...(cloud ? { cloud } : {}),
       ...(secretsDirectory ? { secretsDirectory } : {}),
       ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
-      ...(cloud ? { cloud } : {}),
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
     });
   });

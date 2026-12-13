@@ -768,6 +768,13 @@ describe("issue comment reopen routes", () => {
       mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
         makeIssueUpdateReceipt(issue, patch));
       mockAgentTaskWorkspaceHoldRefusesStart.mockReset().mockResolvedValue(refuses);
+      if (method === "patch" && agentAuthor) {
+        // Cross-agent PATCH needs an explicit active-checkout override; the
+        // hold assertion below tests wake scheduling after authorization.
+        mockAccessService.decide.mockResolvedValue({ allowed: true, action: "tasks:manage_active_checkouts",
+          reason: "allow_explicit_grant", explanation: "Test checkout override." });
+        mockAccessService.hasPermission.mockResolvedValue(true);
+      }
       const app = request(await installActor(createApp(), agentAuthor
         ? { ...agentActor("33333333-3333-4333-8333-333333333333"), runId: "77777777-7777-4777-8777-777777777777" } : undefined));
 
@@ -792,8 +799,9 @@ describe("issue comment reopen routes", () => {
         makeIssueUpdateReceipt(issue, patch));
       mockAgentTaskWorkspaceHoldRefusesStart.mockReset().mockResolvedValue(refuses);
       mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
-        allowed: input.action !== "tasks:manage_active_checkouts", action: input.action,
+        allowed: true, action: input.action,
         reason: "allow_visible_issue_write", explanation: "Allowed by the shared visible-issue write rule." }));
+      mockAccessService.hasPermission.mockResolvedValue(true);
       const app = request(await installActor(createApp(),
         { ...agentActor("33333333-3333-4333-8333-333333333333"), runId: "77777777-7777-4777-8777-777777777777" }));
 
