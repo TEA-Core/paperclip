@@ -753,9 +753,6 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     );
     await runVitest(
       ["--project", "@paperclipai/server",
-        // Several suites build the same release binaries in beforeAll. Cargo
-        // serializes those builds on one target-directory lock, so running the
-        // files concurrently can leave every worker looking stalled to Vitest.
         ...serializedServerVitestArgs,
         ...suites],
       `native runner vertical-slice suite${shardSuffix}`,
