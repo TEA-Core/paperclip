@@ -175,6 +175,7 @@ export async function deleteCompany(db: Db, id: string) {
         await notifyCompanyRetentionWork(tx, id);
         await tx.delete(approvals).where(eq(approvals.companyId, id));
         await tailscaleDeletion.deleteCompanyData(tx, id);
+        await queueCompanyGoogleRevocations(tx as unknown as Db, id, "company_deleted");
         await tx.delete(companySecrets).where(eq(companySecrets.companyId, id));
         await tx.delete(joinRequests).where(eq(joinRequests.companyId, id));
         await tx.delete(invites).where(eq(invites.companyId, id));
