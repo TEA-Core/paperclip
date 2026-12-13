@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents,
   authUsers,
@@ -377,6 +377,10 @@ describe("classifyRunLiveness with githubConnectionRequested", () => {
 });
 
 describeEmbeddedPostgres("automatic GitHub connection card on unconfigured git auth failure", () => {
+  // Exercise the upstream optional flow while preserving the fork's default
+  // platform-service denylist for ordinary runs.
+  beforeEach(() => vi.stubEnv("PAPERCLIP_CONNECTION_REQUEST_DENYLIST", ""));
+  afterEach(() => vi.unstubAllEnvs());
   let db!: ReturnType<typeof createDb>;
   let cleanup: (() => Promise<void>) | undefined;
   const userId = `git-auto-user-${randomUUID()}`;
