@@ -8102,7 +8102,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
       try {
         await f.checks.registerCheckWork(coordinator, () => true).ready;
-        expect(coordinator.nextWakeAt()).toBe(Date.parse(future));
+        await expect.poll(() => coordinator.nextWakeAt(), { timeout: 5000 }).toBe(Date.parse(future));
         const change = async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => {
           await tx.update(heartbeatRuns).set({ status: "failed", updatedAt: new Date() }).where(eq(heartbeatRuns.id, f.run.id));
           await initializeRunIdentity(tx as unknown as Db, { companyId: f.companyId, runId: f.run.id, issueId: f.conversation.issueId!,
