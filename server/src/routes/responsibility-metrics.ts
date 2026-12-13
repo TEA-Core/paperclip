@@ -68,6 +68,7 @@ export function responsibilityMetricRoutes(db: Db) {
       agentId: actor.agentId,
       runId: actor.runId,
       agentApiKeyId: actor.agentApiKeyId,
+      boardApiKeyId: actor.boardApiKeyId,
       action,
       entityType: "responsibility",
       entityId,

@@ -4,7 +4,7 @@ import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
 import { companySkills, companySkillVersions, type Db } from "@paperclipai/db";
 import { parseFrontmatterMarkdown, type CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { classifyInventoryKind, companySkillService, REMOTE_SKILL_SOURCE_UNAVAILABLE, RemoteSkillSourceUnavailableError,
   remoteSourceUnavailable as skillSourceUnavailable, type SkillMissingSourceMarker } from "./company-skills.js";
 import { managedSkillContent } from "./managed-skill-content.js";
@@ -133,7 +133,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
         skill.currentVersionId ? eq(companySkills.currentVersionId, skill.currentVersionId) : isNull(companySkills.currentVersionId)))
         .returning({ id: companySkills.id });
       if (!row) throw blocked("source_changed", "Skill changed while its source was being checked. Retry the operation.", 409);
-      await logActivity(tx as unknown as Db, { companyId: skill.companyId, actorType: "system", actorId: "skill-installation-maintenance",
+      await logActivityInTransaction(tx as unknown as Db, { companyId: skill.companyId, actorType: "system", actorId: "skill-installation-maintenance",
         action: "company.skill_source_unavailable", entityType: "company_skill", entityId: skill.id,
         details: { skillName: skill.name, sourceType: skill.sourceType, hadSavedVersion: Boolean(skill.currentVersionId) } }, publications);
     });
@@ -262,7 +262,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
               }
             },
             afterPublish: async (tx, row, version) => {
-              if (reconstructed) await logActivity(tx as unknown as Db, { companyId: skill.companyId, actorType: "system",
+              if (reconstructed) await logActivityInTransaction(tx as unknown as Db, { companyId: skill.companyId, actorType: "system",
                 actorId: "skill-installation-maintenance", action: "company.skill_reconstructed_from_stored_content",
                 entityType: "company_skill", entityId: skill.id, details: { skillName: skill.name, versionId: version.id,
                   restoredFiles: files.map(file => file.path), missingFiles: reconstructed.missingFiles } }, publications);

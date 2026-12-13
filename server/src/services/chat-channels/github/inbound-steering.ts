@@ -5,7 +5,7 @@ import {
   issueAttachments, issueComments, issues, runIdentityContexts, type Db,
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { logActivity } from "../../activity-log.js";
+import { logActivityInTransaction } from "../../activity-log.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../issue-queued-comment-queue.js";
@@ -121,7 +121,7 @@ async function consumeSteeredWake(db: Db, action: Action, request: DurableChatWa
       eq(chatGitHubReviews.deliveryId, action.deliveryId!), eq(chatGitHubReviews.state, "queued"),
     ));
     await notifyChatRunMilestones(tx, { companyId: request.companyId, issueId: request.issueId });
-    await logActivity(tx as unknown as Db, { companyId: request.companyId, actorType: "system", actorId: "github-inbound",
+    await logActivityInTransaction(tx as unknown as Db, { companyId: request.companyId, actorType: "system", actorId: "github-inbound",
       action: "issue.queued_comment_steered", entityType: "issue", entityId: request.issueId,
       details: { commentId: request.commentId, targetRunId: run.id, turnId, automatic: true } });
     return true;

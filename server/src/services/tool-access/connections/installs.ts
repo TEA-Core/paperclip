@@ -9,7 +9,7 @@ import type { Db } from "@paperclipai/db";
 import { toolAccessAuditEvents, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolConnection, ToolConnectionInstall, ToolConnectionInstallSnapshot, PutToolConnectionInstalls } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
-import { logActivity } from "../../activity-log.js";
+import { logActivityInTransaction, logActivity } from "../../activity-log.js";
 
 type InstallDependencies = {
   now: () => Date;
@@ -436,10 +436,11 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
               createdByUserId: connectionActorUserId(actor),
             })),
           );
-          await logActivity(tx as unknown as Db, {
+          await logActivityInTransaction(tx as unknown as Db, {
             companyId: connection.companyId,
             actorType: actor?.actorType ?? "system",
             actorId: actor?.actorId ?? "system",
+            boardApiKeyId: actor?.boardApiKeyId ?? null,
             action: "tool_connection.installs_updated",
             entityType: "tool_connection",
             entityId: connection.id,

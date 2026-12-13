@@ -56,9 +56,9 @@ export function workloadIdentityRoutes(db: Db) {
     const companyId = companyIdSchema.parse(req.params.companyId);
     assertCompanyAccess(req, companyId);
     const { step } = req.body as z.infer<typeof rotationSchema>;
-    const { actorType, actorId } = getActorInfo(req);
+    const { actorType, actorId, boardApiKeyId } = getActorInfo(req);
     // The service writes the activity entry in the same transaction as the key change.
-    const actor = { actorType, actorId };
+    const actor = { actorType, actorId, boardApiKeyId };
     const result = step === "begin"
       ? await service.beginRotation(companyId, actor)
       : step === "complete"

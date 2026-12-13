@@ -20,7 +20,7 @@ import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPat
   hasConfigPatchFields, changedPendingApprovalConfigFields, diffConfigSnapshot, jsonEqual } from "../lib/agent-records.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
@@ -152,9 +152,10 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     for (const chat of renamed) {
       const actorAgentId = options?.recordRevision?.createdByAgentId;
       const actorUserId = options?.recordRevision?.createdByUserId;
-      await logActivity(txDb, { companyId: updated.companyId,
+      await logActivityInTransaction(txDb, { companyId: updated.companyId,
         actorType: actorAgentId ? "agent" : actorUserId ? "user" : "system",
         actorId: actorAgentId ?? actorUserId ?? id, agentId: actorAgentId,
+        boardApiKeyId: options?.recordRevision?.boardApiKeyId ?? null,
         action: "issue.updated", entityType: "issue", entityId: chat.id,
         details: { title: chat.title, identifier: chat.identifier, source: "agent_rename", _previous: { title: `Chat with ${existing.name}` } },
       }, publications);
@@ -204,7 +205,7 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     const actorUserId = options?.recordRevision?.createdByUserId;
     await releaseProviderLimitWaits(txDb, {
       companyId: existing.companyId, agentId: id, reason: "ai_connection_changed", publications,
-      actor: actorAgentId ? { actorType: "agent", actorId: actorAgentId } : actorUserId ? { actorType: "user", actorId: actorUserId } : undefined,
+      actor: actorAgentId ? { actorType: "agent", actorId: actorAgentId } : actorUserId ? { actorType: "user", actorId: actorUserId, boardApiKeyId: options?.recordRevision?.boardApiKeyId ?? null } : undefined,
     });
   }
 

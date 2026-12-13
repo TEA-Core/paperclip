@@ -18,8 +18,8 @@ import {
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import {
-  logActivity,
-  publishActivity,
+  logActivityInTransaction,
+    publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -284,11 +284,12 @@ export async function updateChannel(
       .where(eq(channels.id, existing.id))
       .returning();
 
-    await logActivity(
+    await logActivityInTransaction(
       tx as unknown as Db,
       {
         companyId,
         ...activityActorFields(actor),
+        boardApiKeyId: actor.boardApiKeyId ?? null,
         action: "channel.updated",
         entityType: "channel",
         entityId: updated!.id,
@@ -490,11 +491,12 @@ export async function addChannelMember(
           .limit(1)
       )[0]!;
 
-    await logActivity(
+    await logActivityInTransaction(
       tx as unknown as Db,
       {
         companyId,
         ...activityActorFields(actor),
+        boardApiKeyId: actor.boardApiKeyId ?? null,
         action: "channel.member_added",
         entityType: "channel",
         entityId: ch.id,
@@ -558,11 +560,12 @@ export async function removeChannelMember(
       .returning({ id: channelAccessMembers.id });
 
     if (deleted.length > 0) {
-      await logActivity(
+      await logActivityInTransaction(
         tx as unknown as Db,
         {
           companyId,
           ...activityActorFields(actor),
+          boardApiKeyId: actor.boardApiKeyId ?? null,
           action: "channel.member_removed",
           entityType: "channel",
           entityId: ch.id,

@@ -1,5 +1,4 @@
 import { badRequest } from "../errors.js";
-import { logActivity } from "./activity-log.js";
 import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
 import { authorizationService } from "./authorization.js";
 import { AGENT_ROLES, deriveAgentUrlKey } from "@paperclipai/shared";
@@ -618,10 +617,11 @@ export function boardAuthService(db: Db) {
           .returning()
           .then((rows) => rows[0] ?? challenge);
 
-        await logActivity(tx as unknown as Db, {
+        await logActivityInTransaction(tx as unknown as Db, {
           companyId: targetCompanyId,
           actorType: "user",
           actorId: userId,
+          boardApiKeyId: actorBoardApiKeyId ?? null,
           action: "agent_api_key.created",
           entityType: "agent",
           entityId: agent.id,

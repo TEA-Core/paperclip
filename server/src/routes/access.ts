@@ -3060,6 +3060,9 @@ export function accessRoutes(
         name: req.body.name,
         expiresAt: req.body.expiresAt === undefined ? undefined : req.body.expiresAt,
         scope: req.body.scope,
+        companyId: nextCompanyId,
+        lockedProfile: nextLockedProfile,
+        scopes: nextScopes,
       });
       const companyIds = await boardAuth.resolveBoardActivityCompanyIds({
         userId: req.actor.userId,

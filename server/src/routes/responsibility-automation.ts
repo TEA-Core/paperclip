@@ -111,6 +111,7 @@ export function responsibilityAutomationRoutes(
       agentId: actor.agentId,
       runId: actor.runId,
       agentApiKeyId: actor.agentApiKeyId,
+      boardApiKeyId: actor.boardApiKeyId,
       action: input.action,
       entityType: input.entityType,
       entityId: input.entityId,

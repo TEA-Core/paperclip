@@ -16,7 +16,7 @@ function quotaScopeLabel(scope: string): string {
 import { aiConnectionService } from "../ai-connections.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
 import { parseObject } from "../../adapters/utils.js";
-import { logActivity, publishActivity } from "../activity-log.js";
+import { logActivityInTransaction, publishActivity } from "../activity-log.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import type { ActivityPublication } from "../../types/activity-publication.js";
 
@@ -221,7 +221,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   runId?: string;
   /** Only waits whose limit was reported on one of these grants. */
   grantIds?: readonly string[];
-  actor?: { actorType: "user" | "agent" | "system" | "plugin"; actorId: string };
+  actor?: { actorType: "user" | "agent" | "system" | "plugin"; actorId: string; boardApiKeyId?: string | null };
   publications?: ActivityPublication[];
   now?: Date;
 }): Promise<string[]> {
@@ -291,10 +291,11 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     if (updated.length === 0) return [];
     const updatedIds = new Set(updated.map(row => row.id));
     for (const row of released.filter(candidate => updatedIds.has(candidate.id))) {
-      await logActivity(tx as unknown as Db, {
+      await logActivityInTransaction(tx as unknown as Db, {
         companyId: input.companyId,
         actorType: input.actor?.actorType ?? "system",
         actorId: input.actor?.actorId ?? "provider-limit-wait",
+        boardApiKeyId: input.actor?.boardApiKeyId ?? null,
         agentId: row.agentId,
         runId: row.id,
         action: "issue.scheduled_retry_retry_now",

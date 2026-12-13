@@ -15,7 +15,7 @@ import {
   type SchemaBlock,
 } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { enforceHeadlessScopes, type DbOrTx, type HeadlessActorContext } from "./headless-common.js";
 
 const BUILT_IN_CREATED_AT = "1970-01-01T00:00:00.000Z";
@@ -322,7 +322,7 @@ export async function createCompanySchema(
       );
     }
 
-    await logActivity(
+    await logActivityInTransaction(
       tx as unknown as Db,
       {
         companyId,
@@ -334,6 +334,7 @@ export async function createCompanySchema(
         agentId: actor.agentId,
         responsibleUserIdOverride: actor.responsibleUserId,
         action: "schema.created",
+        boardApiKeyId: actor.boardApiKeyId ?? null,
         entityType: "company_schema",
         entityId: inserted.id,
         details: {

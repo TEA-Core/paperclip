@@ -58,8 +58,8 @@ import {
 } from "../services/headless-channel-admin.js";
 import {
   createActivityDetailsRedactor,
-  logActivity,
-  publishActivity,
+  logActivityInTransaction,
+    publishActivity,
   type ActivityPublication,
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -824,7 +824,7 @@ export function headlessChannelsSchemasRoutes(
 
         await touchChannelsLastActivity(tx, [targetIssue.channelId], now);
 
-        await logActivity(
+        await logActivityInTransaction(
           tx as unknown as Db,
           {
             companyId: targetIssue.companyId,
@@ -837,6 +837,7 @@ export function headlessChannelsSchemasRoutes(
             issueId: targetIssue.id,
             responsibleUserIdOverride: actor.responsibleUserId,
             action: "issue.comment_added",
+            boardApiKeyId: actor.boardApiKeyId ?? null,
             entityType: "issue",
             entityId: targetIssue.id,
             details: {
@@ -1178,7 +1179,7 @@ export function headlessChannelsSchemasRoutes(
             .where(eq(channels.id, locked.channelId));
         }
 
-        await logActivity(
+        await logActivityInTransaction(
           tx as unknown as Db,
           {
             companyId: locked.companyId,
@@ -1191,6 +1192,7 @@ export function headlessChannelsSchemasRoutes(
             issueId: locked.id,
             responsibleUserIdOverride: actor.responsibleUserId,
             action: "issue.updated",
+            boardApiKeyId: actor.boardApiKeyId ?? null,
             entityType: "issue",
             entityId: locked.id,
             details: {

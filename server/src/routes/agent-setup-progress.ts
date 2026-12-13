@@ -88,12 +88,12 @@ export function agentSetupProgressBoardRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const body = req.body as CreateAgentSetupProgress;
     await assertCanSetUpSubject(req, res, companyId, body);
-    const { actorId } = getActorInfo(req);
+    const { actorId, boardApiKeyId } = getActorInfo(req);
     // The response carries the agent's token: never cache it.
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Pragma", "no-cache");
     res.status(201).json(await service.create({
-      companyId, purpose: body.purpose, subjectId: body.subjectId ?? null, userId: actorId, origin: agentOrigin(req),
+      companyId, purpose: body.purpose, subjectId: body.subjectId ?? null, userId: actorId, boardApiKeyId, origin: agentOrigin(req),
     }));
   });
   router.get("/agent-setup-progress/:id", async (req, res) => {

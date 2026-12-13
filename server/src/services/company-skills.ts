@@ -2,6 +2,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { skillExecutionContent } from "./skill-execution-content.js";
 import { notifySkillVersionRetention } from "./skill-version-retention-notifications.js";
 import { managedSkillContent, type SkillContentPublication } from "./managed-skill-content.js";
+import { isTransactionHandle } from "./db-handle.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { verifyFileManifest } from "./file-manifest-cache.js";
 import { skillPackageStorageEnabled, skillPackageStore, skillVersionFileMap, skillVersionUsesWholePackage, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
@@ -6533,7 +6534,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (files) {
         const candidate = await managedContent.prepare(companyId, files);
         const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
-          const content = database === db ? managedContent : managedSkillContent(database as Db, packageDb);
+          const content = isTransactionHandle(database) ? managedSkillContent(database as Db, packageDb) : managedContent;
           return base
             ? content.publish(base, candidate, values, { type: "system" }, {
               ...options.publication, reuseCurrentVersion: true, validate: async tx => {

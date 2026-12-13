@@ -408,7 +408,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         // new one. A failed release leaves the saved recheck, never the default.
         await releaseProviderLimitWaits(db, {
           companyId, reason: "ai_connection_changed", grantIds: [previousGrantId],
-          actor: { actorType: "user", actorId: userId },
+          actor: { actorType: "user", actorId: userId, boardApiKeyId: getActorInfo(req).boardApiKeyId },
         }).catch((err: unknown) => logger.warn({ err, companyId }, "failed to release usage waits after a default change"));
       }
       res.json({ ok: true });

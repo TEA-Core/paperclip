@@ -114,6 +114,7 @@ export function agentSetupProgressService(db: Db, options: { now?: () => Date } 
       purpose: AgentSetupProgressPurpose;
       subjectId?: string | null;
       userId: string | null;
+      boardApiKeyId?: string | null;
       origin: string;
     }): Promise<AgentSetupProgressHandoff> {
       // Expired checklists are only history: as a company makes a new one, drop its own that are a day
@@ -142,6 +143,7 @@ export function agentSetupProgressService(db: Db, options: { now?: () => Date } 
         companyId: input.companyId,
         actorType: "user",
         actorId: input.userId ?? "board",
+        boardApiKeyId: input.boardApiKeyId ?? null,
         action: "agent_setup_progress.created",
         entityType: "agent_setup_progress",
         entityId: row!.id,

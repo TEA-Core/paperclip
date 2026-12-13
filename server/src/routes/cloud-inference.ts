@@ -73,6 +73,7 @@ export function cloudInferenceRoutes(
       try {
         const result = await controller.migrateTrialAgents(db, companyId, req.body, {
           userId: actor.actorId,
+          boardApiKeyId: actor.boardApiKeyId,
           actor: req.actor,
         });
         res.setHeader("Cache-Control", "no-store");

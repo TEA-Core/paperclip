@@ -184,9 +184,9 @@ describePostgres("agent configuration save latency", () => {
       companyId: agent.companyId, title, conversationAgentId: agent.id, assigneeAgentId: agent.id,
       conversationUserId, conversationState: "waiting" as const, status: "in_review",
     }))).returning();
-    const realLogActivity = activityLogging.logActivity;
+    const realLogActivity = activityLogging.logActivityInTransaction;
     let audits = 0;
-    vi.spyOn(activityLogging, "logActivity").mockImplementation((...args) => {
+    vi.spyOn(activityLogging, "logActivityInTransaction").mockImplementation((...args) => {
       if (args[1].details?.source === "agent_rename" && ++audits === 2) throw new Error("Fixture audit failure");
       return realLogActivity(...args);
     });

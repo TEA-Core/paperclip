@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 
@@ -78,7 +78,7 @@ export async function recordNativeHarnessBackupSourceAbsence(db: Db, input: {
     scopes[input.scopeDigest] = { manifestSha256s: [...new Set([...previous, ...manifests])].sort(), recordedAt };
     await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...profile, [NATIVE_HARNESS_BACKUP_SOURCE_ABSENT_KEY]: { schema: SCHEMA, scopes } } })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
-    await logActivity(tx, { companyId: input.companyId, actorType: "system", actorId: "native-harness-preservation",
+    await logActivityInTransaction(tx, { companyId: input.companyId, actorType: "system", actorId: "native-harness-preservation",
       action: "native_harness_backup_source_gone_recorded", entityType: "heartbeat_run", entityId: run.id,
       agentId: run.agentId, runId: run.id, details: { scopeDigest: input.scopeDigest, manifestSha256s: manifests,
         selectedSessionId: input.selectedSessionId } }, publications);

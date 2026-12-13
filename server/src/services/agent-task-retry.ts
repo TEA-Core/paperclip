@@ -3,7 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { activityLog, agentWakeupRequests, companyMemberships, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 
 /** Retries one granted agent may request on one task in a rolling day. */
 export const AGENT_TASK_RETRY_DAILY_CAP = 3;
@@ -80,7 +80,7 @@ export async function recordAgentTaskRetry(db: Db, input: {
     if (recent >= AGENT_TASK_RETRY_DAILY_CAP)
       throw new HttpError(429, `An agent can request at most ${AGENT_TASK_RETRY_DAILY_CAP} Retries on a task per day`,
         { code: "agent_task_retry_cap_reached" });
-    await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "agent", actorId: input.agentId,
+    await logActivityInTransaction(tx as unknown as Db, { companyId: input.companyId, actorType: "agent", actorId: input.agentId,
       agentId: input.agentId, runId: input.runId, action: AGENT_TASK_RETRY_ACTION, entityType: "issue",
       entityId: input.issueId, details: { grantedByUserId: input.grantedByUserId, idempotencyKey: input.idempotencyKey } },
       publications);

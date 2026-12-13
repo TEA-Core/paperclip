@@ -12,8 +12,8 @@ import { type ChannelQueueConfig } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import {
-  logActivity,
-  publishActivity,
+  logActivityInTransaction,
+    publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
 import {
@@ -546,7 +546,7 @@ export async function dispatchManagedChannelPool(
         const identifier = updated.identifier ?? updated.id;
         items.push({ id: updated.id, identifier });
 
-        await logActivity(
+        await logActivityInTransaction(
           tx as unknown as Db,
           {
             companyId,

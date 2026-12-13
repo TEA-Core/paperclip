@@ -15,7 +15,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unauthorized } from "../errors.js";
 import { assertCompanyAccess, boardAccessRequired, getActorInfo } from "../routes/authz.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
 import { authorizationService } from "./authorization.js";
 import {
@@ -420,7 +420,7 @@ export function headlessIdentityService(
         .returning();
 
       const actorInfo = getActorInfo(req);
-      await logActivity(
+      await logActivityInTransaction(
         tx as unknown as Db,
         {
           companyId,
@@ -428,6 +428,7 @@ export function headlessIdentityService(
           actorId: actorInfo.actorId,
           agentId: actorInfo.agentId,
           runId: actorInfo.runId,
+          boardApiKeyId: actorInfo.boardApiKeyId,
           action: "agent_api_key.created",
           entityType: "agent",
           entityId: agent.id,
@@ -542,7 +543,7 @@ export function headlessIdentityService(
       }
 
       const actorInfo = getActorInfo(req);
-      await logActivity(
+      await logActivityInTransaction(
         tx as unknown as Db,
         {
           companyId,
@@ -550,6 +551,7 @@ export function headlessIdentityService(
           actorId: actorInfo.actorId,
           agentId: actorInfo.agentId,
           runId: actorInfo.runId,
+          boardApiKeyId: actorInfo.boardApiKeyId,
           action: "company.agent_identity_policy_updated",
           entityType: "company",
           entityId: companyId,

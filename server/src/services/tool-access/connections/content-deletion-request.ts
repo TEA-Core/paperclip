@@ -26,7 +26,7 @@ export type Progress = {
   counts: ToolConnectionContentDeletionCounts;
 };
 
-export type ContentDeletionActor = { actorType: "user" | "agent" | "system"; actorId: string | null };
+export type ContentDeletionActor = { actorType: "user" | "agent" | "system"; actorId: string | null; boardApiKeyId?: string | null };
 
 type DeletionRow = typeof toolConnectionContentDeletions.$inferSelect;
 

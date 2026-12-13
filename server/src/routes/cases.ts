@@ -1060,6 +1060,7 @@ export function caseRoutes(db: Db, storage: StorageService) {
         agentId: actor.agentId,
         runId: actor.runId,
         agentApiKeyId: actor.agentApiKeyId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: present
           ? "case.document_annotation_comment_reaction_added"
           : "case.document_annotation_comment_reaction_removed",

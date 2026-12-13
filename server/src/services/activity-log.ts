@@ -434,8 +434,9 @@ export async function logActivityInTransaction(
   tx: Db,
   input: LogActivityInput,
   postCommitPublications?: ActivityPublication[],
+  options?: PersistActivityOptions,
 ) {
-  const { activity, publication } = await persistActivity(tx, input);
+  const { activity, publication } = await persistActivity(tx, input, undefined, options);
   if (postCommitPublications) {
     postCommitPublications.push(publication);
   } else {

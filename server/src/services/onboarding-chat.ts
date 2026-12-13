@@ -2,11 +2,11 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, onboardingWelcomeQuestionPayload } from "@paperclipai/shared";
 import { issueService } from "./issues.js";
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivityInTransaction, logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 
 export async function ensureOnboardingChat(db: Db, input: {
-  companyId: string; agentId: string; agentName: string; userId: string;
+  companyId: string; agentId: string; agentName: string; userId: string; boardApiKeyId?: string | null;
 }) {
   const svc = issueService(db);
   const existing = await svc.getConversation(input.companyId, input.agentId, input.userId);
@@ -25,6 +25,7 @@ export async function ensureOnboardingChat(db: Db, input: {
     conversationState: "waiting", status: "in_review",
   });
   await logActivity(db, { companyId: input.companyId, actorType: "user", actorId: input.userId,
+    boardApiKeyId: input.boardApiKeyId ?? null,
     action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
     details: { agentId: input.agentId, onboarding: true } });
   return issue;
@@ -88,7 +89,7 @@ async function saveWelcomeChoice(db: Db, issue: { id: string; companyId: string 
     payload: onboardingWelcomeQuestionPayload(),
   }, { systemId: "onboarding" }, {
     async afterInsertInTransaction(tx, row) {
-      await logActivity(tx, {
+      await logActivityInTransaction(tx, {
         companyId: row.companyId, actorType: "system", actorId: "onboarding",
         action: "issue.thread_interaction_created", entityType: "issue", entityId: row.issueId,
         details: { interactionId: row.id, interactionKind: row.kind, interactionStatus: row.status },

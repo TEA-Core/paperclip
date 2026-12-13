@@ -89,6 +89,7 @@ export interface HeadlessActorContext {
   actorProfile: string | null;
   scopes: ClientScopes | null;
   keyId?: string | null;
+  boardApiKeyId?: string | null;
   keyScope?: AgentApiKeyScope | null;
   isInstanceAdmin: boolean;
   responsibleUserId: string | null;
@@ -347,6 +348,7 @@ export async function resolveHeadlessActor(
       actorProfile: agentRow.name,
       scopes: headerScopes,
       keyId: req.actor.keyId ?? null,
+      boardApiKeyId: null,
       keyScope: req.actor.keyScope ?? null,
       isInstanceAdmin: false,
       responsibleUserId:
@@ -479,6 +481,7 @@ export async function resolveHeadlessActor(
     agentRole: null,
     actorProfile: effectiveProfile,
     scopes,
+    boardApiKeyId: req.actor.source === "board_key" ? req.actor.keyId ?? null : null,
     isInstanceAdmin: Boolean(req.actor.isInstanceAdmin),
     responsibleUserId:
       req.actor.userId && req.actor.userId !== "local-board"

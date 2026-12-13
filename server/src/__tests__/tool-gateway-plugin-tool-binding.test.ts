@@ -1755,10 +1755,10 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
 
   it("refuses a duplicate plugin write while its human approval is pending", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
-    await grantLegacyPluginTools(db, company.id, "a.b");
+    await allowBothPluginTools(db, company.id);
     await db.insert(toolPolicies).values({
       companyId: company.id, name: "Ask before appending",
-      policyType: "require_approval", selectors: { toolName: "a.b:wiki_append_log" },
+      policyType: "require_approval", priority: 1, selectors: { toolName: "a.b:wiki_append_log" },
     });
     const { dispatcher, counter } = countingDispatcher();
     const gateway = createToolGatewayService(db, {
@@ -1777,10 +1777,10 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
 
   it("dispatches one full identity when an expiring different approval releases its legacy key mid-retry", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
-    await grantLegacyPluginTools(db, company.id, "a.b");
+    await allowBothPluginTools(db, company.id);
     const [ask] = await db.insert(toolPolicies).values({
       companyId: company.id, name: "Ask before appending",
-      policyType: "require_approval", selectors: { toolName: "a.b:wiki_append_log" },
+      policyType: "require_approval", priority: 1, selectors: { toolName: "a.b:wiki_append_log" },
     }).returning();
     const { dispatcher, counter } = countingDispatcher();
     const options = { pluginToolDispatcher: dispatcher, toolActionSigningSecret: "legacy-release-proof" };
@@ -1796,7 +1796,6 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
       path: "p", content: `${"x".repeat(500)}...[truncated]`,
     })));
     await db.delete(toolPolicies).where(eq(toolPolicies.id, ask!.id));
-    await allowBothPluginTools(db, company.id);
 
     let captured!: () => void, release!: () => void, lockAttempted!: () => void;
     const legacyCaptured = new Promise<void>((resolve) => { captured = resolve; });
@@ -1870,11 +1869,12 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
 
   it("never re-requests an action a human declined", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
-    await grantLegacyPluginTools(db, company.id, "a.b");
+    await allowBothPluginTools(db, company.id);
     await db.insert(toolPolicies).values({
       companyId: company.id,
       name: "Ask before wiki appends",
       policyType: "require_approval",
+      priority: 1,
       selectors: { toolName: "a.b:wiki_append_log" },
     });
     const { dispatcher, counter } = countingDispatcher();

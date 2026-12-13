@@ -514,6 +514,7 @@ export async function ensureChannel(
             agentId: actor.agentId,
             responsibleUserIdOverride: actor.responsibleUserId,
             action: "channel.created",
+            boardApiKeyId: actor.boardApiKeyId ?? null,
             entityType: "channel",
             entityId: inserted.id,
             details: {
@@ -697,6 +698,7 @@ export async function ensureChannel(
           agentId: actor.agentId,
           responsibleUserIdOverride: actor.responsibleUserId,
           action: "channel.updated",
+          boardApiKeyId: actor.boardApiKeyId ?? null,
           entityType: "channel",
           entityId: updated.id,
           details: {

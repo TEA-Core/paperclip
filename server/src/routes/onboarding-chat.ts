@@ -19,7 +19,8 @@ export function onboardingChatRoutes(db: Db) {
     const agent = resolved.agent;
     const userId = req.actor.userId;
     if (!greeting) {
-      res.json(await ensureOnboardingChat(db, { companyId, agentId: agent.id, agentName: agent.name, userId }));
+      res.json(await ensureOnboardingChat(db, { companyId, agentId: agent.id, agentName: agent.name, userId,
+        boardApiKeyId: req.actor.source === "board_key" ? req.actor.keyId ?? null : null }));
       return;
     }
     const issue = await issueService(db).getConversation(companyId, agent.id, userId);

@@ -53,6 +53,7 @@ export function responsibilityBarRoutes(db: Db, opts: { heartbeat?: IssueAssignm
       agentId: actor.agentId,
       runId: actor.runId,
       agentApiKeyId: actor.agentApiKeyId,
+      boardApiKeyId: actor.boardApiKeyId,
       action: input.action,
       entityType: input.entityType,
       entityId: input.entityId,

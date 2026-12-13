@@ -1487,6 +1487,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
         companyId: pendingState.companyId,
         actorType: "user",
         actorId: req.actor.userId ?? "board",
+        boardApiKeyId: req.actor.source === "board_key" ? req.actor.keyId ?? null : null,
         action: "tool_app.oauth_failed",
         entityType: "tool_connection",
         entityId: pendingState.connectionId,
@@ -2240,6 +2241,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: connection.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.dedicated_account_shared",
       entityType: "connection_grant",
       entityId: grant.id,
@@ -2675,6 +2677,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),
+      boardApiKeyId: getActorInfo(req).boardApiKeyId,
       action: "tool_connection.sign_in_cancelled",
       entityType: "tool_connection",
       entityId: existing.id,
@@ -2685,6 +2688,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId: applicationAfter.companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: getActorInfo(req).boardApiKeyId,
         action: "tool_application.archived",
         entityType: "tool_application",
         entityId: applicationAfter.id,
@@ -2705,6 +2709,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       await logActivity(db, {
         companyId: connection.companyId,
         ...connectionRequestActor(req),
+        boardApiKeyId: actor.boardApiKeyId,
         action: "tool_connection.content_deletion_requested",
         entityType: "tool_connection",
         entityId: connection.id,

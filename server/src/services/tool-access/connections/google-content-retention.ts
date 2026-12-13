@@ -17,7 +17,7 @@ export type GoogleAccessEndReason = Exclude<ToolConnectionContentDeletionReason,
 const SYSTEM_ACTOR: ContentDeletionActor = { actorType: "system", actorId: null };
 
 export function contentDeletionActor(actor: ActorInfo | undefined): ContentDeletionActor {
-  if ((actor?.actorType === "user" || actor?.actorType === "agent") && actor.actorId) return { actorType: actor.actorType, actorId: actor.actorId };
+  if ((actor?.actorType === "user" || actor?.actorType === "agent") && actor.actorId) return { actorType: actor.actorType, actorId: actor.actorId, boardApiKeyId: actor.boardApiKeyId ?? null };
   return SYSTEM_ACTOR;
 }
 
@@ -44,6 +44,7 @@ export async function deleteGoogleContentWhenAccessEnds(
     companyId: connection.companyId,
     actorType: actor.actorType,
     actorId: actor.actorId ?? "google-content-retention",
+    boardApiKeyId: actor.boardApiKeyId ?? null,
     action: "tool_connection.content_deletion_started",
     entityType: "tool_connection",
     entityId: connection.id,

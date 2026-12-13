@@ -178,7 +178,7 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
     ));
   }
 
-  type RotationActor = Pick<LogActivityInput, "actorType" | "actorId">;
+  type RotationActor = Pick<LogActivityInput, "actorType" | "actorId" | "boardApiKeyId">;
 
   /** Runs one rotation step and its activity entry in one transaction; publishes the entry after commit. */
   async function rotate(
@@ -197,6 +197,7 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
       if (result.created === false) return { result, publication: null };
       const { publication } = await persistActivity(tx, {
         companyId, ...actor,
+        boardApiKeyId: actor.boardApiKeyId ?? null,
         action: `workload_identity.rotation_${step}`,
         entityType: "company", entityId: companyId,
         details: { keyId: result.keyId },

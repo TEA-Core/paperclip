@@ -1,7 +1,7 @@
 import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { antigravitySwarmWorkModeAllows, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
 import { activityLog, agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction, logActivity } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { PaperclipRunnerProviderProfileError } from "./native-runtime/provider-profile.js";
 import { recordedSwarmRequestSql } from "./queued-comment-delivery.js";
@@ -145,9 +145,10 @@ export async function withAntigravitySwarmMarkers<T extends { id: string; author
   return comments.map(comment => requests.has(comment.id) ? { ...comment, nativeCommand: ANTIGRAVITY_SWARM_COMMAND } : comment);
 }
 
-export async function recordAntigravitySwarmRequest(db: Db, input: { companyId: string; issueId: string; commentId: string; userId: string }): Promise<void> {
+export async function recordAntigravitySwarmRequest(db: Db, input: { companyId: string; issueId: string; commentId: string; userId: string; boardApiKeyId?: string | null }): Promise<void> {
   await logActivity(db, {
     companyId: input.companyId, actorType: "user", actorId: input.userId, issueId: input.issueId,
+    boardApiKeyId: input.boardApiKeyId ?? null,
     action: ANTIGRAVITY_SWARM_REQUESTED_ACTION, entityType: "issue", entityId: input.issueId,
     details: { commentId: input.commentId, summary: "Asked the Google Antigravity agent to run a swarm." },
   });
@@ -310,7 +311,7 @@ async function selectSwarm(tx: Db, input: Parameters<typeof resolveAntigravitySw
     // The swarm draws on the CLI's own quota, so its limits are recorded (and held) apart from ordinary work.
     .set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ antigravitySwarmCommentId: commentId, [PROVIDER_QUOTA_SCOPE_CONTEXT_KEY]: ANTIGRAVITY_CLI_QUOTA_SCOPE })}::jsonb` })
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-  await logActivity(tx, {
+  await logActivityInTransaction(tx, {
     companyId: input.companyId, actorType: "system", actorId: "paperclip", agentId: input.agent.id, runId: input.runId,
     issueId: input.issueId, action: "issue.antigravity_swarm_started", entityType: "issue", entityId: input.issueId,
     details: {

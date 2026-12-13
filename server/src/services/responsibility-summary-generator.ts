@@ -17,7 +17,7 @@ import {
 } from "@paperclipai/shared";
 import { applyCostCorrectionInTransaction } from "./accounting-corrections.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityInTransaction } from "./activity-log.js";
 import { aiConnectionService } from "./ai-connections.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
@@ -123,7 +123,7 @@ export function responsibilitySummaryModelGenerator(db: Db, options: { provider?
               costStatus: existing.costStatus === "unpriced" ? "unpriced" : existing.costStatus === "estimated" ? "estimated" : "reported", receiptUsage,
               reason: "Provider usage arrived after interrupted accounting recovery",
               pricing: existing.pricingProvenance ?? { source: "unknown" }, actorId: "cost_accounting" });
-          if (existing.costStatus !== "unpriced") await logActivity(tx, { companyId: invocation.companyId,
+          if (existing.costStatus !== "unpriced") await logActivityInTransaction(tx, { companyId: invocation.companyId,
             actorType: "system", actorId: "cost_accounting", responsibleUserIdOverride: invocation.responsibleUserId,
             action: "accounting.late_receipt_observed", entityType: "cost_event", entityId: existing.id,
             details: { effectiveCostCents: existing.costCents, ...receipt },

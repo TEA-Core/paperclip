@@ -19179,6 +19179,7 @@ export function issueRoutes(
         agentId: actor.agentId,
         runId: actor.runId,
         agentApiKeyId: actor.agentApiKeyId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: present
           ? "issue.document_annotation_comment_reaction_added"
           : "issue.document_annotation_comment_reaction_removed",
@@ -22881,6 +22882,7 @@ export function issueRoutes(
       });
       await logActivity(db, {
         companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: "issue.scheduled_retry_retry_now", entityType: "issue", entityId: issue.id,
         agentId: retry.scheduledRetry?.agentId ?? issue.assigneeAgentId ?? null,
         runId: retry.scheduledRetry?.runId ?? null,
@@ -32701,6 +32703,7 @@ export function issueRoutes(
           if (swarmRequested && actor.actorType === "user") {
             await recordAntigravitySwarmRequest(tx as unknown as Db, {
               companyId: currentIssue.companyId, issueId: currentIssue.id, commentId: insertedComment.id, userId: actor.actorId,
+              boardApiKeyId: actor.boardApiKeyId,
             });
           }
           const updated = actor.actorType === "user" && currentIssue.status !== "done"
@@ -32864,6 +32867,7 @@ export function issueRoutes(
         if (swarmRequested && actor.actorType === "user") {
           await recordAntigravitySwarmRequest(tx as unknown as Db, {
             companyId: currentIssue.companyId, issueId: currentIssue.id, commentId: saved.id, userId: actor.actorId,
+            boardApiKeyId: actor.boardApiKeyId,
           });
         }
         if (actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {

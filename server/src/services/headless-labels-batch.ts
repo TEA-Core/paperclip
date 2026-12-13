@@ -22,8 +22,8 @@ import {
 import { badRequest, conflict, unprocessable } from "../errors.js";
 import {
   createActivityDetailsRedactor,
-  logActivity,
-  publishActivity,
+  logActivityInTransaction,
+    publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
 import {
@@ -167,7 +167,7 @@ export async function mutateIssueKvLabels(
 
     await touchChannelsLastActivity(tx, [locked.channelId], now);
 
-    await logActivity(
+    await logActivityInTransaction(
       tx as unknown as Db,
       {
         companyId: actor.companyId,
@@ -180,6 +180,7 @@ export async function mutateIssueKvLabels(
         issueId: locked.id,
         responsibleUserIdOverride: actor.responsibleUserId,
         action: "issue.kv_labels_updated",
+        boardApiKeyId: actor.boardApiKeyId ?? null,
         entityType: "issue",
         entityId: locked.id,
         details: {
@@ -508,7 +509,7 @@ export async function createBatchIssuesPlan(
           });
       }
 
-      await logActivity(
+      await logActivityInTransaction(
         tx as unknown as Db,
         {
           companyId,
@@ -521,6 +522,7 @@ export async function createBatchIssuesPlan(
           issueId: inserted!.id,
           responsibleUserIdOverride: actor.responsibleUserId,
           action: "issue.created",
+          boardApiKeyId: actor.boardApiKeyId ?? null,
           entityType: "issue",
           entityId: inserted!.id,
           details: {

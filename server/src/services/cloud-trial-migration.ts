@@ -33,6 +33,7 @@ import {
 
 export interface CloudTrialMigrationActor {
   userId: string;
+  boardApiKeyId?: string | null;
   actor?: AuthorizationActor;
 }
 
@@ -242,6 +243,7 @@ export async function migrateCloudTrialAgents(
       companyId,
       actorType: "user",
       actorId: actorCtx.userId,
+      boardApiKeyId: actorCtx.boardApiKeyId ?? null,
       action: "cloud_trial.agents_migrated",
       entityType: "company",
       entityId: companyId,

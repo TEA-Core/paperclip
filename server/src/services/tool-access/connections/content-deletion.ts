@@ -21,7 +21,7 @@ import type {
   ToolConnectionStoredContent,
 } from "@paperclipai/shared";
 import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../../run-log-store.js";
-import { logActivity, type LogActivityInput } from "../../activity-log.js";
+import { logActivityInTransaction, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
@@ -888,10 +888,12 @@ export function createConnectionContentDeletion(db: Db, deps: {
       if (!done) return null;
       const activity = store.activity(job, counts);
       if (activity) {
-        await logActivity(tx, {
+        await logActivityInTransaction(tx, {
           companyId: job.companyId,
           actorType: job.requestedByActorType === "agent" ? "agent" : job.requestedByActorType === "user" ? "user" : "system",
           actorId: job.requestedByActorId ?? "tool-connection-content-deletion",
+          // Completion runs from a durable job with no request or board key.
+          boardApiKeyId: null,
           ...activity,
         });
       }

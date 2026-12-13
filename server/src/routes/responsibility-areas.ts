@@ -75,6 +75,7 @@ export function responsibilityAreaRoutes(db: Db) {
       agentId: actor.agentId,
       runId: actor.runId,
       agentApiKeyId: actor.agentApiKeyId,
+      boardApiKeyId: actor.boardApiKeyId,
       action,
       entityType: "responsibility_area",
       entityId,

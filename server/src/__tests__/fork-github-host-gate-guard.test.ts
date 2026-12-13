@@ -120,7 +120,9 @@ describe("fold decision D1 call-site guard", () => {
         "services/heartbeat/execution-configuration.ts": 1,
         "services/git-credentials.ts": 3,
         "services/tool-gateway.ts": 3,
-        "services/connection-intents.ts": 1,
+        // The additional completed-auth check only decides whether to show a
+        // connection card. It does not project credentials into a run host.
+        "services/connection-intents.ts": 2,
       },
       resolveManagedGitHubCredential: {
         "services/git-credentials.ts": 1,

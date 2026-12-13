@@ -464,6 +464,7 @@ export function routineRoutes(
         agentId: actor.agentId,
         runId: actor.runId,
         agentApiKeyId: actor.agentApiKeyId,
+        boardApiKeyId: actor.boardApiKeyId,
         action: present
           ? "routine.document_annotation_comment_reaction_added"
           : "routine.document_annotation_comment_reaction_removed",
