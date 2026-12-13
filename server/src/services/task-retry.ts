@@ -317,11 +317,12 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const [latest] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
       or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-      // A source-scoped recovery-action run only delivers the escalation
-      // notice; it is not an execution attempt and must not become the run
-      // a Retry is measured against.
+      taskAttemptCondition(),
+      // Recovery-action notices are not execution attempts.
       sql`${heartbeatRuns.contextSnapshot}->>'source' is distinct from 'issue_recovery_action'`))
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
+        and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
+        desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     // A Retry measured against a run whose bounded retry already produced a
     // successor is not stale: the click joins that scheduled work below
     // (attachedToExistingWork), it does not start a second chain. The
