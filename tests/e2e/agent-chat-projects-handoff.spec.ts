@@ -1,6 +1,10 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { expect, test } from "@playwright/test";
 
 import { idle, json, send, setup } from "./agent-chat.shared";
+import { registerTier2HandoffWorkspace, seedTier2Credential, seedTier2Project } from "./fixtures/tier2-delivery";
 
 test.use({ trace: "retain-on-failure" });
 test.setTimeout(120_000);
@@ -104,6 +108,7 @@ test("plan approval hands the preserved revision to an assigned project task", a
 }) => {
   const f = await setup(request);
   try {
+    await seedTier2Credential(request, f.company.id);
     await page.goto(f.route);
     await page.getByTestId("task-chat-composer-add").click();
     await page.getByTestId("composer-add-plan").click();
@@ -123,6 +128,7 @@ test("plan approval hands the preserved revision to an assigned project task", a
       .getByRole("button", { name: "Approve handoff", exact: true })
       .last()
       .click();
+    await registerTier2HandoffWorkspace(request, f.chatPath);
     await idle(request, f.chatPath, 2);
     await expect
       .poll(
@@ -174,11 +180,13 @@ test("shared questions resume and existing project reuse creates no project card
   request,
 }) => {
   const f = await setup(request);
+  const projectCwd = await mkdtemp(path.join(os.tmpdir(), "paperclip-chat-project-"));
   try {
-    const project = await json(
-      await request.post(`/api/companies/${f.company.id}/projects`, {
-        data: { name: "Garden club" },
-      }),
+    const project = await seedTier2Project(
+      request,
+      f.company.id,
+      "Garden club",
+      projectCwd,
     );
     await page.goto(f.route);
     await send(page, { action: "question" });
@@ -238,7 +246,11 @@ test("shared questions resume and existing project reuse creates no project card
       (await json(await request.get(`/api/issues/${chat.id}`))).status,
     ).toBe("in_review");
   } finally {
-    await f.restore();
+    try {
+      await f.restore();
+    } finally {
+      await rm(projectCwd, { recursive: true, force: true });
+    }
   }
 });
 
