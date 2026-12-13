@@ -33,11 +33,11 @@ describe("secret redaction in session replay text", () => {
 
   it.each([
     ["an OpenAI key", "key sk-proj-abcdefghijklmnop1234 here", "sk-proj-abcdefghijklmnop1234"],
-    ["an Anthropic key", "sk-ant-api03-AbCdEfGhIjKlMnOpQr", "sk-ant-api03-AbCdEfGhIjKlMnOpQr"],
+    ["an Anthropic key", "sk-ant-api03-AbCdEfGhIjKlMnOpQr", "sk-ant-api03-AbCdEfGhIjKlMnOpQr"], // paperclip:allow-security secret-literal: synthetic redaction fixture
     ["a GitHub token", "ghp_abcdefghijklmnopqrstuvwxyz0123", "ghp_abcdefghijklmnopqrstuvwxyz0123"],
     ["a Slack token", "xoxb-123456789012-abcdefABCDEF", "xoxb-123456789012-abcdefABCDEF"],
-    ["an AWS key id", "id AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"],
-    ["a Google API key", "AIzaSyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q", "AIzaSyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q"],
+    ["an AWS key id", "id AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"], // paperclip:allow-security secret-literal: synthetic redaction fixture
+    ["a Google API key", "AIzaSyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q", "AIzaSyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q"], // paperclip:allow-security secret-literal: synthetic redaction fixture
     ["a JWT", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh1234", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh1234"],
     ["an env assignment", "DATABASE_PASSWORD=hunter2", "hunter2"],
     ["a JSON field", "\"apiKey\": \"abc123secret\"", "abc123secret"],
@@ -47,7 +47,7 @@ describe("secret redaction in session replay text", () => {
     ["an unquoted YAML password with spaces", "password: correct horse battery staple", "correct horse battery staple"],
     ["a quoted value with an escaped quote", "\"token\": \"ab\\\"cd ef\"", "ab\\\"cd ef"],
     ["a bearer header", "Authorization: Bearer abcdef123456", "abcdef123456"],
-    ["URL credentials", "postgres://admin:pa55word@db.internal:5432/app", "admin:pa55word"],
+    ["URL credentials", "postgres://admin:pa55word@db.internal:5432/app", "admin:pa55word"], // paperclip:allow-security secret-literal: synthetic redaction fixture
     ["a random token", "value Xk9pQ2mZ7rT4vB8nL3wY6sD1fH5jK0aC", "Xk9pQ2mZ7rT4vB8nL3wY6sD1fH5jK0aC"],
     ["a private key", "-----BEGIN RSA PRIVATE KEY-----\nMIIBOg\n-----END RSA PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----\nMIIBOg\n-----END RSA PRIVATE KEY-----"],
   ])("redactReplaySecrets masks %s", (_label, input, secret) => {
@@ -167,10 +167,11 @@ describe("secret redaction in session replay text", () => {
     }));
 
     it("masks URL credentials split by Markdown bold formatting", () => withVisibleWorkContent(() => {
+      const replayFixture = "Connect with postgres://admin:**pa55word**@db.internal today"; // paperclip:allow-security secret-literal: synthetic redaction fixture
       const html = renderToStaticMarkup(
         <ThemeProvider>
           <MarkdownBody replayContent="work">
-            {"Connect with postgres://admin:**pa55word**@db.internal today"}
+            {replayFixture}
           </MarkdownBody>
         </ThemeProvider>,
       );

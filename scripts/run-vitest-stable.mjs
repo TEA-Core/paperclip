@@ -465,9 +465,7 @@ function selectSerializedSuites(routeTests, shardIndex, shardCount) {
 
 // `shardIndex`/`shardCount` are the fork's CI shard partition (SUP-14712 /
 // #499): they are exported to the test process as PAPERCLIP_TEST_SHARD_* so
-// port-binding suites can take a per-shard loopback lane. `testShard` is
-// upstream #13198's per-test-line split of the chat integration suite. They are
-// independent — the chat lane passes both.
+// port-binding suites can take a per-shard loopback lane.
 function isolatedTestEnv(shardIndex = null, shardCount = null) {
   invocationIndex += 1;
   const tempRootParent = process.platform === "win32" ? os.tmpdir() : "/tmp";
@@ -515,23 +513,7 @@ function isolatedTestEnv(shardIndex = null, shardCount = null) {
   return { testRoot, env };
 }
 
-async function collectVitestList(filters, { testRoot, env }, name) {
-  const output = path.join(testRoot, `${name}.json`);
-  await new Promise((resolve, reject) => {
-    const child = spawn("pnpm", ["exec", "vitest", "list", ...sourceOnlyVitestArgs,
-      ...filters, "--allowOnly=false", "--includeTaskLocation", `--json=${output}`], {
-      cwd: repoRoot, env, stdio: "inherit",
-    });
-    child.once("error", (error) => reject(new Error(`Vitest collection failed: ${error.message}`)));
-    child.once("close", (code, signal) => {
-      if (code === 0) resolve();
-      else reject(new Error(`Vitest collection failed: ${signal ?? code}`));
-    });
-  });
-  return JSON.parse(readFileSync(output, "utf8"));
-}
-
-async function runVitest(args, label, testShard = null, exactFiles = false, shardIndex = null, shardCount = null) {
+async function runVitest(args, label, exactFiles = false, shardIndex = null, shardCount = null) {
   console.log(`\n[test:run] ${label}`);
   const isolated = isolatedTestEnv(shardIndex, shardCount);
   const { env } = isolated;
@@ -580,7 +562,6 @@ async function runProjectGroup(projects, groupName, shardIndex = null, shardCoun
     await runVitest(
       ["--project", project, ...shardArgs],
       `${groupName} project ${project}${shardSuffix}`,
-      null,
       false,
       shardIndex,
       shardCount,
@@ -663,16 +644,17 @@ function hasScheduledSuitesForRun(opts, sel) {
 
 async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCount = null, additionalExcludedSuites = []) {
   if (groupName === generalChatGroupName) {
-    // Each invocation gets its own temporary home and embedded PostgreSQL.
-    // Wait for both children even on failure so no sibling is abandoned.
-    const args = ["--project", "@paperclipai/server", ...serializedServerVitestArgs, chatSuite];
-    const workers = chatShardWorkers(shardIndex, shardCount);
-    const collected = await collectVitestList(args, isolatedTestEnv(), "all");
-    const results = await Promise.allSettled(workers.map((shard) =>
-      runVitest(args, "chat integration test shard", { ...shard, collected }, false, shardIndex, shardCount),
-    ));
-    const failed = results.find((result) => result.status === "rejected");
-    if (failed) throw failed.reason;
+    const suites = selectChatSuites(shardIndex, shardCount);
+    const shardSuffix = shardCount !== null && shardCount > 1 ? ` shard ${shardIndex + 1}/${shardCount}` : "";
+    console.log(`\n[test:run] general-chat${shardSuffix} running ${suites.length} of ${chatSuites.length} suites`);
+    if (suites.length === 0) return;
+    const parallelArgs = hasSharedTestDatabase || options.serialChat
+      ? ["--pool=forks", "--isolate", ...serializedServerVitestArgs]
+      : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("general")}`];
+    await runVitest(
+      ["--project", "@paperclipai/server", ...parallelArgs, ...suites],
+      `general-chat${shardSuffix}`,
+    );
     return;
   }
   if (groupName === generalServerNativeRunnerGroupName) {
@@ -735,7 +717,6 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
           ...shardFiles,
         ],
         `${groupName} shard ${shardIndex + 1}/${shardCount}`,
-        null,
         false,
         shardIndex,
         shardCount,
@@ -821,7 +802,6 @@ async function runSerializedSuites(suites, shardIndex, shardCount) {
         ...serializedServerVitestArgs,
       ],
       `serialized shard ${shardIndex + 1}/${shardCount}`,
-      null,
       false,
       shardIndex,
       shardCount,
@@ -999,16 +979,19 @@ if (options.dryRun) {
           [generalServerGroupName, generalServerWithoutChatGroupName].includes(options.group) &&
           options.shardCount !== null
             ? generalServerShardBalance(
-                options.group === generalServerWithoutChatGroupName
-                  ? generalServerTestFiles.filter((file) => !withoutChatExcludedSuites.includes(file))
-                  : generalServerTestFiles,
+                generalServerTestFiles.filter((file) => !excludedServerSuites(options.group).includes(file)),
                 options.shardCount,
                 generalServerShardDurations,
                 generalServerShardCapMinutes,
               )
             : null,
-        chatVitestShards: options.group === generalChatGroupName
-          ? chatShardWorkers(options.shardIndex, options.shardCount) : defaultChatShards,
+        chatSuiteCount: chatSuites.length,
+        selectedChatSuites:
+          options.group === generalChatGroupName
+            ? selectChatSuites(options.shardIndex, options.shardCount)
+            : isolateDefaultChat
+              ? chatSuites
+              : null,
         workspaceProjects:
           options.group === generalWorkspacesAGroupName
             ? generalWorkspacesAProjects

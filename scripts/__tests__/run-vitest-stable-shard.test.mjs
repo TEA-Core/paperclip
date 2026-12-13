@@ -412,7 +412,8 @@ test("the checked-in manifest keeps every predicted general-server shard under t
   );
 });
 
-const chatSuitePath = "server/src/__tests__/chat-channels.integration.test.ts";
+const allChatSuites = dryRunJson(["--mode", "general", "--group", "general-chat"]).selectedChatSuites;
+const chatSuiteSet = new Set(allChatSuites);
 const nativeRunnerSuitePath =
   "server/src/services/native-runtime/native-codex-runner.integration.test.ts";
 const ingressRetrySuitePath = "server/src/services/native-runtime/native-ingress-bootstrap-retry.integration.test.ts";
@@ -644,23 +645,19 @@ test("the fork pr.yml general_tests lanes cover the general-server group exactly
   )].map(([, group, index, count]) => ({ group, index, count }));
   const env = { GITHUB_WORKFLOW: "PR", PAPERCLIP_TEST_DATABASE_URL: "" };
   const files = [];
-  let chatLane = false;
-  const chatWorkers = [];
+  const chatFiles = [];
+  const excludedNightly = new Set();
   for (const { group, index, count } of entries.filter(entry => !entry.group.startsWith("general-workspaces-"))) {
     const result = dryRunJson(["--mode", "general", "--group", group,
       ...(index === undefined ? [] : ["--shard-index", index, "--shard-count", count])], env);
+    for (const file of result.excludedNightlySuites ?? []) excludedNightly.add(file);
     if (group === "general-chat") {
-      chatLane = true;
-      chatWorkers.push(...result.chatVitestShards);
+      chatFiles.push(...result.selectedChatSuites);
     } else {
       files.push(...result.selectedGeneralServerSuites);
     }
   }
-  const chatTotal = chatWorkers[0]?.count;
-  assert.deepEqual(chatWorkers.map(({ index }) => index).sort((a, b) => a - b),
-    Array.from({ length: chatTotal }, (_, index) => index), "chat lanes must cover every chat line shard once");
-  assert.ok(chatWorkers.every(({ count }) => count === chatTotal));
-  const covered = [...files, ...(chatLane ? [chatSuitePath] : [])];
+  const covered = [...files, ...chatFiles, ...excludedNightly];
   assert.equal(new Set(covered).size, covered.length, "lanes must not overlap");
   const full = dryRunJson(["--mode", "general", "--group", "general-server", "--shard-index", "0", "--shard-count", "1"], env);
   assert.deepEqual(covered.sort(), full.selectedGeneralServerSuites.sort());

@@ -410,7 +410,7 @@ function lineBefore(node: Text, root: Element): LineBefore {
  * The rest of the current non-whitespace token after `node` on its line inside
  * `root`: later text nodes up to whitespace, a block element, or `root`.
  * Bounded, so recording a long line stays linear while split URL credentials
- * (such as `postgres://admin:**pa55word**@db.internal`) still see `@`.
+ * (such as `postgres://admin:**pa55word**@db.internal`) still see `@`. paperclip:allow-security secret-literal: documentation-only redaction example
  */
 function lineAfter(node: Text, root: Element): string {
   const found: string[] = [];

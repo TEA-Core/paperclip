@@ -5,7 +5,7 @@ vi.mock("../middleware/logger.js", () => ({ logger: { warn } }));
 
 const { validateAiApiKey } = await import("./ai-api-key-test.js");
 
-const KEY = "sk-ant-api03-fixture-key-0123456789";
+const KEY = "sk-ant-api03-fixture-key-0123456789"; // paperclip:allow-security secret-literal: synthetic provider rejection fixture
 
 function respond(status: number, body: unknown = "") {
   return vi.fn().mockResolvedValue(new Response(typeof body === "string" ? body : JSON.stringify(body), { status }));

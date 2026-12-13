@@ -9,7 +9,7 @@ import { RESPONSIBILITY_FIXTURE_COMPANY_ID } from "./responsibilities";
 export const AUTOMATION_FIXTURE_AGENT_ID = "agent-codex";
 export const AUTOMATION_FIXTURE_ISSUE_ID = "issue-automation-conversation";
 export const AUTOMATION_FIXTURE_WEBHOOK_URL = "https://paperclip.example/api/routine-triggers/public/7f3a9c21d4e5b6a8c0d1e2f3/fire";
-export const AUTOMATION_FIXTURE_WEBHOOK_SECRET = "3c9d0f6a1b2e4d5c8a7f9e0b1c2d3e4f5a6b7c8d9e0f1a2b";
+export const AUTOMATION_FIXTURE_WEBHOOK_SECRET = "3c9d0f6a1b2e4d5c8a7f9e0b1c2d3e4f5a6b7c8d9e0f1a2b"; // paperclip:allow-security secret-entropy: synthetic Storybook fixture
 
 export type AutomationProposalTriggerKind = ProposeAutomationPayload["trigger"]["kind"];
 
