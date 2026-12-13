@@ -39,6 +39,16 @@ if (process.env.NODE_ENV === "test") {
       if (path === "/graphql") return Response.json({ data: { repository: null } });
       return Response.json({ message: "Not Found" }, { status: 404 });
     }
+    // The Tier-2 delivery repository is synthetic. Project workspaces also
+    // register it as an anonymous skill source; fail that scan locally before
+    // it can download the real public repository and spawn per-blob Git reads.
+    if (
+      url.hostname === "api.github.com" &&
+      /^\/repos\/TEA-Core\/paperclip(?:\/|$)/.test(url.pathname) &&
+      !headers.has("authorization")
+    ) {
+      return Response.json({ message: "No skills in the synthetic delivery repository" }, { status: 404 });
+    }
     if (
       url.hostname === "api.github.com" &&
       headers.get("authorization") === "Bearer paperclip-e2e-repository-fixture"
