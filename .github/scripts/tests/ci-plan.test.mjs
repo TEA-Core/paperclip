@@ -9,6 +9,7 @@ import YAML from "yaml";
 import { compactHostedEntries, comparisonPaths, HOSTED_SHARD_COUNTS, planSummary, planTasks } from "../ci-plan.mjs";
 import { mergeDiff } from "../ci-diff.mjs";
 import { planLane } from "../../../scripts/ci-typecheck-lane.mjs";
+import { GUIDANCE_SCAN_EXTENSIONS } from "../../../server/src/__tests__/cli-invocation-safety-config.mjs";
 
 const root = new URL("../../../", import.meta.url);
 const config = JSON.parse(readFileSync(new URL("turbo.json", root), "utf8"));
@@ -278,8 +279,7 @@ test("source inspected across package boundaries selects its consumers", () => {
 });
 
 test("repository-wide guidance guards run uncached for every scanned UI file type", () => {
-  const extensions = [".md", ".mdx", ".ts", ".tsx", ".js", ".jsx", ".sh", ".json"];
-  for (const extension of extensions) {
+  for (const extension of GUIDANCE_SCAN_EXTENSIONS) {
     for (const folder of ["ui/src/components", "ui/src/pages", "ui/src/hooks", "ui/public"]) {
       assert.ok(plan([`${folder}/guidance${extension}`]).jobs.typecheck_release_registry.run);
     }
