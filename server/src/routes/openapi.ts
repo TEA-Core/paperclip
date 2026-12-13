@@ -5084,6 +5084,8 @@ registry.registerPath({
       sortField: z.enum(["updated", "created", "id"]).optional(),
       sortDir: z.enum(["asc", "desc"]).optional(),
       afterId: z.string().uuid().optional().describe("Cursor: return rows after this issue id (sortField=id, sortDir=asc only)."),
+      channel: z.string().max(140).optional().describe("Filter by channel UUID, exact path ('build/auth' or '#build/auth'), or subtree prefix ('build/' or 'build/*'). Inaccessible private channels are excluded."),
+      kvLabel: z.union([z.string().max(256), z.array(z.string().max(256)).max(16)]).optional().describe("Filter by key-value label expression ('key', 'key=value', or 'key=v1|v2'). Repeat to combine with AND."),
       includeHidden: z.enum(["true", "false"]).optional().describe("SUP-15501: include hidden issues (hiddenAt set). Default false."),
     }).passthrough(),
   },
