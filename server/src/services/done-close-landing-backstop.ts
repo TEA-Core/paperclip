@@ -883,8 +883,6 @@ export function createDoneCloseLandingBackstopService(
     const ownOpenDrafts = verdictEligible
       ? measured.filter(
           (m) =>
-            !alreadyFailed.has(m.prKey) &&
-            !alreadyConfirmed.has(m.prKey) &&
             m.state === "open" &&
             m.draft === true &&
             isOwnPr(m.pr),
@@ -895,8 +893,6 @@ export function createDoneCloseLandingBackstopService(
     const closedUnmerged = verdictEligible && !hasMergedSibling
       ? measured
           .filter((m) =>
-            !alreadyFailed.has(m.prKey) &&
-            !alreadyConfirmed.has(m.prKey) &&
             m.state === "closed" &&
             isOwnPr(m.pr),
           )
@@ -953,6 +949,16 @@ export function createDoneCloseLandingBackstopService(
         counts.deferred += 1;
         return;
       }
+      cardParked = true;
+    }
+    if (ownOpenDrafts.length > 0 && !hasMergedSibling && !cardParked) {
+      await deps.svc.update(issue.id, {
+        status: "blocked",
+        unblockDescriptor: {
+          owner: "board",
+          action: `Run ${ownOpenDrafts.map((d) => `gh pr ready ${d.pr.number} for ${d.prKey}`).join("; ")}, then republish approval at the ready head via the board merge-arming/republish action; verify the PR lands before closing this card done`,
+        },
+      });
       cardParked = true;
     }
 
@@ -1057,18 +1063,6 @@ export function createDoneCloseLandingBackstopService(
           continue;
         }
         const alreadyReported = alreadyDraftStranded.has(prKey);
-        if (!hasMergedSibling && !cardParked) {
-          // Persist the park before notification; a failed update leaves the
-          // card done and eligible on the next sweep.
-          await deps.svc.update(issue.id, {
-            status: "blocked",
-            unblockDescriptor: {
-              owner: "board",
-              action: `Run ${ownOpenDrafts.map((d) => `gh pr ready ${d.pr.number} for ${d.prKey}`).join("; ")}, then republish approval at the ready head via the board merge-arming/republish action; verify the PR lands before closing this card done`,
-            },
-          });
-          cardParked = true;
-        }
         if (!alreadyReported) {
           const audit = {
             companyId: issue.companyId,

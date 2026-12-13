@@ -4419,8 +4419,13 @@ describe("closed-unmerged landing hardening", () => {
 
   it("parks every lost own deliverable once before comment, audit and wake", async () => {
     const { service, state, wakeup } = setup();
+    const candidate = state.candidates[0]!;
     mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(), second]);
     mockResolver(async () => withHead(closedSnapshot));
+    mockUpdate.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+      Object.assign(candidate.issue as Record<string, unknown>, patch);
+      return { id: ISSUE };
+    });
     expect((await service.sweep()).failed).toBe(2);
     expect(mockUpdate).toHaveBeenCalledTimes(1);
     expect(parkAction()).toContain("Re-open and merge paperclipai/paperclip#3158, paperclipai/paperclip#900");
@@ -4431,10 +4436,70 @@ describe("closed-unmerged landing hardening", () => {
     expect(mockAddComment.mock.invocationCallOrder[0]).toBeLessThan(mockLogActivity.mock.invocationCallOrder[0]!);
     expect(mockLogActivity.mock.invocationCallOrder[0]).toBeLessThan(wakeup.mock.invocationCallOrder[0]!);
     state.existingLandingRows.push(...mockLogActivity.mock.calls.map((call) => call[1]));
-    await service.sweep();
+    expect(await service.sweep()).toMatchObject({ candidates: 0 });
     expect(mockUpdate).toHaveBeenCalledTimes(1);
     expect(mockAddComment).toHaveBeenCalledTimes(2);
     expect(wakeup).toHaveBeenCalledTimes(2);
+  });
+
+  it("parks a previously failed closed-unmerged PR without repeating emissions", async () => {
+    const priorAudit = {
+      action: "issue.done_close_landing_failed",
+      entityId: ISSUE,
+      details: { pr: "paperclipai/paperclip#3158" },
+    };
+    const { service, state, wakeup } = setup(undefined, [priorAudit]);
+    const candidate = state.candidates[0]!;
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    mockResolver(async () => withHead(closedSnapshot));
+    mockUpdate.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+      Object.assign(candidate.issue as Record<string, unknown>, patch);
+      return { id: ISSUE };
+    });
+
+    expect(await service.sweep()).toMatchObject({ candidates: 1, failed: 0 });
+    expect(candidate.issue).toMatchObject({ status: "blocked" });
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+
+    expect(await service.sweep()).toMatchObject({ candidates: 0 });
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("parks a previously failed open draft without repeating emissions", async () => {
+    const priorAudit = {
+      action: "issue.done_close_landing_failed",
+      entityId: ISSUE,
+      details: { pr: "paperclipai/paperclip#3158" },
+    };
+    const { service, state, wakeup } = setup(undefined, [priorAudit]);
+    const candidate = state.candidates[0]!;
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+      linkedPr({ draft: true, headRefName: "SUP-13326-branch" }),
+    ]);
+    mockResolver(async () => draftOpenSnapshot);
+    mockUpdate.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+      Object.assign(candidate.issue as Record<string, unknown>, patch);
+      return { id: ISSUE };
+    });
+
+    expect(await service.sweep()).toMatchObject({ candidates: 1, draftStranded: 0 });
+    expect(candidate.issue).toMatchObject({
+      status: "blocked",
+      unblockDescriptor: { owner: "board" },
+    });
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+
+    expect(await service.sweep()).toMatchObject({ candidates: 1, draftStranded: 0 });
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
   });
 
   it.each([
