@@ -702,12 +702,6 @@ export function createDoneCloseLandingBackstopService(
         alreadyRefused.add(refusalKey(pr, head, ejectionReason));
       }
     }
-    if (finalDeliveryKey && [...alreadyConfirmed].some((prKey) =>
-      samePullRequestKey(prKey, finalDeliveryKey),
-    )) {
-      return;
-    }
-
     // Two-pass reconciliation (SUP-14971): measure EVERY linked PR on the card
     // before dispositioning any of them. The card-level question is "did this
     // card's work land ANYWHERE?" — a `merged` sibling means a closed-unmerged
@@ -773,8 +767,6 @@ export function createDoneCloseLandingBackstopService(
 
     let unmeasured = false;
     for (const pr of prs) {
-      const prKey = `${pr.owner}/${pr.repo}#${pr.number}`;
-      if (alreadyFailed.has(prKey) || alreadyConfirmed.has(prKey)) continue;
       const landing = await measureLanding(pr);
       if (landing === null) {
         unmeasured = true;
@@ -784,6 +776,11 @@ export function createDoneCloseLandingBackstopService(
       }
     }
     if (unmeasured) return;
+    if (finalDeliveryKey && [...alreadyConfirmed].some((prKey) =>
+      samePullRequestKey(prKey, finalDeliveryKey),
+    )) {
+      return;
+    }
 
     const finalMeasured = finalDeliveryKey
       ? measured.find((landing) => samePullRequestKey(landing.prKey, finalDeliveryKey))
@@ -860,24 +857,12 @@ export function createDoneCloseLandingBackstopService(
     const needsOwnership = measured.some((m) =>
       m.state === "closed" || (m.state === "open" && m.draft === true),
     );
-    const confirmedSiblings: MeasuredLanding[] = [];
-    if (needsOwnership) {
-      for (const pr of prs) {
-        if (!alreadyConfirmed.has(`${pr.owner}/${pr.repo}#${pr.number}`)) continue;
-        const landing = await measureLanding(pr);
-        if (landing === null) {
-          counts.deferred += 1;
-          return;
-        }
-        confirmedSiblings.push(landing);
-      }
-    }
     const isOwnPr = await loadOwnPullRequestPredicate(
       db,
       issue,
-      needsOwnership ? [...confirmedSiblings, ...measured].map((m) => m.pr) : [],
+      needsOwnership ? measured.map((m) => m.pr) : [],
     );
-    const mergedSiblingKeys = [...confirmedSiblings, ...measured]
+    const mergedSiblingKeys = measured
       .filter((m) => m.state === "merged" && isOwnPr(m.pr))
       .map((m) => m.prKey);
     const hasMergedSibling = mergedSiblingKeys.length > 0;
@@ -888,6 +873,8 @@ export function createDoneCloseLandingBackstopService(
     const ownOpenDrafts = verdictEligible
       ? measured.filter(
           (m) =>
+            !alreadyFailed.has(m.prKey) &&
+            !alreadyConfirmed.has(m.prKey) &&
             m.state === "open" &&
             m.draft === true &&
             isOwnPr(m.pr),
@@ -896,7 +883,14 @@ export function createDoneCloseLandingBackstopService(
     const newlyStrandedDrafts: string[] = [];
     const pendingDraftAudits: Array<Parameters<typeof logActivity>[1]> = [];
     const closedUnmerged = verdictEligible && !hasMergedSibling
-      ? measured.filter((m) => m.state === "closed" && isOwnPr(m.pr)).map((m) => m.prKey)
+      ? measured
+          .filter((m) =>
+            !alreadyFailed.has(m.prKey) &&
+            !alreadyConfirmed.has(m.prKey) &&
+            m.state === "closed" &&
+            isOwnPr(m.pr),
+          )
+          .map((m) => m.prKey)
       : [];
     let cardParked = isBackstopDraftPark(issue);
     if (closedUnmerged.length > 0 && !cardParked) {
@@ -930,6 +924,7 @@ export function createDoneCloseLandingBackstopService(
     }
 
     for (const { pr, prKey, state, draft, closedAt } of measured) {
+      if (alreadyFailed.has(prKey) || alreadyConfirmed.has(prKey)) continue;
       const foreignDraft = state === "open" && draft === true && !isOwnPr(pr);
       const isSupersededCarrier = state === "closed" && hasMergedSibling;
 

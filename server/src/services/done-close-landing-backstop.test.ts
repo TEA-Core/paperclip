@@ -1284,7 +1284,7 @@ describe("createDoneCloseLandingBackstopService", () => {
         unarmable: [],
       });
 
-      expect(resolve).toHaveBeenCalledTimes(1);
+      expect(resolve).toHaveBeenCalledTimes(2);
       expect(mockLogActivity).toHaveBeenCalledTimes(1);
       expect(mockAddComment).toHaveBeenCalledTimes(1);
       expect(mockUpdate).not.toHaveBeenCalled();
@@ -4485,6 +4485,31 @@ describe("closed-unmerged landing hardening", () => {
     expect(wakeup).not.toHaveBeenCalled();
   });
 
+  it.each([
+    "issue.done_close_landing_confirmed",
+    "issue.done_close_landing_failed",
+  ])("an unreadable audited sibling defers an open ready PR (%s)", async (action) => {
+    const { service, wakeup } = setup(undefined, [{
+      action, entityId: ISSUE, details: { pr: "paperclipai/paperclip#900" },
+    }]);
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+      linkedPr({ number: 514, nodeId: "PRNode_abc123" }),
+      second,
+    ]);
+    mockResolver(async (input) => isSecond(input) ? authUnavailable : openSnapshot);
+
+    expect(await service.sweep()).toMatchObject({
+      deferred: 1,
+      reenqueued: 0,
+      escalated: 0,
+    });
+    expect(mockEnableAutoMerge).not.toHaveBeenCalled();
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+  });
+
   it.each([mergedSnapshot, openSnapshot, authUnavailable])("remeasures before parking and defers a changed or unreadable PR %#", async (raced) => {
     const { service } = setup();
     mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
@@ -4585,5 +4610,3 @@ describe("closed-unmerged landing hardening", () => {
     expect(mockAddComment).toHaveBeenCalledTimes(comments);
   });
 });
-
-
