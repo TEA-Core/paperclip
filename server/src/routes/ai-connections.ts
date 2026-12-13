@@ -1,4 +1,3 @@
-import { browserCodeSchema } from "@paperclipai/shared";
 import { connectionManagementGuard, connectionRequestActor, connectionRequestContext, connectionRequestUserId, aiLoginUserAction, filterConnectionManagementRows } from "./connection-management-authz.js";
 import { connectionManagementService } from "../services/connection-management.js";
 import { validateAiApiKey } from "../services/ai-api-key-test.js";
@@ -224,7 +223,9 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       throw unprocessable("Server-host subscription sign-in is unavailable on this hosted instance. Choose a supported sign-in environment or use an API key.");
     }
     const id = z.string().uuid().parse(req.params.sessionId);
-    await localLogin.submitCode(companyId, getActorInfo(req).actorId, id, browserCodeSchema.parse(req.body.browserCode), getActorInfo(req).boardApiKeyId, { allowLocalProviders: localLoginAvailable() });
+    await localLogin.submitCode(companyId, getActorInfo(req).actorId, id, localAiLoginCodeSchema.parse(req.body.browserCode), getActorInfo(req).boardApiKeyId, {
+      allowLocalProviders: localLoginAvailable(), allowHostedGoogle: hostedGoogleLoginAvailable(),
+    });
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true });
   });

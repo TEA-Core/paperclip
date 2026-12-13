@@ -12,7 +12,7 @@ import { notFound, unprocessable } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { environmentService } from "./environments.js";
 import { readVerifiedLocalAiCredentialDetails } from "./local-ai-credentials.js";
-import { logActivityInTransaction } from "./activity-log.js";
+import { logActivity, logActivityInTransaction } from "./activity-log.js";
 import { startLocalBrowserLogin, type LocalBrowserLoginState } from "./local-ai-browser-login.js";
 import { registerIdleLocalWorkProbe } from "./idle-local-work.js";
 
@@ -327,8 +327,36 @@ export function localAiLoginService(db: Db) {
   }
 
   async function submitCode(companyId: string, userId: string, id: string, code: string, boardApiKeyId?: string | null, policy?: { allowLocalProviders: boolean; allowHostedGoogle?: boolean }) {
-    if (policy && !policy.allowLocalProviders)
+    const [existing] = await db.select().from(adapterAuthSessions).where(and(
+      eq(adapterAuthSessions.id, id), eq(adapterAuthSessions.companyId, companyId),
+      eq(adapterAuthSessions.startedByUserId, userId), eq(adapterAuthSessions.connectionMethod, LOCAL_LOGIN_METHOD),
+    ));
+    if (!existing) throw notFound("Local sign-in attempt not found.");
+    const isClaude = existing.adapterType === "claude_local";
+    const isGoogle = existing.adapterType === "paperclip_runner" && existing.aiConnection?.provider === "google";
+    if (!isClaude && !isGoogle) throw notFound("Local sign-in attempt not found.");
+    if (policy && !policy.allowLocalProviders && (isClaude || (isGoogle && !policy.allowHostedGoogle)))
       throw unprocessable("Server-host subscription sign-in is unavailable on this hosted instance. Choose a supported sign-in environment or use an API key.");
+    if (isGoogle) {
+      if (existing.status !== "waiting_for_user" || existing.failureReason === RETIREMENT_PENDING || !existing.expiresAt || existing.expiresAt.getTime() <= Date.now())
+        throw unprocessable("This sign-in attempt has expired or was cancelled. Start sign-in again.");
+      const login = browserLogins.get(id);
+      if (!login?.authorizationUrl || !login.submitRedirect || login.outcome)
+        throw unprocessable("This sign-in attempt cannot accept a redirect URL. Start sign-in again.");
+      // The loopback relay can wait for the browser; keep it outside a database transaction.
+      try {
+        await login.submitRedirect(code);
+      } catch (error) {
+        throw unprocessable(error instanceof Error ? error.message : "Google sign-in did not complete. Start sign-in again.");
+      }
+      await logActivity(db, {
+        companyId, actorType: "user", actorId: userId, boardApiKeyId: boardApiKeyId ?? null,
+        action: "ai_connection.local_login_code_submitted", entityType: "adapter_auth_session", entityId: id,
+        details: { provider: "google" },
+      });
+      return;
+    }
+    if (!browserCodeSchema.safeParse(code).success) throw unprocessable("The browser code is invalid.");
     await db.transaction(async (tx) => {
       const [session] = await tx.select().from(adapterAuthSessions).where(and(
         eq(adapterAuthSessions.id, id), eq(adapterAuthSessions.companyId, companyId),
