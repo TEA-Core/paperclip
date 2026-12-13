@@ -1662,20 +1662,99 @@ function inferPageType(path: string): string | null {
   return match?.[1] ?? (path === "index.md" || path === "wiki/index.md" ? "index" : path === "log.md" || path === "wiki/log.md" ? "log" : null);
 }
 
+function canonicalWikiLink(target: string, preserveRootPath = false): string | null {
+  const trimmed = target.split(/[?#]/)[0]?.trim();
+  if (!trimmed || /^[a-z][a-z\d+.-]*:/i.test(trimmed)) return null;
+  if (preserveRootPath && ["index.md", "log.md", "AGENTS.md", "IDEA.md"].includes(trimmed)) return trimmed;
+  const path = trimmed.startsWith("wiki/") ? trimmed : `wiki/${trimmed}`;
+  try {
+    return assertPagePath(path.endsWith(".md") ? path : `${path}.md`);
+  } catch {
+    return null;
+  }
+}
+
 function extractWikiLinks(contents: string): string[] {
   const links = new Set<string>();
-  const markdownLinkPattern = /\[[^\]]+\]\(([^)]+)\)/g;
-  for (const match of contents.matchAll(markdownLinkPattern)) {
-    const target = match[1]?.split("#")[0]?.trim();
+  const addLink = (target: string, preserveRootPath = false) => {
+    const canonical = canonicalWikiLink(target, preserveRootPath);
+    if (canonical) links.add(canonical);
+  };
+  const obsidianLinkPattern = /\[\[([^\]\n]{1,200})\]\]/g;
+  for (const match of contents.matchAll(obsidianLinkPattern)) {
+    addLink(match[1]!.split("|")[0]!);
+  }
+  const wikiTokenPattern = /\[\[[^\]\n]{0,200}\]\]|\[[^\]]{1,200}\]\(|(\bwiki\/[A-Za-z0-9._/-]+\.md\b)/g;
+  let match: RegExpExecArray | null;
+  while ((match = wikiTokenPattern.exec(contents)) !== null) {
+    if (match[1]) {
+      addLink(match[1]);
+      continue;
+    }
+    if (!match[0].endsWith("(")) continue;
+    let depth = 1;
+    let angle = false;
+    let quote = "";
+    let start = wikiTokenPattern.lastIndex;
+    while (start < contents.length && /\s/.test(contents[start]!)) start++;
+    const wrapped = contents[start] === "<";
+    let targetEnd = -1;
+    let end = start;
+    const scanEnd = Math.min(contents.length, start + 4096);
+    for (; end < scanEnd; end++) {
+      const char = contents[end];
+      if (char === "\\") { end++; continue; }
+      if (quote) { if (char === quote) quote = ""; continue; }
+      if (angle) { if (char === ">") angle = false; continue; }
+      if (targetEnd < 0 && depth === 1 && /\s/.test(char!)) targetEnd = end;
+      if (char === "<" && depth === 1) { angle = true; continue; }
+      if ((char === '"' || char === "'") && /\s/.test(contents[end - 1]!)) {
+        quote = char;
+        continue;
+      }
+      if (char === "(") depth++;
+      if (char === ")" && --depth === 0) break;
+    }
+    if (depth !== 0) continue;
+    wikiTokenPattern.lastIndex = end + 1;
+    const rawTarget = contents.slice(start, targetEnd < 0 ? end : targetEnd);
+    const target = (wrapped ? rawTarget.slice(1, -1) : rawTarget)
+      .replace(/\\([\\()])/g, "$1").split(/[?#]/)[0]!.trim();
     if (target && (target.startsWith("wiki/") || target === "index.md" || target === "log.md" || target === "AGENTS.md" || target === "IDEA.md")) {
-      links.add(target);
+      addLink(target, true);
     }
   }
-  const wikiTokenPattern = /\bwiki\/[A-Za-z0-9._/-]+\.md\b/g;
-  for (const match of contents.matchAll(wikiTokenPattern)) {
-    links.add(match[0]);
-  }
   return [...links].sort();
+}
+
+async function reindexBacklinks(ctx: PluginContext, input: SpaceInput) {
+  const wikiId = normalizeWikiId(input.wikiId);
+  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+  const rows = await ctx.db.query<{ path: string }>(
+    `SELECT path FROM ${tableName(ctx.db.namespace, "wiki_pages")}
+      WHERE company_id = $1 AND wiki_id = $2 AND space_id = $3 ORDER BY path`,
+    [input.companyId, wikiId, space.id],
+  );
+  let updated = 0;
+  const failed: Array<{ path: string; error: string }> = [];
+  for (const row of rows) {
+    try {
+      const path = assertPagePath(row.path);
+      await withPageWriteLock(pageWriteLockKey(input.companyId, wikiId, space.id, path), async () => {
+        const contents = await ctx.localFolders.readText(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
+        await ctx.db.execute(
+          `UPDATE ${tableName(ctx.db.namespace, "wiki_pages")}
+              SET backlinks = $4::jsonb
+            WHERE company_id = $1 AND wiki_id = $2 AND space_id = $3 AND path = $5`,
+          [input.companyId, wikiId, space.id, jsonArrayParam(extractWikiLinks(contents)), path],
+        );
+      });
+      updated += 1;
+    } catch (error) {
+      failed.push({ path: row.path, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { status: failed.length ? "partial" : "ok", companyId: input.companyId, wikiId, spaceSlug: space.slug, updated, failed };
 }
 
 async function readCurrentWithHash(
@@ -4580,6 +4659,24 @@ export async function registerWikiTools(ctx: PluginContext) {
     return {
       content: rows.length ? rows.map((row) => `${row.path}${row.title ? ` - ${row.title}` : ""}`).join("\n") : "No backlinks indexed.",
       data: { companyId, wikiId, spaceSlug: space.slug, path, backlinks: rows },
+    };
+  });
+
+  ctx.tools.register("wiki_reindex_backlinks", {
+    displayName: "Reindex Wiki Backlinks",
+    description: "Recompute backlinks from current indexed page files without rewriting files or creating revisions. Reports per-page failures.",
+    parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_reindex_backlinks")?.parametersSchema ?? { type: "object" },
+  }, async (params: unknown): Promise<ToolResult> => {
+    const input = params as ToolParams;
+    const result = await reindexBacklinks(ctx, {
+      companyId: requireString(input.companyId, "companyId"),
+      wikiId: stringField(input.wikiId),
+      spaceSlug: stringField(input.spaceSlug),
+    });
+    return {
+      content: `Reindexed backlinks for ${result.updated} pages.`,
+      ...(result.failed.length ? { error: `Backlink reindex incomplete: ${result.failed.length} pages failed.` } : {}),
+      data: result,
     };
   });
 

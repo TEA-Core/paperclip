@@ -22,6 +22,8 @@ The alpha surface includes:
 - Paperclip-derived distillation maintains `wiki/projects/<slug>/standup.md` as the executive current-state view for each represented project, alongside durable `wiki/projects/<slug>/index.md` knowledge pages
 - wiki page writes with plugin path validation, atomic local-folder writes, metadata/revision rows, backlink extraction, and optional stale-hash protection, plus a destructive-shrink guard on agent-tool full-page writes, measured per write and cumulatively over a 24-hour window (override with `allowShrink: true`)
 - wiki tools for search/read/write/propose patch/source/log/index/backlinks workflows
+- canonical backlink extraction for Obsidian `[[target|label]]` links (including fragments), wiki-rooted Markdown links, named root Markdown files, and explicit `wiki/*.md` tokens
+- `wiki_reindex_backlinks` rebuilds stored links from indexed pages' current files in one company/wiki/space (`companyId`, `wikiId`, optional `spaceSlug`; defaults to the default space). It does not rewrite page files or create revisions. Partial results include an error, a successful-page count in `data.updated`, and per-page failures in `data.failed`; failed pages retain their previous metadata.
 
 ## Phase 5 Security Gate
 

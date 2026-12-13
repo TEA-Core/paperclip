@@ -74,6 +74,143 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
   });
   const { testProcesses, app, seedQueue, commitNativeSuccess, promoteQueue, seedDispatchIdentity } = h;
 
+  async function prepareStoppedQueue() {
+    const f = await seedQueue();
+    await db.update(agents).set({ adapterType: "claude_local",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+    }).where(eq(agents.id, f.agentId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", runtimeModeResolvedAt: new Date(),
+      status: "cancelled", finishedAt: new Date(), resultJson: {
+        cancelledByActorType: "user", cancelledByUserId: "queue-owner",
+        cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "queue-owner" },
+          reason: "Stopped by operator", recordedAt: new Date().toISOString() },
+        executionCancellation: { state: "requested" },
+        executionRecovery: { kind: "interrupted", providerStopped: true, sessionPreserved: true, actionOutcomes: "settled" },
+      },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "running", contextSnapshot: { issueId: randomUUID() },
+    });
+    return f;
+  }
+
+  async function acknowledgeQueueStop(f: { runId: string }, database = db) {
+    await database.update(heartbeatRuns).set({
+      resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{executionCancellation}',
+        '{"state":"acknowledged"}'::jsonb)`,
+    }).where(eq(heartbeatRuns.id, f.runId));
+  }
+
+  async function expectQueueHeld(f: { companyId: string; issueId: string; wakeId: string; commentIds: string[] }) {
+    const saved = await request(app(f.companyId)).get(`/api/issues/${f.issueId}/queued-comments`).expect(200);
+    expect(saved.body.entries.map((entry: { comment: { id: string } }) => entry.comment.id)).toEqual(f.commentIds);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(2);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0])
+      .toMatchObject({ executionRunId: null });
+    return saved.body;
+  }
+
+  it.each(["primary", "sibling", "issue-less author"] as const)(
+    "holds saved input after acknowledged Stop during %s release, then Send delivers once",
+    async scope => {
+      const f = await prepareStoppedQueue();
+      if (scope === "sibling") {
+        const [primary] = await db.insert(issues).values({ companyId: f.companyId, title: "Primary task",
+          status: "in_progress", assigneeAgentId: f.agentId, executionRunId: f.runId }).returning();
+        await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: primary.id } }).where(eq(heartbeatRuns.id, f.runId));
+      } else if (scope === "issue-less author") {
+        await db.update(heartbeatRuns).set({ contextSnapshot: {} }).where(eq(heartbeatRuns.id, f.runId));
+        await db.update(issues).set({ originRunId: f.runId, executionRunId: null }).where(eq(issues.id, f.issueId));
+      }
+      await acknowledgeQueueStop(f);
+      const heartbeat = heartbeatService(db);
+      await heartbeat.releaseIssueExecutionAndPromote((await heartbeat.getRun(f.runId))!, { suppressImmediateRecovery: true });
+      await heartbeat.resumeQueuedRuns();
+      const saved = await expectQueueHeld(f);
+      await request(app(f.companyId)).post(`/api/issues/${f.issueId}/queued-comments/interrupt`).send({
+        queueId: f.wakeId, revision: saved.revision, targetRunId: null,
+      }).expect(200);
+      await heartbeat.resumeQueuedCommentInterrupt(f.companyId, f.wakeId);
+      const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
+      const successor = await heartbeat.getRun(receipt.runId!);
+      expect(successor).toMatchObject({ status: "queued", contextSnapshot: { wakeCommentIds: f.commentIds } });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(3);
+    },
+  );
+
+  it("holds saved input when a delayed release carries a pre-acknowledgement snapshot", async () => {
+    const f = await prepareStoppedQueue();
+    const heartbeat = heartbeatService(db);
+    const stale = (await heartbeat.getRun(f.runId))!;
+    await acknowledgeQueueStop(f);
+    await heartbeat.releaseIssueExecutionAndPromote(stale, { suppressImmediateRecovery: true });
+    await heartbeat.resumeQueuedRuns();
+    await expectQueueHeld(f);
+  });
+
+  it("promotes only the exact interrupted queue from current cancellation state, not an older saved queue", async () => {
+    const f = await prepareStoppedQueue();
+    const heartbeat = heartbeatService(db);
+    const stale = (await heartbeat.getRun(f.runId))!;
+    const [other] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorType: "user", authorUserId: "queue-owner", body: "Keep this independent queue saved.",
+    }).returning();
+    const [older] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+      source: "issue_comment", status: "deferred_issue_execution", requestedAt: new Date(0),
+      requestedByActorType: "user", requestedByActorId: "queue-owner",
+      payload: { issueId: f.issueId, commentId: other.id, _paperclipWakeContext: { wakeCommentIds: [other.id] } },
+    }).returning();
+    await acknowledgeQueueStop(f);
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} ||
+      ${JSON.stringify({ queuedCommentInterruptQueueId: f.wakeId })}::jsonb`,
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await heartbeat.releaseIssueExecutionAndPromote(stale, { suppressImmediateRecovery: true });
+    const [interrupted] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
+    expect(interrupted).toMatchObject({ status: "queued" });
+    expect(await heartbeat.getRun(interrupted.runId!))
+      .toMatchObject({ status: "queued", contextSnapshot: { wakeCommentIds: f.commentIds } });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, older.id)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(3);
+  });
+
+  it("holds saved input when Stop acknowledgement commits while release waits on the issue lock", async () => {
+    const f = await prepareStoppedQueue();
+    const waiting = Promise.withResolvers<void>();
+    const releaseStop = Promise.withResolvers<void>();
+    const originalTransaction = db.transaction.bind(db);
+    const observed = new Proxy(db, {
+      get(target, key, receiver) {
+        if (key !== "transaction") return Reflect.get(target, key, receiver);
+        return (work: Parameters<typeof db.transaction>[0]) => originalTransaction(async tx => work(new Proxy(tx, {
+          get(transaction, field, transactionReceiver) {
+            if (field !== "execute") return Reflect.get(transaction, field, transactionReceiver);
+            return async (...args: Parameters<typeof tx.execute>) => {
+              const executing = Promise.resolve(tx.execute(...args));
+              waiting.resolve();
+              return executing;
+            };
+          },
+        })));
+      },
+    });
+    const heartbeat = heartbeatService(observed);
+    const snapshot = (await heartbeat.getRun(f.runId))!;
+    const stopping = db.transaction(async tx => {
+      await tx.execute(sql`select id from issues where id = ${f.issueId} for update`);
+      releaseStop.resolve();
+      await waiting.promise;
+      await acknowledgeQueueStop(f, tx as unknown as typeof db);
+    });
+    await releaseStop.promise;
+    const releasing = heartbeat.releaseIssueExecutionAndPromote(snapshot, { suppressImmediateRecovery: true });
+    await Promise.all([stopping, releasing]);
+    await heartbeat.resumeQueuedRuns();
+    await expectQueueHeld(f);
+  });
+
   it.each([false, true])("polls queued comments without transferring run snapshots (agent fallback: %s)", async fallback => {
     const f = await seedQueue(), payload = "saved-execution-input🙂".repeat(25_000);
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, prompt: payload },
