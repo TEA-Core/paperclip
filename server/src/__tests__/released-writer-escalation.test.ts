@@ -201,8 +201,12 @@ describePostgres("a task stranded behind its own workspace's ended writer", () =
     expect(wakesFor(f.task.id)).toHaveLength(1);
   }, 60_000);
 
-  it("a task reopened behind the refused hold gets no retry or sweep continuation and returns to this pass", async () => {
+  it("preserves fork source-scoped owner recovery behind a refused writer hold instead of parking board-only", async () => {
     const f = await seedStrandedTask({ laterDecision: null });
+    const [environment] = await db.insert(environments).values({ name: `Held workspace ${randomUUID()}`, driver: "sandbox",
+      config: { provider: "fake", image: "fixture:test" } }).returning();
+    await db.update(agents).set({ adapterType: "paperclip_runner", defaultEnvironmentId: environment!.id })
+      .where(eq(agents.id, f.agentId));
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
     const [latest] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, f.task.id),
       eq(heartbeatRuns.errorCode, "setup_failed"))).orderBy(sql`${heartbeatRuns.finishedAt} desc`).limit(1);
@@ -217,16 +221,30 @@ describePostgres("a task stranded behind its own workspace's ended writer", () =
       .checkIssue({ companyId: f.companyId, issueId: f.task.id })).toMatchObject({ outcome: "left_to_hold_owner" });
     expect(wakesFor(f.task.id)).toEqual([]);
 
-    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.task.id, skipRelatedRecovery: true });
+    // Fork divergence (consecutive-error cap + source-scoped owner recovery):
+    // repeated setup failures route an escalation to the agent, not upstream's
+    // board-only park. Capture admission so this policy test never executes a
+    // provider; the workspace hold must still refuse an ordinary start.
+    const recovery = recoveryService(db, { enqueueWakeup: enqueueWakeup as never });
+    await recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.task.id, skipRelatedRecovery: true });
     expect(await successors()).toBe(0);
+    expect(await agentTaskWorkspaceHoldRefusesStart(db, { companyId: f.companyId, issueId: f.task.id, agentId: f.agentId })).toBe(true);
     expect(await issue(f.task.id)).toMatchObject({ status: "blocked" });
     const [escalation] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.task.id),
       eq(issueRecoveryActions.status, "active")));
-    expect(escalation).toMatchObject({ kind: "stranded_assigned_issue", ownerType: "board" });
+    expect(escalation).toMatchObject({ kind: "stranded_assigned_issue", ownerType: "agent", ownerAgentId: f.agentId });
+    expect(wakesFor(f.task.id)).toEqual([{
+      agentId: f.agentId,
+      options: expect.objectContaining({
+        reason: "source_scoped_recovery_action",
+        payload: expect.objectContaining({ issueId: f.task.id, recoveryActionId: escalation.id, strandedRunId: latest!.id }),
+      }),
+    }]);
 
     await f.releaseWriter();
-    expect(await scheduledRecoveryPass(f.companyId)).toBe(true);
-    expect(await issue(f.task.id)).toMatchObject({ status: "todo" });
+    // The board-only released-writer pass cannot take over an agent-owned action.
+    expect((await continueTasksAfterWorkspaceWriterReleased(db, enqueueWakeup as never, { companyId: f.companyId })).continued).toEqual([]);
+    expect(await action(escalation.id)).toMatchObject({ status: "active", ownerType: "agent" });
     expect(wakesFor(f.task.id)).toHaveLength(1);
   }, 60_000);
 
