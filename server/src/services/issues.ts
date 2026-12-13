@@ -250,6 +250,7 @@ import {
   assertAssigneeWriteDoesNotSelfSatisfyReviewStage,
   assertWikiHandoffWriteIntegrity,
   isFieldlessIssueWrite,
+  isUnassignedWikiHandoffBoardQuieting,
 } from "./issue-assignee-review-gate.js";
 import {
   type CurrentUserRedactionOptions,
@@ -14083,7 +14084,11 @@ export function issueService(
         const wikiHandoffIdentityWrite =
           !fieldlessWrite &&
           presentWriteKeys.some((key) => !wikiHandoffUnguardedWriteKeys.has(key));
-        if (wikiHandoffIdentityWrite) {
+        if (wikiHandoffIdentityWrite && !isUnassignedWikiHandoffBoardQuieting({
+          actorType: workspaceSelectionActor?.type,
+          issue: receiptExisting,
+          data,
+        })) {
           await assertWikiHandoffWriteIntegrity({
             db: tx as Db,
             companyId: receiptExisting.companyId,

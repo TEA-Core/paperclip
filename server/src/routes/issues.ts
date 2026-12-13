@@ -609,7 +609,7 @@ import {
 import { resolveSummaryGenerationReturnAssignee } from "../services/summary-slots.js";
 import { applyReviewEscalationDecision } from "../services/issue-stage-decision.js";
 import { assertIssueUpdateSeatsLawful } from "../services/execution-policy-seat-rules.js";
-import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isResolvedWikiMaintainerAgentId, isWikiHandoffTitle, resolveCanonicalWikiMaintainerAgentId } from "../services/issue-assignee-review-gate.js";
+import { assertAssigneeWriteDoesNotSelfSatisfyReviewStage, assertWikiHandoffWriteIntegrity, findSelfSatisfyingReviewStage, isFieldlessIssueWrite, isResolvedWikiMaintainerAgentId, isUnassignedWikiHandoffBoardQuieting, isWikiHandoffTitle, resolveCanonicalWikiMaintainerAgentId } from "../services/issue-assignee-review-gate.js";
 import {
   type CallerSeat,
   type RefusalCaller,
@@ -24314,10 +24314,19 @@ export function issueRoutes(
     // reviewRequest and deliveryIdentity add executionState after this check,
     // so a request that carries either still runs the guard here: a refused
     // write must not reach the closed-workspace reopen below.
+    const boardStubQuieting =
+      isUnassignedWikiHandoffBoardQuieting({
+        actorType: req.actor.type, issue: existing, data: req.body,
+      }) &&
+      isUnassignedWikiHandoffBoardQuieting({
+        actorType: req.actor.type, issue: existing, data: updateFields,
+      });
     if (
-      !isFieldlessIssueWrite(updateFields)
-      || reviewRequest !== undefined
-      || requestedDeliveryIdentity !== undefined
+      !boardStubQuieting && (
+        !isFieldlessIssueWrite(updateFields)
+        || reviewRequest !== undefined
+        || requestedDeliveryIdentity !== undefined
+      )
     ) {
       await assertWikiHandoffWriteIntegrity({
         db,

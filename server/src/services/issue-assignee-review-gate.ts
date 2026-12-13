@@ -356,6 +356,38 @@ export function isFieldlessIssueWrite(data: Record<string, unknown>): boolean {
   );
 }
 
+export function isUnassignedWikiHandoffBoardQuieting(input: {
+  actorType: unknown;
+  issue: {
+    title: unknown;
+    assigneeAgentId: string | null | undefined;
+    assigneeUserId: string | null | undefined;
+  };
+  data: Record<string, unknown>;
+}): boolean {
+  if (
+    input.actorType !== "board" ||
+    !isWikiHandoffTitle(input.issue.title) ||
+    input.issue.assigneeAgentId !== null ||
+    input.issue.assigneeUserId !== null
+  ) return false;
+  let fieldCount = 0;
+  for (const key in input.data) {
+    const value = input.data[key];
+    if (
+      value === undefined ||
+      ISSUE_WRITE_ATTRIBUTION_KEYS.has(key) ||
+      key === "expectedExecutionLock"
+    ) continue;
+    if (
+      ++fieldCount !== 1 ||
+      !((key === "status" && value === "blocked") ||
+        (key === "assigneeAgentId" && value === null))
+    ) return false;
+  }
+  return fieldCount === 1;
+}
+
 /**
  * SUP-24632: the second and only other write the Wiki handoff guard admits
  * without the canonical Maintainer as the resulting assignee. The board stage

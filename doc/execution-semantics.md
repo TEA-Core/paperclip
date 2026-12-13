@@ -2649,6 +2649,16 @@ if there is no resource or entity reference and no marked agent, the Wiki
 guard is inactive; such a field write can return 200 and leave the card
 unassigned.
 
+The board may quiet an already-unassigned Wiki handoff with exactly one of
+two PATCH bodies: `{ "status": "blocked" }` or `{ "assigneeAgentId": null }`.
+Both stored assignees must be null. Blocking still requires an unresolved
+dependency or another existing resolution path. The latter PATCH keeps the
+existing status and ownership unchanged. Neither operation wakes an agent or creates a queued
+run. These exceptions do not admit agent callers, additional fields, edits,
+or changes to an assigned handoff. A workflow-added field still runs the
+guard. Existing cancellation and canonical-Maintainer assignment behavior
+is unchanged.
+
 When a Wiki handoff enters human review in the same write that names the
 canonical Wiki Maintainer, and the workflow seats the user reviewer, that
 Maintainer becomes the execution state's `returnAssignee`, replacing a user
