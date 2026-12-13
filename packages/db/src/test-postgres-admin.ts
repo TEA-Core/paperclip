@@ -49,6 +49,24 @@ export async function startTestPostgresDatabase(adminUrl: string): Promise<{
   try {
     await setupAdmin.unsafe(`CREATE DATABASE "${name}"${template ? ` TEMPLATE "${template}"` : ""}`);
     created = true;
+    if (template) {
+      // CREATE DATABASE copies schema ACLs, but not the template database's
+      // own ACL. Already-receipted migrations cannot restore those grants.
+      const grants = await setupAdmin<{ statement: string }[]>`
+        SELECT format(
+          'GRANT %s ON DATABASE %I TO %s%s',
+          acl.privilege_type,
+          ${name}::text,
+          CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(acl.grantee)) END,
+          CASE WHEN acl.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END
+        ) AS statement
+        FROM pg_database AS db,
+          LATERAL aclexplode(coalesce(db.datacl, acldefault('d', db.datdba))) AS acl
+        WHERE db.datname = ${template}
+      `;
+      await setupAdmin.unsafe(`REVOKE ALL ON DATABASE "${name}" FROM PUBLIC`);
+      for (const { statement } of grants) await setupAdmin.unsafe(statement);
+    }
     await setupAdmin.unsafe(QUIET_TEST_DATABASE_SQL(name));
   } catch (error) {
     await setupAdmin.end({ timeout: 1 }).catch(() => {});

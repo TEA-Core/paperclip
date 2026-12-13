@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import postgres from "postgres";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createDb } from "./client.js";
+import { applyPendingMigrations, closeRegisteredClients, createDb } from "./client.js";
 import {
   __setEmbeddedPostgresCtorProviderForTests,
   getEmbeddedPostgresTestSupport,
@@ -79,6 +79,40 @@ describe.skipIf(!support.supported)("shared PostgreSQL fixtures", () => {
       const db = createDb(database.connectionString);
       expect((await db.$client`SELECT to_regclass('companies') AS name`)[0]?.name).toBe("companies");
     } finally {
+      await control.$client.unsafe(`DROP DATABASE "${template}"`);
+      await control.$client.end();
+    }
+  }, 90_000);
+
+  it("preserves database privileges when cloning an already-migrated template", async () => {
+    const template = `paperclip_test_template_${randomUUID().replaceAll("-", "")}`;
+    const control = createDb(server.connectionString);
+    await control.$client.unsafe(`CREATE DATABASE "${template}"`);
+    const templateUrl = new URL(server.connectionString);
+    templateUrl.pathname = `/${template}`;
+    try {
+      await applyPendingMigrations(templateUrl.href);
+      const privileges = (databaseName: string) => control.$client`
+        SELECT grantee, privilege_type, is_grantable
+        FROM pg_database AS db,
+          LATERAL aclexplode(coalesce(db.datacl, acldefault('d', db.datdba))) AS acl
+        WHERE db.datname = ${databaseName}
+        ORDER BY grantee, privilege_type, is_grantable
+      `;
+      // Also preserve a template's restrictions, not just its extra grants.
+      await control.$client.unsafe(`REVOKE TEMPORARY ON DATABASE "${template}" FROM PUBLIC`);
+      const expected = await privileges(template);
+      await closeRegisteredClients(templateUrl.href, { scope: "database" });
+      process.env.PAPERCLIP_TEST_POSTGRES_TEMPLATE = template;
+      const database = await startEmbeddedPostgresTestDatabase("ignored-");
+      databases.push(database);
+      expect(await privileges(new URL(database.connectionString).pathname.slice(1))).toEqual(expected);
+      const db = createDb(database.connectionString);
+      expect((await db.$client`
+        SELECT has_database_privilege('paperclip_serving', current_database(), 'CREATE') AS allowed
+      `)[0]?.allowed).toBe(true);
+    } finally {
+      await closeRegisteredClients(templateUrl.href, { scope: "database" });
       await control.$client.unsafe(`DROP DATABASE "${template}"`);
       await control.$client.end();
     }
