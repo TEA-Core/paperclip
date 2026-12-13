@@ -1,4 +1,5 @@
 import path from "node:path";
+import { readWorktreeBootPaths } from "./worktree-config.js";
 const PATH_SEGMENT_RE = /^[a-zA-Z0-9_-]+$/;
 const FRIENDLY_PATH_SEGMENT_RE = /[^a-zA-Z0-9._-]+/g;
 import {
@@ -32,7 +33,7 @@ export function resolveDefaultEmbeddedPostgresDir(): string {
 }
 
 export function resolveDefaultLogsDir(): string {
-  return resolveSharedDefaultLogsDir();
+  return readWorktreeBootPaths()?.logDir ?? resolveSharedDefaultLogsDir();
 }
 
 export function resolveDefaultSecretsKeyFilePath(): string {
@@ -65,11 +66,11 @@ export function resolveSecretsKeyDir(): string {
 }
 
 export function resolveDefaultStorageDir(): string {
-  return resolveSharedDefaultStorageDir();
+  return readWorktreeBootPaths()?.storageDir ?? resolveSharedDefaultStorageDir();
 }
 
 export function resolveDefaultBackupDir(): string {
-  return resolveSharedDefaultBackupDir();
+  return readWorktreeBootPaths()?.backupDir ?? resolveSharedDefaultBackupDir();
 }
 
 export function resolveDefaultAgentWorkspaceDir(agentId: string): string {

@@ -112,9 +112,14 @@ type WorktreeRuntimeContext = {
 };
 
 let worktreeBootIsolation: PaperclipConfig | null = null;
+let worktreeBootPaths: Readonly<Pick<WorktreeRuntimeContext, "backupDir" | "logDir" | "storageDir">> | null = null;
 
 export function readWorktreeBootIsolation(): PaperclipConfig | null {
   return worktreeBootIsolation;
+}
+
+export function readWorktreeBootPaths(): typeof worktreeBootPaths {
+  return worktreeBootPaths;
 }
 
 function ensureRepairLedger(): { refused: boolean } {
@@ -639,6 +644,7 @@ export function maybeRepairLegacyWorktreeConfigAndEnvFiles(): {
   // this boot uses an isolated config even when that config cannot be
   // persisted.
   worktreeBootIsolation = null;
+  worktreeBootPaths = null;
   const ledger = ensureRepairLedger();
   let refused = ledger.refused;
   const context = resolveWorktreeRuntimeContext();
@@ -706,14 +712,7 @@ export function maybeRepairLegacyWorktreeConfigAndEnvFiles(): {
   setBootDerivedEnv("PAPERCLIP_CONFIG", effectiveContext.configPath);
   setBootDerivedEnv("PAPERCLIP_CONTEXT", effectiveContext.contextPath);
   setBootDerivedEnv("PAPERCLIP_WORKTREE_NAME", effectiveContext.worktreeName);
-  if (!fs.existsSync(effectiveContext.configPath)) {
-    if (operatorEnvValue("PAPERCLIP_STORAGE_LOCAL_DIR") === undefined) {
-      setBootDerivedEnv("PAPERCLIP_STORAGE_LOCAL_DIR", effectiveContext.storageDir);
-    }
-    if (operatorEnvValue("PAPERCLIP_DB_BACKUP_DIR") === undefined) {
-      setBootDerivedEnv("PAPERCLIP_DB_BACKUP_DIR", effectiveContext.backupDir);
-    }
-  }
+  worktreeBootPaths = effectiveContext;
 
   // An empty worktree owns its saved signing keys. A refused env file is never
   // read for them: the boot-env refusal above already isolated this context.

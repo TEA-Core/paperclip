@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles } from "../worktree-config.js";
 import { captureOperatorEnv, resetBootEnvForTests } from "@paperclipai/shared/boot-env";
+import { resolveDefaultBackupDir, resolveDefaultLogsDir, resolveDefaultStorageDir } from "../home-paths.js";
 
 const ORIGINAL_CWD = process.cwd();
 
@@ -12,7 +13,7 @@ afterEach(() => {
 });
 
 describe("worktree with no config file", () => {
-  it("isolates a worktree whose .paperclip directory has no config.json (SUP-24365)", async () => {
+  it.each([false, true])("isolates a worktree whose .paperclip directory has no config.json (explicit database: %s)", async (explicitDatabase) => {
     const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-worktree-no-config-"));
     const name = "no-config-worktree";
     const worktreeRoot = path.join(tempRoot, name);
@@ -28,6 +29,8 @@ describe("worktree with no config file", () => {
     }
     process.env.PAPERCLIP_IN_WORKTREE = "true";
     process.env.PAPERCLIP_WORKTREES_DIR = isolatedHome;
+    if (explicitDatabase) process.env.DATABASE_URL = "postgresql://worktree-own-database.invalid/paperclip";
+    else delete process.env.DATABASE_URL;
     delete process.env.PAPERCLIP_CONFIG;
     delete process.env.PAPERCLIP_HOME;
     delete process.env.PAPERCLIP_INSTANCE_ID;
@@ -41,5 +44,11 @@ describe("worktree with no config file", () => {
     expect(process.env.PAPERCLIP_HOME).toBe(isolatedHome);
     expect(process.env.PAPERCLIP_CONFIG).toBe(path.join(paperclipDir, "config.json"));
     expect(process.env.PAPERCLIP_HOME).not.toContain(`${path.sep}.paperclip${path.sep}instances${path.sep}default`);
+    const instanceRoot = path.join(explicitDatabase ? paperclipDir : isolatedHome, "instances", name);
+    expect(resolveDefaultLogsDir()).toBe(path.join(instanceRoot, "logs"));
+    expect(resolveDefaultStorageDir()).toBe(path.join(instanceRoot, "data", "storage"));
+    expect(resolveDefaultBackupDir()).toBe(path.join(instanceRoot, "data", "backups"));
+    expect(process.env.PAPERCLIP_STORAGE_LOCAL_DIR).toBeUndefined();
+    expect(process.env.PAPERCLIP_DB_BACKUP_DIR).toBeUndefined();
   });
 });

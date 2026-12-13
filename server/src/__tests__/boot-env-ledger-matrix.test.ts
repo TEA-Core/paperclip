@@ -1276,6 +1276,8 @@ describe("boot env source x key matrix (SUP-24365)", () => {
       expect(config.databaseUrl).toBe(OWN_DATABASE_URL);
       expect(config.storageLocalDiskBaseDir).toBe(overrides ? storage : path.join(ownRoot, "data", "storage"));
       expect(config.databaseBackupDir).toBe(overrides ? backups : path.join(ownRoot, "data", "backups"));
+      expect(bootEnvOrigin("PAPERCLIP_STORAGE_LOCAL_DIR")).toBe(overrides ? "operator" : null);
+      expect(bootEnvOrigin("PAPERCLIP_DB_BACKUP_DIR")).toBe(overrides ? "operator" : null);
       expect(fs.existsSync(fixture.configPath)).toBe(withConfig);
     } finally {
       process.chdir(ORIGINAL_CWD);
