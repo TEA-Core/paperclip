@@ -1692,9 +1692,32 @@ function extractWikiLinks(contents: string): string[] {
     addLink(match[1]!.split("|")[0]!);
   }
   // Consume structured links so their rejected targets and labels cannot reappear as bare tokens.
-  const wikiTokenPattern = /\[\[[^\]]*\]\]|\[[^\]]+\]\([^)]+\)|(\bwiki\/[A-Za-z0-9._/-]+\.md\b)/g;
-  for (const match of contents.matchAll(wikiTokenPattern)) {
-    if (match[1]) addLink(match[1]);
+  const wikiTokenPattern = /\[\[[^\]]*\]\]|\[[^\]]+\]\(|(\bwiki\/[A-Za-z0-9._/-]+\.md\b)/g;
+  let match: RegExpExecArray | null;
+  while ((match = wikiTokenPattern.exec(contents)) !== null) {
+    if (match[1]) {
+      addLink(match[1]);
+      continue;
+    }
+    if (!match[0].endsWith("(")) continue;
+    let depth = 1;
+    let angle = false;
+    let quote = "";
+    let end = wikiTokenPattern.lastIndex;
+    for (; end < contents.length; end++) {
+      const char = contents[end];
+      if (char === "\\") { end++; continue; }
+      if (quote) { if (char === quote) quote = ""; continue; }
+      if (angle) { if (char === ">") angle = false; continue; }
+      if (char === "<" && depth === 1) { angle = true; continue; }
+      if ((char === '"' || char === "'") && /\s/.test(contents[end - 1]!)) {
+        quote = char;
+        continue;
+      }
+      if (char === "(") depth++;
+      if (char === ")" && --depth === 0) break;
+    }
+    if (depth === 0) wikiTokenPattern.lastIndex = end + 1;
   }
   return [...links].sort();
 }

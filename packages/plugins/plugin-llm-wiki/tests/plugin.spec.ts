@@ -1569,6 +1569,15 @@ Duplicate headings receive stable suffixes.
     ["absolute Markdown", "[outside](/wiki/hidden.md)"],
     ["scheme Markdown", "[outside](https://x/wiki/a.md)"],
     ["traversal Markdown", "[outside](../wiki/a.md)"],
+    ...["https://example.com/", "../", "/"].flatMap((root) => [
+      [`balanced Markdown ${root}`, `[outside](${root}(section)/wiki/hidden.md)`],
+      [`escaped Markdown ${root}`, String.raw`[outside](${root}section\)/wiki/hidden.md)`],
+      [`paired escapes Markdown ${root}`, String.raw`[outside](${root}\(section\)/wiki/hidden.md)`],
+      [`angle Markdown ${root}`, `[outside](<${root}section)/wiki/hidden.md>)`],
+      [`double title Markdown ${root}`, `[outside](${root}(section)/wiki/hidden.md "caption ) wiki/title.md")`],
+      [`single title Markdown ${root}`, `[outside](${root}(section)/wiki/hidden.md 'caption ) wiki/title.md')`],
+      [`parenthesized title Markdown ${root}`, `[outside](${root}(section)/wiki/hidden.md (caption wiki/title.md))`],
+    ]),
   ])("does not recover rejected structured links as bare wiki tokens: %s", async (_kind, link) => {
     const harness = createTestHarness({ manifest });
     await plugin.definition.setup(harness.ctx);
@@ -1576,10 +1585,10 @@ Duplicate headings receive stable suffixes.
       companyId: COMPANY_ID,
       wikiId: "default",
       path: "wiki/index.md",
-      contents: `# Links\n[[valid]] ${link}`,
+      contents: `# Links\n[[valid]] ${link} wiki/standalone.md`,
       create: true,
     });
-    expect(result.data.backlinks).toEqual(["wiki/valid.md"]);
+    expect(result.data.backlinks).toEqual(["wiki/standalone.md", "wiki/valid.md"]);
   });
 
   it("keeps standalone tokens and canonical aliases without indexing structured-link labels", async () => {
