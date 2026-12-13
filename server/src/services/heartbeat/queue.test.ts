@@ -254,7 +254,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
   it.each([
     ["fresh", "authorization contention"], ["busy", "authorization contention"],
-    ["fresh", "wrong locked issue"], ["busy", "wrong locked issue"],
+    ["fresh", "wrong issue binding"], ["busy", "wrong issue binding"],
   ] as const)("rolls back a %s chat admission on %s without publishing", async (kind, failure) => {
     const { user, company, agent, issue, deps, queue } = await waitingConversationFixture();
     await db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null, status: "todo" })
@@ -278,50 +278,20 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     });
     const request = createDurableChatWakeupRequest({ id, companyId: company.id, issueId: issue.id, agentId: agent.id,
       commentId: comment.id, requestedByActorType: "user", requestedByActorId: user.id, requestedAt: new Date(), authorize, onAdmitted });
-    const [otherIssue] = failure === "wrong locked issue" ? await db.insert(issues).values({
+    const [otherIssue] = failure === "wrong issue binding" ? await db.insert(issues).values({
       companyId: company.id, assigneeAgentId: agent.id, title: "Another task",
     }).returning() : [];
-    const publishIssueActivity = vi.fn();
-    const admit = deps.wakeQueue.admitIssueWake.getMockImplementation()!;
-    deps.wakeQueue.admitIssueWake.mockImplementation((target, evaluate, effects) => admit(target,
-      (tx, admission) => evaluate(tx, otherIssue ? {
-        ...admission,
-        async prepareRecovery(input) {
-          const recovery = await admission.prepareRecovery(input);
-          return {
-            ...recovery,
-            async checkBusyAdmission() {
-              const busy = await recovery.checkBusyAdmission();
-              if (busy.kind !== "allowed") return busy;
-              return {
-                ...busy,
-                admitBusy: (input) => busy.admitBusy({ ...input, issueId: otherIssue.id,
-                  contextSnapshot: { ...input.contextSnapshot, issueId: otherIssue.id } }),
-                async checkFreshAdmission() {
-                  const fresh = await busy.checkFreshAdmission();
-                  if (fresh.kind !== "allowed") return fresh;
-                  return {
-                    ...fresh,
-                    admitFresh: (input) => fresh.admitFresh({ ...input,
-                      issue: { ...input.issue, id: otherIssue.id }, contextSnapshot: { ...input.contextSnapshot, issueId: otherIssue.id } }),
-                  };
-                },
-              };
-            },
-          };
-        },
-      } : admission), { ...effects, publishIssueActivity }));
 
     const wake = queue.enqueueWakeup(agent.id, {
       source: "assignment", triggerDetail: "system", reason: "External chat message received",
       requestedByActorType: "user", requestedByActorId: user.id, allowRunCoalescing: false, durableChatRequest: request,
-      payload: { issueId: issue.id, commentId: comment.id, mutation: "chat_message_received" },
+      payload: { issueId: otherIssue?.id ?? issue.id, commentId: comment.id, mutation: "chat_message_received" },
     });
-    if (otherIssue) await expect(wake).rejects.toThrow(/does not match the locked/);
+    if (otherIssue) await expect(wake).rejects.toThrow(/chat_inbound_wakeup_binding_denied/);
     else await expect(wake).resolves.toBeNull();
-    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(authorize).toHaveBeenCalledTimes(otherIssue ? 0 : 1);
     expect(onAdmitted).toHaveBeenCalledTimes(otherIssue ? 0 : 1);
-    expect(publishIssueActivity).not.toHaveBeenCalled();
+    expect(deps.applyWakeQueuePostCommitEffects).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
     expect(await db.select().from(agentWakeupRequests)).toEqual([]);
     expect(await db.select().from(heartbeatRuns)).toHaveLength(kind === "fresh" ? 0 : 1);
@@ -680,20 +650,21 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, mutation }, [commentId]),
     }))).returning();
 
-    const loadExecutionContext = vi.spyOn(deps, "getIssueExecutionContext");
-    const queue = createHeartbeatQueue(db, deps);
-    const admit = deps.wakeQueue.admitIssueWake.getMockImplementation()!;
-    deps.wakeQueue.admitIssueWake.mockImplementation((target, evaluate, effects) => admit(target, async (tx, admission) => {
-      await tx.insert(agentTaskSessions).values({ companyId: company.id, agentId: agent.id,
+    const readExecutionContext = deps.getIssueExecutionContext;
+    const loadExecutionContext = vi.spyOn(deps, "getIssueExecutionContext").mockImplementation(async (companyId, issueId, executor) => {
+      if (!executor) throw new Error("Saved input must be admitted through the issue transaction");
+      await executor.insert(agentTaskSessions).values({ companyId: company.id, agentId: agent.id,
         adapterType: agent.adapterType, taskKey: issue.id, sessionDisplayId: "session-available-in-admission" });
-      return evaluate(tx, admission);
-    }, effects));
+      return readExecutionContext(companyId, issueId, executor);
+    });
+    const queue = createHeartbeatQueue(db, deps);
     const run = await queue.enqueueWakeup(agent.id, {
       source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "system",
       payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, interruptedRunId: interruptedRun.id },
     });
 
-    expect(loadExecutionContext).not.toHaveBeenCalled();
+    expect(loadExecutionContext).toHaveBeenCalledTimes(1);
+    expect(loadExecutionContext.mock.calls[0]?.[2]).toBeDefined();
     const commentIds = matchingIssue ? [earlier.id, later.id] : [later.id];
     expect(run).toMatchObject({ status: "queued", responsibleUserId: user.id, invocationSource: "assignment",
       sessionIdBefore: "session-available-in-admission",
@@ -711,7 +682,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   });
 
   it("uses the routine run attribution visible in the admission transaction", async () => {
-    const { company, agent, issue, deps, queue } = await waitingConversationFixture();
+    const { company, agent, issue, deps } = await waitingConversationFixture();
     const [routine] = await db.insert(routines).values({
       companyId: company.id, title: "Routine", assigneeAgentId: agent.id, responsibleUserId: "current-routine-owner",
     }).returning();
@@ -723,11 +694,13 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       originKind: "routine_execution", originId: routine.id,
     }).where(eq(issues.id, issue.id));
 
-    const admit = deps.wakeQueue.admitIssueWake.getMockImplementation()!;
-    deps.wakeQueue.admitIssueWake.mockImplementation((target, evaluate, effects) => admit(target, async (tx, admission) => {
-      await tx.update(issues).set({ originRunId: routineRun.id }).where(eq(issues.id, issue.id));
-      return evaluate(tx, { ...admission, lockedIssue: await admission.lockIssue() });
-    }, effects));
+    const loadExecutionContext = deps.getIssueExecutionContext;
+    vi.spyOn(deps, "getIssueExecutionContext").mockImplementation(async (companyId, issueId, executor) => {
+      if (!executor) throw new Error("Issue attribution must read through the admission transaction");
+      await executor.update(issues).set({ originRunId: routineRun.id }).where(eq(issues.id, issue.id));
+      return loadExecutionContext(companyId, issueId, executor);
+    });
+    const queue = createHeartbeatQueue(db, deps);
     const run = await queue.enqueueWakeup(agent.id, {
       source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "system",
       payload: { issueId: issue.id },
@@ -1099,27 +1072,12 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     deps.getAgent.mockResolvedValue(admissionAgent);
     deps.canStartNewExternalBotWork.mockResolvedValue(false);
     deps.instanceSettings.getExperimental.mockResolvedValue({ enableIsolatedWorkspaces: false, enableNativeRunner: true } as Awaited<ReturnType<HeartbeatQueueDependencies["instanceSettings"]["getExperimental"]>>);
-    const admission = createWakeQueue(db, {
-      resolveResponsibleUserId: async () => userId,
-      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
-      resolveSessionBeforeForWakeup: async () => null,
-      wakeAdmissionHelpers: { filterZombieCoalesceTarget: deps.filterZombieCoalesceTarget,
-        mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
-      recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
-    });
     const busyAdmission = vi.fn();
-    deps.wakeQueue.admitIssueWake.mockImplementation((target, evaluate, effects) => admission.admitIssueWake(target,
-      (tx, stores) => evaluate(tx, { ...stores, async prepareRecovery(input) {
-        const recovery = await stores.prepareRecovery(input);
-        return { ...recovery, async checkBusyAdmission() {
-          const busy = await recovery.checkBusyAdmission();
-          if (busy.kind !== "allowed") return busy;
-          return { ...busy, admitBusy(input) {
-            busyAdmission(input.activeExecutionRun.id, input.issueExecutionAgentNameKey);
-            return busy.admitBusy(input);
-          } };
-        } };
-      } }), effects));
+    const admitBusy = deps.wakeQueue.admitBusyInTransaction.getMockImplementation()!;
+    deps.wakeQueue.admitBusyInTransaction.mockImplementation((tx, companyId, input) => {
+      busyAdmission(input.activeExecutionRun.id, input.issueExecutionAgentNameKey);
+      return admitBusy(tx, companyId, input);
+    });
     const queue = createHeartbeatQueue(db, deps);
     if (scenario === "running") {
       deps.canStartNewExternalBotWork.mockResolvedValue(true);
