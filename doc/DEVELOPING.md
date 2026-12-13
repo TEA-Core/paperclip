@@ -1939,10 +1939,14 @@ embedded default may belong to a main instance whose config lives elsewhere,
 so boot refuses without an explicit own database and names that remedy.
 A `DATABASE_URL` read only from the worktree's own `.env` does not count, but
 `worktree env` exports every own-file entry, so after `eval` it is an operator
-value. This guard covers the database only: when the exemption is granted, the
-worktree's logs, local storage and backups still live under that home's
-`instances/<id>` root, which a main instance with the same home and ID also
-uses. An instance whose own `instances/<id>/config.json` resolves its database
+value. An explicit own database does not grant access to that home's other
+data. When an explicit own database qualifies a configured or custom home,
+worktree logs, local storage and backups use
+`<worktree-state-dir>/instances/<id>` instead. The state directory
+is the checkout's `.paperclip` directory, or its existing UID-scoped partition.
+Explicit operator `PAPERCLIP_STORAGE_LOCAL_DIR` and `PAPERCLIP_DB_BACKUP_DIR`
+overrides still win. Existing files are not moved or deleted; the main instance's
+paths are unchanged. An instance whose own `instances/<id>/config.json` resolves its database
 inside that instance root is a main instance, whatever its ID. A config without
 an explicit data-directory key resolves to that instance's default `db`
 directory, so exporting its identity never permits a worktree to reuse it.

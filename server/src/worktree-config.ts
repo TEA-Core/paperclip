@@ -255,6 +255,17 @@ function resolveWorktreeRuntimeContext(): WorktreeRuntimeContext | null {
   const defaultLayoutHome = operatorOrLayout("PAPERCLIP_WORKTREES_DIR") === null && homeDir === fallback.homeDir;
   const exportedWorktreeHome = exportedHomeMatch && (defaultLayoutHome || explicitOwnDatabase);
   if (explicitEmbeddedDir) claimed = { ...claimed, embeddedPostgresDataDir: explicitEmbeddedDir };
+  // An explicit database qualifies only that database, not a custom home's
+  // logs, objects or backup retention. Bind those to this checkout's state.
+  if (!defaultLayoutHome && explicitOwnDatabase) {
+    const stateRoot = path.join(plan.stateDir, "instances", instanceId);
+    claimed = {
+      ...claimed,
+      backupDir: path.join(stateRoot, "data", "backups"),
+      logDir: path.join(stateRoot, "logs"),
+      storageDir: path.join(stateRoot, "data", "storage"),
+    };
+  }
   const remedy = exportedHomeMatch && !exportedWorktreeHome
     ? "; set an explicit own database for the worktree with an operator DATABASE_URL or a " +
       "database.embeddedPostgresDataDir inside the worktree checkout (not the checkout root, " +
@@ -486,15 +497,15 @@ function buildIsolatedWorktreeConfig(
     ...config,
     database: {
       ...config.database,
+      backup: {
+        ...config.database.backup,
+        enabled: false,
+        dir: context.backupDir,
+      },
       ...(config.database.mode === "embedded-postgres"
         ? {
             embeddedPostgresDataDir: context.embeddedPostgresDataDir,
             embeddedPostgresPort: databasePort ?? config.database.embeddedPostgresPort,
-            backup: {
-              ...config.database.backup,
-              enabled: false,
-              dir: context.backupDir,
-            },
           }
         : {}),
     },
@@ -546,15 +557,16 @@ function needsWorktreeConfigRepair(
     ) {
       return true;
     }
-    if (!isPathInside(config.database.backup.dir, context.instanceRoot)) {
-      return true;
-    }
   }
 
-  if (!isPathInside(config.logging.logDir, context.instanceRoot)) {
+  const stateRoot = path.dirname(context.logDir);
+  if (!isPathInside(config.database.backup.dir, stateRoot)) {
     return true;
   }
-  if (!isPathInside(config.storage.localDisk.baseDir, context.instanceRoot)) {
+  if (!isPathInside(config.logging.logDir, stateRoot)) {
+    return true;
+  }
+  if (!isPathInside(config.storage.localDisk.baseDir, stateRoot)) {
     return true;
   }
   if (config.secrets.localEncrypted.keyFilePath !== context.secretsKeyFilePath) {
@@ -696,7 +708,15 @@ export function maybeRepairLegacyWorktreeConfigAndEnvFiles(): {
   setBootDerivedEnv("PAPERCLIP_CONFIG", effectiveContext.configPath);
   setBootDerivedEnv("PAPERCLIP_CONTEXT", effectiveContext.contextPath);
   setBootDerivedEnv("PAPERCLIP_WORKTREE_NAME", effectiveContext.worktreeName);
-
+  // Without a config, consumers would otherwise fall back to the exempt home.
+  if (!fs.existsSync(effectiveContext.configPath)) {
+    if (operatorEnvValue("PAPERCLIP_STORAGE_LOCAL_DIR") === undefined) {
+      setBootDerivedEnv("PAPERCLIP_STORAGE_LOCAL_DIR", effectiveContext.storageDir);
+    }
+    if (operatorEnvValue("PAPERCLIP_DB_BACKUP_DIR") === undefined) {
+      setBootDerivedEnv("PAPERCLIP_DB_BACKUP_DIR", effectiveContext.backupDir);
+    }
+  }
 
   // An empty worktree owns its saved signing keys. A refused env file is never
   // read for them: the boot-env refusal above already isolated this context.

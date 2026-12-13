@@ -1152,6 +1152,211 @@ describe("boot env source x key matrix (SUP-24365)", () => {
     }
   });
 
+  it.each(["embedded-postgres", "postgres"] as const)(
+    "isolates non-database roots from an exported main home (%s)",
+    async (databaseMode) => {
+      const fixture = await makeWorktreeFixture({});
+      try {
+        process.env.HOME = path.join(fixture.root, "home");
+        const mainHome = path.join(fixture.root, "custom-main-home");
+        const mainRoot = path.join(mainHome, "instances", "dev");
+        const mainConfigPath = path.join(mainHome, "main-config.json");
+        const mainConfig = JSON.stringify(buildLegacyConfig(mainRoot, databaseMode));
+        fs.mkdirSync(mainRoot, { recursive: true });
+        fs.writeFileSync(mainConfigPath, mainConfig);
+        fs.writeFileSync(fixture.configPath, mainConfig);
+        const sentinels = ["logs/main.log", "data/storage/main.txt", "data/backups/main.sql"];
+        for (const relative of sentinels) {
+          const file = path.join(mainRoot, relative);
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, "main data");
+        }
+        const exports = {
+          PAPERCLIP_HOME: mainHome,
+          PAPERCLIP_INSTANCE_ID: "dev",
+          PAPERCLIP_CONFIG: fixture.configPath,
+          PAPERCLIP_IN_WORKTREE: "true",
+        };
+        fs.writeFileSync(fixture.ownEnvPath, envFileContents(exports));
+        operatorWorktreeLayout(fixture);
+        Object.assign(process.env, exports);
+        process.env.DATABASE_URL = OWN_DATABASE_URL;
+        process.chdir(fixture.worktreeRoot);
+        const booted = await bootServerModules();
+        const config = booted.loadConfig();
+        const saved = JSON.parse(fs.readFileSync(fixture.configPath, "utf8"));
+        const ownRoot = path.join(fixture.stateDir, "instances", "dev");
+        expect(bootEnvReport().refusals).toEqual([]);
+        expect(config.databaseUrl).toBe(OWN_DATABASE_URL);
+        expect.soft(saved.logging.logDir).toBe(path.join(ownRoot, "logs"));
+        expect.soft(saved.storage.localDisk.baseDir).toBe(path.join(ownRoot, "data", "storage"));
+        expect.soft(saved.database.backup.dir).toBe(path.join(ownRoot, "data", "backups"));
+        expect.soft(config.storageLocalDiskBaseDir).toBe(path.join(ownRoot, "data", "storage"));
+        expect.soft(config.databaseBackupDir).toBe(path.join(ownRoot, "data", "backups"));
+        expect(fs.readFileSync(mainConfigPath, "utf8")).toBe(mainConfig);
+        for (const relative of sentinels) {
+          expect(fs.readFileSync(path.join(mainRoot, relative), "utf8")).toBe("main data");
+        }
+      } finally {
+        process.chdir(ORIGINAL_CWD);
+        fs.rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["logs", "storage", "backups"] as const)(
+    "repairs only the shared %s path even when every other path is already isolated",
+    async (sharedPath) => {
+      const fixture = await makeWorktreeFixture({});
+      try {
+        process.env.HOME = path.join(fixture.root, "home");
+        const customHome = path.join(fixture.root, "custom-home");
+        const ownRoot = path.join(fixture.stateDir, "instances", "dev");
+        const ownDatabase = path.join(fixture.stateDir, "own-database");
+        const config = buildLegacyConfig(ownRoot);
+        config.database.embeddedPostgresDataDir = ownDatabase;
+        config.database.backup.enabled = false;
+        config.secrets.localEncrypted.keyFilePath = "/etc/paperclip/worktrees/dev/master.key";
+        const sharedDir = path.join(customHome, "instances", "dev", sharedPath);
+        if (sharedPath === "logs") config.logging.logDir = sharedDir;
+        if (sharedPath === "storage") config.storage.localDisk.baseDir = sharedDir;
+        if (sharedPath === "backups") config.database.backup.dir = sharedDir;
+        fs.writeFileSync(fixture.configPath, JSON.stringify(config));
+        fs.writeFileSync(fixture.ownEnvPath, envFileContents({
+          PAPERCLIP_HOME: customHome,
+          PAPERCLIP_INSTANCE_ID: "dev",
+          PAPERCLIP_CONFIG: fixture.configPath,
+          PAPERCLIP_IN_WORKTREE: "true",
+        }));
+        operatorWorktreeLayout(fixture);
+        process.chdir(fixture.worktreeRoot);
+        const booted = await bootServerModules();
+        expect(bootEnvReport().refusals).toEqual([]);
+        expect(booted.loadConfig().embeddedPostgresDataDir).toBe(ownDatabase);
+        const saved = JSON.parse(fs.readFileSync(fixture.configPath, "utf8"));
+        expect(saved.logging.logDir).toBe(path.join(ownRoot, "logs"));
+        expect(saved.storage.localDisk.baseDir).toBe(path.join(ownRoot, "data", "storage"));
+        expect(saved.database.backup.dir).toBe(path.join(ownRoot, "data", "backups"));
+      } finally {
+        process.chdir(ORIGINAL_CWD);
+        fs.rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([
+    { withConfig: false, overrides: false },
+    { withConfig: false, overrides: true },
+    { withConfig: true, overrides: true },
+  ])("isolates worktree paths and preserves operator overrides ($withConfig, $overrides)", async ({ withConfig, overrides }) => {
+    const fixture = await makeWorktreeFixture({ withConfig });
+    try {
+      process.env.HOME = path.join(fixture.root, "home");
+      operatorWorktreeLayout(fixture);
+      const exports = {
+        PAPERCLIP_HOME: path.join(fixture.root, "custom-main-home"),
+        PAPERCLIP_INSTANCE_ID: "dev",
+        PAPERCLIP_CONFIG: fixture.configPath,
+        PAPERCLIP_IN_WORKTREE: "true",
+      };
+      fs.writeFileSync(fixture.ownEnvPath, envFileContents(exports));
+      Object.assign(process.env, exports);
+      process.env.DATABASE_URL = OWN_DATABASE_URL;
+      const storage = path.join(fixture.root, "operator-storage");
+      const backups = path.join(fixture.root, "operator-backups");
+      if (overrides) {
+        process.env.PAPERCLIP_STORAGE_LOCAL_DIR = storage;
+        process.env.PAPERCLIP_DB_BACKUP_DIR = backups;
+      }
+      process.chdir(fixture.worktreeRoot);
+      const booted = await bootServerModules();
+      const config = booted.loadConfig();
+      const ownRoot = path.join(fixture.stateDir, "instances", "dev");
+      expect(bootEnvReport().refusals).toEqual([]);
+      expect(config.databaseUrl).toBe(OWN_DATABASE_URL);
+      expect(config.storageLocalDiskBaseDir).toBe(overrides ? storage : path.join(ownRoot, "data", "storage"));
+      expect(config.databaseBackupDir).toBe(overrides ? backups : path.join(ownRoot, "data", "backups"));
+      expect(fs.existsSync(fixture.configPath)).toBe(withConfig);
+    } finally {
+      process.chdir(ORIGINAL_CWD);
+      fs.rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the unconfigured default-layout roots with an operator database", async () => {
+    const fixture = await makeWorktreeFixture({});
+    try {
+      process.env.HOME = path.join(fixture.root, "home");
+      const home = path.join(process.env.HOME, ".paperclip-worktrees");
+      const ownRoot = path.join(home, "instances", fixture.worktreeName);
+      const exports = {
+        PAPERCLIP_HOME: home,
+        PAPERCLIP_INSTANCE_ID: fixture.worktreeName,
+        PAPERCLIP_CONFIG: fixture.configPath,
+        PAPERCLIP_IN_WORKTREE: "true",
+      };
+      fs.writeFileSync(fixture.ownEnvPath, envFileContents(exports));
+      Object.assign(process.env, exports);
+      process.env.DATABASE_URL = OWN_DATABASE_URL;
+      process.chdir(fixture.worktreeRoot);
+      const booted = await bootServerModules();
+      const config = booted.loadConfig();
+      expect(config.storageLocalDiskBaseDir).toBe(path.join(ownRoot, "data", "storage"));
+      expect(config.databaseBackupDir).toBe(path.join(ownRoot, "data", "backups"));
+      expect(JSON.parse(fs.readFileSync(fixture.configPath, "utf8")).logging.logDir).toBe(path.join(ownRoot, "logs"));
+    } finally {
+      process.chdir(ORIGINAL_CWD);
+      fs.rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves ordinary main-instance data paths unchanged", async () => {
+    const fixture = await makeWorktreeFixture({});
+    try {
+      const home = path.join(fixture.root, "main-home");
+      const mainRoot = path.join(home, "instances", "default");
+      const configPath = path.join(mainRoot, "config.json");
+      const contents = JSON.stringify(buildLegacyConfig(mainRoot));
+      fs.mkdirSync(mainRoot, { recursive: true });
+      fs.writeFileSync(configPath, contents);
+      process.env.PAPERCLIP_HOME = home;
+      process.env.PAPERCLIP_CONFIG = configPath;
+      process.chdir(fixture.root);
+      const booted = await bootServerModules();
+      expect(currentBootEnvPlan()?.mode).toBe("instance");
+      expect(booted.loadConfig().storageLocalDiskBaseDir).toBe(path.join(mainRoot, "data", "storage"));
+      expect(booted.loadConfig().databaseBackupDir).toBe(path.join(mainRoot, "data", "backups"));
+      expect(fs.readFileSync(configPath, "utf8")).toBe(contents);
+    } finally {
+      process.chdir(ORIGINAL_CWD);
+      fs.rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps configured subdirectories in an already isolated worktree", async () => {
+    const fixture = await makeWorktreeFixture({});
+    try {
+      operatorWorktreeLayout(fixture);
+      const ownRoot = path.join(fixture.isolatedHome, "instances", fixture.worktreeName);
+      const config = buildLegacyConfig(ownRoot);
+      config.database.backup.enabled = false;
+      config.database.backup.dir = path.join(ownRoot, "saved-backups");
+      config.logging.logDir = path.join(ownRoot, "saved-logs");
+      config.storage.localDisk.baseDir = path.join(ownRoot, "saved-storage");
+      config.secrets.localEncrypted.keyFilePath = `/etc/paperclip/worktrees/${fixture.worktreeName}/master.key`;
+      const contents = JSON.stringify(config);
+      fs.writeFileSync(fixture.configPath, contents);
+      process.chdir(fixture.worktreeRoot);
+      const booted = await bootServerModules();
+      expect(booted.loadConfig().storageLocalDiskBaseDir).toBe(config.storage.localDisk.baseDir);
+      expect(booted.loadConfig().databaseBackupDir).toBe(config.database.backup.dir);
+      expect(fs.readFileSync(fixture.configPath, "utf8")).toBe(contents);
+    } finally {
+      process.chdir(ORIGINAL_CWD);
+      fs.rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
   it("accepts exported-home exports onto a custom home when the operator sets an explicit own database", async () => {
     const fixture = await makeWorktreeFixture({});
     try {
