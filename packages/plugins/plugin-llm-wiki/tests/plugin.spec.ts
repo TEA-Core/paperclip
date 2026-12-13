@@ -1547,6 +1547,22 @@ Duplicate headings receive stable suffixes.
   });
 
   it.each([
+    ["title", '[x](wiki/a.md "title")', "wiki/a.md"],
+    ["angle", "[x](<wiki/a.md>)", "wiki/a.md"],
+    ["balanced", "[x](wiki/a(b).md)", "wiki/a(b).md"],
+    ["escaped", String.raw`[x](wiki/a\(b\).md)`, "wiki/a(b).md"],
+    ["legacy whitespace", "[x](  wiki/a.md  )", "wiki/a.md"],
+  ])("indexes the complete accepted Markdown destination: %s", async (_kind, link, target) => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
+      companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md",
+      contents: `${link} wiki/standalone.md`, create: true,
+    });
+    expect(result.data.backlinks).toEqual([target, "wiki/standalone.md"]);
+  });
+
+  it.each([
     ["empty or fragment-only", "[[]] [[#Heading]] [[ |label]]"],
     ["absolute", "[[/outside]]"],
     ["backslash", "[[concepts\\outside]]"],

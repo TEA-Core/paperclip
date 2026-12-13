@@ -1680,13 +1680,6 @@ function extractWikiLinks(contents: string): string[] {
     const canonical = canonicalWikiLink(target, preserveRootPath);
     if (canonical) links.add(canonical);
   };
-  const markdownLinkPattern = /\[[^\]]+\]\(([^)]+)\)/g;
-  for (const match of contents.matchAll(markdownLinkPattern)) {
-    const target = match[1]?.split(/[?#]/)[0]?.trim();
-    if (target && (target.startsWith("wiki/") || target === "index.md" || target === "log.md" || target === "AGENTS.md" || target === "IDEA.md")) {
-      addLink(target, true);
-    }
-  }
   const obsidianLinkPattern = /\[\[([^\]\n]+)\]\]/g;
   for (const match of contents.matchAll(obsidianLinkPattern)) {
     addLink(match[1]!.split("|")[0]!);
@@ -1703,12 +1696,17 @@ function extractWikiLinks(contents: string): string[] {
     let depth = 1;
     let angle = false;
     let quote = "";
-    let end = wikiTokenPattern.lastIndex;
+    let start = wikiTokenPattern.lastIndex;
+    while (start < contents.length && /\s/.test(contents[start]!)) start++;
+    const wrapped = contents[start] === "<";
+    let targetEnd = -1;
+    let end = start;
     for (; end < contents.length; end++) {
       const char = contents[end];
       if (char === "\\") { end++; continue; }
       if (quote) { if (char === quote) quote = ""; continue; }
       if (angle) { if (char === ">") angle = false; continue; }
+      if (targetEnd < 0 && depth === 1 && /\s/.test(char!)) targetEnd = end;
       if (char === "<" && depth === 1) { angle = true; continue; }
       if ((char === '"' || char === "'") && /\s/.test(contents[end - 1]!)) {
         quote = char;
@@ -1717,7 +1715,15 @@ function extractWikiLinks(contents: string): string[] {
       if (char === "(") depth++;
       if (char === ")" && --depth === 0) break;
     }
-    if (depth === 0) wikiTokenPattern.lastIndex = end + 1;
+    if (depth === 0) {
+      wikiTokenPattern.lastIndex = end + 1;
+      const rawTarget = contents.slice(start, targetEnd < 0 ? end : targetEnd);
+      const target = (wrapped ? rawTarget.slice(1, -1) : rawTarget)
+        .replace(/\\([\\()])/g, "$1").split(/[?#]/)[0]!.trim();
+      if (target && (target.startsWith("wiki/") || target === "index.md" || target === "log.md" || target === "AGENTS.md" || target === "IDEA.md")) {
+        addLink(target, true);
+      }
+    }
   }
   return [...links].sort();
 }
