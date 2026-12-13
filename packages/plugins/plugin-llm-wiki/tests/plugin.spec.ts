@@ -1600,14 +1600,29 @@ Duplicate headings receive stable suffixes.
     expect(result.data.backlinks).toEqual(["wiki/a.md", "wiki/b.md"]);
   });
 
-  it("reindexes only the selected company's wiki space from current bytes without writes or revisions", async () => {
+  it.each([
+    {
+      name: "one page",
+      pages: [
+        { path: "wiki/index.md", contents: "# Current disk bytes\n[[concepts/target#Section|Target]]", backlinks: ["wiki/concepts/target.md"] },
+      ],
+    },
+    {
+      name: "three pages with distinct links",
+      pages: [
+        { path: "wiki/a.md", contents: "[[concepts/x]]", backlinks: ["wiki/concepts/x.md"] },
+        { path: "wiki/b.md", contents: "[[concepts/y]]", backlinks: ["wiki/concepts/y.md"] },
+        { path: "wiki/c.md", contents: "[[concepts/x]] [[concepts/z]]", backlinks: ["wiki/concepts/x.md", "wiki/concepts/z.md"] },
+      ],
+    },
+  ])("reindexes only the selected company's wiki space from current bytes without writes or revisions ($name)", async ({ pages }) => {
     const harness = createTestHarness({ manifest });
     const selected = wikiSpaceRow({ id: "selected-space", slug: "research", wikiId: "knowledge", pathPrefix: "spaces/research" });
     const rows = [
-      { companyId: COMPANY_ID, wikiId: "knowledge", spaceId: "selected-space", path: "wiki/index.md", backlinks: ["wiki/stale.md"] },
-      { companyId: OTHER_COMPANY_ID, wikiId: "knowledge", spaceId: "selected-space", path: "wiki/index.md", backlinks: ["wiki/foreign.md"] },
-      { companyId: COMPANY_ID, wikiId: "other", spaceId: "selected-space", path: "wiki/index.md", backlinks: ["wiki/other-wiki.md"] },
-      { companyId: COMPANY_ID, wikiId: "knowledge", spaceId: "other-space", path: "wiki/index.md", backlinks: ["wiki/other-space.md"] },
+      ...pages.map((page) => ({ companyId: COMPANY_ID, wikiId: "knowledge", spaceId: "selected-space", path: page.path, backlinks: ["wiki/stale.md"] })),
+      { companyId: OTHER_COMPANY_ID, wikiId: "knowledge", spaceId: "selected-space", path: pages[0]!.path, backlinks: ["wiki/foreign.md"] },
+      { companyId: COMPANY_ID, wikiId: "other", spaceId: "selected-space", path: pages[0]!.path, backlinks: ["wiki/other-wiki.md"] },
+      { companyId: COMPANY_ID, wikiId: "knowledge", spaceId: "other-space", path: pages[0]!.path, backlinks: ["wiki/other-space.md"] },
     ];
     const inScope = (sql: string, params: unknown[] | undefined, row: typeof rows[number]) =>
       (!sql.includes("company_id = $1") || row.companyId === params?.[0]) &&
@@ -1621,7 +1636,9 @@ Duplicate headings receive stable suffixes.
     const execute = harness.ctx.db.execute.bind(harness.ctx.db);
     harness.ctx.db.execute = async (sql, params) => {
       if (sql.includes("SET backlinks")) {
-        for (const row of rows.filter((row) => inScope(sql, params, row) && row.path === params?.[4])) {
+        for (const row of rows.filter((row) =>
+          inScope(sql, params, row) && (!sql.includes("path = $5") || row.path === params?.[4]),
+        )) {
           row.backlinks = JSON.parse(String(params?.[3]));
         }
       }
@@ -1632,7 +1649,9 @@ Duplicate headings receive stable suffixes.
       expect(companyId).toBe(COMPANY_ID);
       expect(folderKey).toBe("wiki-root");
       reads.push(path);
-      return "# Current disk bytes\n[[concepts/target#Section|Target]]";
+      const page = pages.find((candidate) => `spaces/research/${candidate.path}` === path);
+      expect(page).toBeDefined();
+      return page!.contents;
     };
     const writes = captureWikiWrites(harness);
     await plugin.definition.setup(harness.ctx);
@@ -1640,10 +1659,10 @@ Duplicate headings receive stable suffixes.
     const result = await harness.executeTool<{ data: { status: string; updated: number; failed: unknown[] } }>("wiki_reindex_backlinks", {
       companyId: COMPANY_ID, wikiId: "knowledge", spaceSlug: "research",
     });
-    expect(result.data).toMatchObject({ status: "ok", updated: 1, failed: [] });
-    expect(reads).toEqual(["spaces/research/wiki/index.md"]);
+    expect(result.data).toMatchObject({ status: "ok", updated: pages.length, failed: [] });
+    expect(reads).toEqual(pages.map((page) => `spaces/research/${page.path}`));
     expect(rows.map((row) => row.backlinks)).toEqual([
-      ["wiki/concepts/target.md"], ["wiki/foreign.md"], ["wiki/other-wiki.md"], ["wiki/other-space.md"],
+      ...pages.map((page) => page.backlinks), ["wiki/foreign.md"], ["wiki/other-wiki.md"], ["wiki/other-space.md"],
     ]);
     expect(writes).toEqual([]);
     expect(harness.dbExecutes.slice(start).filter((entry) => !entry.sql.includes("SET backlinks"))).toEqual([]);
