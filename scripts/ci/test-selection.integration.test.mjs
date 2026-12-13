@@ -25,6 +25,7 @@ test("real graph retains direct and indirect filesystem, process and opaque depe
   write("ui/setup.ts", 'import "./src/environment.ts";');
   write("ui/src/environment.ts", "export const environment = true;");
   write("ui/src/leaf.ts", "export const value = 42;");
+  write("ui/src/unreferenced.ts", "export const value = 7;");
   write("ui/src/bridge.ts", 'export {value} from "@leaf";');
   write("ui/src/helper.ts", 'import {readFileSync} from "node:fs"; export const read = (file: string) => readFileSync(file, "utf8");');
   write("ui/src/import.test.ts", 'import {value} from "./bridge"; console.log(value); throw new Error("selection must not execute tests");');
@@ -65,6 +66,9 @@ test("real graph retains direct and indirect filesystem, process and opaque depe
   assert.ok(!result.selected.includes("ui/src/independent.test.ts"));
   assert.ok(!result.alwaysRun.includes("ui/src/mocked.test.ts"), "a completely replaced local dependency performs no real IO");
   assert.ok(!result.alwaysRun.includes("ui/src/glob.test.ts"), "literal Vite globs use the real dependency graph");
+  const unreferenced = await select(["ui/src/unreferenced.ts"]);
+  assert.deepEqual(unreferenced.related, [], "an unreferenced module must not invent test dependencies");
+  assert.deepEqual(unreferenced.coveredChanges, ["ui/src/unreferenced.ts"], "the owning project still resolves an unreferenced source change");
   assert.ok((await select(["ui/src/glob/one.ts"])).related.includes("ui/src/glob.test.ts"));
   write("ui/src/glob/two.ts", "export const value = 2;");
   execFileSync("git", ["add", "."], { cwd: directory });

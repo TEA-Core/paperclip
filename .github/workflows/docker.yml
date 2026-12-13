@@ -509,8 +509,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
-          CACHE_REF: ghcr.io/${{ github.repository }}:buildcache-${{ matrix.arch }}
+          IMAGE_NAME: ghcr.io/${{ env.REPO_SLUG }}
+          CACHE_REF: ghcr.io/${{ env.REPO_SLUG }}:buildcache-${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
           RUNNER_IMAGE_MODE: ${{ needs.runner_image.outputs.mode }}
           TOOLS_EPOCH: ${{ steps.tools-epoch.outputs.epoch }}
@@ -525,7 +525,7 @@ jobs:
         timeout-minutes: 1
         continue-on-error: true
         env:
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
+          IMAGE_NAME: ghcr.io/${{ env.REPO_SLUG }}
           PLATFORM: ${{ matrix.platform }}
           PID_FILE: ${{ runner.temp }}/pid1-prewarm.pid
           LOG_FILE: ${{ runner.temp }}/pid1-prewarm.log

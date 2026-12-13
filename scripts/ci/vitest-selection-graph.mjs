@@ -327,7 +327,8 @@ export async function selectProjectTests({ root = process.cwd(), project, change
       inputRelated: [...new Set(inputRelated.map(relative))].sort(),
       alwaysRun: retained.map(relative).sort(),
       retentionReasons,
-      coveredChanges: changed.filter((file, index) => modules.has(absoluteChanges[index]) || setup.has(absoluteChanges[index])
+      coveredChanges: changed.filter((file, index) => inside(owner.config.root, absoluteChanges[index])
+        || modules.has(absoluteChanges[index]) || setup.has(absoluteChanges[index])
         || [...fileInputs.values()].some(inputs => touchesInputs(inputs, absoluteChanges[index]))),
       fileInputs: Object.fromEntries([...fileInputs].filter(([, inputs]) => inputs.length)
         .map(([file, inputs]) => [path.relative(root, file), inputs.map(input => ({ ...input, path: path.relative(root, input.path) }))])),
