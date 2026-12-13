@@ -46,6 +46,7 @@ for (const surface of ["Chat", "Tasks"]) test(`long mobile approval cards scroll
   const title = "Review the long request";
   await json(await request.post(`/api/issues/${issue.id}/interactions`, { data: {
     kind: "request_confirmation", title, continuationPolicy: "none",
+    addresseeUserId: "local-board",
     payload: {
       version: 1, prompt: title, acceptLabel: "Approve test request", rejectLabel: "Decline test request",
       detailsMarkdown: Array.from({ length: 24 }, (_, index) => `Detail ${index + 1}: Check the recorded evidence before making a decision.`).join("\n\n"),
