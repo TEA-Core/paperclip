@@ -211,6 +211,11 @@ interface MeasuredLanding {
   pr: LinkedPullRequest;
   prKey: string;
   state: MeasuredPullRequestState;
+  identity: {
+    headRefName: string | null;
+    title: string | null;
+    headRepoFullName: string | null;
+  };
   // Live provider `data.draft`; `"unknown"` when the snapshot carries no readable
   // draft flag. Only the OPEN branch consumes it (merged/closed need no draft),
   // where `"unknown"` fails closed and defers.
@@ -758,6 +763,11 @@ export function createDoneCloseLandingBackstopService(
         },
         prKey: `${pr.owner}/${pr.repo}#${pr.number}`,
         state,
+        identity: {
+          headRefName: readString(data?.headRef),
+          title: readString(data?.title),
+          headRepoFullName: readString(data?.headRepoFullName),
+        },
         draft,
         closedAt,
         headSha: readString(data?.headSha),
@@ -898,12 +908,35 @@ export function createDoneCloseLandingBackstopService(
         counts.deferred += 1;
         return;
       }
+      const remeasured: MeasuredLanding[] = [];
       for (const landing of measured) {
-        const again = await measureLanding(landing.pr);
-        if (again === null || again.state !== landing.state) {
+        const original = prs.find((pr) =>
+          `${pr.owner}/${pr.repo}#${pr.number}` === landing.prKey,
+        );
+        const again = original ? await measureLanding(original) : null;
+        if (
+          again === null ||
+          again.state !== landing.state ||
+          again.identity.headRepoFullName !== landing.identity.headRepoFullName ||
+          again.identity.headRefName !== landing.identity.headRefName ||
+          again.identity.title !== landing.identity.title
+        ) {
           counts.deferred += 1;
           return;
         }
+        remeasured.push(again);
+      }
+      const isStillOwnPr = await loadOwnPullRequestPredicate(
+        db,
+        issue,
+        remeasured.map((landing) => landing.pr),
+      );
+      if (closedUnmerged.some((prKey) => {
+        const landing = remeasured.find((candidate) => candidate.prKey === prKey);
+        return landing === undefined || !isStillOwnPr(landing.pr);
+      })) {
+        counts.deferred += 1;
+        return;
       }
       try {
         await deps.svc.update(issue.id, {

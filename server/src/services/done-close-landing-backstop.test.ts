@@ -4521,6 +4521,33 @@ describe("closed-unmerged landing hardening", () => {
     expect(mockAddComment).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["head repository loss", { headRepoFullName: null }],
+    ["head repository drift", { headRepoFullName: "paperclipai/other" }],
+    ["head ref drift", { headRef: "SUP-999-branch" }],
+    ["title drift", { title: "SUP-999 replacement" }],
+  ])("defers parking when remeasurement has %s", async (_label, changed) => {
+    const { service } = setup();
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    let reads = 0;
+    mockResolver(async () => {
+      const snapshot = withHead(closedSnapshot);
+      if (++reads === 1 || !snapshot.ok) return snapshot;
+      return {
+        ...snapshot,
+        snapshot: {
+          ...snapshot.snapshot,
+          data: { ...snapshot.snapshot.data as Record<string, unknown>, ...changed },
+        },
+      } as ExternalObjectResolveResult;
+    });
+
+    expect(await service.sweep()).toMatchObject({ deferred: 1, failed: 0 });
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+  });
+
   it("remeasures siblings too before parking", async () => {
     const { service } = setup();
     mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(), second]);
