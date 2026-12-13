@@ -953,6 +953,13 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               reusedExisting: true,
             };
           if (retryReason === EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON && issueId) {
+            const [predecessor] = await tx.select({
+              retryRunId: sql<string | null>`${heartbeatRuns.resultJson} ->> 'occupiedWorkspaceRetryRunId'`,
+            }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, run.companyId),
+              eq(heartbeatRuns.id, run.id),
+            ));
+            const absorbedRetryRunId = predecessor?.retryRunId ?? null;
             const [occupiedRetry] = await tx
               .select()
               .from(heartbeatRuns)
@@ -961,20 +968,44 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                 eq(heartbeatRuns.agentId, run.agentId),
                 eq(heartbeatRuns.issueId, issueId),
                 eq(heartbeatRuns.scheduledRetryReason, retryReason),
-                inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]),
+                sql`(${heartbeatRuns.id}::text = ${absorbedRetryRunId} or ${inArray(heartbeatRuns.status, ["scheduled_retry", "queued"])})`,
               ))
-              .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
+              .orderBy(
+                sql`case when ${heartbeatRuns.id}::text = ${absorbedRetryRunId} then 0 else 1 end`,
+                asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id),
+              )
               .limit(1);
             if (occupiedRetry) {
-              if (occupiedRetry.wakeupRequestId) {
-                await tx.update(agentWakeupRequests).set({
-                  coalescedCount: sql`${agentWakeupRequests.coalescedCount} + 1`,
+              if (occupiedRetry.id !== absorbedRetryRunId) {
+                await tx.update(heartbeatRuns).set({
+                  resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('occupiedWorkspaceRetryRunId', ${occupiedRetry.id}::text)`,
                   updatedAt: now,
                 }).where(and(
-                  eq(agentWakeupRequests.companyId, run.companyId),
-                  eq(agentWakeupRequests.id, occupiedRetry.wakeupRequestId),
+                  eq(heartbeatRuns.companyId, run.companyId),
+                  eq(heartbeatRuns.id, run.id),
                 ));
+                if (occupiedRetry.wakeupRequestId) {
+                  await tx.update(agentWakeupRequests).set({
+                    coalescedCount: sql`${agentWakeupRequests.coalescedCount} + 1`,
+                    updatedAt: now,
+                  }).where(and(
+                    eq(agentWakeupRequests.companyId, run.companyId),
+                    eq(agentWakeupRequests.id, occupiedRetry.wakeupRequestId),
+                  ));
+                }
               }
+              await notifyStatusCardIssueChange(tx, run.companyId);
+              await tx.update(issues).set({
+                executionRunId: null,
+                executionAgentNameKey: null,
+                executionLockedAt: null,
+                checkoutRunId: sql`case when ${issues.checkoutRunId} = ${run.id} then null else ${issues.checkoutRunId} end`,
+                updatedAt: now,
+              }).where(and(
+                eq(issues.companyId, run.companyId),
+                eq(issues.id, issueId),
+                eq(issues.executionRunId, run.id),
+              ));
               return {
                 outcome: "scheduled",
                 run: occupiedRetry,
