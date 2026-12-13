@@ -1686,6 +1686,27 @@ const BOARD_ONLY_OPERATIONS = new Set([
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   "POST /api/issues/{id}/record-only-disposition",
+  // The handlers below assert board access before serving these operations.
+  "POST /api/issues/{id}/retry",
+  "POST /api/issues/{id}/monitor/check-now",
+  "GET /api/companies/{companyId}/link-previews/cached",
+  "GET /api/companies/{companyId}/responsibilities",
+  "GET /api/companies/{companyId}/responsibility-links/lookup",
+  "GET /api/companies/{companyId}/responsibility-areas",
+  "GET /api/companies/{companyId}/responsibilities/automation",
+  "GET /api/companies/{companyId}/responsibility-dashboard",
+  "GET /api/companies/{companyId}/responsibility-dashboard/versions",
+  "GET /api/responsibilities/{id}/metrics",
+  "POST /api/responsibilities/{id}/metrics/{metricId}/readings",
+  "GET /api/responsibilities/{id}/runs",
+  "GET /api/companies/{companyId}/responsibilities/status-reports",
+  "GET /api/companies/{companyId}/responsibilities/summary",
+  "GET /api/responsibilities/{id}/summary",
+  "PUT /api/tool-connections/{connectionId}/grants/{grantId}/shared-agents",
+  "DELETE /api/tool-connections/{connectionId}",
+  "GET /api/tool-connections/{connectionId}/stored-content",
+  "POST /api/tool-connections/{connectionId}/stored-content/deletion",
+  "GET /api/tool-connections/{connectionId}/stored-content/deletion",
   // These handlers call assertBoard() unconditionally.
   "GET /api/companies/{companyId}/assigned-work-invariant",
   "GET /api/companies/{companyId}/tool-icons",
@@ -2222,7 +2243,10 @@ function applyDocumentFixups(document: any): any {
     for (const [method, operation] of Object.entries(
       pathItem as Record<string, any>,
     )) {
-      const authLevel = operation["x-paperclip-connection-management"] ? "authenticated" : resolveOperationAuthLevel(method, path);
+      const routeAuthLevel = resolveOperationAuthLevel(method, path);
+      const authLevel = routeAuthLevel === "board" || routeAuthLevel === "instance_admin"
+        ? routeAuthLevel
+        : operation["x-paperclip-connection-management"] ? "authenticated" : routeAuthLevel;
       if (authLevel === "public") {
         operation.security = [];
       } else if (authLevel === "agent_run") {
