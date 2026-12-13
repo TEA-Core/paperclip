@@ -114,6 +114,8 @@ export const DONE_CLOSE_LANDING_DRAFT_STRANDED_ACTION = "issue.done_close_landin
 export const DONE_CLOSE_LANDING_ATTRIBUTED_ACTION = "issue.done_close_landing_attributed";
 const DECISION_CARRIED_SKIP_REASON_PREFIX = "open_linked_prs_decision_carried:";
 const SKIPPED_ACTION = "issue.done_transition_guard_skipped";
+const TIER1_CLOSE_ACTION = "issue.done_transition_tier1_close";
+const TIER2_CLOSE_ACTION = "issue.done_transition_tier2_close";
 
 export type DoneCloseLandingWakeup = (agentId: string, options: {
   source: "automation";
@@ -191,6 +193,7 @@ interface CandidateIssue {
 }
 
 interface CandidateRow {
+  action?: string;
   details: Record<string, unknown> | null;
   landingDebtOwed?: boolean;
   createdAt: Date;
@@ -291,7 +294,6 @@ function refusalKey(pr: string, headSha: string, ejectionReason: string): string
  * have landed and blocked cards parked by this sweep for an open draft.
  * Extracted so the exact WHERE predicate can be asserted in isolation (AC1).
  *
- * Two candidate sources, both first-class activity rows:
  *   1. decision-carried close: `issue.done_transition_guard_skipped` whose
  *      `details->>'reason'` carries the `open_linked_prs_decision_carried:`
  *      prefix (SUP-13352). The guard writes this row on a decision-carrying close
@@ -303,6 +305,7 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
   const issueIdAsText = sql<string>`${issues.id}::text`;
   return db
     .select({
+      action: activityLog.action,
       details: activityLog.details,
       landingDebtOwed: sql<boolean>`coalesce(${unpaidLandingDebt()}, false)`,
       createdAt: activityLog.createdAt,
@@ -346,9 +349,15 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
             sql`${activityLog.details}->>'reason' LIKE 'open_linked_prs_decision_carried:%'`,
           ),
           eq(activityLog.action, MERGE_ARMING_REFUSED_ON_CLOSE_ACTION),
+          eq(activityLog.action, TIER1_CLOSE_ACTION),
+          eq(activityLog.action, TIER2_CLOSE_ACTION),
           unpaidLandingDebt(),
         ),
-        lte(activityLog.createdAt, discoveryCutoff),
+        or(
+          lte(activityLog.createdAt, discoveryCutoff),
+          eq(activityLog.action, TIER1_CLOSE_ACTION),
+          eq(activityLog.action, TIER2_CLOSE_ACTION),
+        ),
         or(
           and(eq(issues.status, "done"), or(gte(activityLog.createdAt, windowStart), unpaidLandingDebt())),
           and(
@@ -361,12 +370,18 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
     );
 }
 
+function isDelegatedTier1Close(row: CandidateRow): boolean {
+  if (row.action !== TIER1_CLOSE_ACTION) return false;
+  const details = readRecord(row.details);
+  return details?.landingDelegated === true ||
+    /\blanding-delegated\b/.test(readString(details?.reason) ?? "");
+}
+
+function isTierClose(row: CandidateRow): boolean {
+  return row.action === TIER1_CLOSE_ACTION || row.action === TIER2_CLOSE_ACTION;
+}
+
 /**
- * Qualify raw discovery rows: retain the latest transition-of-record per issue,
- * a done card inside lookback or this sweep's blocked draft park (retained past
- * lookback), and a decision-carried skip or arming-refusal reason. Mirrors the
- * SQL WHERE before measurement.
- *
  * SUP-15953: `discoveryCutoff` is the WIDER of the verdict grace and the
  * re-enqueue grace, so a recently ejected PR is a candidate here. Verdict
  * eligibility is a separate, later check against `graceCutoff` (passed to
@@ -378,8 +393,29 @@ export function selectLandingCandidates(
   graceCutoff: Date,
   discoveryCutoff: Date = graceCutoff,
 ): CandidateRow[] {
+  const latestCloseByIssue = new Map<string, number>();
+  const latestDelegatedByIssue = new Map<string, number>();
+  for (const row of rows) {
+    const createdAt = row.createdAt.getTime();
+    if (isTierClose(row)) {
+      latestCloseByIssue.set(row.issue.id, Math.max(latestCloseByIssue.get(row.issue.id) ?? -Infinity, createdAt));
+    }
+    if (isDelegatedTier1Close(row)) {
+      latestDelegatedByIssue.set(row.issue.id, Math.max(latestDelegatedByIssue.get(row.issue.id) ?? -Infinity, createdAt));
+    }
+  }
   const latestByIssue = new Map<string, CandidateRow>();
   for (const row of rows) {
+    if (isTierClose(row) && !isDelegatedTier1Close(row)) continue;
+    if (isDelegatedTier1Close(row) && !row.landingDebtOwed) {
+      const createdAt = row.createdAt.getTime();
+      const details = readRecord(row.details);
+      if (createdAt !== latestDelegatedByIssue.get(row.issue.id) ||
+        createdAt !== latestCloseByIssue.get(row.issue.id) ||
+        createdAt > graceCutoff.getTime()) continue;
+      if (details?.landingDelegated === true &&
+        details.closeStatusVersion !== row.issue.statusVersion) continue;
+    }
     const existing = latestByIssue.get(row.issue.id);
     if (!existing || row.createdAt.getTime() > existing.createdAt.getTime()) {
       latestByIssue.set(row.issue.id, row);
@@ -394,7 +430,7 @@ export function selectLandingCandidates(
     const isDecisionCarried =
       readString(details?.reason)?.startsWith(DECISION_CARRIED_SKIP_REASON_PREFIX) === true;
     const isArmingRefused = readString(details?.refusalReason) !== null;
-    return isDecisionCarried || isArmingRefused || row.landingDebtOwed === true;
+    return isDecisionCarried || isArmingRefused || row.landingDebtOwed === true || isDelegatedTier1Close(row);
   });
 }
 

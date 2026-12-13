@@ -1469,7 +1469,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(res.body.details.remedy).toContain('"doneTier":');
 
       const statusRows = await db
-        .select({ status: issues.status })
+        .select({ status: issues.status, statusVersion: issues.statusVersion })
         .from(issues)
         .where(eq(issues.id, issueId));
       expect(statusRows[0]?.status).toBe("todo");
@@ -1537,6 +1537,33 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         { timeout: 5000 },
       );
       expect(audit).toHaveLength(1);
+    });
+
+    it("retains delegated landing debt when the accepted close reason exceeds the audit cap", async () => {
+      const { companyId, agentId, issueId, identifier, branchName } = await seedIssue("AGING");
+      currentActor = agentActor(companyId, agentId, await seedRun(companyId, agentId, issueId));
+      mockEvaluateDoneTransitionGuard.mockResolvedValue(deliveryAllowed(branchName));
+      mockGetByName.mockResolvedValue(null);
+      mockResolveSecretValue.mockResolvedValue(null);
+      await seedLinkedPrs(companyId, issueId, [
+        { owner: "TEA-Core", repo: "paperclip", number: 3158, state: "open", draft: false },
+      ]);
+      const res = await request(app).patch(`/api/issues/${identifier}`).send({
+        status: "done",
+        comment: `Closed at Tier 1 (landed, not liveness-probed): ${"No live consumer yet. ".repeat(20)}landing-delegated PR #3158; done-close-landing-backstop. Liveness unverified.`,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const [audit] = await db.select().from(activityLog).where(and(
+        eq(activityLog.entityId, issueId),
+        eq(activityLog.action, "issue.done_transition_tier1_close"),
+      ));
+      const [closedIssue] = await db.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issueId));
+      expect(audit?.details?.reason).not.toContain("landing-delegated");
+      expect(audit?.details).toMatchObject({ landingDelegated: true, closeStatusVersion: closedIssue?.statusVersion });
+      const afterGrace = new Date(Date.now() + 25 * 3600000);
+      const rows = await buildDiscoveryQuery(db, new Date(Date.now() - 86400000), afterGrace);
+      const selected = selectLandingCandidates(rows, new Date(Date.now() - 86400000), afterGrace);
+      expect(selected.map((row) => row.issue.id)).toContain(issueId);
     });
 
     it("AC3: Tier 2 acceptance-probe output closes the card and records its evidence", async () => {
