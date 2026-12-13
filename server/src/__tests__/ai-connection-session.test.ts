@@ -42,9 +42,9 @@ describe("AI pool session adoption", () => {
   });
   it("retains resets when the same edit also changes a setting the thread uses", async () => {
     const first = revision("revision-1", null, binding);
-    const edit = revision("revision-2", binding, pool, { adapterConfig: { model: "gpt-5.6-terra" } });
+    const edit = revision("revision-2", binding, pool, { adapterConfig: { model: "gpt-5.6-sol", provider: "acpx" } });
     expect(aiConnectionOnlyConfigRevision(edit)).toBe(false);
-    expect((await decision({ agentRuntimeConfig: { aiConnection: binding }, agentConfigRevision: aiConnectionRevisionMetadata(first) }, { agentConfigRevision: aiConnectionRevisionMetadata(edit), effectiveAdapterConfig: { ...config, model: "gpt-5.6-terra" } }, { revisions: [edit, first] })).reset).toBe(true);
+    expect((await decision({ agentRuntimeConfig: { aiConnection: binding }, agentConfigRevision: aiConnectionRevisionMetadata(first) }, { agentConfigRevision: aiConnectionRevisionMetadata(edit), effectiveAdapterConfig: { ...config, provider: "acpx" } }, { revisions: [edit, first] })).reset).toBe(true);
   });
   it("keeps the session when the same edit also renames the agent", async () => {
     const first = revision("revision-1", null, binding);
