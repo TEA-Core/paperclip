@@ -194,6 +194,7 @@ export function Projects() {
                         leading={<ProjectTile color={project.color ?? null} icon={project.icon ?? null} size="sm" />}
                         title={project.name}
                         subtitle={project.description?.trim() || undefined}
+                        reserveSubtitleSpace
                         to={projectUrl(project)}
                         className={state === "left" ? "group min-h-14 text-foreground/55" : "group min-h-14"}
                         trailing={

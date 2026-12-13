@@ -94,7 +94,7 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/ExternalObjectPill.tsx", content: "{valueLabel}" },
   { file: "components/ExternalObjectPill.tsx", content: "{labelText}" },
   { file: "components/issue-properties/external-object-rows.tsx", content: "{displayKey}</span>" },
-  { file: "components/issue-properties/external-object-rows.tsx", content: "{value}</span>" },
+  { file: "components/issue-properties/external-object-rows.tsx", content: "{value}\n        {figure ? (" },
   { file: "components/IssueRelatedWorkPanel.tsx", content: "{pill.displayTitle}" },
   { file: "components/EmailMessageCard.tsx", content: "{message.subject" },
   { file: "components/EmailTaskActivity.tsx", content: "{p.request.subject" },

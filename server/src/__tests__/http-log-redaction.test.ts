@@ -109,19 +109,12 @@ describe("HTTP logger redaction", () => {
     expect(log.res.statusCode).toBe(status);
     expect(log.req.url).toBe("/api/tool-gateway/tools/call");
     expect(log.req.headers["x-paperclip-tool-gateway-token"]).toBe("[Redacted]");
-    expect(log.reqBody.name).toBe("example.tool");
-    expect(log.reqBody.arguments.note).toBe("before [REDACTED:secret] after");
-    expect(log.reqBody.arguments.nested).toEqual([{ echo: "[REDACTED:secret]" }]);
+    expect(log.reqBody).toBe("[REDACTED]");
     if (failureMode === "context" || failureMode === "server-error") {
-      expect(log.errorContext.details.hint).toBe("retry [REDACTED:secret]");
+      expect(log.errorContext).toEqual({ name: "Error" });
     }
     if (status >= 500) {
-      expect(log.err.message).toBe("rejected [REDACTED:secret]");
-      expect(log.err.details.hint).toBe("retry [REDACTED:secret]");
-      expect(log.err.details.expiresAt).toBe("2026-01-02T03:04:05.000Z");
-      expect(log.err.details.callback).toBe("https://example.test/[REDACTED:secret]");
-      expect(log.err.details.value).toBe("diagnostic");
-      expect(log.err.details.deep.a.b.c.d.e.f.g).toBe("[REDACTED:secret]");
+      expect(log.err.message).toBe("Tool call failed");
     }
   });
 
@@ -1208,7 +1201,9 @@ describe("HTTP error logging of hostile details", () => {
     });
     const app = express();
     app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
-    app.post("/api/tool-gateway/tools/call", (_req, res) => {
+    // Exercise the generic error serializer; tool-call routes intentionally log
+    // only a fixed error marker and bypass hostile error details entirely.
+    app.post("/api/diagnostic-error", (_req, res) => {
       Object.assign(res, { err: new HttpError(502, "tool failed", { data: details() }) });
       res.status(502).json({ error: "tool failed" });
     });
@@ -1218,7 +1213,7 @@ describe("HTTP error logging of hostile details", () => {
       const listening = once(server, "listening");
       server.listen(0, "127.0.0.1");
       await listening;
-      expect((await request(server).post("/api/tool-gateway/tools/call")).status).toBe(502);
+      expect((await request(server).post("/api/diagnostic-error")).status).toBe(502);
       const health = await request(server).get("/health");
       expect(health.status).toBe(200);
       expect(health.body).toEqual({ ok: true });

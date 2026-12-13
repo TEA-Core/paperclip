@@ -391,6 +391,7 @@ function OrganizationIssues({
     <IssuesList
       key={archiveView === "archived" ? "archived" : undefined}
       issues={issues ?? []}
+      pagedIssuesProvided
       getArchiveAction={getArchiveAction}
       preloadTaskChats
       isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting" || statusFilter === null}
@@ -415,6 +416,8 @@ function OrganizationIssues({
       onSortChange={handleSortChange}
       hasMoreIssues={hasMoreServerIssues}
       onLoadMoreIssues={loadMoreServerIssues}
+      loadMoreIssuesError={issuesQuery.isFetchNextPageError ? issuesQuery.error : null}
+      onRetryLoadMoreIssues={loadMoreServerIssues}
       onStatusFilterChange={setStatusFilter}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
       searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy || inboxArchive || updatedBefore ? {

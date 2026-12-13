@@ -131,7 +131,7 @@ function ExternalObjectPropertyValue({ group }: { group: IssueExternalObjectGrou
         sizeClassName="h-3.5 w-3.5"
         label={`${providerLabel}: ${statusLabel}`}
       />
-      <span className="min-w-0 truncate">
+      <span className={cn("min-w-0 truncate", ANALYTICS_MASK_CLASS)}>
         {value}
         {figure ? (
           <>

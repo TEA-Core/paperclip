@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import { useSidebarNavExpanded } from "./SidebarNavItem";
 
 type SidebarSectionIcon = ComponentType<{ className?: string }>;
 
@@ -189,7 +190,26 @@ export function SidebarSection({
   menu,
   headerAction,
 }: SidebarSectionProps) {
+  const { collapsed, peeking } = useSidebar();
+  const forceExpanded = useSidebarNavExpanded();
+  const rail = collapsed && !peeking && !forceExpanded;
   const content = <div className="flex flex-col gap-0.5 mt-0.5">{children}</div>;
+
+  // In the collapsed rail, keep section icons reachable and replace the
+  // controls with a divider at the same vertical position as the header.
+  if (rail) {
+    return (
+      <div>
+        <div className="px-3 py-1.5 pointer-coarse:py-1">
+          <div className="flex min-h-6 items-center">
+            <span className="sr-only">{label}</span>
+            <div className="h-px w-full bg-border/60" aria-hidden="true" />
+          </div>
+        </div>
+        {content}
+      </div>
+    );
+  }
 
   if (collapsible) {
     return (

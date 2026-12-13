@@ -7,6 +7,10 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+/** Keep collapsed sidebar labels in flow so icon rows retain their height. */
+export const SIDEBAR_RAIL_HIDDEN_LABEL =
+  "block w-0 min-w-0 overflow-hidden whitespace-nowrap text-transparent select-none";
+
 export function asObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>

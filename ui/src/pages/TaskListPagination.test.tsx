@@ -45,13 +45,14 @@ vi.mock("@/lib/router", () => ({
 }));
 vi.mock("@/components/TaskList", async importOriginal => ({ ...await importOriginal<typeof import("@/components/TaskList")>(), TaskList: ({ items }: { items: { issue: Issue }[] }) => <>{items.map(({ issue }) => <span data-task key={issue.id}>{issue.title}</span>)}</> }));
 vi.mock("@/components/TaskListToolbar", () => ({ TaskListToolbar: () => null }));
-vi.mock("@/components/IssuesList", () => ({ IssuesList: ({ issues, pagedIssuesProvided, hasMoreIssues, isLoadingMoreIssues, onLoadMoreIssues, loadMoreIssuesError, onRetryLoadMoreIssues }: {
+vi.mock("@/components/IssuesList", () => ({ IssuesList: ({ issues, pagedIssuesProvided, hasMoreIssues, isLoadingMoreIssues, onLoadMoreIssues, loadMoreIssuesError, onRetryLoadMoreIssues, onStatusFilterChange }: {
   issues: Issue[]; pagedIssuesProvided: boolean; hasMoreIssues?: boolean; isLoadingMoreIssues?: boolean; onLoadMoreIssues?: () => void;
-  loadMoreIssuesError?: unknown; onRetryLoadMoreIssues?: () => void;
+  loadMoreIssuesError?: unknown; onRetryLoadMoreIssues?: () => void; onStatusFilterChange?: (statuses: string[]) => void;
 }) => {
+  useEffect(() => { onStatusFilterChange?.([]); }, [onStatusFilterChange]);
   useEffect(() => {
-    if (route.autoScroll && hasMoreIssues && !isLoadingMoreIssues) onLoadMoreIssues?.();
-  }, [hasMoreIssues, isLoadingMoreIssues, onLoadMoreIssues]);
+    if (route.autoScroll && hasMoreIssues && !isLoadingMoreIssues && !loadMoreIssuesError) onLoadMoreIssues?.();
+  }, [hasMoreIssues, isLoadingMoreIssues, loadMoreIssuesError, onLoadMoreIssues]);
   return <div data-paged={pagedIssuesProvided}>{issues.map(issue => <span data-task key={issue.id}>{issue.title}</span>)}
     <TaskListPagination hasMore={!!hasMoreIssues} isLoadingMore={!!isLoadingMoreIssues} error={loadMoreIssuesError}
       loadMore={() => (onRetryLoadMoreIssues ?? onLoadMoreIssues)?.()} autoLoad={false} />
