@@ -368,6 +368,14 @@ export function workProductService(
       const writer: WorkProductLinkAuthor = typeof writerOrActor === "object" && writerOrActor !== null ? writerOrActor : { authorType: null, authorUserId: null, authorAgentId: null };
       const actorAgentId: string | null = actorAgentIdArg ?? (typeof writerOrActor === "string" ? writerOrActor : writer.authorAgentId ?? null);
       const row = await db.transaction(async (tx) => {
+        const [location] = await tx.select({ companyId: issueWorkProducts.companyId, issueId: issueWorkProducts.issueId })
+          .from(issueWorkProducts).where(eq(issueWorkProducts.id, id));
+        if (!location) return null;
+        // Completion takes the owning task lock before reading deliverables.
+        // Match that order for restoration, moves, and primary promotions.
+        await lockWorkProductIssues(tx, [location, {
+          companyId: patch.companyId ?? location.companyId, issueId: patch.issueId ?? location.issueId,
+        }]);
         // SUP-25804 (release assurance F1): a promotion must take the issue's
         // work-product row locks in ascending-id order BEFORE locking its
         // target; locking the target first is exactly the opposing-lock cycle
@@ -375,18 +383,13 @@ export function workProductService(
         // lock-free for the same reason, and the locked re-read below
         // refreshes the row once the deterministic lock is held.
         if (patch.isPrimary === true) {
-          const domain = await tx
-            .select({ companyId: issueWorkProducts.companyId, issueId: issueWorkProducts.issueId })
-            .from(issueWorkProducts)
-            .where(eq(issueWorkProducts.id, id))
-            .then((rows) => rows[0] ?? null);
-          if (!domain) return null;
-          await lockIssueWorkProductsForPromotion(tx, domain.companyId, domain.issueId);
+          await lockIssueWorkProductsForPromotion(tx, location.companyId, location.issueId);
         }
         const existing = await tx
           .select()
           .from(issueWorkProducts)
-          .where(eq(issueWorkProducts.id, id))
+          .where(and(eq(issueWorkProducts.id, id), eq(issueWorkProducts.companyId, location.companyId),
+            eq(issueWorkProducts.issueId, location.issueId)))
           .for("update")
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;

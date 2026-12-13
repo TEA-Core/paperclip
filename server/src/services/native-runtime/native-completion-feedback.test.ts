@@ -185,6 +185,17 @@ describe("native final-response feedback", () => {
     expect(restored).toBe(true);
   });
 
+  it("serializes competing primary promotions without losing a primary or deadlocking", async () => {
+    const value = await fixture();
+    const products = await db.insert(issueWorkProducts).values(["First", "Second"].map(title => ({
+      companyId: value.companyId, issueId: value.issueId, type: "pull_request", provider: "github", title,
+      url: "https://github.com/example/project/pull/42", status: "active",
+    }))).returning();
+    await Promise.all(products.map(product => workProductService(db).update(product.id, { isPrimary: true }, null)));
+    const promoted = await db.select().from(issueWorkProducts).where(eq(issueWorkProducts.issueId, value.issueId));
+    expect(promoted.filter(product => product.isPrimary)).toHaveLength(1);
+  });
+
   it("aborts a stalled provider body without holding the task lock or completing the task", async () => {
     const value = await fixture();
     let observed!: () => void;
