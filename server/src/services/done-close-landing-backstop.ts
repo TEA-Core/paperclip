@@ -113,6 +113,7 @@ export const DONE_CLOSE_LANDING_DRAFT_STRANDED_ACTION = "issue.done_close_landin
 export const DONE_CLOSE_LANDING_ATTRIBUTED_ACTION = "issue.done_close_landing_attributed";
 const DECISION_CARRIED_SKIP_REASON_PREFIX = "open_linked_prs_decision_carried:";
 const SKIPPED_ACTION = "issue.done_transition_guard_skipped";
+const TIER1_CLOSE_ACTION = "issue.done_transition_tier1_close";
 
 export type DoneCloseLandingWakeup = (agentId: string, options: {
   source: "automation";
@@ -190,6 +191,7 @@ interface CandidateIssue {
 }
 
 interface CandidateRow {
+  action?: string;
   details: Record<string, unknown> | null;
   landingDebtOwed?: boolean;
   createdAt: Date;
@@ -290,7 +292,6 @@ function refusalKey(pr: string, headSha: string, ejectionReason: string): string
  * have landed and blocked cards parked by this sweep for an open draft.
  * Extracted so the exact WHERE predicate can be asserted in isolation (AC1).
  *
- * Two candidate sources, both first-class activity rows:
  *   1. decision-carried close: `issue.done_transition_guard_skipped` whose
  *      `details->>'reason'` carries the `open_linked_prs_decision_carried:`
  *      prefix (SUP-13352). The guard writes this row on a decision-carrying close
@@ -302,6 +303,7 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
   const issueIdAsText = sql<string>`${issues.id}::text`;
   return db
     .select({
+      action: activityLog.action,
       details: activityLog.details,
       landingDebtOwed: sql<boolean>`coalesce(${unpaidLandingDebt()}, false)`,
       createdAt: activityLog.createdAt,
@@ -345,6 +347,13 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
             sql`${activityLog.details}->>'reason' LIKE 'open_linked_prs_decision_carried:%'`,
           ),
           eq(activityLog.action, MERGE_ARMING_REFUSED_ON_CLOSE_ACTION),
+          and(
+            eq(activityLog.action, TIER1_CLOSE_ACTION),
+            or(
+              sql`${activityLog.details}->'landingDelegated' = 'true'::jsonb`,
+              sql`${activityLog.details}->>'reason' ~ ${"\\mlanding-delegated\\M"}`,
+            ),
+          ),
           unpaidLandingDebt(),
         ),
         lte(activityLog.createdAt, discoveryCutoff),
@@ -360,12 +369,14 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
     );
 }
 
+function isDelegatedTier1Close(row: CandidateRow): boolean {
+  if (row.action !== TIER1_CLOSE_ACTION) return false;
+  const details = readRecord(row.details);
+  return details?.landingDelegated === true ||
+    /\blanding-delegated\b/.test(readString(details?.reason) ?? "");
+}
+
 /**
- * Qualify raw discovery rows: retain the latest transition-of-record per issue,
- * a done card inside lookback or this sweep's blocked draft park (retained past
- * lookback), and a decision-carried skip or arming-refusal reason. Mirrors the
- * SQL WHERE before measurement.
- *
  * SUP-15953: `discoveryCutoff` is the WIDER of the verdict grace and the
  * re-enqueue grace, so a recently ejected PR is a candidate here. Verdict
  * eligibility is a separate, later check against `graceCutoff` (passed to
@@ -379,6 +390,8 @@ export function selectLandingCandidates(
 ): CandidateRow[] {
   const latestByIssue = new Map<string, CandidateRow>();
   for (const row of rows) {
+    if (isDelegatedTier1Close(row) && !row.landingDebtOwed &&
+      row.createdAt.getTime() > graceCutoff.getTime()) continue;
     const existing = latestByIssue.get(row.issue.id);
     if (!existing || row.createdAt.getTime() > existing.createdAt.getTime()) {
       latestByIssue.set(row.issue.id, row);
@@ -393,7 +406,7 @@ export function selectLandingCandidates(
     const isDecisionCarried =
       readString(details?.reason)?.startsWith(DECISION_CARRIED_SKIP_REASON_PREFIX) === true;
     const isArmingRefused = readString(details?.refusalReason) !== null;
-    return isDecisionCarried || isArmingRefused || row.landingDebtOwed === true;
+    return isDecisionCarried || isArmingRefused || row.landingDebtOwed === true || isDelegatedTier1Close(row);
   });
 }
 
