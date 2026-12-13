@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -758,6 +759,7 @@ describe("LLM Wiki plugin scaffold", () => {
       "wiki_append_log",
       "wiki_update_index",
       "wiki_list_backlinks",
+      "wiki_reindex_backlinks",
       "wiki_list_pages",
     ]);
     expect(manifest.ui?.slots?.map((slot) => slot.type)).toEqual([
@@ -1522,6 +1524,197 @@ Duplicate headings receive stable suffixes.
       wikiId: "default",
     });
     expect(pages.content).toBe("No pages indexed yet.");
+  });
+
+  it("indexes canonical Obsidian aliases, fragments and duplicate targets alongside legacy links", async () => {
+    const harness = createTestHarness({ manifest });
+    const contents = [
+      "# Links",
+      "[[concepts/target|Target]] [[wiki/concepts/target.md#Details|Again]]",
+      "[[concepts/fragment#Section]] [[entities/other.md]] [[index]]",
+      "[legacy](index.md#top) [log](log.md) [instructions](AGENTS.md) [idea](IDEA.md)",
+      "[markdown](wiki/concepts/target.md#heading) wiki/entities/other.md",
+    ].join("\n");
+    await plugin.definition.setup(harness.ctx);
+    await harness.executeTool("wiki_write_page", {
+      companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md", contents, create: true,
+    });
+    const page = harness.dbExecutes.find((entry) => entry.sql.includes("INSERT INTO") && entry.sql.includes("wiki_pages"));
+    expect(JSON.parse(String(page?.params?.[7]))).toEqual([
+      "AGENTS.md", "IDEA.md", "index.md", "log.md",
+      "wiki/concepts/fragment.md", "wiki/concepts/target.md", "wiki/entities/other.md", "wiki/index.md",
+    ]);
+  });
+
+  it.each([
+    ["empty or fragment-only", "[[]] [[#Heading]] [[ |label]]"],
+    ["absolute", "[[/outside]]"],
+    ["backslash", "[[concepts\\outside]]"],
+    ["scheme", "[[https://example.com]] [[mailto:hello]]"],
+    ["traversal", "[[../outside]] [[concepts/../outside]] [[./outside]]"],
+  ])("does not index invalid Obsidian targets: %s", async (_kind, links) => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    await harness.executeTool("wiki_write_page", {
+      companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md", contents: `# Links\n[[valid]] ${links}`, create: true,
+    });
+    const page = harness.dbExecutes.find((entry) => entry.sql.includes("INSERT INTO") && entry.sql.includes("wiki_pages"));
+    expect(JSON.parse(String(page?.params?.[7]))).toEqual(["wiki/valid.md"]);
+  });
+
+  it("reindexes only the selected company's wiki space from current bytes without writes or revisions", async () => {
+    const harness = createTestHarness({ manifest });
+    const selected = wikiSpaceRow({ id: "selected-space", slug: "research", wikiId: "knowledge", pathPrefix: "spaces/research" });
+    const rows = [
+      { companyId: COMPANY_ID, wikiId: "knowledge", spaceId: "selected-space", path: "wiki/index.md", backlinks: ["wiki/stale.md"] },
+      { companyId: OTHER_COMPANY_ID, wikiId: "knowledge", spaceId: "selected-space", path: "wiki/index.md", backlinks: ["wiki/foreign.md"] },
+      { companyId: COMPANY_ID, wikiId: "other", spaceId: "selected-space", path: "wiki/index.md", backlinks: ["wiki/other-wiki.md"] },
+      { companyId: COMPANY_ID, wikiId: "knowledge", spaceId: "other-space", path: "wiki/index.md", backlinks: ["wiki/other-space.md"] },
+    ];
+    const inScope = (sql: string, params: unknown[] | undefined, row: typeof rows[number]) =>
+      (!sql.includes("company_id = $1") || row.companyId === params?.[0]) &&
+      (!sql.includes("wiki_id = $2") || row.wikiId === params?.[1]) &&
+      (!sql.includes("space_id = $3") || row.spaceId === params?.[2]);
+    harness.ctx.db.query = async <T,>(sql: string, params?: unknown[]) => {
+      if (sql.includes("wiki_spaces")) return params?.[0] === COMPANY_ID && params?.[1] === "knowledge" && params?.[2] === "research" ? [selected] as T[] : [];
+      if (sql.includes("wiki_pages")) return rows.filter((row) => inScope(sql, params, row)) as T[];
+      return [];
+    };
+    const execute = harness.ctx.db.execute.bind(harness.ctx.db);
+    harness.ctx.db.execute = async (sql, params) => {
+      if (sql.includes("SET backlinks")) {
+        for (const row of rows.filter((row) => inScope(sql, params, row) && row.path === params?.[4])) {
+          row.backlinks = JSON.parse(String(params?.[3]));
+        }
+      }
+      return execute(sql, params);
+    };
+    const reads: string[] = [];
+    harness.ctx.localFolders.readText = async (companyId, folderKey, path) => {
+      expect(companyId).toBe(COMPANY_ID);
+      expect(folderKey).toBe("wiki-root");
+      reads.push(path);
+      return "# Current disk bytes\n[[concepts/target#Section|Target]]";
+    };
+    const writes = captureWikiWrites(harness);
+    await plugin.definition.setup(harness.ctx);
+    const start = harness.dbExecutes.length;
+    const result = await harness.executeTool<{ data: { status: string; updated: number; failed: unknown[] } }>("wiki_reindex_backlinks", {
+      companyId: COMPANY_ID, wikiId: "knowledge", spaceSlug: "research",
+    });
+    expect(result.data).toMatchObject({ status: "ok", updated: 1, failed: [] });
+    expect(reads).toEqual(["spaces/research/wiki/index.md"]);
+    expect(rows.map((row) => row.backlinks)).toEqual([
+      ["wiki/concepts/target.md"], ["wiki/foreign.md"], ["wiki/other-wiki.md"], ["wiki/other-space.md"],
+    ]);
+    expect(writes).toEqual([]);
+    expect(harness.dbExecutes.slice(start).filter((entry) => !entry.sql.includes("SET backlinks"))).toEqual([]);
+  });
+
+  it("reports failed reindex reads and updates while retaining successful pages", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.ctx.db.query = async <T,>(sql: string) => sql.includes("wiki_pages")
+      ? ["wiki/a.md", "wiki/b.md", "wiki/c.md"].map((path) => ({ path })) as T[] : [];
+    harness.ctx.localFolders.readText = async (_companyId, _folderKey, path) => {
+      if (path === "wiki/a.md") throw new Error("read denied");
+      return "[[concepts/target]]";
+    };
+    const execute = harness.ctx.db.execute.bind(harness.ctx.db);
+    harness.ctx.db.execute = async (sql, params) => {
+      if (sql.includes("SET backlinks") && params?.[4] === "wiki/b.md") throw new Error("update failed");
+      return execute(sql, params);
+    };
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.executeTool<{
+      error?: string; data: { status: string; updated: number; failed: Array<{ path: string; error: string }> };
+    }>("wiki_reindex_backlinks", { companyId: COMPANY_ID, wikiId: "default" });
+    expect(result.error).toContain("2");
+    expect(result.data).toMatchObject({
+      status: "partial", updated: 1,
+      failed: [{ path: "wiki/a.md", error: "read denied" }, { path: "wiki/b.md", error: "update failed" }],
+    });
+    expect(harness.dbExecutes.filter((entry) => entry.sql.includes("SET backlinks")).map((entry) => entry.params?.[4])).toEqual(["wiki/c.md"]);
+  });
+
+  it("refuses reindexing an unknown space without reading pages", async () => {
+    const harness = createTestHarness({ manifest });
+    const reads: string[] = [];
+    harness.ctx.localFolders.readText = async (_companyId, _folderKey, path) => { reads.push(path); return ""; };
+    await plugin.definition.setup(harness.ctx);
+    await expect(harness.executeTool("wiki_reindex_backlinks", {
+      companyId: COMPANY_ID, wikiId: "default", spaceSlug: "missing",
+    })).rejects.toThrow("LLM Wiki space not found");
+    expect(reads).toEqual([]);
+  });
+
+  it("requires a company before reindexing", async () => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    await expect(harness.executeTool("wiki_reindex_backlinks", { wikiId: "default" })).rejects.toThrow("companyId is required");
+    expect(harness.dbQueries).toEqual([]);
+  });
+
+  it("reports an empty reindex as complete and propagates index query failures", async () => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.executeTool<{ data: { status: string; updated: number; failed: unknown[] } }>(
+      "wiki_reindex_backlinks", { companyId: COMPANY_ID, wikiId: "default" },
+    );
+    expect(result.data).toMatchObject({ status: "ok", updated: 0, failed: [] });
+    harness.ctx.db.query = async <T,>(sql: string) => {
+      if (sql.includes("wiki_pages")) throw new Error("index unavailable");
+      return [] as T[];
+    };
+    await expect(harness.executeTool("wiki_reindex_backlinks", {
+      companyId: COMPANY_ID, wikiId: "default",
+    })).rejects.toThrow("index unavailable");
+  });
+
+  it("reports invalid registered reindex paths without reading outside wiki pages", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.ctx.db.query = async <T,>(sql: string) => sql.includes("wiki_pages") ? [{ path: "../outside.md" }] as T[] : [];
+    const reads: string[] = [];
+    harness.ctx.localFolders.readText = async (_companyId, _folderKey, path) => { reads.push(path); return "[[target]]"; };
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.executeTool<{ error?: string; data: { updated: number; failed: Array<{ path: string }> } }>(
+      "wiki_reindex_backlinks", { companyId: COMPANY_ID, wikiId: "default" },
+    );
+    expect(result.error).toBeTruthy();
+    expect(result.data.updated).toBe(0);
+    expect(result.data.failed.map((failure) => failure.path)).toEqual(["../outside.md"]);
+    expect(reads).toEqual([]);
+  });
+
+  it("keeps backlinks consistent when a page write races a reindex", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.ctx.db.query = async <T,>(sql: string) => sql.includes("wiki_pages") ? [{ path: "wiki/index.md" }] as T[] : [];
+    let backlinks: string[] = [];
+    let releaseUpdate!: () => void;
+    const updateGate = new Promise<void>((resolve) => { releaseUpdate = resolve; });
+    let updateStarted!: () => void;
+    const started = new Promise<void>((resolve) => { updateStarted = resolve; });
+    const execute = harness.ctx.db.execute.bind(harness.ctx.db);
+    harness.ctx.db.execute = async (sql, params) => {
+      if (sql.includes("SET backlinks")) {
+        updateStarted();
+        await updateGate;
+        backlinks = JSON.parse(String(params?.[3]));
+      } else if (sql.includes("INSERT INTO") && sql.includes("wiki_pages") && !sql.includes("wiki_page_revisions")) {
+        backlinks = JSON.parse(String(params?.[7]));
+      }
+      return execute(sql, params);
+    };
+    await plugin.definition.setup(harness.ctx);
+    await harness.ctx.localFolders.writeTextAtomic(COMPANY_ID, "wiki-root", "wiki/index.md", "# Old\n[[old]]");
+    const reindex = harness.executeTool("wiki_reindex_backlinks", { companyId: COMPANY_ID, wikiId: "default" });
+    await Promise.race([started, reindex]);
+    const write = harness.executeTool("wiki_write_page", {
+      companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md", contents: "# New\n[[new]]",
+    });
+    await nextTurn();
+    releaseUpdate();
+    await Promise.all([reindex, write]);
+    expect(backlinks).toEqual(["wiki/new.md"]);
   });
 
   it("lists the complete disk-backed page tree and reports truncation", async () => {

@@ -465,6 +465,20 @@ const manifest: PaperclipPluginManifestV1 = {
       }
     },
     {
+      name: "wiki_reindex_backlinks",
+      displayName: "Reindex Wiki Backlinks",
+      description: "Recompute backlinks from current indexed page files in one wiki space without rewriting files or creating revisions. Reports per-page failures. Operation agents should pass the issue's spaceSlug; omitting it uses the default space.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          companyId: { type: "string" },
+          wikiId: { type: "string" },
+          spaceSlug: { type: "string" }
+        },
+        required: ["companyId", "wikiId"]
+      }
+    },
+    {
       name: "wiki_list_pages",
       displayName: "List Wiki Pages",
       description: "Return the known page index from one wiki space's plugin metadata. Operation agents should pass the issue's spaceSlug; omitting it uses the default space.",
