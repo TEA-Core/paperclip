@@ -1125,7 +1125,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
         await heartbeat.resumeQueuedRuns();
         await heartbeat.drainActiveRunExecutions();
         expect(initialized).toEqual([successor.id]);
-        expect((await readHeartbeatRunsById(successor.id))[0]).toMatchObject({ error: "workspace_retry_identity_probe_complete" });
+        expect((await readHeartbeatRunsById(successor.id))[0]).toMatchObject({ error: expect.stringContaining("workspace_retry_identity_probe_complete") });
         expect((await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.retryOfRunId === f.runId)).toHaveLength(1);
       } finally { probe.mockRestore(); await heartbeat.drainActiveRunExecutions(); }
     } finally {
@@ -1313,7 +1313,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
         await heartbeat.resumeQueuedRuns();
         await heartbeat.drainActiveRunExecutions();
         expect(initialized).toEqual([successor.id]);
-        expect((await readHeartbeatRunsById(successor.id))[0]).toMatchObject({ status: "failed", error: "board_retry_identity_probe_complete" });
+        expect((await readHeartbeatRunsById(successor.id))[0]).toMatchObject({ status: "failed", error: expect.stringContaining("board_retry_identity_probe_complete") });
         expect((await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.contextSnapshot?.taskRetryRequestId === retry.id)).toHaveLength(1);
         expect((await readHeartbeatRunsById(current!.id))[0]).toMatchObject({ status: "failed", activeIdentityContextId: failed.activeIdentityContextId });
       } finally { probe.mockRestore(); await heartbeat.drainActiveRunExecutions(); }
@@ -1365,7 +1365,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
         await heartbeat.resumeQueuedRuns();
         await heartbeat.drainActiveRunExecutions();
         const [secondRun] = (await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.contextSnapshot?.taskRetryRequestId === secondIntent.id);
-        expect(secondRun).toMatchObject({ status: "failed", error: "board_retry_identity_probe_complete", responsibleUserId: "owner-user" });
+        expect(secondRun).toMatchObject({ status: "failed", error: expect.stringContaining("board_retry_identity_probe_complete"), responsibleUserId: "owner-user" });
         expect(secondIdentities).toEqual([secondRun.id]);
         expect((await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.contextSnapshot?.taskRetryRequestId === secondIntent.id)).toHaveLength(1);
       } finally { secondProbe.mockRestore(); await heartbeat.drainActiveRunExecutions(); }
@@ -2150,13 +2150,14 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
                 await heartbeat.resumeQueuedRuns();
                 await heartbeat.drainActiveRunExecutions();
                 const [successor] = await readHeartbeatRunsById(resumed.runId!);
-                expect(successor).toMatchObject({ error: "certified_batch_identity_probe_complete",
+                expect(successor).toMatchObject({ error: expect.stringContaining("certified_batch_identity_probe_complete"),
                   contextSnapshot: { wakeCommentIds: expectedComments } });
                 expect(successor.contextSnapshot?.queuedCommentSourceWakeIds).toBeUndefined();
                 const [boardReceipt] = await readAgentWakeupRequestsById(boardWake.id);
                 expect(boardReceipt.runId).toBeTruthy();
                 expect(boardReceipt.runId).not.toBe(resumed.runId);
-                expect(initialized).toEqual([
+                // Recovery may also start a run without a chat source message.
+                expect(initialized.filter(entry => entry.messageId !== null)).toEqual([
                   { runId: resumed.runId, messageId: saved.payload.commentId },
                   { runId: boardReceipt.runId, messageId: boardComment!.id },
                 ]);

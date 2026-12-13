@@ -394,8 +394,9 @@ export function buildContinuationSummaryMarkdown(input: {
   const modelError = summarizeRunErrorForModel(
     run.error ? withoutSqlStatementText(run.error, readRunFailureCause(run.resultJson)) : run.error, terminalFailureCategory);
   const recentActions = [
-    `Run \`${run.id}\` finished with status \`${run.status}\`${run.finishedAt ? ` at ${run.finishedAt.toISOString()}` : ""}.`,
+    `The latest run finished with status \`${run.status}\`${run.finishedAt ? ` at ${run.finishedAt.toISOString()}` : ""}.`,
     summaryLine,
+    ...readVerification(run.resultJson),
   ];
   if (modelError) {
     recentActions.push(`Latest run error${run.errorCode ? ` (${run.errorCode})` : ""}: ${truncateText(modelError, 500)}`);

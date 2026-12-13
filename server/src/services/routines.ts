@@ -3883,7 +3883,10 @@ export function routineService(
         if (!trigger.enabled || (!trigger.setupPending && routine.status !== "active")) throw conflict("Routine trigger is not active");
         const recordDelivery = async (status: "received" | "rejected") => {
           const receivedAt = new Date().toISOString();
-          await txDb.update(routineTriggers).set({ lastWebhookDelivery: { status, receivedAt, test: trigger.setupPending } }).where(eq(routineTriggers.id, trigger.id));
+          const previous = trigger.setupPending
+            ? trigger.lastWebhookDelivery?.test ? trigger.lastWebhookDelivery.previous ?? null : trigger.lastWebhookDelivery ?? null
+            : undefined;
+          await txDb.update(routineTriggers).set({ lastWebhookDelivery: { status, receivedAt, test: trigger.setupPending, ...(trigger.setupPending ? { previous } : {}) } }).where(eq(routineTriggers.id, trigger.id));
           await logActivityInTransaction(txDb, {
             companyId: routine.companyId, actorType: "system", actorId: "routine-webhook",
             action: trigger.setupPending ? `routine.webhook_test_${status}` : `routine.webhook_${status}`,
