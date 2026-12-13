@@ -144,6 +144,8 @@ A healthy open carrier without an auto-merge arm or merge-queue entry remains el
 
 The existing landing backstop also discovers these standalone delegated closes after the full 24-hour landing grace. It uses the same bounded, head-authorized re-enqueue and per-PR escalation, blocked disposition, and best-effort assignee wake as decision-carried closes. A lost arm is surfaced through this aging path, not through a separate arm-loss detector or a new close-time refusal. Existing head, ownership, child-carrier and ejection refusals remain in force.
 
+The typed audit also records the close's status version. The backstop acts on a delegated audit only when it is the card's latest close and its status version still matches, so reopening the card and closing it through Tier 2 or another Tier-1 mode cannot revive the earlier carrier obligation. A later delegated re-close starts its own full 24-hour grace; it never falls back to an older delegated audit.
+
 Legacy Tier-1 close audits qualify when their retained reason contains the `landing-delegated` token. Historical truncated reasons with neither the token nor the typed marker remain unselected; they cannot safely be distinguished from other Tier-1 closes. This path does not reconstruct those historical declarations.
 
 ## Record-only Tier 2 pass contradictions
