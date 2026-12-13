@@ -952,6 +952,36 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          if (retryReason === EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON && issueId) {
+            const [occupiedRetry] = await tx
+              .select()
+              .from(heartbeatRuns)
+              .where(and(
+                eq(heartbeatRuns.companyId, run.companyId),
+                eq(heartbeatRuns.agentId, run.agentId),
+                eq(heartbeatRuns.issueId, issueId),
+                eq(heartbeatRuns.scheduledRetryReason, retryReason),
+                inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]),
+              ))
+              .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
+              .limit(1);
+            if (occupiedRetry) {
+              if (occupiedRetry.wakeupRequestId) {
+                await tx.update(agentWakeupRequests).set({
+                  coalescedCount: sql`${agentWakeupRequests.coalescedCount} + 1`,
+                  updatedAt: now,
+                }).where(and(
+                  eq(agentWakeupRequests.companyId, run.companyId),
+                  eq(agentWakeupRequests.id, occupiedRetry.wakeupRequestId),
+                ));
+              }
+              return {
+                outcome: "scheduled",
+                run: occupiedRetry,
+                reusedExisting: true,
+              };
+            }
+          }
           if (transientIssueId !== null) {
             if (transientIssueId !== issueId)
               await tx.execute(
