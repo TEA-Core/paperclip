@@ -2203,13 +2203,13 @@ async function loadTier1RepoFields(
   };
 }
 
-export async function loadOwnDraftPredicate(
+export async function loadOwnPullRequestPredicate(
   db: Db,
   issue: { id: string; companyId: string; identifier: string | null },
   prs: LinkedPullRequest[],
 ): Promise<(pr: LinkedPullRequest) => boolean> {
   const identifier = issue.identifier?.toLowerCase() ?? null;
-  if (!identifier || !prs.some((pr) => pr.draft)) return () => false;
+  if (!identifier || prs.length === 0) return () => false;
   let deliveryBranch: string | null = null;
   let branchIsOwn = false;
   let deliveryRepo: string | null = null;
@@ -2224,7 +2224,6 @@ export async function loadOwnDraftPredicate(
     if (ownership.legitimate && ownership.branch !== null) deliveryBranch = ownership.branch.toLowerCase();
     branchIsOwn = ownership.branchIsOwn;
   } catch {
-    // An unresolved delivery identity is not proof that a linked draft belongs to this card.
   }
   return (pr) =>
     deliveryRepo !== null &&
@@ -2679,7 +2678,7 @@ async function proveLandingDelegated(
         hydration.hydrated &&
         live.cachedState === "open" &&
         live.draft &&
-        (await loadOwnDraftPredicate(db, issue, [live]))(live)
+        (await loadOwnPullRequestPredicate(db, issue, [live]))(live)
       ) {
         return refuseTier1(
           `head_draft: linked PR #${number} is an open draft; promote it out of draft before closing this card done.`,
@@ -7998,7 +7997,7 @@ async function evaluateDoneTransitionGuardCore(
       prs: staleOpenUnverifiable.map((p) => p.displayName).join(", "),
     });
   }
-  const isOwnDraft = await loadOwnDraftPredicate(db, issue, resolvedPrs);
+  const isOwnDraft = await loadOwnPullRequestPredicate(db, issue, resolvedPrs.filter((pr) => pr.draft));
   const openPrs = resolvedPrs.filter(
     (p) =>
       p.cachedState === "open" &&
