@@ -255,8 +255,6 @@ function resolveWorktreeRuntimeContext(): WorktreeRuntimeContext | null {
   const defaultLayoutHome = operatorOrLayout("PAPERCLIP_WORKTREES_DIR") === null && homeDir === fallback.homeDir;
   const exportedWorktreeHome = exportedHomeMatch && (defaultLayoutHome || explicitOwnDatabase);
   if (explicitEmbeddedDir) claimed = { ...claimed, embeddedPostgresDataDir: explicitEmbeddedDir };
-  // An explicit database qualifies only that database, not a custom home's
-  // logs, objects or backup retention. Bind those to this checkout's state.
   if (!defaultLayoutHome && explicitOwnDatabase) {
     const stateRoot = path.join(plan.stateDir, "instances", instanceId);
     claimed = {
@@ -708,7 +706,6 @@ export function maybeRepairLegacyWorktreeConfigAndEnvFiles(): {
   setBootDerivedEnv("PAPERCLIP_CONFIG", effectiveContext.configPath);
   setBootDerivedEnv("PAPERCLIP_CONTEXT", effectiveContext.contextPath);
   setBootDerivedEnv("PAPERCLIP_WORKTREE_NAME", effectiveContext.worktreeName);
-  // Without a config, consumers would otherwise fall back to the exempt home.
   if (!fs.existsSync(effectiveContext.configPath)) {
     if (operatorEnvValue("PAPERCLIP_STORAGE_LOCAL_DIR") === undefined) {
       setBootDerivedEnv("PAPERCLIP_STORAGE_LOCAL_DIR", effectiveContext.storageDir);
