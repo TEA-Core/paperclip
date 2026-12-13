@@ -950,7 +950,7 @@ for (const [label, modeArgs, lane] of [
   ["general-server-without-chat-or-native-runner", ["--mode", "general", "--group", "general-server-without-chat-or-native-runner", "--shard-index", "0", "--shard-count", "12"], "general"],
   ["general-chat", ["--mode", "general", "--group", "general-chat", "--shard-index", "0", "--shard-count", "2"], "general"],
   ["serialized", ["--mode", "serialized", "--shard-index", "4", "--shard-count", "9"], "serialized"],
-]) test(`${label} files overlap only when their database fixtures are isolated`, { skip: process.platform === "win32" }, () => {
+]) test(`${label} uses safe file concurrency for its shared resources`, { skip: process.platform === "win32" }, () => {
   const parallelWorkers = defaultServerParallelWorkers(lane);
   const directory = mkdtempSync(path.join(os.tmpdir(), "native-file-workers-"));
   const receipt = path.join(directory, "args.json");
@@ -975,13 +975,14 @@ for (const [label, modeArgs, lane] of [
   `);
   chmodSync(fakePnpm, 0o755);
   try {
-    for (const [databaseEnv, workers] of [
+    for (const [databaseEnv, configuredWorkers] of [
       [{}, parallelWorkers],
       [{ PAPERCLIP_TEST_DATABASE_URL: "postgresql://shared/test" }, 1],
       [{ PAPERCLIP_ISSUE_RECOVERY_TEST_DATABASE_URL: "postgresql://shared/recovery_test" }, 1],
       [{ PAPERCLIP_TEST_POSTGRES_ADMIN_URL: "postgresql://owned/postgres" }, parallelWorkers],
       [{ PAPERCLIP_VITEST_MAX_WORKERS: "2" }, 2],
     ]) {
+      const workers = label === "general-server-native-runner" ? 1 : configuredWorkers;
       const env = workflowEnv({
         PATH: `${directory}${path.delimiter}${process.env.PATH}`,
         PAPERCLIP_CI_PROFILE: "false",

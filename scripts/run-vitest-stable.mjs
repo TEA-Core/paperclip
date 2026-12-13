@@ -753,10 +753,10 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     );
     await runVitest(
       ["--project", "@paperclipai/server",
-        // Each file owns its database, home, and processes. Keep cases serial,
-        // but overlap long real lease windows across isolated fork workers.
-        ...(hasSharedTestDatabase ? serializedServerVitestArgs
-          : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("general")}`]),
+        // Several suites build the same release binaries in beforeAll. Cargo
+        // serializes those builds on one target-directory lock, so running the
+        // files concurrently can leave every worker looking stalled to Vitest.
+        ...serializedServerVitestArgs,
         ...suites],
       `native runner vertical-slice suite${shardSuffix}`,
     );
