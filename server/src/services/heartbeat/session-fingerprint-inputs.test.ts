@@ -166,6 +166,7 @@ async function freshness(next: Partial<MetadataInput>, compatible: Partial<Metad
 
 describe("session fingerprint keeps sessions across non-thread changes", () => {
   it.each<[string, Partial<MetadataInput>]>([
+    ["the model selected for the next turn", withAdapterConfig({ model: "model-b" })],
     ["a new config revision, even one that restores the same values",
       { agentConfigRevision: { id: "revision-2", changedKeys: ["adapterConfig"], configRevisionAt: "2099-01-02T00:00:00.000Z" } }],
     ["a revision of display-only agent fields", { agentConfigRevision: { id: "revision-3", changedKeys: ["name", "icon"], configRevisionAt: "2099-01-03T00:00:00.000Z" } }],
@@ -192,7 +193,6 @@ describe("session fingerprint keeps sessions across non-thread changes", () => {
 
 describe("session fingerprint still resets for thread changes", () => {
   it.each<[string, Partial<MetadataInput>]>([
-    ["the model", withAdapterConfig({ model: "model-b" })],
     ["the provider", withAdapterConfig({ provider: "opencode" })],
     ["the active provider's permission mode", withAdapterConfig({ codexPermissionMode: "on-request" })],
     ["the lifecycle mode", withAdapterConfig({ lifecycleMode: "per_turn" })],
@@ -212,6 +212,8 @@ describe("session fingerprint still resets for thread changes", () => {
 
 describe("legacy session fingerprints", () => {
   it("reproduces the fingerprint saved before non-thread inputs left it", async () => {
+    // The fork's stored fingerprint format is v2; legacy composition still
+    // reproduces the pre-projection inputs within that format.
     const input: MetadataInput = {
       adapterType: "paperclip_runner",
       effectiveAdapterConfig: { provider: "codex", model: "model-a", codexPermissionMode: "never", lifecycleMode: "warm", idleTimeoutMs: 60000, timeoutSec: 0, graceSec: 15, opencodePermissionMode: "allow" },
@@ -224,9 +226,9 @@ describe("legacy session fingerprints", () => {
       agentConfigRevision: { id: "r1", changedKeys: ["adapterConfig"], configRevisionAt: "2099-01-01T00:00:00.000Z" },
     };
     expect((await buildEffectiveRunSessionConfigMetadata({ ...input, legacyComposition: true })).fingerprint)
-      .toBe("v1:sha256:1fbf35727ca022f7abe258b6277419c7fb19f6f911d7b02e52670681479528b5");
+      .toBe("v2:sha256:c849879a473ae0997e9ab1d25d36e3aa0218063627b322722a66099ffcb3c5a4");
     expect((await buildEffectiveRunSessionConfigMetadata({ ...input, adapterType: "codex_local", legacyComposition: true })).fingerprint)
-      .toBe("v1:sha256:59f18fe1541c686ab9d29476b1b0525ab492053ab7b4d5fbd910a5b7503ca203");
+      .toBe("v2:sha256:e26f712b0a393c27d5dd38386db7816ed925ecb2e8c74147977cacf4a791d23b");
   });
 
   it("accepts a session saved with the legacy composition for the same inputs, once", async () => {

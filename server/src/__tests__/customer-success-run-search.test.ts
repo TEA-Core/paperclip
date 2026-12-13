@@ -14,12 +14,14 @@ describe("customer-success runs.search", () => {
   let db: schema.Db;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let directory: string;
+  let keyDirectory: string;
   const storage = {} as unknown as StorageService;
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), "cs-run-search-test-"));
+    keyDirectory = await mkdtemp(join(tmpdir(), "cs-run-search-key-test-"));
     vi.stubEnv("PAPERCLIP_HOME", directory);
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(keyDirectory, "master.key"));
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
     database = await startEmbeddedPostgresTestDatabase("customer-success-run-search-");
     db = schema.createDb(database.connectionString);
@@ -29,6 +31,7 @@ describe("customer-success runs.search", () => {
     await database?.cleanup();
     vi.unstubAllEnvs();
     if (directory) await rm(directory, { recursive: true, force: true });
+    if (keyDirectory) await rm(keyDirectory, { recursive: true, force: true });
   });
 
   it("catches hidden platform errors inside succeeded runs, reports co-occurrence, and redacts excerpts", async () => {

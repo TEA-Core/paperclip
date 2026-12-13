@@ -3250,8 +3250,14 @@ export function buildSessionConfigCategoryValues(input: {
       ...(input.agentIdentityKeyId ? { agentIdentityKeyId: input.agentIdentityKeyId } : {}),
       ...(legacy ? { agentConfigRevision: input.agentConfigRevision } : {}),
     },
-    adapterConfig: projectSessionAdapterConfigCategoryValue(input.effectiveAdapterConfig),
-    agentRuntimeConfig: input.agentRuntimeConfig,
+    // Legacy composition must reproduce the fork's stored v2 projection;
+    // new runner sessions additionally drop upstream's non-thread inputs.
+    adapterConfig: projectSessionAdapterConfigCategoryValue(
+          !legacy && input.adapterType === "paperclip_runner"
+            ? paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig)
+            : input.effectiveAdapterConfig,
+        ),
+    agentRuntimeConfig: legacy ? input.agentRuntimeConfig : sessionAgentRuntimeConfig(input.agentRuntimeConfig),
     instructions: input.instructions,
     issueOverrides: input.issueOverrides,
     workspaceConfig,

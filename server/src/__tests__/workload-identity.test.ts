@@ -63,6 +63,7 @@ describe("company workload identity issuer", () => {
   let db: Db;
   let database: { connectionString: string; cleanup: () => Promise<void> };
   let directory: string;
+  let keyDirectory: string;
   let clock: Date;
   const service = () => workloadIdentityService(db, { now: () => clock });
 
@@ -90,9 +91,10 @@ describe("company workload identity issuer", () => {
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), "paperclip-workload-identity-"));
+    keyDirectory = await mkdtemp(join(tmpdir(), "paperclip-workload-identity-key-"));
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(keyDirectory, "master.key"));
     vi.stubEnv("PAPERCLIP_PUBLIC_URL", ORIGIN);
     database = externalDatabase
       ? { connectionString: externalDatabase, cleanup: () => closeRegisteredClients(externalDatabase) }
@@ -104,6 +106,7 @@ describe("company workload identity issuer", () => {
     await database?.cleanup();
     vi.unstubAllEnvs();
     await rm(directory, { recursive: true, force: true });
+    await rm(keyDirectory, { recursive: true, force: true });
   });
 
   beforeEach(() => {
