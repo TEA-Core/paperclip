@@ -115,27 +115,27 @@ test.describe.serial("dark-mode Apps surfaces", () => {
     await healthy?.close();
   });
 
-  test("sidebar says Connectors and links to /apps", async ({ page }) => {
+  test("sidebar says Plugins and links to /apps", async ({ page }) => {
     await forceDark(page);
     await page.goto(`/${seed.prefix}/issues`);
     await page.getByRole("button", { name: "More workspace pages", exact: true }).click();
-    const connectorsLink = page.getByRole("link", { name: "Connectors", exact: true });
+    const connectorsLink = page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Plugins", exact: true });
     await expect(connectorsLink).toBeVisible({ timeout: 30_000 });
     await expect(connectorsLink).toHaveAttribute("href", new RegExp(`/${seed.prefix}/apps$`));
   });
 
-  test("apps list dark mode with attention banner", async ({ page }) => {
+  test("plugins list dark mode with an attention marker", async ({ page }) => {
     await forceDark(page);
     await page.goto(`/${seed.prefix}/apps/connections`);
-    await expect(page.getByRole("heading", { name: "Connectors" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("main").getByText("Plugins", { exact: true })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText(/needs attention/i).first()).toBeVisible({ timeout: 30_000 });
     await page.screenshot({ path: `${SCREENSHOT_DIR}/apps-nav-01-apps-dark.png`, fullPage: true });
   });
 
-  test("attention details dark mode", async ({ page }) => {
+  test("attention account details dark mode", async ({ page }) => {
     await forceDark(page);
-    await page.goto(`/${seed.prefix}/apps/connections`);
-    await expect(page.getByRole("heading", { name: "Connectors" })).toBeVisible({ timeout: 30_000 });
+    await page.goto(`/${seed.prefix}/apps/${brokenId}/permissions`);
+    await expect(page.getByRole("heading").first()).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText(/connect ECONNREFUSED/i).first()).toBeVisible({ timeout: 30_000 });
     await page.screenshot({ path: `${SCREENSHOT_DIR}/apps-nav-02-attention-dark.png`, fullPage: true });
   });
@@ -146,7 +146,7 @@ test.describe.serial("dark-mode Apps surfaces", () => {
     await expect(page.getByRole("heading", { name: "Advanced setup" })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText(/Paste the MCP config snippet/i).first()).toBeVisible({ timeout: 20_000 });
     await page.getByRole("button", { name: "More workspace pages", exact: true }).click();
-    await expect(page.getByRole("link", { name: "Connectors" })).toBeVisible();
+    await expect(page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Plugins", exact: true })).toBeVisible();
     await page.keyboard.press("Escape");
     await page.screenshot({ path: `${SCREENSHOT_DIR}/apps-nav-03-advanced-run-dark.png`, fullPage: true });
 
@@ -168,7 +168,7 @@ test.describe.serial("dark-mode Apps surfaces", () => {
     await expect(page.locator('a[href$="/activity"]', { hasText: "Audit" })).toBeVisible();
     await expect(page.getByRole("link", { name: "Applications", exact: true })).toHaveCount(0);
     // Apps section lives in the same sidebar now.
-    await expect(page.locator('a[href$="/apps"]', { hasText: "Connectors" })).toBeVisible();
+    await expect(page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Plugins", exact: true })).toBeVisible();
     await page.screenshot({ path: `${SCREENSHOT_DIR}/apps-nav-05-developer-overview-dark.png`, fullPage: true });
   });
 
@@ -184,13 +184,16 @@ test.describe.serial("dark-mode Apps surfaces", () => {
     await expect(page.getByRole("heading", { name: "QA Renamed App" })).toBeVisible({ timeout: 20_000 });
 
     await page.goto(`/${seed.prefix}/apps`);
+    const attentionPlugin = page.getByRole("listitem").filter({ has: page.getByText("Needs attention", { exact: true }) });
+    await attentionPlugin.getByRole("heading").getByRole("button").click();
     await page.getByRole("button", { name: "Manage QA Renamed App connection" }).click();
     await page.getByRole("menuitem", { name: "Remove connection" }).click();
     await page.screenshot({ path: `${SCREENSHOT_DIR}/apps-nav-06-danger-zone-dark.png`, fullPage: true });
     await page.getByRole("button", { name: "Remove connection" }).click();
-    await expect(page).toHaveURL(new RegExp(`/${seed.prefix}/apps$`), { timeout: 20_000 });
     await expect(page.getByText("Connection removed").first()).toBeVisible({ timeout: 20_000 });
-    await expect(page.getByRole("heading", { name: "Connectors" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Manage QA Renamed App connection" })).toHaveCount(0);
+    await page.goto(`/${seed.prefix}/apps`);
+    await expect(page.getByRole("main").getByText("Plugins", { exact: true })).toBeVisible();
     await page.screenshot({ path: `${SCREENSHOT_DIR}/apps-nav-07-after-remove-dark.png`, fullPage: true });
   });
 });
