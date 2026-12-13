@@ -77,6 +77,7 @@ async function deleteAllFixtureRows(db: ReturnType<typeof createDb>) {
   await db.delete(heartbeatRuns);
   await db.delete(agentWakeupRequests);
   await db.delete(agentRuntimeState);
+  await db.delete(routines);
   await db.delete(issues);
   await db.delete(agents);
   await db.delete(companySkills);

@@ -7762,6 +7762,143 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const hasResolvablePriorSessionWorkspace =
               await resolveHasResolvablePriorSessionWorkspace(tx as unknown as Db);
 
+            let effectivePreflightStrategy: string | null = resolvedStrategy;
+            if (
+              resolvedMode === "isolated_workspace" &&
+              resolvedStrategy === "git_worktree" &&
+              !(issue.projectId ?? projectId) &&
+              !issue.projectWorkspaceId &&
+              !reuseRequest.existingExecutionWorkspaceAvailable &&
+              !hasResolvablePriorSessionWorkspace
+            ) {
+              const settingsRow = await tx
+                .select({
+                  defaultEnvironmentId:
+                    instanceSettingsTable.defaultEnvironmentId,
+                  general: instanceSettingsTable.general,
+                })
+                .from(instanceSettingsTable)
+                .where(eq(instanceSettingsTable.singletonKey, "default"))
+                .then((rows) => rows[0] ?? null);
+              const issuePolicyRow = await tx
+                .select({ executionPolicy: issues.executionPolicy })
+                .from(issues)
+                .where(
+                  and(
+                    eq(issues.id, issue.id),
+                    eq(issues.companyId, issue.companyId),
+                  ),
+                )
+                .then((rows) => rows[0] ?? null);
+              const trustPreset = resolveCoreTrustPreset({
+                companyId: agent.companyId,
+                agent: {
+                  companyId: agent.companyId,
+                  permissions: agent.permissions,
+                },
+                issue: {
+                  companyId: issue.companyId,
+                  executionPolicy: issuePolicyRow?.executionPolicy ?? null,
+                },
+                run: {
+                  companyId: agent.companyId,
+                  executionPolicy: enrichedContextSnapshot.executionPolicy,
+                },
+              });
+              const lowTrustIssueEnvironmentId =
+                trustPreset.kind === "low_trust_review"
+                  ? (parseIssueExecutionWorkspaceSettings(
+                      issue.executionWorkspaceSettings,
+                      { includeEnvironmentId: true },
+                    )?.environmentId ?? null)
+                  : null;
+              const executionMode = parseObject(
+                settingsRow?.general,
+              ).executionMode;
+              let environmentDriver: string | null = null;
+              if (
+                isExecutionForcedToKubernetes({
+                  executionMode:
+                    executionMode === "kubernetes" ? "kubernetes" : "any",
+                })
+              ) {
+                environmentDriver = "sandbox";
+              } else {
+                const selectedEnvironmentId =
+                  lowTrustIssueEnvironmentId ??
+                  agent.defaultEnvironmentId ??
+                  settingsRow?.defaultEnvironmentId ??
+                  null;
+                if (selectedEnvironmentId) {
+                  environmentDriver = await tx
+                    .select({ driver: environments.driver })
+                    .from(environments)
+                    .where(eq(environments.id, selectedEnvironmentId))
+                    .then((rows) => rows[0]?.driver ?? null);
+                }
+                if (
+                  experimentalSettings?.enableManagedSandboxOnly === true &&
+                  (environmentDriver === null || environmentDriver === "local")
+                ) {
+                  environmentDriver = "sandbox";
+                }
+              }
+              const candidateOwnArchivedTaskDirectory = Boolean(
+                issue.executionWorkspaceId &&
+                  existingExecutionWorkspace &&
+                  existingExecutionWorkspace.sourceIssueId === issue.id &&
+                  !existingExecutionWorkspace.projectWorkspaceId &&
+                  existingExecutionWorkspace.mode === "isolated_workspace" &&
+                  existingExecutionWorkspace.strategyType ===
+                    "project_primary" &&
+                  !existingExecutionWorkspace.repoUrl &&
+                  !existingExecutionWorkspace.branchName &&
+                  (existingExecutionWorkspace.status === "archived" ||
+                    existingExecutionWorkspace.status === "cleanup_failed") &&
+                  (readTaskDirectoryRetention(existingExecutionWorkspace) !==
+                    null ||
+                    existingExecutionWorkspace.cleanupReason?.startsWith(
+                      "issue_terminal",
+                    ) === true),
+              );
+              const reopenableOwnArchivedTaskDirectory =
+                candidateOwnArchivedTaskDirectory &&
+                !(await tx
+                  .select({ id: issues.id })
+                  .from(issues)
+                  .where(
+                    and(
+                      eq(issues.companyId, issue.companyId),
+                      eq(
+                        issues.executionWorkspaceId,
+                        issue.executionWorkspaceId!,
+                      ),
+                      ne(issues.id, issue.id),
+                    ),
+                  )
+                  .limit(1)
+                  .then((rows) => rows.length > 0));
+              if (
+                shouldUseIsolatedTaskDirectory({
+                  trustPreset: trustPreset.kind,
+                  environmentDriver,
+                  mode: resolvedMode,
+                  hasProjectWorkspace: false,
+                  projectWorkspaceId: issue.projectWorkspaceId,
+                  hasSelectedExecutionWorkspace:
+                    (Boolean(issue.executionWorkspaceId) ||
+                      reuseRequest.requestedShouldReuseExisting) &&
+                    !reopenableOwnArchivedTaskDirectory,
+                  workspaceStrategies: [
+                    agentConfig.workspaceStrategy,
+                    issueSettings?.workspaceStrategy,
+                  ],
+                })
+              ) {
+                effectivePreflightStrategy = "project_primary";
+              }
+            }
+
             if (
               isUnrunnableWorktreeCombo({
                 issue: {
@@ -7772,7 +7909,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     issue.executionWorkspacePreference,
                 },
                 resolvedMode,
-                resolvedStrategy,
+                resolvedStrategy: effectivePreflightStrategy,
                 reusableExecutionWorkspaceAvailable:
                   reuseRequest.existingExecutionWorkspaceAvailable,
                 hasResolvablePriorSessionWorkspace,
