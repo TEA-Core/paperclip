@@ -514,7 +514,10 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     });
     await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).rejects.toMatchObject({ status: 429, details: { state: "failed", actionId: expect.any(String) } });
     const [limitedAction] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.providerActionId, `slack-tool:${binding.issueId}:${limited.idempotencyKey}`)));
-    await executeConnectorTool(db, binding, "slack_post_message", limited);
+    // Fork: a replayed failure remains an error until the explicit retry deadline.
+    await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).rejects.toMatchObject({
+      status: 429, details: { replayed: true },
+    });
     expect(postFetch.mock.calls.filter(call => String(call[0]).endsWith("/chat.postMessage"))).toHaveLength(1);
     await db.update(chatActions).set({ result: { ...limitedAction.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, limitedAction.id));
     await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).resolves.toMatchObject({ status: "completed" });
@@ -530,7 +533,10 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     await expect(executeConnectorTool(db, binding, "slack_post_message", uncertain)).rejects.toMatchObject({ details: { state: "uncertain" } });
     const [uncertainAction] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.providerActionId, `slack-tool:${binding.issueId}:${uncertain.idempotencyKey}`)));
     const countBefore = postFetch.mock.calls.length;
-    await executeConnectorTool(db, binding, "slack_post_message", uncertain);
+    // An uncertain send cannot become success-shaped merely by replaying it.
+    await expect(executeConnectorTool(db, binding, "slack_post_message", uncertain)).rejects.toMatchObject({
+      details: { replayed: true },
+    });
     expect(postFetch.mock.calls).toHaveLength(countBefore);
     const receiptSettled = vi.fn();
     const unsubscribeReceipt = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatPublications, receiptSettled);
