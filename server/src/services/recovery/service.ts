@@ -11292,7 +11292,10 @@ export function recoveryService(
         let settlingUntil: Date | null = null;
         for (const runId of new Set([issue.checkoutRunId, issue.executionRunId])) {
           const lockRun = runId ? runById.get(runId) : undefined;
-          if (lockRun && !settlingUntil) settlingUntil = await terminalRunSettlingUntil(issue.companyId, lockRun.id, lockRun);
+          // A live silent author is released by the fork's silence lapse, not terminal settlement.
+          if (lockRun && TERMINAL_HEARTBEAT_RUN_STATUSES.has(lockRun.status) && !settlingUntil) {
+            settlingUntil = await terminalRunSettlingUntil(issue.companyId, lockRun.id, lockRun);
+          }
         }
         if (settlingUntil) {
           opts?.onDeferredDeadline?.(settlingUntil.getTime());
