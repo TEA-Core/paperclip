@@ -283,7 +283,11 @@ const configPath =
   process.env.PAPERCLIP_CONFIG ?? path.join(instanceRoot, "config.json");
 const logsDir = path.join(instanceRoot, "logs");
 const storageDir = path.join(instanceRoot, "data", "storage");
-const masterKeyPath = path.join(instanceRoot, "secrets", "master.key");
+// Agent workspaces can access PAPERCLIP_HOME, so the encrypted-secrets key must
+// live outside that tree. Keep the default beside the throwaway home while
+// allowing CI and callers to provide their own isolated path.
+const masterKeyPath =
+  process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE ?? `${homeDir}-secrets/master.key`;
 
 fs.mkdirSync(logsDir, { recursive: true });
 fs.mkdirSync(storageDir, { recursive: true });
