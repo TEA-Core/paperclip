@@ -12,6 +12,7 @@ export async function activityToastIdentity(
   db: Db,
   companyId: string,
   payload: Record<string, unknown>,
+  includeNotificationContent = true,
 ) {
   const actorType = typeof payload.actorType === "string" ? payload.actorType : null;
   const actorId = typeof payload.actorId === "string" ? payload.actorId : null;
@@ -30,7 +31,7 @@ export async function activityToastIdentity(
         .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
         .limit(1);
       issueIdentifier = issue?.identifier ?? null;
-      issueTitle = issue?.title ?? null;
+      if (includeNotificationContent) issueTitle = issue?.title ?? null;
     } catch (err) {
       logger.warn({ err, companyId, issueId }, "task toast identifier lookup failed");
     }
@@ -38,7 +39,7 @@ export async function activityToastIdentity(
   const details = payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
     ? payload.details as Record<string, unknown> : {};
   let notificationDetails = activityToastDetails(payload.action, { ...details, bodySnippet: undefined });
-  if (issueId) {
+  if (issueId && includeNotificationContent) {
     try {
       let bodySnippet: string | undefined;
       if (payload.action === "issue.comment_added" && typeof details.commentId === "string") {
@@ -58,9 +59,8 @@ export async function activityToastIdentity(
       logger.warn({ err, companyId, issueId }, "task notification content redaction failed");
     }
   }
-  const identity = { ...actorIdentity, ...(issueId ? {
-    issueIdentifier, issueTitle, notificationDetails,
-  } : {}) };
+  const identity = { ...actorIdentity, ...(issueId ? { issueIdentifier } : {}),
+    ...(issueId && includeNotificationContent ? { issueTitle, notificationDetails } : {}) };
   if (!actorId) return identity;
 
   if (actorType === "agent") {
@@ -88,12 +88,12 @@ export async function activityToastIdentity(
   return identity;
 }
 
-export function createActivityToastIdentity(db: Db) {
+export function createActivityToastIdentity(db: Db, includeNotificationContent = true) {
   const identities = new WeakMap<LiveEvent, Promise<Awaited<ReturnType<typeof activityToastIdentity>>>>();
   return (event: LiveEvent) => {
     let identity = identities.get(event);
     if (!identity) {
-      identity = activityToastIdentity(db, event.companyId, event.payload);
+      identity = activityToastIdentity(db, event.companyId, event.payload, includeNotificationContent);
       identities.set(event, identity);
     }
     return identity;

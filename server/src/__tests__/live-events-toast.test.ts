@@ -168,15 +168,20 @@ describe("authenticated activity notifications", () => {
       activity("visible", "issue.comment_added", { commentId: "comment-1", bodySnippet: "Ready for review", changes, secret: "private token" });
       await delivery;
       expect(messages).toHaveLength(2);
-      expect(messages[0].payload).toMatchObject({ issueTitle: "Fix task notifications", notificationDetails: {
-        source: "comment", status: "done", statusFrom: "in_progress", descriptionChanged: true,
-      } });
-      expect(messages[1].payload).toMatchObject({ issueTitle: "Fix task notifications", notificationDetails: {
-        commentId: "comment-1", bodySnippet: "Ready for review", status: "done", statusFrom: "in_progress", descriptionChanged: true,
-      } });
       if (deploymentMode === "authenticated") {
-        expect(messages[1].payload).not.toHaveProperty("details");
+        for (const message of messages) {
+          expect(message.payload).not.toHaveProperty("details");
+          expect(message.payload).not.toHaveProperty("issueTitle");
+          expect(message.payload).not.toHaveProperty("notificationDetails");
+        }
         expect(JSON.stringify(messages)).not.toMatch(/private token|private old|private new|Spoofed|Hidden comment/);
+      } else {
+        expect(messages[0].payload).toMatchObject({ issueTitle: "Fix task notifications", notificationDetails: {
+          source: "comment", status: "done", statusFrom: "in_progress", descriptionChanged: true,
+        } });
+        expect(messages[1].payload).toMatchObject({ issueTitle: "Fix task notifications", notificationDetails: {
+          commentId: "comment-1", bodySnippet: "Ready for review", status: "done", statusFrom: "in_progress", descriptionChanged: true,
+        } });
       }
     } finally {
       socket.terminate();
@@ -322,8 +327,14 @@ describe("authenticated activity notifications", () => {
       activity("visible");
       await first;
       expect(messages).toHaveLength(1);
-      expect(messages[0].payload).toMatchObject({ action: "issue.created", entityType: "issue", entityId: "visible", issueIdentifier: "PAP-1234", issueTitle: "Fix task notifications", notificationDetails: {}, actorType: "user", actorId: "viewer", actorName: "Alex Example", actorImage: "/alex.png" });
-      if (deploymentMode === "authenticated") expect(messages[0].payload).not.toHaveProperty("details");
+      expect(messages[0].payload).toMatchObject({ action: "issue.created", entityType: "issue", entityId: "visible", issueIdentifier: "PAP-1234", actorType: "user", actorId: "viewer", actorName: "Alex Example", actorImage: "/alex.png" });
+      if (deploymentMode === "authenticated") {
+        expect(messages[0].payload).not.toHaveProperty("details");
+        expect(messages[0].payload).not.toHaveProperty("issueTitle");
+        expect(messages[0].payload).not.toHaveProperty("notificationDetails");
+      } else {
+        expect(messages[0].payload).toMatchObject({ issueTitle: "Fix task notifications", notificationDetails: {} });
+      }
       const second = once(socket, "message");
       activity("visible", "agent");
       await second;
@@ -337,8 +348,12 @@ describe("authenticated activity notifications", () => {
       } });
       await third;
       expect(messages[2].payload.taskIdentityChanged).toBe(true);
-      expect(messages[2].payload.notificationDetails).toEqual({ titleChanged: true });
-      if (deploymentMode === "authenticated") expect(JSON.stringify(messages[2].payload)).not.toContain("Secret new title");
+      if (deploymentMode === "authenticated") {
+        expect(messages[2].payload).not.toHaveProperty("notificationDetails");
+        expect(JSON.stringify(messages[2].payload)).not.toContain("Secret new title");
+      } else {
+        expect(messages[2].payload.notificationDetails).toEqual({ titleChanged: true });
+      }
     } finally {
       socket.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -303,6 +303,7 @@ export function setupLiveEventsWebSocketServer(
   const liveEventVisibility = createLiveEventIssueVisibility(db);
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);
+  const readActivityAttribution = createActivityToastIdentity(db, false);
   const cleanupByClient = new Map<WsSocket, () => void>();
   const aliveByClient = new Map<WsSocket, boolean>();
 
@@ -418,7 +419,11 @@ export function setupLiveEventsWebSocketServer(
           : event;
       }
       if (event.type === "agent.session.goal.changed") return issueId ? event : null;
-      if (event.type === "activity.logged") return { ...event, payload: {
+      if (event.type === "activity.logged") {
+        // The authenticated company bus carries attribution and identifiers.
+        // Notification content is read through the viewer-filtered HTTP path.
+        const attribution = issueId ? await readActivityAttribution(event) : {};
+        return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
         // A handoff can attach the first case to a task. Its already-authorized
         // task identity lets an empty cases panel refresh without exposing content.
@@ -428,9 +433,10 @@ export function setupLiveEventsWebSocketServer(
         ...(payload.entityType === "issue"
           ? { taskIdentityChanged: issueActivityChangesTaskIdentity(payload.action, payload.details) }
           : {}),
-        ...(issueId ? await readActivityIdentity(event) : {}),
+        ...attribution,
         ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads),
-      } };
+        } };
+      }
       if (event.type === "agent.status") return { ...event, payload: { agentId: payload.agentId, status: payload.status } };
       if (event.type === "agent.runtime_state.updated") return { ...event, payload: { agentId: payload.agentId } };
       if (event.type === "external_object.updated") return { ...event, payload: { externalObjectId: payload.externalObjectId } };

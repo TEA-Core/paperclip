@@ -336,9 +336,14 @@ describe("live-event run read boundaries", () => {
       for (const body of [`Review ${registered} now`, `${"x".repeat(110)} ${registered} now`, `${homedir()}/notify.txt Authorization: Bearer header-fixture-value`]) {
         const [comment] = await db.insert(issueComments).values({ companyId, issueId, body, authorAgentId: agent.id }).returning();
         const payload = await deliver(comment.id, body);
-        const expected = await redactActivityDetails(db, await registry.redactForIssue(companyId, issueId, { issueTitle: `Review ${registered}`, bodySnippet: body }));
-        expect(payload.issueTitle).toBe(expected?.issueTitle);
-        expect(payload.notificationDetails.bodySnippet).toBe(expected?.bodySnippet);
+        if (deploymentMode === "authenticated") {
+          expect(payload).not.toHaveProperty("issueTitle");
+          expect(payload).not.toHaveProperty("notificationDetails");
+        } else {
+          const expected = await redactActivityDetails(db, await registry.redactForIssue(companyId, issueId, { issueTitle: `Review ${registered}`, bodySnippet: body }));
+          expect(payload.issueTitle).toBe(expected?.issueTitle);
+          expect(payload.notificationDetails.bodySnippet).toBe(expected?.bodySnippet);
+        }
         expect(JSON.stringify(payload)).not.toContain(registered);
         expect(JSON.stringify(payload)).not.toContain(registered.slice(0, 9));
       }
@@ -351,27 +356,33 @@ describe("live-event run read boundaries", () => {
         const [bytes] = await message;
         return JSON.parse(bytes.toString()).payload;
       };
-      const maskedTitle = await redactActivityDetails(db, await registry.redactForIssue(companyId, issueId, { issueTitle: titleWithPath }));
+      const maskedTitle = deploymentMode === "local_trusted"
+        ? await redactActivityDetails(db, await registry.redactForIssue(companyId, issueId, { issueTitle: titleWithPath }))
+        : null;
       for (const action of ["issue.created", "issue.updated"]) {
         const payload = await deliverTitle(action);
-        expect(payload.issueTitle).toBe(maskedTitle?.issueTitle);
+        if (deploymentMode === "authenticated") expect(payload).not.toHaveProperty("issueTitle");
+        else expect(payload.issueTitle).toBe(maskedTitle?.issueTitle);
         expect(JSON.stringify(payload)).not.toContain(homedir());
       }
       await instanceSettingsService(db).updateGeneral({ censorUsernameInLogs: false });
       const unmaskedTitle = await registry.redactForIssue(companyId, issueId, { issueTitle: titleWithPath });
-      expect((await deliverTitle("issue.updated")).issueTitle).toBe(unmaskedTitle.issueTitle);
+      const unmaskedPayload = await deliverTitle("issue.updated");
+      if (deploymentMode === "authenticated") expect(unmaskedPayload).not.toHaveProperty("issueTitle");
+      else expect(unmaskedPayload.issueTitle).toBe(unmaskedTitle.issueTitle);
       await instanceSettingsService(db).updateGeneral({ censorUsernameInLogs: true });
       const foreignIssueId = randomUUID();
       await db.insert(issues).values({ id: foreignIssueId, companyId, title: "Other task" });
       const [foreign] = await db.insert(issueComments).values({ companyId, issueId: foreignIssueId, body: registered }).returning();
-      expect((await deliver(foreign.id, registered)).notificationDetails).not.toHaveProperty("bodySnippet");
+      expect((await deliver(foreign.id, registered)).notificationDetails?.bodySnippet).toBeUndefined();
       const [deleted] = await db.insert(issueComments).values({ companyId, issueId, body: registered, deletedAt: new Date() }).returning();
-      expect((await deliver(deleted.id, registered)).notificationDetails).not.toHaveProperty("bodySnippet");
+      expect((await deliver(deleted.id, registered)).notificationDetails?.bodySnippet).toBeUndefined();
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: registered }).returning();
       failRedaction = true;
       const refused = await deliver(comment.id, registered);
-      expect(refused.issueTitle).toBeNull();
-      expect(refused.notificationDetails).not.toHaveProperty("bodySnippet");
+      if (deploymentMode === "authenticated") expect(refused).not.toHaveProperty("issueTitle");
+      else expect(refused.issueTitle).toBeNull();
+      expect(refused.notificationDetails?.bodySnippet).toBeUndefined();
       expect(JSON.stringify(refused)).not.toContain(registered);
     } finally {
       await instanceSettingsService(db).updateGeneral({ censorUsernameInLogs: previousCensor });
@@ -400,7 +411,7 @@ describe("live-event run read boundaries", () => {
     } } }) as Db;
     const resolve = vi.spyOn(getSecretProvider("local_encrypted"), "resolveVersion");
     const server = createServer();
-    const wss = setupLiveEventsWebSocketServer(server, observedDb, { deploymentMode: "authenticated",
+    const wss = setupLiveEventsWebSocketServer(server, observedDb, { deploymentMode: "local_trusted",
       resolveCloudActor: async () => ({ userId: viewer, companyIds: [companyId] }) });
     server.listen(0, "127.0.0.1"); await once(server, "listening");
     const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`;
@@ -451,7 +462,7 @@ describe("live-event run read boundaries", () => {
     } } }) as Db;
     const resolve = vi.spyOn(getSecretProvider("local_encrypted"), "resolveVersion");
     const server = createServer();
-    const wss = setupLiveEventsWebSocketServer(server, observedDb, { deploymentMode: "authenticated",
+    const wss = setupLiveEventsWebSocketServer(server, observedDb, { deploymentMode: "local_trusted",
       resolveCloudActor: async () => ({ userId: viewer, companyIds: [companyId] }) });
     server.listen(0, "127.0.0.1"); await once(server, "listening");
     const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
