@@ -34,6 +34,7 @@ for (const mobile of [false, true]) test(`a rich task uses one stable loading fr
     } }));
     await json(await request.post(`/api/issues/${fixture.issue.id}/interactions`, { data: {
       kind: "request_confirmation", title: "Review the saved patch", continuationPolicy: "none",
+      addresseeUserId: "local-board",
       payload: { version: 1, prompt: "Approve the saved findings?", acceptLabel: "Approve patch", rejectLabel: "Request changes" },
     } }));
     await page.route("**/api/workspace-preferences/me", async route => {

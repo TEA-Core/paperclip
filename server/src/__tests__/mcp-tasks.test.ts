@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -239,10 +240,11 @@ const support = await getEmbeddedPostgresTestSupport();
   async function setup(server: ReturnType<typeof taskServer>, input: { askFirst?: string[] } = {}) {
     const [org] = await db.insert(companies).values({ name: `Tasks ${randomUUID()}`, issuePrefix: `T${randomUUID().slice(0, 5)}` }).returning();
     await db.insert(companyMemberships).values({ companyId: org.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" });
+    await seedReachableUser(db, org.id, actor.actorId);
     const [agent] = await db.insert(agents).values({ companyId: org.id, name: "Task agent", role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {} }).returning();
     const [project] = await db.insert(projects).values({ companyId: org.id, name: "Tasks project" }).returning();
     const [issue] = await db.insert(issues).values({ companyId: org.id, projectId: project.id, title: "Ship it", status: "in_progress", assigneeAgentId: agent.id }).returning();
-    const [run] = await db.insert(heartbeatRuns).values({ companyId: org.id, agentId: agent.id, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue.id, projectId: project.id } }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: org.id, agentId: agent.id, responsibleUserId: actor.actorId, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue.id, projectId: project.id } }).returning();
     const options = { deploymentMode: "local_trusted" as const, deploymentExposure: "private" as const,
       remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 as const }], remoteHttpRequest: server.handle };
     const service = toolAccessService(db, options);

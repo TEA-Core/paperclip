@@ -190,7 +190,7 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     const { task } = await f.handoff();
     const question = await f.ask(task);
     await f.ask(f.scope);
-    await f.service.create(task, { kind: "request_confirmation", payload: { version: 1, prompt: "Approve quality?" } }, { userId: f.userId });
+    await f.service.create(task, { kind: "request_confirmation", addresseeUserId: f.userId, payload: { version: 1, prompt: "Approve quality?" } }, { userId: f.userId });
     const [unlinked] = await db.insert(issues).values({ companyId: f.companyId, title: "Unrelated task" }).returning();
     await f.ask(unlinked);
     const canonical = await attentionService(db).list(f.companyId, {
@@ -430,7 +430,7 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
       actor: { type: "board", userId: f.userId, source: "session", ignoreInstanceAdmin: true }, userId: f.userId,
     });
     expect(await list()).toMatchObject({ items: [{ id: `chat_handoff:${task.id}`, issueId: task.id, sourceRunId: runId, suggestionInteractionId: null }] });
-    const confirmation = await f.service.create(task, { kind: "request_confirmation", payload: { version: 1, prompt: "Approve quality?" } }, { userId: f.userId });
+    const confirmation = await f.service.create(task, { kind: "request_confirmation", addresseeAgentId: f.agentId, payload: { version: 1, prompt: "Approve quality?" } }, { userId: f.userId });
     await f.service.acceptInteraction(task, confirmation.id, {}, { userId: f.userId });
     expect((await f.receipts()).items).toHaveLength(1);
     await db.update(issues).set({ visibility: "private", privacyParentIssueId: null, privacyRootIssueId: task.id,
@@ -503,7 +503,7 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     const f = await seed();
     const { task } = await f.handoff();
     const target = await attach(f, task.id);
-    const confirmation = await f.service.create(task, { kind: "request_confirmation", payload: {
+    const confirmation = await f.service.create(task, { kind: "request_confirmation", addresseeUserId: f.userId, payload: {
       version: 1, prompt: "Approve this visual's quality?", target,
     } }, { userId: f.userId });
     await f.service.acceptInteraction(task, confirmation.id, {}, { userId: f.userId });
@@ -524,11 +524,11 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
     const f = await seed();
     const { task } = await f.handoff();
     const target = await attach(f, task.id);
-    await expect(f.service.create(task, { kind: "request_confirmation", payload: { version: 1, prompt: "Approve?",
+    await expect(f.service.create(task, { kind: "request_confirmation", addresseeUserId: f.userId, payload: { version: 1, prompt: "Approve?",
       target: { ...target, sha256: "b".repeat(64) } } }, { userId: f.userId })).rejects.toThrow("exact attachment bytes");
-    await expect(f.service.create(task, { kind: "request_confirmation", payload: { version: 1, prompt: "Approve?",
+    await expect(f.service.create(task, { kind: "request_confirmation", addresseeUserId: f.userId, payload: { version: 1, prompt: "Approve?",
       target: { ...target, issueId: f.conversationId } } }, { userId: f.userId })).rejects.toThrow("exact attachment bytes");
-    const confirmation = await f.service.create(task, { kind: "request_confirmation", payload: { version: 1, prompt: "Approve?", target } }, { userId: f.userId });
+    const confirmation = await f.service.create(task, { kind: "request_confirmation", addresseeUserId: f.userId, payload: { version: 1, prompt: "Approve?", target } }, { userId: f.userId });
     await db.delete(issueAttachments).where(eq(issueAttachments.id, target.attachmentId));
     await expect(f.service.acceptInteraction(task, confirmation.id, {}, { userId: f.userId })).rejects.toThrow();
     expect((await f.service.getById(confirmation.id))?.status).toBe("expired");

@@ -21,6 +21,7 @@ import { runningProcesses } from "../../adapters/index.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
+import { seedReachableUser } from "./reachable-user.js";
 
 export type QueuedCommentsDb = ReturnType<typeof createDb>;
 
@@ -115,6 +116,8 @@ export function createIssueQueuedCommentsHarness(prefix = "paperclip-queued-comm
         membershipRole: "operator",
       },
     ]);
+    await seedReachableUser(db, companyId, "queue-owner");
+    await seedReachableUser(db, companyId, "other-operator");
     await db.insert(agentWakeupRequests).values({
       id: wakeId,
       companyId,

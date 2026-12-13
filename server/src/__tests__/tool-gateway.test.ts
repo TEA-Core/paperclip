@@ -15,6 +15,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   activityLog,
   agents,
+  authUsers,
   agentWakeupRequests,
   companySecretBindings,
   companySecrets,
@@ -89,7 +90,7 @@ type Db = ReturnType<typeof createDb>;
 type ToolGatewayServiceOptions = NonNullable<Parameters<typeof createToolGatewayService>[1]>;
 
 async function createCompany(db: Db) {
-  return db
+  const company = await db
     .insert(companies)
     .values({
       name: `Gateway ${randomUUID()}`,
@@ -97,6 +98,8 @@ async function createCompany(db: Db) {
     })
     .returning()
     .then((rows) => rows[0]!);
+  await createActiveMember(db, company.id, "board-user");
+  return company;
 }
 
 async function createAgent(db: Db, companyId: string, permissions: Record<string, unknown> = {}) {
@@ -139,6 +142,7 @@ async function createIssueAndRun(db: Db, companyId: string, agentId: string) {
       agentId,
       invocationSource: "assignment",
       status: "running",
+      responsibleUserId: "board-user",
       contextSnapshot: { issueId: issue.id, projectId: project.id },
     })
     .returning()
@@ -147,6 +151,8 @@ async function createIssueAndRun(db: Db, companyId: string, agentId: string) {
 }
 
 async function createActiveMember(db: Db, companyId: string, userId: string) {
+  await db.insert(authUsers).values({ id: userId, name: "Gateway reviewer", email: `${randomUUID()}@example.test`,
+    createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
   await db.insert(companyMemberships).values({
     companyId,
     principalType: "user",
@@ -7351,6 +7357,30 @@ rl.on("line", (line) => {
       status: "pending",
       continuationPolicy: "wake_assignee",
     });
+  });
+
+  it("settles a recorded approval when connected credential preparation refuses its recipient", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    await db.update(heartbeatRuns).set({ responsibleUserId: "missing-reviewer" }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: "missing-reviewer", status: "active", membershipRole: "member" });
+    const remote = await createRemoteMcpTool(db, company.id, { toolName: "update_note", riskLevel: "write" });
+    await db.update(toolConnections).set({ credentialPolicy: "per_user" }).where(eq(toolConnections.id, remote.connection.id));
+    await db.delete(connectionGrants).where(eq(connectionGrants.connectionId, remote.connection.id));
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    await db.insert(toolPolicies).values({ companyId: company.id, name: "Review connected writes", policyType: "require_approval", selectors: { connectionId: remote.connection.id } });
+    const gateway = createTestToolGatewayService(db);
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    const tool = (await gateway.listToolsForSession(session.token)).find(item => item.connectionId === remote.connection.id)!;
+    expect(tool).toBeDefined();
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: { note: "review" } }))
+      .rejects.toMatchObject({ reasonCode: "interaction_unaddressable" });
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, company.id));
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, company.id));
+    expect(request).toMatchObject({ status: "cancelled", invocationId: invocation?.id });
+    expect(invocation).toMatchObject({ status: "denied", errorCode: "interaction_unaddressable" });
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.companyId, company.id))).toEqual([]);
   });
 
   it.each([1, 2])("wraps plugin tool discovery and execution behind the same gateway policy (%i copies)", async copies => {

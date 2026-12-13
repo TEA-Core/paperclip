@@ -5,6 +5,7 @@ import {
   agentWakeupRequests,
   agents,
   approvals,
+  authUsers,
   companies,
   companyMemberships,
   companySecrets,
@@ -52,6 +53,10 @@ export async function createRunFixture(db: ReturnType<typeof createDb>) {
     name: `Gateway ${randomUUID()}`,
     issuePrefix: `TG${randomUUID().slice(0, 6).toUpperCase()}`,
   }).returning().then((rows) => rows[0]!);
+  await db.insert(authUsers).values({ id: "board-user", name: "Board", email: `${randomUUID()}@example.test`,
+    createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+  await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: "board-user",
+    membershipRole: "owner", status: "active" });
   const agent = await db.insert(agents).values({
     companyId: company.id,
     name: `Gateway Agent ${randomUUID()}`,
@@ -72,6 +77,7 @@ export async function createRunFixture(db: ReturnType<typeof createDb>) {
     agentId: agent.id,
     invocationSource: "assignment",
     status: "running",
+    responsibleUserId: "board-user",
     contextSnapshot: { issueId: issue.id },
   }).returning().then((rows) => rows[0]!);
   return { company, agent, issue, run };

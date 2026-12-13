@@ -1099,6 +1099,42 @@ describe("issue thread interaction routes", () => {
     expect(mockInteractionService.create).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { name: "binds the source run owner", runOwner: "a1111111-1111-4111-8111-111111111111", explicit: null, expected: "a1111111-1111-4111-8111-111111111111", status: 201 },
+    { name: "refuses a plan with no run owner", runOwner: null, explicit: null, expected: null, status: 422 },
+    { name: "preserves a different explicit recipient", runOwner: "a1111111-1111-4111-8111-111111111111", explicit: "a2222222-2222-4222-8222-222222222222", expected: "a2222222-2222-4222-8222-222222222222", status: 201 },
+  ])("$name for an agent plan confirmation", async ({ runOwner, explicit, expected, status }) => {
+    const app = await createApp({ type: "agent", agentId: CREATED_AGENT_ID, companyId: "company-1", runId: RUN_1 });
+    mockRunAttribution.value = { runId: RUN_1, companyId: "company-1", agentId: CREATED_AGENT_ID, responsibleUserId: runOwner };
+    mockDbSelectWhere.mockImplementation(() => ({
+      then: async (resolve: (rows: unknown[]) => unknown) => resolve([mockRunAttribution.value]),
+      limit: () => Promise.resolve([{ responsibleUserId: runOwner }]),
+    }));
+    mockInteractionService.create.mockImplementationOnce(async (_issue, input) => {
+      if (!input.addresseeUserId) {
+        const { unprocessable } = await import("../errors.js");
+        throw unprocessable("This confirmation requires a reachable human addressee", {
+          code: "interaction_unaddressable", reason: "missing_human_addressee",
+        });
+      }
+      return { id: "plan-confirmation", kind: "request_confirmation", status: "pending", continuationPolicy: "none", payload: input.payload };
+    });
+    const res = await request(app)
+      .post(`/api/issues/${ISSUE_ID}/interactions`)
+      .send({ kind: "request_confirmation", continuationPolicy: "none",
+        ...(explicit ? { addresseeUserId: explicit } : {}),
+        payload: { version: 1, prompt: "Approve the plan?", target: {
+          type: "issue_document", key: "plan", revisionId: "a3333333-3333-4333-8333-333333333333", revisionNumber: 1,
+        } },
+      });
+    expect(res.status).toBe(status);
+    expect(mockInteractionService.create).toHaveBeenCalledWith(
+      expect.objectContaining({ id: ISSUE_ID }),
+      expect.objectContaining({ addresseeUserId: expected, sourceRunId: RUN_1 }),
+      expect.objectContaining({ agentId: CREATED_AGENT_ID }),
+    );
+  });
+
   it("accepts suggested tasks and wakes created assignees plus the current assignee", async () => {
     const app = await createApp();
 
@@ -2938,10 +2974,10 @@ describe("issue thread interaction routes", () => {
         idempotencyKey: "interaction:task-1",
         sourceRunId: RUN_1,
       }),
-      {
+      expect.objectContaining({
         agentId: CREATED_AGENT_ID,
         userId: null,
-      },
+      }),
     );
   });
 

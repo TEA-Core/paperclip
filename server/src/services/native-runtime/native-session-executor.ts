@@ -1,3 +1,4 @@
+import { isInteractionCreationRefusal, resolveConfirmationRunUser } from "../interaction-addressability.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
@@ -2330,13 +2331,15 @@ export async function synchronizeCompletedProviderPlan(input: {
     };
   }
   let confirmationId: string;
+  const addresseeUserId = await resolveConfirmationRunUser(input.db, input.execution.binding);
   try {
     const confirmation = await issueThreadInteractionService(input.db).create(
       {
         id: input.execution.binding.issueId,
         companyId: input.execution.binding.companyId,
       },
-      planReviewConfirmationInput({
+      {
+        ...planReviewConfirmationInput({
         issueId: input.execution.binding.issueId,
         documentId: current.id,
         revisionId: revision.id,
@@ -2344,14 +2347,21 @@ export async function synchronizeCompletedProviderPlan(input: {
         sourceRunId: input.execution.binding.runId,
         source: "provider_plan",
         idempotencyKey: `runner-plan-approval:v1:${input.execution.binding.runId}:${planId}:${providerRevision}:${digest}`,
-      }) as never,
+        }),
+        addresseeUserId,
+        resolverPolicy: "human_only",
+      } as never,
       {
         agentId: input.execution.binding.agentId,
         runId: input.execution.binding.runId,
       },
     );
     confirmationId = confirmation.id;
-  } catch {
+  } catch (error) {
+    // A plan revision is already durable. If its human approval cannot be
+    // addressed, fail the run through the existing error/recovery path instead
+    // of reporting a successful turn with no actionable review card.
+    if (isInteractionCreationRefusal(error)) throw error;
     return {
       eventId: input.event.sourceEventId,
       planId,

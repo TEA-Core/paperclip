@@ -5,6 +5,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentRuntimeState,
@@ -267,7 +268,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
         questions: [{ id: "scope", prompt: "Choose scope", selectionMode: "single", options: [{ id: "first", label: "First" }] }],
       },
     } : {
-      kind: "request_item_verdicts", resolverPolicy: "board_or_agents", payload: { version: 1,
+      kind: "request_item_verdicts", resolverPolicy: "board_or_agents", addresseeUserId: "queue-owner", payload: { version: 1,
         prompt: "Review the work",
         items: [{ id: "work", label: "Work" }],
       },

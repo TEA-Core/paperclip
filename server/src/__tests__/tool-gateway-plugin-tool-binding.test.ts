@@ -8,7 +8,9 @@ import {
   activityLog,
   agents,
   approvals,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -38,6 +40,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
+import { seedReachableUser } from "./helpers/reachable-user.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -170,6 +173,11 @@ async function createAgentFixture(db: TestDb, permissions: Record<string, unknow
     .returning()
     .then((rows) => rows[0]!);
   return { company, agent, issue, run };
+}
+
+async function addressApprovalRun(db: TestDb, companyId: string, runId: string) {
+  await seedReachableUser(db, companyId, "reviewer");
+  await db.update(heartbeatRuns).set({ responsibleUserId: "reviewer" }).where(eq(heartbeatRuns.id, runId));
 }
 
 // Mirrors the gateway's canonical JSON and the side-effect key format earlier
@@ -334,6 +342,8 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
     await db.delete(issues);
     await db.delete(projects);
     await db.delete(agents);
+    await db.delete(companyMemberships);
+    await db.delete(authUsers);
     await db.delete(companies);
   });
 
@@ -1756,6 +1766,7 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
   it("refuses a duplicate plugin write while its human approval is pending", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
     await allowBothPluginTools(db, company.id);
+    await addressApprovalRun(db, company.id, run.id);
     await db.insert(toolPolicies).values({
       companyId: company.id, name: "Ask before appending",
       policyType: "require_approval", priority: 1, selectors: { toolName: "a.b:wiki_append_log" },
@@ -1778,6 +1789,7 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
   it("dispatches one full identity when an expiring different approval releases its legacy key mid-retry", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
     await allowBothPluginTools(db, company.id);
+    await addressApprovalRun(db, company.id, run.id);
     const [ask] = await db.insert(toolPolicies).values({
       companyId: company.id, name: "Ask before appending",
       policyType: "require_approval", priority: 1, selectors: { toolName: "a.b:wiki_append_log" },
@@ -1870,6 +1882,7 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
   it("never re-requests an action a human declined", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
     await allowBothPluginTools(db, company.id);
+    await addressApprovalRun(db, company.id, run.id);
     await db.insert(toolPolicies).values({
       companyId: company.id,
       name: "Ask before wiki appends",

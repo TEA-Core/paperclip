@@ -1263,10 +1263,12 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     release(); await starting; await archived("review", next.id); await quiet();
   });
 
-  it("registers and cancels a deadline through ordinary interaction creation and withdrawal", async () => {
+  it("registers and cancels a deadline through ordinary question creation and withdrawal", async () => {
     const origin = await insertIssue(); await start(); await quiet();
     const service = issueThreadInteractionService(db);
-    const interaction = await service.create(origin, { kind: "request_confirmation", payload: { version: 1, prompt: "Approve the result?" } }, { userId: "board" });
+    const interaction = await service.create(origin, { kind: "ask_user_questions", payload: { version: 1, questions: [
+      { id: "approval", prompt: "Approve the result?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] },
+    ] } }, { userId: "board" });
     await settle(); expect(coordinator!.nextWakeAt()).not.toBeNull(); expect(await state("issue_thread_interaction", interaction.id)).toBeNull();
     await service.withdrawInteraction(origin, interaction.id, { reason: "No longer needed" }, { userId: "board" }); await quiet();
   });

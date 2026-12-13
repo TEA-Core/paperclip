@@ -18,6 +18,7 @@ import {
   builtInManagedResources,
   companies,
   companyMemberships,
+  authUsers,
   companySkillVersions,
   companySkills,
   createDb,
@@ -1958,6 +1959,10 @@ describeEmbeddedPostgres("built-in agents", () => {
 
   it("gates Reflection Coach proposal mutations until an accepted follow-up apply step", async () => {
     const companyId = await seedCompany();
+    await db.insert(authUsers).values({ id: "board-user", name: "Board", email: `${randomUUID()}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user",
+      membershipRole: "owner", status: "active" });
     const agentsSvc = agentService(db);
   const agentsSvcLifecycle = createAgentLifecycle(db);
     await agentsSvcLifecycle.requestHire(companyId, {
@@ -2019,6 +2024,7 @@ describeEmbeddedPostgres("built-in agents", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "board-user",
       continuationPolicy: "wake_assignee_on_accept",
       title: "Review proposed coaching change",
       summary: "Accept or reject the proposed instruction diff.",
@@ -2077,6 +2083,7 @@ describeEmbeddedPostgres("built-in agents", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "board-user",
       continuationPolicy: "wake_assignee_on_accept",
       idempotencyKey: "reflection-coach:proposal-v2",
       title: "Review rejected coaching change",

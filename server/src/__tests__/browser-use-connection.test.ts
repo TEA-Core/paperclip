@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { budgetService, computeObservedSpend, flushBudgetEvaluationWork } from "../services/budgets.js";
 import * as costAccounting from "../services/costs.js";
 import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
@@ -86,6 +87,7 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
         membershipRole: "admin",
         status: "active",
       });
+      await seedReachableUser(db, company.id, actor.actorId);
       const providerSession = randomUUID(),
         providerBrowser = randomUUID();
       let providerRun = randomUUID();

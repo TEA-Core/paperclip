@@ -71,7 +71,7 @@ describeEmbeddedPostgres("harness-proposed plan synchronization", () => {
       id: issueId, companyId, goalId, title: "Fix duplicate deliveries", status: "in_progress",
       priority: "medium", assigneeAgentId: agentId, workMode,
     });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", contextSnapshot: { issueId } });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, responsibleUserId: "local-board", status: "running", contextSnapshot: { issueId } });
     const binding = { runId, issueId, companyId, agentId };
     return { companyId, issueId, agentId, runId, binding };
   }

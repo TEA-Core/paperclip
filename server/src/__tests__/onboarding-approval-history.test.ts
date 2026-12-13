@@ -49,6 +49,8 @@ describe.skipIf(!support.supported)("onboarding approval producer/consumer contr
     const f = await server.fixture({ disableWakeOnDemand: true, connectionScenario: "fresh" });
     await server.db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user",
       principalId: decisionUserId, status: "active", membershipRole: "member" });
+    await server.db.update(heartbeatRuns).set({ responsibleUserId: decisionUserId }).where(eq(heartbeatRuns.id, f.runId));
+    f.responsibleUserId = decisionUserId;
     await server.db.update(issues).set({ originKind: "onboarding_first_task" }).where(eq(issues.id, f.issueId));
     const plan = (await documentService(server.db).upsertIssueDocument({ issueId: f.issueId, key: "plan", format: "markdown",
       body: "Step 1: read-only discovery and architecture document. Step 2: implementation needs separate approval.",

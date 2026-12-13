@@ -360,6 +360,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     });
     const created = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -397,6 +398,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     });
     const created = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -424,6 +426,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       });
       const created = await interactionsSvc.create({ id: issueId, companyId }, {
         kind: "request_confirmation", continuationPolicy: "wake_assignee",
+        addresseeUserId: "local-board",
         payload: {
           version: 1, prompt: "Approve completion?",
           target: { type: "custom", key: "native_completion_review", revisionId: "decision-1" },
@@ -442,7 +445,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       return { companyId, created, issue, untouched };
     }
 
-    it("never honours a close note from an agent and tells it a board user must accept", async () => {
+    it("never honours a close note from an agent on a human-addressed confirmation", async () => {
       const { companyId, created, issue, untouched } = await seedDebtReview();
       const agentId = await seedAgent(companyId);
       const runId = randomUUID();
@@ -452,9 +455,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         issue, created.id, { landingDebtCloseNote: "Landed out of band." },
         { agentId, runId },
       )).rejects.toMatchObject({
-        status: 409,
-        message: expect.stringContaining("cannot attach landing proof"),
-        details: { code: "done_transition_missing_delivery" },
+        status: 403,
       });
       await untouched();
     });
@@ -645,7 +646,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const scope = { id: fixture.issueId, companyId: fixture.companyId };
     const input = { kind: "request_confirmation" as const, payload: { version: 1 as const, prompt: "Proceed?" } };
     const actor = { agentId: fixture.agentId };
-    expect(await interactionsSvc.create(scope, input, actor)).toMatchObject({ addresseeUserId: null });
+    await expect(interactionsSvc.create(scope, input, actor)).rejects.toMatchObject({ status: 422, details: { code: "interaction_unaddressable" } });
     const addresseeUserId = "paperclip-id:confirmation-reviewer";
     await seedQuestionUser(fixture.companyId, addresseeUserId);
     expect(await interactionsSvc.create(scope, { ...input, addresseeUserId }, actor)).toMatchObject({ addresseeUserId });
@@ -820,6 +821,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       { id: fixture.issueId, companyId: fixture.companyId },
       {
         kind: "request_confirmation",
+        addresseeUserId: "local-board",
         sourceRunId: fixture.runId,
         continuationPolicy: "wake_assignee",
         payload: { version: 1, prompt: "Approve this plan?" },
@@ -1009,6 +1011,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
   it("reuses human-addressed connection intents across runs and ordinary comments", async () => {
     const { companyId, issueId } = await seedConfirmationIssue("Connection intent");
+    await seedQuestionUser(companyId, "user-board");
     const agentId = randomUUID();
     const firstRunId = randomUUID();
     const secondRunId = randomUUID();
@@ -1097,6 +1100,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
   async function seedTwoCardsForAgent() {
     const { companyId, goalId } = await seedConfirmationIssue("Connection intent");
+    await seedQuestionUser(companyId, "user-board");
     const agentId = await seedAgent(companyId);
     const issueA = randomUUID();
     const issueB = randomUUID();
@@ -2015,10 +2019,12 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       },
       {
         kind: "request_confirmation" as const,
+        addresseeUserId: "local-board",
         payload: { version: 1 as const, prompt: "Proceed?" },
       },
       {
         kind: "request_checkbox_confirmation" as const,
+        addresseeUserId: "local-board",
         payload: { version: 1 as const, prompt: "Select", options: [{ id: "one", label: "One" }] },
       },
     ];
@@ -2045,6 +2051,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
     const verdicts = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_item_verdicts",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Review items",
@@ -2379,11 +2386,13 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
     const older = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       idempotencyKey: "confirmation:first:older",
       payload: { version: 1, prompt: "Approve the older draft?" },
     }, { agentId: firstAgentId });
     const otherKind = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_checkbox_confirmation",
+      addresseeUserId: "local-board",
       idempotencyKey: "checkbox:first",
       payload: {
         version: 1,
@@ -2393,11 +2402,13 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     }, { agentId: firstAgentId });
     const otherAgent = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       idempotencyKey: "confirmation:second",
       payload: { version: 1, prompt: "Approve the second agent's draft?" },
     }, { agentId: secondAgentId });
     const replacement = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       idempotencyKey: "confirmation:first:newer",
       payload: { version: 1, prompt: "Approve the newer draft?" },
     }, { agentId: firstAgentId });
@@ -2453,6 +2464,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     );
     const otherKind = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: { version: 1, prompt: "Approve the draft?" },
     }, { agentId: probingAgentId });
     const otherAgentQuestion = await interactionsSvc.create(
@@ -2652,6 +2664,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: { version: 1, prompt: "Approve after close?" },
     }, {
@@ -2686,6 +2699,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -2721,6 +2735,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Decline only with a reason?",
@@ -2746,6 +2761,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       { id: issueId, companyId },
       {
         kind: "request_confirmation",
+        addresseeUserId: "local-board",
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,
@@ -2804,6 +2820,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     });
     const created = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeAgentId: resolverAgentId,
       payload: { version: 1, prompt: "Approve this review?" },
       resolverPolicy: "anyone",
     }, {
@@ -2842,6 +2859,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       });
       const created = await interactionsSvc.create({ id: issueId, companyId }, {
         kind: "request_confirmation",
+        addresseeAgentId: resolverAgentId,
         payload: { version: 1, prompt: "Approve this review?" },
       }, {
         userId: "local-board",
@@ -2934,6 +2952,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
     const createdByResolver = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeAgentId: resolverAgentId,
       payload: { version: 1, prompt: "Approve your own request?" },
       resolverPolicy: "anyone",
     }, {
@@ -2946,6 +2965,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
     const createdBySameRun = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_checkbox_confirmation",
+      addresseeAgentId: resolverAgentId,
       payload: {
         version: 1,
         prompt: "Approve the same run?",
@@ -2987,6 +3007,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_checkbox_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Which files should be deleted?",
@@ -3040,6 +3061,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_checkbox_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Pick one or two options.",
@@ -3084,6 +3106,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_checkbox_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Which files should be deleted?",
@@ -3122,6 +3145,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const { companyId, issueId } = await seedConfirmationIssue("Checkbox card remains");
     const created = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_checkbox_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Choose a file",
@@ -3145,7 +3169,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       const { companyId, goalId, issueId } = await seedConfirmationIssue("External form transaction");
       const issue = { id: issueId, companyId, projectId: null, goalId };
       const interaction = await interactionsSvc.create(issue, kind === "verdicts"
-        ? { kind: "request_item_verdicts", payload: { version: 1, prompt: "Review", items: [{ id: "api", label: "API" }] } }
+        ? { kind: "request_item_verdicts", addresseeUserId: "local-board", payload: { version: 1, prompt: "Review", items: [{ id: "api", label: "API" }] } }
         : { kind: "suggest_tasks", payload: { version: 1, tasks: [{ clientKey: "check", title: "Check the result" }] } },
         { userId: "local-board" });
       const resolve = (options: import("../services/issue-thread-interactions.js").InteractionResolutionMutationOptions) => kind === "verdicts"
@@ -3174,6 +3198,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_item_verdicts",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Review generated artifacts.",
@@ -3301,6 +3326,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_item_verdicts",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Review generated artifacts.",
@@ -3350,6 +3376,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_item_verdicts",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Review generated artifacts.",
@@ -3408,6 +3435,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const { companyId, issueId } = await seedConfirmationIssue("Verdict card remains");
     const created = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_item_verdicts",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Review the file",
@@ -3456,6 +3484,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee_on_accept",
       payload: {
         version: 1,
@@ -3500,6 +3529,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee_on_accept",
       payload: {
         version: 1,
@@ -3538,6 +3568,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee_on_accept",
       payload: {
         version: 1,
@@ -3573,6 +3604,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const target = await attachPlanDocument(companyId, issueId);
     const created = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee_on_accept",
       payload: { version: 1, prompt: "Accept this plan?", target },
     }, { agentId });
@@ -3620,6 +3652,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const planApproved = vi.spyOn(productTelemetry, "emitPlanApprovedAfterCommit");
     const nonPlan = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: { version: 1, prompt: "Accept this unrelated decision?" },
     }, { agentId });
     await interactionsSvc.acceptInteraction(acceptIssueScope(issueId, companyId, goalId), nonPlan.id, {}, {
@@ -3634,6 +3667,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const target = await attachPlanDocument(companyId, issueId);
     const checkbox = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_checkbox_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Select approved plan sections",
@@ -3654,6 +3688,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const target = await attachPlanDocument(companyId, issueId);
     const created = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: { version: 1, prompt: "Accept this plan?", target },
     }, { userId: "local-board" });
 
@@ -3671,6 +3706,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const target = await attachPlanDocument(companyId, issueId);
     const created = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: { version: 1, prompt: "Accept this plan?", target },
     }, { userId: "local-board" });
 
@@ -3692,6 +3728,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Proceed with the current draft?",
@@ -3739,6 +3776,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Proceed with the current draft?",
@@ -3917,6 +3955,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const { companyId, issueId } = await seedConfirmationIssue("Legacy pending interaction on closed issue");
     const created = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: { version: 1, prompt: "Proceed?" },
     }, { userId: "local-board" });
 
@@ -3959,6 +3998,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Proceed with the current draft?",
@@ -4015,6 +4055,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Proceed with the current draft?",
@@ -4051,6 +4092,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Proceed with the current draft?",
@@ -4121,6 +4163,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Proceed with the current draft?",
@@ -4219,6 +4262,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -4355,6 +4399,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -4379,6 +4424,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -4452,6 +4498,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_item_verdicts",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -4660,6 +4707,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         companyId,
       }, {
         ...request,
+        addresseeUserId: "local-board",
         continuationPolicy: "wake_assignee",
         sourceRunId,
       } as CreateIssueThreadInteractionInput, {
@@ -5161,6 +5209,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         companyId,
       }, {
         kind: "request_confirmation",
+        addresseeUserId: "local-board",
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,
@@ -5193,6 +5242,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5236,6 +5286,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5271,6 +5322,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5304,6 +5356,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5336,6 +5389,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5368,6 +5422,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5397,6 +5452,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5436,6 +5492,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5490,6 +5547,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5518,6 +5576,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_checkbox_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5552,6 +5611,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5583,6 +5643,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5614,6 +5675,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5651,6 +5713,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee",
       payload: {
         version: 1,
@@ -5730,6 +5793,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee_on_accept",
       payload: {
         version: 1,
@@ -5822,6 +5886,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee_on_accept",
       payload: {
         version: 1,
@@ -5911,6 +5976,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee_on_accept",
       payload: {
         version: 1,
@@ -6000,6 +6066,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       companyId,
     }, {
       kind: "request_confirmation",
+      addresseeUserId: "local-board",
       continuationPolicy: "wake_assignee_on_accept",
       payload: {
         version: 1,
@@ -6175,12 +6242,12 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       } = {},
     ) {
       const addresseeUserId = overrides.addresseeUserId === undefined ? REVIEWER_ID : overrides.addresseeUserId;
-      return interactionsSvc.create(
+      const created = await interactionsSvc.create(
         { id: seeded.issueId, companyId: seeded.companyId },
         {
           kind: "request_confirmation",
+          addresseeUserId: addresseeUserId ?? REVIEWER_ID,
           resolverPolicy: overrides.resolverPolicy ?? "human_only",
-          ...(addresseeUserId ? { addresseeUserId } : {}),
           continuationPolicy: "wake_assignee_on_accept",
           payload: {
             version: 1,
@@ -6192,6 +6259,10 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         } as CreateIssueThreadInteractionInput,
         { agentId: seeded.creatorAgentId },
       );
+      if (addresseeUserId === null) {
+        await db.update(issueThreadInteractions).set({ addresseeUserId: null }).where(eq(issueThreadInteractions.id, created.id));
+      }
+      return created;
     }
 
     // The route's done-transition preflight returns this finalize: the guard

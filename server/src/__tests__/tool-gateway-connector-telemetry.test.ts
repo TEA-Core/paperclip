@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   activityLog,
   agents,
+  authUsers,
   companies,
   companyMemberships,
   connectionGrants,
@@ -493,6 +494,10 @@ describeEmbeddedPostgres("gateway connector invocation telemetry", () => {
 
   it("approval flow: pending emits nothing, decline emits denied, approve emits succeeded", async () => {
     const f = await fixture();
+    await db.insert(authUsers).values({ id: "board", name: "Review owner", email: "board@example.test", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "user",
+      principalId: "board", status: "active", membershipRole: "member" });
+    await db.update(heartbeatRuns).set({ responsibleUserId: "board" }).where(eq(heartbeatRuns.id, f.run.id));
     await db.insert(toolPolicies).values({
       companyId: f.company.id,
       name: "Review telemetry tool",

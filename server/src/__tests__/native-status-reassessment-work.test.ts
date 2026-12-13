@@ -23,7 +23,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, companies, completionContracts, createDb, heartbeatRuns, issues, issueWorkProducts, issueThreadInteractions,
+import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issues, issueWorkProducts, issueThreadInteractions,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments, workspaceOperations } from "@paperclipai/db";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
@@ -50,6 +50,8 @@ describe("native reassessment worker lifecycle", () => {
     if (!external) temporary = await startEmbeddedPostgresTestDatabase("paperclip-status-reassessment-");
     db = createDb(external ?? temporary!.connectionString);
     await db.insert(companies).values({ id: companyId, name: "Reassessment lifecycle", issuePrefix: `RS${randomUUID().slice(0, 8)}` });
+    await db.insert(authUsers).values({ id: "board-user", name: "Board reviewer", email: "board-reviewer@reassessment.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user", status: "active", membershipRole: "member" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Reassessment agent", adapterType: "codex_local", status: "idle" });
   }, 30_000);
   afterAll(async () => {
@@ -96,7 +98,7 @@ describe("native reassessment worker lifecycle", () => {
     const issueId = randomUUID(), runId = randomUUID(), resultId = randomUUID(), contractId = randomUUID();
     const assessmentId = randomUUID(), workProductId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Persisted native result", status: "in_progress", assigneeAgentId: agentId });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native",
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, responsibleUserId: "board-user", status: "succeeded", runtimeMode: "native",
       nativeIssueId: issueId, completionContractId: contractId, contextSnapshot: { issueId }, finishedAt: new Date() });
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
       schemaVersion: "paperclip.completion-contract.v1", policyVersion: "phase6-v1", risk: "low",

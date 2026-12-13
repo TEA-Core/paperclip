@@ -14,6 +14,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
   activityLog,
   agents,
+  authUsers,
+  companyMemberships,
   companies,
   companySecretBindings,
   companySecretProposals,
@@ -79,6 +81,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
+    await db.delete(companyMemberships);
     await db.delete(companies);
   });
 
@@ -100,6 +103,10 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       issuePrefix: `P${companyId.slice(0, 7)}`.toUpperCase(),
       status: "active",
     });
+    await db.insert(authUsers).values({ id: "board-user", name: "Secret reviewer", email: `${randomUUID()}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user",
+      status: "active", membershipRole: "owner" });
     await db.insert(agents).values({
       id: agentId,
       companyId,
@@ -115,7 +122,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       companyId,
       agentId,
       status: "running",
-      responsibleUserId: "user-1",
+      responsibleUserId: "board-user",
       contextSnapshot: { issueId },
     });
     await db.insert(issues).values({
@@ -124,7 +131,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       title: "Needs credential",
       identifier,
       status: "in_progress",
-      responsibleUserId: "user-1",
+      responsibleUserId: "board-user",
       executionRunId: heartbeatRunId,
     });
     return { companyId, agentId, heartbeatRunId, issueId };
@@ -1075,7 +1082,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       name: "Personal source token",
       provider: "local_encrypted",
     });
-    const userSecret = await secrets.createCurrentUserSecretValue(fixture.companyId, "user-1", {
+    const userSecret = await secrets.createCurrentUserSecretValue(fixture.companyId, "board-user", {
       definitionId: definition.id,
       value: "personal-source-secret",
     });
@@ -1151,7 +1158,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       name: "Personal report source token",
       provider: "local_encrypted",
     });
-    const userSecret = await secrets.createCurrentUserSecretValue(fixture.companyId, "user-1", {
+    const userSecret = await secrets.createCurrentUserSecretValue(fixture.companyId, "board-user", {
       definitionId: definition.id,
       value: "personal-report-source-secret",
     });
@@ -1207,7 +1214,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       fixture.companyId,
       {
         definitionKey: definition.key,
-        responsibleUserId: "user-1",
+        responsibleUserId: "board-user",
       },
       {
         consumerType: "agent",

@@ -517,6 +517,7 @@ describe("issueThreadInteractionService", () => {
       kind: "request_board_approval",
       continuationPolicy: "wake_assignee",
       title: "Approve hosting spend",
+      addresseeUserId: "local-board",
       payload: {
         version: 1,
         prompt: "Approve hosting spend",

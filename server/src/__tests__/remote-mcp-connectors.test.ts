@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28,6 +29,7 @@ describe("remote connector lifecycle", () => {
   async function company() {
     const [row] = await db.insert(companies).values({ name: `MCP ${randomUUID()}`, issuePrefix: `M${randomUUID().slice(0, 5)}` }).returning();
     await db.insert(companyMemberships).values({ companyId: row.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" });
+    await seedReachableUser(db, row.id, actor.actorId);
     return row;
   }
   function remoteFixture() {
@@ -269,7 +271,7 @@ describe("remote connector lifecycle", () => {
     expect(calls.map((call) => call.name)).toEqual(["execute", "resume"]);
     expect(calls.every((call) => call.session === "execution-session")).toBe(true);
     const [issue] = await db.insert(issues).values({ companyId: org.id, title: "Provider approval", status: "in_progress", assigneeAgentId: allowed.id }).returning();
-    const [run] = await db.insert(heartbeatRuns).values({ companyId: org.id, agentId: allowed.id, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue.id } }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: org.id, agentId: allowed.id, responsibleUserId: actor.actorId, invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue.id } }).returning();
     const session = await gateway.createSession({ companyId: org.id, agentId: allowed.id, runId: run.id });
     const execute = (await gateway.listToolsForSession(session.token)).find((entry) => entry.upstreamToolName === "execute")!;
     expect(execute).toBeDefined();

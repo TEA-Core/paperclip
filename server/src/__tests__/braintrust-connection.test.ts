@@ -1,3 +1,4 @@
+import { seedReachableUser } from "./helpers/reachable-user.js";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -69,6 +70,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const refreshToken = `braintrust-refresh-${randomUUID()}`;
     const [company] = await db.insert(companies).values({ name: "Braintrust fixture", issuePrefix: `BT${randomUUID().slice(0, 6)}` }).returning();
     await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: actor.actorId, status: "active", membershipRole: "admin" });
+    await seedReachableUser(db, company.id, actor.actorId);
     let tools = [...initialTools];
     let authorized = !oauth;
     const request = vi.fn(async (url: string, init: RequestInit) => {

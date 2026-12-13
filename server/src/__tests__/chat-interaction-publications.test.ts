@@ -32,6 +32,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { seedReachableUser } from "./helpers/reachable-user.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_CHAT_PUBLICATIONS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -74,6 +75,7 @@ describeEmbeddedPostgres(
         name: `Terminal chat ${companyId}`,
         issuePrefix: `TC${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`,
       });
+      await seedReachableUser(db, companyId, "board-user");
       await db.insert(agents).values({
         id: agentId,
         companyId,
@@ -461,7 +463,7 @@ describeEmbeddedPostgres(
       const fixture = await seedBoundIssue(["telegram"]);
       const interaction = await issueThreadInteractionService(db).create(
         { id: fixture.issueId, companyId: fixture.companyId },
-        { kind: "request_confirmation", continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Proceed?" } },
+        { kind: "request_confirmation", addresseeUserId: "board-user", continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Proceed?" } },
         { agentId: fixture.agentId },
       );
       expect(await publicationsForInteraction(fixture.companyId, interaction.id)).toHaveLength(1);
@@ -492,6 +494,7 @@ describeEmbeddedPostgres(
         { id: fixture.issueId, companyId: fixture.companyId },
         {
           kind: "request_checkbox_confirmation",
+          addresseeUserId: "board-user",
           payload: {
             version: 1,
             prompt: "Choose deployment regions",
@@ -525,7 +528,9 @@ describeEmbeddedPostgres(
       const fixture = await seedBoundIssue();
       const service = issueThreadInteractionService(db);
       const issue = { id: fixture.issueId, companyId: fixture.companyId };
-      const interaction = await service.create(issue, { kind, payload } as Parameters<typeof service.create>[1], { agentId: fixture.agentId });
+      const interaction = await service.create(issue, { kind, payload,
+        ...(kind === "request_item_verdicts" ? { addresseeUserId: "board-user" } : {}),
+      } as Parameters<typeof service.create>[1], { agentId: fixture.agentId });
       const [original] = await publicationsForInteraction(fixture.companyId, interaction.id);
       expect(original?.endpointId).toBe(fixture.endpointIds.slack);
       expect(original?.payload.card?.body).toContain(expected);
@@ -547,7 +552,7 @@ describeEmbeddedPostgres(
       const fixture = await seedBoundIssue(["slack"]);
       const service = issueThreadInteractionService(db);
       const issue = { id: fixture.issueId, companyId: fixture.companyId };
-      const interaction = await service.create(issue, { kind: "request_item_verdicts", payload: { version: 1, prompt: "Review these items", supersedeOnUserComment: true, items: [{ id: "docs", label: "Migration notes" }] } }, { agentId: fixture.agentId });
+      const interaction = await service.create(issue, { kind: "request_item_verdicts", addresseeUserId: "board-user", payload: { version: 1, prompt: "Review these items", supersedeOnUserComment: true, items: [{ id: "docs", label: "Migration notes" }] } }, { agentId: fixture.agentId });
       const [original] = await markInteractionCardsPublished(fixture.companyId, interaction.id);
       await db.insert(issueComments).values({ companyId: fixture.companyId, issueId: fixture.issueId, authorUserId: "board-user", body: "Use the updated proposal instead.", createdAt: new Date(Date.now() + 1000) });
       const expired = await service.expireRequestConfirmationsSupersededByHistoricalComments(issue);
@@ -669,6 +674,7 @@ describeEmbeddedPostgres(
         { id: fixture.issueId, companyId: fixture.companyId },
         {
           kind: "request_confirmation",
+          addresseeUserId: "board-user",
           continuationPolicy: "wake_assignee",
           payload: { version: 1, prompt: "Ship the GitHub release?" },
         },
@@ -951,6 +957,7 @@ describeEmbeddedPostgres(
           { id: fixture.issueId, companyId: fixture.companyId },
           {
             kind: "request_confirmation",
+            addresseeUserId: "board-user",
             continuationPolicy: "wake_assignee",
             payload: { version: 1, prompt: `Should we ${outcome}?` },
           },
@@ -1138,6 +1145,7 @@ describeEmbeddedPostgres(
         { id: fixture.issueId, companyId: fixture.companyId },
         {
           kind: "request_confirmation",
+          addresseeUserId: "board-user",
           payload: { version: 1, prompt: "Proceed?" },
         },
         { agentId: fixture.agentId },
@@ -1259,6 +1267,7 @@ describeEmbeddedPostgres(
         { id: fixture.issueId, companyId: fixture.companyId },
         {
           kind: "request_confirmation",
+          addresseeUserId: "board-user",
           payload: {
             version: 1,
             prompt: "Proceed with the release?",
@@ -1400,6 +1409,7 @@ describeEmbeddedPostgres(
         { id: fixture.issueId, companyId: fixture.companyId },
         {
           kind: "request_confirmation",
+          addresseeUserId: "board-user",
           payload: {
             version: 1,
             prompt: "Apply this plan?",
@@ -1515,7 +1525,7 @@ describeEmbeddedPostgres(
         const service = issueThreadInteractionService(db);
         const interaction = await service.create(
           { id: fixture.issueId, companyId: fixture.companyId },
-          { kind: "request_confirmation", continuationPolicy: "wake_assignee",
+          { kind: "request_confirmation", addresseeUserId: "board-user", resolverPolicy: "human_only", continuationPolicy: "wake_assignee",
             payload: { version: 1, prompt: "May I merge both pull requests?" } },
           { agentId: fixture.agentId, runId },
         );
