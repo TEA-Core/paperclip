@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
 import { assertAntigravityProviderPackInventory } from "./antigravity-provider-pack-smoke.mjs";
+import { finalizeProviderPack } from "./provider-pack-finalize.mjs";
 import profiles from "../acpx-profiles.json" with { type: "json" };
 import distributions from "../antigravity-distributions.json" with { type: "json" };
 
@@ -47,12 +47,6 @@ test("smoke refuses every target other than linux-x64", () => {
 });
 
 test("the actual builder smokes Antigravity in either inventory before replacing the retained pack", async () => {
-  const source = readFileSync(new URL("./build-provider-pack.mjs", import.meta.url), "utf8");
-  const begin = source.indexOf("  if (payload.providers?.antigravity || payload.candidateProviders?.antigravity) {");
-  const end = source.indexOf("\n} finally {", begin);
-  assert.ok(begin > 0 && end > begin);
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const run = new AsyncFunction("payload", "smokeAntigravityProviderPack", "temporaryRoot", "outputRoot", "process", "rmSync", "renameSync", source.slice(begin, end));
   for (const payload of [{ candidateProviders: { antigravity: {} } }, { providers: { antigravity: {} } }]) {
     for (const failed of [false, true]) {
       const order = [];
@@ -60,12 +54,16 @@ test("the actual builder smokes Antigravity in either inventory before replacing
         assert.equal(root, "/owned/temporary"); assert.equal(options, undefined, "the build smoke is credential-free");
         order.push("smoke"); if (failed) throw Error("smoke failed"); return { providerPrompts: 0 };
       };
-      const work = run(payload, smoke, "/owned/temporary", "/owned/output", { stdout: { write() {} } }, () => order.push("remove-old"), () => order.push("publish"));
+      const work = finalizeProviderPack({ payload, temporaryRoot: "/owned/temporary", outputRoot: "/owned/output",
+        profiles, smokeKimiProviderPack: async () => ({}), smokeAntigravityProviderPack: smoke,
+        removeOutput: () => order.push("remove-old"), publishOutput: () => order.push("publish"), writeOutput: () => {} });
       if (failed) { await assert.rejects(work, /smoke failed/); assert.deepEqual(order, ["smoke"]); }
       else { await work; assert.deepEqual(order, ["smoke", "remove-old", "publish"]); }
     }
   }
   let calls = 0;
-  await run({ providers: {} }, () => { calls++; }, "/owned/temporary", "/owned/output", { stdout: { write() {} } }, () => {}, () => {});
+  await finalizeProviderPack({ payload: { providers: {} }, temporaryRoot: "/owned/temporary", outputRoot: "/owned/output",
+    profiles, smokeKimiProviderPack: async () => ({}), smokeAntigravityProviderPack: () => { calls++; },
+    removeOutput: () => {}, publishOutput: () => {}, writeOutput: () => {} });
   assert.equal(calls, 0);
 });

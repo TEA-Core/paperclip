@@ -26,6 +26,7 @@ import { buildNodeStartupTimeout } from "./build-node-startup-timeout.mjs";
 import { writePortableExecutableShim, writePortableCopilotShims } from "./provider-pack-executable-shims.mjs";
 import { providerPackLibc, removeControllerArtifactsFromProviderPack, removeForeignLibcPackagesFromProviderPack, sha256Tree } from "./provider-pack-runtime-tree.mjs";
 import { packContractDigest } from "./contracts/contract-fingerprints.mjs";
+import { finalizeProviderPack } from "./provider-pack-finalize.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = resolve(packageRoot, "../..");
@@ -369,20 +370,9 @@ try {
     { mode: 0o600 },
   );
 
-  if (payload.providers?.kimi && profiles.profiles.kimi.qualificationStatus !== "pending") {
-    const smoke = await smokeKimiProviderPack(temporaryRoot);
-    process.stdout.write(`${JSON.stringify(smoke)}\n`);
-  }
-  // Credential-free: the packaged closure starts and advertises its native
-  // admission patch. It sends no authentication, session or prompt request.
-  if (payload.providers?.antigravity || payload.candidateProviders?.antigravity) {
-    const smoke = await smokeAntigravityProviderPack(temporaryRoot);
-    process.stdout.write(`${JSON.stringify(smoke)}\n`);
-  }
-
-  rmSync(outputRoot, { recursive: true, force: true });
-  renameSync(temporaryRoot, outputRoot);
-  process.stdout.write(`${outputRoot}\n`);
+  await finalizeProviderPack({ payload, temporaryRoot, outputRoot, profiles,
+    smokeKimiProviderPack, smokeAntigravityProviderPack, removeOutput: rmSync,
+    publishOutput: renameSync, writeOutput: (value) => process.stdout.write(value) });
 } finally {
   rmSync(temporaryParent, { recursive: true, force: true });
 }
