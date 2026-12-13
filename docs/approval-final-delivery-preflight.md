@@ -146,7 +146,7 @@ The existing landing backstop also discovers these standalone delegated closes a
 
 The typed audit also records the close's status version. The backstop acts on a delegated audit only when it is the card's latest close and its status version still matches, so reopening the card and closing it through Tier 2 or another Tier-1 mode cannot revive the earlier carrier obligation. A later delegated re-close starts its own full 24-hour grace; it never falls back to an older delegated audit.
 
-Legacy Tier-1 close audits qualify when their retained reason contains the `landing-delegated` token. Historical truncated reasons with neither the token nor the typed marker remain unselected; they cannot safely be distinguished from other Tier-1 closes. This path does not reconstruct those historical declarations.
+Legacy Tier-1 close audits qualify when their retained reason matches the case-sensitive `\blanding-delegated\b` pattern. A hyphen is a word boundary, so `my-landing-delegated` also qualifies; `LANDING-DELEGATED` does not. The carrier must still pass the existing resolution and disposition gates. Historical truncated reasons with neither a matching marker nor the typed marker remain unselected; they cannot safely be distinguished from other Tier-1 closes. This path does not reconstruct those historical declarations.
 
 ## Record-only Tier 2 pass contradictions
 
