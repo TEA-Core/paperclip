@@ -1572,6 +1572,23 @@ Duplicate headings receive stable suffixes.
     expect(result.data.backlinks).toEqual(["wiki/standalone.md"]);
   });
 
+  it.each<[string, string, string[]]>([
+    ["stray destination", "see [x]( broken and later [ok](wiki/a.md) and wiki/b.md", ["wiki/a.md", "wiki/b.md"]],
+    ["earlier link", "[a](wiki/first.md) x [y]( z [ok](wiki/a.md) wiki/b.md", ["wiki/a.md", "wiki/b.md", "wiki/first.md"]],
+    ["code sample", "regex [a](b\n# Real section\n[k](wiki/a.md)\nwiki/b.md", ["wiki/a.md", "wiki/b.md"]],
+    ["stray brackets", "see [[ broken and later [ok](wiki/a.md) and wiki/b.md", ["wiki/a.md", "wiki/b.md"]],
+    ["brackets before bare tokens", "[[ broken wiki/a.md wiki/b.md", ["wiki/a.md", "wiki/b.md"]],
+    ["parenthesized title quote", '[outside](https://example.com (say "hello)) wiki/after.md', ["wiki/after.md"]],
+  ])("keeps later backlinks after a stray opener: %s", async (_kind, contents, expected) => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
+      companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md", contents, create: true,
+    });
+    expect(result.data.backlinks).toEqual(expected);
+    console.info("wiki recovery corpus", JSON.stringify({ kind: _kind, backlinks: result.data.backlinks }));
+  });
+
   it("preserves a generated corpus of closed wiki destinations", async () => {
     const harness = createTestHarness({ manifest });
     await plugin.definition.setup(harness.ctx);
@@ -1623,19 +1640,48 @@ Duplicate headings receive stable suffixes.
     console.info("wiki unterminated scaling", timing);
     expect(largeMs, timing).toBeLessThan(500);
     expect(largeMs, timing).toBeLessThan(smallMs * 8 + 25);
+    const extraLargeMs = await measure(200 * 1024);
+    console.info("wiki unterminated 200KB", JSON.stringify({ extraLargeMs }));
+    expect(extraLargeMs).toBeLessThan(1500);
   }, 15_000);
 
-  it("stops at an unterminated wiki destination without losing earlier tokens", async () => {
+  it("bounds repeated double-bracket opener scaling", async () => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const measure = async (bytes: number) => {
+      const samples: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        const start = performance.now();
+        const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
+          companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md", contents: "[[".repeat(bytes / 2), create: true,
+        });
+        samples.push(performance.now() - start);
+        expect(result.data.backlinks).toEqual([]);
+      }
+      return samples.sort((a, b) => a - b)[1]!;
+    };
+    await measure(256);
+    const smallMs = await measure(64 * 1024);
+    console.info("wiki brackets 64KB", JSON.stringify({ smallMs }));
+    expect(smallMs, JSON.stringify({ smallMs })).toBeLessThan(500);
+    const largeMs = await measure(200 * 1024);
+    const timing = JSON.stringify({ smallMs, largeMs, ratio: largeMs / smallMs });
+    console.info("wiki bracket scaling", timing);
+    expect(largeMs, timing).toBeLessThan(1000);
+    expect(largeMs, timing).toBeLessThan(smallMs * 6 + 50);
+  }, 15_000);
+
+  it("recovers later links from an unterminated wiki destination without losing earlier tokens", async () => {
     const harness = createTestHarness({ manifest });
     await plugin.definition.setup(harness.ctx);
     const start = performance.now();
     const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
       companyId: COMPANY_ID, wikiId: "default", path: "wiki/index.md",
-      contents: `wiki/before.md [x](wiki/unclosed.md${"[a](".repeat(16 * 1024)}`, create: true,
+      contents: `wiki/before.md [x](wiki/unclosed.md${"[a](".repeat(16 * 1024)} [ok](wiki/after.md) wiki/last.md`, create: true,
     });
     const elapsedMs = performance.now() - start;
     console.info("wiki unterminated target", JSON.stringify({ elapsedMs }));
-    expect(result.data.backlinks).toEqual(["wiki/before.md"]);
+    expect(result.data.backlinks).toEqual(["wiki/after.md", "wiki/before.md", "wiki/last.md", "wiki/unclosed.md"]);
     expect(elapsedMs).toBeLessThan(500);
   }, 15_000);
 

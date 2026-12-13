@@ -1680,12 +1680,12 @@ function extractWikiLinks(contents: string): string[] {
     const canonical = canonicalWikiLink(target, preserveRootPath);
     if (canonical) links.add(canonical);
   };
-  const obsidianLinkPattern = /\[\[([^\]\n]+)\]\]/g;
+  const obsidianLinkPattern = /\[\[([^\]\n]{1,200})\]\]/g;
   for (const match of contents.matchAll(obsidianLinkPattern)) {
     addLink(match[1]!.split("|")[0]!);
   }
   // Consume structured links so their rejected targets and labels cannot reappear as bare tokens.
-  const wikiTokenPattern = /\[\[[^\]]*\]\]|\[[^\]]+\]\(|(\bwiki\/[A-Za-z0-9._/-]+\.md\b)/g;
+  const wikiTokenPattern = /\[\[[^\]]{0,200}\]\]|\[[^\]]{1,200}\]\(|(\bwiki\/[A-Za-z0-9._/-]+\.md\b)/g;
   let match: RegExpExecArray | null;
   while ((match = wikiTokenPattern.exec(contents)) !== null) {
     if (match[1]) {
@@ -1701,7 +1701,8 @@ function extractWikiLinks(contents: string): string[] {
     const wrapped = contents[start] === "<";
     let targetEnd = -1;
     let end = start;
-    for (; end < contents.length; end++) {
+    const scanEnd = Math.min(contents.length, start + 4096);
+    for (; end < scanEnd; end++) {
       const char = contents[end];
       if (char === "\\") { end++; continue; }
       if (quote) { if (char === quote) quote = ""; continue; }
@@ -1715,8 +1716,8 @@ function extractWikiLinks(contents: string): string[] {
       if (char === "(") depth++;
       if (char === ")" && --depth === 0) break;
     }
-    // An unfinished destination consumed the remaining input; never rescan that suffix.
-    if (depth !== 0) break;
+    // Bound each attempt, but let later links survive an unfinished opener.
+    if (depth !== 0) continue;
     wikiTokenPattern.lastIndex = end + 1;
     const rawTarget = contents.slice(start, targetEnd < 0 ? end : targetEnd);
     const target = (wrapped ? rawTarget.slice(1, -1) : rawTarget)
