@@ -106,7 +106,9 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
     });
     const newRun = async () => {
       const runId = randomUUID();
-      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", contextSnapshot: { issueId } });
+      // The fork requires a reachable human recipient, including on recovered runs.
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded",
+        responsibleUserId: "local-board", contextSnapshot: { issueId } });
       return runId;
     };
     const binding = (runId: string) => ({ companyId, issueId, agentId, runId });
@@ -132,7 +134,8 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
     const cards = await t.cards();
     expect(cards).toHaveLength(1);
     const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan");
-    expect(cards[0]).toMatchObject({ status: "pending", sourceRunId: recovered, createdByAgentId: t.agentId });
+    expect(cards[0]).toMatchObject({ status: "pending", sourceRunId: recovered, createdByAgentId: t.agentId,
+      addresseeUserId: "local-board" });
     expect(cards[0]!.payload).toMatchObject({
       acceptLabel: "Approve plan", rejectLabel: "Request changes",
       target: { type: "issue_document", key: "plan", revisionId: plan!.latestRevisionId, revisionNumber: 1 },
@@ -141,11 +144,21 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
     expect(activity).toEqual([expect.objectContaining({ action: "issue.thread_interaction_created", actorType: "system" })]);
   });
 
+  it("refuses a plan review card when the run has no responsible human", async () => {
+    const t = await seed();
+    const runId = await t.newRun();
+    await db.update(heartbeatRuns).set({ responsibleUserId: null }).where(eq(heartbeatRuns.id, runId));
+    await t.writePlan(runId);
+
+    await expect(ensureNativePlanReviewCard(db, t.binding(runId))).resolves.toEqual({ kind: "not_applicable" });
+    expect(await t.cards()).toEqual([]);
+  });
+
   // The agent's plan card opened as instructed: bound to the saved plan revision.
   async function agentPlanCard(t: Awaited<ReturnType<typeof seed>>, runId: string, key: string) {
     const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan");
     return issueThreadInteractionService(db).create({ id: t.issueId, companyId: t.companyId }, {
-      kind: "request_confirmation", idempotencyKey: key, sourceRunId: runId, continuationPolicy: "wake_assignee",
+      kind: "request_confirmation", addresseeUserId: "local-board", idempotencyKey: key, sourceRunId: runId, continuationPolicy: "wake_assignee",
       payload: { version: 1, prompt: "Approve the plan?", acceptLabel: "Approve plan", rejectLabel: "Request changes",
         target: { type: "issue_document", issueId: t.issueId, documentId: plan!.id, key: "plan",
           revisionId: plan!.latestRevisionId, revisionNumber: plan!.latestRevisionNumber } },
@@ -153,7 +166,7 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
   }
   const plainCard = (t: Awaited<ReturnType<typeof seed>>, runId: string, key: string, prompt: string) =>
     issueThreadInteractionService(db).create({ id: t.issueId, companyId: t.companyId }, {
-      kind: "request_confirmation", idempotencyKey: key, sourceRunId: runId, continuationPolicy: "wake_assignee_on_accept",
+      kind: "request_confirmation", addresseeUserId: "local-board", idempotencyKey: key, sourceRunId: runId, continuationPolicy: "wake_assignee_on_accept",
       payload: { version: 1, prompt, acceptLabel: "Confirm", rejectLabel: "Request changes" },
     } as never, { agentId: t.agentId, runId });
 
@@ -357,7 +370,8 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
   it("leaves the card Codex and Claude open from their plan event as the only card", async () => {
     const t = await seed();
     const runId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: runId, companyId: t.companyId, agentId: t.agentId, status: "running", contextSnapshot: { issueId: t.issueId } });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: t.companyId, agentId: t.agentId, status: "running",
+      responsibleUserId: "local-board", contextSnapshot: { issueId: t.issueId } });
     const synced = await synchronizeCompletedProviderPlan({
       db,
       execution: {

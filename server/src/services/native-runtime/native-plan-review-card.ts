@@ -5,6 +5,7 @@ import { documentService } from "../documents.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { resolveConfirmationRunUser } from "../interaction-addressability.js";
 import { activeIssueInteractionCondition, hasGovernedPayload } from "../issue-question-context.js";
 import { isConversation } from "../../lib/conversation-wake-policy.js";
 
@@ -197,14 +198,19 @@ export async function ensureNativePlanReviewCard(db: Db, binding: Binding): Prom
         { id: plan.id, key: "plan", latestRevisionId: current.latestRevisionId, latestRevisionNumber: current.latestRevisionNumber },
         { agentId: binding.agentId, runId: binding.runId });
     }).catch((error: unknown) => logger.warn({ issueId: binding.issueId, error }, "Could not withdraw stale plan review cards"));
+    const addresseeUserId = await resolveConfirmationRunUser(tx, binding);
     let inserted = false;
     try {
       const interaction = await issueThreadInteractionService(tx).create(
         { id: binding.issueId, companyId: binding.companyId },
-        planReviewConfirmationInput({
-          issueId: binding.issueId, documentId: plan.id, revisionId: revision.id, revisionNumber: revision.revisionNumber,
-          sourceRunId: binding.runId, source: "plan_document", idempotencyKey,
-        }) as never,
+        {
+          ...planReviewConfirmationInput({
+            issueId: binding.issueId, documentId: plan.id, revisionId: revision.id, revisionNumber: revision.revisionNumber,
+            sourceRunId: binding.runId, source: "plan_document", idempotencyKey,
+          }),
+          // The run owner supplies the recipient; an ownerless run still fails the guard.
+          ...(addresseeUserId ? { addresseeUserId } : {}),
+        } as never,
         { agentId: binding.agentId, runId: binding.runId },
         {
           // Leave the agent's other pending cards answerable. Only cards bound
