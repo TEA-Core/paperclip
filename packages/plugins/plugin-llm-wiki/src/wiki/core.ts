@@ -1684,7 +1684,6 @@ function extractWikiLinks(contents: string): string[] {
   for (const match of contents.matchAll(obsidianLinkPattern)) {
     addLink(match[1]!.split("|")[0]!);
   }
-  // Consume structured links so their rejected targets and labels cannot reappear as bare tokens.
   const wikiTokenPattern = /\[\[[^\]]{0,200}\]\]|\[[^\]]{1,200}\]\(|(\bwiki\/[A-Za-z0-9._/-]+\.md\b)/g;
   let match: RegExpExecArray | null;
   while ((match = wikiTokenPattern.exec(contents)) !== null) {
@@ -1716,7 +1715,6 @@ function extractWikiLinks(contents: string): string[] {
       if (char === "(") depth++;
       if (char === ")" && --depth === 0) break;
     }
-    // Bound each attempt, but let later links survive an unfinished opener.
     if (depth !== 0) continue;
     wikiTokenPattern.lastIndex = end + 1;
     const rawTarget = contents.slice(start, targetEnd < 0 ? end : targetEnd);
@@ -1742,7 +1740,6 @@ async function reindexBacklinks(ctx: PluginContext, input: SpaceInput) {
   for (const row of rows) {
     try {
       const path = assertPagePath(row.path);
-      // Use the same lock as page writes so a reindex cannot overwrite a newer write's links.
       await withPageWriteLock(pageWriteLockKey(input.companyId, wikiId, space.id, path), async () => {
         const contents = await ctx.localFolders.readText(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path));
         await ctx.db.execute(
