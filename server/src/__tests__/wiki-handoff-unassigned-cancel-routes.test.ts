@@ -7,6 +7,7 @@ import {
   activityLog,
   agentWakeupRequests,
   heartbeatRuns,
+  issueComments,
   agents,
   companies,
   companyMemberships,
@@ -405,6 +406,70 @@ describeEmbeddedPostgres("Wiki handoff unassigned-stub cancellation (SUP-24280)"
       assigneeAgentId: null,
       assigneeUserId: null,
     });
+  });
+
+  it.each([
+    { assigneeAgentId: null, comment: "x" },
+    { assigneeAgentId: null, commentClientRequestId: randomUUID() },
+    { status: "blocked", comment: "x" },
+    { status: "blocked", commentClientRequestId: randomUUID() },
+  ])("refuses stripped request extras on a board quieting body %j", async (body) => {
+    const { company } = await seedWikiCompany();
+    const stub = await seedIssue(company.id);
+    if ("status" in body) await addUnresolvedBlocker(company.id, stub.id);
+
+    const res = await request(createApp(db, boardActor(company.id)))
+      .patch(`/api/issues/${stub.id}`).send(body);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({
+      guard: "assignee_review_gate", subGuard: "wiki_handoff", reason: "wiki_handoff_unassigned",
+    });
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, stub.id))).toEqual([]);
+    await expect(readBack(stub.id)).resolves.toEqual({
+      status: "backlog", assigneeAgentId: null, assigneeUserId: null,
+    });
+    await expectNoDispatch(company.id);
+  });
+
+  it("refuses a direct agent service unassign on an unassigned stub", async () => {
+    const { company, intruder } = await seedWikiCompany();
+    const stub = await seedIssue(company.id);
+
+    await expect(issueService(db).update(stub.id, {
+      assigneeAgentId: null,
+      actorAgentId: intruder.id,
+      workspaceSelectionActor: {
+        type: "agent", agentId: intruder.id, companyId: company.id,
+      },
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({
+        guard: "assignee_review_gate", subGuard: "wiki_handoff", reason: "wiki_handoff_unassigned",
+      }),
+    });
+    await expect(readBack(stub.id)).resolves.toEqual({
+      status: "backlog", assigneeAgentId: null, assigneeUserId: null,
+    });
+    await expectNoDispatch(company.id);
+  });
+
+  it("allows a direct board service unassign with an execution-lock receipt", async () => {
+    const { company } = await seedWikiCompany();
+    const stub = await seedIssue(company.id);
+
+    await expect(issueService(db).update(stub.id, {
+      assigneeAgentId: null,
+      actorUserId: "board-user",
+      workspaceSelectionActor: boardActor(company.id),
+      expectedExecutionLock: { executionRunId: null, checkoutRunId: null },
+    })).resolves.toMatchObject({
+      id: stub.id, status: "backlog", assigneeAgentId: null, assigneeUserId: null,
+    });
+    await expect(readBack(stub.id)).resolves.toEqual({
+      status: "backlog", assigneeAgentId: null, assigneeUserId: null,
+    });
+    await expectNoDispatch(company.id);
   });
 
   it.each([
