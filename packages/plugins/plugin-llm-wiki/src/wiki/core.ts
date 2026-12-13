@@ -1691,9 +1691,10 @@ function extractWikiLinks(contents: string): string[] {
   for (const match of contents.matchAll(obsidianLinkPattern)) {
     addLink(match[1]!.split("|")[0]!);
   }
-  const wikiTokenPattern = /\bwiki\/[A-Za-z0-9._/-]+\.md\b/g;
+  // Consume structured links so their rejected targets and labels cannot reappear as bare tokens.
+  const wikiTokenPattern = /\[\[[^\]]*\]\]|\[[^\]]+\]\([^)]+\)|(\bwiki\/[A-Za-z0-9._/-]+\.md\b)/g;
   for (const match of contents.matchAll(wikiTokenPattern)) {
-    addLink(match[0]);
+    if (match[1]) addLink(match[1]);
   }
   return [...links].sort();
 }

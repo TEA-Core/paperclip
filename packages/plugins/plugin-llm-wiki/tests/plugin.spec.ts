@@ -1562,6 +1562,44 @@ Duplicate headings receive stable suffixes.
     expect(JSON.parse(String(page?.params?.[7]))).toEqual(["wiki/valid.md"]);
   });
 
+  it.each([
+    ["absolute Obsidian", "[[/wiki/hidden.md]]"],
+    ["scheme Obsidian", "[[https://x/wiki/a.md]]"],
+    ["traversal Obsidian", "[[../wiki/a.md]]"],
+    ["absolute Markdown", "[outside](/wiki/hidden.md)"],
+    ["scheme Markdown", "[outside](https://x/wiki/a.md)"],
+    ["traversal Markdown", "[outside](../wiki/a.md)"],
+  ])("does not recover rejected structured links as bare wiki tokens: %s", async (_kind, link) => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
+      companyId: COMPANY_ID,
+      wikiId: "default",
+      path: "wiki/index.md",
+      contents: `# Links\n[[valid]] ${link}`,
+      create: true,
+    });
+    expect(result.data.backlinks).toEqual(["wiki/valid.md"]);
+  });
+
+  it("keeps standalone tokens and canonical aliases without indexing structured-link labels", async () => {
+    const harness = createTestHarness({ manifest });
+    await plugin.definition.setup(harness.ctx);
+    const result = await harness.executeTool<{ data: { backlinks: string[] } }>("wiki_write_page", {
+      companyId: COMPANY_ID,
+      wikiId: "default",
+      path: "wiki/index.md",
+      contents: [
+        "# Links",
+        "[[a|wiki/alias-label.md]] [[wiki/a.md#Details|Again]]",
+        "[wiki/markdown-label.md](wiki/a.md)",
+        "See wiki/b.md and wiki/a.md.",
+      ].join("\n"),
+      create: true,
+    });
+    expect(result.data.backlinks).toEqual(["wiki/a.md", "wiki/b.md"]);
+  });
+
   it("reindexes only the selected company's wiki space from current bytes without writes or revisions", async () => {
     const harness = createTestHarness({ manifest });
     const selected = wikiSpaceRow({ id: "selected-space", slug: "research", wikiId: "knowledge", pathPrefix: "spaces/research" });
