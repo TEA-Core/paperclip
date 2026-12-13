@@ -1,4 +1,6 @@
 import express from "express";
+import type * as IssueRoutesModule from "../routes/issues.js";
+import type * as MiddlewareModule from "../middleware/index.js";
 import request from "supertest";
 import { getTableName } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -244,10 +246,8 @@ describe("issue activity event routes", () => {
     vi.doUnmock("../routes/authz.js");
     vi.doUnmock("../middleware/index.js");
     registerModuleMocks();
-    const [{ issueRoutes }, { errorHandler }] = await Promise.all([
-      vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
-      vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-    ]);
+    const { issueRoutes } = await vi.importActual<typeof IssueRoutesModule>("../routes/issues.js");
+    const { errorHandler } = await vi.importActual<typeof MiddlewareModule>("../middleware/index.js");
     loadedIssueRoutes = issueRoutes;
     loadedErrorHandler = errorHandler;
   }, 30_000);
