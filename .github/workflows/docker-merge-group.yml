@@ -277,7 +277,9 @@ jobs:
           push: false
           outputs: type=oci,dest=${{ runner.temp }}/merge-group-image/image.tar,name=paperclip-merge-group:${{ matrix.arch }}
           cache-from: type=registry,ref=ghcr.io/paperclipai/paperclip:buildcache-${{ matrix.arch }}
-          labels: ${{ steps.meta.outputs.labels }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            ${{ needs.runner_image.outputs.labels }}
 
       # PID 1 must be an init that reaps adopted orphans; see docker.yml.
       - name: Verify PID 1 reaps orphaned processes
