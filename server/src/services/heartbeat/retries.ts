@@ -922,8 +922,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             sql`select id from issues where company_id = ${run.companyId} and id = ${nestedIssueLockId} for update`,
           );
         }
-        // All automatic failure paths share the same predecessor claim. A
-        // duplicate monitor, restart sweep or wake must reuse its successor.
+        // Automatic failure paths normally share the same predecessor claim,
+        // so a duplicate monitor, restart sweep or wake reuses its successor.
+        // Workspace-occupancy retries additionally coalesce across predecessors
+        // for the same company, agent, issue, and reason below.
         if (
           retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON &&
           retryReason !== INTERACTION_CONTINUATION_INFRA_RETRY_REASON
