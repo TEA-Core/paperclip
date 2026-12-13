@@ -231,12 +231,12 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     }).where(eq(heartbeatRuns.id, f.runId));
   }
 
-  async function expectQueueHeld(f: { companyId: string; issueId: string; wakeId: string; commentIds: string[] }) {
+  async function expectQueueHeld(f: { companyId: string; issueId: string; wakeId: string; commentIds: string[] }, expectedRunCount = 2) {
     const saved = await request(app(f.companyId)).get(`/api/issues/${f.issueId}/queued-comments`).expect(200);
     expect(saved.body.entries.map((entry: { comment: { id: string } }) => entry.comment.id)).toEqual(f.commentIds);
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId)))[0])
       .toMatchObject({ status: "deferred_issue_execution", runId: null });
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(2);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(expectedRunCount);
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0])
       .toMatchObject({ executionRunId: null });
     return saved.body;
@@ -269,6 +269,53 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(3);
     },
   );
+
+  it("holds saved sibling input after a queued operator Stop without acknowledgement", async () => {
+    const f = await prepareStoppedQueue();
+    const [primary] = await db.insert(issues).values({ companyId: f.companyId, title: "Primary task",
+      status: "in_progress", assigneeAgentId: f.agentId, executionRunId: f.runId }).returning();
+    await db.update(heartbeatRuns).set({
+      contextSnapshot: { issueId: primary.id }, runtimeModeResolvedAt: null, startedAt: null,
+      processStartedAt: null, processPid: null, processGroupId: null,
+    }).where(eq(heartbeatRuns.id, f.runId));
+    const heartbeat = heartbeatService(db);
+    await heartbeat.releaseIssueExecutionAndPromote((await heartbeat.getRun(f.runId))!, { suppressImmediateRecovery: true });
+    await heartbeat.resumeQueuedRuns();
+    await expectQueueHeld(f);
+  });
+
+  it("holds saved sibling input after an acknowledged native reassignment Stop", async () => {
+    const f = await prepareStoppedQueue();
+    const [primary] = await db.insert(issues).values({ companyId: f.companyId, title: "Reassigned primary task",
+      status: "in_progress", assigneeAgentId: f.agentId, executionRunId: f.runId }).returning();
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "native", nativeIssueId: primary.id, contextSnapshot: { issueId: primary.id },
+      resultJson: {
+        reassignmentStopRequested: true,
+        nativeCancellation: {
+          schema: "paperclip.native-cancellation.v1", runId: f.runId, companyId: f.companyId,
+          issueId: primary.id, scope: "run", reasonCode: "cancellation_run_only",
+          dispatchState: "acknowledged", dispatched: true,
+          intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID(),
+        },
+      },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    const heartbeat = heartbeatService(db);
+    await heartbeat.releaseIssueExecutionAndPromote((await heartbeat.getRun(f.runId))!, { suppressImmediateRecovery: true });
+    await heartbeat.resumeQueuedRuns();
+    await expectQueueHeld(f);
+  });
+
+  it("holds saved input when the promotion source was deleted after its snapshot was read", async () => {
+    const f = await prepareStoppedQueue();
+    await db.update(heartbeatRuns).set({ status: "succeeded", resultJson: null }).where(eq(heartbeatRuns.id, f.runId));
+    const heartbeat = heartbeatService(db);
+    const snapshot = (await heartbeat.getRun(f.runId))!;
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await heartbeat.releaseIssueExecutionAndPromote(snapshot, { suppressImmediateRecovery: true }, f.issueId);
+    await heartbeat.resumeQueuedRuns();
+    await expectQueueHeld(f, 1);
+  });
 
   it("holds saved input when a delayed release carries a pre-acknowledgement snapshot", async () => {
     const f = await prepareStoppedQueue();
