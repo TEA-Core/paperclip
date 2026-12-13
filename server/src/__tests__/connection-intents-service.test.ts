@@ -288,6 +288,8 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       expect(denied.results.filter((result) => result.service === "cloudflare")).toHaveLength(1);
       expect((await connectionIntentService(db).search(claims, "github")).results).toEqual([
         expect.objectContaining({ service: "github", state: "available" }),
+        expect.objectContaining({ service: "github-code-review-bot", state: "available" }),
+        expect.objectContaining({ service: "github-copilot", state: "available" }),
       ]);
       await expect(connectionIntentService(db).request(claims, "cloudflare")).rejects.toMatchObject({
         status: 422,
@@ -590,14 +592,17 @@ describeEmbeddedPostgres("connectionIntentService", () => {
               auth: "api_key",
               purpose: "tool",
             }),
-            expect.objectContaining({
-              key: "copilot-token",
-              purpose: "ai",
-              setupPath: expect.stringContaining("/apps/connect?source=github"),
-            }),
           ],
         }),
       );
+      const copilot = search.results.find((result) => result.service === "github-copilot");
+      expect(copilot).toEqual(expect.objectContaining({
+        methods: [expect.objectContaining({
+          key: "copilot-token",
+          purpose: "ai",
+          setupPath: expect.stringMatching(/\/apps\/connect\?source=github-copilot$/),
+        })],
+      }));
       expect(github?.methods.map((method) => method.key)).not.toContain(
         "chat-agent",
       );
