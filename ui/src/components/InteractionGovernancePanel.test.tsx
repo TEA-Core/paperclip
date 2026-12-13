@@ -18,6 +18,8 @@ import { TooltipProvider } from "./ui/tooltip";
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
+const humanOnlyKinds = ["suggest_routine", "propose_responsibility_bar", "propose_automation", "propose_dashboard_changes"];
+const governedKinds = INTERACTION_KINDS.filter((kind) => !humanOnlyKinds.includes(kind));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -112,7 +114,7 @@ describe("InteractionGovernancePanel", () => {
   it("shows only the complete selected label in a closed trigger", () => {
     const { host } = renderPanel();
 
-    for (const kind of INTERACTION_KINDS) {
+    for (const kind of governedKinds) {
       expect(triggerText(host, `governance-${kind}-default`)).toBe("Anyone (default)");
       expect(triggerText(host, `governance-${kind}-cap`)).toBe("No cap");
     }
@@ -159,16 +161,18 @@ describe("InteractionGovernancePanel", () => {
     expect(listbox?.className).toContain("max-w-(--sz-280px)");
   });
 
-  it("renders a select for every interaction kind", () => {
+  it("renders a select for every governable interaction kind", () => {
     const { host } = renderPanel();
-    // Derived, not hardcoded: this fork adds `request_board_approval`, so the
-    // count is 6 here and 5 upstream. The panel renders one row per kind.
+    // Routine and proposal cards are always answered by a person.
     expect(host.querySelectorAll('[data-testid$="-default"]')).toHaveLength(
-      INTERACTION_KINDS.length,
+      governedKinds.length,
     );
     expect(host.querySelectorAll('[data-testid$="-cap"]')).toHaveLength(
-      INTERACTION_KINDS.length,
+      governedKinds.length,
     );
+    for (const kind of humanOnlyKinds) {
+      expect(host.querySelector(`[data-testid="governance-${kind}-default"]`)).toBeNull();
+    }
   });
 
   it("surfaces a save failure", () => {
