@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import YAML from "yaml";
 import { compactHostedEntries, comparisonPaths, HOSTED_SHARD_COUNTS, planSummary, planTasks } from "../ci-plan.mjs";
 import { mergeDiff } from "../ci-diff.mjs";
 import { planLane } from "../../../scripts/ci-typecheck-lane.mjs";
@@ -18,7 +17,81 @@ const plan = (paths, options = {}) => planTasks({ config, lanes, paths, ...optio
 const selected = (result, job) => result.jobs[job].run;
 const selectedTasks = (result) => new Set(Object.values(result.jobs).filter((job) => job.run)
   .flatMap((job) => job.matrix.include.map((entry) => entry.task)));
-const workflow = (file) => YAML.parse(readFileSync(new URL(file, root), "utf8"));
+// The isolated CI qualification job has Node, but no repository dependencies.
+// Read only the workflow fields these assertions use, at their fixed YAML levels.
+function workflow(file) {
+  const lines = readFileSync(new URL(file, root), "utf8").split("\n");
+  const indentation = (line) => line.match(/^ */)[0].length;
+  const valueAt = (index) => {
+    const line = lines[index];
+    const raw = line.slice(line.indexOf(":") + 1).trim();
+    if (raw === "|" || raw === ">-") {
+      const body = [];
+      for (let next = index + 1; next < lines.length; next += 1) {
+        if (lines[next].trim() && indentation(lines[next]) <= indentation(line)) break;
+        body.push(lines[next]);
+      }
+      const margin = Math.min(...body.filter((entry) => entry.trim()).map(indentation));
+      const content = body.map((entry) => entry.slice(Number.isFinite(margin) ? margin : 0));
+      return raw === "|" ? content.join("\n").trimEnd() : content.join(" ").trim();
+    }
+    if (raw.startsWith('"') && raw.endsWith('"')) return JSON.parse(raw);
+    if (raw.startsWith("'") && raw.endsWith("'")) return raw.slice(1, -1).replaceAll("''", "'");
+    if (/^\d+$/.test(raw)) return Number(raw);
+    return raw;
+  };
+  const jobs = {};
+  let job;
+  let step;
+  let nested;
+  let inSteps = false;
+  let inStrategy = false;
+  let inJobEnv = false;
+  for (let index = lines.findIndex((line) => line === "jobs:") + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
+    const indent = indentation(line);
+    if (indent === 0) break;
+    if (indent === 2 && /^  [\w-]+:$/.test(line)) {
+      job = { steps: [] };
+      jobs[line.trim().slice(0, -1)] = job;
+      step = undefined;
+      inSteps = false;
+      inStrategy = false;
+      inJobEnv = false;
+    } else if (indent === 4 && job) {
+      inSteps = line.trim() === "steps:";
+      inStrategy = line.trim() === "strategy:";
+      inJobEnv = line.trim() === "env:";
+      if (inJobEnv) job.env = {};
+      if (line.trimStart().startsWith("if:")) job.if = valueAt(index);
+    } else if (indent === 6 && inJobEnv) {
+      const [key] = line.trimStart().split(":", 1);
+      job.env[key] = valueAt(index);
+    } else if (indent === 6 && inStrategy && line.trimStart().startsWith("matrix:")) {
+      job.strategy = { matrix: valueAt(index) };
+    } else if (indent === 6 && inSteps && line.trimStart().startsWith("- ")) {
+      step = {};
+      job.steps.push(step);
+      nested = undefined;
+      const [key] = line.trimStart().slice(2).split(":", 1);
+      step[key] = valueAt(index);
+    } else if (indent === 8 && step && inSteps) {
+      const [key] = line.trimStart().split(":", 1);
+      if (key === "env" || key === "with") {
+        nested = key;
+        step[key] = {};
+      } else {
+        nested = undefined;
+        step[key] = valueAt(index);
+      }
+    } else if (indent === 10 && step && nested) {
+      const [key] = line.trimStart().split(":", 1);
+      step[nested][key] = valueAt(index);
+    }
+  }
+  return { jobs };
+}
 
 test("trusted workflow fallbacks preserve every declared partition and command for both AWS and hosted runners", () => {
   const jobs = workflow(".github/workflows/pr-trusted.yml").jobs;
@@ -237,10 +310,10 @@ test("PR workflow keeps Build fast and passes PR-mode context to typecheck and V
   assert.equal(lanes.e2e_shards.length, 16, "E2E should be 16-way sharded");
   const typecheck = jobs.typecheck_release_registry;
   assert.ok(typecheck.steps.some((step) => step.with?.["fetch-depth"] === 2));
-  assert.ok(typecheck.steps.some((step) => step.env?.CI_PLAN === "${{ needs.gate.outputs.plan }}"));
-  assert.ok(typecheck.steps.some((step) => Object.hasOwn(step.env ?? {}, "PAPERCLIP_CI_BASE_SHA")));
+  assert.equal(typecheck.env?.CI_PLAN, "${{ needs.gate.outputs.plan }}");
+  assert.ok(Object.hasOwn(typecheck.env ?? {}, "PAPERCLIP_CI_BASE_SHA"));
   for (const job of ["typecheck_release_registry", "general_tests", "verify_paperclip_runner", "build", "verify_serialized_server"]) {
-    const values = jobs[job].steps.flatMap((step) => Object.hasOwn(step.env ?? {}, "PAPERCLIP_CI_FULL") ? [step.env.PAPERCLIP_CI_FULL] : []);
+    const values = Object.hasOwn(jobs[job].env ?? {}, "PAPERCLIP_CI_FULL") ? [jobs[job].env.PAPERCLIP_CI_FULL] : [];
     assert.ok(values.length, `${job} must forward PAPERCLIP_CI_FULL`);
     assert.ok(values.every((value) => !value.includes("profile_ci")), `${job} must keep profile-ci in PR mode rather than forcing PAPERCLIP_CI_FULL`);
   }

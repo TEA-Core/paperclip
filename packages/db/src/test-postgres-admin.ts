@@ -76,6 +76,17 @@ export async function startTestPostgresDatabase(adminUrl: string): Promise<{
   await setupAdmin.end({ timeout: 1 });
   try {
     await applyPendingMigrations(connectionString);
+    if (template) {
+      // The shared test template may have been cloned from paperclip before
+      // database ACLs were copied. Migration 0187 is already receipted there,
+      // so give the serving role CREATE on this disposable database explicitly.
+      const grantAdmin = postgres(adminUrl, { max: 1, connect_timeout: 5, onnotice() {} });
+      try {
+        await grantAdmin.unsafe(`GRANT CREATE ON DATABASE "${name}" TO paperclip_serving`);
+      } finally {
+        await grantAdmin.end({ timeout: 1 });
+      }
+    }
     return { connectionString, cleanup };
   } catch (error) {
     await cleanup();
