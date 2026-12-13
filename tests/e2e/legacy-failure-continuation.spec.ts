@@ -228,7 +228,6 @@ for (const action of ["task_retry", "retry_after_reload", "inbox_retry", "messag
             failedRunId: sourceRunId,
           },
         }));
-        if (action === "inbox_retry") await page.goto(taskUrl);
       }
       // Fork divergence (SUP-12693 done-tier close comment, slice 2c): upstream 9031516a7 posts
       // this reply only when the run finalizes, but the fork fixture closes with a reply-bearing
