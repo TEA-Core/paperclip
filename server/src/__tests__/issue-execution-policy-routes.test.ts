@@ -31,7 +31,7 @@ const mockIssueService = vi.hoisted(() => ({
 
 const mockHeartbeatService = vi.hoisted(() => ({
   wakeup: vi.fn(async () => undefined),
-  retryScheduledRetryNow: vi.fn(async (): Promise<{ outcome: string; message?: string; scheduledRetry?: null }> => ({ outcome: "triggered" })),
+  retryScheduledRetryNow: vi.fn(async (): Promise<{ outcome: string; message?: string; scheduledRetry?: null }> => ({ outcome: "promoted" })),
   triggerIssueMonitor: vi.fn(async (): Promise<{ outcome: "triggered" } | { outcome: "skipped"; reason: string }> => ({ outcome: "triggered" })),
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async () => null as unknown),
@@ -3761,8 +3761,7 @@ describe("issue execution policy routes", () => {
           };
           // The terminal escalation decision opens a nested transaction on the accept tx.
           tx.transaction = (nested: (inner: Record<string, unknown>) => Promise<unknown>) => nested(tx);
-          await callback(tx);
-          return "committed";
+          return callback(tx);
         },
       );
       return () => insertedDecision;
