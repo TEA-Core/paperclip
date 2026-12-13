@@ -33,6 +33,7 @@
 import { describe, expect, it } from "vitest";
 import {
   type Db,
+  plugins,
   toolAccessAuditEvents,
   toolRuntimeMetricCounters,
 } from "@paperclipai/db";
@@ -85,8 +86,9 @@ function makeHandle(options: { isTransaction: boolean }) {
     // Health writes now run in a (nested) transaction with a health notification; the fake reuses itself.
     transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback(db),
     select: () => ({
-      from: () => ({
-        where: () => Promise.resolve([CONNECTION]),
+      from: (table: unknown) => ({
+        where: () => Promise.resolve(table === plugins ? [] : [CONNECTION]),
+        innerJoin: () => ({ where: () => Promise.resolve([]) }),
       }),
     }),
     update: () => ({
