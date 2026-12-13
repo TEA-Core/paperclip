@@ -6445,6 +6445,12 @@ export function issueRoutes(
           identifier: issue.identifier ?? null,
           reason: tierResult.reason,
           decisionCarried,
+          ...(tierResult.landing === "landingDelegated"
+            ? {
+                landingDelegated: true,
+                ...(issue.statusVersion !== undefined ? { closeStatusVersion: issue.statusVersion + 1 } : {}),
+              }
+            : {}),
           ...(tierResult.noRepositoryMeasurement
             ? { noRepositoryLanding: noRepositoryLandingAuditDetails(tierResult.noRepositoryMeasurement) }
             : {}),

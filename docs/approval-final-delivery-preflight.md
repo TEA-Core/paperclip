@@ -140,6 +140,14 @@ The query reads one page of 100 check contexts. When GitHub reports a next page,
 
 `BLOCKED` alone does not refuse: it is the normal state while required checks run or a review is pending. `UNKNOWN` does not refuse: GitHub is still computing it. A merged or closed PR, a failed hydration, or an unreadable probe (non-2xx, GraphQL errors, no token, or no answer within 10 seconds) also does not refuse, because a refusal must rest on live proof. The probe runs only at close time. A carrier that fails after the close stays with the hourly done-close landing backstop and its 24-hour landing verdict.
 
+A healthy open carrier without an auto-merge arm or merge-queue entry remains eligible for a delegated close: the system can arm it after close, and the landing obligation is not yet discharged. The Tier-1 close audit records `landingDelegated: true` from the accepted landing mode, independently of the shortened reason text.
+
+The existing landing backstop also discovers these standalone delegated closes after the full 24-hour landing grace. It uses the same bounded, head-authorized re-enqueue and per-PR escalation, blocked disposition, and best-effort assignee wake as decision-carried closes. A lost arm is surfaced through this aging path, not through a separate arm-loss detector or a new close-time refusal. Existing head, ownership, child-carrier and ejection refusals remain in force.
+
+The typed audit also records the close's status version. The backstop acts on a delegated audit only when it is the card's latest close and its status version still matches, so reopening the card and closing it through Tier 2 or another Tier-1 mode cannot revive the earlier carrier obligation. A later delegated re-close starts its own full 24-hour grace; it never falls back to an older delegated audit.
+
+Legacy Tier-1 close audits qualify when their retained reason matches the case-sensitive `\blanding-delegated\b` pattern. A hyphen is a word boundary, so `my-landing-delegated` also qualifies; `LANDING-DELEGATED` does not. The carrier must still pass the existing resolution and disposition gates. Historical truncated reasons with neither a matching marker nor the typed marker remain unselected; they cannot safely be distinguished from other Tier-1 closes. This path does not reconstruct those historical declarations.
+
 ## Record-only Tier 2 pass contradictions
 
 A `record_only` live close uses `Closed at Tier 2 (live): record-only probe ` followed by a backticked command, `target <observed target> observed <UTC ISO-8601 timestamp> result: pass exit <exit code> <pass predicate and observed result>` (or the existing UTC observation range). The structured `doneTier.probeEvidence` carries the same evidence without the close prefix. No merge head is required.

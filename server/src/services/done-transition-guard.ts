@@ -779,11 +779,11 @@ export interface DoneTierDeclarationResult {
   skipReason: string | null;
   refusalKind?: "unowned_landing";
   tier2Audit?: DoneTier2CloseAuditDetails;
+  landing?: "noRepositoryLanding" | "landingDelegated";
   // SUP-22570: set when the accepted declaration is the record_only
   // no-repository form, with what it measured. The accepting door measures
   // again just before its status write (measureNoRepositoryLandingForClose)
   // and re-checks that inside the write (verifyNoRepositoryLandingAtTransition).
-  landing?: "noRepositoryLanding";
   noRepositoryMeasurement?: NoRepositoryLandingMeasurement;
   // SUP-24402: set when the accepted declaration is a zero-delta
   // repository_delivery close, with what it measured. The accepting door
@@ -2759,7 +2759,9 @@ async function proveLandingDelegated(
   } catch {
     // Credential or provider resolution failed: auto-merge capability is unverifiable, so do not refuse.
   }
-  return acceptTier1(reason, sameRun);
+  const accepted = acceptTier1(reason, sameRun);
+  accepted.landing = "landingDelegated";
+  return accepted;
 }
 
 /**
