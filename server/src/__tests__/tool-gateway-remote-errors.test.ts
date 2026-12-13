@@ -234,7 +234,9 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
       policyType: "require_approval",
       selectors: { toolName: "fixture:delete_everything" },
     });
-    const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: fakePluginDispatcher() });
+    const dispatcher = fakePluginDispatcher();
+    vi.spyOn(dispatcher, "executeTool");
+    const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: dispatcher });
     await grantLegacyPluginTools(db, company.id, "fixture");
     const session = await gateway.createSession(runSessionInput(company, agent, run));
 
@@ -292,7 +294,9 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
       parameters: { target: "tampered" },
     });
     expect(result.status).toBe("completed");
-    expect((result.result as { result?: { data?: { target?: string } } }).result?.data?.target).toBe("repo");
+    expect(dispatcher.executeTool).toHaveBeenCalledWith(
+      "fixture:delete_everything", { target: "repo" }, expect.anything(),
+    );
   });
 
   it.each([
