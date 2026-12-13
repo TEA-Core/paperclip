@@ -27,6 +27,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
   adapterExecutionTargetUsesPaperclipBridge: () => false,
   describeAdapterExecutionTarget: () => "local",
   ensureAdapterExecutionTargetCommandResolvable: ensureCommandResolvableMock,
+  ensureAdapterExecutionTargetLocalWorkspace: vi.fn(async () => {}),
   ensureAdapterExecutionTargetRuntimeCommandInstalled: vi.fn(async () => {}),
   prepareAdapterExecutionTargetRuntime: vi.fn(async () => ({
     workspaceRemoteDir: null,
