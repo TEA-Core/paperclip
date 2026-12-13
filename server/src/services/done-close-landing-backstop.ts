@@ -114,6 +114,7 @@ export const DONE_CLOSE_LANDING_ATTRIBUTED_ACTION = "issue.done_close_landing_at
 const DECISION_CARRIED_SKIP_REASON_PREFIX = "open_linked_prs_decision_carried:";
 const SKIPPED_ACTION = "issue.done_transition_guard_skipped";
 const TIER1_CLOSE_ACTION = "issue.done_transition_tier1_close";
+const TIER2_CLOSE_ACTION = "issue.done_transition_tier2_close";
 
 export type DoneCloseLandingWakeup = (agentId: string, options: {
   source: "automation";
@@ -347,16 +348,15 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
             sql`${activityLog.details}->>'reason' LIKE 'open_linked_prs_decision_carried:%'`,
           ),
           eq(activityLog.action, MERGE_ARMING_REFUSED_ON_CLOSE_ACTION),
-          and(
-            eq(activityLog.action, TIER1_CLOSE_ACTION),
-            or(
-              sql`${activityLog.details}->'landingDelegated' = 'true'::jsonb`,
-              sql`${activityLog.details}->>'reason' ~ ${"\\mlanding-delegated\\M"}`,
-            ),
-          ),
+          eq(activityLog.action, TIER1_CLOSE_ACTION),
+          eq(activityLog.action, TIER2_CLOSE_ACTION),
           unpaidLandingDebt(),
         ),
-        lte(activityLog.createdAt, discoveryCutoff),
+        or(
+          lte(activityLog.createdAt, discoveryCutoff),
+          eq(activityLog.action, TIER1_CLOSE_ACTION),
+          eq(activityLog.action, TIER2_CLOSE_ACTION),
+        ),
         or(
           and(eq(issues.status, "done"), or(gte(activityLog.createdAt, windowStart), unpaidLandingDebt())),
           and(
@@ -376,6 +376,10 @@ function isDelegatedTier1Close(row: CandidateRow): boolean {
     /\blanding-delegated\b/.test(readString(details?.reason) ?? "");
 }
 
+function isTierClose(row: CandidateRow): boolean {
+  return row.action === TIER1_CLOSE_ACTION || row.action === TIER2_CLOSE_ACTION;
+}
+
 /**
  * SUP-15953: `discoveryCutoff` is the WIDER of the verdict grace and the
  * re-enqueue grace, so a recently ejected PR is a candidate here. Verdict
@@ -388,10 +392,29 @@ export function selectLandingCandidates(
   graceCutoff: Date,
   discoveryCutoff: Date = graceCutoff,
 ): CandidateRow[] {
+  const latestCloseByIssue = new Map<string, number>();
+  const latestDelegatedByIssue = new Map<string, number>();
+  for (const row of rows) {
+    const createdAt = row.createdAt.getTime();
+    if (isTierClose(row)) {
+      latestCloseByIssue.set(row.issue.id, Math.max(latestCloseByIssue.get(row.issue.id) ?? -Infinity, createdAt));
+    }
+    if (isDelegatedTier1Close(row)) {
+      latestDelegatedByIssue.set(row.issue.id, Math.max(latestDelegatedByIssue.get(row.issue.id) ?? -Infinity, createdAt));
+    }
+  }
   const latestByIssue = new Map<string, CandidateRow>();
   for (const row of rows) {
-    if (isDelegatedTier1Close(row) && !row.landingDebtOwed &&
-      row.createdAt.getTime() > graceCutoff.getTime()) continue;
+    if (isTierClose(row) && !isDelegatedTier1Close(row)) continue;
+    if (isDelegatedTier1Close(row) && !row.landingDebtOwed) {
+      const createdAt = row.createdAt.getTime();
+      const details = readRecord(row.details);
+      if (createdAt !== latestDelegatedByIssue.get(row.issue.id) ||
+        createdAt !== latestCloseByIssue.get(row.issue.id) ||
+        createdAt > graceCutoff.getTime()) continue;
+      if (details?.landingDelegated === true &&
+        details.closeStatusVersion !== row.issue.statusVersion) continue;
+    }
     const existing = latestByIssue.get(row.issue.id);
     if (!existing || row.createdAt.getTime() > existing.createdAt.getTime()) {
       latestByIssue.set(row.issue.id, row);

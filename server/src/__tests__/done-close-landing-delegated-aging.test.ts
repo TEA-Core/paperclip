@@ -102,7 +102,7 @@ describeDatabase("standalone delegated carrier aging", () => {
   it.each(["typed", "legacy"] as const)("%s close wakes only after grace, then stays deduped", async (kind) => {
     const issue = await seed();
     await closeAudit(issue, kind === "typed"
-      ? { landingDelegated: true, reason: `Tier 1 declaration found: ${"No consumer yet. ".repeat(20)}`.slice(0, 225) }
+      ? { landingDelegated: true, closeStatusVersion: issue.statusVersion, reason: `Tier 1 declaration found: ${"No consumer yet. ".repeat(20)}`.slice(0, 225) }
       : { reason: `Tier 1 declaration found: ${DELEGATED}` });
     const sweep = service();
     now = new Date(now.getTime() + 2 * 3600000);
@@ -115,6 +115,36 @@ describeDatabase("standalone delegated carrier aging", () => {
     expect(wakeup).toHaveBeenCalledExactlyOnceWith(issue.assigneeAgentId, expect.objectContaining({ payload: { issueId: issue.id, mutation: "comment" } }));
     expect(await stored(issue.id)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
     expect((await sweep.sweep()).escalated).toBe(0);
+    expect(wakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { action: "issue.done_transition_tier1_close", details: { reason: "Tier 1 declaration found: landed-at-tip merge commit abcdef1234567." } },
+    { action: "issue.done_transition_tier2_close", details: { reason: "Tier 2 declaration found", tierForm: "live" } },
+  ])("does not revive a delegated close after a later $action", async ({ action, details }) => {
+    const issue = await seed();
+    await closeAudit(issue, { reason: `Tier 1 declaration found: ${DELEGATED}` });
+    now = new Date(now.getTime() + 1000);
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issue.id));
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, issue.id));
+    await closeAudit(issue, details, action);
+    now = new Date(now.getTime() + 25 * 3600000);
+    expect((await service().sweep()).candidates).toBe(0);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect((await stored(issue.id)).status).toBe("done");
+  });
+
+  it("makes a newer delegated close wait its own grace without falling back", async () => {
+    const issue = await seed();
+    await closeAudit(issue, { landingDelegated: true, closeStatusVersion: issue.statusVersion });
+    now = new Date(now.getTime() + 25 * 3600000);
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issue.id));
+    const [reclosed] = await db.update(issues).set({ status: "done" }).where(eq(issues.id, issue.id)).returning();
+    await closeAudit(issue, { landingDelegated: true, closeStatusVersion: reclosed!.statusVersion });
+    expect((await service().sweep()).candidates).toBe(0);
+    expect(wakeup).not.toHaveBeenCalled();
+    now = new Date(now.getTime() + 25 * 3600000);
+    expect((await service().sweep()).escalated).toBe(1);
     expect(wakeup).toHaveBeenCalledTimes(1);
   });
 
@@ -135,13 +165,13 @@ describeDatabase("standalone delegated carrier aging", () => {
 
   it("bounds escalation per PR across later done cards and repeat sweeps", async () => {
     const issue = await seed();
-    await closeAudit(issue, { landingDelegated: true });
+    await closeAudit(issue, { landingDelegated: true, closeStatusVersion: issue.statusVersion });
     now = new Date(now.getTime() + 25 * 3600000);
     const sweep = service();
     expect((await sweep.sweep()).escalated).toBe(1);
     const [sibling] = await db.insert(issues).values({ companyId: issue.companyId, projectId: issue.projectId, assigneeAgentId: issue.assigneeAgentId, identifier: "LANDING-2", title: "Same carrier", status: "done", priority: "medium", deliveryRequirement: "repository_delivery" }).returning();
     now = new Date(now.getTime() - 25 * 3600000);
-    await closeAudit(sibling!, { landingDelegated: true });
+    await closeAudit(sibling!, { landingDelegated: true, closeStatusVersion: sibling!.statusVersion });
     now = new Date(now.getTime() + 25 * 3600000);
     expect((await sweep.sweep()).escalated).toBe(0);
     expect((await sweep.sweep()).escalated).toBe(0);
@@ -153,7 +183,7 @@ describeDatabase("standalone delegated carrier aging", () => {
     const issue = await seed();
     await closeAudit(issue, { reason: "open_linked_prs_decision_carried:1" }, "issue.done_transition_guard_skipped");
     now = new Date(now.getTime() + 1000);
-    await closeAudit(issue, { landingDelegated: true });
+    await closeAudit(issue, { landingDelegated: true, closeStatusVersion: issue.statusVersion });
     now = new Date(now.getTime() + 2 * 3600000);
     expect((await service().sweep()).candidates).toBe(1);
     expect(resolve).toHaveBeenCalledOnce();

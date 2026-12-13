@@ -1469,7 +1469,7 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       expect(res.body.details.remedy).toContain('"doneTier":');
 
       const statusRows = await db
-        .select({ status: issues.status })
+        .select({ status: issues.status, statusVersion: issues.statusVersion })
         .from(issues)
         .where(eq(issues.id, issueId));
       expect(statusRows[0]?.status).toBe("todo");
@@ -1557,7 +1557,9 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
         eq(activityLog.entityId, issueId),
         eq(activityLog.action, "issue.done_transition_tier1_close"),
       ));
+      const [closedIssue] = await db.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issueId));
       expect(audit?.details?.reason).not.toContain("landing-delegated");
+      expect(audit?.details).toMatchObject({ landingDelegated: true, closeStatusVersion: closedIssue?.statusVersion });
       const afterGrace = new Date(Date.now() + 25 * 3600000);
       const rows = await buildDiscoveryQuery(db, new Date(Date.now() - 86400000), afterGrace);
       const selected = selectLandingCandidates(rows, new Date(Date.now() - 86400000), afterGrace);
