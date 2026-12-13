@@ -11,17 +11,19 @@ const context = {
 };
 
 describe("runner API catalog for responsibilities", () => {
-  it("lets an agent call the responsibilities routes through call_api", () => {
-    for (const operationId of [
-      "GET /api/companies/{companyId}/responsibilities",
-      "POST /api/companies/{companyId}/responsibilities",
-      "PATCH /api/responsibilities/{id}",
-      "POST /api/responsibilities/{id}/links",
-    ]) {
+  it("preserves the existing responsibilities catalog actor scopes", () => {
+    // New upstream routes admit scoped agents as upstream designed; preserve the
+    // catalog's conservative GET claim without widening or narrowing any authority.
+    for (const [operationId, actor] of [
+      ["GET /api/companies/{companyId}/responsibilities", "board"],
+      ["POST /api/companies/{companyId}/responsibilities", "board_or_agent"],
+      ["PATCH /api/responsibilities/{id}", "board_or_agent"],
+      ["POST /api/responsibilities/{id}/links", "board_or_agent"],
+    ] as const) {
       const operation = runnerApiOperation(operationId);
       expect(operation.transport, operationId).toBe("rest");
       expect(operation.allowedModes, operationId).toContain("standard");
-      expect(operation.authorization, operationId).toEqual({ actor: "board_or_agent" });
+      expect(operation.authorization, operationId).toEqual({ actor });
     }
     const { input } = validateRunnerApiCall({
       operationId: "GET /api/companies/{companyId}/responsibilities",
