@@ -167,8 +167,8 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
 
   it.each(["issue.comment", "issue.comment.reopen"])("opens a fresh review only for a later trusted human intent after a decline (%s)", async source => {
     const { company, agent, issue, run } = await createRunFixture(db);
+    // createRunFixture already supplies this reachable company owner.
     const human = "board-user";
-    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: human, membershipRole: "owner" });
     const [firstComment] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id,
       authorType: "user", authorUserId: human, body: "Update this note." }).returning();
     await db.update(heartbeatRuns).set({ responsibleUserId: human, startedAt: new Date(),
