@@ -111,34 +111,18 @@ import { issueRoutes } from "../routes/issues.js";
     })]));
   });
 
-  it("delivers the message to the chat's agent as the sending agent's message", async () => {
+  // FORK DIVERGENCE: upstream permits peer-chat writes through the routes. The fork
+  // keeps issue:comment and issue:mutate closed without a write grant; the
+  // service-level live-run, same-person, and privacy checks remain covered below.
+  it("keeps peer-chat comment POST behind the fork write grant", async () => {
     const f = await seed();
     const response = await request(chiefApp(f))
       .post(`/api/issues/${f.assistantChat.id}/comments`)
       .send({ body: message, resume: true });
-    expect(response.status, JSON.stringify(response.body)).toBe(201);
-    expect(response.body).toMatchObject({
-      body: message, authorAgentId: f.chief.id, authorUserId: null,
-      createdByRunId: f.chiefRun.id, onBehalfOfUserId: f.person,
-    });
-    expect((await issueService(db).getById(f.assistantChat.id))).toMatchObject({
-      status: "in_review", conversationState: "waiting", assigneeAgentId: f.assistant.id,
-    });
-    const wake = await vi.waitFor(async () => {
-      const [row] = await db.select().from(agentWakeupRequests).where(and(
-        eq(agentWakeupRequests.companyId, f.company.id), eq(agentWakeupRequests.agentId, f.assistant.id),
-        sql`${agentWakeupRequests.payload}->>'commentId' = ${response.body.id}`,
-      ));
-      expect(row).toBeDefined();
-      return row!;
-    }, { timeout: 10_000, interval: 50 });
-    expect(wake).toMatchObject({
-      reason: "heartbeat.wakeOnDemand.disabled", requestedByActorType: "agent", requestedByActorId: f.chief.id,
-      payload: expect.objectContaining({ issueId: f.assistantChat.id }),
-    });
-    expect((wake.payload as Record<string, Record<string, unknown>>)._paperclipWakeContext).toMatchObject({
-      issueId: f.assistantChat.id, wakeCommentId: response.body.id, wakeReason: "issue_commented",
-    });
+    expect(response.status, JSON.stringify(response.body)).toBe(403);
+    expect(response.body.details?.code).toBe("issue_write_no_grant");
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.assistantChat.id))).toEqual([]);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id))).toEqual([]);
   });
 
   it("requires the sending agent's own running run, acting for the chat's person", async () => {
@@ -253,7 +237,7 @@ import { issueRoutes } from "../routes/issues.js";
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id))).toEqual([]);
   });
 
-  it("admits a real chat run for the receiving agent when wake-on-demand is enabled", async () => {
+  it("does not wake the receiving agent when the peer-chat POST lacks a fork write grant", async () => {
     const f = await seed();
     await db.update(agents).set({
       adapterConfig: { command: process.execPath, args: ["-e", ""] },
@@ -262,32 +246,10 @@ import { issueRoutes } from "../routes/issues.js";
     const response = await request(chiefApp(f))
       .post(`/api/issues/${f.assistantChat.id}/comments`)
       .send({ body: message });
-    expect(response.status, JSON.stringify(response.body)).toBe(201);
-    const run = await vi.waitFor(async () => {
-      const [row] = await db.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, f.company.id),
-        eq(heartbeatRuns.agentId, f.assistant.id),
-        sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${response.body.id}`,
-      ));
-      expect(row).toBeDefined();
-      return row!;
-    }, { timeout: 10_000, interval: 50 });
-    expect(run.contextSnapshot).toMatchObject({
-      issueId: f.assistantChat.id,
-      wakeCommentId: response.body.id,
-      wakeReason: "issue_commented",
-    });
-    // Wait for the trivial no-op process run and its finalization cleanup to settle.
-    await vi.waitFor(async () => {
-      const [settled] = await db.select({
-        status: heartbeatRuns.status,
-        controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
-      }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
-      const chat = await issueService(db).getById(f.assistantChat.id);
-      expect(["succeeded", "failed", "cancelled"]).toContain(settled?.status);
-      expect(settled?.controllerLeaseExpiresAt).toBeNull();
-      expect(chat?.executionRunId).toBeNull();
-    }, { timeout: 10_000, interval: 50 });
+    expect(response.status, JSON.stringify(response.body)).toBe(403);
+    expect(response.body.details?.code).toBe("issue_write_no_grant");
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.assistant.id))).toEqual([]);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.assistantChat.id))).toEqual([]);
   });
 
   it("serializes peer source privacy checks with concurrent privacy transitions", async () => {
@@ -334,53 +296,14 @@ import { issueRoutes } from "../routes/issues.js";
     }
   });
 
-  it("acquires the privacy-tree lock before locking the chat row on PATCH comment updates", async () => {
+  it("keeps comment-only peer-chat PATCH behind the fork mutation grant", async () => {
     const f = await seed();
-    let unlock!: () => void;
-    let ready!: (pid: number) => void;
-    const locked = new Promise<number>((resolve) => { ready = resolve; });
-    const release = new Promise<void>((resolve) => { unlock = resolve; });
-    const gate = db.transaction(async (tx) => {
-      const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${f.company.id}`}, 0))`);
-      ready(pid);
-      await release;
-    });
-    const pid = await locked;
-    const app = chiefApp(f);
-    let patchPromise: Promise<request.Response> | undefined;
-    try {
-      patchPromise = request(app)
-        .patch(`/api/issues/${f.assistantChat.id}`)
-        .send({ comment: "PATCH peer update" })
-        .then((res) => res);
-      await vi.waitFor(async () => {
-        const [row] = await db.execute<{ blocked: boolean }>(sql`select exists(
-          select 1 from pg_stat_activity where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
-        ) as blocked`);
-        expect(row.blocked).toBe(true);
-      }, { timeout: 5_000, interval: 20 });
-      // While PATCH waits on issue-privacy-tree, it must not yet hold a FOR UPDATE lock on the chat row.
-      const lockedCheck = await db.transaction(async (tx) => {
-        const rows = await tx.execute<{ id: string }>(sql`select id from issues where id = ${f.assistantChat.id} for update nowait`);
-        return rows.length;
-      });
-      expect(lockedCheck).toBe(1);
-      unlock();
-      await gate;
-      const [patchRes, postRes] = await Promise.all([
-        patchPromise,
-        request(app).post(`/api/issues/${f.assistantChat.id}/comments`).send({ body: message }),
-      ]);
-      expect(patchRes.status, JSON.stringify(patchRes.body)).toBe(200);
-      expect(postRes.status, JSON.stringify(postRes.body)).toBe(201);
-      const saved = await db.select().from(issueComments).where(eq(issueComments.issueId, f.assistantChat.id));
-      expect(saved.map((c) => c.body)).toEqual(expect.arrayContaining(["PATCH peer update", message]));
-    } finally {
-      unlock();
-      await gate.catch(() => {});
-      await patchPromise?.catch(() => {});
-    }
+    const response = await request(chiefApp(f))
+      .patch(`/api/issues/${f.assistantChat.id}`)
+      .send({ comment: "PATCH peer update" });
+    expect(response.status, JSON.stringify(response.body)).toBe(403);
+    expect(response.body.details?.code).toBe("issue_write_no_grant");
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.assistantChat.id))).toEqual([]);
   });
 
   it("labels another agent's chat message as other_agent in fresh-session history", async () => {
