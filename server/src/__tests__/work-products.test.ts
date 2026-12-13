@@ -293,8 +293,9 @@ describe("workProductService", () => {
       update: vi.fn(() => ({ set: updateSet })),
       select: workProductReads(existing),
     };
-    const svc = workProductService({ transaction: async (run: (value: typeof tx) => Promise<unknown>) => run(tx) } as unknown as Parameters<typeof workProductService>[0]);
-    Object.assign(tx, { transaction: async (read: (value: typeof tx) => Promise<unknown>) => read(tx) });
+    const svc = workProductService({ transaction: async (run: (value: typeof tx) => Promise<unknown>) =>
+      run(Object.assign(tx, { transaction: async (read: (value: typeof tx) => Promise<unknown>) => read(tx) }))
+    } as unknown as Parameters<typeof workProductService>[0]);
     const metadata = { repository: "TEA-Core/paperclip", serverProvenance: { actor: "pr-delivery" } };
     await svc.createForIssue("issue-1", "company-1", { type: "pull_request", provider: "github", title: "PR 1", status: "merged", reviewState: "none", isPrimary: false, metadata });
     expect((insertValues.mock.calls[0]![0] as { metadata: unknown }).metadata).toEqual({ repository: "TEA-Core/paperclip" });
