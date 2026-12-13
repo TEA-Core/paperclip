@@ -1945,11 +1945,12 @@ worktree logs, local storage and backups use
 `<worktree-state-dir>/instances/<id>` instead. The state directory
 is the checkout's `.paperclip` directory, or its existing UID-scoped partition.
 Explicit operator `PAPERCLIP_STORAGE_LOCAL_DIR` and `PAPERCLIP_DB_BACKUP_DIR`
-overrides still win. Existing files are not moved or deleted; the main instance's
-paths are unchanged. An instance whose own `instances/<id>/config.json` resolves its database
-inside that instance root is a main instance, whatever its ID. A config without
-an explicit data-directory key resolves to that instance's default `db`
-directory, so exporting its identity never permits a worktree to reuse it.
+overrides still win. Existing files are not moved or deleted; the main
+instance's paths are unchanged. An instance whose own
+`instances/<id>/config.json` resolves its database inside that instance root is
+a main instance, whatever its ID. A config without an explicit data-directory
+key resolves to that instance's default `db` directory, so exporting its
+identity never permits a worktree to reuse it.
 A different transient runtime home does not replace persisted worktree paths.
 If the parent can be searched but not listed, reusable identity claims are
 refused and the config-path-derived identity is used; registered sibling

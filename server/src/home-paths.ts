@@ -1,7 +1,5 @@
 import path from "node:path";
 import { readWorktreeBootPaths } from "./worktree-config.js";
-const PATH_SEGMENT_RE = /^[a-zA-Z0-9_-]+$/;
-const FRIENDLY_PATH_SEGMENT_RE = /[^a-zA-Z0-9._-]+/g;
 import {
   expandHomePrefix,
   resolveDefaultBackupDir as resolveSharedDefaultBackupDir,
@@ -15,6 +13,9 @@ import {
   resolvePaperclipInstanceId,
   resolvePaperclipInstanceRoot,
 } from "@paperclipai/shared/home-paths";
+
+const PATH_SEGMENT_RE = /^[a-zA-Z0-9_-]+$/;
+const FRIENDLY_PATH_SEGMENT_RE = /[^a-zA-Z0-9._-]+/g;
 
 export {
   expandHomePrefix,
