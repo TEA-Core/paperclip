@@ -296,6 +296,217 @@ describePostgres("heartbeat retry module database wiring", () => {
     return { companyId, agent, issue, run };
   }
 
+  async function occupiedPredecessors() {
+    const seeded = await fixture();
+    const reason = "execution_workspace_occupied";
+    const cancellation = { cancellation: { source: "control_plane", expected: true, reason: "Waiting for workspace" } };
+    const [first] = await db.update(heartbeatRuns).set({
+      status: "cancelled", errorCode: reason, resultJson: cancellation,
+    }).where(eq(heartbeatRuns.id, seeded.run.id)).returning();
+    const [second] = await db.insert(heartbeatRuns).values({
+      companyId: seeded.companyId, agentId: seeded.agent.id,
+      scopeKind: "issue", issueId: seeded.issue.id,
+      status: "cancelled", errorCode: reason, finishedAt: now,
+      contextSnapshot: { issueId: seeded.issue.id }, resultJson: cancellation,
+    }).returning();
+    return {
+      ...seeded, first: first!, second: second!, cancellation,
+      options: { now, retryReason: reason, wakeReason: "execution_workspace_occupied_retry", maxAttempts: 8, delayMs: 300_000 },
+    };
+  }
+
+  it.each(["created_at", "id_tie"] as const)(
+    "reuses the oldest pending occupancy retry, breaking equal-time ties by lowest ID (%s)",
+    async (ordering) => {
+      const f = await occupiedPredecessors();
+      const prefix = randomUUID().slice(0, -12);
+      const oldestAt = new Date(now.getTime() - 2_000);
+      const candidates = [
+        { id: `${prefix}000000000002`, createdAt: oldestAt },
+        { id: `${prefix}000000000001`, createdAt: ordering === "id_tie" ? oldestAt : new Date(now.getTime() - 1_000) },
+      ];
+      const expected = candidates[ordering === "id_tie" ? 1 : 0]!;
+      await db.insert(heartbeatRuns).values(candidates.map(candidate => ({
+        ...candidate, companyId: f.companyId, agentId: f.agent.id,
+        scopeKind: "issue" as const, issueId: f.issue.id, status: "scheduled_retry",
+        scheduledRetryReason: f.options.retryReason,
+        scheduledRetryAt: new Date(now.getTime() + 300_000), scheduledRetryAttempt: 1,
+        contextSnapshot: { issueId: f.issue.id },
+      })));
+      const result = await boundRetries().retries.scheduleBoundedRetryForRun(f.second, f.agent, f.options);
+      expect(result).toMatchObject({
+        outcome: "scheduled",
+        run: { id: expected.id, createdAt: expected.createdAt, scheduledRetryAt: new Date(now.getTime() + 300_000) },
+      });
+      const pending = await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agent.id),
+        eq(heartbeatRuns.issueId, f.issue.id), eq(heartbeatRuns.scheduledRetryReason, f.options.retryReason),
+      ));
+      expect(pending.map(row => row.id).sort()).toEqual(candidates.map(candidate => candidate.id).sort());
+      const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.second.id));
+      expect(source?.resultJson).toMatchObject({
+        ...f.cancellation, occupiedWorkspaceRetryRunId: expected.id,
+      });
+    },
+  );
+
+  it.each(["caller", "other", "foreign_checkout"])(
+    "commits only the caller's occupancy claim release before a reused-retry event rejects (claim: %s)",
+    async (claim) => {
+      const ownsClaim = claim !== "other";
+      const f = await occupiedPredecessors();
+      const { retries, deps } = boundRetries();
+      const initial = await retries.scheduleBoundedRetryForRun(f.first, f.agent, f.options);
+      if (initial.outcome !== "scheduled") throw new Error("Expected initial occupancy retry");
+      const owner = ownsClaim ? f.second.id : f.first.id;
+      const checkout = claim === "foreign_checkout" ? f.first.id : owner;
+      await db.update(issues).set({
+        executionRunId: owner, checkoutRunId: checkout,
+        executionAgentNameKey: "retryagent", executionLockedAt: now,
+      }).where(eq(issues.id, f.issue.id));
+      deps.appendRunEvent.mockRejectedValueOnce(new Error("Injected reuse event failure"));
+      await expect(retries.scheduleBoundedRetryForRun(f.second, f.agent, f.options))
+        .rejects.toThrow("Injected reuse event failure");
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
+      expect(issue).toMatchObject(ownsClaim ? {
+        executionRunId: null, checkoutRunId: checkout === f.second.id ? null : checkout,
+        executionAgentNameKey: null, executionLockedAt: null,
+      } : {
+        executionRunId: owner, checkoutRunId: owner, executionAgentNameKey: "retryagent", executionLockedAt: now,
+      });
+      const repeated = await boundRetries().retries.scheduleBoundedRetryForRun(f.second, f.agent, f.options);
+      expect(repeated).toMatchObject({ outcome: "scheduled", run: { id: initial.run.id } });
+      const [wake] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, initial.run.wakeupRequestId!));
+      expect(wake?.coalescedCount).toBe(1);
+      const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.second.id));
+      expect(source?.resultJson).toMatchObject(f.cancellation);
+    },
+  );
+
+  it.each(["running", "succeeded", "cancelled"])(
+    "replays an absorbed occupancy predecessor without another retry after its successor is %s",
+    async (status) => {
+      const f = await occupiedPredecessors();
+      const initial = await boundRetries().retries.scheduleBoundedRetryForRun(f.first, f.agent, f.options);
+      if (initial.outcome !== "scheduled") throw new Error("Expected initial occupancy retry");
+      expect(await boundRetries().retries.scheduleBoundedRetryForRun(f.second, f.agent, f.options))
+        .toMatchObject({ outcome: "scheduled", run: { id: initial.run.id } });
+      const pendingReplays = await Promise.all([0, 1].map(() =>
+        boundRetries().retries.scheduleBoundedRetryForRun(f.second, f.agent, f.options),
+      ));
+      await db.update(heartbeatRuns).set({
+        status, startedAt: now, finishedAt: status === "running" ? null : now,
+      }).where(eq(heartbeatRuns.id, initial.run.id));
+      const [otherPending] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.agent.id, scopeKind: "issue", issueId: f.issue.id,
+        status: "queued", scheduledRetryReason: f.options.retryReason,
+        createdAt: new Date(now.getTime() - 1_000),
+      }).returning();
+      const replay = await boundRetries().retries.scheduleBoundedRetryForRun(f.second, f.agent, f.options);
+      expect(replay).toMatchObject({
+        outcome: "scheduled",
+        run: {
+          id: initial.run.id, status, retryOfRunId: f.first.id,
+          scheduledRetryAt: initial.run.scheduledRetryAt, scheduledRetryAttempt: 1,
+        },
+      });
+      for (const pendingReplay of pendingReplays) {
+        expect(pendingReplay).toMatchObject({ outcome: "scheduled", run: { id: initial.run.id } });
+      }
+      const successors = await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, f.issue.id),
+        eq(heartbeatRuns.scheduledRetryReason, f.options.retryReason),
+      ));
+      expect(successors.map(row => row.id).sort()).toEqual([initial.run.id, otherPending!.id].sort());
+      const [wake] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, initial.run.wakeupRequestId!));
+      expect(wake?.coalescedCount).toBe(1);
+    },
+  );
+
+  it.each(["scheduled_retry", "queued"] as const)(
+    "coalesces different occupied-workspace predecessors into one %s retry",
+    async (successorStatus) => {
+      const { run, agent, issue, companyId } = await fixture();
+      const reason = "execution_workspace_occupied";
+      const options = {
+        now, retryReason: reason, wakeReason: "execution_workspace_occupied_retry",
+        maxAttempts: 8, delayMs: 300_000,
+      };
+      const [first, second] = await db.insert(heartbeatRuns).values([0, 1].map(() => ({
+        companyId, agentId: agent.id, scopeKind: "issue" as const, issueId: issue.id,
+        status: "cancelled", errorCode: reason, finishedAt: now,
+        contextSnapshot: { issueId: issue.id },
+      }))).returning();
+      await db.update(issues).set({
+        executionRunId: first!.id, checkoutRunId: first!.id,
+        executionAgentNameKey: "retryagent", executionLockedAt: now,
+      }).where(eq(issues.id, issue.id));
+      const [otherIssue] = await db.insert(issues).values({
+        companyId, title: "Other task", status: "in_progress", assigneeAgentId: agent.id,
+      }).returning();
+      const [otherAgent] = await db.insert(agents).values({
+        companyId, name: "Other agent", adapterType: "codex_local", status: "active",
+      }).returning();
+      const base = {
+        companyId, agentId: agent.id, scopeKind: "issue" as const, issueId: issue.id,
+        scheduledRetryReason: reason, scheduledRetryAt: now, scheduledRetryAttempt: 1,
+        status: successorStatus, contextSnapshot: { issueId: issue.id },
+        createdAt: new Date(now.getTime() - 1_000),
+      };
+      const decoys = await db.insert(heartbeatRuns).values([
+        { ...base, issueId: otherIssue!.id },
+        { ...base, agentId: otherAgent!.id },
+        { ...base, scheduledRetryReason: "workspace_busy" },
+        { ...base, status: "cancelled" },
+        { ...base, status: "running" },
+      ]).returning();
+      const retries = boundRetries().retries;
+      let expectedId: string | undefined;
+      if (successorStatus === "queued") {
+        const initial = await retries.scheduleBoundedRetryForRun(first!, agent, options);
+        expect(initial.outcome).toBe("scheduled");
+        if (initial.outcome !== "scheduled") throw new Error("Expected occupancy retry");
+        expectedId = initial.run.id;
+        await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, expectedId));
+      }
+      const results = await Promise.all([
+        retries.scheduleBoundedRetryForRun(first!, agent, options),
+        boundRetries().retries.scheduleBoundedRetryForRun(second!, agent, options),
+      ]);
+      expect(results.map(result => result.outcome)).toEqual(["scheduled", "scheduled"]);
+      if (results[0]!.outcome !== "scheduled" || results[1]!.outcome !== "scheduled") {
+        throw new Error("Expected both occupancy retry requests to be accepted");
+      }
+      expect(results[0]!.run.id).toBe(results[1]!.run.id);
+      if (expectedId) expect(results[0]!.run.id).toBe(expectedId);
+      const successor = results[0]!.run;
+      expect(decoys.map(row => row.id)).not.toContain(successor.id);
+      expect(successor).toMatchObject({
+        scopeKind: "issue", issueId: issue.id,
+        scheduledRetryAttempt: 1, scheduledRetryAt: new Date(now.getTime() + 300_000),
+        status: successorStatus,
+      });
+      const successors = await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agent.id),
+        eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.scheduledRetryReason, reason),
+      ));
+      expect(successors.filter(row => ["scheduled_retry", "queued"].includes(row.status))).toHaveLength(1);
+      const [wake] = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, successor.wakeupRequestId!));
+      expect(wake).toMatchObject({
+        runId: successor.id, coalescedCount: 1,
+      });
+      const [releasedIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
+      expect(releasedIssue).toMatchObject({
+        executionRunId: null, checkoutRunId: null,
+        executionAgentNameKey: null, executionLockedAt: null,
+      });
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.status).toBe("failed");
+    },
+  );
+
   it.each([false, true])("records a workspace wait only for the deferral's workspace (task moved after cancel: %s)", async (moved) => {
     const { run, agent, issue, companyId } = await fixture();
     const [project] = await db.insert(projects).values({ companyId, name: "Shared" }).returning();

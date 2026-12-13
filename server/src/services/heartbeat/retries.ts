@@ -922,8 +922,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             sql`select id from issues where company_id = ${run.companyId} and id = ${nestedIssueLockId} for update`,
           );
         }
-        // All automatic failure paths share the same predecessor claim. A
-        // duplicate monitor, restart sweep or wake must reuse its successor.
+        // Automatic failure paths normally share the same predecessor claim,
+        // so a duplicate monitor, restart sweep or wake reuses its successor.
+        // Workspace-occupancy retries additionally coalesce across predecessors
+        // for the same company, agent, issue, and reason below.
         if (
           retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON &&
           retryReason !== INTERACTION_CONTINUATION_INFRA_RETRY_REASON
@@ -952,6 +954,67 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          if (retryReason === EXECUTION_WORKSPACE_OCCUPIED_RETRY_REASON && issueId) {
+            const [predecessor] = await tx.select({
+              retryRunId: sql<string | null>`${heartbeatRuns.resultJson} ->> 'occupiedWorkspaceRetryRunId'`,
+            }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, run.companyId),
+              eq(heartbeatRuns.id, run.id),
+            ));
+            const absorbedRetryRunId = predecessor?.retryRunId ?? null;
+            const [occupiedRetry] = await tx
+              .select()
+              .from(heartbeatRuns)
+              .where(and(
+                eq(heartbeatRuns.companyId, run.companyId),
+                eq(heartbeatRuns.agentId, run.agentId),
+                eq(heartbeatRuns.issueId, issueId),
+                eq(heartbeatRuns.scheduledRetryReason, retryReason),
+                sql`(${heartbeatRuns.id}::text = ${absorbedRetryRunId} or ${inArray(heartbeatRuns.status, ["scheduled_retry", "queued"])})`,
+              ))
+              .orderBy(
+                sql`case when ${heartbeatRuns.id}::text = ${absorbedRetryRunId} then 0 else 1 end`,
+                asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id),
+              )
+              .limit(1);
+            if (occupiedRetry) {
+              if (occupiedRetry.id !== absorbedRetryRunId) {
+                await tx.update(heartbeatRuns).set({
+                  resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('occupiedWorkspaceRetryRunId', ${occupiedRetry.id}::text)`,
+                  updatedAt: now,
+                }).where(and(
+                  eq(heartbeatRuns.companyId, run.companyId),
+                  eq(heartbeatRuns.id, run.id),
+                ));
+                if (occupiedRetry.wakeupRequestId) {
+                  await tx.update(agentWakeupRequests).set({
+                    coalescedCount: sql`${agentWakeupRequests.coalescedCount} + 1`,
+                    updatedAt: now,
+                  }).where(and(
+                    eq(agentWakeupRequests.companyId, run.companyId),
+                    eq(agentWakeupRequests.id, occupiedRetry.wakeupRequestId),
+                  ));
+                }
+              }
+              await notifyStatusCardIssueChange(tx, run.companyId);
+              await tx.update(issues).set({
+                executionRunId: null,
+                executionAgentNameKey: null,
+                executionLockedAt: null,
+                checkoutRunId: sql`case when ${issues.checkoutRunId} = ${run.id} then null else ${issues.checkoutRunId} end`,
+                updatedAt: now,
+              }).where(and(
+                eq(issues.companyId, run.companyId),
+                eq(issues.id, issueId),
+                eq(issues.executionRunId, run.id),
+              ));
+              return {
+                outcome: "scheduled",
+                run: occupiedRetry,
+                reusedExisting: true,
+              };
+            }
+          }
           if (transientIssueId !== null) {
             if (transientIssueId !== issueId)
               await tx.execute(
