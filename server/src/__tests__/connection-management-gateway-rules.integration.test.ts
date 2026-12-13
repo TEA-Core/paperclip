@@ -131,10 +131,22 @@ describe("connection management gateway issuer and target rules", () => {
         return;
       }
       const [invocation] = await server.db.select().from(toolInvocations).where(eq(toolInvocations.gatewayId, gateway.body.id));
-      expect(invocation).toMatchObject({ gatewayTokenId: token.body.id, actorId: mode === "ask-board" ? token.body.id : f.agentId, agentId: target.id, policyDecision: mode.startsWith("ask") ? "require_approval" : "deny" });
+      if (mode === "ask-board") {
+        // Intentional fork divergence: an unbound board client has no reachable
+        // review recipient. A responsible-user stamp would make this token invalid,
+        // so fail closed rather than treating its issuer as a delegated human.
+        expect(called.status).toBe(422);
+        expect(JSON.stringify(called.body)).toContain("interaction_unaddressable");
+        expect(invocation).toMatchObject({ status: "denied", errorCode: "interaction_unaddressable" });
+        const [cancelled] = await server.db.select().from(toolActionRequests)
+          .where(eq(toolActionRequests.invocationId, invocation.id));
+        expect(cancelled).toMatchObject({ status: "cancelled", interactionId: null });
+        return;
+      }
+      expect(invocation).toMatchObject({ gatewayTokenId: token.body.id, actorId: f.agentId, agentId: target.id, policyDecision: mode.startsWith("ask") ? "require_approval" : "deny" });
       if (!mode.startsWith("ask")) return;
       const [action] = await server.db.select().from(toolActionRequests).where(eq(toolActionRequests.invocationId, invocation.id));
-      expect(action.requestedByAgentId).toBe(mode === "ask-board" ? null : f.agentId);
+      expect(action.requestedByAgentId).toBe(f.agentId);
       if (mode.startsWith("ask-new-")) {
         await server.db.insert(toolPolicies).values({ companyId: f.companyId, name: "New admission after review", policyType: "rate_limit",
           selectors: { connectionId: connection.body.id, ...(mode === "ask-new-shared-rate" ? {} : { agentId: f.agentId }) },
