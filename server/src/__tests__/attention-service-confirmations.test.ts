@@ -321,7 +321,8 @@ describeAttentionEmbeddedPostgres("attention service: failed runs and confirmati
     const reads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"
       && event.table === "heartbeat_runs" && (event.operation === "select" || event.operation === "execute"));
     expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeGreaterThan(0);
-    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeLessThan(4);
+    // The fold adds one scheduled-provider-wait read; keyless history stays bounded.
+    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeLessThan(5);
   }, 180_000);
 
   it("checks more failed runs for a newer run than one statement can bind", async () => {
