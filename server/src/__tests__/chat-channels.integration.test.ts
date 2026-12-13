@@ -1314,7 +1314,30 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           // every leftover fixture action, delivery and publication so later
           // cases cannot claim its leases or retry its I/O.
           await db.update(chatActions).set({ status: "cancelled" })
-            .where(and(inArray(chatActions.companyId, companyIds), notInArray(chatActions.status, ["processed", "cancelled"])));
+            .where(and(inArray(chatActions.companyId, companyIds), or(
+              notInArray(chatActions.status, ["processed", "cancelled"]),
+              // Terminal response discovery also reads processed, non-final
+              // requests on paused endpoints.
+              and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
+                sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`),
+            )));
+          // Held-work recovery also reads saved no-replay evidence regardless
+          // of the action's status. Retire those tasks, not unrelated native
+          // presentation history whose conversation identity is meaningful.
+          // Terminal tasks cannot retain an active conversation identity.
+          await db.update(issues).set({ status: "cancelled",
+            conversationAgentId: null, conversationUserId: null, conversationState: null })
+            .where(and(inArray(issues.companyId, companyIds), notInArray(issues.status, ["done", "cancelled"]),
+              inArray(issues.id, db.select({ id: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions)
+                .where(inArray(issueRecoveryActions.companyId, companyIds)))));
+          // Global execution recovery must not reconcile or dispatch work from
+          // an earlier case after that case's assertions and shutdown.
+          await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() })
+            .where(and(inArray(issueRecoveryActions.companyId, companyIds), or(
+              inArray(issueRecoveryActions.status, ["active", "escalated"]),
+              and(eq(issueRecoveryActions.status, "resolved"),
+                sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`),
+            )));
           await db.update(chatDeliveries).set({ state: "failed", nextAttemptAt: null })
             .where(and(inArray(chatDeliveries.companyId, companyIds), inArray(chatDeliveries.state, ["received", "processing", "retry"])));
           await db.update(chatPublications).set({ state: "cancelled", nextAttemptAt: null })
