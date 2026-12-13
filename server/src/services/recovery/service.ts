@@ -269,6 +269,7 @@ import {
   TIMER_DISPATCH_PARK_RECOVERY_CAUSE,
   TIMER_DISPATCH_PARK_RECOVERY_KIND,
   buildDispatchSuppressionParkNotice,
+  buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
@@ -4926,6 +4927,12 @@ export function recoveryService(
                               ?.pluginStatus,
                           ) ?? "error",
                         )}, then press Retry.`
+                      : DOT_CONFIGURATION_INCOMPLETE_REASONS.has(
+                          readNonEmptyString(readConfigurationIncompletePayload(input.latestRun)?.reason) ?? "",
+                        )
+                      ? buildConfigurationIncompleteRecoveryNoticeSeed(
+                          readConfigurationIncompletePayload(input.latestRun),
+                        ).nextAction!
                       : "A secret this agent needs is not set. Add it in the agent's settings, then press Retry. Bind the missing secret(s) named in the run failure to the agent/project/routine env before resuming adapter execution."
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again. Repair the failed review participant path, restore the source issue to in_review with a live reviewer, or record an intentional manual resolution."

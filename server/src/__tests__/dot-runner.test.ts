@@ -431,10 +431,12 @@ describe("durable Dot Runner integration", () => {
         eq(issueRecoveryActions.sourceIssueId, expiredIssue.id),
         eq(issueRecoveryActions.status, "active"),
       ));
+      // Intentional fork divergence: configuration recovery retains its agent owner
+      // (except sandbox-plugin readiness); it still requires manual repair, not another run.
       expect(expiredAction).toMatchObject({
         kind: "configuration_validation",
         cause: "configuration_incomplete",
-        ownerType: "board",
+        ownerType: "agent",
         nextAction: expect.stringContaining("paperclip.dot.mailbox_updated"),
       });
       expect(expiredAction?.nextAction).not.toContain("secret");
@@ -482,7 +484,7 @@ describe("durable Dot Runner integration", () => {
       expect(invalidConfigAction).toMatchObject({
         kind: "configuration_validation",
         cause: "configuration_incomplete",
-        ownerType: "board",
+        ownerType: "agent",
         nextAction: expect.stringContaining("configuration"),
       });
       expect(invalidConfigAction?.nextAction).not.toContain("Pair the Dot");
