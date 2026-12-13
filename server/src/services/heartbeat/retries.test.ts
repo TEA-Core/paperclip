@@ -315,6 +315,41 @@ describePostgres("heartbeat retry module database wiring", () => {
     };
   }
 
+  it.each(["created_at", "id_tie"] as const)(
+    "reuses the oldest pending occupancy retry, breaking equal-time ties by lowest ID (%s)",
+    async (ordering) => {
+      const f = await occupiedPredecessors();
+      const prefix = randomUUID().slice(0, -12);
+      const oldestAt = new Date(now.getTime() - 2_000);
+      const candidates = [
+        { id: `${prefix}000000000002`, createdAt: oldestAt },
+        { id: `${prefix}000000000001`, createdAt: ordering === "id_tie" ? oldestAt : new Date(now.getTime() - 1_000) },
+      ];
+      const expected = candidates[ordering === "id_tie" ? 1 : 0]!;
+      await db.insert(heartbeatRuns).values(candidates.map(candidate => ({
+        ...candidate, companyId: f.companyId, agentId: f.agent.id,
+        scopeKind: "issue" as const, issueId: f.issue.id, status: "scheduled_retry",
+        scheduledRetryReason: f.options.retryReason,
+        scheduledRetryAt: new Date(now.getTime() + 300_000), scheduledRetryAttempt: 1,
+        contextSnapshot: { issueId: f.issue.id },
+      })));
+      const result = await boundRetries().retries.scheduleBoundedRetryForRun(f.second, f.agent, f.options);
+      expect(result).toMatchObject({
+        outcome: "scheduled",
+        run: { id: expected.id, createdAt: expected.createdAt, scheduledRetryAt: new Date(now.getTime() + 300_000) },
+      });
+      const pending = await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agent.id),
+        eq(heartbeatRuns.issueId, f.issue.id), eq(heartbeatRuns.scheduledRetryReason, f.options.retryReason),
+      ));
+      expect(pending.map(row => row.id).sort()).toEqual(candidates.map(candidate => candidate.id).sort());
+      const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.second.id));
+      expect(source?.resultJson).toMatchObject({
+        ...f.cancellation, occupiedWorkspaceRetryRunId: expected.id,
+      });
+    },
+  );
+
   it.each(["caller", "other", "foreign_checkout"])(
     "commits only the caller's occupancy claim release before a reused-retry event rejects (claim: %s)",
     async (claim) => {
