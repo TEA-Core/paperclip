@@ -24,13 +24,13 @@ vi.mock("../services/github-external-object-provider.js", () => ({
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
 const PR = "paperclipai/paperclip#3158";
-function snapshot(state: "closed" | "merged" | "open"): ExternalObjectResolveResult {
+function snapshot(state: "closed" | "merged" | "open", draft = false): ExternalObjectResolveResult {
   return { ok: true, snapshot: {
     statusKey: state,
     statusCategory: "closed",
     statusTone: "muted",
     data: {
-      state: state === "open" ? "open" : "closed", merged: state === "merged", draft: false,
+      state: state === "open" ? "open" : "closed", merged: state === "merged", draft,
       headRef: "LANDING-1-branch", headRepoFullName: "paperclipai/paperclip",
     },
   } } as ExternalObjectResolveResult;
@@ -98,6 +98,22 @@ describeDatabase("closed-unmerged park with real issue CAS", () => {
       return snapshot("closed");
     });
     expect(await sweep()).toMatchObject({ deferred: 1, failed: 0 });
+    expect((await read(issue.id)).status).toBe("in_progress");
+    expect(await reports(issue.id)).toEqual({ audits: 0, comments: 0 });
+  });
+  it("preserves a board reopen made while parking a draft", async () => {
+    const issue = await seed();
+    linked.mockResolvedValue([{
+      id: "eo", owner: "paperclipai", repo: "paperclip", number: 3158,
+      nodeId: null, headRefName: "LANDING-1-branch", displayName: PR,
+      title: null, cachedState: "open", draft: true, lastErrorCode: null, reviewDecision: null,
+    }]);
+    let calls = 0;
+    resolve.mockImplementation(async () => {
+      if (++calls === 2) await db.update(issues).set({ status: "in_progress", updatedAt: new Date(Date.now() + 1000) }).where(eq(issues.id, issue.id));
+      return snapshot("open", true);
+    });
+    expect(await sweep()).toMatchObject({ deferred: 1, draftStranded: 0 });
     expect((await read(issue.id)).status).toBe("in_progress");
     expect(await reports(issue.id)).toEqual({ audits: 0, comments: 0 });
   });

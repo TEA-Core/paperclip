@@ -3473,6 +3473,7 @@ describe("SUP-16689: draft-stranded done cards", () => {
     expect(mockEnableAutoMerge).not.toHaveBeenCalled();
     expect(mockUpdate).toHaveBeenCalledWith(ISSUE, {
       status: "blocked",
+      expectedUpdatedAt: CARD_UPDATED_AT,
       unblockDescriptor: {
         owner: "board",
         action: expect.stringMatching(/gh pr ready 3158.*merge-arming\/republish/),
@@ -4497,6 +4498,46 @@ describe("closed-unmerged landing hardening", () => {
 
     expect(await service.sweep()).toMatchObject({ candidates: 1, draftStranded: 0 });
     expect(mockUpdate).toHaveBeenCalledTimes(1);
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+  });
+
+  it("defers an audited draft that becomes ready before parking", async () => {
+    const { service, wakeup } = setup(undefined, [{
+      action: "issue.done_close_landing_failed",
+      entityId: ISSUE,
+      details: { pr: "paperclipai/paperclip#3158" },
+    }]);
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+      linkedPr({ draft: true, headRefName: "SUP-13326-branch" }),
+    ]);
+    let reads = 0;
+    mockResolver(async () => ++reads === 1 ? draftOpenSnapshot : openSnapshot);
+
+    expect(await service.sweep()).toMatchObject({ deferred: 1, draftStranded: 0 });
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+  });
+
+  it("defers an audited draft compare-and-set conflict without emissions", async () => {
+    const { service, wakeup } = setup(undefined, [{
+      action: "issue.done_close_landing_failed",
+      entityId: ISSUE,
+      details: { pr: "paperclipai/paperclip#3158" },
+    }]);
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+      linkedPr({ draft: true, headRefName: "SUP-13326-branch" }),
+    ]);
+    mockResolver(async () => draftOpenSnapshot);
+    mockUpdate.mockRejectedValueOnce(new HttpError(409, "changed", { code: "issue_version_conflict" }));
+
+    expect(await service.sweep()).toMatchObject({ deferred: 1, draftStranded: 0 });
+    expect(mockUpdate).toHaveBeenCalledWith(ISSUE, expect.objectContaining({
+      expectedUpdatedAt: CARD_UPDATED_AT,
+    }));
     expect(mockLogActivity).not.toHaveBeenCalled();
     expect(mockAddComment).not.toHaveBeenCalled();
     expect(wakeup).not.toHaveBeenCalled();

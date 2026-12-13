@@ -899,10 +899,10 @@ export function createDoneCloseLandingBackstopService(
           .map((m) => m.prKey)
       : [];
     let cardParked = isBackstopDraftPark(issue);
-    if (closedUnmerged.length > 0 && !cardParked) {
+    const parkCard = async (prKeys: string[], action: string): Promise<boolean> => {
       if (!issue.updatedAt) {
         counts.deferred += 1;
-        return;
+        return false;
       }
       const remeasured: MeasuredLanding[] = [];
       for (const landing of measured) {
@@ -913,12 +913,13 @@ export function createDoneCloseLandingBackstopService(
         if (
           again === null ||
           again.state !== landing.state ||
+          again.draft !== landing.draft ||
           again.identity.headRepoFullName !== landing.identity.headRepoFullName ||
           again.identity.headRefName !== landing.identity.headRefName ||
           again.identity.title !== landing.identity.title
         ) {
           counts.deferred += 1;
-          return;
+          return false;
         }
         remeasured.push(again);
       }
@@ -927,19 +928,19 @@ export function createDoneCloseLandingBackstopService(
         issue,
         remeasured.map((landing) => landing.pr),
       );
-      if (closedUnmerged.some((prKey) => {
+      if (prKeys.some((prKey) => {
         const landing = remeasured.find((candidate) => candidate.prKey === prKey);
         return landing === undefined || !isStillOwnPr(landing.pr);
       })) {
         counts.deferred += 1;
-        return;
+        return false;
       }
       try {
         await deps.svc.update(issue.id, {
           status: "blocked",
           unblockDescriptor: {
             owner: "board",
-            action: `Re-open and merge ${closedUnmerged.join(", ")}, or land this card's deliverable through another linked PR, then verify it is on the delivery base branch before closing this card done; ${closedUnmerged.length === 1 ? "the PR was" : "the PRs were"} closed unmerged past the done-close grace window with no merged own sibling, so the deliverable is not landed`,
+            action,
           },
           expectedUpdatedAt: issue.updatedAt,
         });
@@ -947,19 +948,23 @@ export function createDoneCloseLandingBackstopService(
         if (!(err instanceof HttpError && err.status === 409 &&
           readRecord(err.details)?.code === ISSUE_VERSION_CONFLICT_CODE)) throw err;
         counts.deferred += 1;
-        return;
+        return false;
       }
-      cardParked = true;
+      return true;
+    };
+    if (closedUnmerged.length > 0 && !cardParked) {
+      cardParked = await parkCard(
+        closedUnmerged,
+        `Re-open and merge ${closedUnmerged.join(", ")}, or land this card's deliverable through another linked PR, then verify it is on the delivery base branch before closing this card done; ${closedUnmerged.length === 1 ? "the PR was" : "the PRs were"} closed unmerged past the done-close grace window with no merged own sibling, so the deliverable is not landed`,
+      );
+      if (!cardParked) return;
     }
     if (ownOpenDrafts.length > 0 && !hasMergedSibling && !cardParked) {
-      await deps.svc.update(issue.id, {
-        status: "blocked",
-        unblockDescriptor: {
-          owner: "board",
-          action: `Run ${ownOpenDrafts.map((d) => `gh pr ready ${d.pr.number} for ${d.prKey}`).join("; ")}, then republish approval at the ready head via the board merge-arming/republish action; verify the PR lands before closing this card done`,
-        },
-      });
-      cardParked = true;
+      cardParked = await parkCard(
+        ownOpenDrafts.map((draft) => draft.prKey),
+        `Run ${ownOpenDrafts.map((d) => `gh pr ready ${d.pr.number} for ${d.prKey}`).join("; ")}, then republish approval at the ready head via the board merge-arming/republish action; verify the PR lands before closing this card done`,
+      );
+      if (!cardParked) return;
     }
 
     for (const { pr, prKey, state, draft, closedAt } of measured) {
