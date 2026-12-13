@@ -434,10 +434,15 @@ export function agentFileStore(db: Db) {
           total += size;
         }
         assertDirectorySize(total, finalEntries.size);
+        const entryBefore = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
         // Folders a run creates never get group write in the canonical tree.
         await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root, newDirectoryMode: 0o750,
           ...(input.checkpoint || input.snapshot ? { snapshots: { source: incoming, current } } : {}) });
-        await audit(tx, agent, bound, { sourceRunId: currentPluginInteractionOrigin()?.runId ?? actor.runId, contract: AGENT_FILES_CONTRACT });
+        // Credit changed instruction bytes to their first writer, not later collectors.
+        const entryAfter = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
+        const entry = entryAfter && !(entryBefore && entryBefore.equals(entryAfter)) ? entryAfter : null;
+        await audit(tx, agent, bound, { sourceRunId: currentPluginInteractionOrigin()?.runId ?? actor.runId, contract: AGENT_FILES_CONTRACT,
+          ...(entry ? { path: entryPath, contentHash: fileHash(entry), byteLength: entry.length } : {}) });
         return { storageWarning: storageWarning(total, finalEntries.size, fullFile) };
       }, undefined, [...changedMentions.values()].map(value => value.text), prepared);
     },
