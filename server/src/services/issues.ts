@@ -9959,6 +9959,12 @@ export function issueService(
           conditions.push(gt(issues.updatedAt, since));
         }
       }
+      if (filters?.updatedBefore) {
+        const before = new Date(filters.updatedBefore);
+        if (Number.isFinite(before.getTime())) {
+          conditions.push(lt(issues.updatedAt, before));
+        }
+      }
       if (filters?.completedAfter || filters?.completedBefore) {
         if (filters?.completedAfter) {
           const completedAfter = new Date(filters.completedAfter);

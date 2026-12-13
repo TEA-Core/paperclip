@@ -14124,6 +14124,15 @@ export function issueRoutes(
       return;
     }
     if (
+      rawUpdatedBefore !== undefined &&
+      !Number.isFinite(new Date(rawUpdatedBefore).getTime())
+    ) {
+      res.status(400).json({
+        error: "updatedBefore must be a valid ISO 8601 timestamp when provided",
+      });
+      return;
+    }
+    if (
       rawCompletedAfter !== undefined &&
       completedAfterMs === null
     ) {
