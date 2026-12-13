@@ -4,10 +4,11 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import YAML from "yaml";
 import { imageMetadata } from "../../../scripts/docker-image-metadata.mjs";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
-const workflow = readFileSync(path.join(root, ".github/workflows/docker.yml"), "utf8");
+const workflow = YAML.parse(readFileSync(path.join(root, ".github/workflows/docker.yml"), "utf8"));
 const scriptPath = path.join(root, "scripts/docker-pid1-prewarm.sh");
 
 function writeExecutable(file, content) {
@@ -16,31 +17,30 @@ function writeExecutable(file, content) {
 }
 
 test("docker.yml gates base-layer pre-warm to AWS master builds and cleans up before and after the PID 1 probe", () => {
-  const leg = workflow.split("\n  build-and-push:\n")[1].split("\n  publication_verification:\n")[0];
-  const steps = leg.split(/\n(?=      - name: )/);
+  const steps = workflow.jobs["build-and-push"].steps;
   const step = (name) => {
-    const found = steps.find((item) => item.startsWith(`      - name: ${name}\n`));
+    const found = steps.find((item) => item.name === name);
     assert.ok(found, `missing step: ${name}`);
     return found;
   };
   const order = (name) => steps.indexOf(step(name));
 
   const prewarm = step("Pre-warm base layers for PID 1 probe");
-  assert.match(prewarm, /if: steps\.promote\.outputs\.digest == '' && vars\.CORE_RELEASE_AWS_ENABLED == 'true' && github\.repository == 'paperclipai\/paperclip' && github\.repository_id == '1170821064' && github\.event_name == 'push' && github\.ref == 'refs\/heads\/master'/);
-  assert.match(prewarm, /continue-on-error: true/);
-  assert.match(prewarm, /run: bash scripts\/docker-pid1-prewarm\.sh start/);
+  assert.equal(prewarm.if, "steps.promote.outputs.digest == '' && vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'");
+  assert.equal(prewarm["continue-on-error"], true);
+  assert.equal(prewarm.run, "bash scripts/docker-pid1-prewarm.sh start");
   assert.ok(order("Docker meta") < order("Pre-warm base layers for PID 1 probe"));
   assert.ok(order("Pre-warm base layers for PID 1 probe") < order("Build and push by digest"));
 
   const probe = step("Verify PID 1 reaps orphaned processes");
-  assert.match(probe, /bash scripts\/docker-pid1-prewarm\.sh stop 15/);
-  assert.match(probe, /docker run --rm -i --pull always --platform "\$PLATFORM" "\$IMAGE_NAME@\$IMAGE_DIGEST" sh -s < scripts\/assert-orphan-reaping\.sh/);
-  assert.ok(probe.indexOf("docker-pid1-prewarm.sh stop") < probe.indexOf("docker run --rm -i --pull always"));
+  assert.ok(probe.run.includes("bash scripts/docker-pid1-prewarm.sh stop 15"));
+  assert.ok(probe.run.includes('docker run --rm -i --pull always --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh'));
+  assert.ok(probe.run.indexOf("docker-pid1-prewarm.sh stop") < probe.run.indexOf("docker run --rm -i --pull always"));
 
   const cleanup = step("Stop background base-layer pre-warm if still running");
-  assert.match(cleanup, /if: always\(\)/);
-  assert.match(cleanup, /continue-on-error: true/);
-  assert.match(cleanup, /run: bash scripts\/docker-pid1-prewarm\.sh stop 0/);
+  assert.equal(cleanup.if, "always()");
+  assert.equal(cleanup["continue-on-error"], true);
+  assert.equal(cleanup.run, "bash scripts/docker-pid1-prewarm.sh stop 0");
   assert.ok(order("Upload digest") < order("Stop background base-layer pre-warm if still running"));
 });
 
