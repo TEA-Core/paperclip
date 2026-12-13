@@ -1,7 +1,7 @@
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { appendBoardEvent, publishCommittedBoardEvent } from "./headless-common.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
-import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
+import { emitChatStartedIfFirstOwnerTurn, emitPlanApprovedAfterCommit } from "./product-telemetry.js";
 import type { BoardEventView } from "@paperclipai/shared";
 import { randomUUID } from "node:crypto";
 import { completionReviewStageEntry } from "./issue-execution-policy.js";
@@ -3798,6 +3798,15 @@ export function issueThreadInteractionService(
         acceptedPlanTarget?.issueId === issueContext.id &&
         acceptedPlanTarget.key === "plan" &&
         issueContext.workMode === "planning";
+      if (lockedCurrent.kind === "request_confirmation" && acceptedPlanTarget?.issueId === issueContext.id
+        && acceptedPlanTarget.key === "plan") {
+        emitPlanApprovedAfterCommit({
+          companyId: issueContext.companyId,
+          actor: args.actor,
+          startsExecution: acceptedPlanStartsExecution,
+          task: { createdByUserId: issueContext.createdByUserId ?? null, responsibleUserId: issueContext.responsibleUserId ?? null },
+        });
+      }
       if (closeIssueOnAccept) {
         closeOnAccept = await closeIssueForAcceptedConfirmation({
           db,

@@ -2030,7 +2030,9 @@ describeToolGatewayEmbeddedPostgres("tool gateway service", () => {
     await deliveries.deliverForRun({ companyId: company.id, runId: run.id });
     expect(wakeup).toHaveBeenCalledTimes(1);
     await Promise.all([restarted.sweepPending(), deliveries.sweepPending()]);
-    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "second-reviewer" } });
+    await expect(gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "second-reviewer" } }))
+      .rejects.toMatchObject({ status: 403, reasonCode: "interaction_addressee_mismatch" });
+    await gateway.approveActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "board-user" } });
     await restarted.sweepPending();
     expect(wakeup).toHaveBeenCalledTimes(1);
     expect(wakeup.mock.calls[0][1].payload.toolAction).toMatchObject({ executionStatus: "executed", resultSummary: expect.stringContaining("bodyLength"), instructions: expect.stringContaining("Do not call it again") });

@@ -3424,7 +3424,8 @@ export function createToolGatewayService(
         .onConflictDoNothing(), { issueIds: [approvalIssueId] });
     }
 
-    const addresseeUserId = await resolveConfirmationRunUser(db, input.session);
+    const addresseeUserId = input.session.createdByUserId
+      ?? await resolveConfirmationRunUser(db, input.session);
     const interaction = await interactions.create(
       { id: input.session.issueId, companyId: input.session.companyId },
       {

@@ -1058,7 +1058,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
       await expect(gateway.approveActionRequest({
         companyId: company.id,
         actionRequestId: externalAction!.id,
-        actor: { userId: "reviewer" },
+        actor: { userId: "board-user" },
       })).resolves.toMatchObject({ status: "failed" });
       const [externalCard] = await db.select().from(issueThreadInteractions)
         .where(eq(issueThreadInteractions.id, externalAction!.interactionId!));
@@ -6241,7 +6241,7 @@ rl.on("line", (line) => {
       issuePatch: (agentId: string) => ({ conversationAgentId: agentId, conversationUserId: "alice", conversationState: "active" as const }) },
     { scenario: "a personal dashboard conversation", outsiderAllowed: false, outsiderStatus: 404,
       issuePatch: () => ({ originKind: "responsibility_dashboard", originId: "alice" }) },
-    { scenario: "an ordinary task", outsiderAllowed: true, outsiderStatus: 200,
+    { scenario: "an ordinary task", outsiderAllowed: false, outsiderStatus: 403,
       issuePatch: () => ({}) },
   ])("gives the direct tool review routes and the issue thread path the same answer for $scenario", async ({ outsiderAllowed, outsiderStatus, issuePatch }) => {
     const company = await createCompany(db);
@@ -6249,6 +6249,7 @@ rl.on("line", (line) => {
     const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
     await createActiveMember(db, company.id, "alice");
     await createActiveMember(db, company.id, "bob");
+    await db.update(heartbeatRuns).set({ responsibleUserId: "alice" }).where(eq(heartbeatRuns.id, run.id));
     const patch = issuePatch(agent.id);
     if (Object.keys(patch).length > 0) await db.update(issues).set(patch).where(eq(issues.id, issue.id));
     const remote = await createRemoteMcpTool(db, company.id, { toolName: "send_note", riskLevel: "write" });
