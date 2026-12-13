@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { generalServerShardBalance, loadShardDurations, selectGeneralServerShard } from "./general-server-shard.mjs";
 import { invocationEnv } from "./ci-profile/record.mjs";
 import { vitestRetryArgs } from "./ci/vitest-retry.mjs";
+import { assertSelectedTests, partitionTestLines } from "./test-line-shard.mjs";
 import {
   PR_WORKFLOW_NAME,
   isNightlyExclusionEnabled,
@@ -31,6 +32,7 @@ const serializedShardDurations = loadShardDurations(
 // with the job cap; the default is the cap raised on 2026-09-18 (SUP-16686).
 const generalServerShardCapMinutes = Number(process.env.GENERAL_SERVER_SHARD_CAP_MINUTES) || 30;
 const chatShardDurations = loadShardDurations(path.join(scriptsDir, "chat-shard-durations.json"));
+const chatLineShardDurations = loadShardDurations(path.join(scriptsDir, "chat-line-shard-durations.json"));
 const serverRoot = path.join(repoRoot, "server");
 const serverSrcDir = path.join(repoRoot, "server", "src");
 const serverTestsDir = path.join(repoRoot, "server", "src", "__tests__");
@@ -276,6 +278,22 @@ function toServerPath(file) {
   return path.relative(serverRoot, file).split(path.sep).join("/");
 }
 
+const callAnywherePattern = /(?:^|[^\w$])(?:it|test)(?:\.(?:each|skip|only))?\(/;
+const inlineCallPattern = /\)\(\s*["'`]/;
+
+function chatSuiteRunLine(sourceLines, line) {
+  const text = (sourceLines[line - 1] ?? "").trim();
+  if (callAnywherePattern.test(text) || text.endsWith(")(") || inlineCallPattern.test(text)) {
+    return line;
+  }
+  const previous = (sourceLines[line - 2] ?? "").trim();
+  const isNameArgument = text.startsWith('"') || text.startsWith("'") || text.startsWith("`");
+  if (isNameArgument && previous.endsWith(")(")) {
+    return line - 1;
+  }
+  return null;
+}
+
 function isRouteOrAuthzTest(file) {
   if (isChatChannelSuite(file)) {
     return false;
@@ -513,10 +531,46 @@ function isolatedTestEnv(shardIndex = null, shardCount = null) {
   return { testRoot, env };
 }
 
-async function runVitest(args, label, exactFiles = false, shardIndex = null, shardCount = null) {
+async function collectVitestList(filters, { testRoot, env }, name) {
+  const output = path.join(testRoot, `${name}.json`);
+  await new Promise((resolve, reject) => {
+    const child = spawn("pnpm", ["exec", "vitest", "list", ...sourceOnlyVitestArgs,
+      ...filters, "--allowOnly=false", "--includeTaskLocation", `--json=${output}`], {
+      cwd: repoRoot, env, stdio: "inherit",
+    });
+    child.once("error", (error) => reject(new Error(`Vitest collection failed: ${error.message}`)));
+    child.once("close", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`Vitest collection failed: ${signal ?? code}`));
+    });
+  });
+  return JSON.parse(readFileSync(output, "utf8"));
+}
+
+async function runVitest(args, label, exactFiles = false, shardIndex = null, shardCount = null, testShard = null) {
   console.log(`\n[test:run] ${label}`);
   const isolated = isolatedTestEnv(shardIndex, shardCount);
   const { env } = isolated;
+  if (testShard) {
+    const file = path.resolve(repoRoot, legacyChatSuitePath);
+    const sourceLines = readFileSync(file, "utf8").split("\n");
+    const allCollected = testShard.collected ?? await collectVitestList(args, isolated, "all");
+    const collected = [];
+    const bogusCollected = [];
+    for (const test of allCollected) {
+      (chatSuiteRunLine(sourceLines, test.location.line) === null ? bogusCollected : collected).push(test);
+    }
+    if (bogusCollected.length > 0) {
+      console.warn(`[test:run] dropping ${bogusCollected.length} bogus Vitest collection entries: ${bogusCollected.map((test) => `${test.location.line}:${JSON.stringify(test.name)}`).join(", ")}`);
+    }
+    const selected = partitionTestLines(collected, testShard.count, file, chatLineShardDurations)[testShard.index];
+    const validationFilters = selected.lines.map((line) => `${legacyChatSuitePath}:${line}`);
+    const validationArgs = [...args.filter((arg) => arg !== legacyChatSuitePath), ...validationFilters];
+    assertSelectedTests(selected.tests, await collectVitestList(validationArgs, isolated, "selected"), file);
+    console.log(`[test:run] chat shard ${testShard.index + 1}/${testShard.count}: ${selected.tests.length}/${collected.length} tests, ${selected.lines.length} source lines, ${Math.round(selected.weight / 1000)}s recorded; exact filter coverage verified`);
+    const runFilters = selected.lines.map((line) => `${legacyChatSuitePath}:${chatSuiteRunLine(sourceLines, line)}`);
+    args = [...args.filter((arg) => arg !== legacyChatSuitePath), ...runFilters, "--allowOnly=false"];
+  }
   await new Promise((resolve, reject) => {
     const command = exactFiles ? process.execPath : "pnpm";
     const prefix = exactFiles ? [path.join(scriptsDir, "ci/run-selected-vitest.mjs")] : ["exec", "vitest", "run"];
@@ -541,9 +595,32 @@ function selectChatSuites(shardIndex = null, shardCount = null) {
   return active;
 }
 
+function chatShardWorkers(index, count) {
+  const workers = count > 1 && !hasSharedTestDatabase && !options.serialChat ? 3 : 1;
+  return Array.from({ length: workers }, (_, offset) => ({
+    index: (index ?? 0) * workers + offset,
+    count: (count ?? 1) * workers,
+  }));
+}
+
+async function runLegacyChatShards(lineShards, shardIndex, shardCount, serial = false) {
+  if (lineShards.length === 0) return;
+  const args = ["--project", "@paperclipai/server", ...serializedServerVitestArgs, legacyChatSuitePath];
+  const collected = await collectVitestList(args, isolatedTestEnv(), "all");
+  const runLineShard = (shard) => runVitest(args, "chat integration test shard", false,
+    shardIndex, shardCount, { ...shard, collected });
+  if (serial) {
+    for (const shard of lineShards) await runLineShard(shard);
+  } else {
+    const results = await Promise.allSettled(lineShards.map(runLineShard));
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+  }
+}
+
 async function runGeneralSuites(routeTests, isolateChat) {
   if (isolateChat) {
-    await runGeneralGroup(routeTests, generalChatGroupName, null, null);
+    await runGeneralGroup(routeTests, generalChatGroupName, null, null, [], defaultChatShards);
   }
   for (const groupName of generalGroupNames) {
     await runGeneralGroup(routeTests, groupName, null, null, isolateChat ? chatSuites : []);
@@ -626,7 +703,8 @@ function hasScheduledSuitesForRun(opts, sel) {
     return selectSerializedSuites(activeRouteTests, opts.shardIndex, opts.shardCount).length > 0;
   }
   if (opts.mode === generalModeName && opts.group === generalChatGroupName) {
-    return selectChatSuites(opts.shardIndex, opts.shardCount).length > 0;
+    return selectChatSuites(opts.shardIndex, opts.shardCount).length > 0 ||
+      (chatSuites.includes(legacyChatSuitePath) && !activeNightlyOnlySuites.has(legacyChatSuitePath));
   }
   if (opts.mode === generalModeName && opts.group === generalServerNativeRunnerGroupName) {
     return selectNativeRunnerSuites(opts.shardIndex, opts.shardCount).length > 0;
@@ -642,17 +720,22 @@ function hasScheduledSuitesForRun(opts, sel) {
   return true;
 }
 
-async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCount = null, additionalExcludedSuites = []) {
+async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCount = null, additionalExcludedSuites = [], chatLineShards = null) {
   if (groupName === generalChatGroupName) {
     const suites = selectChatSuites(shardIndex, shardCount);
+    const fileSuites = suites.filter((file) => file !== legacyChatSuitePath);
+    const lineShards = chatSuites.includes(legacyChatSuitePath) && !activeNightlyOnlySuites.has(legacyChatSuitePath)
+      ? chatLineShards ?? chatShardWorkers(shardIndex, shardCount)
+      : [];
     const shardSuffix = shardCount !== null && shardCount > 1 ? ` shard ${shardIndex + 1}/${shardCount}` : "";
-    console.log(`\n[test:run] general-chat${shardSuffix} running ${suites.length} of ${chatSuites.length} suites`);
-    if (suites.length === 0) return;
+    console.log(`\n[test:run] general-chat${shardSuffix} running ${fileSuites.length} file suites and ${lineShards.length} monolith line workers`);
+    await runLegacyChatShards(lineShards, shardIndex, shardCount, chatLineShards !== null);
+    if (fileSuites.length === 0) return;
     const parallelArgs = hasSharedTestDatabase || options.serialChat
       ? ["--pool=forks", "--isolate", ...serializedServerVitestArgs]
       : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("general")}`];
     await runVitest(
-      ["--project", "@paperclipai/server", ...parallelArgs, ...suites],
+      ["--project", "@paperclipai/server", ...parallelArgs, ...fileSuites],
       `general-chat${shardSuffix}`,
     );
     return;
@@ -906,10 +989,20 @@ if (selection && activeNightlyOnlySuites.size > 0) {
   }
 }
 if (selection && options.dryRun) {
-  writeFileSync(1, JSON.stringify({ selection }));
+  const selectedLegacyChat = options.group === generalChatGroupName &&
+    selection["@paperclipai/server"]?.includes(legacyChatSuitePath);
+  const lineCount = hasSharedTestDatabase || options.serialChat ? 1 : 3;
+  writeFileSync(1, JSON.stringify({ selection,
+    chatVitestShards: selectedLegacyChat
+      ? Array.from({ length: lineCount }, (_, index) => ({ index, count: lineCount }))
+      : null,
+  }));
   process.exit(0);
 }
 const isolateDefaultChat = !selection && options.group === null && options.mode !== serializedModeName && !hasSharedTestDatabase && chatSuites.length > 0;
+const defaultChatShards = isolateDefaultChat && chatSuites.includes(legacyChatSuitePath) && !activeNightlyOnlySuites.has(legacyChatSuitePath)
+  ? Array.from({ length: 6 }, (_, index) => ({ index, count: 6 }))
+  : [];
 
 function dryRunExcludedNightlySuites() {
   if (activeNightlyOnlySuites.size === 0) {
@@ -992,6 +1085,10 @@ if (options.dryRun) {
             : isolateDefaultChat
               ? chatSuites
               : null,
+        chatVitestShards:
+          options.group === generalChatGroupName && chatSuites.includes(legacyChatSuitePath) && !activeNightlyOnlySuites.has(legacyChatSuitePath)
+            ? chatShardWorkers(options.shardIndex, options.shardCount)
+            : isolateDefaultChat ? defaultChatShards : null,
         workspaceProjects:
           options.group === generalWorkspacesAGroupName
             ? generalWorkspacesAProjects
@@ -1029,14 +1126,22 @@ try {
   } else if (selection) {
     for (const [project, files] of Object.entries(selection)) {
       if (files.length === 0) continue;
+      let selectedFiles = files;
+      if (project === "@paperclipai/server" && options.group === generalChatGroupName && files.includes(legacyChatSuitePath)) {
+        const count = hasSharedTestDatabase || options.serialChat ? 1 : 3;
+        const lineShards = Array.from({ length: count }, (_, index) => ({ index, count }));
+        await runLegacyChatShards(lineShards, options.shardIndex, options.shardCount, count === 1);
+        selectedFiles = files.filter((file) => file !== legacyChatSuitePath);
+      }
+      if (selectedFiles.length === 0) continue;
       const serverArgs = project !== "@paperclipai/server" ? []
         : hasSharedTestDatabase
           ? ["--pool=forks", "--isolate", ...serializedServerVitestArgs]
           : options.mode === serializedModeName
             ? ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("serialized")}`]
             : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("general")}`];
-      await runVitest(["--project", project, ...serverArgs, ...files],
-        `selected ${project}: ${files.length} files`, true);
+      await runVitest(["--project", project, ...serverArgs, ...selectedFiles],
+        `selected ${project}: ${selectedFiles.length} files`, true);
     }
   } else {
     if (options.mode === generalModeName || options.mode === allModeName) {

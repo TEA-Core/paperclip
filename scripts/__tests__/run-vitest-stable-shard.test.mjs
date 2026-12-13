@@ -16,6 +16,7 @@ import {
 import { assertManifestSource } from "../ci/pr-run-durations.mjs";
 import { assertSelectedTests, partitionTestLines } from "../test-line-shard.mjs";
 import { chatManifestData } from "../ci/refresh-chat-shard-durations.mjs";
+import { selectionHash } from "../ci/test-selection-manifest.mjs";
 import { defaultServerParallelWorkers } from "../ci/vitest-workers.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -859,6 +860,34 @@ test("filtered collection must match the exact assigned case identities, includi
   }
 });
 
+test("PR chat shards plan nine distinct line workers for the legacy monolith", () => {
+  const plans = Array.from({ length: 3 }, (_, index) => dryRunJson([
+    "--mode", "general", "--group", "general-chat", "--shard-index", String(index), "--shard-count", "3",
+  ], { GITHUB_WORKFLOW: "PR", PAPERCLIP_TEST_DATABASE_URL: "" }));
+  assert.deepEqual(plans.map((plan) => plan.chatVitestShards), [
+    [{ index: 0, count: 9 }, { index: 1, count: 9 }, { index: 2, count: 9 }],
+    [{ index: 3, count: 9 }, { index: 4, count: 9 }, { index: 5, count: 9 }],
+    [{ index: 6, count: 9 }, { index: 7, count: 9 }, { index: 8, count: 9 }],
+  ]);
+});
+
+test("a selected legacy chat file plans complete line coverage within its selected job", (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "selected-chat-lines-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).stdout.trim();
+  const file = path.join(directory, "selection.json");
+  const manifest = { version: 1, head, lanes: { "general-chat": {
+    shards: [{ "@paperclipai/server": ["server/src/__tests__/chat-channels.integration.test.ts"] }],
+  } } };
+  writeFileSync(file, JSON.stringify(manifest));
+  const env = { PAPERCLIP_CI_TEST_SELECTION: file, PAPERCLIP_CI_SELECTION_HASH: selectionHash(manifest) };
+  const args = ["--mode", "general", "--group", "general-chat", "--shard-index", "0", "--shard-count", "1"];
+  assert.deepEqual(dryRunJson(args, env).chatVitestShards,
+    [{ index: 0, count: 3 }, { index: 1, count: 3 }, { index: 2, count: 3 }]);
+  assert.deepEqual(dryRunJson(args, { ...env, PAPERCLIP_TEST_DATABASE_URL: "postgresql://shared/test" }).chatVitestShards,
+    [{ index: 0, count: 1 }]);
+});
+
 test("chat file shards form a complete, non-overlapping, duration-balanced partition", () => {
   const durations = loadShardDurations(path.join(repoRoot, "scripts", "chat-shard-durations.json"));
   const heaviest = Math.max(...Object.values(durations));
@@ -926,7 +955,24 @@ for (const [label, modeArgs, lane] of [
   const directory = mkdtempSync(path.join(os.tmpdir(), "native-file-workers-"));
   const receipt = path.join(directory, "args.json");
   const fakePnpm = path.join(directory, "pnpm");
-  writeFileSync(fakePnpm, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(receipt)}, JSON.stringify(process.argv.slice(2)));\n`);
+  const lineCases = readFileSync(lineShardFile, "utf8").split("\n")
+    .flatMap((line, index) => /^\s*it\(/.test(line) ? [caseAt(index + 1, `worker fixture ${index + 1}`)] : [])
+    .slice(0, 6);
+  assert.equal(lineCases.length, 6);
+  writeFileSync(fakePnpm, `#!/usr/bin/env node
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    if (args.includes('list')) {
+      const cases = ${JSON.stringify(lineCases)};
+      const lines = args.filter(arg => arg.startsWith('server/src/__tests__/chat-channels.integration.test.ts:'))
+        .map(arg => Number(arg.slice(arg.lastIndexOf(':') + 1)));
+      const output = args.find(arg => arg.startsWith('--json=')).slice(7);
+      fs.writeFileSync(output, JSON.stringify(lines.length
+        ? cases.filter(test => lines.includes(test.location.line)) : cases));
+    } else {
+      fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify(args));
+    }
+  `);
   chmodSync(fakePnpm, 0o755);
   try {
     for (const [databaseEnv, workers] of [
