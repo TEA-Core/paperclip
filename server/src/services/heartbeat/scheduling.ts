@@ -801,7 +801,8 @@ export function createHeartbeatScheduling(
           sql`select pg_advisory_xact_lock(hashtextextended(${`issue-monitor-exhaustion:${input.claimed.id}`}, 0))`,
         );
         const [current] = await tx
-          .select({ monitorNextCheckAt: issues.monitorNextCheckAt, monitorArmGeneration: issues.monitorArmGeneration })
+          .select({ monitorNextCheckAt: issues.monitorNextCheckAt, monitorArmGeneration: issues.monitorArmGeneration,
+            monitorWakeRequestedAt: issues.monitorWakeRequestedAt })
           .from(issues)
           .where(eq(issues.id, input.claimed.id))
           .limit(1);
@@ -809,7 +810,9 @@ export function createHeartbeatScheduling(
           !current ||
           current.monitorArmGeneration !== input.claimed.monitorArmGeneration ||
           (current.monitorNextCheckAt?.getTime() ?? null) !==
-            (input.claimed.monitorNextCheckAt?.getTime() ?? null)
+            (input.claimed.monitorNextCheckAt?.getTime() ?? null) ||
+          (current.monitorWakeRequestedAt?.getTime() ?? null) !==
+            (input.claimed.monitorWakeRequestedAt?.getTime() ?? null)
         ) {
           return { outcome: "skipped" as const, reason: "monitor_rearmed" };
         }
@@ -865,6 +868,7 @@ export function createHeartbeatScheduling(
               eq(issues.id, input.claimed.id),
               eq(issues.monitorArmGeneration, input.claimed.monitorArmGeneration),
               eq(issues.monitorNextCheckAt, input.claimed.monitorNextCheckAt!),
+              eq(issues.monitorWakeRequestedAt, input.claimed.monitorWakeRequestedAt!),
             ),
           )
           .returning({ id: issues.id });
@@ -1393,6 +1397,8 @@ export function createHeartbeatScheduling(
 
     const staleClaimThreshold = new Date(now.getTime() - 5 * 60 * 1000);
     const claimed = await db.transaction(async (tx) => {
+      // Do not replace a claim marker while its guarded recovery effect is in flight.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-monitor-exhaustion:${issueId}`}, 0))`);
       await notifyStatusCardIssueChange(tx, issue.companyId);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       const [updated] = await tx
@@ -1735,6 +1741,9 @@ export function createHeartbeatScheduling(
     for (const due of dueMonitors) {
       if (!canContinue()) break;
       const claimed = await db.transaction(async (tx) => {
+        // Claims and exhaustion effects share one lock so a stale tick cannot
+        // invalidate the current claimant's guarded wake before it commits.
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-monitor-exhaustion:${due.id}`}, 0))`);
         await notifyStatusCardIssueChange(tx, due.companyId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         const [updated] = await tx

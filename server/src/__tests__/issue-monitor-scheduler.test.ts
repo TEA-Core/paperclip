@@ -1854,12 +1854,39 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
         monitor: { maxAttempts: 1, recoveryPolicy: "wake_owner" },
       });
       const heartbeat = heartbeatService(db);
-      // The later tick's clock is past the first claim's staleness window, so it
-      // claims the same row too; only the guarded clear keeps recovery single.
-      await Promise.all([
-        heartbeat.tickTimers(new Date("2026-04-11T12:31:00.000Z")),
-        heartbeat.tickTimers(new Date("2026-04-11T12:40:00.000Z")),
-      ]);
+      // Hold the first exhaustion inside its recovery transaction. The later
+      // tick is past the stale-claim window: it must not replace the marker
+      // while the first tick's guarded wake is still in flight.
+      const gateKey = 731_002;
+      const gateHeld = deferred<void>();
+      const gateRelease = deferred<void>();
+      const gate = db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(${gateKey})`);
+        gateHeld.resolve();
+        await gateRelease.promise;
+      });
+      await gateHeld.promise;
+      await db.execute(sql.raw(`
+        create or replace function test_hold_monitor_claim() returns trigger language plpgsql as $$
+        begin perform pg_advisory_xact_lock_shared(${gateKey}); return new; end $$;
+        create trigger test_hold_monitor_claim after insert on issue_monitor_recovery_claims
+          for each row execute function test_hold_monitor_claim();
+      `));
+      const ticks: Promise<unknown>[] = [];
+      try {
+        ticks.push(heartbeat.tickTimers(new Date("2026-04-11T12:31:00.000Z")));
+        const [first] = await waitForLockWaiters(1);
+        expect(first!.query.startsWith(claimInsert)).toBe(true);
+        ticks.push(heartbeat.tickTimers(new Date("2026-04-11T12:40:00.000Z")));
+        await waitForLockWaiters(2);
+      } finally {
+        gateRelease.resolve();
+        await gate;
+        await Promise.allSettled(ticks);
+        await db.execute(sql.raw(
+          "drop trigger if exists test_hold_monitor_claim on issue_monitor_recovery_claims; drop function if exists test_hold_monitor_claim();",
+        ));
+      }
 
       expect(await exhaustionRows(issueId)).toHaveLength(1);
       expect(await recoveryWakeups(agentId)).toHaveLength(1);
