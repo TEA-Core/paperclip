@@ -4558,6 +4558,46 @@ describe("closed-unmerged landing hardening", () => {
     expect(mockLogActivity).not.toHaveBeenCalled();
   });
 
+  it.each([mergedSnapshot, authUnavailable])("defers parking when an open ready sibling changes on remeasurement %#", async (raced) => {
+    const { service, wakeup } = setup();
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr(), second]);
+    let siblingReads = 0;
+    mockResolver(async (input) => {
+      if (!isSecond(input)) return withHead(closedSnapshot);
+      return withHead(++siblingReads === 1 ? openSnapshot : raced);
+    });
+
+    expect(await service.sweep()).toMatchObject({
+      deferred: 1, failed: 0, confirmed: 0, reenqueued: 0, escalated: 0,
+    });
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(mockEnableAutoMerge).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+  });
+
+  it("defers parking when the card delivery repository changes between ownership reads", async () => {
+    const { service, state, wakeup } = setup();
+    mockResolveLinkedPullRequestsWithState.mockResolvedValue([linkedPr()]);
+    let reads = 0;
+    mockResolver(async () => {
+      if (++reads === 2) {
+        state.workspaceRows = ownContext.workspaceRows.map((workspace) => ({
+          ...workspace,
+          repoUrl: "https://github.com/other/repository",
+        }));
+      }
+      return withHead(closedSnapshot);
+    });
+
+    expect(await service.sweep()).toMatchObject({ deferred: 1, failed: 0 });
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(wakeup).not.toHaveBeenCalled();
+  });
+
   it("defers without a discovery token rather than writing an unconditional park", async () => {
     const { service, state } = setup();
     const issue = state.candidates[0]!.issue as Record<string, unknown>;
