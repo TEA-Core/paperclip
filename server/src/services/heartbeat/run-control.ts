@@ -1225,8 +1225,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   // Fold D9: upstream #13275 narrowed this to Pick<"id" | "companyId"> because its body delegates
   // to wakeQueue.releaseIssueExecution. The fork's in-file body reads agentId, contextSnapshot,
   // errorCode and resultJson; a caller holding the full row passes it, and a payload-free
-  // reference (the stranded-queue sweep) is reloaded here, one row at a time. Neither
-  // snapshot is promotion authority: the transaction reloads under the issue/run locks.
+  // reference (the stranded-queue sweep) is reloaded here, one row at a time.
   async function releaseIssueExecutionAndPromote(
     runInput: typeof heartbeatRuns.$inferSelect | Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
     // Fold s3e: upstream added resumeStrandedQueue (stranded-queue sweep gates, honoured in the
@@ -1570,10 +1569,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       //   2. at shouldBlockImmediately below: any other chat-owned failed run is blocked instead
       //      of receiving generic continuation recovery (upstream sourceRequiresExplicitRecovery).
       // The D9 port replaces both with the module's rules; delete them in that change.
-      // Stop can commit after a caller took its snapshot, including while this
-      // release waits for the task lock. Re-read at the promotion boundary, after
-      // the existing task release decisions, and hold the source through admission.
-      // Cancellation uses the same issue-before-run lock order.
       const [promotionSource] = await tx.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
       )).for("update");
@@ -1612,8 +1607,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // Upstream (wake-queue decidePreDrain), ported for fold D9: an operator stop never promotes
       // old queued work or queues recovery by itself. The next explicit wake adopts those messages
       // atomically when it queues a run. A queue interrupt still releases its own pending queue.
-      // Sibling and issue-less-author visits share this Stop boundary: releasing
-      // another task's pointer is not permission to resume the stopped input.
       const runCancellation = readRunCancellation(promotionSource.resultJson);
       const queuedOperatorStop = promotionSource.runtimeMode === "legacy" && promotionSource.status === "cancelled" &&
         promotionSource.runtimeModeResolvedAt === null && promotionSource.startedAt === null && promotionSource.processStartedAt === null &&

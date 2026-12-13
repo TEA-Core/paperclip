@@ -218,7 +218,6 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
         executionRecovery: { kind: "interrupted", providerStopped: true, sessionPreserved: true, actionOutcomes: "settled" },
       },
     }).where(eq(heartbeatRuns.id, f.runId));
-    // No provider is needed: an unrelated turn occupies the only dispatch slot.
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
       status: "running", contextSnapshot: { issueId: randomUUID() },
     });
