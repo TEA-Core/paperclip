@@ -198,13 +198,12 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     await db.update(issues).set({ updatedAt: initialUpdatedAt }).where(eq(issues.id, f.issue.id));
     f.deps.enqueueWakeup.mockResolvedValue(null);
 
-    // Tick 1: defers with 30s backoff, preserves updatedAt and attemptCount.
     expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 0, skipped: 1 });
     expect(await readIssue(f.issue.id)).toMatchObject({
       updatedAt: initialUpdatedAt,
       monitorNextCheckAt: dueAt,
       monitorWakeRequestedAt: null,
-      monitorAttemptCount: 0,
+      monitorAttemptCount: 1,
     });
     expect(await f.scheduler.nextIssueMonitorAt()).toBe(now.getTime() + 30_000);
     expect(await f.scheduler.tickTimers(new Date(now.getTime() + 29_999))).toEqual({ checked: 0, enqueued: 0, skipped: 0 });
@@ -254,7 +253,7 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     const f = await fixture();
     f.deps.enqueueWakeup.mockResolvedValueOnce(null);
     expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 0, skipped: 1 });
-    expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorWakeRequestedAt: null, monitorAttemptCount: 0 });
+    expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorWakeRequestedAt: null, monitorAttemptCount: 1 });
     expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 0, enqueued: 0, skipped: 0 });
     expect(await f.scheduler.tickTimers(new Date(now.getTime() + 30_000))).toEqual({ checked: 1, enqueued: 1, skipped: 0 });
     const calls = f.deps.enqueueWakeup.mock.calls;
@@ -313,6 +312,43 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     expect(await readIssue(f.issue.id)).toMatchObject({ status: "blocked", monitorNextCheckAt: null, monitorAttemptCount: 1 });
   });
 
+  it("keeps structural unfireability complementary to dispatch eligibility, not temporary waits", async () => {
+    const f = await fixture();
+    await db.update(issues).set({ monitorNextCheckAt: null }).where(eq(issues.id, f.issue.id));
+    const cases = ["in_progress", "blocked", "todo"].flatMap(status =>
+      ["agent", "human", "none"].flatMap(owner =>
+        [undefined, "wake_owner", "escalate_to_board"].map(recoveryPolicy => ({
+          status, owner, recoveryPolicy,
+          eligible: status !== "todo" && owner !== "human" && (owner === "agent" || recoveryPolicy !== "escalate_to_board"),
+        }))));
+    const rows = await db.insert(issues).values(cases.map(c => ({
+      companyId: f.company.id, title: `${c.status}/${c.owner}/${c.recoveryPolicy}`, status: c.status,
+      assigneeAgentId: c.owner === "agent" ? f.agent.id : null,
+      assigneeUserId: c.owner === "human" ? "board-user" : null, monitorNextCheckAt: dueAt,
+      executionPolicy: { monitor: { nextCheckAt: dueAt.toISOString(), recoveryPolicy: c.recoveryPolicy } },
+    }))).returning();
+    const waiting = await db.insert(issues).values([{
+      companyId: f.company.id, title: "Backoff wait", status: "blocked", assigneeAgentId: f.agent.id,
+      monitorNextCheckAt: dueAt, executionPolicy: f.issue.executionPolicy,
+      executionState: { status: "idle", monitorDeferral: { nextCheckAt: dueAt.toISOString(), retryAt: new Date(now.getTime() + 30_000).toISOString() } },
+    }, {
+      companyId: f.company.id, title: "Claim wait", status: "blocked", assigneeAgentId: f.agent.id,
+      monitorNextCheckAt: dueAt, monitorWakeRequestedAt: now, executionPolicy: f.issue.executionPolicy,
+    }]).returning();
+    expect(await f.scheduler.tickIssueMonitors(now)).toMatchObject({ checked: 10, triggered: 6, skipped: 4, unfireable: 17 });
+    const events = await db.select().from(activityLog).where(eq(activityLog.companyId, f.company.id));
+    for (const [index, row] of rows.entries()) {
+      const reports = events.filter(event => event.entityId === row.id && event.action === "issue.monitor_unfireable");
+      expect(reports).toHaveLength(cases[index]!.eligible ? 0 : 1);
+      expect((await readIssue(row.id)).monitorNextCheckAt).toEqual(cases[index]!.eligible ? null : dueAt);
+    }
+    for (const row of waiting) {
+      expect(events.filter(event => event.entityId === row.id)).toEqual([]);
+      expect((await readIssue(row.id)).monitorNextCheckAt).toEqual(dueAt);
+    }
+    expect(await f.scheduler.nextIssueMonitorAt()).toBe(now.getTime() + 30_000);
+  });
+
   it("retains monitors after transient admission failures", async () => {
     const f = await fixture();
     f.deps.enqueueWakeup.mockRejectedValueOnce(new Error("Temporary admission failure"));
@@ -327,10 +363,10 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     f.deps.enqueueWakeup.mockRejectedValue(new Error("PRIVATE_PROVIDER_FAILURE"));
     await f.scheduler.tickTimers(now);
     await f.scheduler.tickTimers(new Date(now.getTime() + 30_000));
-    expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorWakeRequestedAt: null, monitorAttemptCount: 0 });
+    expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorWakeRequestedAt: null, monitorAttemptCount: 2 });
     const events = await db.select().from(activityLog).where(eq(activityLog.entityId, f.issue.id));
     expect(events.filter(event => event.action === "issue.monitor_dispatch_failed")).toHaveLength(1);
-    expect(events[0]?.details).toMatchObject({ reason: "monitor_dispatch_failed", nextCheckAt: dueAt.toISOString(), attemptCount: 0 });
+    expect(events[0]?.details).toMatchObject({ reason: "monitor_dispatch_failed", nextCheckAt: dueAt.toISOString(), attemptCount: 1 });
     expect(JSON.stringify(events)).not.toContain("PRIVATE_PROVIDER_FAILURE");
   });
 
@@ -343,19 +379,36 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     await db.update(activityLog).set({ createdAt: new Date(Date.now() - 6 * 60_000) }).where(eq(activityLog.entityId, f.issue.id));
     await f.scheduler.tickTimers(new Date(now.getTime() + 90_000));
     expect(await db.select().from(activityLog).where(eq(activityLog.entityId, f.issue.id))).toHaveLength(2);
-    expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorAttemptCount: 0 });
+    expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorAttemptCount: 3 });
+  });
+
+  it("records a changed admission refusal even inside the diagnostic quiet window", async () => {
+    const f = await fixture();
+    await db.update(issues).set({ executionPolicy: { monitor: { nextCheckAt: dueAt.toISOString(), maxAttempts: 2 } } }).where(eq(issues.id, f.issue.id));
+    let reason = "heartbeat.wakeOnDemand.disabled";
+    f.deps.enqueueWakeup.mockImplementation(async (_agentId, options) => {
+      options?.onSkip?.(reason);
+      return null;
+    });
+    await f.scheduler.tickTimers(now);
+    reason = "issue_dependencies_blocked";
+    await f.scheduler.tickTimers(new Date(now.getTime() + 30_000));
+    const events = await db.select().from(activityLog).where(eq(activityLog.entityId, f.issue.id)).orderBy(activityLog.createdAt);
+    expect(events.map(event => event.details?.refusalReason)).toEqual(["heartbeat.wakeOnDemand.disabled", "issue_dependencies_blocked"]);
   });
 
   it("does not copy an unrecognized blocker cause into monitor activity", async () => {
     const f = await fixture();
     f.deps.enqueueWakeup.mockImplementationOnce(async (_agentId, options) => {
       options?.issueStateGuard?.onExecutionDeferred?.("PRIVATE_BLOCKER_CAUSE");
+      options?.onSkip?.("PRIVATE_SKIP_REASON");
       return null;
     });
     await f.scheduler.tickTimers(now);
     const events = await db.select().from(activityLog).where(eq(activityLog.entityId, f.issue.id));
     expect(events).toMatchObject([{ action: "issue.monitor_deferred", details: { reason: "execution_reconciliation_required" } }]);
     expect(JSON.stringify(events)).not.toContain("PRIVATE_BLOCKER_CAUSE");
+    expect(JSON.stringify(events)).not.toContain("PRIVATE_SKIP_REASON");
   });
 
   it("releases a monitor claim and backs off when diagnostic storage fails", async () => {
@@ -367,7 +420,7 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     try {
       f.deps.enqueueWakeup.mockResolvedValueOnce(null);
       expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 0, skipped: 1 });
-      expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorWakeRequestedAt: null, monitorAttemptCount: 0 });
+      expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorWakeRequestedAt: null, monitorAttemptCount: 1 });
       expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 0, enqueued: 0, skipped: 0 });
       expect(await f.scheduler.tickTimers(new Date(now.getTime() + 30_000))).toEqual({ checked: 1, enqueued: 1, skipped: 0 });
     } finally {

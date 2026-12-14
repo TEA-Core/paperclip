@@ -5820,6 +5820,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       waitCondition?: Record<string, unknown>,
       executor: WakeupWriteExecutor = db,
     ): Promise<{ created: boolean; waitSaved?: boolean }> => {
+      opts.onSkip?.(skipReason);
       // A temporary refusal must leave the handoff retryable, without burning
       // its one durable receipt ID on a skipped wake.
       if (caseRequest) return { created: false };
@@ -7674,6 +7675,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !monitorWakeVerified
           ) {
             if (caseRequest) waitForCaseAdmission("issue_dependencies_blocked", "Case handoff is waiting for task dependencies to resolve");
+            opts.onSkip?.("issue_dependencies_blocked");
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,

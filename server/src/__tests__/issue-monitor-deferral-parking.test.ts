@@ -223,7 +223,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
     expect(parked!.updatedAt).toEqual(seededUpdatedAt);
     expect(parked!.monitorNextCheckAt).toEqual(nextCheckAt);
     expect(parked!.monitorWakeRequestedAt).toBeNull();
-    expect(parked!.monitorAttemptCount).toBe(0);
+    expect(parked!.monitorAttemptCount).toBe(1);
     expect(await heartbeat.nextIssueMonitorAt()).toBeNull();
 
     const firstEvents = (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId)))
@@ -249,7 +249,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
 
     const [stillParked] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(stillParked!.updatedAt).toEqual(seededUpdatedAt);
-    expect(stillParked!.monitorAttemptCount).toBe(0);
+    expect(stillParked!.monitorAttemptCount).toBe(1);
     const deferredEventsAfterHours = (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId)))
       .filter((row) => row.action === "issue.monitor_deferred");
     expect(deferredEventsAfterHours).toHaveLength(1);
@@ -281,7 +281,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
 
     const [dispatched] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(dispatched!.monitorNextCheckAt).toBeNull();
-    expect(dispatched!.monitorAttemptCount).toBe(1);
+    expect(dispatched!.monitorAttemptCount).toBe(2);
     expect(dispatched!.updatedAt.getTime()).toBeGreaterThan(seededUpdatedAt.getTime());
   });
 
@@ -343,7 +343,59 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
       .toMatchObject({ checked: 1, enqueued: 1, skipped: 0 });
   });
 
-  it("respects timeoutAt on a parked escalate_to_board monitor and keeps wake_owner parked until reconciliation clears", async () => {
+  it.each([
+    { recoveryPolicy: "wake_owner", initialAttemptCount: 0 },
+    { recoveryPolicy: "wake_owner", initialAttemptCount: 2 },
+    { recoveryPolicy: "escalate_to_board", initialAttemptCount: 0 },
+  ])("completes $recoveryPolicy recovery through a hold from attempt $initialAttemptCount", async ({ recoveryPolicy, initialAttemptCount }) => {
+    const { companyId, issueId, agentId, nextCheckAt } = await seedFixture({ monitor: { maxAttempts: 2, recoveryPolicy } });
+    const sourceRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: sourceRunId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "failed", errorCode: "permission_denied", finishedAt: new Date("2026-04-11T12:00:00.000Z"), contextSnapshot: { issueId },
+    });
+    const [hold] = await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active", ownerType: "board",
+      cause: "provider_failure_meaning_unverified", fingerprint: `bounded:${sourceRunId}`,
+      evidence: { runId: sourceRunId }, nextAction: "Inspect the failed execution.",
+      updatedAt: new Date("2026-04-11T12:00:00.000Z"),
+    }).returning();
+    const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+    await db.update(issues).set({
+      status: "blocked", monitorAttemptCount: initialAttemptCount,
+      executionState: { ...before!.executionState,
+        monitor: { ...(before!.executionState!.monitor as Record<string, unknown>), attemptCount: initialAttemptCount },
+        monitorDeferral: {
+          nextCheckAt: nextCheckAt.toISOString(), deferredCount: initialAttemptCount, retryAt: null,
+          recoveryActionId: hold!.id, recoveryActionUpdatedAt: hold!.updatedAt.toISOString(), reason: "execution_reconciliation_required",
+        },
+      },
+    }).where(eq(issues.id, issueId));
+    const heartbeat = heartbeatService(db);
+    expect(await heartbeat.nextIssueMonitorAt()).toBe(nextCheckAt.getTime());
+    const tick = new Date(nextCheckAt.getTime() + 60_000);
+    if (initialAttemptCount === 0) {
+      for (const [offset, count] of [[0, 1], [30_000, 2]] as const) {
+        expect(await heartbeat.tickIssueMonitors(new Date(tick.getTime() + offset))).toMatchObject({ skipped: 1 });
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(issue!.monitorAttemptCount).toBe(count);
+        expect(parseIssueExecutionState(issue!.executionState)?.monitor?.attemptCount).toBe(count);
+      }
+    }
+    await heartbeat.tickIssueMonitors(new Date(tick.getTime() + 90_000));
+    const [cleared] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(cleared).toMatchObject({ status: "blocked", monitorNextCheckAt: null, monitorAttemptCount: 2 });
+    expect(parseIssueExecutionState(cleared!.executionState)?.monitor).toMatchObject({ status: "cleared", clearReason: "max_attempts_exhausted" });
+    const events = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+    expect(events.find(row => row.action === "issue.monitor_exhausted")?.details).toMatchObject({
+      recoveryOutcome: recoveryPolicy === "wake_owner" ? "owner_wake_not_queued" : "escalated_to_board",
+    });
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(1);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(1);
+    expect(await heartbeat.tickIssueMonitors(new Date(tick.getTime() + 3_600_000))).toMatchObject({ checked: 0 });
+  });
+
+  it("respects timeoutAt on parked monitors and terminalizes a refused owner recovery", async () => {
     const timeoutAt = new Date("2026-04-11T14:30:00.000Z");
     const { companyId, issueId, agentId, nextCheckAt } = await seedFixture({
       monitor: { timeoutAt: timeoutAt.toISOString(), recoveryPolicy: "escalate_to_board" },
@@ -405,7 +457,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
       finishedAt: new Date("2026-04-11T12:00:00.000Z"),
       contextSnapshot: { issueId: wakeOwnerFixture.issueId },
     });
-    const [wakeHold] = await db.insert(issueRecoveryActions).values({
+    await db.insert(issueRecoveryActions).values({
       companyId: wakeOwnerFixture.companyId,
       sourceIssueId: wakeOwnerFixture.issueId,
       kind: "active_run_watchdog",
@@ -415,7 +467,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
       fingerprint: `wake-owner:${wakeSourceRunId}`,
       evidence: { runId: wakeSourceRunId },
       nextAction: "Inspect the failed execution before continuing.",
-    }).returning();
+    });
     const wakeSeededUpdatedAt = new Date("2026-04-11T12:00:00.000Z");
     await db.update(issues).set({ updatedAt: wakeSeededUpdatedAt }).where(eq(issues.id, wakeOwnerFixture.issueId));
 
@@ -428,29 +480,10 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
       skipped: 0,
     });
     const [parkedWakeOwner] = await db.select().from(issues).where(eq(issues.id, wakeOwnerFixture.issueId));
-    expect(parkedWakeOwner!.updatedAt).toEqual(wakeSeededUpdatedAt);
-    expect(parkedWakeOwner!.monitorNextCheckAt).toEqual(wakeOwnerFixture.nextCheckAt);
-
-    await issueRecoveryActionService(db).resolveActiveForIssue({
-      companyId: wakeOwnerFixture.companyId,
-      sourceIssueId: wakeOwnerFixture.issueId,
-      actionId: wakeHold!.id,
-      status: "resolved",
-      outcome: "restored",
-      resolutionNote: "Reconciled.",
-    });
-    await db.update(issueRecoveryActions)
-      .set({ evidence: { runId: wakeSourceRunId, executionReconciliation: { action: "continue" } } })
-      .where(eq(issueRecoveryActions.id, wakeHold!.id));
-
-    expect(await heartbeat.nextIssueMonitorAt()).toBe(wakeOwnerFixture.nextCheckAt.getTime());
-    expect(await heartbeat.tickTimers(new Date(pastTimeout.getTime() + 31 * 60_000))).toMatchObject({
-      checked: 1,
-      skipped: 1,
-    });
-    const [clearedWakeOwner] = await db.select().from(issues).where(eq(issues.id, wakeOwnerFixture.issueId));
-    expect(clearedWakeOwner!.monitorNextCheckAt).toBeNull();
-    expect(parseIssueExecutionState(clearedWakeOwner!.executionState)?.monitor).toMatchObject({
+    expect(parkedWakeOwner!.monitorNextCheckAt).toBeNull();
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, wakeOwnerFixture.issueId)))
+      .toEqual([expect.objectContaining({ body: expect.stringContaining("owner wake could not be queued") })]);
+    expect(parseIssueExecutionState(parkedWakeOwner!.executionState)?.monitor).toMatchObject({
       status: "cleared",
       clearReason: "timeout_exceeded",
     });
