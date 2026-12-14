@@ -433,6 +433,34 @@ export function createHeartbeatScheduling(
     await db.update(issueMonitorRecoveryClaims).set(patch).where(eq(issueMonitorRecoveryClaims.id, claimId));
   }
 
+  async function ensureIssueMonitorResumeOwner(
+    tx: Db,
+    claimed: IssueMonitorDispatchRow,
+    refusalReason: string,
+  ) {
+    return issueRecoveryActionService(tx).upsertSourceScoped({
+      companyId: claimed.companyId,
+      sourceIssueId: claimed.id,
+      kind: "stranded_assigned_issue",
+      ownerType: "board",
+      previousOwnerAgentId: claimed.assigneeAgentId,
+      returnOwnerAgentId: claimed.assigneeAgentId,
+      cause: "issue_monitor_owner_wake_refused",
+      fingerprint: `issue_monitor_owner_wake_refused:${claimed.id}:${claimed.monitorArmGeneration}`,
+      evidence: {
+        source: "issue_monitor",
+        monitorNextCheckAt: claimed.monitorNextCheckAt?.toISOString(),
+        monitorArmGeneration: claimed.monitorArmGeneration,
+        refusalReason,
+      },
+      nextAction: "Restore an authorized execution or waiting path for this task. Inspect the recorded wake refusal and resolve its cause, then resume the task or assign another owner.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      maxAttempts: null,
+      createOnly: true,
+    });
+  }
+
   async function performIssueMonitorRecovery(input: {
     tx: Db;
     postCommitPublications: ActivityPublication[];
@@ -654,6 +682,20 @@ export function createHeartbeatScheduling(
     const ownerWakeKey = `issue-monitor-recovery:${episodeKey}`;
     if (input.claim.recoveryOutcome === "owner_wake_queued" || input.claim.recoveryOutcome === "owner_wake_not_queued") {
       wakeOutcome = input.claim.recoveryOutcome;
+      if (wakeOutcome === "owner_wake_not_queued") {
+        const [refusal] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+          eq(activityLog.companyId, input.claimed.companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, input.claimed.id),
+          eq(activityLog.action, "issue.monitor_recovery_wake_refused"),
+          sql`${activityLog.details}->>'recoveryClaimId' = ${input.claim.id}`,
+        )).limit(1);
+        const savedReason = readNonEmptyString(refusal?.details?.refusalReason);
+        if (savedReason && (wakeSkipClassForReason(savedReason) !== null || savedReason === "issue_dependencies_blocked")) {
+          ownerWakeRefusalReason = savedReason;
+          input.onSkip?.(savedReason);
+        }
+      }
     } else {
       const ownerWakeAlreadySent = await issueMonitorRecoveryWakeAlreadySent({
         companyId: input.claimed.companyId,
@@ -730,10 +772,38 @@ export function createHeartbeatScheduling(
       // enqueueWakeup returns null when it skipped the wake (e.g. the owner does not accept
       // on-demand wakes). Never record or report a queued wake that was not queued.
       wakeOutcome = wakeResult ? "owner_wake_queued" : "owner_wake_not_queued";
-      await recordIssueMonitorRecoveryClaim(input.claim.id, { recoveryOutcome: wakeOutcome });
+      if (wakeOutcome === "owner_wake_not_queued" && ownerWakeRefusalReason) {
+        const refusalPublications: ActivityPublication[] = [];
+        await db.transaction(async tx => {
+          await tx.update(issueMonitorRecoveryClaims).set({ recoveryOutcome: wakeOutcome })
+            .where(eq(issueMonitorRecoveryClaims.id, input.claim.id));
+          await logActivityInTransaction(tx as unknown as Db, {
+            companyId: input.claimed.companyId,
+            actorType: input.actorType,
+            actorId: input.actorId,
+            boardApiKeyId: input.boardApiKeyId ?? null,
+            agentId: input.agentId,
+            runId: input.runId,
+            action: "issue.monitor_recovery_wake_refused",
+            entityType: "issue",
+            entityId: input.claimed.id,
+            details: {
+              recoveryClaimId: input.claim.id,
+              nextCheckAt: input.scheduledAtIso,
+              refusalReason: ownerWakeRefusalReason,
+            },
+          }, refusalPublications);
+        });
+        for (const publication of refusalPublications) publishActivity(publication);
+      } else {
+        await recordIssueMonitorRecoveryClaim(input.claim.id, { recoveryOutcome: wakeOutcome });
+      }
     }
 
     if (wakeOutcome === "owner_wake_not_queued") {
+      const resumeOwner = await ensureIssueMonitorResumeOwner(
+        input.tx, input.claimed, ownerWakeRefusalReason ?? wakeOutcome,
+      );
       await insertIssueComment(input.tx, {
         companyId: input.claimed.companyId,
         issueId: input.claimed.id,
@@ -747,9 +817,14 @@ export function createHeartbeatScheduling(
           "",
           "The owner wake could not be queued. Inspect the agent wake policy, task dependencies, and execution recovery before restoring a monitor.",
           ...(ownerWakeRefusalReason ? [`Wake refusal: ${ownerWakeRefusalReason}.`] : []),
+          `Recovery owner: ${resumeOwner.ownerType}. Recovery action: ${resumeOwner.id}.`,
         ].join("\n"),
       });
-      return { recoveryOutcome: "owner_wake_not_queued" as const, refusalReason: ownerWakeRefusalReason };
+      return {
+        recoveryOutcome: "owner_wake_not_queued" as const,
+        refusalReason: ownerWakeRefusalReason,
+        recoveryActionId: resumeOwner.id,
+      };
     }
 
     await logActivityInTransactionBestEffort(input.tx, {
@@ -904,6 +979,7 @@ export function createHeartbeatScheduling(
             attemptCount: input.claimed.monitorAttemptCount ?? 0,
             recoveryOutcome: recovery.recoveryOutcome,
             ...("refusalReason" in recovery && recovery.refusalReason ? { refusalReason: recovery.refusalReason } : {}),
+            ...("recoveryActionId" in recovery ? { recoveryActionId: recovery.recoveryActionId } : {}),
           },
         }, postCommitPublications);
         return { outcome: "skipped" as const, reason: input.clearReason };
@@ -1244,9 +1320,10 @@ export function createHeartbeatScheduling(
                 updatedAt: input.now,
               }).where(issueMonitorClaimCondition(claimed)).returning({ id: issues.id });
               if (cleared.length === 0) return;
+              const resumeOwner = await ensureIssueMonitorResumeOwner(tx as unknown as Db, claimed, refusalReason!);
               await insertIssueComment(tx, {
                 companyId: claimed.companyId, issueId: claimed.id,
-                body: "Paperclip cleared this monitor because heartbeat.wakeOnDemand.disabled prevents the assignee from accepting on-demand wakes. Enable on-demand wakes or choose another owner before restoring the monitor.",
+                body: `Paperclip cleared this monitor because heartbeat.wakeOnDemand.disabled prevents the assignee from accepting on-demand wakes. Restore an authorized execution or waiting path through recovery action ${resumeOwner.id}. Recovery owner: ${resumeOwner.ownerType}.`,
               });
               await logActivityInTransaction(tx as unknown as Db, {
                 companyId: claimed.companyId, actorType: input.actorType, actorId: input.actorId,
@@ -1254,7 +1331,7 @@ export function createHeartbeatScheduling(
                 action: "issue.monitor_skipped", entityType: "issue", entityId: claimed.id,
                 details: {
                   nextCheckAt: scheduledAtIso, attemptCount: nextAttemptCount, source: input.activitySource,
-                  reason: refusalReason, clearReason: "dispatch_skipped",
+                  reason: refusalReason, clearReason: "dispatch_skipped", recoveryActionId: resumeOwner.id,
                 },
               }, publications);
             });

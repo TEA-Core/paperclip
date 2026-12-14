@@ -19,11 +19,18 @@ attempt budget, including refusals caused by disabled on-demand wakes or blocked
 dependencies. The card activity names the refusal. Replacement of the saved
 monitor schedule invalidates its prior deferral state. Configured maximum
 attempt counts and timeout deadlines still reach the selected recovery policy.
-If the recovery cannot wake the owner, the monitor clears with a terminal
-outcome and a comment on the card; recovery does not bypass admission controls.
+If recovery cannot wake the owner, clearing the monitor atomically transfers
+unfinished work to a board-owned recovery action, or preserves an existing
+active recovery owner. The terminal card comment names that action and the
+classified refusal. Recovery completion retries retain the exact refusal
+without requesting another wake. Recovery does not bypass admission controls.
+
 Without either limit, a disabled on-demand wake clears the monitor with the exact
 reason `heartbeat.wakeOnDemand.disabled` in the card activity and a comment.
-Other unlimited monitors retain the existing retry and recovery-hold parking policy.
+This clear also transfers recovery ownership in the same transaction. Re-enabling
+wakes does not remove that responsibility: the recovery owner must restore an
+authorized execution or waiting path. Other unlimited monitors retain the
+existing retry and recovery-hold parking policy.
 
 A verified ordinary monitor can wake its owner on a blocked task even when task
 dependencies are unfinished. The saved monitor, owner, claim, and wake receipt

@@ -785,6 +785,53 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
   });
 
+  it.each([null, 1])("keeps a durable resume owner for an assignee-declared wait after disabled wakes are enabled (maxAttempts %s)", async maxAttempts => {
+    const { issueId, agentId, companyId } = await seedFixture({
+      issueStatus: "blocked",
+      monitor: maxAttempts === null ? {} : { maxAttempts, recoveryPolicy: "wake_owner" },
+    });
+    const blockedAt = new Date(Date.now() - 300_000);
+    await db.update(issues).set({
+      createdAt: blockedAt, updatedAt: blockedAt, blockedTransitionAt: blockedAt,
+    }).where(eq(issues.id, issueId));
+    await db.insert(activityLog).values({
+      companyId, actorType: "agent", actorId: agentId, agentId,
+      action: "issue.updated", entityType: "issue", entityId: issueId,
+      createdAt: blockedAt, details: { status: "blocked" },
+    });
+    await db.update(agents).set({
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+    }).where(eq(agents.id, agentId));
+    const heartbeat = heartbeatService(db);
+    const tick = Date.now();
+    await heartbeat.tickIssueMonitors(new Date(tick));
+    await heartbeat.tickIssueMonitors(new Date(tick + 30_000));
+    await db.update(agents).set({
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    }).where(eq(agents.id, agentId));
+
+    await heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
+    await heartbeat.reconcileResolvedDependencyWakeBackstop({ companyId });
+    await heartbeat.tickIssueMonitors(new Date(tick + 3_600_000));
+    await heartbeat.drainActiveRunExecutions();
+
+    const owner = await issueRecoveryActionService(db).getActiveForIssue(companyId, issueId);
+    expect(owner).toMatchObject({
+      companyId, sourceIssueId: issueId, ownerType: "board", ownerAgentId: null,
+      previousOwnerAgentId: agentId, returnOwnerAgentId: agentId,
+      cause: "issue_monitor_owner_wake_refused", wakePolicy: null, monitorPolicy: null,
+    });
+    expect(owner?.nextAction).toContain("authorized execution or waiting path");
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toMatchObject({ status: "blocked", monitorNextCheckAt: null, monitorAttemptCount: 1 });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(comments).toHaveLength(1);
+    expect(comments[0]?.body).toContain(owner!.id);
+    expect(comments[0]?.body).toContain("heartbeat.wakeOnDemand.disabled");
+    expect(await heartbeat.tickIssueMonitors(new Date(tick + 7_200_000))).toMatchObject({ checked: 0 });
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, issueId)).toMatchObject({ id: owner!.id });
+  });
+
   it("does not consume blocked quota recovery when a dependency is unresolved", async () => {
     const { issueId, agentId, companyId, nextCheckAt } = await seedFixture({
       monitor: { serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME },
@@ -1309,6 +1356,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
         .update(agents)
         .set({ runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } })
         .where(eq(agents.id, agentId));
+      const recoveryOwnersBefore = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
       if (scenario === "completion_retry") {
         await db.execute(sql.raw(`
           create function monitor_owner_refusal_fault() returns trigger language plpgsql as $$
@@ -1324,15 +1372,25 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
           await db.execute(sql.raw("drop trigger monitor_owner_refusal_fault on activity_log; drop function monitor_owner_refusal_fault();"));
         }
       }
-      if (scenario === "completion_retry") await heartbeat.tickTimers(new Date(recoveryTickAt.getTime() + 30_000));
+      const wakeReceipts = await allWakeups(agentId);
+      if (scenario === "completion_retry") {
+        expect((await readIssue(issueId)).monitorNextCheckAt).not.toBeNull();
+        expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual(recoveryOwnersBefore);
+        await heartbeat.tickTimers(new Date(recoveryTickAt.getTime() + 30_000));
+        expect(await allWakeups(agentId)).toEqual(wakeReceipts);
+      }
 
       const rows = await exhaustionRows(issueId);
       expect(rows).toHaveLength(1);
       expect(rows[0]!.details).toMatchObject({
         recoveryPolicy: "wake_owner", recoveryOutcome: "owner_wake_not_queued",
       });
-      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)))
-        .toEqual([expect.objectContaining({ body: expect.stringContaining("owner wake could not be queued") })]);
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+      expect(comments).toHaveLength(1);
+      expect(comments[0]?.body).toContain("owner wake could not be queued");
+      expect(comments[0]?.body).toContain("heartbeat.wakeOnDemand.disabled");
+      expect(rows[0]!.details).toMatchObject({ refusalReason: "heartbeat.wakeOnDemand.disabled" });
+      expect((await readIssue(issueId)).monitorAttemptCount).toBe(1);
       const activity = await activityService(db).forIssue(issueId);
       expect(activity).toContainEqual(expect.objectContaining({
         details: expect.objectContaining({ refusalReason: "heartbeat.wakeOnDemand.disabled" }),
