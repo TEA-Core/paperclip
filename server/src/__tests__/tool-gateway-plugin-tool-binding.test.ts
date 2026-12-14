@@ -596,6 +596,40 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
     })).rejects.toMatchObject({ status: 404, reasonCode: "tool_not_found" });
   });
 
+  it("executes only installed legacy plugin tools through the plugin HTTP route", async () => {
+    const { company, agent, run } = await createAgentFixture(db, {});
+    await grantLegacyPluginTools(db, company.id, "a.b");
+    await db.insert(toolPolicies).values([
+      { companyId: company.id, name: "Allow installed plugin", policyType: "allow", selectors: { toolName: "a.b:alpha" } },
+      { companyId: company.id, name: "Allow uninstalled plugin", policyType: "allow", selectors: { toolName: "c.d:beta" } },
+    ]);
+    const { dispatcher, counter } = countingDispatcher();
+    const gateway = createToolGatewayService(db, { pluginToolDispatcher: dispatcher });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "agent", companyId: company.id, agentId: agent.id, source: "agent_key" };
+      next();
+    });
+    app.use("/api", pluginRoutes(db, {} as Parameters<typeof pluginRoutes>[1], undefined, undefined, { toolDispatcher: dispatcher }, undefined, { toolGateway: gateway }));
+    app.use(errorHandler);
+    const execute = (tool: string) => request(app).post("/api/plugins/tools/execute").send({
+      tool,
+      parameters: {},
+      runContext: { companyId: company.id, agentId: agent.id, runId: run.id, projectId: "" },
+    });
+
+    const excluded = await execute("c.d:beta");
+    expect(excluded.status).toBe(404);
+    expect(excluded.body.reasonCode).toBe("tool_not_found");
+    expect(counter.attempts).toBe(0);
+
+    const allowed = await execute("a.b:alpha");
+    expect(allowed.status).toBe(200);
+    expect(allowed.body).toMatchObject({ pluginId: "plugin-a", toolName: "alpha", result: { data: { ok: true } } });
+    expect(counter.attempts).toBe(1);
+  });
+
   it("rejects schema-invalid plugin tool arguments with 422 naming the missing field", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
     await allowBothPluginTools(db, company.id);

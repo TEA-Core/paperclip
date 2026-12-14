@@ -247,6 +247,26 @@ describeEmbeddedPostgres("responsibility routes", () => {
     expect(unbound.status).toBe(403);
   });
 
+  it("denies company-wide responsibility reads to a same-company low-trust agent", async () => {
+    await enable();
+    const company = await seedCompany();
+    const agent = await seedAgent(company.id);
+    const task = await seedTask(company.id, { createdByUserId: OWNER, responsibleUserId: OWNER });
+    await db.update(agents).set({ permissions: {
+      trustPreset: "low_trust_review",
+      authorizationPolicy: {
+        trustBoundary: { mode: "low_trust_review", companyId: company.id, rootIssueId: task.id },
+      },
+    } }).where(eq(agents.id, agent.id));
+    const board = createApp(db, localBoardActor());
+    await createResponsibility(board, company.id);
+    const scoped = await agentRunFor(company.id, agent.id, task.id);
+
+    const response = await request(scoped).get(`/api/companies/${company.id}/responsibilities`);
+    expect(response.status).toBe(403);
+    expect(response.body.error).toContain("outside this agent's authorization boundary");
+  });
+
   it("refuses a half-filled bar, and derives status from the metric", async () => {
     await enable();
     const company = await seedCompany();
