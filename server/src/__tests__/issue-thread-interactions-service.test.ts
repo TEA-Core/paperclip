@@ -1,4 +1,5 @@
 import { subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
+import * as productTelemetry from "../services/product-telemetry.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -3608,8 +3609,16 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       payload: { version: 1, prompt: "Accept this plan?", target },
     }, { agentId });
 
+    const planApproved = vi.spyOn(productTelemetry, "emitPlanApprovedAfterCommit");
     const accepted = await interactionsSvc.acceptInteraction(acceptIssueScope(issueId, companyId, goalId), created.id, {}, { userId: "local-board" });
 
+    expect(planApproved).toHaveBeenCalledExactlyOnceWith({
+      companyId,
+      actor: { userId: "local-board" },
+      startsExecution: true,
+      task: { createdByUserId: null, responsibleUserId: null },
+    });
+    planApproved.mockRestore();
     expect(accepted.interaction).toMatchObject({
       id: created.id,
       status: "accepted",
@@ -3640,6 +3649,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       assigneeAgentId: agentId,
     }).where(eq(issues.id, issueId));
 
+    const planApproved = vi.spyOn(productTelemetry, "emitPlanApprovedAfterCommit");
     const nonPlan = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
       addresseeUserId: "local-board",
@@ -3648,6 +3658,8 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     await interactionsSvc.acceptInteraction(acceptIssueScope(issueId, companyId, goalId), nonPlan.id, {}, {
       userId: "local-board",
     });
+    expect(planApproved).not.toHaveBeenCalled();
+    planApproved.mockRestore();
     await expect(db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]?.workMode))
       .resolves.toBe("planning");
 

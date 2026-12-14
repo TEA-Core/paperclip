@@ -1842,7 +1842,7 @@ describe("Inbox toolbar", () => {
     expect(apiMocks.issuesList).toHaveBeenCalledWith("company-1", expect.objectContaining({
       touchedByUserId: "me", projection: "index",
       includeLiveDescendantSummary: true, limit: 100, sortField: "updated", sortDir: "desc",
-    }));
+    }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
 
     act(() => {
       root.unmount();

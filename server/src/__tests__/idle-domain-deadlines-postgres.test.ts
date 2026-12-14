@@ -54,26 +54,30 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it.each(["routines", "issues"] as const)("marks overflowed %s incomplete under the negotiated deadline catalog", async family => {
     const now = Date.now(), companyId = randomUUID(), agentId = randomUUID(), ownerId = randomUUID();
     const capability = { deadlineCatalog: "domain_deadlines_v1" } as VerifiedIdleCapabilities;
-    const read = () => readIdleSleepSafety(db, () => ({ ownerId, draining: true,
-      startedAt: new Date(now - 1000), expiresAt: new Date(now + 300_000), activeRuns: 0, pendingWakes: 0 }),
-      () => now, ownerId, async () => "none", undefined, undefined, true, true,
-      { deadlineCapability: capability, collectDiagnostics: true });
     const reason = `${family}.schedule`;
     const ids = Array.from({ length: 10_001 }, () => randomUUID());
-    const insert = async (batch: string[]) => {
-      if (family === "routines") {
-        await db.insert(routines).values(batch.map(id => ({ id, companyId, title: "Future routine",
-          status: "active", assigneeAgentId: agentId })));
-        await db.insert(routineTriggers).values(batch.map(id => ({ id, routineId: id, companyId,
-          kind: "schedule", cronExpression: "*/15 * * * *", timezone: "UTC", nextRunAt: new Date(now + 600_000),
-          enabled: true, archived: false, setupPending: false })));
-      } else {
-        await db.insert(issues).values(batch.map(id => ({ id, companyId, title: "Passive backlog", status: "backlog" })));
-      }
-    };
-    await db.insert(companies).values({ id: companyId, name: "Deadline overflow", issuePrefix: `O${companyId.slice(0, 6)}` });
-    try {
-      await db.insert(agents).values({ id: agentId, companyId, name: "On-demand worker", role: "engineer",
+    const rollback = new Error("rollback deadline overflow fixture");
+    // Avoid thousands of delete-trigger cascades, and keep unfinished fixture rows
+    // invisible to the next instance-wide inspection if this test times out.
+    await expect(db.transaction(async tx => {
+      const fixtureDb = tx as unknown as Db;
+      const read = () => readIdleSleepSafety(fixtureDb, () => ({ ownerId, draining: true,
+        startedAt: new Date(now - 1000), expiresAt: new Date(now + 300_000), activeRuns: 0, pendingWakes: 0 }),
+        () => now, ownerId, async () => "none", undefined, undefined, true, true,
+        { deadlineCapability: capability, collectDiagnostics: true });
+      const insert = async (batch: string[]) => {
+        if (family === "routines") {
+          await fixtureDb.insert(routines).values(batch.map(id => ({ id, companyId, title: "Future routine",
+            status: "active", assigneeAgentId: agentId })));
+          await fixtureDb.insert(routineTriggers).values(batch.map(id => ({ id, routineId: id, companyId,
+            kind: "schedule", cronExpression: "*/15 * * * *", timezone: "UTC", nextRunAt: new Date(now + 600_000),
+            enabled: true, archived: false, setupPending: false })));
+        } else {
+          await fixtureDb.insert(issues).values(batch.map(id => ({ id, companyId, title: "Passive backlog", status: "backlog" })));
+        }
+      };
+      await fixtureDb.insert(companies).values({ id: companyId, name: "Deadline overflow", issuePrefix: `O${companyId.slice(0, 6)}` });
+      await fixtureDb.insert(agents).values({ id: agentId, companyId, name: "On-demand worker", role: "engineer",
         status: "idle", adapterType: "process" });
       for (let offset = 0; offset < 10_000; offset += 500) await insert(ids.slice(offset, Math.min(offset + 500, 10_000)));
       const atLimit = await read();
@@ -84,11 +88,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       else expect(atLimit.scheduledWake).toBeUndefined();
 
       await insert([ids[10_000]!]);
-      const [rowCount] = await db.select({ count: sql<number>`count(*)::integer` })
+      const [rowCount] = await fixtureDb.select({ count: sql<number>`count(*)::integer` })
         .from(family === "routines" ? routines : issues).where(eq(family === "routines" ? routines.companyId : issues.companyId, companyId));
       expect(rowCount?.count).toBe(10_001);
       if (family === "routines") {
-        const [triggers] = await db.select({ count: sql<number>`count(*)::integer` }).from(routineTriggers)
+        const [triggers] = await fixtureDb.select({ count: sql<number>`count(*)::integer` }).from(routineTriggers)
           .where(eq(routineTriggers.companyId, companyId));
         expect(triggers?.count).toBe(10_001);
       }
@@ -100,11 +104,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(overflowed.scheduledWake).toBeUndefined();
 
       if (family === "routines") {
-        await db.delete(routines).where(eq(routines.id, ids[10_000]!));
-        await db.update(routineTriggers).set({ nextRunAt: new Date(now - 1) }).where(eq(routineTriggers.id, ids[0]!));
+        await fixtureDb.delete(routines).where(eq(routines.id, ids[10_000]!));
+        await fixtureDb.update(routineTriggers).set({ nextRunAt: new Date(now - 1) }).where(eq(routineTriggers.id, ids[0]!));
       } else {
-        await db.delete(issues).where(eq(issues.id, ids[10_000]!));
-        await db.update(issues).set({ status: "in_progress", assigneeAgentId: agentId }).where(eq(issues.id, ids[0]!));
+        await fixtureDb.delete(issues).where(eq(issues.id, ids[10_000]!));
+        await fixtureDb.update(issues).set({ status: "in_progress", assigneeAgentId: agentId }).where(eq(issues.id, ids[0]!));
       }
       const blocked = await read();
       expect(blocked.backgroundWork).not.toBe("none");
@@ -112,12 +116,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(blocked.diagnostics?.checks).toContainEqual({ reason, state: "present" });
       expect(blocked.deadlineProof).toBeUndefined();
       expect(blocked.scheduledWake).toBeUndefined();
-    } finally {
-      await db.delete(routines).where(eq(routines.companyId, companyId));
-      await db.delete(issues).where(eq(issues.companyId, companyId));
-      await db.delete(agents).where(eq(agents.companyId, companyId));
-      await db.delete(companies).where(eq(companies.id, companyId));
-    }
+      throw rollback;
+    }, { isolationLevel: "repeatable read" })).rejects.toBe(rollback);
   }, 30_000);
 
   it.each([
@@ -207,7 +207,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       createdAt: new Date(now), lastHeartbeatAt: new Date(now) });
     await db.insert(agents).values(scaleIds.slice(0, 80).map(id => scaleAgent(id)));
     expect((await read()).scheduledWake?.nextWakeAt).toBe(new Date(now + 900_000).toISOString());
-    expect(projectionReads).toBe(5);
+    // Google technical-information deadlines add one bounded catalog read.
+    expect(projectionReads).toBe(6);
     await db.insert(agents).values(scaleIds.slice(80).map(id => scaleAgent(id, true)));
     const inactiveIds = [randomUUID(), randomUUID(), randomUUID()];
     await db.insert(agents).values(inactiveIds.map((id, i) => ({ ...scaleAgent(id), status: i === 0 ? "paused" : i === 1 ? "terminated" : "idle",
@@ -215,7 +216,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const scaled = await read();
     expect(scaled.blocked).toBe(false);
     expect(scaled.scheduledWake?.nextWakeAt).toBe(new Date(now + 900_000).toISOString());
-    expect(projectionReads).toBe(6);
+    expect(projectionReads).toBe(7);
     await db.update(agents).set({ lastHeartbeatAt: new Date(now - 900_000) }).where(eq(agents.id, scaleIds[0]));
     expect((await read()).blocked).toBe(true);
     await db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: false } } }).where(inArray(agents.id, [...scaleIds, ...inactiveIds]));

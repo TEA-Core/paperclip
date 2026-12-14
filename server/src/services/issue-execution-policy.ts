@@ -2762,7 +2762,20 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
     // the policy-transition path threads it explicitly via rawExecutionState.
     const rawColumn =
       input.rawExecutionState ?? (input.issue.executionState as Record<string, unknown> | null | undefined);
-    patch.executionState = executionStateWithMonitor(stageState, targetMonitorState, rawColumn);
+    const nextExecutionState = executionStateWithMonitor(stageState, targetMonitorState, rawColumn);
+    const previousDeferral =
+      !input.monitorExplicitlyUpdated &&
+      targetMonitorState?.status === "scheduled" &&
+      currentMonitorState?.status === "scheduled" &&
+      currentMonitorState.nextCheckAt === targetMonitorState.nextCheckAt &&
+      rawColumn && typeof rawColumn === "object" && !Array.isArray(rawColumn) &&
+      "monitorDeferral" in rawColumn
+        ? rawColumn.monitorDeferral
+        : undefined;
+    patch.executionState =
+      nextExecutionState && previousDeferral !== undefined
+        ? { ...nextExecutionState, monitorDeferral: previousDeferral }
+        : nextExecutionState;
   }
 
   return patch;

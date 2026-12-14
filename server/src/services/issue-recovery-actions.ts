@@ -777,10 +777,18 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
         if (existing.cause === "native_workspace_finalization_owner_unverified"
           && input.cause === existing.cause && input.fingerprint === existing.fingerprint
           && !existing.evidence?.workspaceOwnerStop && existing.nextAction !== input.nextAction) {
-          const [updated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx => tx.update(issueRecoveryActions).set({ nextAction: input.nextAction, updatedAt: now })
-            .where(and(eq(issueRecoveryActions.id, existing.id),
-              inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
-              sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`)).returning(), { companyId: input.companyId, issueId: input.sourceIssueId });
+          const [updated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
+            const [monitored] = await tx.select({ id: issues.id }).from(issues).where(and(
+              eq(issues.companyId, input.companyId),
+              eq(issues.id, input.sourceIssueId),
+              isNotNull(issues.monitorNextCheckAt),
+            )).limit(1);
+            if (monitored) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+            return tx.update(issueRecoveryActions).set({ nextAction: input.nextAction, updatedAt: now })
+              .where(and(eq(issueRecoveryActions.id, existing.id),
+                inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+                sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`)).returning();
+          }, { companyId: input.companyId, issueId: input.sourceIssueId });
           if (updated) return toReadModel(updated);
         }
         return existing;
@@ -1301,6 +1309,15 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
       if (waiter) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionFinalization);
     };
 
+    const releaseParkedMonitor = async (tx: DbOrTransaction) => {
+      const [monitored] = await tx.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.companyId, input.companyId),
+        eq(issues.id, input.sourceIssueId),
+        isNotNull(issues.monitorNextCheckAt),
+      )).limit(1);
+      if (monitored) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+    };
+
     if (input.sourceTerminal) {
       const [settled] = await dbOrTx.transaction(async tx => {
         await releaseWaiter(tx as unknown as DbOrTransaction);
@@ -1322,6 +1339,7 @@ function createIssueRecoveryActionService(db: DbOrTransaction, issueRowLocked: b
       // Resolving another attention releases this issue's preserved Native
       // waiter to one normal inspection. No recurring monitor or new turn.
       await releaseWaiter(tx as unknown as DbOrTransaction);
+      await releaseParkedMonitor(tx as unknown as DbOrTransaction);
       await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
       await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });

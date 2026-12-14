@@ -2,15 +2,18 @@ import { AGENT_DEFAULT_MAX_CONCURRENT_RUNS } from "@paperclipai/shared";
 import type { agents } from "@paperclipai/db";
 import { asBoolean, asNumber, parseObject } from "../adapters/utils.js";
 
-/** Runner work needs a task; generic interval heartbeats have no task owner.
+/** Runner work needs a task; unscoped heartbeats (timer or manual) have no task owner.
  * Task-bound schedules, monitors and external-provider assignments use their
- * existing wake paths and are unaffected by this interval policy.
+ * existing wake paths and are unaffected by this policy.
  */
-export function supportsUnscopedTimerHeartbeat(
+export function supportsUnscopedHeartbeat(
   agent: Pick<typeof agents.$inferSelect, "adapterType">,
 ) {
   return agent.adapterType !== "paperclip_runner";
 }
+
+/** Preserve the timer-only policy used by fork recovery sweeps. */
+export const supportsUnscopedTimerHeartbeat = supportsUnscopedHeartbeat;
 
 /**
  * The agent heartbeat policy, parsed from `agents.runtime_config.heartbeat`.

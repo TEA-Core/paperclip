@@ -19,12 +19,14 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { parseProviderPackArguments, materializeCandidateProviderPack, providerPackProviders, providerPackManifestFields } from "./candidate-provider-pack.mjs";
+import { parseProviderPackArguments, materializeCandidateProviderPack, providerPackProviders, providerPackManifestFields, providerPackQualification } from "./candidate-provider-pack.mjs";
 import { smokeKimiProviderPack } from "./kimi-provider-pack-smoke.mjs";
+import { smokeAntigravityProviderPack } from "./antigravity-provider-pack-smoke.mjs";
 import { buildNodeStartupTimeout } from "./build-node-startup-timeout.mjs";
 import { writePortableExecutableShim, writePortableCopilotShims } from "./provider-pack-executable-shims.mjs";
 import { providerPackLibc, removeControllerArtifactsFromProviderPack, removeForeignLibcPackagesFromProviderPack, sha256Tree } from "./provider-pack-runtime-tree.mjs";
 import { packContractDigest } from "./contracts/contract-fingerprints.mjs";
+import { finalizeProviderPack } from "./provider-pack-finalize.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = resolve(packageRoot, "../..");
@@ -154,7 +156,7 @@ try {
       || !/^sha256:[a-f0-9]{64}$/.test(metadata.profileDigest)
       || !/^sha256:[a-f0-9]{64}$/.test(metadata.closureDigest)) throw new Error("Candidate builder omitted its pinned identity");
     candidateProviders[provider] = { version: metadata.version, profileDigest: metadata.profileDigest,
-      closureDigest: metadata.closureDigest, qualification: ["pi", "cursor", "copilot"].includes(provider) || provider === "kimi" && profiles.profiles.kimi.qualificationStatus !== "pending" ? "qualified" : "pending", path: assetPath,
+      closureDigest: metadata.closureDigest, qualification: providerPackQualification(provider), path: assetPath,
       sha256: sha256Tree(join(temporaryRoot, assetPath)) };
   }
 
@@ -368,14 +370,9 @@ try {
     { mode: 0o600 },
   );
 
-  if (payload.providers?.kimi && profiles.profiles.kimi.qualificationStatus !== "pending") {
-    const smoke = await smokeKimiProviderPack(temporaryRoot);
-    process.stdout.write(`${JSON.stringify(smoke)}\n`);
-  }
-
-  rmSync(outputRoot, { recursive: true, force: true });
-  renameSync(temporaryRoot, outputRoot);
-  process.stdout.write(`${outputRoot}\n`);
+  await finalizeProviderPack({ payload, temporaryRoot, outputRoot, profiles,
+    smokeKimiProviderPack, smokeAntigravityProviderPack, removeOutput: rmSync,
+    publishOutput: renameSync, writeOutput: (value) => process.stdout.write(value) });
 } finally {
   rmSync(temporaryParent, { recursive: true, force: true });
 }

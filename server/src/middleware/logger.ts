@@ -10,6 +10,7 @@ import {
   isPrivateAgentObservabilityHttpRequest,
   isPrivateMuseHttpRequest,
   isPrivateDotPrincipalHttpRequest,
+  isPrivateToolCallHttpRequest,
   shouldSilenceHttpSuccessLog,
 } from "./http-log-policy.js";
 import {
@@ -170,7 +171,7 @@ export function createHttpLogger(baseLogger: Logger) {
       ) {
         // A provider error may also be reflected in response headers. Keep the
         // same content-free contract on both sides of a webhook request.
-        return res.raw?.req && (isPrivateWebhook(res.raw.req) || isPrivateMuseHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(res.raw.req)))
+        return res.raw?.req && (isPrivateWebhook(res.raw.req) || isPrivateMuseHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateToolCallHttpRequest(requestClassificationUrl(res.raw.req)))
           ? { statusCode: res.statusCode }
           : res;
       },
@@ -191,7 +192,7 @@ export function createHttpLogger(baseLogger: Logger) {
       const abortedMessage = abortedRequestMessage(req, res);
       if (abortedMessage) return abortedMessage;
       if (
-        isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req))
+        (isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req)) || isPrivateToolCallHttpRequest(requestClassificationUrl(req)))
       ) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
       }
@@ -213,6 +214,9 @@ export function createHttpLogger(baseLogger: Logger) {
       if (isPrivateMuseHttpRequest(requestClassificationUrl(req)))return {...value,err:{type:"Error",message:"External agent request failed"}};
       if (isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req))) {
         return { ...value, err: { type: "Error", message: "Feedback request failed" } };
+      }
+      if (isPrivateToolCallHttpRequest(requestClassificationUrl(req))) {
+        return { ...value, err: { type: "Error", message: "Tool call failed" } };
       }
       // pino-http serializes res.err independently of customProps/errorContext.
       // Do not rely on a particular error handler having sanitized an SDK Error.
@@ -237,6 +241,13 @@ export function createHttpLogger(baseLogger: Logger) {
             ...(ctx || (res as any).err
               ? { errorContext: { name: "Error" } }
               : {}),
+          };
+        }
+        const toolCall = isPrivateToolCallHttpRequest(requestClassificationUrl(req));
+        if (toolCall) {
+          return {
+            reqBody: "[REDACTED]",
+            ...(ctx || (res as any).err ? { errorContext: { name: "Error" } } : {}),
           };
         }
         if (ctx) {

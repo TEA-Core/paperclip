@@ -53,7 +53,7 @@ export async function fixture(request: APIRequestContext) {
 }
 
 export async function outage(page: Page) {
-  const until = Date.now() + 20_000;
+  let until = Date.now() + 20_000;
   let failures = 0;
   const control = realtime.get(page);
   if (!control) throw new Error("Realtime interception must be installed before navigation");
@@ -64,7 +64,14 @@ export async function outage(page: Page) {
     await route.fulfill({ status: 503, json: { error: "tenant_app_unavailable" } });
   });
   await closeSockets(control);
-  return { until, failures: () => failures };
+  return {
+    get until() { return until; },
+    failures: () => failures,
+    end() {
+      until = Date.now();
+      control.until = until;
+    },
+  };
 }
 
 export async function expectReconnecting(page: Page) {

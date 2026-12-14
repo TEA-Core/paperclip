@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import postgres from "postgres";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { createDb } from "./client.js";
+import { applyPendingMigrations, closeRegisteredClients, createDb } from "./client.js";
 import {
   __setEmbeddedPostgresCtorProviderForTests,
   getEmbeddedPostgresTestSupport,
@@ -83,4 +84,52 @@ describe.skipIf(!support.supported)("shared PostgreSQL fixtures", () => {
     }
   }, 90_000);
 
+  it("preserves database privileges when cloning an already-migrated template", async () => {
+    const template = `paperclip_test_template_${randomUUID().replaceAll("-", "")}`;
+    const control = createDb(server.connectionString);
+    await control.$client.unsafe(`CREATE DATABASE "${template}"`);
+    const templateUrl = new URL(server.connectionString);
+    templateUrl.pathname = `/${template}`;
+    try {
+      await applyPendingMigrations(templateUrl.href);
+      const privileges = (databaseName: string) => control.$client`
+        SELECT grantee, privilege_type, is_grantable
+        FROM pg_database AS db,
+          LATERAL aclexplode(coalesce(db.datacl, acldefault('d', db.datdba))) AS acl
+        WHERE db.datname = ${databaseName}
+        ORDER BY grantee, privilege_type, is_grantable
+      `;
+      // Also preserve a template's restrictions, not just its extra grants.
+      await control.$client.unsafe(`REVOKE TEMPORARY ON DATABASE "${template}" FROM PUBLIC`);
+      const expected = await privileges(template);
+      await closeRegisteredClients(templateUrl.href, { scope: "database" });
+      process.env.PAPERCLIP_TEST_POSTGRES_TEMPLATE = template;
+      const database = await startEmbeddedPostgresTestDatabase("ignored-");
+      databases.push(database);
+      expect(await privileges(new URL(database.connectionString).pathname.slice(1))).toEqual(expected);
+      const db = createDb(database.connectionString);
+      expect((await db.$client`
+        SELECT has_database_privilege('paperclip_serving', current_database(), 'CREATE') AS allowed
+      `)[0]?.allowed).toBe(true);
+    } finally {
+      await closeRegisteredClients(templateUrl.href, { scope: "database" });
+      await control.$client.unsafe(`DROP DATABASE "${template}"`);
+      await control.$client.end();
+    }
+  }, 90_000);
+
+  it("hides NOTICE messages from new clients of a disposable database", async () => {
+    __setEmbeddedPostgresCtorProviderForTests(async () => { throw new Error("Must not start another PostgreSQL server"); });
+    const database = await startEmbeddedPostgresTestDatabase("ignored-");
+    databases.push(database);
+    const notices: unknown[] = [];
+    const sql = postgres(database.connectionString, { max: 1, onnotice: (notice) => notices.push(notice) });
+    try {
+      expect((await sql`SHOW client_min_messages`)[0]?.client_min_messages).toBe("warning");
+      await sql`CREATE TABLE quiet_parent (id integer PRIMARY KEY)`;
+      await sql`CREATE TABLE quiet_child (parent_id integer REFERENCES quiet_parent (id))`;
+      await sql`TRUNCATE quiet_parent CASCADE`;
+      expect(notices).toEqual([]);
+    } finally { await sql.end(); }
+  }, 90_000);
 });

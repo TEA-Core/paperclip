@@ -1,3 +1,4 @@
+import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { QueryErrorState } from "./QueryView";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
@@ -23,6 +24,7 @@ import { authApi } from "../api/auth";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { queryKeys } from "../lib/queryKeys";
 import { useIssueExternalObjectSummaries } from "../hooks/useIssueExternalObjects";
+import { useIssueUpdatedFilterNow } from "../hooks/useIssueUpdatedFilterNow";
 import {
   shouldBlurPageSearchOnEnter,
   shouldBlurPageSearchOnEscape,
@@ -48,7 +50,10 @@ import {
   resolveIssueFilterWorkspaceId,
   shouldIncludeIssueFilterWorkspaceOption,
   issueStatusOrder,
+  issueUpdatedServerBefore,
+  issueUpdatedTime,
   type IssueFilterState,
+  type IssueUpdatedFilter,
 } from "../lib/issue-filters";
 import {
   DEFAULT_INBOX_ISSUE_COLUMNS,
@@ -70,10 +75,11 @@ import {
 } from "./IssueColumns";
 import { StatusIcon } from "./StatusIcon";
 import { EmptyState } from "./EmptyState";
+import { TaskListPagination } from "./TaskListPagination";
 import { Identity } from "./Identity";
 import { IssueGroupHeader } from "./IssueGroupHeader";
 import { IssueFiltersPopover } from "./IssueFiltersPopover";
-import { IssueRow, type IssueRowPresentation } from "./IssueRow";
+import { IssueRow, type IssueRowPresentation, type IssueRowArchiveAction } from "./IssueRow";
 import { CollectionToolbar, type CollectionToolbarProps } from "./CollectionToolbar";
 import { IssuesList as LegacyIssuesList } from "./LegacyIssuesList";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
@@ -454,6 +460,7 @@ type IssueListRequestFilters = NonNullable<Parameters<typeof issuesApi.list>[1]>
 
 interface IssuesListProps {
   issues: Issue[];
+  getArchiveAction?: (issue: Issue) => IssueRowArchiveAction | undefined;
   /** Preload the chat of the top visible rows. Only the top-level tasks page sets this. */
   preloadTaskChats?: boolean;
   isLoading?: boolean;
@@ -479,9 +486,15 @@ interface IssuesListProps {
   /** URL sorting overrides the saved collection preference when supplied. */
   sort?: IssueSort;
   onSortChange?: (sort: IssueSort) => void;
+  /** Reports the server `updatedBefore` bound for the Updated filter's custom range end. */
+  onUpdatedBeforeChange?: (updatedBefore: string | undefined) => void;
+  /** URL Updated filter; when supplied it overrides the saved collection preference. */
+  updatedFilter?: IssueUpdatedFilter;
+  onUpdatedFilterChange?: (filter: IssueUpdatedFilter) => void;
   initialSearch?: string;
   searchFilters?: Omit<IssueListRequestFilters, "q" | "projectId" | "limit" | "includeRoutineExecutions" | "sortField" | "sortDir">;
   searchWithinLoadedIssues?: boolean;
+  pagedIssuesProvided?: boolean;
   baseCreateIssueDefaults?: Record<string, unknown>;
   createIssueLabel?: string;
   defaultSortField?: IssueSortField;
@@ -496,9 +509,11 @@ interface IssuesListProps {
   enableAgentCreatedVisibilityFilter?: boolean;
   hasMoreIssues?: boolean;
   isLoadingMoreIssues?: boolean;
+  loadMoreIssuesError?: Error | null;
   mutedIssueIds?: Set<string>;
   issueBadgeById?: Map<string, string>;
   onLoadMoreIssues?: () => void;
+  onRetryLoadMoreIssues?: () => void;
   /** Reports the active status filter (also on mount) so the caller can filter server-side. */
   onStatusFilterChange?: (statuses: string[]) => void;
   onSearchChange?: (search: string) => void;
@@ -716,6 +731,7 @@ export function IssuesList(props: IssuesListProps) {
 
 function StreamlinedIssuesList({
   issues,
+  getArchiveAction,
   preloadTaskChats = false,
   isLoading,
   error,
@@ -734,9 +750,13 @@ function StreamlinedIssuesList({
   onRoutineTasksOnlyChange,
   sort,
   onSortChange,
+  onUpdatedBeforeChange,
+  updatedFilter,
+  onUpdatedFilterChange,
   initialSearch,
   searchFilters,
   searchWithinLoadedIssues = false,
+  pagedIssuesProvided = false,
   baseCreateIssueDefaults,
   createIssueLabel,
   defaultSortField,
@@ -746,9 +766,11 @@ function StreamlinedIssuesList({
   enableAgentCreatedVisibilityFilter = false,
   hasMoreIssues = false,
   isLoadingMoreIssues = false,
+  loadMoreIssuesError = null,
   mutedIssueIds,
   issueBadgeById,
   onLoadMoreIssues,
+  onRetryLoadMoreIssues,
   onStatusFilterChange,
   onSearchChange,
   rowPresentation = "legacy",
@@ -835,7 +857,12 @@ function StreamlinedIssuesList({
     ...savedViewState,
     ...sort,
     ...(routineTasksOnly === undefined ? {} : { routineTasksOnly }),
-  }), [savedViewState, sort, routineTasksOnly]);
+    ...updatedFilter,
+  }), [savedViewState, sort, routineTasksOnly, updatedFilter]);
+  const updatedBefore = issueUpdatedServerBefore(viewState);
+  useEffect(() => {
+    onUpdatedBeforeChange?.(updatedBefore);
+  }, [onUpdatedBeforeChange, updatedBefore]);
   const showAgentCreatedTasks = useShowAgentCreatedTasks(selectedCompanyId, viewStateKey);
   useEffect(() => {
     if (!enableAgentCreatedVisibilityFilter) return;
@@ -896,6 +923,13 @@ function StreamlinedIssuesList({
 
   const updateView = useCallback((patch: Partial<IssueViewState>) => {
     if (patch.routineTasksOnly !== undefined) onRoutineTasksOnlyChange?.(patch.routineTasksOnly);
+    if (patch.updatedWithin !== undefined || patch.updatedFrom !== undefined || patch.updatedTo !== undefined) {
+      onUpdatedFilterChange?.({
+        updatedWithin: patch.updatedWithin !== undefined ? patch.updatedWithin : viewState.updatedWithin,
+        updatedFrom: patch.updatedFrom !== undefined ? patch.updatedFrom : viewState.updatedFrom,
+        updatedTo: patch.updatedTo !== undefined ? patch.updatedTo : viewState.updatedTo,
+      });
+    }
     if (patch.sortField !== undefined || patch.sortDir !== undefined) {
       onSortChange?.({
         sortField: patch.sortField ?? viewState.sortField,
@@ -918,9 +952,13 @@ function StreamlinedIssuesList({
     visibleIssueColumns,
     onRoutineTasksOnlyChange,
     onSortChange,
+    onUpdatedFilterChange,
     sort,
     viewState.sortField,
     viewState.sortDir,
+    viewState.updatedWithin,
+    viewState.updatedFrom,
+    viewState.updatedTo,
   ]);
 
   useEffect(() => {
@@ -947,6 +985,7 @@ function StreamlinedIssuesList({
     queryKey: [
       ...queryKeys.issues.search(selectedCompanyId!, normalizedIssueSearch, projectId),
       searchFilters ?? {},
+      ...(searchFilters?.inboxArchive ? [PERSONAL_ARCHIVE_QUERY_KEY] : []),
       creationRequestFilters,
       enableAgentCreatedVisibilityFilter && viewState.viewMode === "list" ? "index" : "compact",
       ISSUE_SEARCH_RESULT_LIMIT,
@@ -960,7 +999,7 @@ function StreamlinedIssuesList({
         ...searchFilters,
         ...creationRequestFilters,
       }, { signal }).then((rows) => rows as Issue[]),
-    enabled: !!selectedCompanyId && normalizedIssueSearch.length > 0 && !searchWithinLoadedIssues,
+    enabled: !!selectedCompanyId && normalizedIssueSearch.length > 0 && !searchWithinLoadedIssues && !pagedIssuesProvided,
     placeholderData: (previousData) => previousData,
   });
   const boardIssueQueries = useQueries({
@@ -985,7 +1024,7 @@ function StreamlinedIssuesList({
           limit: ISSUE_BOARD_COLUMN_RESULT_LIMIT,
           ...creationRequestFilters,
         }, { signal }).then((rows) => rows as Issue[]),
-      enabled: !!selectedCompanyId && viewState.viewMode === "board" && !searchWithinLoadedIssues,
+      enabled: !!selectedCompanyId && viewState.viewMode === "board" && !searchWithinLoadedIssues && !pagedIssuesProvided,
       placeholderData: (previousData: Issue[] | undefined) => previousData,
     })),
   });
@@ -1184,7 +1223,7 @@ function StreamlinedIssuesList({
   }, [issues]);
 
   const boardIssues = useMemo(() => {
-    if (viewState.viewMode !== "board" || searchWithinLoadedIssues) return null;
+    if (viewState.viewMode !== "board" || searchWithinLoadedIssues || pagedIssuesProvided) return null;
     const merged = new Map<string, Issue>();
     let isPending = false;
     for (const query of boardIssueQueries) {
@@ -1195,25 +1234,25 @@ function StreamlinedIssuesList({
     }
     if (merged.size > 0) return [...merged.values()];
     return isPending ? issues : [];
-  }, [boardIssueQueries, issues, searchWithinLoadedIssues, viewState.viewMode]);
+  }, [boardIssueQueries, issues, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode]);
   const boardColumnLimitReached = useMemo(
     () =>
       viewState.viewMode === "board" &&
-      !searchWithinLoadedIssues &&
+      !searchWithinLoadedIssues && !pagedIssuesProvided &&
       boardIssueQueries.some((query) => (query.data?.length ?? 0) === ISSUE_BOARD_COLUMN_RESULT_LIMIT),
-    [boardIssueQueries, searchWithinLoadedIssues, viewState.viewMode],
+    [boardIssueQueries, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode],
   );
 
   const sourceIssues = useMemo(() => {
-    const useRemoteSearch = normalizedIssueSearch.length > 0 && !searchWithinLoadedIssues;
+    const useRemoteSearch = normalizedIssueSearch.length > 0 && !searchWithinLoadedIssues && !pagedIssuesProvided;
     return boardIssues ?? (useRemoteSearch ? searchedIssues : issues);
-  }, [boardIssues, issues, normalizedIssueSearch, searchedIssues, searchWithinLoadedIssues]);
+  }, [boardIssues, issues, normalizedIssueSearch, searchedIssues, searchWithinLoadedIssues, pagedIssuesProvided]);
 
   const searchScopedIssues = useMemo(
-    () => normalizedIssueSearch.length > 0 && searchWithinLoadedIssues
+    () => normalizedIssueSearch.length > 0 && searchWithinLoadedIssues && !pagedIssuesProvided
       ? sourceIssues.filter((issue) => issueMatchesLocalSearch(issue, normalizedIssueSearch))
       : sourceIssues,
-    [normalizedIssueSearch, searchWithinLoadedIssues, sourceIssues],
+    [normalizedIssueSearch, searchWithinLoadedIssues, pagedIssuesProvided, sourceIssues],
   );
   const hasExternalObjectStatusFilters = viewState.externalObjectStatuses.length > 0;
   const issueIdsForExternalObjectSummaries = useMemo(
@@ -1242,6 +1281,7 @@ function StreamlinedIssuesList({
     && !externalObjectSummariesReady;
   const externalObjectFilterError = hasExternalObjectStatusFilters ? externalObjectSummariesError : null;
 
+  const updatedFilterNow = useIssueUpdatedFilterNow(searchScopedIssues, viewState.updatedWithin);
   const filtered = useMemo(() => {
     const filteredByControls = applyIssueFilters(
       searchScopedIssues,
@@ -1250,6 +1290,7 @@ function StreamlinedIssuesList({
       enableAgentCreatedVisibilityFilter,
       liveIssueIds,
       issueFilterContext,
+      updatedFilterNow,
     );
     const byId = new Map(searchScopedIssues.map(issue => [issue.id, issue]));
     return sortIssues(filteredByControls, viewState, issue => {
@@ -1259,6 +1300,7 @@ function StreamlinedIssuesList({
         assignee: issue.assigneeAgentId ? agentName(issue.assigneeAgentId) ?? "Unknown agent" : companyUserLabelMap.get(issue.assigneeUserId ?? "") ?? null,
         project: projectById.get(issue.projectId ?? "")?.name,
         parentTask: parent ? `${parent.identifier} ${parent.title}` : null,
+        updated: issueUpdatedTime(issue),
       };
     });
   }, [
@@ -1268,6 +1310,7 @@ function StreamlinedIssuesList({
     enableAgentCreatedVisibilityFilter,
     liveIssueIds,
     issueFilterContext,
+    updatedFilterNow,
     agentName,
     companyUserLabelMap,
     projectById,
@@ -1699,7 +1742,17 @@ function StreamlinedIssuesList({
 
   const canLoadMoreIssues = viewState.viewMode === "list"
     && !isLoading
+    && !loadMoreIssuesError
     && (hasMoreRenderedRows || (hasMoreHierarchyRows && !hierarchy.isFetching) || (hasMoreIssues && !isLoadingMoreIssues));
+
+  const pagination = <TaskListPagination
+    hasMore={hasMoreIssues || (viewState.viewMode === "list" && (hasMoreRenderedRows || hasMoreHierarchyRows))}
+    isLoadingMore={isLoadingMoreIssues || (hierarchyEnabled && hierarchy.isFetching)} error={loadMoreIssuesError}
+    loadMore={() => {
+      if (loadMoreIssuesError) (onRetryLoadMoreIssues ?? onLoadMoreIssues)?.();
+      else if (viewState.viewMode === "board") onLoadMoreIssues?.();
+      else loadMoreIssueRows();
+    }} autoLoad={false} />;
 
   useEffect(() => {
     if (!canLoadMoreIssues) return;
@@ -2306,6 +2359,7 @@ function StreamlinedIssuesList({
                     >
                       <IssueRow
                         issue={issue}
+                        archiveAction={getArchiveAction?.(issue)}
                         presentation={rowPresentation}
                         stableLayout={enableAgentCreatedVisibilityFilter}
                         issueLinkState={issueLinkState}
@@ -2587,7 +2641,8 @@ function StreamlinedIssuesList({
                   // dangle above an unrendered (or absent) row.
                   if (node === null) return;
                   if (separatorField && rowPresentation === "task") {
-                    const currentDateGroup = taskDateGroup(issue[separatorField], separatorNow);
+                    const separatorTimestamp = separatorField === "updatedAt" ? issueUpdatedTime(issue) : issue.createdAt;
+                    const currentDateGroup = taskDateGroup(separatorTimestamp, separatorNow);
                     const separatorLabel = taskDateGroupSeparator(previousDateGroup, currentDateGroup);
                     if (separatorLabel) {
                       nodes.push(
@@ -2599,7 +2654,8 @@ function StreamlinedIssuesList({
                     }
                     previousDateGroup = currentDateGroup;
                   } else if (separatorField) {
-                    const currentAgeBucket = issueAgeBucket(issue[separatorField], separatorNow.getTime());
+                    const separatorTimestamp = separatorField === "updatedAt" ? issueUpdatedTime(issue) : issue.createdAt;
+                    const currentAgeBucket = issueAgeBucket(separatorTimestamp, separatorNow.getTime());
                     for (const crossedBucket of previousAgeBucket === null
                       ? []
                       : issueAgeBucketsCrossed(previousAgeBucket, currentAgeBucket)) {
@@ -2628,19 +2684,17 @@ function StreamlinedIssuesList({
           </Collapsible>
           );
           })}
-          {(remainingIssueRowCount > 0 || hasMoreHierarchyRows || hasMoreIssues || isLoadingMoreIssues) && (
+          {(remainingIssueRowCount > 0 || hasMoreHierarchyRows || hasMoreIssues || isLoadingMoreIssues || Boolean(loadMoreIssuesError)) && (
             <div className="py-2" data-testid="issues-load-more-sentinel">
-              <p className="text-xs text-muted-foreground">
-                {isLoadingMoreIssues || (hierarchyEnabled && hierarchy.isFetching)
-                  ? "Loading more tasks..."
-                  : remainingIssueRowCount > 0
-                    ? `Rendering ${Math.min(renderedIssueRowLimit, visibleListRowCount)} of ${visibleListRowCount} tasks`
-                    : "Scroll to load more tasks"}
-              </p>
+              {remainingIssueRowCount > 0 && <p className="text-xs text-muted-foreground">
+                {`Rendering ${Math.min(renderedIssueRowLimit, visibleListRowCount)} of ${visibleListRowCount} tasks`}
+              </p>}
+              {pagination}
             </div>
           )}
         </div>
       ))}
+      {viewState.viewMode === "board" && (hasMoreIssues || isLoadingMoreIssues || loadMoreIssuesError) ? pagination : null}
     </div>
   );
 }

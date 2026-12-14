@@ -16,7 +16,7 @@ import { settleUnrecoverableExecutions } from "../services/execution-recovery-re
 import { recordRunPresentationDecision } from "../services/heartbeat/run-completion.js";
 import { environmentService } from "../services/environments.js";
 import { reconcilePersistedRuntimeServicesOnStartup, readWorkspaceRuntimeIdleWork } from "../services/workspace-runtime.js";
-import { createAdmissionTransactionScope, createWakeAdmissionWriter } from "../modules/wake-queue/adapters/postgres.js";
+import { createWakeAdmissionWriter } from "../modules/wake-queue/adapters/postgres.js";
 import { chatFailedRetryNoticeWork } from "../services/chat-failed-retry-notice-work.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { chatInboundWakeNoticeWork } from "../services/chat-inbound-wake-notice-work.js";
@@ -1314,7 +1314,30 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           // every leftover fixture action, delivery and publication so later
           // cases cannot claim its leases or retry its I/O.
           await db.update(chatActions).set({ status: "cancelled" })
-            .where(and(inArray(chatActions.companyId, companyIds), notInArray(chatActions.status, ["processed", "cancelled"])));
+            .where(and(inArray(chatActions.companyId, companyIds), or(
+              notInArray(chatActions.status, ["processed", "cancelled"]),
+              // Terminal response discovery also reads processed, non-final
+              // requests on paused endpoints.
+              and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
+                sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`),
+            )));
+          // Held-work recovery also reads saved no-replay evidence regardless
+          // of the action's status. Retire those tasks, not unrelated native
+          // presentation history whose conversation identity is meaningful.
+          // Terminal tasks cannot retain an active conversation identity.
+          await db.update(issues).set({ status: "cancelled",
+            conversationAgentId: null, conversationUserId: null, conversationState: null })
+            .where(and(inArray(issues.companyId, companyIds), notInArray(issues.status, ["done", "cancelled"]),
+              inArray(issues.id, db.select({ id: issueRecoveryActions.sourceIssueId }).from(issueRecoveryActions)
+                .where(inArray(issueRecoveryActions.companyId, companyIds)))));
+          // Global execution recovery must not reconcile or dispatch work from
+          // an earlier case after that case's assertions and shutdown.
+          await db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() })
+            .where(and(inArray(issueRecoveryActions.companyId, companyIds), or(
+              inArray(issueRecoveryActions.status, ["active", "escalated"]),
+              and(eq(issueRecoveryActions.status, "resolved"),
+                sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`),
+            )));
           await db.update(chatDeliveries).set({ state: "failed", nextAttemptAt: null })
             .where(and(inArray(chatDeliveries.companyId, companyIds), inArray(chatDeliveries.state, ["received", "processing", "retry"])));
           await db.update(chatPublications).set({ state: "cancelled", nextAttemptAt: null })
@@ -3536,7 +3559,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       if (scenario === "pending_publication") {
         expect(f.responseComments.get(originalId)!.body).toBe(originalBody);
         expect(response.result?.final).not.toBe(true);
-        expect(response).toMatchObject({ status: "failed", result: { retryable: true, code: "acknowledgement_unconfirmed" } });
+        expect(response.status).toBe("processed");
+        expect(response.result?.attempts).toBeUndefined();
       } else if (pendingPresentation) {
         expect(f.responseComments.get(originalId)!.body).toBe(originalBody);
         expect(response.result?.final).not.toBe(true);
@@ -3556,23 +3580,23 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
               commentAction: "none", reasonCodes: [missing ? "no_final_response" : "yielded_control_plane_wait"] },
           } }).where(eq(heartbeatRuns.id, next.id));
         await responses.processPending();
-        if (failed || missing) expect(f.responseComments.get(originalId)!.body).toContain(failed
-          ? "This turn stopped before completing" : "This turn ended without publishing a final response");
-        else expect(f.responseComments.get(originalId)!.body).toBe(originalBody);
+        // A status for the new request never replaces the published review.
+        expect(f.responseComments.get(originalId)!.body).toBe(originalBody);
         expect((await readChatActionsById(response.id))[0]).toMatchObject({
           status: failed || missing ? "processed" : "cancelled", result: { final: true },
         });
       } else {
-        expect(f.responseComments.get(originalId)!.body).toContain(scenario === "failed"
-          ? "This turn stopped before completing" : "This turn ended without publishing a final response");
-        expect(response).toMatchObject({ status: "processed", result: { final: true } });
+        expect(f.responseComments.get(originalId)!.body).toBe(originalBody);
+        expect(response).toMatchObject({ status: "processed", result: { final: true, code: "published_response_kept" } });
       }
       const writes = f.responseWrites.length;
       await responses.processPending();
       expect(f.responseWrites).toHaveLength(writes);
     });
-    it("keeps per-request fallback outside the main GitHub PR review wait", async () => {
+    it("keeps per-request passive response waits quiet outside the main GitHub PR thread", async () => {
       const f = await toolReplyFixture();
+      const originalBody = [...f.responseComments.values()][0].body;
+      const writes = f.responseWrites.length;
       await db.update(heartbeatRuns).set({ status: "succeeded", nativePhase: "committed", resultJson: {
         finalizationPhase: "committed", finalizationReasonCode: "external_chat_response_waiting",
         nativeResult: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded",
@@ -3581,7 +3605,14 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           commentAction: "none", reasonCodes: ["yielded_control_plane_wait"] },
       } }).where(eq(heartbeatRuns.id, f.run.id));
       await githubResponseCommentService(db, f.providerFetch).processPending();
-      expect([...f.responseComments.values()][0].body).toContain("without publishing a final response");
+      // A committed response_wake decision waits for the external response;
+      // it is not evidence that this request failed to publish its answer.
+      expect([...f.responseComments.values()][0].body).toBe(originalBody);
+      expect(f.responseWrites).toHaveLength(writes);
+      const [response] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, f.endpoint.id),
+        eq(chatActions.kind, "github_response_comment")));
+      expect(response.status).toBe("processed");
+      expect(response.result?.final).not.toBe(true);
     });
     it.each(["same_head", "new_head"] as const)("reuses one main GitHub PR comment across review requests: %s", async headCase => {
       const f = await publicationRetryFixture();
@@ -3634,7 +3665,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     });
     it("reconciles a GitHub working comment when execution stops without a publication", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
-      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "execution_finalization_deadline_exceeded" })
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "execution_finalization_deadline_exceeded",
+        updatedAt: new Date(Date.now() - 31 * 60_000) })
         .where(eq(heartbeatRuns.id, f.run.id));
       await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.conversation.issueId!));
       await githubResponseCommentService(db, f.providerFetch).processPending();
@@ -3765,6 +3797,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     it("does not handle a blocked new GitHub request with an older run's final reply", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
       await githubChatReviewService(db, f.providerFetch).execute(f.session, "comment", { body: "Earlier result", idempotencyKey: "earlier-result" });
+      const originalBody = [...f.responseComments.values()][0].body;
+      const writes = f.responseWrites.length;
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
       await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.conversation.issueId!));
       const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
@@ -3772,8 +3806,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         trigger: "mention", message: makeMessage({ id: "41802", text: "New request", userId: "42", userName: "octocat", mentioned: true }) });
       await githubResponseCommentService(db, f.providerFetch).processPending();
       const body = [...f.responseComments.values()][0].body;
-      expect(body).toContain("paused");
+      // The paused request cannot overwrite an already published response or
+      // claim that the older run answered this new request.
+      expect(body).toBe(originalBody);
       expect(body).not.toContain("has been handled");
+      expect(f.responseWrites).toHaveLength(writes);
       expect(f.responseComments.size).toBe(1);
     });
     it.each([["failed", false], ["failed", true], ["queued", false], ["queued", true]] as const)(
@@ -5676,7 +5713,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         const posts = f.runtime.endpoints.get(f.endpoint.id)?.posts ?? [];
         expect(posts).toHaveLength(0);
         expect(f.responseWrites).toHaveLength(expected === "none" ? 2 : 1);
-        if (expected === "none") expect(f.responseWrites[1]).toMatchObject({ method: "PATCH", body: expect.stringContaining("stopped before completing this turn") });
+        if (expected === "none") expect(f.responseWrites[1]).toMatchObject({ method: "PATCH", body: expect.stringContaining(
+          scenario === "different_run" ? "See the [latest response](https://github.com/paperclipai/paperclip/issues/418)" : "stopped before completing this turn") });
         const [fallback] = await db.select().from(chatPublications).where(and(eq(chatPublications.endpointId, f.endpoint.id),
           eq(chatPublications.idempotencyKey, `run:${f.run.id}:failed:${f.endpoint.id}`)));
         expect(fallback.state).toBe(expected === "none" ? "published" : "cancelled");
@@ -8064,7 +8102,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
       try {
         await f.checks.registerCheckWork(coordinator, () => true).ready;
-        expect(coordinator.nextWakeAt()).toBe(Date.parse(future));
+        await expect.poll(() => coordinator.nextWakeAt(), { timeout: 5000 }).toBe(Date.parse(future));
         const change = async (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => {
           await tx.update(heartbeatRuns).set({ status: "failed", updatedAt: new Date() }).where(eq(heartbeatRuns.id, f.run.id));
           await initializeRunIdentity(tx as unknown as Db, { companyId: f.companyId, runId: f.run.id, issueId: f.conversation.issueId!,
@@ -10167,7 +10205,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     };
   }
 
-  it("refuses to create a chat endpoint while its provider experiment is off", async () => {
+  it("gates experimental chat providers while keeping GitHub available", async () => {
     const settings = instanceSettingsService(db);
     const previous = await settings.getExperimental();
     try {
@@ -10175,12 +10213,17 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const fixture = await seedCompany();
       const { service } = createService();
       const app = routesApp(db, fixture.companyId, service);
-      for (const provider of ["imessage-photon", "slack", "github"]) {
+      for (const provider of ["imessage-photon", "slack"]) {
         const response = await request(app).post(`/api/companies/${fixture.companyId}/chat-endpoints`)
           .send({ provider, assignedAgentId: fixture.assignedAgentId }).expect(403);
         expect(response.body.error).toContain("/<prefix>/company/settings/instance/experimental");
       }
       expect(await service.list(fixture.companyId)).toEqual([]);
+      // GitHub is generally available, independently of both legacy flags.
+      const github = await request(app).post(`/api/companies/${fixture.companyId}/chat-endpoints`)
+        .send({ provider: "github", assignedAgentId: fixture.assignedAgentId }).expect(201);
+      expect(github.body).toMatchObject({ provider: "github", assignedAgentId: fixture.assignedAgentId });
+      expect((await service.list(fixture.companyId)).map(endpoint => endpoint.id)).toEqual([github.body.id]);
     } finally {
       await settings.updateExperimental({ enableChatConnectors: previous.enableChatConnectors, enableGitHubReviewBots: previous.enableGitHubReviewBots });
     }
@@ -70310,8 +70353,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       } else if (mode === "requester merge") {
         await db.transaction(async tx => {
           await tx.execute(sql`select id from issues where id = ${context.issue.id} for update`);
-          await createWakeAdmissionWriter().mergeIntoExistingDeferredWake(
-            createAdmissionTransactionScope(context.fixture.companyId, tx as unknown as Db), {
+          await createWakeAdmissionWriter(tx, context.fixture.companyId).mergeIntoExistingDeferredWake({
               companyId: context.fixture.companyId, existingDeferredWakeId: originalReceipt.id,
               mergedPayload: originalReceipt.payload ?? {}, nextCoalescedCount: 1,
               manualUserWakeActorId: originalReceipt.requestedByActorId!,

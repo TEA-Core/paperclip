@@ -32,6 +32,7 @@ import {
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { getDefaultCloudTrialInferenceController, setDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -214,6 +215,26 @@ describeEmbeddedPostgres("issue create parentage contract routes", () => {
     const rows = await db.select().from(issues).where(eq(issues.parentId, parent.id));
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe(created.body.id);
+  });
+
+  it("holds executable Cloud trial work before an assignment wake", async () => {
+    const companyId = await seedCompany();
+    const { agentId } = await seedMonitorOwner(companyId);
+    const originalController = getDefaultCloudTrialInferenceController();
+    const holdIssueForWorkGate = vi.fn(async () => ({ held: true, heldIssueIds: [], heldIssues: [] }));
+    setDefaultCloudTrialInferenceController({ ...originalController, holdIssueForWorkGate });
+    try {
+      const created = await request(createApp())
+        .post(`/api/companies/${companyId}/issues`)
+        .send({ title: "Trial task awaiting a model", status: "todo", assigneeAgentId: agentId })
+        .expect(201);
+      expect(holdIssueForWorkGate).toHaveBeenCalledWith(db, companyId, expect.objectContaining({
+        id: created.body.id, assigneeAgentId: agentId,
+      }));
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
+    } finally {
+      setDefaultCloudTrialInferenceController(originalController);
+    }
   });
 
   it.each(["board", "agent"] as const)("persists the %s actor's monitor ownership and redacts external references on create and GET", async (actor) => {

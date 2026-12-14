@@ -10,7 +10,14 @@ Notifications are batched for up to the configured heartbeat interval (normally
 30 seconds). This bounds global monitor scans during frequent task edits. An
 already-known monitor deadline can fire earlier than the batching window.
 After all work settles, no periodic monitor scan remains. Pending claims and
-failed or deferred admissions retain their bounded deadlines.
+failed admissions retain bounded deadlines. A deferred admission behind an
+unchanged execution-reconciliation hold is parked until that hold changes;
+recovery-action mutations notify the monitor worker after commit. Other
+temporary deferrals retry with exponential backoff from 30 seconds to 60
+minutes. Neither kind consumes the monitor attempt budget, and replacement of
+the saved monitor schedule invalidates its prior deferral state. Policy timeout
+deadlines for board escalation and recovery-issue creation still take
+precedence over parking or backoff.
 
 A monitor deadline is the earliest time for a check. An active native run or an
 unfinished finalization holds the check until the prior work settles. The task

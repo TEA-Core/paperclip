@@ -77,6 +77,17 @@ test("the stale-merge-base check does not run for merge_group", () => {
   assert.match(step[1], /if: github\.event_name == 'pull_request'/);
 });
 
+test("the e2e shards build the plugin SDK before starting the server", () => {
+  const pr = readWorkflow("pr.yml");
+  const e2e = pr.split("\n  e2e_shards:\n")[1]?.split("\n  e2e:\n")[0];
+  assert.ok(e2e, "e2e shard job should exist");
+  const install = e2e.indexOf("run: pnpm install --frozen-lockfile");
+  const build = e2e.indexOf("run: pnpm --filter @paperclipai/plugin-sdk build");
+  const tests = e2e.indexOf("name: Run e2e tests");
+  assert.ok(install >= 0 && build > install && tests > build,
+    "plugin SDK exports must exist before the e2e webServer imports server modules");
+});
+
 // Read a step's `if:` folded scalar (`if: >-`) and join its lines the way YAML
 // folds them, so the expression is judged as the runner sees it.
 function stepIfExpression(workflow, stepName) {

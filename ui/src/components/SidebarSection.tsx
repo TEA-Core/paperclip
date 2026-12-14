@@ -195,15 +195,8 @@ export function SidebarSection({
   const rail = collapsed && !peeking && !forceExpanded;
   const content = <div className="flex flex-col gap-0.5 mt-0.5">{children}</div>;
 
-  // Collapsed rail: the section header would only show a clipped sliver of its
-  // label, so replace it with a thin divider. The label stays in the a11y tree,
-  // per-section carets/menus are dropped (no room + no toggle target in the
-  // rail), and the items always render so their icons stay reachable.
-  //
-  // The header wrapper mirrors the expanded header's vertical footprint exactly
-  // (outer `px-3 py-1.5 pointer-coarse:py-1` + inner `min-h-6`) so item icons land
-  // at the identical y-position in both states — no movement on collapse/expand
-  // (PAP-10676). The divider is vertically centered within that same row.
+  // In the collapsed rail, keep section icons reachable and replace the
+  // controls with a divider at the same vertical position as the header.
   if (rail) {
     return (
       <div>

@@ -1061,6 +1061,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build plugin SDK for server imports
+        run: pnpm --filter @paperclipai/plugin-sdk build
+
       - name: Verify runner Chrome
         # GitHub's Ubuntu runner image already ships Google Chrome, so use that
         # directly for the headless e2e lane instead of downloading Playwright

@@ -1,5 +1,9 @@
 import type { RecoveryCarrierParkSummary } from "./issue-tree-control.js";
 import type { ChatProvider } from "./chat-channels.js";
+import type { SuggestRoutinePayload, SuggestRoutineResult } from "../routine-suggestions.js";
+import type { ProposeResponsibilityBarPayload, ProposeResponsibilityBarResult } from "../responsibility-bars.js";
+import type { ProposeAutomationPayload, ProposeAutomationResult } from "../responsibility-automation.js";
+import type { ProposeDashboardChangesPayload, ProposeDashboardChangesResult } from "../responsibility-dashboard.js";
 import type { TaskWorkspaceIntent, TaskWorkspacePendingSelection } from "./task-workspace.js";
 import type { ExecutionProjection, ExecutionBlocker, TaskInterruptionPresentation } from "./execution-projection.js";
 import type {
@@ -30,6 +34,7 @@ import type {
   IssueRecoveryActionOwnerType,
   IssueBlockerStallRelation,
   IssueRecoveryActionStatus,
+  IssueScope,
   IssueWorkMode,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionCanonicalResolverPolicy,
@@ -46,6 +51,7 @@ import type { Goal } from "./goal.js";
 import type { Project, ProjectWorkspace } from "./project.js";
 import type { ExecutionWorkspace, IssueExecutionWorkspaceSettings } from "./workspace-runtime.js";
 import type { IssueWorkProduct } from "./work-product.js";
+import type { SchemaBlock } from "../headless/schemas.js";
 import type {
   LowTrustReviewPresetPolicy,
   SourceTrustMetadata,
@@ -199,6 +205,12 @@ export interface IssueDocumentSummary {
 
 export interface IssueDocument extends IssueDocumentSummary {
   body: string;
+}
+
+/** Unreadable or nonexistent tasks are omitted. A readable task without the key has document: null. */
+export interface IssueDocumentBatch {
+  key: string;
+  items: Array<{ issueId: string; document: IssueDocument | IssueDocumentSummary | null }>;
 }
 
 export interface DocumentRevision {
@@ -1080,6 +1092,9 @@ export type IssueSummary = Pick<
   blockerAttention?: IssueBlockerAttention;
   /** Navigation-only projection. Counts include only readable direct children. */
   parentId?: string | null;
+  /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
+  isParticipantForMe?: boolean;
+  isArchivedForMe?: boolean;
   isUnreadForMe?: boolean;
   subtaskCount?: number;
   unreadSubtaskCount?: number;
@@ -1106,6 +1121,9 @@ export interface Issue {
   id: string;
   companyId: string;
   projectId: string | null;
+  channelId?: string | null;
+  /** Resolved from channels when channelId is present and accessible to the caller. */
+  channelPath?: string | null;
   projectWorkspaceId: string | null;
   goalId: string | null;
   parentId: string | null;
@@ -1123,6 +1141,7 @@ export interface Issue {
   description: string | null;
   descriptionTruncated?: boolean;
   status: IssueStatus;
+  scope?: IssueScope;
   workMode: IssueWorkMode;
   priority: IssuePriority;
   reviewPolicy: IssueReviewPolicy | null;
@@ -1135,7 +1154,18 @@ export interface Issue {
   executionLockedAt: Date | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  createdByProfile?: string | null;
   responsibleUserId: string | null;
+  kvLabels?: Record<string, string>;
+  schemaBlocks?: SchemaBlock[];
+  resultSchemaRef?: string | null;
+  claimEpoch?: number;
+  claimHolderAgentId?: string | null;
+  claimHolderUserId?: string | null;
+  claimHolderProfile?: string | null;
+  claimLeasedAt?: Date | string | null;
+  claimLeaseExpiresAt?: Date | string | null;
+  claimAttemptCount?: number;
   issueNumber: number | null;
   identifier: string | null;
   originKind?: IssueOriginKind;
@@ -1205,6 +1235,7 @@ export interface Issue {
   lastActivityAt?: Date | null;
   isUnreadForMe?: boolean;
   unreadMessageCount?: number;
+  isArchivedForMe?: boolean;
   archivedAt?: Date | null;
   archivedByActorType?: "user" | "agent" | null;
   archivedByAgentId?: string | null;
@@ -1212,6 +1243,8 @@ export interface Issue {
   createdAt: Date;
   updatedAt: Date;
 }
+
+export type IssueInboxArchiveFilter = "include" | "archived";
 
 export type CompactIssue = Pick<
   Issue,
@@ -1229,6 +1262,7 @@ export type CompactIssue = Pick<
   | "description"
   | "displayStatus"
   | "status"
+  | "scope"
   | "workMode"
   | "priority"
   | "reviewPolicy"
@@ -1270,6 +1304,7 @@ export type CompactIssue = Pick<
   lastExternalCommentAt?: Date | null;
   lastActivityAt?: Date | null;
   isUnreadForMe?: boolean;
+  isArchivedForMe?: boolean;
   archivedAt?: Date | null;
   /**
    * SUP-15501: present so a caller can distinguish rows returned by
@@ -1326,8 +1361,17 @@ export interface IssueComment {
   deletedByAgentId?: string | null;
   deletedByUserId?: string | null;
   deletedByRunId?: string | null;
+  actorProfile?: string | null;
+  kvLabels?: Record<string, string>;
+  schemaBlocks?: SchemaBlock[];
   sourceTrust?: SourceTrustMetadata | null;
   followUpRequested?: boolean;
+  /**
+   * Server-derived and read-only: the user's message asked the assignee's
+   * native command (Google Antigravity's `/swarm`), as recorded by the server
+   * when it accepted the request. Never taken from comment text or metadata.
+   */
+  nativeCommand?: "swarm";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -1439,6 +1483,7 @@ export interface IssueCommentMetadataSection {
 
 export interface IssueCommentMetadata {
   version: 1;
+  onboardingWelcomeAgentId?: string;
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;
@@ -2042,6 +2087,31 @@ export interface RequestBoardApprovalInteraction extends IssueThreadInteractionB
   result?: RequestBoardApprovalResult | null;
 }
 
+/** Offer to repeat a finished task as a routine. */
+export interface SuggestRoutineInteraction extends IssueThreadInteractionBase {
+  kind: "suggest_routine";
+  payload: SuggestRoutinePayload;
+  result?: SuggestRoutineResult | null;
+}
+
+export interface ProposeResponsibilityBarInteraction extends IssueThreadInteractionBase {
+  kind: "propose_responsibility_bar";
+  payload: ProposeResponsibilityBarPayload;
+  result?: ProposeResponsibilityBarResult | null;
+}
+
+export interface ProposeAutomationInteraction extends IssueThreadInteractionBase {
+  kind: "propose_automation";
+  payload: ProposeAutomationPayload;
+  result?: ProposeAutomationResult | null;
+}
+
+export interface ProposeDashboardChangesInteraction extends IssueThreadInteractionBase {
+  kind: "propose_dashboard_changes";
+  payload: ProposeDashboardChangesPayload;
+  result?: ProposeDashboardChangesResult | null;
+}
+
 export type IssueThreadInteraction =
   | SuggestTasksInteraction
   | AskUserQuestionsInteraction
@@ -2049,6 +2119,10 @@ export type IssueThreadInteraction =
   | RequestCheckboxConfirmationInteraction
   | RequestItemVerdictsInteraction
   | ConnectionIntentInteraction
+  | SuggestRoutineInteraction
+  | ProposeResponsibilityBarInteraction
+  | ProposeAutomationInteraction
+  | ProposeDashboardChangesInteraction
   | RequestBoardApprovalInteraction;
 
 export type IssueThreadInteractionPayload =
@@ -2058,6 +2132,10 @@ export type IssueThreadInteractionPayload =
   | RequestCheckboxConfirmationPayload
   | RequestItemVerdictsPayload
   | ConnectionIntentPayload
+  | SuggestRoutinePayload
+  | ProposeResponsibilityBarPayload
+  | ProposeAutomationPayload
+  | ProposeDashboardChangesPayload
   | RequestBoardApprovalPayload;
 
 export type IssueThreadInteractionResult =
@@ -2067,6 +2145,10 @@ export type IssueThreadInteractionResult =
   | RequestCheckboxConfirmationResult
   | RequestItemVerdictsResult
   | ConnectionIntentResult
+  | SuggestRoutineResult
+  | ProposeResponsibilityBarResult
+  | ProposeAutomationResult
+  | ProposeDashboardChangesResult
   | RequestBoardApprovalResult;
 
 export interface IssueAttachment {

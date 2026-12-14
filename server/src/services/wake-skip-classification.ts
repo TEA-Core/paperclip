@@ -30,6 +30,7 @@ export type WakeSkipReason =
   | "heartbeat.nested_issue_owner_changed"
   | "heartbeat.timer.all_work_leased"
   | "heartbeat.timer.no_actionable_work"
+  | "heartbeat.task_required"
   | "execution_reconciliation_required";
 
 export type WakeSkipClass = "deferrable" | "terminal";
@@ -56,6 +57,7 @@ export const WAKE_SKIP_CLASSIFICATION: Record<WakeSkipReason, WakeSkipClass> = {
   "heartbeat.nested_issue_owner_changed": "terminal",
   "heartbeat.timer.all_work_leased": "terminal",
   "heartbeat.timer.no_actionable_work": "terminal",
+  "heartbeat.task_required": "terminal",
 };
 
 // Derived from the record rather than written out a second time, so the replay

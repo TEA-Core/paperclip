@@ -28,34 +28,11 @@ const ctx = run.contextSnapshot;
 const task = await api(`/issues/${ctx.issueId}`);
 const comment = async (body) =>
   api(`/issues/${task.id}/comments`, "POST", { body });
-if (!task.conversationAgentId) {
-  if (task.description?.includes("proactive-digest-fixture")) {
-    await api("/agents/me/chat/messages", "POST", {
-      body: "## Morning PR digest\n\nPlease review [PR 123](https://github.com/paperclipai/paperclip/pull/123), [PR 456](https://github.com/paperclipai/paperclip/pull/456), and [PR 789](https://github.com/paperclipai/paperclip/pull/789).",
-      idempotencyKey: "morning-digest",
-    });
-    await api(`/issues/${task.id}`, "PATCH", { status: "done", comment: "Digest delivered." });
-    process.exit(0);
-  }
-  const plan = await api(`/issues/${task.id}/documents/plan`);
-  await api(`/issues/${task.id}/documents/output`, "PUT", {
-    title: "Output",
-    format: "markdown",
-    body: `Execution received plan: ${plan.body}`,
-  });
-  // FORK DIVERGENCE (fork-owned done-tier close-evidence guard, absent upstream, slice 2d):
-  // the fork refuses every non-board `done` transition whose close comment carries no
-  // machine-checkable tier declaration -- server/src/routes/issues.ts evaluateDoneTransitionGuards
-  // -> evaluateDoneTierDeclaration (server/src/services/done-transition-guard.ts), 422
-  // done_transition_missing_tier_declaration. Upstream at the cutoff dffc2b3ca has no
-  // done-transition guard at all, so its bare close comment leaves every handed-off chat task
-  // stuck short of `done`. Same adaptation the fork already carries on
-  // scripts/mcp-fixtures/servers/acp-stop-agent.mjs. A handed-off chat task has no deliverable
-  // head, so Tier 1 would need a landing proof (landed-at-tip / landing-delegated) the fixture cannot supply, hence Tier 2.
-  // SUP-21902 makes Tier 2 machine-checkable: the close names a probe head that the guard compares
-  // with the merge commit recorded on the task's merged pull_request work product, recorded here
-  // against the synthetic delivery repository the handoff project is created with. No assertion
-  // in tests/e2e/agent-chat.spec.ts reads this comment body.
+
+// The retained fork close guard verifies Tier-2 evidence against the project's
+// delivery repository and its recorded merge head. Both handoff and routine
+// fixtures seed that repository and the deterministic company credential.
+async function closeDeliveredTask(completion) {
   await api(`/issues/${task.id}/work-products`, "POST", {
     type: "pull_request",
     provider: "github",
@@ -74,8 +51,30 @@ if (!task.conversationAgentId) {
   await api(`/issues/${task.id}`, "PATCH", {
     status: "done",
     comment:
-      `Execution finished with its initial plan.\n\nClosed at Tier 2 (live): probe \`deterministic chat handoff fixture run\` head ${RECORDED_MERGE_COMMIT} post-merge: the issue re-read as done.`,
+      `${completion}\n\nClosed at Tier 2 (live): probe \`deterministic chat handoff fixture run\` head ${RECORDED_MERGE_COMMIT} post-merge: the issue re-read as done.`,
   });
+}
+if (ctx.wakeReason === "onboarding_chat_greeting") {
+  await comment("Welcome to Paperclip! I'm your first agent teammate. Tell me what you'd like to achieve, or ask me to interview you so we can work it out together.");
+  process.exit(0);
+}
+if (!task.conversationAgentId) {
+  if (task.description?.includes("proactive-digest-fixture")) {
+    await api("/agents/me/chat/messages", "POST", {
+      body: "## Morning PR digest\n\nPlease review [PR 123](https://github.com/paperclipai/paperclip/pull/123), [PR 456](https://github.com/paperclipai/paperclip/pull/456), and [PR 789](https://github.com/paperclipai/paperclip/pull/789).",
+      idempotencyKey: "morning-digest",
+    });
+    await comment("Digest delivered.");
+    await closeDeliveredTask("Routine completed after delivering the digest.");
+    process.exit(0);
+  }
+  const plan = await api(`/issues/${task.id}/documents/plan`);
+  await api(`/issues/${task.id}/documents/output`, "PUT", {
+    title: "Output",
+    format: "markdown",
+    body: `Execution received plan: ${plan.body}`,
+  });
+  await closeDeliveredTask("Execution finished with its initial plan.");
   process.exit(0);
 }
 if (ctx.wakeReason === "chat_task_completed") {

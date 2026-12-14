@@ -57,9 +57,10 @@ import type {
  * done-transition guard, measures the linked PRs live, and emits an audit row
  * per (issue, PR): `issue.done_close_landing_confirmed` when merged,
  * `issue.done_close_landing_failed` when closed-unmerged or still open past
- * the grace window (the latter also gets a system comment + assignee wake,
- * because a comment alone never wakes a closed/done issue). Unmeasurable PRs
- * are deferred to a later sweep — nothing unmeasured is ever reported.
+ * the grace window. An own closed-unmerged PR with no merged own sibling first
+ * parks the card `blocked`; failures also get a system comment and best-effort
+ * assignee wake. Unmeasurable PRs are deferred to a later sweep — nothing
+ * unmeasured is ever reported.
  *
  * A card's own live open draft past grace is not failed: the card is parked
  * `blocked` with a `gh pr ready` step (see docs/approval-final-delivery-preflight.md,

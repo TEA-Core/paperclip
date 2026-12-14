@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { generateReadme } from "../services/company-export-readme.js";
+import { GUIDANCE_SCAN_EXTENSIONS } from "./cli-invocation-safety-config.mjs";
 
 // The Paperclip CLI is unsafe when an operator or an agent runs it through
 // `pnpm paperclipai <sub> <arg>` with a content-bearing argument. `pnpm` treats
@@ -348,16 +349,7 @@ const SKIP_PATH_PREFIXES = [
   "tests/runner-e2e/results/",
 ];
 
-const SCAN_EXTENSIONS = new Set([
-  ".md",
-  ".mdx",
-  ".ts",
-  ".tsx",
-  ".js",
-  ".jsx",
-  ".sh",
-  ".json",
-]);
+const SCAN_EXTENSIONS = new Set(GUIDANCE_SCAN_EXTENSIONS);
 
 function isTestFile(relPath: string): boolean {
   return (

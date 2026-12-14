@@ -1,3 +1,6 @@
+import { beforeAll } from "vitest";
+import type * as CompanyRoutesModule from "../routes/companies.js";
+import type * as MiddlewareModule from "../middleware/index.js";
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -105,13 +108,19 @@ function registerCompanyRouteMocks() {
 
 let appImportCounter = 0;
 
-async function createApp(actor: Record<string, unknown>) {
+async function loadCompanyRouteModules() {
   registerCompanyRouteMocks();
   appImportCounter += 1;
   const routeModulePath = `../routes/companies.js?company-portability-routes-${appImportCounter}`;
   const middlewareModulePath = `../middleware/index.js?company-portability-routes-${appImportCounter}`;
-  const { companyRoutes } = (await import(routeModulePath)) as typeof import("../routes/companies.js");
-  const { errorHandler } = (await import(middlewareModulePath)) as typeof import("../middleware/index.js");
+  // Each mocked app needs a fresh module graph; a static import would bind before registration.
+  const routes = await import(routeModulePath) as typeof CompanyRoutesModule;
+  const middleware = await import(middlewareModulePath) as typeof MiddlewareModule;
+  return [routes, middleware] as const;
+}
+
+async function createApp(actor: Record<string, unknown>) {
+  const [{ companyRoutes }, { errorHandler }] = await loadCompanyRouteModules();
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -334,6 +343,10 @@ const importMeta = {
 };
 
 describe("company portability routes", () => {
+  beforeAll(async () => {
+    await loadCompanyRouteModules();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockAgentService.getById.mockImplementation(async (id: string) => ({

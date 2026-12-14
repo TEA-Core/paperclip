@@ -6,7 +6,8 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { FolderListResult, Issue, RoutineListItem } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Routines, buildRoutineGroups, buildRoutineSections, sortRoutines } from "./Routines";
+import { Routines, buildRoutineGroups, buildRoutineSections } from "./Routines";
+import { sortRoutines } from "../lib/routine-list-data";
 
 let currentSearch = "";
 
@@ -955,17 +956,8 @@ describe("Routines page", () => {
       await flush();
     });
 
-    let runNowButton = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("Run now"),
-    );
-    for (let attempts = 0; attempts < 5 && !runNowButton; attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
-      runNowButton = Array.from(container.querySelectorAll("button")).find((button) =>
-        button.textContent?.includes("Run now"),
-      );
-    }
+    await vi.waitFor(() => expect(container.querySelector('button[aria-label="Run now: Morning sync"]')).toBeTruthy());
+    const runNowButton = container.querySelector('button[aria-label="Run now: Morning sync"]');
 
     expect(runNowButton).toBeTruthy();
     expect(runNowButton?.getAttribute("data-variant")).toBe("outline");
@@ -975,7 +967,7 @@ describe("Routines page", () => {
     });
   });
 
-  it("opens the project picker after selecting the responsible agent", async () => {
+  it("selects a default agent and project for a new routine", async () => {
     pickerMode.real = true;
     routinesListMock.mockResolvedValue([]);
     issuesListMock.mockResolvedValue([]);
@@ -984,12 +976,12 @@ describe("Routines page", () => {
       .find(element => element.textContent?.trim() === text)!;
     try {
       await act(async () => { root.render(<QueryClientProvider client={queryClient}><Routines /></QueryClientProvider>); await flush(); });
-      await vi.waitFor(() => expect(button("Create routine")).toBeTruthy());
-      await act(async () => { button("Create routine").click(); await flush(); });
-      await act(async () => { button("Responsible").click(); await flush(); });
+      await vi.waitFor(() => expect(button("New routine")).toBeTruthy());
+      await act(async () => { button("New routine").click(); await flush(); });
+      await act(async () => { button("Choose an agent").click(); await flush(); });
       await act(async () => { button("Agent One").click(); await new Promise(resolve => requestAnimationFrame(resolve)); await flush(); });
-      // Responsible selection already opens Project through its real focus path.
-      expect(document.querySelector('input[placeholder="Search projects..."]')).not.toBeNull();
+      await act(async () => { button("No project").click(); await flush(); });
+      expect(document.querySelector('input[placeholder="Search projects…"]')).not.toBeNull();
       await act(async () => { button("Project Alpha").click(); await flush(); });
       expect(button("Project Alpha")).toBeTruthy();
     } finally { await act(() => root.unmount()); queryClient.clear(); }
@@ -1016,16 +1008,14 @@ describe("Routines page", () => {
     });
 
     let createButton = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("Create routine"),
+      button.textContent?.includes("New routine"),
     );
-    for (let attempts = 0; attempts < 5 && !createButton; attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
+    await vi.waitFor(() => {
       createButton = Array.from(container.querySelectorAll("button")).find((button) =>
-        button.textContent?.includes("Create routine"),
+        button.textContent?.includes("New routine"),
       );
-    }
+      expect(createButton).toBeTruthy();
+    });
 
     await act(async () => {
       createButton?.click();
@@ -1066,16 +1056,14 @@ describe("Routines page", () => {
     });
 
     let createButton = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("Create routine"),
+      button.textContent?.includes("New routine"),
     );
-    for (let attempts = 0; attempts < 5 && !createButton; attempts += 1) {
-      await act(async () => {
-        await flush();
-      });
+    await vi.waitFor(() => {
       createButton = Array.from(container.querySelectorAll("button")).find((button) =>
-        button.textContent?.includes("Create routine"),
+        button.textContent?.includes("New routine"),
       );
-    }
+      expect(createButton).toBeTruthy();
+    });
 
     expect(createButton).toBeTruthy();
 
@@ -1117,6 +1105,7 @@ describe("Routines page", () => {
       root.render(<QueryClientProvider client={queryClient}><Routines /></QueryClientProvider>);
       await flush();
     });
+    await vi.waitFor(() => expect(container.querySelector('a[href*="originKind=routine_execution"]')).toBeTruthy());
     const link = Array.from(container.querySelectorAll("a")).find(anchor => anchor.textContent === "View all tasks");
     expect(link?.getAttribute("href")).toBe("/issues?view=all&originKind=routine_execution&sortField=created&sortDir=desc");
     expect(container.textContent).not.toContain("View all runs");

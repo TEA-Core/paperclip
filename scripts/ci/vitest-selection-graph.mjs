@@ -31,6 +31,10 @@ const reviewedSetup = new Map([
     hash: "e2fbe03c1c7feb424cd7694b6db33115d41de617c02e88878c5beebe076d8ce2",
     external: ["supertest/lib/test.js"],
   }],
+  ["server/src/services/instance-settings-cache.ts", {
+    hash: "d5535ee52e7a8e2c776534a67912a30632ed79e6adf7a0a6929844244d387ff5",
+    external: ["drizzle-orm", "drizzle-orm/pg-core", "@paperclipai/db/work-signals"],
+  }],
   ["server/src/__tests__/helpers/isolated-test-home.ts", {
     hash: "bd5645dc590087f26b473beab06d5c3ddd7956a79949f0b3e9713f11897a0c1b",
     external: [],
@@ -323,7 +327,8 @@ export async function selectProjectTests({ root = process.cwd(), project, change
       inputRelated: [...new Set(inputRelated.map(relative))].sort(),
       alwaysRun: retained.map(relative).sort(),
       retentionReasons,
-      coveredChanges: changed.filter((file, index) => modules.has(absoluteChanges[index]) || setup.has(absoluteChanges[index])
+      coveredChanges: changed.filter((file, index) => inside(owner.config.root, absoluteChanges[index])
+        || modules.has(absoluteChanges[index]) || setup.has(absoluteChanges[index])
         || [...fileInputs.values()].some(inputs => touchesInputs(inputs, absoluteChanges[index]))),
       fileInputs: Object.fromEntries([...fileInputs].filter(([, inputs]) => inputs.length)
         .map(([file, inputs]) => [path.relative(root, file), inputs.map(input => ({ ...input, path: path.relative(root, input.path) }))])),

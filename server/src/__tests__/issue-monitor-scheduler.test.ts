@@ -41,6 +41,7 @@ import { issueService } from "../services/issues.ts";
 import { applyIssueExecutionPolicyTransition, buildIssueMonitorClearedPatch, normalizeIssueExecutionPolicy, parseIssueExecutionState, setIssueExecutionPolicyMonitorScheduledBy } from "../services/issue-execution-policy.ts";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { resolveAndRetainRunTrustPreset } from "../services/run-trust-preset.js";
 
 const recoveryActionHook = vi.hoisted(() => ({
   afterUpsert: null as null | (() => Promise<void>),
@@ -432,6 +433,41 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(triggered.monitorAttemptCount).toBe(1);
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
     expect(wakes.filter(wake => wake.reason === "issue_monitor_due")).toHaveLength(1);
+  });
+
+  it("keeps low-trust limits on the run a reviewer's self-wake starts", async () => {
+    const { companyId, issueId, agentId } = await seedFixture();
+    const runId = randomUUID();
+    const policy = { authorizationPolicy: { trustPreset: "low_trust_review",
+      trustBoundary: { mode: "low_trust_review", companyId, rootIssueId: issueId } } };
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
+      runtimeMode: "native", status: "running", contextSnapshot: { issueId, executionPolicy: policy } });
+    await db.update(issues).set({ executionRunId: runId, executionPolicy: null, executionState: null,
+      monitorNextCheckAt: null, monitorNotes: null, monitorScheduledBy: null }).where(eq(issues.id, issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId, runId });
+    const monitor = { nextCheckAt: new Date(Date.now() + 60_000).toISOString(), notes: "Check the review again." };
+    const call = (idempotencyKey: string) => authority.execute({
+      tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey, monitor },
+    });
+    try {
+      await expect(call("run-only-trust")).rejects.toThrow(/runtime:manage/);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.monitorNextCheckAt).toBeNull();
+      await db.update(issues).set({ executionPolicy: policy }).where(eq(issues.id, issueId));
+      await expect(call("task-trust")).resolves.toMatchObject({ monitor: { status: "scheduled" } });
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    }
+    expect((await heartbeatService(db).tickTimers(new Date(Date.parse(monitor.nextCheckAt) + 1_000))).enqueued).toBe(1);
+    const [woken] = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)))
+      .filter(run => run.id !== runId);
+    expect(woken).toBeDefined();
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, woken!.id));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const retained = await resolveAndRetainRunTrustPreset(db, { companyId, agentId, runId: woken!.id,
+      agent: { companyId, permissions: agent!.permissions }, issue: { companyId, executionPolicy: issue!.executionPolicy } });
+    expect(retained.trustPreset).toMatchObject({ kind: "low_trust_review", boundary: { rootIssueId: issueId } });
   });
 
   it.each(["replaced", "cleared", "reassigned", "completed"] as const)("fences a monitor %s after claim but before wake admission", async (change) => {
@@ -1134,7 +1170,8 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       expect(await exhaustionRows(issueId)).toHaveLength(0);
 
       await db.update(agents).set({ status: "active" }).where(eq(agents.id, agentId));
-      await heartbeat.tickTimers(new Date("2026-04-11T13:02:00.000Z"));
+      // The second deferral backs off for a minute after the 13:01:30 tick.
+      await heartbeat.tickTimers(new Date("2026-04-11T13:02:30.000Z"));
       await heartbeat.drainActiveRunExecutions();
       expect(await exhaustionRows(issueId)).toHaveLength(1);
       expect(await recoveryWakeups(agentId)).toHaveLength(1);
@@ -1817,12 +1854,39 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
         monitor: { maxAttempts: 1, recoveryPolicy: "wake_owner" },
       });
       const heartbeat = heartbeatService(db);
-      // The later tick's clock is past the first claim's staleness window, so it
-      // claims the same row too; only the guarded clear keeps recovery single.
-      await Promise.all([
-        heartbeat.tickTimers(new Date("2026-04-11T12:31:00.000Z")),
-        heartbeat.tickTimers(new Date("2026-04-11T12:40:00.000Z")),
-      ]);
+      // Hold the first exhaustion inside its recovery transaction. The later
+      // tick is past the stale-claim window: it must not replace the marker
+      // while the first tick's guarded wake is still in flight.
+      const gateKey = 731_002;
+      const gateHeld = deferred<void>();
+      const gateRelease = deferred<void>();
+      const gate = db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(${gateKey})`);
+        gateHeld.resolve();
+        await gateRelease.promise;
+      });
+      await gateHeld.promise;
+      await db.execute(sql.raw(`
+        create or replace function test_hold_monitor_claim() returns trigger language plpgsql as $$
+        begin perform pg_advisory_xact_lock_shared(${gateKey}); return new; end $$;
+        create trigger test_hold_monitor_claim after insert on issue_monitor_recovery_claims
+          for each row execute function test_hold_monitor_claim();
+      `));
+      const ticks: Promise<unknown>[] = [];
+      try {
+        ticks.push(heartbeat.tickTimers(new Date("2026-04-11T12:31:00.000Z")));
+        const [first] = await waitForLockWaiters(1);
+        expect(first!.query.startsWith(claimInsert)).toBe(true);
+        ticks.push(heartbeat.tickTimers(new Date("2026-04-11T12:40:00.000Z")));
+        await waitForLockWaiters(2);
+      } finally {
+        gateRelease.resolve();
+        await gate;
+        await Promise.allSettled(ticks);
+        await db.execute(sql.raw(
+          "drop trigger if exists test_hold_monitor_claim on issue_monitor_recovery_claims; drop function if exists test_hold_monitor_claim();",
+        ));
+      }
 
       expect(await exhaustionRows(issueId)).toHaveLength(1);
       expect(await recoveryWakeups(agentId)).toHaveLength(1);

@@ -1,3 +1,5 @@
+import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
+import type { SQL } from "drizzle-orm";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -29,12 +31,15 @@ import {
   pluginManagedResources,
   plugins,
   projects,
+  responsibilities,
+  responsibilityLinks,
   routineRevisions,
   routineRuns,
   routineDocuments,
   routines,
   routineTriggers,
   routineWebhookTestReceipts,
+  userWorkspacePreferences,
 } from "@paperclipai/db";
 import type {
   CreateRoutine,
@@ -50,6 +55,7 @@ import type {
   RoutineTrigger,
   RoutineTriggerSecretMaterial,
   RoutineVariable,
+  RoutineWebhookDelivery,
   RunRoutine,
   UpdateRoutine,
   UpdateRoutineTrigger,
@@ -72,6 +78,7 @@ import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-poli
 import { HttpError, badRequest, conflict, forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
+import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { assertIssueExecutionWorkspaceOverrideAllowed, issueService, logLostFutureMonitorCheck } from "./issues.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
@@ -1304,6 +1311,64 @@ export function routineService(
     };
   }
 
+  /**
+   * Makes `schedule` the routine's one enabled schedule trigger, reusing its
+   * first one, or turns every schedule off for null. Runs under the routine's
+   * lock, so two changes cannot both add a schedule. Returns whether anything
+   * changed; the caller saves the revision.
+   */
+  async function replaceSchedule(
+    txDb: Db,
+    routine: Pick<RoutineRow, "id" | "companyId" | "responsibleUserId">,
+    requested: { cronExpression: string; timezone?: string } | null,
+    actor: Actor,
+  ) {
+    const existing = await txDb.select().from(routineTriggers)
+      .where(and(eq(routineTriggers.routineId, routine.id), eq(routineTriggers.kind, "schedule"), eq(routineTriggers.archived, false)))
+      .orderBy(desc(routineTriggers.enabled), asc(routineTriggers.createdAt), asc(routineTriggers.id));
+    const now = new Date();
+    const by = { updatedByAgentId: actor.agentId ?? null, updatedByUserId: actor.userId ?? null, updatedAt: now };
+    let changed = false;
+    const [first] = existing;
+    const keep = requested ? first?.id ?? null : null;
+    if (requested) {
+      // A time with no zone keeps the current schedule's, else is in the responsible person's own zone.
+      const known = requested.timezone || first?.timezone || null;
+      const timezone = known ?? (!routine.responsibleUserId ? null : await txDb
+        .select({ timeZone: userWorkspacePreferences.timeZone })
+        .from(userWorkspacePreferences)
+        .where(eq(userWorkspacePreferences.userId, routine.responsibleUserId))
+        .then((rows) => rows[0]?.timeZone ?? null));
+      if (!timezone) {
+        throw unprocessable("Name a time zone for this schedule: the routine has no schedule yet and its person has no time zone saved");
+      }
+      assertTimeZone(timezone);
+      const schedule = { cronExpression: requested.cronExpression, timezone };
+      const nextRunAt = nextCronTickInTimeZone(schedule.cronExpression, schedule.timezone, now);
+      if (!first) {
+        await txDb.insert(routineTriggers).values({
+          companyId: routine.companyId, routineId: routine.id, kind: "schedule", label: null, enabled: true,
+          cronExpression: schedule.cronExpression, timezone: schedule.timezone, nextRunAt,
+          createdByAgentId: actor.agentId ?? null, createdByUserId: actor.userId ?? null,
+          updatedByAgentId: actor.agentId ?? null, updatedByUserId: actor.userId ?? null,
+        });
+        changed = true;
+      } else if (!first.enabled || first.cronExpression !== schedule.cronExpression || first.timezone !== schedule.timezone) {
+        await txDb.update(routineTriggers)
+          .set({ enabled: true, cronExpression: schedule.cronExpression, timezone: schedule.timezone, nextRunAt, ...by })
+          .where(eq(routineTriggers.id, first.id));
+        changed = true;
+      }
+    }
+    // One schedule: the others are turned off (a restore can turn them back on), so it does not also run at an old time.
+    const turnOff = existing.filter((trigger) => trigger.enabled && trigger.id !== keep).map((trigger) => trigger.id);
+    if (turnOff.length > 0) {
+      await txDb.update(routineTriggers).set({ enabled: false, ...by }).where(inArray(routineTriggers.id, turnOff));
+      changed = true;
+    }
+    return changed;
+  }
+
   async function assertRoutineAccess(companyId: string, routineId: string) {
     const routine = await getRoutineById(routineId);
     if (!routine) throw notFound("Routine not found");
@@ -2502,6 +2567,7 @@ export function routineService(
           reason: "issue_assigned",
           mutation: "create",
           contextSource: "routine.dispatch",
+          responsibleUserId,
           requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
           requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
           requestedByActorCompanyId: interactionActorCompanyId,
@@ -2583,10 +2649,10 @@ export function routineService(
 
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {
-      trackRoutineRun(telemetryClient, {
+      withTelemetryCompany(input.routine.companyId, () => trackRoutineRun(telemetryClient, {
         source: run.source,
         status: run.status,
-      });
+      }));
     }
 
     return run;
@@ -2607,10 +2673,37 @@ export function routineService(
 
     list: async (
       companyId: string,
-      filters?: { projectId?: string | null },
+      filters?: {
+        projectId?: string | null;
+        /** Words in the title or description, ignoring case. */
+        query?: string;
+        status?: string;
+        assigneeAgentId?: string;
+        responsibleUserId?: string;
+        /** Filed under this responsibility, directly or through its project. */
+        responsibilityId?: string;
+        ownerUserId?: string;
+        /** Filed under no proposed or active responsibility, directly or through its project. */
+        unfiled?: boolean;
+      },
     ): Promise<RoutineListItem[]> => {
       const conditions = [eq(routines.companyId, companyId)];
       if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
+      if (filters?.query) {
+        const pattern = `%${filters.query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+        conditions.push(or(sql`${routines.title} ilike ${pattern}`, sql`coalesce(${routines.description}, '') ilike ${pattern}`)!);
+      }
+      if (filters?.status) conditions.push(eq(routines.status, filters.status));
+      if (filters?.assigneeAgentId) conditions.push(eq(routines.assigneeAgentId, filters.assigneeAgentId));
+      if (filters?.responsibleUserId) conditions.push(eq(routines.responsibleUserId, filters.responsibleUserId));
+      // The same "filed" rule as a responsibility's detail and its loose work: a link to the routine or to its project.
+      const filedUnder = (responsibility: SQL) => sql`exists (
+        select 1 from ${responsibilityLinks} fl
+        join ${responsibilities} fr on fr.id = fl.responsibility_id
+        where ${responsibility} and fr.company_id = ${companyId} and fr.owner_user_id = ${filters?.ownerUserId ?? null}
+          and (fl.routine_id = ${routines.id} or (${routines.projectId} is not null and fl.project_id = ${routines.projectId})))`;
+      if (filters?.responsibilityId) conditions.push(filedUnder(sql`fr.id = ${filters.responsibilityId}`));
+      if (filters?.unfiled) conditions.push(sql`not ${filedUnder(sql`fr.status in ('proposed', 'active')`)}`);
 
       const rows = await db
         .select()
@@ -2751,7 +2844,141 @@ export function routineService(
 
     getDescriptionDocument: async (routineId: string) => getRoutineDescriptionDocument(routineId),
 
-    create: async (companyId: string, input: CreateRoutine, actor: Actor): Promise<Routine> => {
+    /**
+     * Facts about many routines at once for the responsibilities automation
+     * read: status, agent, when it last fired, and its live triggers (enabled
+     * and not archived, oldest first) with what the view says about each: a
+     * schedule's label, time zone and next run; a webhook's address, how it
+     * is secured and when it last received a call; a standing check's kind.
+     * Also how its latest run went (`lastRun`): runs that were skipped or
+     * merged into another never ran, so they are passed over; a run that
+     * made its task and is waiting on it is still running. Two queries
+     * whatever the count.
+     */
+    automationFacts: async (companyId: string, routineIds: readonly string[]) => {
+      const facts = new Map<string, {
+        id: string;
+        title: string;
+        status: string;
+        assigneeAgentId: string | null;
+        lastTriggeredAt: Date | null;
+        /** Its latest run that ran: how it went, and when it ended (or started, while running). Null when none has. */
+        lastRun: { outcome: "succeeded" | "failed" | "running"; at: Date } | null;
+        triggers: Array<{
+          id: string;
+          kind: string;
+          label: string | null;
+          cronExpression: string | null;
+          timezone: string | null;
+          nextRunAt: Date | null;
+          webhookUrl: string | null;
+          signingMode: string | null;
+          lastDeliveryAt: string | null;
+        }>;
+      }>();
+      if (routineIds.length === 0) return facts;
+      const ids = [...new Set(routineIds)];
+      // A single-table select leaves column names unqualified, so the outer routine's id is named in full.
+      const latestRun = (column: string) => sql<string | null>`(select ${sql.raw(column)} from ${routineRuns} lr
+        where lr.routine_id = ${sql.identifier("routines")}.${sql.identifier("id")} and lr.status not in ('skipped', 'coalesced')
+        order by lr.triggered_at desc, lr.id desc limit 1)`;
+      const [routineRows, triggerRows] = await Promise.all([
+        db.select({
+          id: routines.id,
+          title: routines.title,
+          status: routines.status,
+          assigneeAgentId: routines.assigneeAgentId,
+          lastTriggeredAt: routines.lastTriggeredAt,
+          lastRunStatus: latestRun("lr.status"),
+          lastRunAt: latestRun("coalesce(lr.completed_at, lr.triggered_at)"),
+        }).from(routines)
+          .where(and(eq(routines.companyId, companyId), inArray(routines.id, ids))),
+        db.select({
+          id: routineTriggers.id,
+          routineId: routineTriggers.routineId,
+          kind: routineTriggers.kind,
+          label: routineTriggers.label,
+          cronExpression: routineTriggers.cronExpression,
+          timezone: routineTriggers.timezone,
+          nextRunAt: routineTriggers.nextRunAt,
+          publicId: routineTriggers.publicId,
+          signingMode: routineTriggers.signingMode,
+          lastWebhookDelivery: routineTriggers.lastWebhookDelivery,
+        }).from(routineTriggers)
+          .where(and(
+            eq(routineTriggers.companyId, companyId),
+            inArray(routineTriggers.routineId, ids),
+            eq(routineTriggers.enabled, true),
+            eq(routineTriggers.archived, false),
+          ))
+          .orderBy(asc(routineTriggers.createdAt), asc(routineTriggers.id)),
+      ]);
+      const triggersByRoutine = new Map<string, typeof triggerRows>();
+      for (const row of triggerRows) {
+        const list = triggersByRoutine.get(row.routineId) ?? [];
+        list.push(row);
+        triggersByRoutine.set(row.routineId, list);
+      }
+      const webhookUrl = (publicId: string | null) => {
+        if (!publicId) return null;
+        try {
+          return routineWebhookUrl(publicId);
+        } catch {
+          return null;
+        }
+      };
+      for (const { lastRunStatus, lastRunAt, ...row } of routineRows) {
+        facts.set(row.id, {
+          ...row,
+          lastRun: lastRunStatus && lastRunAt
+            ? {
+              outcome: lastRunStatus === "completed" ? "succeeded" : lastRunStatus === "failed" ? "failed" : "running",
+              at: new Date(lastRunAt),
+            }
+            : null,
+          triggers: (triggersByRoutine.get(row.id) ?? []).map((trigger) => ({
+            id: trigger.id,
+            kind: trigger.kind,
+            label: trigger.label,
+            cronExpression: trigger.cronExpression,
+            timezone: trigger.timezone,
+            nextRunAt: trigger.nextRunAt,
+            webhookUrl: trigger.kind === "webhook" ? webhookUrl(trigger.publicId) : null,
+            signingMode: trigger.kind === "webhook" ? trigger.signingMode : null,
+            lastDeliveryAt: trigger.kind === "webhook" && trigger.lastWebhookDelivery && !trigger.lastWebhookDelivery.test
+              ? trigger.lastWebhookDelivery.receivedAt
+              : null,
+          })),
+        });
+      }
+      return facts;
+    },
+
+    /** Which of `originIds` (of `originKind`) a routine that is not archived carries. */
+    liveOriginIds: async (companyId: string, originKind: string, originIds: readonly string[]): Promise<Set<string>> => {
+      if (originIds.length === 0) return new Set();
+      const rows = await db.select({ originId: routines.originId }).from(routines)
+        .where(and(
+          eq(routines.companyId, companyId),
+          eq(routines.originKind, originKind),
+          inArray(routines.originId, [...new Set(originIds)]),
+          ne(routines.status, "archived"),
+        ));
+      return new Set(rows.map((row) => row.originId).filter((id): id is string => !!id));
+    },
+
+    /**
+     * `options.origin` records where the routine came from (`origin_kind` /
+     * `origin_id`). With an origin, at most one routine that is not archived
+     * may carry it: a second create for the same origin, concurrent or later,
+     * fails with 409 `routine_origin_exists`.
+     */
+    create: async (
+      companyId: string,
+      input: CreateRoutine,
+      actor: Actor,
+      options: { origin?: { kind: string; id: string } } = {},
+    ): Promise<Routine> => {
       await assertProject(companyId, input.projectId ?? null);
       await assertRoutineWorkspacePreferenceAllowed(input.projectId, input.executionWorkspacePreference);
       await assertRoutineFolder(companyId, input.folderId ?? null);
@@ -2800,6 +3027,24 @@ export function routineService(
         await assertAgentInteraction(tx, { companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId, operation: "assign",
           targetAgentId: input.assigneeAgentId, parentIssueId: input.parentIssueId,
           texts: [input.title, input.description ?? ""], lock: true });
+        const origin = options.origin;
+        if (origin) {
+          // Serialize creates for one origin, then refuse a second live routine for it.
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`routine-origin:${companyId}:${origin.kind}:${origin.id}`}, 0))`);
+          const [existing] = await txDb
+            .select({ id: routines.id })
+            .from(routines)
+            .where(and(
+              eq(routines.companyId, companyId),
+              eq(routines.originKind, origin.kind),
+              eq(routines.originId, origin.id),
+              ne(routines.status, "archived"),
+            ))
+            .limit(1);
+          if (existing) {
+            throw conflict("A routine already repeats this", { code: "routine_origin_exists", routineId: existing.id });
+          }
+        }
         await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const [created] = await txDb
           .insert(routines)
@@ -2824,6 +3069,7 @@ export function routineService(
             deliveryRequirement: input.deliveryRequirement ?? null,
             executionWorkspacePreference: input.executionWorkspacePreference ?? null,
             responsibleUserId,
+            ...(origin ? { originKind: origin.kind, originId: origin.id } : {}),
             createdByAgentId: actor.agentId ?? null,
             createdByUserId: actor.userId ?? null,
             updatedByAgentId: actor.agentId ?? null,
@@ -2889,6 +3135,12 @@ export function routineService(
       if (patch.goalId) await assertGoal(existing.companyId, patch.goalId);
       if (patch.parentIssueId) await assertParentIssue(existing.companyId, patch.parentIssueId);
       assertRoutineVariableDefinitions(nextVariables);
+      if (patch.schedule) {
+        if (patch.schedule.timezone) assertTimeZone(patch.schedule.timezone);
+        const cronError = validateCron(patch.schedule.cronExpression);
+        if (cronError) throw unprocessable(cronError);
+        assertScheduleCompatibleVariables(nextVariables);
+      }
       const enabledScheduleTriggers = await db
         .select({ id: routineTriggers.id })
         .from(routineTriggers)
@@ -2998,8 +3250,10 @@ export function routineService(
 
         assertRoutineExecutionPolicySeatsLawful(candidate, locked);
 
+        const scheduleChanged = patch.schedule !== undefined && await replaceSchedule(txDb, candidate, patch.schedule, actor);
+        const fieldsMatch = routineCurrentFieldsMatch(locked, candidate);
         const folderChanged = patch.folderId !== undefined && locked.folderId !== candidate.folderId;
-        if (locked.latestRevisionId && routineCurrentFieldsMatch(locked, candidate)) {
+        if (locked.latestRevisionId && fieldsMatch && !scheduleChanged) {
           if (!folderChanged) return locked;
           const [updated] = await txDb
             .update(routines)
@@ -3070,7 +3324,7 @@ export function routineService(
           .returning();
         if (!updated) return null;
         const { routine } = await appendRoutineRevision(txDb, updated, actor, {
-          changeSummary: "Updated routine",
+          changeSummary: !scheduleChanged ? "Updated routine" : fieldsMatch ? "Updated schedule" : "Updated routine and schedule",
         });
         if (patch.env !== undefined) {
           await secretsSvc.syncEnvBindingsForTarget(
@@ -3193,11 +3447,21 @@ export function routineService(
         }
       }
 
+      if (patch.setupPending === true && existing.kind !== "webhook") {
+        throw unprocessable("Only webhooks can be tested");
+      }
+
       const result = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${existing.routineId} for update`);
         const current = await txDb
-          .select({ signingMode: routineTriggers.signingMode })
+          .select({
+            signingMode: routineTriggers.signingMode,
+            enabled: routineTriggers.enabled,
+            archived: routineTriggers.archived,
+            setupPending: routineTriggers.setupPending,
+            lastWebhookDelivery: routineTriggers.lastWebhookDelivery,
+          })
           .from(routineTriggers)
           .where(eq(routineTriggers.id, id))
           .then((rows) => rows[0] ?? null);
@@ -3205,13 +3469,29 @@ export function routineService(
         if (existing.kind === "webhook" && current.signingMode !== "none") {
           assertAgentWebhookAuthenticated(actor, patch.signingMode);
         }
+        const plan = planTriggerUpdate(patch, {
+          kind: existing.kind,
+          setupPending: current.setupPending,
+          lastWebhookDelivery: current.lastWebhookDelivery ?? null,
+        });
+        if (patch.setupPending === true) {
+          if (patch.archived ?? current.archived) throw conflict("This webhook was removed");
+          if (!(patch.enabled ?? current.enabled)) throw conflict("Turn the webhook on before testing it");
+          const [lockedRoutine] = await txDb
+            .select({ status: routines.status })
+            .from(routines)
+            .where(eq(routines.id, existing.routineId));
+          if (!lockedRoutine) throw notFound("Routine not found");
+          if (lockedRoutine.status === "archived") throw conflict("This routine is archived");
+        }
         await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const [updated] = await txDb
           .update(routineTriggers)
           .set({
             label: patch.label === undefined ? existing.label : patch.label,
             enabled: patch.enabled ?? existing.enabled,
-            ...(patch.setupPending === false ? { setupPending: false } : {}),
+            ...(patch.setupPending !== undefined ? { setupPending: patch.setupPending } : {}),
+            ...(plan.restoredDelivery ? { lastWebhookDelivery: plan.restoredDelivery.value } : {}),
             ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
             cronExpression,
             timezone,
@@ -3231,9 +3511,7 @@ export function routineService(
           .where(eq(routines.id, existing.routineId))
           .then((rows) => rows[0] ?? null);
         if (!routine) throw notFound("Routine not found");
-        const appended = await appendRoutineRevision(txDb, routine, actor, {
-          changeSummary: `Updated ${existing.kind} trigger`,
-        });
+        const appended = await appendRoutineRevision(txDb, routine, actor, { changeSummary: plan.changeSummary });
         return { trigger: updated as RoutineTrigger, revision: appended.revision };
       });
       return result;
@@ -3605,7 +3883,10 @@ export function routineService(
         if (!trigger.enabled || (!trigger.setupPending && routine.status !== "active")) throw conflict("Routine trigger is not active");
         const recordDelivery = async (status: "received" | "rejected") => {
           const receivedAt = new Date().toISOString();
-          await txDb.update(routineTriggers).set({ lastWebhookDelivery: { status, receivedAt, test: trigger.setupPending } }).where(eq(routineTriggers.id, trigger.id));
+          const previous = trigger.setupPending
+            ? trigger.lastWebhookDelivery?.test ? trigger.lastWebhookDelivery.previous ?? null : trigger.lastWebhookDelivery ?? null
+            : undefined;
+          await txDb.update(routineTriggers).set({ lastWebhookDelivery: { status, receivedAt, test: trigger.setupPending, ...(trigger.setupPending ? { previous } : {}) } }).where(eq(routineTriggers.id, trigger.id));
           await logActivityInTransaction(txDb, {
             companyId: routine.companyId, actorType: "system", actorId: "routine-webhook",
             action: trigger.setupPending ? `routine.webhook_test_${status}` : `routine.webhook_${status}`,
@@ -3623,7 +3904,7 @@ export function routineService(
             appDelivery = verifyAppWebhook({
               secret: await resolveTriggerSecret(trigger, routine.companyId),
               publicId, authorization: input.authorizationHeader,
-              signature: input.firefliesSignatureHeader ?? input.hubSignatureHeader,
+              signature: input.hubSignatureHeader ?? input.firefliesSignatureHeader,
               rawBody: input.rawBody, idempotencyKey: input.idempotencyKey,
             });
           } else if (trigger.signingMode === "fireflies_hmac") {

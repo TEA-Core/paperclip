@@ -1,3 +1,6 @@
+import { RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError } from "./remote-workspace-transport.js";
+import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { runAdapterExecutionTargetShellCommand } from "@paperclipai/adapter-utils/execution-target";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -352,3 +355,34 @@ if(existing && (existing.isSymbolicLink() || !existing.isFile()))throw Error('Un
 const temporary=path.join(root,'.ignore-'+crypto.randomUUID()+'.tmp');
 try{fs.writeFileSync(temporary,'*\n',{flag:'wx',mode:0o600});fs.renameSync(temporary,filename)}finally{fs.rmSync(temporary,{force:true})}
 `;
+
+export function instructionGitExcludeFailureReason(result: {
+  exitCode: number | null; timedOut: boolean; signal?: string | null; stderr?: string | null;
+}): string {
+  if (result.timedOut) return "timed_out";
+  const stderr = result.stderr ?? "";
+  if (stderr.includes("Unsafe runtime exclusion directory")) return "unsafe_directory";
+  if (stderr.includes("Unsafe runtime exclusion file")) return "unsafe_file";
+  const nodeCode = /\b(E[A-Z]{2,15})\b(?::| )/.exec(stderr)?.[1];
+  if (nodeCode) return nodeCode.toLowerCase();
+  if (result.exitCode === 127) return "node_unavailable";
+  if (result.signal && /^SIG[A-Z0-9]{1,10}$/.test(result.signal)) return `signal_${result.signal.toLowerCase()}`;
+  return Number.isSafeInteger(result.exitCode) ? `exit_${result.exitCode}` : "unknown";
+}
+
+const REMOTE_GIT_EXCLUDE_ATTEMPTS = 3;
+const REMOTE_GIT_EXCLUDE_TIMEOUT_SEC = 30;
+
+export async function excludeRuntimeFromRemoteGit(runId: string, target: Exclude<AdapterExecutionTarget, { kind: "local" }>, failure: string) {
+  const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
+  for (let attempt = 1; ; attempt++) {
+    const result = await runAdapterExecutionTargetShellCommand(runId, target,
+      `node -e ${quote(instructionGitExcludeProgram)} ${quote(target.remoteCwd)}`,
+      { cwd: target.remoteCwd, env: {}, timeoutSec: REMOTE_GIT_EXCLUDE_TIMEOUT_SEC });
+    if (result.exitCode === 0 && !result.timedOut) return;
+    const message = `${failure} (reason=${instructionGitExcludeFailureReason(result)})`;
+    if (!result.timedOut) throw new Error(message);
+    if (attempt === REMOTE_GIT_EXCLUDE_ATTEMPTS) throw new RemoteWorkspacePreparationTimeoutError(
+      new RemoteWorkspaceOperationTimeoutError("prepare", REMOTE_GIT_EXCLUDE_TIMEOUT_SEC * 1000), message);
+  }
+}

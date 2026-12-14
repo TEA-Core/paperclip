@@ -20,13 +20,11 @@ describeEmbeddedPostgres("least-privilege serving role", () => {
     // Enable LOGIN + password for the serving role so we can connect as it.
     await adminSql`ALTER ROLE paperclip_serving WITH LOGIN PASSWORD 'paperclip'`;
 
-    // Derive the port from the connection string to build the serving role URL.
-    const port = database.connectionString.match(/:(\d+)\//)?.[1];
-    expect(port).toBeDefined();
-    const servingSql = postgres(
-      `postgres://paperclip_serving:paperclip@127.0.0.1:${port}/paperclip`,
-      { max: 1, onnotice: () => {} },
-    );
+    // Shared-Postgres fixtures use a unique database, not the embedded default.
+    const servingUrl = new URL(database.connectionString);
+    servingUrl.username = "paperclip_serving";
+    servingUrl.password = "paperclip";
+    const servingSql = postgres(servingUrl.href, { max: 1, onnotice: () => {} });
     cleanups.push(async () => servingSql.end());
 
     const companyId = randomUUID();

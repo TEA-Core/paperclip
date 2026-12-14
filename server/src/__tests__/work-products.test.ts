@@ -1,3 +1,4 @@
+import { issues } from "@paperclipai/db";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
@@ -34,6 +35,20 @@ function createWorkProductRow(overrides: Partial<Record<string, unknown>> = {}) 
     updatedAt: now,
     ...overrides,
   };
+}
+
+function workProductReads(existing: { id: string; companyId: string; issueId: string }, issueIds: readonly string[] = [existing.issueId]) {
+  return vi.fn(() => ({
+    from: vi.fn((table: unknown) => {
+      const rows = table === issues ? issueIds.map(id => ({ id })) : [existing];
+      return {
+        where: vi.fn(() => Object.assign(Promise.resolve(rows), {
+          for: vi.fn(async () => rows),
+          orderBy: vi.fn(() => ({ for: vi.fn(async () => rows) })),
+        })),
+      };
+    }),
+  }));
 }
 
 function retentionReads(insideTransaction: () => boolean, issueIds: readonly string[] = ["issue-1"]) {
@@ -188,6 +203,7 @@ describe("workProductService", () => {
       execute: retentionReads(() => transactionOpen),
       update: txUpdate,
       insert: txInsert,
+      transaction: async (read: (input: unknown) => Promise<unknown>) => read(tx),
     };
     const transaction = vi.fn(async (callback: (input: typeof tx) => Promise<unknown>) => {
       transactionOpen = true;
@@ -208,6 +224,29 @@ describe("workProductService", () => {
     expect(lockFor).toHaveBeenCalledWith("update");
     expect(txUpdate).toHaveBeenCalledTimes(1);
     expect(txInsert).toHaveBeenCalledTimes(1);
+    expect(result?.id).toBe("work-product-1");
+  });
+
+  it("keeps the new work product when the telemetry owner read fails", async () => {
+    const insertedRow = createWorkProductRow();
+    const txInsert = vi.fn(() => ({ values: vi.fn(() => ({ returning: vi.fn(async () => [insertedRow]) })) }));
+    let transactionOpen = false;
+    const tx = {
+      execute: retentionReads(() => transactionOpen),
+      update: vi.fn(() => ({ set: vi.fn(() => ({ where: vi.fn(async () => undefined) })) })),
+      insert: txInsert,
+      transaction: vi.fn(async () => { throw new Error("owner read failed"); }),
+    };
+    const transaction = vi.fn(async (callback: (input: typeof tx) => Promise<unknown>) => {
+      transactionOpen = true;
+      try { return await callback(tx); } finally { transactionOpen = false; }
+    });
+
+    const result = await workProductService({ transaction } as any).createForIssue("issue-1", "company-1", {
+      type: "pull_request", provider: "github", title: "PR 1", status: "open", reviewState: "draft", isPrimary: false,
+    });
+
+    expect(tx.transaction).toHaveBeenCalledTimes(1);
     expect(result?.id).toBe("work-product-1");
   });
 
@@ -236,7 +275,7 @@ describe("workProductService", () => {
     }));
     const tx = {
       update: vi.fn(() => ({ set: updateSet })),
-      select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => ({ for: vi.fn(async () => [existing]) })) })) })),
+      select: workProductReads(existing),
     };
     const transaction = vi.fn(async (callback: (input: typeof tx) => Promise<unknown>) => await callback(Object.assign(tx, { execute: retentionReads(() => true) })));
     const svc = workProductService({ transaction } as any);
@@ -252,9 +291,11 @@ describe("workProductService", () => {
       execute: retentionReads(() => true),
       insert: vi.fn(() => ({ values: insertValues })),
       update: vi.fn(() => ({ set: updateSet })),
-      select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => ({ for: vi.fn(async () => [existing]) })) })) })),
+      select: workProductReads(existing),
     };
-    const svc = workProductService({ transaction: async (run: (value: typeof tx) => Promise<unknown>) => run(tx) } as unknown as Parameters<typeof workProductService>[0]);
+    const svc = workProductService({ transaction: async (run: (value: typeof tx) => Promise<unknown>) =>
+      run(Object.assign(tx, { transaction: async (read: (value: typeof tx) => Promise<unknown>) => read(tx) }))
+    } as unknown as Parameters<typeof workProductService>[0]);
     const metadata = { repository: "TEA-Core/paperclip", serverProvenance: { actor: "pr-delivery" } };
     await svc.createForIssue("issue-1", "company-1", { type: "pull_request", provider: "github", title: "PR 1", status: "merged", reviewState: "none", isPrimary: false, metadata });
     expect((insertValues.mock.calls[0]![0] as { metadata: unknown }).metadata).toEqual({ repository: "TEA-Core/paperclip" });
@@ -266,7 +307,7 @@ describe("workProductService", () => {
     const existing = createWorkProductRow({ metadata: { repository: "TEA-Core/paperclip", serverProvenance: { issueId: "issue-1" } } });
     const updateSet = vi.fn((_set: unknown) => ({ where: vi.fn(() => ({ returning: vi.fn(async () => [existing]) })) }));
     const tx = { execute: retentionReads(() => true, ["issue-1", "another-issue"]), update: vi.fn(() => ({ set: updateSet })),
-      select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => ({ for: vi.fn(async () => [existing]) })) })) })) };
+      select: workProductReads(existing, ["issue-1", "another-issue"]) };
     const svc = workProductService({ transaction: async (run: (value: typeof tx) => Promise<unknown>) => run(tx) } as unknown as Parameters<typeof workProductService>[0]);
     await svc.update("work-product-1", { issueId: "another-issue" });
     expect((updateSet.mock.calls[0]![0] as { metadata: unknown }).metadata).toEqual({ repository: "TEA-Core/paperclip" });
@@ -274,19 +315,25 @@ describe("workProductService", () => {
   it("uses a transaction when promoting an existing work product to primary", async () => {
     const existingRow = createWorkProductRow({ isPrimary: false });
 
-    // SUP-25804 F1: the promotion first reads the target's domain lock-free,
-    // then locks the issue's rows in id order, then re-reads the target.
+    // Lock the owning issue before the deterministic product-row locks.
+    // SUP-25804 F1: promotion still locks all product rows in id order
+    // before re-reading and locking its target.
     // Every select resolves the same existing row, which carries the
     // companyId and issueId the domain read needs.
     const selectThen = (resolve: (rows: unknown[]) => unknown) => Promise.resolve([existingRow]).then(resolve);
-    const lockFor = vi.fn(async () => []);
+    const lockFor = vi.fn(async () => [existingRow]);
+    const taskLockFor = vi.fn(async () => [{ id: existingRow.issueId }]);
     const selectWhere = vi.fn(() => ({
       orderBy: vi.fn(() => ({ for: lockFor })),
       for: vi.fn(async () => [existingRow]),
       then: selectThen,
     }));
     const selectFrom = vi.fn(() => ({ where: selectWhere }));
-    const txSelect = vi.fn(() => ({ from: selectFrom }));
+    const txSelect = vi.fn(() => ({
+      from: (table: unknown) => table === issues
+        ? { where: () => ({ orderBy: () => ({ for: taskLockFor }) }) }
+        : selectFrom(),
+    }));
 
     const updateReturning = vi
       .fn()
@@ -313,7 +360,9 @@ describe("workProductService", () => {
     }, SYSTEM_WORK_PRODUCT_WRITER);
 
     expect(transaction).toHaveBeenCalledTimes(1);
+    expect(taskLockFor).toHaveBeenCalledWith("update");
     expect(lockFor).toHaveBeenCalledWith("update");
+    expect(taskLockFor.mock.invocationCallOrder[0]).toBeLessThan(lockFor.mock.invocationCallOrder[0]);
     expect(txUpdate).toHaveBeenCalledTimes(2);
     expect(result?.reviewState).toBe("ready_for_review");
   });

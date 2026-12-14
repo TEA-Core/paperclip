@@ -49,6 +49,19 @@ async function createTempDatabase(): Promise<string> {
   return db.connectionString;
 }
 
+async function createIsolatedMigrationDatabase(): Promise<string> {
+  if (historyExternal) throw new Error("Explicit retained-history mode permits only its two selected migration cases");
+  const adminUrl = process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
+  delete process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
+  try {
+    const db = await startEmbeddedPostgresTestDatabase("paperclip-db-muse-history-");
+    cleanups.push(db.cleanup);
+    return db.connectionString;
+  } finally {
+    if (adminUrl !== undefined) process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = adminUrl;
+  }
+}
+
 async function migrationHash(migrationFile: string): Promise<string> {
   const content = await fs.promises.readFile(
     new URL(`./migrations/${migrationFile}`, import.meta.url),
@@ -297,7 +310,7 @@ describeEmbeddedPostgres("merged Muse migration histories", () => {
 
   it.each(["fresh", "master0346", "muse0348"] as const)("migrates %s through the normal loader without rewriting historical receipts", async baseline => {
     const externalPair = historyExternal?.[baseline];
-    const referenceUrl = externalPair?.reference ?? await createTempDatabase();
+    const referenceUrl = externalPair?.reference ?? await createIsolatedMigrationDatabase();
     if (externalPair) await applyPendingMigrations(referenceUrl);
     const adminUrl = new URL(referenceUrl), databaseName = `merged_muse_${baseline.toLowerCase()}`;
     if (!externalPair) {
@@ -498,7 +511,6 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     "applies an inserted earlier migration without replaying later legacy migrations",
     async () => {
       const connectionString = await createTempDatabase();
-
 
       const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
       try {

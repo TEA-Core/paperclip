@@ -36,6 +36,9 @@ const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 type Db = ReturnType<typeof createDb>;
 
+let loadedActivityRoutes!: (typeof import("../routes/activity.js"))["activityRoutes"];
+let loadedIssueRoutes!: (typeof import("../routes/issues.js"))["issueRoutes"];
+
 async function createApp(db: Db, actor: Express.Request["actor"]) {
   const { activityRoutes } = await import("../routes/activity.js");
   const { issueRoutes } = await import("../routes/issues.js");
@@ -59,9 +62,19 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-comment-attribution-audit-");
-    db = createDb(tempDb.connectionString);
-  }, 20_000);
+    const [dbResult, activityResult, issueResult] = await Promise.allSettled([
+      startEmbeddedPostgresTestDatabase("paperclip-comment-attribution-audit-"),
+      import("../routes/activity.js"),
+      import("../routes/issues.js"),
+    ]);
+    if (dbResult.status === "rejected") throw dbResult.reason;
+    tempDb = dbResult.value;
+    if (activityResult.status === "rejected") throw activityResult.reason;
+    if (issueResult.status === "rejected") throw issueResult.reason;
+    loadedActivityRoutes = activityResult.value.activityRoutes;
+    loadedIssueRoutes = issueResult.value.issueRoutes;
+    db = createDb(dbResult.value.connectionString);
+  }, 30_000);
 
   afterEach(async () => {
     await db.delete(activityLog);

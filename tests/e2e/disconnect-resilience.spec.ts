@@ -59,6 +59,7 @@ test("a comment typed during a 20-second outage posts once and loaded task conte
     await expect(header.getByRole("heading", { name: data.issue.title, exact: true })).toBeVisible();
     await expect(page.getByText(body, { exact: true }).first()).toBeVisible();
     expect((await json(await request.get(`/api/issues/${data.issue.id}/comments`))).filter((comment: { body: string }) => comment.body === body)).toHaveLength(0);
+    interruption.end();
     await expect(page.locator('[data-connection-status="back_online"]')).toBeVisible({ timeout: 35_000 });
     expect(Date.now()).toBeGreaterThanOrEqual(interruption.until);
     await expect.poll(async () => (await json(await request.get(`/api/issues/${data.issue.id}/comments`)))
@@ -100,6 +101,7 @@ test("a queued comment survives an outage reload and sends once after session ve
     await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: data.issue.title, exact: true })).toBeVisible();
     await expectReconnecting(page);
     expect((await json(await request.get(`/api/issues/${data.issue.id}/comments`))).filter((comment: { body: string }) => comment.body === body)).toHaveLength(0);
+    interruption.end();
     await expect(page.locator('[data-connection-status="back_online"]')).toBeVisible({ timeout: 35_000 });
     await expect.poll(() => sessionHeld).toBe(true);
     expect(await page.evaluate(async () => (await fetch("/api/health")).ok)).toBe(true);
@@ -135,11 +137,12 @@ test("a document edit stays visible and saves after a 20-second outage", async (
     await expect(document.getByText(original, { exact: true })).toBeVisible();
     await document.getByRole("button", { name: "Document actions", exact: true }).click();
     await page.getByRole("menuitem", { name: "Edit document", exact: true }).click();
-    await outage(page);
+    const interruption = await outage(page);
     await document.locator('[contenteditable="true"]').fill(edited);
     await expectReconnecting(page);
     await expect(document.locator('[contenteditable="true"]')).toContainText(edited);
     expect((await json(await request.get(`/api/issues/${data.issue.id}/documents/handoff`))).body).toBe(original);
+    interruption.end();
     await expect(page.locator('[data-connection-status="back_online"]')).toBeVisible({ timeout: 35_000 });
     await expect.poll(async () => (await json(await request.get(`/api/issues/${data.issue.id}/documents/handoff`))).body).toBe(edited);
     await page.reload();

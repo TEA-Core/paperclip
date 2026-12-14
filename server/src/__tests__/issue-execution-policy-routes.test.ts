@@ -31,6 +31,7 @@ const mockIssueService = vi.hoisted(() => ({
 
 const mockHeartbeatService = vi.hoisted(() => ({
   wakeup: vi.fn(async () => undefined),
+  retryScheduledRetryNow: vi.fn(async (): Promise<{ outcome: string; message?: string; scheduledRetry?: null }> => ({ outcome: "promoted" })),
   triggerIssueMonitor: vi.fn(async (): Promise<{ outcome: "triggered" } | { outcome: "skipped"; reason: string }> => ({ outcome: "triggered" })),
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async () => null as unknown),
@@ -2647,6 +2648,34 @@ describe("issue execution policy routes", () => {
     );
   });
 
+  it("checks a waiting usage retry now when the task has no monitor", async () => {
+    // A todo task whose run waits for provider usage: no issue monitor, one scheduled retry.
+    mockIssueService.getById.mockResolvedValue({
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId: "company-1", status: "todo", monitorNextCheckAt: null,
+      assigneeAgentId: "33333333-3333-4333-8333-333333333333", assigneeUserId: null, executionPolicy: null, executionState: null,
+    });
+    mockIssueService.getCurrentScheduledRetry.mockResolvedValueOnce({ status: "scheduled_retry" });
+    mockHeartbeatService.triggerIssueMonitor.mockClear();
+    const res = await request(await createApp())
+      .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/monitor/check-now").send({});
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, outcome: "promoted" });
+    expect(mockHeartbeatService.retryScheduledRetryNow).toHaveBeenCalledWith(expect.objectContaining({
+      issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }));
+    expect(mockHeartbeatService.triggerIssueMonitor).not.toHaveBeenCalled();
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "issue.scheduled_retry_retry_now", details: expect.objectContaining({ source: "monitor_check_now" }) }));
+
+    // A check that cannot start says why, in plain words.
+    mockIssueService.getCurrentScheduledRetry.mockResolvedValueOnce({ status: "scheduled_retry" });
+    mockHeartbeatService.retryScheduledRetryNow.mockResolvedValueOnce({ outcome: "gate_suppressed",
+      message: "Scheduled retry suppressed because the agent no longer exists", scheduledRetry: null });
+    const refused = await request(await createApp())
+      .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/monitor/check-now").send({});
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toBe("The check could not start because the task changed. Refresh the task to see its current state.");
+  });
+
   it.each(["execution_reconciliation_required", "monitor_dispatch_deferred", "monitor_replaced"])("does not claim success for a skipped monitor check: %s", async (reason) => {
     mockIssueService.getById.mockResolvedValue({
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId: "company-1", status: "blocked",
@@ -3732,8 +3761,7 @@ describe("issue execution policy routes", () => {
           };
           // The terminal escalation decision opens a nested transaction on the accept tx.
           tx.transaction = (nested: (inner: Record<string, unknown>) => Promise<unknown>) => nested(tx);
-          await callback(tx);
-          return "committed";
+          return callback(tx);
         },
       );
       return () => insertedDecision;

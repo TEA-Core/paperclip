@@ -23,6 +23,7 @@ import {
   toolApplications,
   toolCallEvents,
   toolCatalogEntries,
+  toolConnectionInstalls,
   toolConnections,
   toolGatewaySessions,
   toolInvocations,
@@ -38,6 +39,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
 import { seedReachableUser } from "./helpers/reachable-user.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -277,6 +279,8 @@ async function rejectionOf(promise: Promise<unknown>): Promise<ToolGatewayHttpEr
 // Both plugin tools must be permitted by generic policy so the only thing
 // distinguishing what the agent sees is the pluginTools allowlist itself.
 async function allowBothPluginTools(db: TestDb, companyId: string) {
+  await grantLegacyPluginTools(db, companyId, "a.b");
+  await grantLegacyPluginTools(db, companyId, "c.d");
   await db.insert(toolPolicies).values({
     companyId,
     name: "Allow a.b:alpha",
@@ -329,6 +333,7 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
     await db.delete(approvals);
     await db.delete(issueThreadInteractions);
     await db.delete(toolCatalogEntries);
+    await db.delete(toolConnectionInstalls);
     await db.delete(toolConnections);
     await db.delete(toolApplications);
     await db.delete(toolPolicies);
@@ -589,6 +594,40 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
       parameters: {},
       runContext: { companyId: company.id, agentId: agent.id, runId: run.id, projectId: "" },
     })).rejects.toMatchObject({ status: 404, reasonCode: "tool_not_found" });
+  });
+
+  it("executes only installed legacy plugin tools through the plugin HTTP route", async () => {
+    const { company, agent, run } = await createAgentFixture(db, {});
+    await grantLegacyPluginTools(db, company.id, "a.b");
+    await db.insert(toolPolicies).values([
+      { companyId: company.id, name: "Allow installed plugin", policyType: "allow", selectors: { toolName: "a.b:alpha" } },
+      { companyId: company.id, name: "Allow uninstalled plugin", policyType: "allow", selectors: { toolName: "c.d:beta" } },
+    ]);
+    const { dispatcher, counter } = countingDispatcher();
+    const gateway = createToolGatewayService(db, { pluginToolDispatcher: dispatcher });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "agent", companyId: company.id, agentId: agent.id, source: "agent_key" };
+      next();
+    });
+    app.use("/api", pluginRoutes(db, {} as Parameters<typeof pluginRoutes>[1], undefined, undefined, { toolDispatcher: dispatcher }, undefined, { toolGateway: gateway }));
+    app.use(errorHandler);
+    const execute = (tool: string) => request(app).post("/api/plugins/tools/execute").send({
+      tool,
+      parameters: {},
+      runContext: { companyId: company.id, agentId: agent.id, runId: run.id, projectId: "" },
+    });
+
+    const excluded = await execute("c.d:beta");
+    expect(excluded.status).toBe(404);
+    expect(excluded.body.reasonCode).toBe("tool_not_found");
+    expect(counter.attempts).toBe(0);
+
+    const allowed = await execute("a.b:alpha");
+    expect(allowed.status).toBe(200);
+    expect(allowed.body).toMatchObject({ pluginId: "plugin-a", toolName: "alpha", result: { data: { ok: true } } });
+    expect(counter.attempts).toBe(1);
   });
 
   it("rejects schema-invalid plugin tool arguments with 422 naming the missing field", async () => {
@@ -1760,10 +1799,11 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
 
   it("refuses a duplicate plugin write while its human approval is pending", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
+    await allowBothPluginTools(db, company.id);
     await addressApprovalRun(db, company.id, run.id);
     await db.insert(toolPolicies).values({
       companyId: company.id, name: "Ask before appending",
-      policyType: "require_approval", selectors: { toolName: "a.b:wiki_append_log" },
+      policyType: "require_approval", priority: 1, selectors: { toolName: "a.b:wiki_append_log" },
     });
     const { dispatcher, counter } = countingDispatcher();
     const gateway = createToolGatewayService(db, {
@@ -1782,10 +1822,11 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
 
   it("dispatches one full identity when an expiring different approval releases its legacy key mid-retry", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
+    await allowBothPluginTools(db, company.id);
     await addressApprovalRun(db, company.id, run.id);
     const [ask] = await db.insert(toolPolicies).values({
       companyId: company.id, name: "Ask before appending",
-      policyType: "require_approval", selectors: { toolName: "a.b:wiki_append_log" },
+      policyType: "require_approval", priority: 1, selectors: { toolName: "a.b:wiki_append_log" },
     }).returning();
     const { dispatcher, counter } = countingDispatcher();
     const options = { pluginToolDispatcher: dispatcher, toolActionSigningSecret: "legacy-release-proof" };
@@ -1801,7 +1842,6 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
       path: "p", content: `${"x".repeat(500)}...[truncated]`,
     })));
     await db.delete(toolPolicies).where(eq(toolPolicies.id, ask!.id));
-    await allowBothPluginTools(db, company.id);
 
     let captured!: () => void, release!: () => void, lockAttempted!: () => void;
     const legacyCaptured = new Promise<void>((resolve) => { captured = resolve; });
@@ -1875,11 +1915,13 @@ describeEmbeddedPostgres("tool gateway plugin tool binding", () => {
 
   it("never re-requests an action a human declined", async () => {
     const { company, agent, run } = await createAgentFixture(db, {});
+    await allowBothPluginTools(db, company.id);
     await addressApprovalRun(db, company.id, run.id);
     await db.insert(toolPolicies).values({
       companyId: company.id,
       name: "Ask before wiki appends",
       policyType: "require_approval",
+      priority: 1,
       selectors: { toolName: "a.b:wiki_append_log" },
     });
     const { dispatcher, counter } = countingDispatcher();

@@ -523,9 +523,9 @@ describeEmbeddedPostgres("SUP-20121 a self-assigning live run keeps its card", (
     expect(await otherRunsForCard(issueId, writerAgentId, writerRunId)).toHaveLength(1);
 
     // Once the continuation run also finished and released the card, the
-    // still-armed monitor fires.
+    // still-armed monitor fires after the deferred dispatch's retry deadline.
     await heartbeat.drainActiveRunExecutions();
-    await heartbeat.tickTimers(new Date());
+    await heartbeat.tickTimers(new Date(Date.now() + 60_000));
     const fired = await cardRow(issueId);
     expect(fired.monitorLastTriggeredAt).not.toBeNull();
     expect(fired.monitorAttemptCount).toBe(1);

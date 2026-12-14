@@ -25,6 +25,7 @@ test("real graph retains direct and indirect filesystem, process and opaque depe
   write("ui/setup.ts", 'import "./src/environment.ts";');
   write("ui/src/environment.ts", "export const environment = true;");
   write("ui/src/leaf.ts", "export const value = 42;");
+  write("ui/src/unreferenced.ts", "export const value = 7;");
   write("ui/src/bridge.ts", 'export {value} from "@leaf";');
   write("ui/src/helper.ts", 'import {readFileSync} from "node:fs"; export const read = (file: string) => readFileSync(file, "utf8");');
   write("ui/src/import.test.ts", 'import {value} from "./bridge"; console.log(value); throw new Error("selection must not execute tests");');
@@ -65,6 +66,9 @@ test("real graph retains direct and indirect filesystem, process and opaque depe
   assert.ok(!result.selected.includes("ui/src/independent.test.ts"));
   assert.ok(!result.alwaysRun.includes("ui/src/mocked.test.ts"), "a completely replaced local dependency performs no real IO");
   assert.ok(!result.alwaysRun.includes("ui/src/glob.test.ts"), "literal Vite globs use the real dependency graph");
+  const unreferenced = await select(["ui/src/unreferenced.ts"]);
+  assert.deepEqual(unreferenced.related, [], "an unreferenced module must not invent test dependencies");
+  assert.deepEqual(unreferenced.coveredChanges, ["ui/src/unreferenced.ts"], "the owning project still resolves an unreferenced source change");
   assert.ok((await select(["ui/src/glob/one.ts"])).related.includes("ui/src/glob.test.ts"));
   write("ui/src/glob/two.ts", "export const value = 2;");
   execFileSync("git", ["add", "."], { cwd: directory });
@@ -100,6 +104,8 @@ test("real graph retains direct and indirect filesystem, process and opaque depe
   const helper = "server/src/__tests__/helpers/isolated-test-home.ts";
   const changedSetup = await select([helper]);
   assert.deepEqual(changedSetup.selected, changedSetup.inventory, "reviewed helpers still invalidate all tests when changed");
+  const changedCache = await select(["server/src/services/instance-settings-cache.ts"]);
+  assert.deepEqual(changedCache.selected, changedCache.inventory, "the reviewed settings cache reset still invalidates all tests when changed");
   write(helper, `${readFileSync(path.join(directory, helper), "utf8")}\n// setup edited since review\n`);
   await assert.rejects(select(["ui/src/leaf.ts"]), /Opaque setup/, "a stale review cannot authorize new setup effects");
 });
@@ -237,4 +243,36 @@ test("mixed audited documentation stays graph eligible and large complete source
   assert.equal(selectionEligibility({ ...plan, changed: Array(350).fill(plan.changed[0]) }), null);
   assert.ok(selectionEligibility({ ...plan, changed: ["doc/DEVELOPING.md"] }));
   assert.ok(selectionEligibility({ ...plan, changed: [...plan.changed, "docs/api/issues.md"] }));
+});
+
+test("refineTestPlan applies nightly exclusions before partitioning while keeping full inventory validation", () => {
+  const nightlySuite = "server/src/__tests__/heartbeat-process-recovery-part-1.test.ts";
+  const fastSuite = "server/src/__tests__/issues-service.test.ts";
+  const entries = [0, 1].map((shard_index) => ({
+    group: "general-server-without-chat",
+    group_label: `server (${shard_index + 1}/2)`,
+    shard_index,
+    shard_count: 2,
+    task: "ci:server",
+  }));
+  const plan = {
+    version: 1,
+    mode: "enabled",
+    forceReason: null,
+    changed: ["server/src/services/heartbeat.ts"],
+    jobs: {
+      general_tests: { run: true, matrix: { include: entries }, selected: 2, total: 2 },
+      verify_serialized_server: { run: false, matrix: { include: [{ task: "ci:serialized" }] } },
+    },
+  };
+  const owners = { "general-server-without-chat": { "@paperclipai/server": [nightlySuite, fastSuite] } };
+  const graphs = [{ project: "@paperclipai/server", inventory: [nightlySuite, fastSuite], selected: [nightlySuite, fastSuite] }];
+
+  const prRefined = refineTestPlan({ plan, head, owners, graphs, excludedSuites: new Set([nightlySuite]) });
+  const prFiles = prRefined.manifest.lanes["general-server-without-chat"].shards.flatMap((s) => s["@paperclipai/server"]);
+  assert.deepEqual(prFiles, [fastSuite], "PR selection must exclude nightly-only suites before partitioning");
+
+  const fullRefined = refineTestPlan({ plan, head, owners, graphs });
+  const fullFiles = fullRefined.manifest.lanes["general-server-without-chat"].shards.flatMap((s) => s["@paperclipai/server"]);
+  assert.deepEqual(fullFiles.sort(), [fastSuite, nightlySuite].sort(), "full selection must retain nightly-only suites");
 });

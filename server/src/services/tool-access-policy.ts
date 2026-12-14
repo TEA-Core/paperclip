@@ -62,6 +62,11 @@ import {
   type CompiledPolicySelector,
   type PolicySelectorIndex,
 } from "./tool-access/policy-selector-index.js";
+import {
+  agentAccessConfiguredSql,
+  readConnectionAccessBoundaries,
+  type ConnectionAccessBoundary,
+} from "./tool-access/connection-access-boundary.js";
 
 class RejectedInvocationAdmission extends Error {
   constructor(readonly decision: ToolAccessDecision) {
@@ -86,6 +91,8 @@ export type ToolAccessContext = {
   catalogVersionHash: string | null;
   catalogSchemaHash: string | null;
   providerType: string | null;
+  connectionTransport: string | null;
+  agentAccessConfigured: boolean;
   applicationKey: string | null;
   upstreamToolName: string | null;
   toolName: string;
@@ -329,6 +336,12 @@ function trustRuleIsActive(policy: typeof toolPolicies.$inferSelect, now = new D
  * only the server writes them.
  */
 const DERIVED_SIDE_EFFECT_KEY_PREFIX = "side_effect:";
+
+function invocationOpener(row: { actorType: string; actorId: string | null; policyExplanation: Record<string, unknown> | null }): string | null {
+  const recorded = row.policyExplanation?.sessionOpenedByUserId;
+  if (typeof recorded === "string" && recorded) return recorded;
+  return row.actorType === "user" && row.actorId ? row.actorId : null;
+}
 
 function sideEffectIdempotencyKey(ctx: ToolAccessContext, argumentsHash: string, version: 1 | 2 = 2, routingIdentity?: string | null): string {
   const format = version === 1 ? "legacy" : "v2";
@@ -1281,6 +1294,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let upstreamToolName = typeof input.request.upstreamToolName === "string" ? input.request.upstreamToolName : null;
     let riskLevel = asToolRiskLevel(input.request.riskLevel);
     let connectionTransport: string | null = null;
+    let agentAccessConfigured = false;
     let applicationType: string | null = null;
 
     if (catalogEntryId) {
@@ -1323,6 +1337,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
             enabled: toolConnections.enabled,
             status: toolConnections.status,
             transport: toolConnections.transport,
+            agentAccessConfigured: agentAccessConfiguredSql(),
           })
           .from(toolConnections)
           .where(eq(toolConnections.id, contextConnectionId)));
@@ -1334,6 +1349,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       applicationId = connection.applicationId;
       connectionTransport = connection.transport;
+      agentAccessConfigured = Boolean(connection.agentAccessConfigured);
     }
     if (applicationId) {
       const contextApplicationId = applicationId;
@@ -1386,6 +1402,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         catalogVersionHash,
         catalogSchemaHash,
         providerType,
+        connectionTransport,
+        agentAccessConfigured,
         applicationKey,
         upstreamToolName,
         toolName: input.request.toolName,
@@ -1440,6 +1458,26 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, ctx.companyId), inArray(toolProfileEntries.profileId, activeProfileIds))))
       : [];
     return { profiles: activeProfiles, entries };
+  }
+
+  async function connectionAccessBoundary(
+    ctx: ToolAccessContext,
+    cache?: ToolAccessDecisionCache,
+  ): Promise<ConnectionAccessBoundary | null> {
+    if (ctx.actorType !== "agent" || !ctx.connectionId) return null;
+    const connectionId = ctx.connectionId;
+    return cachedRead(cache, `connection-access-boundary:${ctx.companyId}:${ctx.agentId ?? "none"}:${connectionId}`, async () => {
+      const boundaries = await readConnectionAccessBoundaries(db, {
+        companyId: ctx.companyId,
+        agentId: ctx.agentId,
+        connectionIds: [connectionId],
+        knownConnections: new Map([[connectionId, {
+          transport: ctx.connectionTransport,
+          agentAccessConfigured: ctx.agentAccessConfigured,
+        }]]),
+      });
+      return boundaries.get(connectionId) ?? null;
+    });
   }
 
   async function explicitGrant(ctx: ToolAccessContext, cache?: ToolAccessDecisionCache, options: { toolTargetedOnly?: boolean } = {}): Promise<boolean> {
@@ -1721,9 +1759,18 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       return decision("deny", "deny_policy_block", "Tool invocation no longer matches this admission.", [], []);
     }
     if (input.consumeRateLimit === true) consumedRateAdmissions.push(...(admittedRates ?? []));
+    const connectionBoundary = await connectionAccessBoundary(ctx, cache);
+    if (ctx.actorType === "agent" && ctx.connectionId && ctx.connectionTransport === "plugin"
+      && !connectionBoundary?.installedForAgent) {
+      return decision("deny", "deny_connection_not_installed",
+        "This connection is not installed for this agent.", [], [], { redactionPlan: redaction.redactionPlan });
+    }
+    const blockedByConnectionInstall = Boolean(
+      connectionBoundary && connectionBoundary.requiresInstall && !connectionBoundary.installedForAgent,
+    );
     const profileState = await effectiveProfiles(ctx, cache);
     const effectiveProfileIds = profileState.profiles.map((profile) => profile.id);
-    const permittedByProfile = profileState.profiles.some((profile) => {
+    const permittedByProfile = !blockedByConnectionInstall && profileState.profiles.some((profile) => {
       const matchingEntries = profileState.entries.filter((entry) => entry.profileId === profile.id && profileEntryMatches(entry, ctx));
       return !matchingEntries.some((entry) => entry.effect === "exclude")
         && (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include"));
@@ -1802,6 +1849,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         continue;
       }
       if (policy.policyType === "trust_rule") {
+        if (blockedByConnectionInstall) continue;
         const rule = trustRuleConfig(policy);
         if (!rule || !trustRuleIsActive(policy)) continue;
         if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
@@ -1828,6 +1876,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         // The connection's Ask first control restricts an existing action grant;
         // it must never grant access to agents outside that connection's profile.
         if (["app_gallery_finish", "connection_intent"].includes(String(policy.config?.source)) && !permittedByProfile) continue;
+        if (blockedByConnectionInstall) {
+          if (explicitBlock) {
+            return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+          }
+          return decision("deny", "deny_connection_not_installed",
+            "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+        }
         if (policy.config?.source === "connection_intent" && explicitBlock) {
           return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
         }
@@ -1846,11 +1901,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     // application. A grant that names the action, connection or application
     // still applies. Board users keep their operator grants.
     const governedByConnectionProfile = ctx.actorType === "agent" && !!ctx.connectionId && (
-      profileState.profiles.some((profile) => isConnectionAccessProfile(profile, ctx.connectionId))
+      Boolean(connectionBoundary?.requiresInstall || connectionBoundary?.hasManagedProfile)
+      || profileState.profiles.some((profile) => isConnectionAccessProfile(profile, ctx.connectionId))
       || profileState.entries.some((entry) => entry.connectionId === ctx.connectionId || profileEntryMatches(entry, ctx))
     );
     if (await explicitGrant(ctx, cache, { toolTargetedOnly: governedByConnectionProfile })) {
       return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+    }
+    if (blockedByConnectionInstall) {
+      return decision("deny", "deny_connection_not_installed",
+        "This connection is not installed for this agent.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
     const entriesByProfile = new Map<string, Array<typeof toolProfileEntries.$inferSelect>>();
@@ -2009,7 +2069,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   }
 
   async function recordInvocation(input: ToolAccessDecisionInput, accessDecision: ToolAccessDecision,
-    replayOptions: { allowExecutingMcpTaskReplay?: boolean } = {}) {
+    replayOptions: { allowExecutingMcpTaskReplay?: boolean; claimIdempotencyKey?: boolean } = {}) {
     const loaded = await loadContext(input);
     if (!loaded.ok) throw new Error("Cannot record invocation for invalid tool access context");
     const { ctx, redaction } = loaded;
@@ -2017,7 +2077,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? toolRequestIdentityHash(input.request.arguments, options.toolActionSigningSecret)
       : null;
     const argumentsHash = input.request.sideEffecting ? requestIdentityHash! : ctx.argumentsHash;
-    const derivedKey = input.request.idempotencyKey == null && Boolean(input.request.sideEffecting);
+    const derivedKey = replayOptions.claimIdempotencyKey !== false
+      && input.request.idempotencyKey == null && Boolean(input.request.sideEffecting);
     // Derived keys are server-generated and name their owner; a caller key in
     // that namespace could claim (and permanently block) another principal's
     // derived key, so it is refused before anything is recorded.
@@ -2025,17 +2086,45 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       throw badRequest("Idempotency keys starting with \"side_effect:\" are reserved for the server.", { reasonCode: "idempotency_key_reserved" });
     }
     const routingIdentity = input.request.routingIdentity ?? null;
-    const idempotencyKey = input.request.idempotencyKey
+    const sessionOpener = input.runContext?.sessionOpenedByUserId ?? null;
+    const unscopedIdempotencyKey = input.request.idempotencyKey
       ?? (derivedKey ? sideEffectIdempotencyKey(ctx, requestIdentityHash!, 2, routingIdentity) : null);
+    const idempotencyKey = replayOptions.claimIdempotencyKey === false ? null
+      : unscopedIdempotencyKey && sessionOpener
+        ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
+        : unscopedIdempotencyKey;
     // Before key-name normalization, previews redacted only literal sensitive
     // key names. Fork builds before the complete request identity keyed derived
     // calls on that redaction's full-argument hash (same v2 format). A retry that
     // spans the upgrade must find that row rather than repeat the side effect.
     const legacyPreview = derivedKey ? summarizeAndRedact(input.request.arguments, false) : null;
-    const priorFullHashKey = !routingIdentity && legacyPreview?.summary.sha256
+    const priorFullHashKeyUnscoped = !routingIdentity && legacyPreview?.summary.sha256
       ? sideEffectIdempotencyKey(ctx, legacyPreview.summary.sha256, 2)
       : null;
+    const priorFullHashKey = priorFullHashKeyUnscoped && sessionOpener
+      ? `${priorFullHashKeyUnscoped}:opened_by:${sha256(sessionOpener)}`
+      : priorFullHashKeyUnscoped;
     const store = async (writer: InvocationWriter) => {
+      const unattributedEarlierOperation = () => conflict(
+        "An earlier operation with this request cannot be attributed to the person who opened this session. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
+        { reasonCode: "legacy_tool_idempotency_unverifiable" },
+      );
+      if (sessionOpener && unscopedIdempotencyKey && idempotencyKey) {
+        const [unscoped] = await writer.select().from(toolInvocations).where(and(
+          eq(toolInvocations.companyId, ctx.companyId),
+          eq(toolInvocations.idempotencyKey, unscopedIdempotencyKey),
+        ));
+        if (unscoped) {
+          const opener = invocationOpener(unscoped);
+          if (opener === null) throw unattributedEarlierOperation();
+          if (opener === sessionOpener) {
+            if ((unscoped.argumentsSummary?.routingIdentity ?? null) !== routingIdentity)
+              throw conflict("An earlier operation has unknown routing scope; reconcile it before retrying.",
+                { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: unscoped.id });
+            return replayRecorded(unscoped, replayOptions.allowExecutingMcpTaskReplay);
+          }
+        }
+      }
       if (derivedKey && routingIdentity) {
         // Older rows did not record routing headers. Their tenant cannot be
         // proved, so do not replay or silently repeat such an operation.
@@ -2065,6 +2154,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         const prior = await callerInvocationByIdempotencyKey(ctx, priorFullHashKey, writer);
         if (prior && !failureReplayExpired(prior)) return replayRecorded(prior, replayOptions.allowExecutingMcpTaskReplay);
       }
+      if (derivedKey && sessionOpener && priorFullHashKeyUnscoped && priorFullHashKeyUnscoped !== unscopedIdempotencyKey) {
+        const [prior] = await writer.select().from(toolInvocations).where(and(
+          eq(toolInvocations.companyId, ctx.companyId), eq(toolInvocations.idempotencyKey, priorFullHashKeyUnscoped),
+        ));
+        if (prior) {
+          const opener = invocationOpener(prior);
+          if (opener === null) throw unattributedEarlierOperation();
+          if (opener === sessionOpener && !failureReplayExpired(prior)) return replayRecorded(prior, replayOptions.allowExecutingMcpTaskReplay);
+        }
+      }
       if (!routingIdentity && legacyPreview && requestIdentityHash) {
         // Before complete request identities, default keys used shortened and
         // redacted preview hashes. Check both historical key-redaction variants
@@ -2083,17 +2182,23 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           inArray(toolInvocations.idempotencyKey, legacyKeys),
         )) : [];
         for (const legacy of legacyInvocations) {
+          if (sessionOpener) {
+            const opener = invocationOpener(legacy);
+            if (opener === null) throw unattributedEarlierOperation();
+            if (opener !== sessionOpener) continue;
+          }
           const marker = isRecord(legacy.argumentsSummary) ? legacy.argumentsSummary.sideEffectReplayKey : null;
           if (typeof marker === "string") {
             // Written under the legacy key by a fork full-hash build; its marker
             // names the exact principal-scoped call, so another marker (another
             // principal or a legacy-hash collision) is a different call.
-            if (marker !== idempotencyKey && marker !== priorFullHashKey) continue;
+            if (marker !== idempotencyKey && marker !== unscopedIdempotencyKey
+              && marker !== priorFullHashKey && marker !== priorFullHashKeyUnscoped) continue;
             // Replay only this run's own outcome; an expired failure re-executes.
             if (ownsInvocation(ctx, legacy) && !failureReplayExpired(legacy)) return replayRecorded(legacy, replayOptions.allowExecutingMcpTaskReplay);
             continue;
           }
-          if (legacy.actorType !== ctx.actorType || legacy.actorId !== ctx.actorId || legacy.agentId !== ctx.agentId) {
+          if (!sessionOpener && (legacy.actorType !== ctx.actorType || legacy.actorId !== ctx.actorId || legacy.agentId !== ctx.agentId)) {
             throw conflict("An earlier operation belongs to another actor. Reconcile it before retrying; use a new explicit idempotency key only for an intentional new operation.",
               { reasonCode: "legacy_tool_idempotency_unverifiable" });
           }
@@ -2237,6 +2342,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         projectId: invocation.issueId ? issueProjectById.get(invocation.issueId) ?? null : null,
         routineId: null,
         gatewayId: null,
+        connectionTransport: null,
+        agentAccessConfigured: false,
         applicationId: invocation.applicationId,
         connectionId: invocation.connectionId,
         catalogEntryId: invocation.catalogEntryId,
