@@ -128,9 +128,11 @@ export function buildIssueMonitorDeferralState(input: {
   };
 }
 
-export function monitorDeferralExecutionStateSql(deferral: IssueMonitorDeferralState) {
+export function monitorDeferralExecutionStateSql(deferral: IssueMonitorDeferralState, attemptCount: number) {
   return sql`jsonb_set(
-    case when ${issues.executionState} is not null and ${issues.executionState} ? 'status'
+    case when jsonb_typeof(${issues.executionState}->'monitor') = 'object'
+      then jsonb_set(${issues.executionState}, '{monitor,attemptCount}', to_jsonb(${attemptCount}::integer))
+      when ${issues.executionState} is not null and ${issues.executionState} ? 'status'
       then ${issues.executionState}
       else ${JSON.stringify(BLANK_EXECUTION_STATE)}::jsonb end,
     '{monitorDeferral}',
@@ -177,6 +179,7 @@ export function parkableRecoveryHoldCondition() {
 
 function parkedOnUnchangedRecoveryHoldSql() {
   return sql`coalesce((${deferralMatchesMonitorSql()}
+    and ${issues.executionPolicy}->'monitor'->>'maxAttempts' is null
     and exists (select 1 from ${issueRecoveryActions}
       where ${issueRecoveryActions.id} = (case
           when (${issues.executionState}->'monitorDeferral'->>'recoveryActionId') ~ ${UUID_REGEX}
@@ -193,10 +196,9 @@ function parkedOnUnchangedRecoveryHoldSql() {
         end))), false)`;
 }
 
-function nonWakeOwnerTimeoutAtSql() {
+function monitorTimeoutAtSql() {
   return sql`(case
-    when coalesce(${issues.executionPolicy}->'monitor'->>'recoveryPolicy', 'wake_owner') in ('escalate_to_board', 'create_recovery_issue')
-      and (${issues.executionPolicy}->'monitor'->>'timeoutAt') ~ ${ISO_TS_REGEX}
+    when (${issues.executionPolicy}->'monitor'->>'timeoutAt') ~ ${ISO_TS_REGEX}
     then (${issues.executionPolicy}->'monitor'->>'timeoutAt')::timestamptz
     else null
   end)`;
@@ -211,22 +213,17 @@ function matchingDeferredRetryAtSql() {
   end)`;
 }
 
-/**
- * Excludes scheduled monitors that are either parked on an unchanged active
- * execution-reconciliation hold (unless a non-wake_owner timeoutAt is now due)
- * or waiting out their exponential deferral backoff window.
- */
 export function eligibleDeferredMonitorCondition(now: Date) {
   const nowIso = now.toISOString();
   const parked = parkedOnUnchangedRecoveryHoldSql();
-  const nonWakeTimeout = nonWakeOwnerTimeoutAtSql();
+  const nonWakeTimeout = monitorTimeoutAtSql();
   const retryAt = matchingDeferredRetryAtSql();
   return sql`((not ${parked} and (${retryAt} is null or ${retryAt} <= ${nowIso}::timestamptz))
     or (${parked} and ${nonWakeTimeout} is not null and ${nonWakeTimeout} <= ${nowIso}::timestamptz))`;
 }
 
 export function nextIssueMonitorWhereCondition() {
-  return sql`(not ${parkedOnUnchangedRecoveryHoldSql()} or ${nonWakeOwnerTimeoutAtSql()} is not null)`;
+  return sql`(not ${parkedOnUnchangedRecoveryHoldSql()} or ${monitorTimeoutAtSql()} is not null)`;
 }
 
 export async function resolveScheduledMonitorDeferralUpdate(
@@ -239,6 +236,8 @@ export async function resolveScheduledMonitorDeferralUpdate(
     now: Date;
     activitySource: "manual" | "scheduled";
     reason: string;
+    attemptCount: number;
+    maxAttempts?: number | null;
     blockerRecoveryActionId?: string | null;
     timeoutAt?: Date | null;
   },
@@ -250,7 +249,7 @@ export async function resolveScheduledMonitorDeferralUpdate(
     };
   }
   let recoveryHold: { id: string; updatedAtIso: string } | null = null;
-  if (input.blockerRecoveryActionId && isUuidLike(input.blockerRecoveryActionId)) {
+  if (input.maxAttempts == null && input.blockerRecoveryActionId && isUuidLike(input.blockerRecoveryActionId)) {
     const [hold] = await tx.select({
       id: issueRecoveryActions.id,
       updatedAtIso: sql<string>`to_char(${issueRecoveryActions.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
@@ -273,7 +272,8 @@ export async function resolveScheduledMonitorDeferralUpdate(
   return {
     patch: {
       monitorWakeRequestedAt: null,
-      executionState: monitorDeferralExecutionStateSql(state),
+      monitorAttemptCount: input.attemptCount,
+      executionState: monitorDeferralExecutionStateSql(state, input.attemptCount),
     },
     quietWindowMs,
   };
@@ -281,7 +281,7 @@ export async function resolveScheduledMonitorDeferralUpdate(
 
 export function nextIssueMonitorAtSelectSql() {
   const parked = parkedOnUnchangedRecoveryHoldSql();
-  const nonWakeTimeout = nonWakeOwnerTimeoutAtSql();
+  const nonWakeTimeout = monitorTimeoutAtSql();
   const retryAt = matchingDeferredRetryAtSql();
   return sql<string | null>`min(case
     when ${parked}

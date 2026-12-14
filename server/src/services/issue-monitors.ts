@@ -164,18 +164,24 @@ export function prepareIssueMonitorUpdate(
   return { ...transition.patch, executionPolicy: Object.keys(storedPolicy).length ? storedPolicy : null } as Partial<typeof issues.$inferInsert>;
 }
 
-/** A saved result can settle into this schedule even if its limits elapsed
- * during workspace recovery. The scheduler owns applying those limits next. */
+function matchingIssueMonitorSchedule(
+  issue: Pick<typeof issues.$inferSelect, "assigneeAgentId" | "assigneeUserId" | "monitorNextCheckAt">,
+  agentId: string,
+  executionPolicy: Record<string, unknown> | null,
+): string | null {
+  if (issue.assigneeAgentId !== agentId || issue.assigneeUserId || !issue.monitorNextCheckAt) return null;
+  const monitor = normalizeIssueExecutionPolicy(executionPolicy)?.monitor;
+  if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
+      Date.parse(monitor.nextCheckAt) !== issue.monitorNextCheckAt.getTime()) return null;
+  return issue.monitorNextCheckAt.toISOString();
+}
+
 export function scheduledIssueMonitorWait(
   issue: Pick<typeof issues.$inferSelect, "assigneeAgentId" | "assigneeUserId" | "status" | "monitorNextCheckAt" | "executionPolicy">,
   agentId: string,
 ): string | null {
-  if (issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
-      !["in_progress", "in_review"].includes(issue.status) || !issue.monitorNextCheckAt) return null;
-  const monitor = normalizeIssueExecutionPolicy(issue.executionPolicy)?.monitor;
-  if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
-      Date.parse(monitor.nextCheckAt) !== issue.monitorNextCheckAt.getTime()) return null;
-  return issue.monitorNextCheckAt.toISOString();
+  if (!["in_progress", "in_review"].includes(issue.status)) return null;
+  return matchingIssueMonitorSchedule(issue, agentId, issue.executionPolicy);
 }
 
 /** New provider results still need an unexpired, unexhausted monitor. */
@@ -213,7 +219,8 @@ export async function verifyIssueMonitorWake(
   const serverRetry = typeof context.retryOfRunId === "string" && context.retryOfRunId.length > 0;
   if (context.wakeReason !== "issue_monitor_due" && !serverRetry) return false;
   if (input.issue) {
-    if (!input.issue.monitorWakeRequestedAt || !input.issue.monitorNextCheckAt) return false;
+    if (!input.issue.monitorWakeRequestedAt || !input.issue.monitorNextCheckAt ||
+        !["in_progress", "in_review", "blocked"].includes(input.issue.status)) return false;
     const executionPolicy =
       input.issue.executionPolicy !== undefined
         ? input.issue.executionPolicy
@@ -222,7 +229,7 @@ export async function verifyIssueMonitorWake(
             .from(issues)
             .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
             .limit(1))[0]?.executionPolicy ?? null;
-    return scheduledIssueMonitorWait({ ...input.issue, executionPolicy }, input.agentId) === nextCheckAt;
+    return matchingIssueMonitorSchedule(input.issue, input.agentId, executionPolicy) === nextCheckAt;
   }
   const [wake] = await db
     .select({ id: agentWakeupRequests.id })
@@ -232,7 +239,7 @@ export async function verifyIssueMonitorWake(
       eq(issues.companyId, input.companyId),
       eq(issues.assigneeAgentId, input.agentId),
       isNull(issues.assigneeUserId),
-      inArray(issues.status, ["in_progress", "in_review"]),
+      inArray(issues.status, ["in_progress", "in_review", "blocked"]),
     ))
     .where(and(
       eq(agentWakeupRequests.companyId, input.companyId),

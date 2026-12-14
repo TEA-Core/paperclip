@@ -11,13 +11,32 @@ Notifications are batched for up to the configured heartbeat interval (normally
 already-known monitor deadline can fire earlier than the batching window.
 After all work settles, no periodic monitor scan remains. Pending claims and
 failed admissions retain bounded deadlines. A deferred admission behind an
-unchanged execution-reconciliation hold is parked until that hold changes;
-recovery-action mutations notify the monitor worker after commit. Other
-temporary deferrals retry with exponential backoff from 30 seconds to 60
-minutes. Neither kind consumes the monitor attempt budget, and replacement of
-the saved monitor schedule invalidates its prior deferral state. Policy timeout
-deadlines for board escalation and recovery-issue creation still take
-precedence over parking or backoff.
+unchanged execution-reconciliation hold is parked until that hold changes when
+no maximum attempt count is configured. Recovery-action mutations notify the
+monitor worker after commit. Other temporary deferrals retry with exponential
+backoff from 30 seconds to 60 minutes. Scheduled deferrals consume the monitor
+attempt budget, including refusals caused by disabled on-demand wakes or blocked
+dependencies. The card activity names the refusal. Replacement of the saved
+monitor schedule invalidates its prior deferral state. Configured maximum
+attempt counts and timeout deadlines still reach the selected recovery policy.
+If recovery cannot wake the owner, clearing the monitor atomically transfers
+unfinished work to a board-owned recovery action, or preserves an existing
+active recovery owner. The terminal card comment names that action and the
+classified refusal. Recovery completion retries retain the exact refusal
+without requesting another wake. Recovery does not bypass admission controls.
+
+Without either limit, a disabled on-demand wake clears the monitor with the exact
+reason `heartbeat.wakeOnDemand.disabled` in the card activity and a comment.
+This clear also transfers recovery ownership in the same transaction. Re-enabling
+wakes does not remove that responsibility: the recovery owner must restore an
+authorized execution or waiting path. Other unlimited monitors retain the
+existing retry and recovery-hold parking policy.
+
+A verified ordinary monitor can wake its owner on a blocked task even when task
+dependencies are unfinished. The saved monitor, owner, claim, and wake receipt
+must match. This exception does not bypass budgets, pause, authority, or
+execution-reconciliation holds. It does not make a blocked task eligible for
+monitor-result settlement, and it does not apply to provider-quota recovery.
 
 A monitor deadline is the earliest time for a check. An active native run or an
 unfinished finalization holds the check until the prior work settles. The task

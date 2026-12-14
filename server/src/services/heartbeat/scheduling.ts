@@ -69,6 +69,7 @@ import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
+import { wakeSkipClassForReason } from "../wake-skip-classification.js";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
 import type { budgetService } from "../budgets.js";
@@ -432,6 +433,34 @@ export function createHeartbeatScheduling(
     await db.update(issueMonitorRecoveryClaims).set(patch).where(eq(issueMonitorRecoveryClaims.id, claimId));
   }
 
+  async function ensureIssueMonitorResumeOwner(
+    tx: Db,
+    claimed: IssueMonitorDispatchRow,
+    refusalReason: string,
+  ) {
+    return issueRecoveryActionService(tx).upsertSourceScoped({
+      companyId: claimed.companyId,
+      sourceIssueId: claimed.id,
+      kind: "stranded_assigned_issue",
+      ownerType: "board",
+      previousOwnerAgentId: claimed.assigneeAgentId,
+      returnOwnerAgentId: claimed.assigneeAgentId,
+      cause: "issue_monitor_owner_wake_refused",
+      fingerprint: `issue_monitor_owner_wake_refused:${claimed.id}:${claimed.monitorArmGeneration}`,
+      evidence: {
+        source: "issue_monitor",
+        monitorNextCheckAt: claimed.monitorNextCheckAt?.toISOString(),
+        monitorArmGeneration: claimed.monitorArmGeneration,
+        refusalReason,
+      },
+      nextAction: "Restore an authorized execution or waiting path for this task. Inspect the recorded wake refusal and resolve its cause, then resume the task or assign another owner.",
+      wakePolicy: null,
+      monitorPolicy: null,
+      maxAttempts: null,
+      createOnly: true,
+    });
+  }
+
   async function performIssueMonitorRecovery(input: {
     tx: Db;
     postCommitPublications: ActivityPublication[];
@@ -448,7 +477,7 @@ export function createHeartbeatScheduling(
     agentId: string | null;
     runId: string | null;
     activitySource: "manual" | "scheduled";
-    onExecutionDeferred?: (cause: string, recoveryActionId?: string | null) => void;
+    onSkip?: (reason: string) => void;
   }) {
     const episodeKey = `${input.claimed.id}:${input.clearReason}:${input.scheduledAtIso}:${input.claim.armGeneration}`;
     const reviewPathLost =
@@ -649,11 +678,25 @@ export function createHeartbeatScheduling(
     // The owner wake commits outside the completion transaction. Once the claim records
     // its outcome, a retry of this episode reports that outcome and does not wake again.
     let wakeOutcome: "owner_wake_queued" | "owner_wake_not_queued";
+    let ownerWakeRefusalReason: string | undefined;
+    const ownerWakeKey = `issue-monitor-recovery:${episodeKey}`;
     if (input.claim.recoveryOutcome === "owner_wake_queued" || input.claim.recoveryOutcome === "owner_wake_not_queued") {
       wakeOutcome = input.claim.recoveryOutcome;
+      if (wakeOutcome === "owner_wake_not_queued") {
+        const [refusal] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+          eq(activityLog.companyId, input.claimed.companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, input.claimed.id),
+          eq(activityLog.action, "issue.monitor_recovery_wake_refused"),
+          sql`${activityLog.details}->>'recoveryClaimId' = ${input.claim.id}`,
+        )).limit(1);
+        const savedReason = readNonEmptyString(refusal?.details?.refusalReason);
+        if (savedReason && (wakeSkipClassForReason(savedReason) !== null || savedReason === "issue_dependencies_blocked")) {
+          ownerWakeRefusalReason = savedReason;
+          input.onSkip?.(savedReason);
+        }
+      }
     } else {
-      const ownerWakeKey = `issue-monitor-recovery:${episodeKey}`;
-      let executionDeferredCause: string | null = null;
       const ownerWakeAlreadySent = await issueMonitorRecoveryWakeAlreadySent({
         companyId: input.claimed.companyId,
         agentId: input.claimed.assigneeAgentId!,
@@ -675,15 +718,17 @@ export function createHeartbeatScheduling(
           }
         }
         return enqueueWakeup(input.claimed.assigneeAgentId!, {
+          onSkip: (reason) => {
+            if (wakeSkipClassForReason(reason) !== null || reason === "issue_dependencies_blocked") {
+              ownerWakeRefusalReason = reason;
+              input.onSkip?.(reason);
+            }
+          },
           issueStateGuard: {
             statuses: [input.claimed.status],
             assigneeAgentId: input.claimed.assigneeAgentId!,
             monitorNextCheckAt: input.scheduledAtIso,
             monitorWakeRequestedAt: input.claimed.monitorWakeRequestedAt!.toISOString(),
-            onExecutionDeferred: (cause, recoveryActionId) => {
-              executionDeferredCause = cause;
-              input.onExecutionDeferred?.(cause, recoveryActionId);
-            },
           },
           source: "automation",
           triggerDetail: "system",
@@ -721,21 +766,66 @@ export function createHeartbeatScheduling(
           ),
         });
       })().catch((err: unknown) => {
-        if (isPermanentIssueMonitorOwnerRefusal(err)) return null;
+        if (err instanceof HttpError && err.status >= 400 && err.status < 500) return null;
         throw err;
       });
-      // A recovery hold is temporary. Keep the episode claim retryable so the
-      // monitor can wake its owner once reconciliation releases the hold.
-      if (!wakeResult && executionDeferredCause) {
-        return { recoveryOutcome: "owner_wake_deferred" as const };
-      }
       // enqueueWakeup returns null when it skipped the wake (e.g. the owner does not accept
       // on-demand wakes). Never record or report a queued wake that was not queued.
       wakeOutcome = wakeResult ? "owner_wake_queued" : "owner_wake_not_queued";
-      await recordIssueMonitorRecoveryClaim(input.claim.id, { recoveryOutcome: wakeOutcome });
+      if (wakeOutcome === "owner_wake_not_queued" && ownerWakeRefusalReason) {
+        const refusalPublications: ActivityPublication[] = [];
+        await db.transaction(async tx => {
+          await tx.update(issueMonitorRecoveryClaims).set({ recoveryOutcome: wakeOutcome })
+            .where(eq(issueMonitorRecoveryClaims.id, input.claim.id));
+          await logActivityInTransaction(tx as unknown as Db, {
+            companyId: input.claimed.companyId,
+            actorType: input.actorType,
+            actorId: input.actorId,
+            boardApiKeyId: input.boardApiKeyId ?? null,
+            agentId: input.agentId,
+            runId: input.runId,
+            action: "issue.monitor_recovery_wake_refused",
+            entityType: "issue",
+            entityId: input.claimed.id,
+            details: {
+              recoveryClaimId: input.claim.id,
+              nextCheckAt: input.scheduledAtIso,
+              refusalReason: ownerWakeRefusalReason,
+            },
+          }, refusalPublications);
+        });
+        for (const publication of refusalPublications) publishActivity(publication);
+      } else {
+        await recordIssueMonitorRecoveryClaim(input.claim.id, { recoveryOutcome: wakeOutcome });
+      }
     }
 
-    if (wakeOutcome === "owner_wake_not_queued") return { recoveryOutcome: "owner_wake_not_queued" as const };
+    if (wakeOutcome === "owner_wake_not_queued") {
+      const resumeOwner = await ensureIssueMonitorResumeOwner(
+        input.tx, input.claimed, ownerWakeRefusalReason ?? wakeOutcome,
+      );
+      await insertIssueComment(input.tx, {
+        companyId: input.claimed.companyId,
+        issueId: input.claimed.id,
+        body: [
+          monitorRecoveryComment({
+            issue: input.claimed,
+            clearReason: input.clearReason,
+            recoveryPolicy: input.recoveryPolicy,
+            nextAttemptCount: input.nextAttemptCount,
+          }),
+          "",
+          "The owner wake could not be queued. Inspect the agent wake policy, task dependencies, and execution recovery before restoring a monitor.",
+          ...(ownerWakeRefusalReason ? [`Wake refusal: ${ownerWakeRefusalReason}.`] : []),
+          `Recovery owner: ${resumeOwner.ownerType}. Recovery action: ${resumeOwner.id}.`,
+        ].join("\n"),
+      });
+      return {
+        recoveryOutcome: "owner_wake_not_queued" as const,
+        refusalReason: ownerWakeRefusalReason,
+        recoveryActionId: resumeOwner.id,
+      };
+    }
 
     await logActivityInTransactionBestEffort(input.tx, {
       companyId: input.claimed.companyId,
@@ -793,8 +883,7 @@ export function createHeartbeatScheduling(
     // on this transaction, so they commit or roll back with the clear and the
     // exhaustion row. Realtime publications wait until the transaction commits.
     const postCommitPublications: ActivityPublication[] = [];
-    let recoveryDeferredCause: string | null = null;
-    let recoveryDeferredActionId: string | null = null;
+    let recoveryRefusalReason: string | undefined;
     try {
       const result = await db.transaction(async (tx) => {
         await tx.execute(
@@ -838,15 +927,8 @@ export function createHeartbeatScheduling(
           agentId: input.agentId,
           runId: input.runId,
           activitySource: input.activitySource,
-          onExecutionDeferred: (cause, recoveryActionId) => {
-            recoveryDeferredCause = cause;
-            recoveryDeferredActionId = recoveryActionId ?? null;
-          },
+          onSkip: (reason) => { recoveryRefusalReason = reason; },
         });
-
-        if (recovery.recoveryOutcome === "owner_wake_deferred") {
-          return { outcome: "skipped" as const, reason: "monitor_recovery_deferred" };
-        }
 
         await notifyIssueReviewState(tx, { companyId: input.claimed.companyId, issueId: input.claimed.id });
         const cleared = await tx
@@ -896,22 +978,12 @@ export function createHeartbeatScheduling(
             }),
             attemptCount: input.claimed.monitorAttemptCount ?? 0,
             recoveryOutcome: recovery.recoveryOutcome,
+            ...("refusalReason" in recovery && recovery.refusalReason ? { refusalReason: recovery.refusalReason } : {}),
+            ...("recoveryActionId" in recovery ? { recoveryActionId: recovery.recoveryActionId } : {}),
           },
         }, postCommitPublications);
         return { outcome: "skipped" as const, reason: input.clearReason };
       });
-      if (result.reason === "monitor_recovery_deferred") {
-        const blockerCause = recoveryDeferredCause &&
-          ([...EXECUTION_RECONCILIATION_CAUSES, "execution_owner_active"] as readonly string[]).includes(recoveryDeferredCause)
-          ? recoveryDeferredCause : undefined;
-        await releaseIssueMonitorWithDiagnostic(input.claimed, input, {
-          action: "issue.monitor_deferred",
-          reason: "monitor_recovery_deferred",
-          ...(blockerCause ? { blockerCause } : {}),
-          blockerRecoveryActionId: recoveryDeferredActionId,
-          timeoutAt: parseMonitorDate(input.monitor?.timeoutAt ?? null),
-        });
-      }
       for (const publication of postCommitPublications) publishActivity(publication);
       return result;
     } catch (err) {
@@ -921,6 +993,7 @@ export function createHeartbeatScheduling(
       await releaseIssueMonitorWithDiagnostic(input.claimed, input, {
         action: "issue.monitor_dispatch_failed",
         reason: "monitor_recovery_failed",
+        refusalReason: recoveryRefusalReason,
         ...(err instanceof HttpError ? { httpStatus: err.status } : {}),
         timeoutAt: parseMonitorDate(input.monitor?.timeoutAt ?? null),
       });
@@ -969,10 +1042,13 @@ export function createHeartbeatScheduling(
       "now" | "actorType" | "actorId" | "boardApiKeyId" | "agentId" | "runId" | "activitySource">,
     diagnostic: { action: "issue.monitor_deferred" | "issue.monitor_dispatch_failed";
       reason: string; blockerCause?: string; blockerRecoveryActionId?: string | null;
-      httpStatus?: number; timeoutAt?: Date | null },
+      refusalReason?: string; httpStatus?: number; timeoutAt?: Date | null },
   ) {
     const publications: ActivityPublication[] = [];
     const scheduledAtIso = claimed.monitorNextCheckAt!.toISOString();
+    const monitor = normalizeIssueExecutionPolicy(claimed.executionPolicy)?.monitor;
+    const attemptCount = (claimed.monitorAttemptCount ?? 0) +
+      (input.activitySource === "scheduled" && diagnostic.reason !== "monitor_recovery_failed" ? 1 : 0);
     const resolveReleaseUpdate = (tx: Pick<Db, "select">) =>
       resolveScheduledMonitorDeferralUpdate(tx, {
         companyId: claimed.companyId,
@@ -982,8 +1058,10 @@ export function createHeartbeatScheduling(
         now: input.now,
         activitySource: input.activitySource,
         reason: diagnostic.reason,
+        attemptCount,
+        maxAttempts: monitor?.maxAttempts,
         blockerRecoveryActionId: diagnostic.blockerRecoveryActionId,
-        timeoutAt: diagnostic.timeoutAt,
+        timeoutAt: diagnostic.timeoutAt ?? parseMonitorDate(monitor?.timeoutAt),
       });
 
     try {
@@ -1004,6 +1082,7 @@ export function createHeartbeatScheduling(
           sql`${activityLog.details}->>'nextCheckAt' = ${scheduledAtIso}`,
           sql`${activityLog.details}->>'reason' = ${diagnostic.reason}`,
           sql`coalesce(${activityLog.details}->>'blockerCause', '') = ${diagnostic.blockerCause ?? ""}`,
+          sql`coalesce(${activityLog.details}->>'refusalReason', '') = ${diagnostic.refusalReason ?? ""}`,
         )).limit(1);
         if (recent) return;
         await logActivityInTransaction(tx as unknown as Db, {
@@ -1011,9 +1090,10 @@ export function createHeartbeatScheduling(
           boardApiKeyId: input.boardApiKeyId ?? null, agentId: input.agentId, runId: input.runId, action: diagnostic.action,
           entityType: "issue", entityId: claimed.id,
           details: { nextCheckAt: scheduledAtIso,
-            checkedAt: input.now.toISOString(), attemptCount: claimed.monitorAttemptCount ?? 0,
+            checkedAt: input.now.toISOString(), attemptCount,
             reason: diagnostic.reason, source: input.activitySource,
             ...(diagnostic.blockerCause ? { blockerCause: diagnostic.blockerCause } : {}),
+            ...(diagnostic.refusalReason ? { refusalReason: diagnostic.refusalReason } : {}),
             ...(diagnostic.httpStatus ? { httpStatus: diagnostic.httpStatus } : {}),
           },
         }, publications);
@@ -1122,6 +1202,7 @@ export function createHeartbeatScheduling(
       });
     }
 
+    let refusalReason: string | undefined;
     try {
       if (monitor?.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME) {
         // Normalized monitor projections redact externalRef. Read the claimed
@@ -1183,6 +1264,11 @@ export function createHeartbeatScheduling(
         let executionDeferredCause: string | null = null;
         let executionDeferredRecoveryActionId: string | null = null;
         const wake = await enqueueWakeup(targetAgentId, {
+          onSkip: (reason) => {
+            if (wakeSkipClassForReason(reason) !== null || reason === "issue_dependencies_blocked") {
+              refusalReason = reason;
+            }
+          },
           issueStateGuard: { statuses: [claimed.status], assigneeAgentId: claimed.assigneeAgentId,
             monitorNextCheckAt: scheduledAtIso, monitorWakeRequestedAt: claimed.monitorWakeRequestedAt!.toISOString(),
             onExecutionDeferred: (cause, recoveryActionId) => {
@@ -1219,6 +1305,39 @@ export function createHeartbeatScheduling(
           },
         });
         if (!wake) {
+          if (refusalReason === "heartbeat.wakeOnDemand.disabled" && monitor?.maxAttempts == null && !monitor?.timeoutAt) {
+            const publications: ActivityPublication[] = [];
+            await db.transaction(async tx => {
+              await notifyIssueReviewState(tx, { companyId: claimed.companyId, issueId: claimed.id });
+              await notifyStatusCardIssueChange(tx, claimed.companyId);
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+              const cleared = await tx.update(issues).set({
+                ...monitorOnlyDispatchPatch(buildIssueMonitorClearedPatch({
+                  issue: { ...claimed, monitorAttemptCount: nextAttemptCount },
+                  policy, clearReason: "dispatch_skipped", clearedAt: input.now,
+                })),
+                monitorAttemptCount: nextAttemptCount,
+                updatedAt: input.now,
+              }).where(issueMonitorClaimCondition(claimed)).returning({ id: issues.id });
+              if (cleared.length === 0) return;
+              const resumeOwner = await ensureIssueMonitorResumeOwner(tx as unknown as Db, claimed, refusalReason!);
+              await insertIssueComment(tx, {
+                companyId: claimed.companyId, issueId: claimed.id,
+                body: `Paperclip cleared this monitor because heartbeat.wakeOnDemand.disabled prevents the assignee from accepting on-demand wakes. Restore an authorized execution or waiting path through recovery action ${resumeOwner.id}. Recovery owner: ${resumeOwner.ownerType}.`,
+              });
+              await logActivityInTransaction(tx as unknown as Db, {
+                companyId: claimed.companyId, actorType: input.actorType, actorId: input.actorId,
+                boardApiKeyId: input.boardApiKeyId ?? null, agentId: input.agentId, runId: input.runId,
+                action: "issue.monitor_skipped", entityType: "issue", entityId: claimed.id,
+                details: {
+                  nextCheckAt: scheduledAtIso, attemptCount: nextAttemptCount, source: input.activitySource,
+                  reason: refusalReason, clearReason: "dispatch_skipped", recoveryActionId: resumeOwner.id,
+                },
+              }, publications);
+            });
+            for (const publication of publications) publishActivity(publication);
+            return { outcome: "skipped" as const, reason: refusalReason };
+          }
           const blockerCause = executionDeferredCause &&
             ([...EXECUTION_RECONCILIATION_CAUSES, "execution_owner_active"] as readonly string[]).includes(executionDeferredCause)
             ? executionDeferredCause : undefined;
@@ -1226,6 +1345,7 @@ export function createHeartbeatScheduling(
           await releaseIssueMonitorWithDiagnostic(claimed, input, {
             action: "issue.monitor_deferred",
             reason,
+            refusalReason,
             ...(blockerCause ? { blockerCause } : {}),
             blockerRecoveryActionId: executionDeferredRecoveryActionId,
             timeoutAt: parseMonitorDate(monitor?.timeoutAt ?? null),
@@ -1329,6 +1449,7 @@ export function createHeartbeatScheduling(
       await releaseIssueMonitorWithDiagnostic(claimed, input, {
         action: "issue.monitor_dispatch_failed",
         reason: "monitor_dispatch_failed",
+        refusalReason,
         ...(err instanceof HttpError ? { httpStatus: err.status } : {}),
         timeoutAt: parseMonitorDate(monitor?.timeoutAt ?? null),
       });

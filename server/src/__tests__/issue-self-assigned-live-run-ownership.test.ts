@@ -501,7 +501,7 @@ describeEmbeddedPostgres("SUP-20121 a self-assigning live run keeps its card", (
     const armed = await cardRow(issueId);
     expect(armed.monitorLastTriggeredAt).toBeNull();
     expect(armed.monitorWakeRequestedAt).toBeNull();
-    expect(armed.monitorAttemptCount).toBe(0);
+    expect(armed.monitorAttemptCount).toBe(1);
     expect(armed.monitorNextCheckAt?.getTime()).toBe(monitorDueAt.getTime());
 
     await expectAuthorKeepsCard(issueId, writerAgentId, writerRunId);
@@ -528,7 +528,7 @@ describeEmbeddedPostgres("SUP-20121 a self-assigning live run keeps its card", (
     await heartbeat.tickTimers(new Date(Date.now() + 60_000));
     const fired = await cardRow(issueId);
     expect(fired.monitorLastTriggeredAt).not.toBeNull();
-    expect(fired.monitorAttemptCount).toBe(1);
+    expect(fired.monitorAttemptCount).toBe(2);
   });
 
   it("record_only card created unassigned, then claimed by PATCH: a later wake waits behind the claiming run", async () => {
