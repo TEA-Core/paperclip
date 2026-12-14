@@ -832,6 +832,41 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, issueId)).toMatchObject({ id: owner!.id });
   });
 
+  it.each([null, 1])("preserves an existing agent-owned recovery responsibility when a refused monitor clears (maxAttempts %s)", async maxAttempts => {
+    const { issueId, agentId, companyId, nextCheckAt } = await seedFixture({
+      issueStatus: "blocked",
+      monitor: maxAttempts === null ? {} : { maxAttempts, recoveryPolicy: "wake_owner" },
+    });
+    await db.update(agents).set({
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+    }).where(eq(agents.id, agentId));
+    const recovery = issueRecoveryActionService(db);
+    const prior = await recovery.upsertSourceScoped({
+      companyId, sourceIssueId: issueId, kind: "stranded_assigned_issue",
+      ownerType: "agent", ownerAgentId: agentId,
+      cause: "fixture_existing_owner", fingerprint: `existing:${issueId}`,
+      nextAction: "Keep this pre-existing recovery responsibility",
+      wakePolicy: null, monitorPolicy: null,
+    });
+    const heartbeat = heartbeatService(db);
+    const tick = nextCheckAt.getTime() + 60_000;
+    await heartbeat.tickIssueMonitors(new Date(tick));
+    await heartbeat.tickIssueMonitors(new Date(tick + 30_000));
+
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toMatchObject({ monitorNextCheckAt: null, monitorAttemptCount: 1 });
+    const retained = await recovery.getActiveForIssue(companyId, issueId);
+    expect(retained?.id).toBe(prior.id);
+    expect(retained?.nextAction).toBe(prior.nextAction);
+    expect(retained).toMatchObject({
+      companyId, sourceIssueId: issueId, ownerType: "agent", ownerAgentId: agentId,
+      ownerUserId: prior.ownerUserId, cause: prior.cause, fingerprint: prior.fingerprint,
+    });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect(comments).toHaveLength(1);
+    expect(comments[0]?.body).toContain(prior.id);
+  });
+
   it("does not consume blocked quota recovery when a dependency is unresolved", async () => {
     const { issueId, agentId, companyId, nextCheckAt } = await seedFixture({
       monitor: { serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME },
