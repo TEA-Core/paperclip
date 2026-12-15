@@ -2563,10 +2563,13 @@ host-restart strand sweep, that rethrow fails startup.
 including a lost connection. It logs `startup host-restart strand sweep failed`
 and does not rethrow. Later startup steps still run. If those later steps
 succeed, startup can finish after that sweep fails. The log carries
-the issue identifier, the sweep name, and only the error class and code, never the error message, card content or SQL parameters, and it is logged once per card, sweep and error class/code per process. Writes
-made earlier in the same iteration (recovery action, comment, wake) may
-already have persisted. The sweep continues with the remaining cards so
-startup can finish and the listener stays open.
+the issue identifier, the sweep name, and only the error class and code, never
+the error message, card content or SQL parameters. It is logged once per card,
+sweep and error class/code per process. Writes made earlier in the same
+iteration (recovery action, comment, wake) may already have persisted. The
+sweep continues with the remaining cards so startup can finish and the
+listener stays open. The stale-issue-lock sweep also includes the number of
+cards skipped after errors in its summary log.
 
 The Wiki handoff guard runs on any issue write that is not purely status and
 blocker bookkeeping. `assigneeUserId` is guarded, the same as
