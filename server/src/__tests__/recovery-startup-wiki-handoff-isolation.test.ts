@@ -585,7 +585,7 @@ describeEmbeddedPostgres("startup recovery wiki handoff isolation", () => {
       id: runId, companyId: seeded.companyId, agentId: seeded.coderId,
       invocationSource: "manual", status: "running",
       startedAt: new Date("2026-11-07T10:00:00.000Z"),
-      contextSnapshot: { issueId },
+      contextSnapshot: { issueId: randomUUID() },
     });
     await db.insert(issues).values({
       id: issueId,
@@ -694,7 +694,7 @@ describeEmbeddedPostgres("startup recovery wiki handoff isolation", () => {
     const stageId = randomUUID();
     const storedState = {
       ...reviewState(seeded.coderId, stageId),
-      approvalStatus: { status: "pending", decisionId: randomUUID() },
+      legacyCustomField: { status: "pending", decisionId: randomUUID() },
     };
     const storedPolicy = {
       mode: "normal", commentRequired: true,
@@ -709,7 +709,7 @@ describeEmbeddedPostgres("startup recovery wiki handoff isolation", () => {
     });
     const changedState = {
       ...JSON.parse(JSON.stringify(storedState)),
-      approvalStatus: { status: "approved", decisionId: randomUUID() },
+      legacyCustomField: { status: "approved", decisionId: randomUUID() },
     };
     await expect(issueService(db).update(issueId, {
       executionPolicy: {

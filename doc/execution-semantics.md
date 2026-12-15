@@ -2597,8 +2597,9 @@ monitor as an ordinary card. Preservation means a recursive value comparison
 of every non-monitor policy and state field against the stored row. Only the
 exact blank idle state may stand in for a stored empty state. The exhausted
 drain does not arm its board monitor over a pending human reviewer or a card
-with a live execution run. Those cards keep their wait or run and use the
-recovery-issue path instead. The native status-decision commits send
+with a live execution run, however the run is bound to the card: an issue-row
+pointer or the run context that names the issue. Those cards keep their wait
+or run and use the recovery-issue path instead. The native status-decision commits send
 `statusVersion` with
 `actorAgentId` and `actorUserId` (null values still count as present keys), so
 those keys never form a write on their own and are not allow-listed. Known
