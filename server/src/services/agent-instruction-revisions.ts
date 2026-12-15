@@ -43,7 +43,7 @@ import {
 } from "./agent-instruction-authorization.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { ConsumedChangeConsent } from "./change-consent-gate.js";
-import { assertRoutersManifestEntryAllowed } from "./routers-manifest-guard.js";
+import { checkedRoutersManifestBytes } from "./routers-manifest-guard.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Revision = typeof revisions.$inferSelect;
@@ -309,12 +309,11 @@ export function agentInstructionRevisionService(db: Db) {
               current,
             )
           : null;
-      const candidate = bytes ?? Buffer.from(restored!.contentBase64, "base64");
-      assertRoutersManifestEntryAllowed({
+      const candidate = checkedRoutersManifestBytes({
         companyId: state.agent.companyId,
         agentId: state.agent.id,
         entryFile: state.entryFile,
-        content: candidate,
+        content: bytes ?? Buffer.from(restored!.contentBase64, "base64"),
       });
       if (current?.contentBase64 !== candidate.toString("base64")) {
         await assertAgentInteraction(tx, { companyId: input.companyId, actorAgentId: bound.type === "agent" ? bound.agentId : null,

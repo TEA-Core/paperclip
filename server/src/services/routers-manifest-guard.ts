@@ -58,7 +58,7 @@ export function parseRoutersManifestSources(raw: unknown): RoutersManifestSource
       || typeof entry.companyId !== "string" || !UUID.test(entry.companyId)
       || (entry.label !== undefined && typeof entry.label !== "string")
       || typeof entry.sourcePath !== "string" || !entry.sourcePath) return null;
-    routers.push({ companyId: entry.companyId, agentId: entry.agentId,
+    routers.push({ companyId: entry.companyId.toLowerCase(), agentId: entry.agentId.toLowerCase(),
       ...(entry.label === undefined ? {} : { label: entry.label }), sourcePath: entry.sourcePath });
   }
   return { version: 1, routers };
@@ -75,7 +75,7 @@ export function parseRoutersManifest(raw: unknown): RoutersManifest | null {
       || typeof entry.sourcePath !== "string" || !entry.sourcePath
       || typeof entry.entryFile !== "string" || !entry.entryFile
       || typeof entry.sha256 !== "string" || !SHA256_HEX.test(entry.sha256)) return null;
-    routers.push({ companyId: entry.companyId, agentId: entry.agentId,
+    routers.push({ companyId: entry.companyId.toLowerCase(), agentId: entry.agentId.toLowerCase(),
       ...(entry.label === undefined ? {} : { label: entry.label }), sourcePath: entry.sourcePath,
       entryFile: entry.entryFile, sha256: entry.sha256 });
   }
@@ -151,7 +151,9 @@ export function assertRoutersManifestEntryAllowed(
   if (!sources) {
     throw unavailable("Instruction write refused: the routers manifest sources are missing or unreadable.");
   }
-  const source = sources.routers.find((router) => router.companyId === input.companyId && router.agentId === input.agentId);
+  const companyId = input.companyId.toLowerCase();
+  const agentId = input.agentId.toLowerCase();
+  const source = sources.routers.find((router) => router.companyId === companyId && router.agentId === agentId);
   if (!source) return;
 
   let manifest: RoutersManifest | null;
@@ -163,7 +165,7 @@ export function assertRoutersManifestEntryAllowed(
   if (!manifest) {
     throw unavailable("Instruction write refused: the routers manifest is missing or unreadable.");
   }
-  const entry = manifest.routers.find((router) => router.companyId === input.companyId && router.agentId === input.agentId);
+  const entry = manifest.routers.find((router) => router.companyId === companyId && router.agentId === agentId);
   if (!entry) {
     throw unavailable("Instruction write refused: the routers manifest has no digest for this router.");
   }
@@ -185,4 +187,20 @@ export function assertRoutersManifestEntryAllowed(
       code: ROUTERS_MANIFEST_DIGEST_MISMATCH,
     });
   }
+}
+
+/**
+ * Immutable-bytes rule: copy the caller's bytes first, validate the copy,
+ * and return it. Write paths must write only this returned copy, never the
+ * caller's object, so a caller-owned buffer mutated after validation cannot
+ * change what is stored. For non-router agents the copy is returned
+ * unvalidated; it is still the owned bytes the write must use.
+ */
+export function checkedRoutersManifestBytes(
+  input: { companyId: string; agentId: string; entryFile: string; content: Buffer | Uint8Array },
+  options: GuardOptions = {},
+): Buffer {
+  const copy = Buffer.from(input.content);
+  assertRoutersManifestEntryAllowed({ ...input, content: copy }, options);
+  return copy;
 }

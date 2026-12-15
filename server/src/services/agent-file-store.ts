@@ -17,7 +17,7 @@ import { assertInstructionPathSafe, instructionPath, instructionBytes, materiali
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { ConsumedChangeConsent } from "./change-consent-gate.js";
-import { assertRoutersManifestEntryAllowed } from "./routers-manifest-guard.js";
+import { assertRoutersManifestEntryAllowed, checkedRoutersManifestBytes } from "./routers-manifest-guard.js";
 import { durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, agentFileProjectionCurrent, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, type PreparedAgentFileObjects } from "./agent-file-durability.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -106,13 +106,10 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     .from(agentInstructionHeads).innerJoin(agentInstructionRevisions, eq(agentInstructionHeads.revisionId, agentInstructionRevisions.id))
     .where(and(eq(agentInstructionHeads.companyId, agent.companyId), eq(agentInstructionHeads.agentId, agent.id)));
   for (const entry of legacy) {
-    const content = Buffer.from(entry.contentBase64, "base64");
-    if (entry.entryFile === entryFile) assertRoutersManifestEntryAllowed({
-      companyId: agent.companyId,
-      agentId: agent.id,
-      entryFile,
-      content,
-    });
+    const raw = Buffer.from(entry.contentBase64, "base64");
+    const content = entry.entryFile === entryFile
+      ? checkedRoutersManifestBytes({ companyId: agent.companyId, agentId: agent.id, entryFile, content: raw })
+      : raw;
     await materializeInstructionBytes(root, entry.entryFile, content, { gid });
   }
   await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT })), { privateFile: true, gid });
@@ -303,15 +300,17 @@ export function agentFileStore(db: Db) {
         instructionBytes(input.bytes);
         // A rename that moves the entry file, or lands on the entry path,
         // carries entry bytes: the routers manifest digest still applies.
+        // From here on only the checked copy is written, never the
+        // caller-owned buffer.
         const renameEntryFile = deriveBundleState(agent).entryFile;
-        if (source === renameEntryFile || target === renameEntryFile) {
-          assertRoutersManifestEntryAllowed({
+        const bytes = source === renameEntryFile || target === renameEntryFile
+          ? checkedRoutersManifestBytes({
             companyId: agent.companyId,
             agentId: agent.id,
             entryFile: renameEntryFile,
             content: input.bytes,
-          });
-        }
+          })
+          : input.bytes;
         const previous = await inspectAgentFile(root, source);
         const isRoot = deriveBundleState(agent).entryFile === source;
         if ((!previous && !isRoot) || (previous?.hash ?? null) !== input.baseHash) {
@@ -321,9 +320,9 @@ export function agentFileStore(db: Db) {
         const snapshot = await scanAgentFiles(root);
         if ([...snapshot.entries].some(name => name.toLowerCase() === target.toLowerCase())) throw conflict("A file with this name already exists");
         const newEntries = target.split("/").map((_part, i, parts) => parts.slice(0, i + 1).join("/")).filter(name => !snapshot.entries.has(name)).length;
-        assertDirectorySize(snapshot.size - (previous?.size ?? 0) + input.bytes.length, snapshot.entries.size - (previous ? 1 : 0) + newEntries);
+        assertDirectorySize(snapshot.size - (previous?.size ?? 0) + bytes.length, snapshot.entries.size - (previous ? 1 : 0) + newEntries);
         await assertAgentInteraction(tx, { companyId: input.companyId, actorAgentId: bound.type === "agent" ? bound.agentId : null,
-          operation: "mention", texts: [input.bytes.toString("utf8")] });
+          operation: "mention", texts: [bytes.toString("utf8")] });
         const sourcePath = await assertInstructionPathSafe(root, source);
         const targetPath = await assertInstructionPathSafe(root, target);
         onRollback(async () => {
@@ -331,7 +330,7 @@ export function agentFileStore(db: Db) {
           await fs.rm(targetPath, { force: true });
           await invalidateAgentFileProjection(root);
         });
-        await materializeInstructionBytes(root, target, input.bytes);
+        await materializeInstructionBytes(root, target, bytes);
         if (previous) await fs.unlink(sourcePath);
         if (isRoot) {
           await updateAgentConfigurationInTransaction(tx as unknown as Db, agent.id, {
@@ -344,7 +343,7 @@ export function agentFileStore(db: Db) {
           } });
         }
         await audit(tx, agent, bound, { path: source, contentHash: null, renamedTo: target });
-        await audit(tx, agent, bound, { path: target, contentHash: fileHash(input.bytes), created: true, renamedFrom: source });
+        await audit(tx, agent, bound, { path: target, contentHash: fileHash(bytes), created: true, renamedFrom: source });
       }, [input.bytes.toString("utf8")]),
     write: (input: { companyId: string; agentId: string; path: string; bytes: Buffer | null; baseHash: string | null }, actor: AuthorizationActor, consent?: ConsumedChangeConsent) =>
       locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound) => {
@@ -352,40 +351,41 @@ export function agentFileStore(db: Db) {
         if (input.bytes) assertFileSize(input.bytes.length, relative);
         // Managed writes to the entry file carry entry bytes: the routers
         // manifest digest applies exactly as on the revision commit path.
-        if (input.bytes !== null && relative === deriveBundleState(agent).entryFile) {
-          assertRoutersManifestEntryAllowed({
+        // Only the checked copy is written below, never the caller buffer.
+        const bytes = input.bytes !== null && relative === deriveBundleState(agent).entryFile
+          ? checkedRoutersManifestBytes({
             companyId: agent.companyId,
             agentId: agent.id,
             entryFile: relative,
             content: input.bytes,
-          });
-        }
+          })
+          : input.bytes;
         const previous = await inspectAgentFile(root, relative);
         const currentHash = previous?.hash ?? null;
-        const incomingHash = input.bytes === null ? null : fileHash(input.bytes);
+        const incomingHash = bytes === null ? null : fileHash(bytes);
         if (currentHash === incomingHash) {
           // Bytes already on disk are adopted, not written, by this caller.
           if (!await isAgentFileSaveRecorded(tx, agent, relative, incomingHash)) await audit(tx, agent, bound, { path: relative, contentHash: incomingHash, source: "adopted" });
           return { contentHash: currentHash, changed: false };
         }
-        if (input.bytes && input.bytes.length <= MAX_INSTRUCTION_BYTES) {
+        if (bytes && bytes.length <= MAX_INSTRUCTION_BYTES) {
           await assertAgentInteraction(tx, { companyId: input.companyId, actorAgentId: bound.type === "agent" ? bound.agentId : null,
-            operation: "mention", texts: [input.bytes.toString("utf8")] });
+            operation: "mention", texts: [bytes.toString("utf8")] });
         }
         if (currentHash !== input.baseHash) throw conflict("This file changed since it was read. Reload before saving.", { code: "AGENT_FILE_CONFLICT", path: relative, currentHash });
-        if (input.bytes === null && relative === deriveBundleState(agent).entryFile) throw unprocessable("The configured instruction entry cannot be deleted");
-        if (input.bytes !== null) {
-          if (relative === deriveBundleState(agent).entryFile) instructionBytes(input.bytes);
+        if (bytes === null && relative === deriveBundleState(agent).entryFile) throw unprocessable("The configured instruction entry cannot be deleted");
+        if (bytes !== null) {
+          if (relative === deriveBundleState(agent).entryFile) instructionBytes(bytes);
           // A quota check needs metadata only. Do not hash unrelated large
           // files while holding the editor's row lock for a one-file save.
           const snapshot = await scanAgentFiles(root);
-          const total = snapshot.size + input.bytes.length - (previous?.size ?? 0);
+          const total = snapshot.size + bytes.length - (previous?.size ?? 0);
           const newEntries = relative.split("/").map((_part, i, parts) => parts.slice(0, i + 1).join("/")).filter(name => !snapshot.entries.has(name)).length;
           assertDirectorySize(total, snapshot.entries.size + newEntries);
         }
-        if (input.bytes === null) await fs.unlink(await assertInstructionPathSafe(root, relative));
-        else await materializeInstructionBytes(root, relative, input.bytes);
-        await audit(tx, agent, bound, { path: relative, contentHash: incomingHash, created: previous === null && input.bytes !== null, ...(input.bytes ? { byteLength: input.bytes.length } : {}) });
+        if (bytes === null) await fs.unlink(await assertInstructionPathSafe(root, relative));
+        else await materializeInstructionBytes(root, relative, bytes);
+        await audit(tx, agent, bound, { path: relative, contentHash: incomingHash, created: previous === null && bytes !== null, ...(bytes ? { byteLength: bytes.length } : {}) });
         return { contentHash: incomingHash, changed: true };
       }, consent, input.bytes && input.bytes.length <= MAX_INSTRUCTION_BYTES ? [input.bytes.toString("utf8")] : []),
     apply: async (input: { companyId: string; agentId: string; sourceDir: string; baseline: DirectorySnapshot; checkpoint?: AgentFileManifest; snapshot?: DirectorySnapshot }, actor: AuthorizationActor) => {
@@ -446,7 +446,7 @@ export function agentFileStore(db: Db) {
               path: entryPath,
             });
           }
-          assertRoutersManifestEntryAllowed({
+          checkedRoutersManifestBytes({
             companyId: agent.companyId,
             agentId: agent.id,
             entryFile: entryPath,
@@ -493,8 +493,10 @@ export function agentFileStore(db: Db) {
         assertDirectorySize(total, finalEntries.size);
         const entryBefore = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
         // Folders a run creates never get group write in the canonical tree.
+        // Merge from the one snapshot captured and validated above. The
+        // merge must never capture a second, unchecked source tree.
         await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root, newDirectoryMode: 0o750,
-          ...(input.checkpoint || input.snapshot ? { snapshots: { source: incoming, current } } : {}) });
+          snapshots: { source: incoming, current } });
         // Credit changed instruction bytes to their first writer, not later collectors.
         const entryAfter = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
         const entry = entryAfter && !(entryBefore && entryBefore.equals(entryAfter)) ? entryAfter : null;

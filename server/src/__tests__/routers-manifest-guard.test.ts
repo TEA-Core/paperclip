@@ -9,7 +9,11 @@
  * M6 unavailable reuses mismatch code -> "refuses with the distinct unavailable code"
  * M7 plugin reset exemption restored -> "a listed router plugin reset is refused and writes nothing"
  * M8 membership reverted to agent name -> "renaming a listed router does not bypass instruction commit enforcement"
- * Result: 8 of 8 mutants killed.
+ * M9 write path writes the caller buffer -> "write path writes only the checked copy"
+ * M10 apply captures a second snapshot -> "workspace apply merges only the captured snapshot"
+ * M11 entry selection unguarded -> "selecting an existing supporting file as the entry validates its content"
+ * M12 rename path unwrapped -> "rename path writes only the checked copy"
+ * Result: 12 of 12 mutants killed.
  */
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -41,6 +45,76 @@ import {
   ROUTERS_MANIFEST_DIGEST_MISMATCH,
   ROUTERS_MANIFEST_UNAVAILABLE,
 } from "../services/routers-manifest-guard.js";
+
+const orderingHooks = vi.hoisted(() => ({
+  flipBuffer: null as Buffer | null,
+  flipSourceContent: null as string | null,
+  flipSourceDir: null as string | null,
+  flipSourceContentOnRescan: null as string | null,
+  sourceScans: 0,
+}));
+
+// Ordering hooks for the immutable-bytes tests: flip a caller-owned buffer
+// at the first temp-file write after validation, or replace a workspace
+// source entry at the first merge copy after validation. Delegates to the
+// real filesystem in every other case.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const wrapped = { ...actual };
+  const originalOpen = actual.open.bind(actual);
+  wrapped.open = (async (...args: unknown[]) => {
+    const target = typeof args[0] === "string" ? args[0] : "";
+    if (orderingHooks.flipBuffer && typeof args[1] === "string" && args[1].includes("wx")
+      && target.includes(".instruction-") && !target.includes("file-sync")) {
+      orderingHooks.flipBuffer[0] = 0x21;
+      orderingHooks.flipBuffer = null;
+    }
+    return (originalOpen as (...a: unknown[]) => Promise<unknown>)(...args);
+  }) as typeof actual.open;
+  const originalCopyFile = actual.copyFile.bind(actual);
+  wrapped.copyFile = (async (src: unknown, dest: unknown, ...rest: unknown[]) => {
+    if (orderingHooks.flipSourceContent !== null && typeof src === "string" && src.endsWith("AGENTS.md")) {
+      const content = orderingHooks.flipSourceContent;
+      orderingHooks.flipSourceContent = null;
+      await actual.writeFile(src, content, "utf8");
+    }
+    return (originalCopyFile as (...a: unknown[]) => Promise<void>)(src, dest, ...rest);
+  }) as typeof actual.copyFile;
+  return { ...wrapped, default: wrapped };
+});
+
+// The workspace merge imports the same promises API through "node:fs".
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const originalCopyFile = actual.promises.copyFile.bind(actual.promises);
+  const originalReaddir = actual.promises.opendir.bind(actual.promises);
+  const promises = {
+    ...actual.promises,
+    copyFile: (async (src: unknown, dest: unknown, ...rest: unknown[]) => {
+      if (orderingHooks.flipSourceContent !== null && typeof src === "string" && src.endsWith("AGENTS.md")) {
+        const content = orderingHooks.flipSourceContent;
+        orderingHooks.flipSourceContent = null;
+        await actual.promises.writeFile(src, content, "utf8");
+      }
+      return (originalCopyFile as (...a: unknown[]) => Promise<void>)(src, dest, ...rest);
+    }) as typeof actual.promises.copyFile,
+    // A second scan of the apply source tree is the merge capturing its own
+    // snapshot after the store validated the first one: flip the entry then.
+    opendir: (async (target: unknown, ...rest: unknown[]) => {
+      if (orderingHooks.flipSourceDir !== null && target === orderingHooks.flipSourceDir) {
+        orderingHooks.sourceScans += 1;
+        if (orderingHooks.sourceScans >= 2 && orderingHooks.flipSourceContentOnRescan !== null) {
+          const content = orderingHooks.flipSourceContentOnRescan;
+          orderingHooks.flipSourceContentOnRescan = null;
+          await actual.promises.writeFile(`${String(target)}/AGENTS.md`, content, "utf8");
+        }
+      }
+      return (originalReaddir as (...a: unknown[]) => Promise<unknown>)(target, ...rest);
+    }) as typeof actual.promises.opendir,
+  };
+  const wrapped = { ...actual, promises };
+  return { ...wrapped, default: wrapped };
+});
 
 const sha256 = (content: string) => createHash("sha256").update(content, "utf8").digest("hex");
 const APPROVED = "# Approved router entry\n";
@@ -151,6 +225,57 @@ describe("routers manifest guard (unit)", () => {
     )).toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_UNAVAILABLE } }));
   });
 
+  it("canonicalizes uppercase UUID membership in sources and manifest", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-uuid-case-"));
+    const sourcesPath = path.join(dir, "sources.json");
+    const manifestPath = path.join(dir, "manifest.json");
+    await fs.writeFile(sourcesPath, JSON.stringify({ version: 1, routers: [{
+      companyId: UNIT_COMPANY_ID.toUpperCase(), agentId: UNIT_AGENT_ID.toUpperCase(), sourcePath: "fixtures/router-AGENTS.md",
+    }] }));
+    const manifest = fixtureManifest();
+    manifest.routers[0]!.companyId = UNIT_COMPANY_ID.toUpperCase();
+    manifest.routers[0]!.agentId = UNIT_AGENT_ID.toUpperCase();
+    await fs.writeFile(manifestPath, JSON.stringify(manifest));
+    const input = { companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, entryFile: "AGENTS.md", content: Buffer.from(APPROVED) };
+    expect(() => assertRoutersManifestEntryAllowed(input, { sourcesPath, manifestPath })).not.toThrow();
+    expect(() => assertRoutersManifestEntryAllowed({ ...input, content: Buffer.from(`${APPROVED}x`) }, { sourcesPath, manifestPath }))
+      .toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } }));
+  });
+
+  it("every write entry point of the file store and instructions service is guard-wrapped", async () => {
+    const servicesDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../services");
+    const storeSource = await fs.readFile(path.join(servicesDir, "agent-file-store.ts"), "utf8");
+    const instructionsSource = await fs.readFile(path.join(servicesDir, "agent-instructions.ts"), "utf8");
+    const segment = (source: string, marker: string, next: string[]) => {
+      const start = source.indexOf(marker);
+      expect(start, marker).toBeGreaterThanOrEqual(0);
+      const ends = next.map((m) => source.indexOf(m, start + marker.length)).filter((i) => i > start);
+      return source.slice(start, ends.length ? Math.min(...ends) : undefined);
+    };
+    // Guarded write paths must call the manifest guard in their own body.
+    const guarded: Array<[string, string, string[]]> = [
+      [storeSource, "    rename: (input:", ["    write: (input:"]],
+      [storeSource, "    write: (input:", ["    apply: async"]],
+      [storeSource, "    apply: async", ["\n  };\n}"]],
+      [instructionsSource, "  async function updateBundle(", ["  async function writeFileUnversioned("]],
+      [instructionsSource, "  async function materializeManagedBundleUnversioned(", ["  async function materializeManagedBundle("]],
+    ];
+    for (const [source, marker, next] of guarded) {
+      expect(segment(source, marker, next), marker).toMatch(/RoutersManifest/);
+    }
+    // Entry points that must refuse entry writes outright instead.
+    expect(segment(instructionsSource, "  async function writeFileUnversioned(", ["  async function deleteFileUnversioned("]))
+      .toContain("INSTRUCTION_REVISION_REQUIRED");
+    expect(segment(instructionsSource, "  async function deleteFileUnversioned(", ["  // Reload configuration"]))
+      .toContain("Cannot delete the bundle entry file");
+    // The public surface is exactly the classified set: a new write entry
+    // point must extend this classification and the guard coverage.
+    const storeSurface = ["locked", "authorizeSave", "saveUnchanged", "download", "read", "rename", "write", "apply"];
+    for (const name of storeSurface) expect(storeSource).toContain(name);
+    const instructionsSurface = ["getManagedEntryFingerprint", "getFileDates", "getBundleLocation", "getBundle", "readFile", "updateBundle", "writeFile", "deleteFile", "exportFiles", "ensureManagedBundle", "materializeManagedBundle"];
+    for (const name of instructionsSurface) expect(instructionsSource).toContain(name);
+  });
+
   it("scopes router membership to the listed company", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-company-"));
     const sourcesPath = path.join(dir, "sources.json");
@@ -253,6 +378,11 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
 
   afterEach(async () => {
     delete process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP;
+    orderingHooks.flipBuffer = null;
+    orderingHooks.flipSourceContent = null;
+    orderingHooks.flipSourceDir = null;
+    orderingHooks.flipSourceContentOnRescan = null;
+    orderingHooks.sourceScans = 0;
   });
 
   const target = () => ({ companyId, agentId });
@@ -533,6 +663,72 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const reconciled = await builtIns.ensure(companyId, "reflection-coach");
     expect(reconciled.agentId).toBe(agentId);
     expect(await currentEntry()).toContain("You are Reflection Coach");
+  });
+
+  it("write path writes only the checked copy when the caller buffer mutates after validation", async () => {
+    const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
+    const buffer = Buffer.from(APPROVED, "utf8");
+    orderingHooks.flipBuffer = buffer;
+    const result = await files.write(
+      { companyId, agentId, path: entryFile, bytes: buffer, baseHash: currentHash },
+      actor,
+    );
+    expect(result.changed).toBe(true);
+    expect(await currentEntry()).toBe(APPROVED);
+  });
+
+  it("rename path writes only the checked copy when the caller buffer mutates after validation", async () => {
+    const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
+    const buffer = Buffer.from(APPROVED, "utf8");
+    orderingHooks.flipBuffer = buffer;
+    await files.rename(
+      { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: buffer, baseHash: currentHash },
+      actor,
+    );
+    expect((await readInstructionBytes(root, "AGENTS-moved.md"))?.toString("utf8")).toBe(APPROVED);
+  });
+
+  it("commit path stores only the checked bytes when the caller buffer mutates after validation", async () => {
+    const content = Buffer.from(APPROVED, "utf8");
+    orderingHooks.flipBuffer = content;
+    const receipt = await revisions.commit(
+      { ...target(), entryFile, content, baseRevisionId: await baseRevisionId(), source: "api" },
+      actor,
+    );
+    expect(receipt.revision.contentHash).toBe(sha256(APPROVED));
+    expect(await currentEntry()).toBe(APPROVED);
+  });
+
+  it("workspace apply merges only the captured snapshot when the source changes after validation", async () => {
+    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-apply-recapture-"));
+    await fs.cp(root, sourceDir, { recursive: true });
+    const baseline = await snapshotAgentFiles(root);
+    await fs.writeFile(path.join(sourceDir, entryFile), APPROVED);
+    orderingHooks.flipSourceDir = sourceDir;
+    orderingHooks.flipSourceContentOnRescan = `${APPROVED}unapproved`;
+    orderingHooks.flipSourceContent = `${APPROVED}unapproved`;
+    orderingHooks.sourceScans = 0;
+    await expect(files.apply({ companyId, agentId, sourceDir, baseline }, actor))
+      .rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
+    expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
+  it("selecting an existing supporting file as the entry validates its content", async () => {
+    const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
+    await files.write(
+      { companyId, agentId, path: "new-entry.md", bytes: Buffer.from("# Unapproved entry\n"), baseHash: null },
+      actor,
+    );
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await expect(agentInstructionsService(db).updateBundle(router!, { entryFile: "new-entry.md" }))
+      .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    await files.write(
+      { companyId, agentId, path: "approved-entry.md", bytes: Buffer.from(APPROVED), baseHash: null },
+      actor,
+    );
+    const selected = await agentInstructionsService(db).updateBundle(router!, { entryFile: "approved-entry.md" });
+    expect(selected.bundle.entryFile).toBe("approved-entry.md");
+    expect(currentHash).not.toBeNull();
   });
 
   it("the guard adds no database statements", async () => {

@@ -7,7 +7,7 @@ import { activityLog, agentFileRoots, agentInstructionHeads, agents, fileStorage
 import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstructionBytes, materializeInstructionBytes, createInstructionDirectory, resolveAgentsGid } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { assertRoutersManifestEntryAllowed } from "./routers-manifest-guard.js";
+import { assertRoutersManifestEntryAllowed, checkedRoutersManifestBytes } from "./routers-manifest-guard.js";
 
 const ENTRY_FILE_DEFAULT = "AGENTS.md";
 const MODE_KEY = "instructionsBundleMode";
@@ -643,8 +643,10 @@ export function agentInstructionsService(db?: Db) {
       const legacyInstructions = await readLegacyInstructions(agent, current.config);
       if (legacyInstructions.trim().length > 0) {
         await assertUnversionedEntry(agent, entryFile);
-        const content = Buffer.from(legacyInstructions, "utf8");
-        assertRoutersManifestEntryAllowed({ companyId: agent.companyId, agentId: agent.id, entryFile, content });
+        const content = checkedRoutersManifestBytes({
+          companyId: agent.companyId, agentId: agent.id, entryFile,
+          content: Buffer.from(legacyInstructions, "utf8"),
+        });
         await materializeInstructionBytes(managedRoot, entryFile, content, { gid });
       }
     }
@@ -710,6 +712,16 @@ export function agentInstructionsService(db?: Db) {
       await writeBundleFiles(nextRootPath, exported.files, { gid });
     }
     const refreshedFiles = existingFiles.length === 0 ? await listFilesRecursive(nextRootPath) : existingFiles;
+    // Selecting an existing file as the entry makes its current bytes the
+    // entry content: a listed router must pass the same digest check.
+    if (input.entryFile && nextEntryFile !== state.entryFile && refreshedFiles.includes(nextEntryFile)) {
+      assertRoutersManifestEntryAllowed({
+        companyId: agent.companyId,
+        agentId: agent.id,
+        entryFile: nextEntryFile,
+        content: await readInstructionBytes(nextRootPath, nextEntryFile) ?? Buffer.alloc(0),
+      });
+    }
     if (!refreshedFiles.includes(nextEntryFile)) {
       const nextEntryContent = exported.files[nextEntryFile] ?? exported.files[exported.entryFile] ?? "";
       assertRoutersManifestEntryAllowed({
