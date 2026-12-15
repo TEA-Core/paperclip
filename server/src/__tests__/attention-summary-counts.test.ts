@@ -487,7 +487,7 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       expect(statement, `${relation} statement`).toBeTruthy();
       const captured = await db.$client.unsafe(
         `EXPLAIN (FORMAT JSON) ${statement!.sql}`,
-        statement!.parameterValues,
+        statement!.parameterValues as Parameters<typeof db.$client.unsafe>[1],
       );
       const nodes: Array<Record<string, unknown>> = [];
       const collectNodes = (node: unknown): void => {
