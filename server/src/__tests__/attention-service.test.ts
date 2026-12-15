@@ -2200,7 +2200,6 @@ describeAttentionEmbeddedPostgres("attention service", () => {
       identifier: "ARN-2",
       title: "Blocker with a running record",
       status: "todo",
-      executionRunId: runId,
     });
     await db.insert(issueRelations).values({
       companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
