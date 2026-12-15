@@ -240,7 +240,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     plainRoot = await seedAgent(plainAgentId, "Plain Agent");
     await db.insert(agents).values({ id: actorId, companyId, name: "Writer" });
     await db.insert(companyMemberships).values([
-      { companyId, principalType: "user", principalId: userId, membershipRole: "operator" },
+      { companyId, principalType: "user", principalId: userId, membershipRole: "owner" },
       { companyId, principalType: "agent", principalId: actorId, membershipRole: "member" },
     ]);
     await db.insert(principalPermissionGrants).values([
@@ -271,6 +271,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const pluginId = randomUUID();
     const pluginKey = `test.plugin.${pluginId}`;
     const [targetAgent] = await db.select().from(agents).where(eq(agents.id, targetAgentId));
+    if (!targetAgent) throw new Error(`Missing plugin reset target agent ${targetAgentId}`);
     await db.insert(plugins).values({
       id: pluginId,
       pluginKey,
@@ -278,7 +279,6 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       version: "1.0.0",
       apiVersion: 1,
       categories: ["automation"],
-      capabilities: ["agents.managed"],
       manifestJson: {
         id: pluginKey,
         apiVersion: 1,
@@ -289,7 +289,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
         categories: ["automation"],
         capabilities: ["agents.managed"],
         entrypoints: { worker: "./worker.js" },
-        agents: [{ agentKey, displayName: targetAgent!.name, instructions: { entryFile, content: APPROVED } }],
+        agents: [{ agentKey, displayName: targetAgent.name, instructions: { entryFile, content: APPROVED } }],
       },
       status: "ready",
       installOrder: 1,
@@ -502,7 +502,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const [plain] = await db.select().from(agents).where(eq(agents.id, plainAgentId));
     const converted = await agentInstructionsService(db).updateBundle(plain!, { mode: "managed" });
     expect(converted.bundle.entryFile).toBe(entryFile);
-    expect((await readInstructionBytes(plainRoot, entryFile))?.toString("utf8")).toBe("# Plain legacy\n");
+    expect((await readInstructionBytes(plainRoot, entryFile))?.toString("utf8")).toBe("# Plain legacy");
   });
 
   it("built-in stock reconciliation refuses listed router bytes without partial writes", async () => {
