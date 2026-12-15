@@ -422,7 +422,7 @@ async function partitionDeferredStrandedSummaryCards(
   const companyIds = [...new Set(pageRows.map((row) => row.companyId))];
   const issueIds = pageRows.map((row) => row.issueId);
   const refusalRows = await db
-    .select({
+    .selectDistinctOn([activityLog.companyId, activityLog.entityId], {
       companyId: activityLog.companyId,
       entityId: activityLog.entityId,
       details: activityLog.details,
@@ -436,11 +436,15 @@ async function partitionDeferredStrandedSummaryCards(
         eq(activityLog.action, "issue.done_transition_ladder_refused"),
       ),
     )
-    .orderBy(desc(activityLog.createdAt), desc(activityLog.id));
+    .orderBy(
+      asc(activityLog.companyId),
+      asc(activityLog.entityId),
+      desc(activityLog.createdAt),
+      desc(activityLog.id),
+    );
   const refusedKeyByIssue = new Map<string, string | null>();
   for (const row of refusalRows) {
     const key = `${row.companyId}:${row.entityId}`;
-    if (refusedKeyByIssue.has(key)) continue;
     const cachedKey = row.details?.lastEvaluatedLadderStateKey
       ?? row.details?.ladderStateKey;
     refusedKeyByIssue.set(key, typeof cachedKey === "string" ? cachedKey : null);
