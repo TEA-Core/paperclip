@@ -13,7 +13,7 @@ This document records source ownership, producer coverage, and the evidence need
 | Decision | Open decision with a visible execution issue | Decision updated time |
 | Interaction | Pending board-visible interaction; newest ordinary confirmation or independent quality gate | Interaction updated time |
 | Recovery action | Active or escalated action owned by a user or board, with a visible source issue | Recovery updated time |
-| Blocker attention | Board unblock descriptor or non-live terminal blocker selected by the issue owner | Blocked transition or terminal issue updated time |
+| Blocker attention | Board/user unblock descriptor without a live blocker or eligible scheduled-monitor wait, or non-live terminal blocker selected by the issue owner | Blocked transition or terminal issue updated time |
 | Review | Human participant, user assignee, pending approval, or stalled review selected by the issue owner | Issue updated time |
 | Failed run | Failed or timed-out run with an exhaustion event, eligible agent and issue, and no newer matching run | Finished time, falling back to updated or created time |
 | Budget alert | Open hard incident, or soft incident meeting the existing 85 percent rounded threshold | Incident updated time |

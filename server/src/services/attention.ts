@@ -2277,6 +2277,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const blockedIssues = summaryOnly
         ? await issueService(db).listBlockerAttentionRoots(companyId, { status: "blocked", readCondition })
         : await issueService(db).list(companyId, { status: "blocked", includeBlockedBy: true, readCondition });
+      const blockedMonitorRoots = summaryOnly
+        ? null
+        : new Map(
+            (await issueService(db).listBlockerAttentionRoots(companyId, { status: "blocked", readCondition }))
+              .map((issue) => [issue.id, issue]),
+          );
       const countedBlockerAttention = summaryOnly
         ? await issueService(db).listBlockerAttention(companyId, blockedIssues)
         : null;
@@ -2294,7 +2300,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         monitorAttemptCount: number;
         executionPolicy: Record<string, unknown> | null;
       };
-      const typedBlockedIssues = blockedIssues as BlockedAttentionIssue[];
+      const typedBlockedIssues = blockedIssues.map((issue) => {
+        const monitorRoot = blockedMonitorRoots?.get(issue.id);
+        return monitorRoot
+          ? {
+              ...issue,
+              monitorNextCheckAt: monitorRoot.monitorNextCheckAt,
+              monitorAttemptCount: monitorRoot.monitorAttemptCount,
+              executionPolicy: monitorRoot.executionPolicy,
+            }
+          : issue;
+      }) as BlockedAttentionIssue[];
       const blockerAttentionOf = (issue: BlockedAttentionIssue) => countedBlockerAttention
         ? countedBlockerAttention.get(issue.id)
         : issue.blockerAttention;
@@ -2331,6 +2347,18 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const descriptor = issue.unblockDescriptor;
         const humanOwnerMatches = descriptor?.owner === "board"
           || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
+        const parkedWithLiveWait = Boolean(descriptor && humanOwnerMatches && parkedUnblockHasLiveWait({
+          blockerAttention: blockerAttentionOf(issue),
+          issue: {
+            assigneeAgentId: issue.assigneeAgentId,
+            assigneeUserId: issue.assigneeUserId,
+            status: issue.status,
+            monitorNextCheckAt: issue.monitorNextCheckAt ? new Date(issue.monitorNextCheckAt) : null,
+            monitorAttemptCount: issue.monitorAttemptCount,
+            executionPolicy: issue.executionPolicy,
+          },
+          now,
+        }));
         // A card parked on a board/user (operator) seat by its unblock
         // descriptor is waiting by design while a live wait holds (covered
         // blocker tree or a still-due monitor): it is not board work yet.
@@ -2338,18 +2366,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         // the descriptor card stays, so the valid wait is never silenced
         // without a wake path.
         if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)
-          && !parkedUnblockHasLiveWait({
-            blockerAttention: blockerAttentionOf(issue),
-            issue: {
-              assigneeAgentId: issue.assigneeAgentId,
-              assigneeUserId: issue.assigneeUserId,
-              status: issue.status,
-              monitorNextCheckAt: issue.monitorNextCheckAt ? new Date(issue.monitorNextCheckAt) : null,
-              monitorAttemptCount: issue.monitorAttemptCount,
-              executionPolicy: issue.executionPolicy,
-            },
-            now,
-          })) {
+          && !parkedWithLiveWait) {
           const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
           add(createItem({
             companyId,
@@ -2391,6 +2408,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
         const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
         const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
+        // A parked root with no separate blocker can otherwise nominate itself
+        // as the terminal blocker. Suppress only that duplicate representation;
+        // terminal blockers belonging to non-parked roots remain actionable.
+        if (terminalIssueId === issue.id && parkedWithLiveWait) continue;
         const terminalSummary = terminalBlockerSummaries.get(terminalIssueId)
           ?? (terminalIssueId === issue.id ? issueSummary ?? issue : null);
         if (!terminalSummary) continue;
