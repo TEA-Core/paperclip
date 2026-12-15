@@ -1003,7 +1003,11 @@ describeEmbeddedPostgres(
       let reapableId: string | null = null;
       try {
         for (let i = 0; i < 50; i++) {
-          const issueId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
+          const issueId = await seedStrandedGenerationTask({
+            companyId,
+            reviewerAgentId,
+            issueId: prefixId(1_000 + i),
+          });
           const stage1Id = randomUUID();
           const stage2Id = randomUUID();
           await db
@@ -1044,7 +1048,11 @@ describeEmbeddedPostgres(
         }, 30_000);
 
         // A newer reapable card arrives after the 50 deferred rows.
-        reapableId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
+        reapableId = await seedStrandedGenerationTask({
+          companyId,
+          reviewerAgentId,
+          issueId: tailId(1_000),
+        });
 
         const result = await reapStrandedSummaryGenerationIssues(db);
         expect(result).toEqual({ scanned: 1, terminalized: 1 });
