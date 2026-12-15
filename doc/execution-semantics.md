@@ -2563,7 +2563,7 @@ host-restart strand sweep, that rethrow fails startup.
 including a lost connection. It logs `startup host-restart strand sweep failed`
 and does not rethrow. Later startup steps still run. If those later steps
 succeed, startup can finish after that sweep fails. The log carries
-the issue identifier, the sweep name, and the error class and message. Writes
+the issue identifier, the sweep name, and only the error class and code, never the error message, card content or SQL parameters, and it is logged once per card, sweep and error class/code per process. Writes
 made earlier in the same iteration (recovery action, comment, wake) may
 already have persisted. The sweep continues with the remaining cards so
 startup can finish and the listener stays open.

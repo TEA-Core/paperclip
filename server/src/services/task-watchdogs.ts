@@ -2177,9 +2177,14 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         skipped: 0,
         watchdogIssueIds: [] as string[],
       };
+      const watchdogIdentifiers = rows.length === 0 ? new Map<string, string | null>() : new Map(
+        (await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
+          .where(inArray(issues.id, [...new Set(rows.map((row) => row.issueId))])))
+          .map((issue) => [issue.id, issue.identifier] as const),
+      );
       for (const row of rows) {
         result.checked += 1;
-        const completed = await runRecoverySweepIssue({ id: row.issueId }, "task_watchdogs.reconcile_task_watchdogs", async () => {
+        const completed = await runRecoverySweepIssue({ id: row.issueId, identifier: watchdogIdentifiers.get(row.issueId) ?? null }, "task_watchdogs.reconcile_task_watchdogs", async () => {
         const evaluated = await evaluateWatchdog(row, { runId: opts.runId ?? null, onDeferredDeadline: opts.onDeferredDeadline });
         if (evaluated.state === "triggered") {
           result.triggered += 1;

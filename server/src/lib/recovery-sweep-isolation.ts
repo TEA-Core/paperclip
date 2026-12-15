@@ -34,26 +34,49 @@ function isCanonicalWikiHandoffRefusal(error: unknown): boolean {
   );
 }
 
+const loggedRecoverySweepFailures = new Set<string>();
+
+export function resetRecoverySweepLogDedupeForTests(): void {
+  loggedRecoverySweepFailures.clear();
+}
+
+function safeErrorCode(err: unknown): string | null {
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  while (typeof current === "object" && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && /^[A-Za-z0-9_]{1,32}$/.test(code)) return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
 export function handleRecoverySweepIssueError(
   issue: { id: string; identifier?: string | null },
   sweep: RecoverySweepName,
   err: unknown,
 ): false {
   if (isTransientDbConnectionError(err)) throw err;
-  logger.error(
-    {
-      err,
-      errorClass: err instanceof Error ? err.constructor.name : typeof err,
-      errorMessage: err instanceof Error ? err.message : String(err),
-      issueId: issue.id,
-      identifier: issue.identifier ?? null,
-      sweep,
-      ...(isCanonicalWikiHandoffRefusal(err)
-        ? { refusalReason: "wiki_handoff_non_canonical_assignee" }
-        : {}),
-    },
-    "recovery sweep skipped a card after an error; writes made earlier in the same iteration (recovery action, comment, wake) may already have persisted",
-  );
+  const errorClass = err instanceof Error ? err.constructor.name : typeof err;
+  const errorCode = safeErrorCode(err);
+  const dedupeKey = `${sweep}:${issue.id}:${errorClass}:${errorCode ?? ""}`;
+  if (!loggedRecoverySweepFailures.has(dedupeKey)) {
+    loggedRecoverySweepFailures.add(dedupeKey);
+    logger.error(
+      {
+        errorClass,
+        errorCode,
+        issueId: issue.id,
+        identifier: issue.identifier ?? null,
+        sweep,
+        ...(isCanonicalWikiHandoffRefusal(err)
+          ? { refusalReason: "wiki_handoff_non_canonical_assignee" }
+          : {}),
+      },
+      "recovery sweep skipped a card after an error; writes made earlier in the same iteration (recovery action, comment, wake) may already have persisted",
+    );
+  }
   return false;
 }
 

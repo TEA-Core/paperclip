@@ -11071,6 +11071,7 @@ export function recoveryService(
   }) {
     const result = {
       cleared: 0,
+      skipped: 0,
       issueIds: [] as string[],
       terminalizedRunIds: [] as string[],
     };
@@ -11080,6 +11081,7 @@ export function recoveryService(
       .select({
         id: issues.id,
         companyId: issues.companyId,
+        identifier: issues.identifier,
         status: issues.status,
         checkoutRunId: issues.checkoutRunId,
         executionRunId: issues.executionRunId,
@@ -11265,7 +11267,7 @@ export function recoveryService(
       ))).map(row => row.runId));
 
     for (const issue of candidates) {
-      await runRecoverySweepIssue(issue, "recovery.sweep_stale_issue_locks", async () => {
+      const completed = await runRecoverySweepIssue(issue, "recovery.sweep_stale_issue_locks", async () => {
       const originalOwner = issue.executionRunId ? runById.get(issue.executionRunId) : undefined;
       // The pre-pass can lose its terminal write to the executor and observe a
       // newer terminal status. Do not test claim ownership using the old status.
@@ -11416,6 +11418,7 @@ export function recoveryService(
         );
       }
       });
+      if (!completed) result.skipped += 1;
     }
 
     // Every lock clear does not pass through the route's promotion hook
@@ -11477,10 +11480,11 @@ export function recoveryService(
       await promoteDeferredWakesAfterLockClear(promotionRun, [card.id]);
     }
 
-    if (result.cleared > 0 || result.terminalizedRunIds.length > 0) {
+    if (result.cleared > 0 || result.skipped > 0 || result.terminalizedRunIds.length > 0) {
       logger.warn(
         {
           cleared: result.cleared,
+          skipped: result.skipped,
           issueIds: result.issueIds,
           terminalizedRunIds: result.terminalizedRunIds,
         },
@@ -12710,6 +12714,7 @@ export function recoveryService(
       companyId: issueRecoveryActions.companyId,
       ownerAgentId: issueRecoveryActions.ownerAgentId,
       issueId: issues.id,
+      identifier: issues.identifier,
       issueStatus: issues.status,
       assigneeAgentId: issues.assigneeAgentId,
       monitorNextCheckAt: issues.monitorNextCheckAt,
@@ -12762,7 +12767,7 @@ export function recoveryService(
         });
       }
       } catch (err) {
-        handleRecoverySweepIssueError({ id: park.issueId }, "recovery.reconcile_dispatch_suppression_parks", err);
+        handleRecoverySweepIssueError({ id: park.issueId, identifier: park.identifier }, "recovery.reconcile_dispatch_suppression_parks", err);
       }
     }
     const windowStart = new Date(now.getTime() - DISPATCH_SUPPRESSED_PARK_SUSTAINED_MS);
@@ -13720,8 +13725,13 @@ export function recoveryService(
       .orderBy(asc(issueRecoveryActions.lastAttemptAt));
 
     result.checked = candidates.length;
+    const staleWakeIdentifiers = candidates.length === 0 ? new Map<string, string | null>() : new Map(
+      (await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
+        .where(inArray(issues.id, [...new Set(candidates.map((candidate) => candidate.sourceIssueId))])))
+        .map((row) => [row.id, row.identifier] as const),
+    );
     for (const candidate of candidates) {
-      await runRecoverySweepIssue({ id: candidate.sourceIssueId, identifier: null }, "recovery.reconcile_stale_recovery_action_wakes", async () => {
+      await runRecoverySweepIssue({ id: candidate.sourceIssueId, identifier: staleWakeIdentifiers.get(candidate.sourceIssueId) ?? null }, "recovery.reconcile_stale_recovery_action_wakes", async () => {
       const effectiveMaxAttempts = candidate.maxAttempts ?? MAX_RECOVERY_ACTION_SWEEP_ATTEMPTS;
 
       const sourceIssue = await db
@@ -14468,6 +14478,11 @@ export function recoveryService(
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
         ),
       );
+    const cancelledBlockerIdentifiers = openCancelledBlockerActions.length === 0 ? new Map<string, string | null>() : new Map(
+      (await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
+        .where(inArray(issues.id, [...new Set(openCancelledBlockerActions.map((action) => action.sourceIssueId))])))
+        .map((row) => [row.id, row.identifier] as const),
+    );
     for (const action of openCancelledBlockerActions) {
       try {
       const [source] = await db.select().from(issues).where(eq(issues.id, action.sourceIssueId));
@@ -14496,7 +14511,7 @@ export function recoveryService(
         resolutionNote,
       });
       } catch (err) {
-        handleRecoverySweepIssueError({ id: action.sourceIssueId }, "recovery.reconcile_cancelled_only_blocker_dependents", err);
+        handleRecoverySweepIssueError({ id: action.sourceIssueId, identifier: cancelledBlockerIdentifiers.get(action.sourceIssueId) ?? null }, "recovery.reconcile_cancelled_only_blocker_dependents", err);
       }
     }
 
@@ -14781,6 +14796,11 @@ export function recoveryService(
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
         ),
       );
+    const undispatchableIdentifiers = openUndispatchableActions.length === 0 ? new Map<string, string | null>() : new Map(
+      (await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
+        .where(inArray(issues.id, [...new Set(openUndispatchableActions.map((action) => action.sourceIssueId))])))
+        .map((row) => [row.id, row.identifier] as const),
+    );
     for (const action of openUndispatchableActions) {
       try {
       const [source] = await db
@@ -14817,7 +14837,7 @@ export function recoveryService(
         undispatchableAssignedSightCounts.delete(action.sourceIssueId);
       }
       } catch (err) {
-        handleRecoverySweepIssueError({ id: action.sourceIssueId }, "recovery.reconcile_undispatchable_assigned", err);
+        handleRecoverySweepIssueError({ id: action.sourceIssueId, identifier: undispatchableIdentifiers.get(action.sourceIssueId) ?? null }, "recovery.reconcile_undispatchable_assigned", err);
       }
     }
 

@@ -328,7 +328,8 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
       enqueueWakeup: vi.fn(async () => null),
       settleExplicitContinuationRetry: async () => { throw new Error("retry settlement failed"); },
     });
-    await assertSkipped("recovery.sweep_stale_issue_locks", failing, () => svc.sweepStaleIssueLocks());
+    const staleResult = await assertSkipped("recovery.sweep_stale_issue_locks", failing, () => svc.sweepStaleIssueLocks());
+    expect(staleResult).toMatchObject({ cleared: 1, skipped: 1 });
     expect(await sweepEffectApplied("recovery.sweep_stale_issue_locks", failing, seeded)).toBe(false);
     expect(await sweepEffectApplied("recovery.sweep_stale_issue_locks", ordinary, seeded)).toBe(true);
   });

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { HttpError } from "../errors.js";
-import { runRecoverySweepIssue } from "../lib/recovery-sweep-isolation.js";
+import { resetRecoverySweepLogDedupeForTests, runRecoverySweepIssue } from "../lib/recovery-sweep-isolation.js";
 import { logger } from "../middleware/logger.js";
 
 const REAL = {
@@ -14,8 +14,8 @@ const CARD = { id: "card-1", identifier: "TEST-1" };
 
 describe("recovery card isolation and exact Wiki refusal classification", () => {
   let errorSpy: MockInstance<typeof logger.error>;
-  beforeEach(() => { errorSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never); });
-  afterEach(() => { errorSpy.mockRestore(); });
+  beforeEach(() => { resetRecoverySweepLogDedupeForTests(); errorSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never); });
+  afterEach(() => { errorSpy.mockRestore(); resetRecoverySweepLogDedupeForTests(); });
 
   it.each([{ ...REAL }, { subGuard: REAL.subGuard, reason: REAL.reason }])("logs the canonical refusal reason for %j", async details => {
     await expect(runRecoverySweepIssue(CARD, SWEEP, async () => { throw new HttpError(422, "refused", details); })).resolves.toBe(false);
@@ -57,8 +57,10 @@ describe("recovery card isolation and exact Wiki refusal classification", () => 
     }
     expect(processed).toEqual(["ordinary"]);
     expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ err, issueId: CARD.id, sweep: SWEEP }), expect.stringContaining("skipped a card"),
+      expect.objectContaining({ issueId: CARD.id, sweep: SWEEP }), expect.stringContaining("skipped a card"),
     );
+    expect(errorSpy.mock.calls[0][0]).not.toHaveProperty("err");
+    expect(errorSpy.mock.calls[0][0]).not.toHaveProperty("errorMessage");
     expect(errorSpy.mock.calls[0][0]).not.toHaveProperty("refusalReason");
   });
 
