@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import { issueThreadInteractions } from "@paperclipai/db";
+import { issues, issueThreadInteractions } from "@paperclipai/db";
 import { and, desc, eq, or, sql } from "drizzle-orm";
 import {
   requestConfirmationAdoptionCarrierSchema,
@@ -113,8 +113,9 @@ function isInstructionConsentTargetKey(targetKey: string) {
   return targetKey.startsWith(legacyPrefix) && targetKey.length > legacyPrefix.length;
 }
 
-function namesAdoptionCarrier(payload: RequestConfirmationPayload) {
-  return requestConfirmationAdoptionCarrierSchema.safeParse(payload.adoptionCarrier).success;
+function adoptionCarrierIssueId(payload: RequestConfirmationPayload) {
+  const parsed = requestConfirmationAdoptionCarrierSchema.safeParse(payload.adoptionCarrier);
+  return parsed.success ? parsed.data.issueId : null;
 }
 
 function requestConfirmationResultConsumed(result: RequestConfirmationResult | null) {
@@ -264,18 +265,33 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
 
       const acceptedPayload = accepted.payload as RequestConfirmationPayload;
       const acceptedTargetKey = acceptedPayload.target?.type === "custom" ? acceptedPayload.target.key : null;
-      if (
-        acceptedTargetKey
-        && isInstructionConsentTargetKey(acceptedTargetKey)
-        && !namesAdoptionCarrier(acceptedPayload)
-      ) {
-        throw forbidden(
-          "Reflection Coach instruction-bundle mutations require the accepted confirmation to name an adoption carrier issue in payload.adoptionCarrier.issueId.",
-          {
-            code: REFLECTION_COACH_ADOPTION_CARRIER_REQUIRED,
-            targetKeys,
-          },
-        );
+      if (acceptedTargetKey && isInstructionConsentTargetKey(acceptedTargetKey)) {
+        const carrierIssueId = adoptionCarrierIssueId(acceptedPayload);
+        if (!carrierIssueId) {
+          throw forbidden(
+            "Reflection Coach instruction-bundle mutations require the accepted confirmation to name an adoption carrier issue in payload.adoptionCarrier.issueId.",
+            {
+              code: REFLECTION_COACH_ADOPTION_CARRIER_REQUIRED,
+              targetKeys,
+            },
+          );
+        }
+
+        const [carrier] = await db
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.id, carrierIssueId), eq(issues.companyId, input.companyId)))
+          .limit(1);
+
+        if (!carrier || carrier.status === "cancelled") {
+          throw forbidden(
+            "Reflection Coach instruction-bundle mutations require the adoption carrier issue to exist in the same company and not be cancelled.",
+            {
+              code: REFLECTION_COACH_ADOPTION_CARRIER_REQUIRED,
+              targetKeys,
+            },
+          );
+        }
       }
 
       const now = new Date();
