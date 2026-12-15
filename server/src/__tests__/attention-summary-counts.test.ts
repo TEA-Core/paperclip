@@ -477,23 +477,18 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
 
     // Plan pins for the active wake and run reads: capture both statements
     // from a logged list and require an index reach on their main tables.
-    meter.startLog();
+    meter.startLog({ stacks: true });
     await attentionService(db).list(company.companyId, options);
     const logged = meter.stopLog();
-    const planFor = async (needle: string, relation: string) => {
-      const statement = logged.find((entry) => entry.sql.includes(needle));
+    const classifierStatements = logged.filter((entry) => entry.stack?.includes("readIssueBlockerAttentionBatch"));
+    expect(classifierStatements.length).toBeGreaterThanOrEqual(3);
+    const [runStatement, wakeStatement] = classifierStatements.slice(-3, -1);
+    const planFor = async (statement: typeof runStatement, relation: string) => {
       expect(statement, `${relation} statement`).toBeTruthy();
-      const paramCount = Math.max(0, ...[...statement!.sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])));
-      const args = Array.from({ length: paramCount }, (_, index) => index === 0 ? `'${company.companyId}'::uuid` : "'idle'").join(", ");
-      let captured: unknown;
-      await db.$client.begin(async (tx) => {
-        await tx.unsafe(`PREPARE attention_path_pin AS ${statement!.sql}`);
-        captured = await tx.unsafe(`EXPLAIN (FORMAT JSON) EXECUTE attention_path_pin(${args})`);
-        await tx.unsafe("DEALLOCATE attention_path_pin");
-        throw new Error("rollback path plan fixture");
-      }).catch((error: unknown) => {
-        if (!(error instanceof Error) || error.message !== "rollback path plan fixture") throw error;
-      });
+      const captured = await db.$client.unsafe(
+        `EXPLAIN (FORMAT JSON) ${statement!.sql}`,
+        statement!.parameterValues,
+      );
       const nodes: Array<Record<string, unknown>> = [];
       const collectNodes = (node: unknown): void => {
         if (!node || typeof node !== "object") return;
@@ -507,8 +502,8 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       collectNodes((captured as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
       expect(nodes.some((node) => /Index/.test(String(node["Node Type"]))), relation).toBe(true);
     };
-    await planFor("agent_wakeup_requests", "agent_wakeup_requests");
-    await planFor("heartbeat_runs", "heartbeat_runs");
+    await planFor(runStatement, "heartbeat_runs");
+    await planFor(wakeStatement, "agent_wakeup_requests");
   }, 120_000);
 
   it("keeps the feed statement count constant across card counts and a five-deep manager chain", async () => {

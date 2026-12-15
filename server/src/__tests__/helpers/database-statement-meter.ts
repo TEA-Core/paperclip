@@ -1,7 +1,15 @@
 import net from "node:net";
 import type { Db } from "@paperclipai/db";
 
-export type MeteredStatement = { sql: string; parameters: number; rows: number; ms: number; inTransaction: boolean; stack?: string };
+export type MeteredStatement = {
+  sql: string;
+  parameters: number;
+  parameterValues: unknown[];
+  rows: number;
+  ms: number;
+  inTransaction: boolean;
+  stack?: string;
+};
 
 type Method = (this: unknown, ...args: unknown[]) => unknown;
 
@@ -43,7 +51,15 @@ export function meterDatabaseStatements(db: Db, databaseUrl: string) {
         if (inFlight === 0) totals.waits += 1;
         inFlight += 1;
         const pending = Reflect.apply(unsafe, this, args) as PromiseLike<{ length: number }>;
-        const entry: MeteredStatement = { sql: query, parameters: Array.isArray(args[1]) ? args[1].length : 0, rows: 0, ms: 0, inTransaction };
+        const parameterValues = Array.isArray(args[1]) ? [...args[1]] : [];
+        const entry: MeteredStatement = {
+          sql: query,
+          parameters: parameterValues.length,
+          parameterValues,
+          rows: 0,
+          ms: 0,
+          inTransaction,
+        };
         if (log && captureStacks) {
           const limit = Error.stackTraceLimit;
           Error.stackTraceLimit = 60;
