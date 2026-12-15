@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { logStartupHostRestartSweepFailure } from "../index.js";
 import { logger } from "../middleware/logger.js";
@@ -49,14 +48,5 @@ describe("startup host-restart sweep failure log site", () => {
     for (const secret of SECRETS) expect(serialized).not.toContain(secret);
     expect(serialized).not.toContain("Failed query");
     expect(serialized).not.toContain("params");
-  });
-
-  it("routes the host-restart sweep catch through the sanitized handler", () => {
-    const source = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
-    const sweepCall = source.indexOf("sweepHostRestartStrandedIssues()");
-    expect(sweepCall).toBeGreaterThan(-1);
-    const catchBlock = source.slice(sweepCall, sweepCall + 800);
-    expect(catchBlock).toContain("logStartupHostRestartSweepFailure(err)");
-    expect(catchBlock).not.toContain("{ err }");
   });
 });

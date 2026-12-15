@@ -2264,6 +2264,51 @@ describe("startServer feedback export wiring", () => {
     expect(repaired).toEqual([true]);
   });
 
+  it("sanitizes a transient host-restart sweep failure and continues startup", async () => {
+    const canaries = [
+      "SECRET_STARTUP_CARD_TITLE_XYZ",
+      "SECRET_STARTUP_CARD_DESCRIPTION_XYZ",
+      "SECRET_STARTUP_COMMENT_BODY_XYZ",
+      "SECRET_STARTUP_SQL_PARAM_XYZ",
+    ];
+    class PostgresError extends Error {
+      code = "CONNECTION_CLOSED";
+      constructor() {
+        super(`connection closed with param ${canaries[3]}`);
+        this.name = "PostgresError";
+      }
+    }
+    class DrizzleQueryError extends Error {
+      params = canaries.slice(0, 3);
+      constructor() {
+        super(
+          `Failed query: insert into issues (title, description) values ($1, $2) params: ${canaries[0]}, ${canaries[1]}`,
+          { cause: new PostgresError() },
+        );
+        this.name = "DrizzleQueryError";
+      }
+    }
+    heartbeatServiceMock.sweepHostRestartStrandedIssues.mockRejectedValueOnce(new DrizzleQueryError());
+    const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+    try {
+      await expect(startServer()).resolves.toBeDefined();
+      await settleStartupHousekeeping();
+
+      expect(heartbeatServiceMock.sweepHostRestartStrandedIssues).toHaveBeenCalledOnce();
+      expect(errorSpy).toHaveBeenCalledWith(
+        { errorClass: "DrizzleQueryError", errorCode: "CONNECTION_CLOSED" },
+        expect.stringContaining("startup host-restart strand sweep failed"),
+      );
+      const serialized = JSON.stringify(errorSpy.mock.calls);
+      for (const canary of canaries) expect(serialized).not.toContain(canary);
+      expect(serialized).not.toContain("Failed query");
+      expect(serialized).not.toContain("params");
+      expect(fakeServer.close).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
   it("keeps residual recovery independent after a partial hot-restart adoption", async () => {
     loadConfigMock.mockReturnValue(buildTestConfig({
       heartbeatSchedulerEnabled: true,
