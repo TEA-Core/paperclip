@@ -509,8 +509,8 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       // Measured cold: the first feed build this company ever sees, through
       // a fresh database client and meter, retention and queue writes
       // included.
-      const coldDb = createDb(tempDb.connectionString);
-      const coldMeter = meterDatabaseStatements(coldDb, tempDb.connectionString);
+      const coldDb = createDb(tempDb!.connectionString);
+      const coldMeter = meterDatabaseStatements(coldDb, tempDb!.connectionString);
       const coldBefore = coldMeter.read();
       await attentionService(coldDb).list(companyId, options);
       counts.push(coldMeter.read().statements - coldBefore.statements);
