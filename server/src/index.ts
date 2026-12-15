@@ -342,6 +342,13 @@ function initializeRuntimeConfigConsumers(config: ReturnType<typeof loadConfig>)
   }
 }
 
+export function logStartupHostRestartSweepFailure(err: unknown): void {
+  logger.error(
+    recoverySweepErrorLogSummary(err),
+    "startup host-restart strand sweep failed - it runs again on the next startup",
+  );
+}
+
 export async function startServer(): Promise<StartedServer> {
   const startupDatabase: StartupDatabaseTeardown = { close: null };
   try {
@@ -2198,10 +2205,7 @@ async function startServerWithDatabaseTeardown(
             );
           }
         } catch (err) {
-          logger.error(
-            recoverySweepErrorLogSummary(err),
-            "startup host-restart strand sweep failed - it runs again on the next startup",
-          );
+          logStartupHostRestartSweepFailure(err);
         }
 
         // SUP-13949: the startup pass is the one that matters most. A server
