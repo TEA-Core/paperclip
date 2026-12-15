@@ -366,7 +366,6 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
 
     const rootSql = recorded[0]!.sql;
     const plan = await db.$client.begin(async (tx) => {
-      await tx.unsafe("SET LOCAL enable_seqscan = off");
       await tx.unsafe(`PREPARE attention_roots_pin AS ${rootSql}`);
       const explained = await tx.unsafe(
         `EXPLAIN (FORMAT JSON) EXECUTE attention_roots_pin('${company.companyId}'::uuid, 'chat', 'channel', 'blocked', 'plugin:paperclipai.content-machine:case', 'plugin:paperclipai.content-machine:evaluation', 'plugin:paperclipai.content-machine:source-sync')`,
@@ -389,6 +388,63 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     collect((plan as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
     expect(planNodes.some((node) => node["Relation Name"] === "issues" && /Index/.test(String(node["Node Type"])))).toBe(true);
     expect(planNodes.some((node) => node["Relation Name"] === "issues" && node["Node Type"] === "Seq Scan")).toBe(false);
+  }, 120_000);
+
+  it("pins the exact statement counts of the public list and the summary", async () => {
+    const company = companies.plain!;
+    const options = { userId: company.userId, actor: actorOf(company) };
+    // Warm the retention and queue writes so the measured reads are pure.
+    await attentionService(db).summary(company.companyId, options);
+    const list = await metered(() => attentionService(db).list(company.companyId, options));
+    const summary = await metered(() => attentionService(db).summary(company.companyId, options));
+    // Exact operation-count pins: the blocked-root monitor fields and the
+    // one company roster read for blocked roots are part of these totals,
+    // so any extra per-card query breaks the pin instead of passing as a
+    // growth-only comparison.
+    expect(list.statements).toBe(108);
+    expect(summary.statements).toBe(84);
+
+    // Plan pin for the blocked-root agent roster read: capture its SQL from
+    // a logged summary and require an index reach, never a sequential scan
+    // of the agents table.
+    meter.startLog();
+    await attentionService(db).summary(company.companyId, options);
+    const rosterSql = meter.stopLog().find((statement) => statement.sql.includes("\"reports_to\"") && statement.sql.includes("from \"agents\"") && !statement.sql.includes(" in ($"))?.sql;
+    expect(rosterSql, "blocked-root roster statement").toBeTruthy();
+    const rosterParamCount = Math.max(0, ...[...(rosterSql as string).matchAll(/\$(\d+)/g)].map((match) => Number(match[1])));
+    const rosterArgs = Array.from({ length: rosterParamCount }, (_, index) => index === 0 ? `'${company.companyId}'::uuid` : "'idle'").join(", ");
+    // Prove the plan on a populated agents table inside a transaction that
+    // rolls back, so the shared fixture keeps its size for the other pins.
+    let rosterPlan: unknown;
+    await db.$client.begin(async (tx) => {
+      await tx.unsafe(`
+        insert into agents (id, company_id, name, role, status, adapter_type, adapter_config, runtime_config, permissions, created_at, updated_at)
+        select gen_random_uuid(), company_id, name || '-' || g, role, status, adapter_type, adapter_config, runtime_config, permissions, now(), now()
+        from agents, generate_series(1, 2000) as g
+        where company_id <> '${company.companyId}'::uuid
+        limit 2000`);
+      await tx.unsafe("ANALYZE agents");
+      await tx.unsafe(`PREPARE attention_roster_pin AS ${rosterSql}`);
+      rosterPlan = await tx.unsafe(`EXPLAIN (FORMAT JSON) EXECUTE attention_roster_pin(${rosterArgs})`);
+      await tx.unsafe("DEALLOCATE attention_roster_pin");
+      throw new Error("rollback roster plan fixture");
+    }).catch((error: unknown) => {
+      if (!(error instanceof Error) || error.message !== "rollback roster plan fixture") throw error;
+    });
+    expect(rosterPlan, "roster plan captured before rollback").toBeTruthy();
+    const rosterNodes: Array<Record<string, unknown>> = [];
+    const collectRoster = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      const record = node as Record<string, unknown>;
+      rosterNodes.push(record);
+      for (const value of Object.values(record)) {
+        if (Array.isArray(value)) value.forEach(collectRoster);
+        else collectRoster(value);
+      }
+    };
+    collectRoster((rosterPlan as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
+    expect(rosterNodes.some((node) => /^agents_/.test(String(node["Index Name"] ?? "")))).toBe(true);
+    expect(rosterNodes.some((node) => node["Relation Name"] === "agents" && node["Node Type"] === "Seq Scan")).toBe(false);
   }, 120_000);
 
   it("issues a fixed number of statements of its own, whatever the number of cards", async () => {

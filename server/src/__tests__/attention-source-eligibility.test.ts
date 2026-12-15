@@ -126,6 +126,8 @@ describe("seat-parked unblock live wait", () => {
     { name: "exhausted attempts", patch: { monitorAttemptCount: 1, executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), maxAttempts: 1 } } } },
     { name: "expired timeout", patch: { executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), timeoutAt: new Date(now).toISOString() } } } },
   ])("keeps the card visible for a $name monitor", ({ patch }) => {
-    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(patch), now })).toBe(false);
+    // Positive assignee proof, so each case reaches the guard it names
+    // instead of failing closed at the viability proof.
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(patch), assigneeViable: true, now })).toBe(false);
   });
 });

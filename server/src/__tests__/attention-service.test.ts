@@ -1957,6 +1957,45 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     expect(feed.countsBySourceKind.blocker_attention ?? 0).toBeGreaterThan(0);
   });
 
+  it("keeps a seat-parked descriptor visible when its in-progress blocker's owner reports to a terminated manager", async () => {
+    const { companyId } = await seedCompany("AMG");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const managerId = randomUUID();
+    const workerId = randomUUID();
+    await db.insert(agents).values({
+      id: managerId, companyId, name: "Terminated Manager", role: "manager", status: "terminated",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    await db.insert(agents).values({
+      id: workerId, companyId, name: "Worker Under Terminated Manager", role: "engineer", status: "idle",
+      reportsTo: managerId,
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "AMG-1",
+      title: "Parked on the board seat behind a manager-terminated worker",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "AMG-2",
+      title: "In progress but its owner cannot run",
+      status: "in_progress",
+      assigneeAgentId: workerId,
+    });
+    await db.insert(issueRelations).values({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention ?? 0).toBeGreaterThan(0);
+  });
+
   it("keeps a seat-parked descriptor visible when its monitor agent is paused, terminated, or from another company", async () => {
     const other = await seedCompany("AFR");
     for (const [index, status] of ["paused", "terminated"].entries()) {
