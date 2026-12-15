@@ -54,24 +54,25 @@ const manifest = {
   routers,
 };
 const rendered = `${JSON.stringify(manifest, null, 2)}\n`;
+const stable = (text) => {
+  try {
+    const parsed = JSON.parse(text);
+    return JSON.stringify({ version: parsed.version, routers: parsed.routers });
+  } catch {
+    return "";
+  }
+};
+const current = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, "utf8") : "";
 
 if (checkOnly) {
-  const current = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, "utf8") : "";
-  // Ignore volatile fields when checking freshness of the digests.
-  const stable = (text) => {
-    try {
-      const parsed = JSON.parse(text);
-      return JSON.stringify({ version: parsed.version, routers: parsed.routers });
-    } catch {
-      return "";
-    }
-  };
   if (stable(current) !== stable(rendered)) {
     console.error("routers-manifest.json is stale; run: node scripts/update-routers-manifest.mjs");
     process.exit(1);
   }
   console.log("routers-manifest.json is up to date.");
-} else {
+} else if (stable(current) !== stable(rendered)) {
   fs.writeFileSync(manifestPath, rendered);
   console.log(`Wrote routers-manifest.json (${routers.length} router(s), mainTip ${mainTip || "unknown"}).`);
+} else {
+  console.log("routers-manifest.json is unchanged.");
 }

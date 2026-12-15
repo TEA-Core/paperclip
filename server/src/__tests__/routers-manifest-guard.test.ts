@@ -7,15 +7,18 @@
  * M4 agent scoping removed -> "a non-router agent is unaffected"
  * M5 rename path skipped -> "a rename of the entry file cannot dodge the digest"
  * M6 unavailable reuses mismatch code -> "refuses with the distinct unavailable code"
- * Result: 6 of 6 mutants killed.
+ * M7 plugin reset exemption restored -> "a listed router plugin reset is refused and writes nothing"
+ * Result: 7 of 7 mutants killed.
  */
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, databaseStatementCount } from "@paperclipai/db";
-import { agents, authUsers, companies, companyMemberships, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, heartbeatRuns, plugins, pluginManagedResources, principalPermissionGrants } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import {
   getEmbeddedPostgresTestSupport,
@@ -36,6 +39,7 @@ import {
 
 const sha256 = (content: string) => createHash("sha256").update(content, "utf8").digest("hex");
 const APPROVED = "# Approved router entry\n";
+const execFileAsync = promisify(execFile);
 
 function fixtureManifest(mainTip = "a".repeat(40)) {
   return {
@@ -53,6 +57,20 @@ function fixtureManifest(mainTip = "a".repeat(40)) {
 }
 
 describe("routers manifest guard (unit)", () => {
+  it("does not rewrite unchanged generated router digests", async () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
+    const manifestPath = path.join(repoRoot, "routers-manifest.json");
+    const before = await fs.stat(manifestPath);
+    const content = await fs.readFile(manifestPath, "utf8");
+    await execFileAsync(process.execPath, [path.join(repoRoot, "scripts/update-routers-manifest.mjs")], {
+      cwd: repoRoot,
+      env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "f".repeat(40) },
+    });
+    const after = await fs.stat(manifestPath);
+    expect(await fs.readFile(manifestPath, "utf8")).toBe(content);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+  });
+
   it("lets a non-router agent through even when the manifest is missing", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-guard-"));
     const sourcesPath = path.join(dir, "sources.json");
@@ -187,6 +205,42 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const bytes = await readInstructionBytes(root, entryFile);
     return bytes?.toString("utf8") ?? null;
   }
+  async function bindPluginReset(targetAgentId: string, agentKey: string) {
+    const pluginId = randomUUID();
+    const pluginKey = `test.plugin.${pluginId}`;
+    const [targetAgent] = await db.select().from(agents).where(eq(agents.id, targetAgentId));
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["automation"],
+      capabilities: ["agents.managed"],
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Test plugin",
+        description: "Test plugin",
+        author: "Paperclip",
+        categories: ["automation"],
+        capabilities: ["agents.managed"],
+        entrypoints: { worker: "./worker.js" },
+        agents: [{ agentKey, displayName: targetAgent!.name, instructions: { entryFile, content: APPROVED } }],
+      },
+      status: "ready",
+      installOrder: 1,
+    });
+    await db.update(agents).set({ metadata: { paperclipManagedResource: {
+      pluginId, pluginKey, resourceKind: "agent", resourceKey: agentKey,
+    } } }).where(eq(agents.id, targetAgentId));
+    await db.insert(pluginManagedResources).values({
+      companyId, pluginId, pluginKey, resourceKind: "agent", resourceKey: agentKey,
+      resourceId: targetAgentId, defaultsJson: {},
+    });
+    return { type: "plugin" as const, pluginId, pluginKey, agentKey };
+  }
 
   it("accepts entry content that matches the manifest digest", async () => {
     const receipt = await revisions.commit(
@@ -273,6 +327,29 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(receipt.revision.contentHash).toBe(sha256("# Free-form entry\n"));
     const bytes = await readInstructionBytes(plainRoot, entryFile);
     expect(bytes?.toString("utf8")).toBe("# Free-form entry\n");
+  });
+
+  it("a listed router plugin reset is refused and writes nothing", async () => {
+    const pluginActor = await bindPluginReset(agentId, "fixture-router");
+    const baseline = await revisions.readForPluginReset(target(), pluginActor);
+    await expect(revisions.commitPluginReset({
+      ...target(), entryFile, content: `${APPROVED}x`, baseRevisionId: baseline.snapshot?.revision.id ?? null,
+      configuredEntryFile: baseline.configuredEntryFile,
+    }, pluginActor)).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await revisions.readCurrent(target(), actor)).toMatchObject({ revision: { contentHash: sha256("# Initial entry\n") } });
+  });
+
+  it("an unlisted plugin-managed agent reset still succeeds", async () => {
+    const pluginActor = await bindPluginReset(plainAgentId, "plain-agent");
+    const plainTarget = { companyId, agentId: plainAgentId };
+    const baseline = await revisions.readForPluginReset(plainTarget, pluginActor);
+    const receipt = await revisions.commitPluginReset({
+      ...plainTarget, entryFile, content: "# Plugin stock entry\n", baseRevisionId: baseline.snapshot?.revision.id ?? null,
+      configuredEntryFile: baseline.configuredEntryFile,
+    }, pluginActor);
+    expect(receipt.revision.contentHash).toBe(sha256("# Plugin stock entry\n"));
+    expect((await readInstructionBytes(plainRoot, entryFile))?.toString("utf8")).toBe("# Plugin stock entry\n");
   });
 
   it("the guard adds no database statements", async () => {
