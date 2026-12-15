@@ -10,6 +10,7 @@ import {
   heartbeatRuns,
   issueThreadInteractions,
   issues,
+  type Db,
 } from "@paperclipai/db";
 import { ISSUE_STATUSES, requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import {
@@ -27,6 +28,8 @@ const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 describeEmbeddedPostgres("changeConsentGateService", () => {
+  type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
@@ -524,19 +527,19 @@ describeEmbeddedPostgres("changeConsentGateService", () => {
   it.each([
     {
       label: "cancels the carrier",
-      apply: async (tx: ReturnType<typeof createDb>, carrierIssueId: string) => {
+      apply: async (tx: DbTransaction, carrierIssueId: string) => {
         await tx.update(issues).set({ status: "cancelled" }).where(eq(issues.id, carrierIssueId));
       },
     },
     {
       label: "moves the carrier to another company",
-      apply: async (tx: ReturnType<typeof createDb>, carrierIssueId: string, otherCompanyId: string) => {
+      apply: async (tx: DbTransaction, carrierIssueId: string, otherCompanyId: string) => {
         await tx.update(issues).set({ companyId: otherCompanyId }).where(eq(issues.id, carrierIssueId));
       },
     },
     {
       label: "deletes the carrier",
-      apply: async (tx: ReturnType<typeof createDb>, carrierIssueId: string) => {
+      apply: async (tx: DbTransaction, carrierIssueId: string) => {
         await tx.delete(issues).where(eq(issues.id, carrierIssueId));
       },
     },
@@ -556,7 +559,7 @@ describeEmbeddedPostgres("changeConsentGateService", () => {
         const updated = new Promise<void>((resolve) => { markUpdated = resolve; });
         const release = new Promise<void>((resolve) => { releaseOther = resolve; });
         const otherTx = otherDb.transaction(async (tx) => {
-          await apply(tx as ReturnType<typeof createDb>, carrierIssueId, otherCompanyId);
+          await apply(tx, carrierIssueId, otherCompanyId);
           markUpdated();
           await release;
         });
