@@ -354,7 +354,10 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       await classificationCost(companies.small!), await classificationCost(companies.large!),
     ];
     expect(large.result.totalCount).toBeGreaterThan(small.result.totalCount * 2.5);
-    expect(large.result.countsBySourceKind.blocker_attention).toBeGreaterThan(150);
+    // Seat-parked descriptor cards behind live (in_progress) blockers are
+    // waiting by design and no longer count, so the large fixture's 60 such
+    // cards (every tenth blocked task) drop out of this total.
+    expect(large.result.countsBySourceKind.blocker_attention).toBeGreaterThan(100);
     expect(large.result.countsBySourceKind.review).toBeGreaterThan(250);
     // The classifications read their related rows in batches, so their
     // statements grow with the tasks. Nothing else in the request does.

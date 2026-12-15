@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { collapsePendingConfirmationsToNewest } from "../services/attention-source-eligibility.js";
+import { collapsePendingConfirmationsToNewest, parkedUnblockHasLiveWait } from "../services/attention-source-eligibility.js";
 
 function confirmation(id: string, at: number, fields: {
   addresseeUserId?: string | null;
@@ -31,4 +31,48 @@ describe("pending confirmation selection", () => {
         .toEqual(["ordinary", "gate-a", "gate-b"]);
     },
   );
+});
+
+describe("seat-parked unblock live wait", () => {
+  const now = Date.parse("2026-07-23T18:30:00.000Z");
+
+  it("treats a covered blocker tree as a live wait", () => {
+    expect(parkedUnblockHasLiveWait({ blockerAttention: { state: "covered" }, now })).toBe(true);
+  });
+
+  it("treats a live blocker tree as a live wait even when another blocker needs attention", () => {
+    expect(parkedUnblockHasLiveWait({
+      blockerAttention: { state: "needs_attention", blockingTreeLive: true },
+      now,
+    })).toBe(true);
+    expect(parkedUnblockHasLiveWait({
+      blockerAttention: { state: "needs_attention", blockingTreeLive: false },
+      now,
+    })).toBe(false);
+  });
+
+  it("treats a still-due monitor as a live wait", () => {
+    expect(parkedUnblockHasLiveWait({
+      blockerAttention: { state: "needs_attention" },
+      monitorNextCheckAt: new Date(now + 60_000),
+      now,
+    })).toBe(true);
+  });
+
+  it.each(["needs_attention", "stalled", "none"])(
+    "keeps a %s card visible when no monitor is due",
+    (state) => {
+      expect(parkedUnblockHasLiveWait({ blockerAttention: { state }, now })).toBe(false);
+      expect(parkedUnblockHasLiveWait({
+        blockerAttention: { state },
+        monitorNextCheckAt: new Date(now - 60_000),
+        now,
+      })).toBe(false);
+    },
+  );
+
+  it("keeps the card visible when the wait cannot be proven", () => {
+    expect(parkedUnblockHasLiveWait({ blockerAttention: null, monitorNextCheckAt: "not-a-date", now })).toBe(false);
+    expect(parkedUnblockHasLiveWait({ now })).toBe(false);
+  });
 });

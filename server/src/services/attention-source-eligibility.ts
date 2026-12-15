@@ -187,3 +187,21 @@ export function terminalBlockerRequiresAttention<T extends { state?: string; blo
 ): attention is T & { state: "stalled" | "needs_attention" } {
   return Boolean(attention && !attention.blockingTreeLive && ["stalled", "needs_attention"].includes(attention.state ?? ""));
 }
+
+/**
+ * A blocked card parked by an unblock descriptor on a board/user (operator)
+ * seat is waiting by design while a live wait still holds: its blocker tree
+ * is `covered` (a blocker has a live owner, run, wake, or waiting path), or
+ * a scheduled monitor on the card itself is still due. Without either, the
+ * wait is not valid — the blocker owner may be dead or the monitor missing —
+ * and the card must stay on the attention feed.
+ */
+export function parkedUnblockHasLiveWait(input: {
+  blockerAttention?: { state?: string | null; blockingTreeLive?: boolean | null } | null;
+  monitorNextCheckAt?: Date | string | null;
+  now: number;
+}) {
+  const monitorAt = input.monitorNextCheckAt ? new Date(input.monitorNextCheckAt).getTime() : Number.NaN;
+  if (Number.isFinite(monitorAt) && monitorAt > input.now) return true;
+  return input.blockerAttention?.state === "covered" || input.blockerAttention?.blockingTreeLive === true;
+}

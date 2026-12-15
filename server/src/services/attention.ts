@@ -1,5 +1,5 @@
 import { attachProviderRetryChains, groupProviderLimits, providerHoldRuns, providerLimitForHold, recoveredProviderRuns, scheduledProviderWaits } from "./attention-provider-limits.js";
-import { recoveryActionAttentionCondition, WORKSPACE_VALIDATION_RECOVERY_CAUSE, MANUAL_REPAIR_REQUIRED_WAKE_POLICY, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, readRunIssueId, listFailedRunsWithNewerRun, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
+import { recoveryActionAttentionCondition, WORKSPACE_VALIDATION_RECOVERY_CAUSE, MANUAL_REPAIR_REQUIRED_WAKE_POLICY, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, readRunIssueId, listFailedRunsWithNewerRun, parkedUnblockHasLiveWait, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { approvalExecutionIssueCondition, firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -2290,6 +2290,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         } | null;
         unblockDescriptor?: { owner: { userId: string } | { agentId: string } | "board"; action: string } | null;
         blockedTransitionAt?: Date | null;
+        monitorNextCheckAt?: Date | string | null;
       };
       const typedBlockedIssues = blockedIssues as BlockedAttentionIssue[];
       const blockerAttentionOf = (issue: BlockedAttentionIssue) => countedBlockerAttention
@@ -2328,7 +2329,18 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const descriptor = issue.unblockDescriptor;
         const humanOwnerMatches = descriptor?.owner === "board"
           || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
-        if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
+        // A card parked on a board/user (operator) seat by its unblock
+        // descriptor is waiting by design while a live wait holds (covered
+        // blocker tree or a still-due monitor): it is not board work yet.
+        // When the wait is not live — dead blocker owner, missing monitor —
+        // the descriptor card stays, so the valid wait is never silenced
+        // without a wake path.
+        if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)
+          && !parkedUnblockHasLiveWait({
+            blockerAttention: blockerAttentionOf(issue),
+            monitorNextCheckAt: issue.monitorNextCheckAt,
+            now,
+          })) {
           const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
           add(createItem({
             companyId,
@@ -2388,6 +2400,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         ? new Map<string, number>()
         : await blockedWorkCountMap(db, companyId, [...terminalCandidates.keys()]);
       for (const [terminalIssueId, candidate] of terminalCandidates) {
+        // The blocked root's own still-due monitor is a live wait for the
+        // whole card (see the descriptor branch above), so its terminal
+        // blocker card waits with it instead of asking the board to act.
+        if (parkedUnblockHasLiveWait({ monitorNextCheckAt: candidate.issue.monitorNextCheckAt, now })) continue;
         const blockedTaskCount = blockedWorkCounts.get(terminalIssueId) ?? 0;
         const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
         const dedupKey = `blocker:${terminalIssueId}`;

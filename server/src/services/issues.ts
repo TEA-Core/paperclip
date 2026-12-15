@@ -4322,6 +4322,7 @@ const blockerAttentionRootSelect = {
   executionRunId: issues.executionRunId,
   unblockDescriptor: issues.unblockDescriptor,
   blockedTransitionAt: issues.blockedTransitionAt,
+  monitorNextCheckAt: issues.monitorNextCheckAt,
   createdAt: issues.createdAt,
   updatedAt: issues.updatedAt,
 };
