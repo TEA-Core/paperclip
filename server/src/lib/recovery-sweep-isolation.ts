@@ -73,6 +73,7 @@ const ALLOWED_DRIVER_CODES = new Set([
   "CONNECTION_CLOSED",
   "CONNECTION_ENDED",
   "CONNECTION_DESTROYED",
+  "23505",
 ]);
 
 function safeErrorClass(err: unknown): string {
@@ -91,17 +92,25 @@ function safeErrorClass(err: unknown): string {
 function safeErrorCode(err: unknown): string {
   const seen = new Set<unknown>();
   let current: unknown = err;
-  let sawCode = false;
   while (typeof current === "object" && current !== null && !seen.has(current)) {
     seen.add(current);
     const code = safeRead(current, "code");
     if (typeof code === "string") {
-      sawCode = true;
-      if (ALLOWED_DRIVER_CODES.has(code) || /^[0-9A-Z]{5}$/.test(code)) return code;
+      if (ALLOWED_DRIVER_CODES.has(code)) return code;
     }
     current = safeRead(current, "cause");
   }
-  return sawCode ? "other" : "none";
+  return "other";
+}
+
+export function recoverySweepErrorLogSummary(err: unknown): {
+  errorClass: string;
+  errorCode: string;
+} {
+  return {
+    errorClass: safeErrorClass(err),
+    errorCode: safeErrorCode(err),
+  };
 }
 
 export function handleRecoverySweepIssueError(
@@ -116,8 +125,7 @@ export function handleRecoverySweepIssueError(
     transient = false;
   }
   if (transient) throw err;
-  const errorClass = safeErrorClass(err);
-  const errorCode = safeErrorCode(err);
+  const { errorClass, errorCode } = recoverySweepErrorLogSummary(err);
   const failureKind = `${errorClass}:${errorCode}`;
   const cardKey = `${sweep}:${issue.id}`;
   let kinds = loggedRecoverySweepFailures.get(cardKey);

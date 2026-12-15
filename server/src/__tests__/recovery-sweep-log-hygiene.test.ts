@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import {
   RECOVERY_SWEEP_NAMES,
+  recoverySweepErrorLogSummary,
   resetRecoverySweepLogDedupeForTests,
   runRecoverySweepIssue,
 } from "../lib/recovery-sweep-isolation.js";
@@ -92,6 +93,41 @@ describe("recovery sweep log hygiene", () => {
     );
   });
 
+  it("sanitizes a transient database error after the sweep rethrows it", async () => {
+    const driverError = Object.assign(
+      new Error(`connection closed for ${SECRETS[0]}`),
+      { code: "CONNECTION_CLOSED", params: [SECRETS[1], SECRETS[2]] },
+    );
+    const transientError = new DrizzleQueryError();
+    Object.defineProperty(transientError, "cause", { value: driverError });
+
+    let caught: unknown;
+    try {
+      await runRecoverySweepIssue(
+        { id: "card-transient", identifier: "TEST-19" },
+        "recovery.host_restart_strand_sweep",
+        async () => { throw transientError; },
+      );
+    } catch (err) {
+      caught = err;
+      logger.error(
+        recoverySweepErrorLogSummary(err),
+        "startup host-restart strand sweep failed - it runs again on the next startup",
+      );
+    }
+
+    expect(caught).toBe(transientError);
+    expect(errorSpy).toHaveBeenCalledOnce();
+    expect(errorSpy).toHaveBeenCalledWith(
+      { errorClass: "DrizzleQueryError", errorCode: "CONNECTION_CLOSED" },
+      expect.stringContaining("startup host-restart strand sweep failed"),
+    );
+    const serialized = JSON.stringify(errorSpy.mock.calls);
+    for (const secret of SECRETS) expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain("Failed query");
+    expect(serialized).not.toContain("params");
+  });
+
   it.each([
     ["code", { get code() { throw new Error(SECRETS[0]); } }],
     ["constructor", Object.assign(new Error("x"), {})],
@@ -111,12 +147,12 @@ describe("recovery sweep log hygiene", () => {
 
   it("never logs content-bearing code or constructor-name canaries", async () => {
     const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
-    const codeCanary = Object.assign(new Error("x"), { code: "PARAM_VALUE_CANARY" });
+    const codeCanary = Object.assign(new Error("x"), { code: "ABCDE" });
     await expect(runRecoverySweepIssue({ id: "card-code-canary", identifier: "TEST-22" }, sweep, async () => { throw codeCanary; })).resolves.toBe(false);
     class CardTitleCanaryError extends Error {}
     await expect(runRecoverySweepIssue({ id: "card-class-canary", identifier: "TEST-23" }, sweep, async () => { throw new CardTitleCanaryError("x"); })).resolves.toBe(false);
     const serialized = JSON.stringify(errorSpy.mock.calls);
-    expect(serialized).not.toContain("PARAM_VALUE_CANARY");
+    expect(serialized).not.toContain("ABCDE");
     expect(serialized).not.toContain("CardTitleCanaryError");
     expect(errorSpy.mock.calls.map((call) => (call[0] as Record<string, unknown>).errorClass)).toContain("other");
     expect(errorSpy.mock.calls.map((call) => (call[0] as Record<string, unknown>).errorCode)).toContain("other");
