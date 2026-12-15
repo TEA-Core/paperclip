@@ -4047,6 +4047,17 @@ export function heartbeatService(
           return home;
         })(),
       };
+      // Fork-specific (firstmate_external): the adapter round-trips the workspace only for a
+      // worker (coding) epoch, which it reads from `context.firstmateActionClass`. The single
+      // authoritative signal is the workspace source the server itself realized for this run
+      // (project_primary or task_session); an agent_home run, and any value a wake payload
+      // supplied, keeps the current behaviour (the field stays absent, which the adapter
+      // treats as a supervisor epoch).
+      if (executionWorkspace.source === "project_primary" || executionWorkspace.source === "task_session") {
+        context.firstmateActionClass = "worker";
+      } else {
+        delete context.firstmateActionClass;
+      }
       context.paperclipWorkspaces = buildRunWorkspaceHints(resolvedWorkspace);
       // Emit exactly one requested-vs-synced observability line for the referenced-project set. A run
       // with no referenced project stays silent, so this adds no noise to the anchor-only default. The
