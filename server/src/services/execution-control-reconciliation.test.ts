@@ -1,7 +1,7 @@
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
 import { enableRunFailureReporting } from "../__tests__/helpers/run-failure-reporting.js";
 import { randomUUID } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -46,8 +46,11 @@ import {
   reapStrandedSummaryGenerationIssues,
   reapStaleExecutionOwnerLeases,
   reconcileAbandonedExecutionControl,
+  resetStrandedSummaryScanCursorForTests,
   SUMMARIZER_AGENT_ID,
 } from "./execution-control-reconciliation.js";
+import { drizzle } from "drizzle-orm/postgres-js";
+import type { Db } from "@paperclipai/db";
 import { getReviewLadderStateKey } from "./done-transition-guard.js";
 import { waitForPendingRunFailureReports } from "./run-failure-report.js";
 import { getConversationOwnershipBlocker } from "./conversation-continuation.js";
@@ -720,8 +723,11 @@ describeEmbeddedPostgres(
      * with the same columns the guard writes so large deferred backlogs can
      * be arranged without first evaluating every card through the live path.
      */
-    async function seedDeferredLadderCard() {
-      const issueId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
+    async function seedDeferredLadderCard(opts?: {
+      issueId?: string;
+      details?: (key: string) => Record<string, unknown>;
+    }) {
+      const issueId = await seedStrandedGenerationTask({ companyId, reviewerAgentId, issueId: opts?.issueId });
       const stage1Id = randomUUID();
       const stage2Id = randomUUID();
       await db
@@ -762,13 +768,92 @@ describeEmbeddedPostgres(
         action: "issue.done_transition_ladder_refused",
         entityType: "issue",
         entityId: issueId,
-        details: {
-          callingActor: "system:execution-control-reconciliation",
-          ladderStateKey: key,
-          lastEvaluatedLadderStateKey: key,
-        },
+        details: opts?.details
+          ? opts.details(key!)
+          : {
+              callingActor: "system:execution-control-reconciliation",
+              ladderStateKey: key,
+              lastEvaluatedLadderStateKey: key,
+            },
       });
       return issueId;
+    }
+
+    /** Deterministic ids so a seeded prefix always sorts before the tails. */
+    const prefixId = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
+    const tailId = (n: number) => `ffffffff-ffff-4fff-8fff-${n.toString(16).padStart(12, "0")}`;
+
+    /** A card the guard refuses every tick for landing debt, with no ladder key. */
+    async function seedPermanentRefusalCard(issueId: string) {
+      const id = await seedStrandedGenerationTask({ companyId, reviewerAgentId, issueId });
+      const past = new Date(Date.now() - 20 * 60_000);
+      await db.update(issues).set({ deliveryRequirement: "record_only", updatedAt: past }).where(eq(issues.id, id));
+      await db.insert(activityLog).values({
+        companyId, actorType: "system", actorId: "test", createdAt: past,
+        action: "issue.delivery_requirement_reclassified", entityType: "issue", entityId: id,
+        details: { landingCheckOwed: true, landingDebtDisposition: "outstanding" },
+      });
+      return id;
+    }
+
+    async function cleanupCards(ids: string[]) {
+      if (ids.length === 0) return;
+      await db.delete(activityLog).where(inArray(activityLog.entityId, ids));
+      // Delete, not just cancel: deterministic-id tests reuse the same ids.
+      await db.delete(issues).where(inArray(issues.id, ids));
+      resetStrandedSummaryScanCursorForTests();
+    }
+
+    /** Run ticks until both tails close; returns the tick count used. */
+    async function ticksUntilTailsClose(tailIds: string[], maxTicks: number) {
+      for (let tick = 1; tick <= maxTicks; tick++) {
+        await reapStrandedSummaryGenerationIssues(db);
+        const tails = await Promise.all(tailIds.map((id) => getIssue(id)));
+        if (tails.every((tail) => tail?.status === "done")) return tick;
+      }
+      return Number.POSITIVE_INFINITY;
+    }
+
+    /**
+     * Wrap the real db so a hook runs just before the Nth select from a
+     * table executes. This simulates the scan-to-read race (a row deleted
+     * or a read failing between the page scan and the batched deferral
+     * read) against the real service, without replacing it.
+     */
+    function withSelectHook(hook: (table: unknown, ordinal: number) => Promise<void>): Db {
+      const counts = new Map<unknown, number>();
+      const wrapBuilder = (builder: any, state: { table?: unknown; ordinal: number }): any => new Proxy(builder, {
+        get(target: any, prop: string | symbol) {
+          if (prop === "from") {
+            return (table: unknown) => {
+              const ordinal = (counts.get(table) ?? 0) + 1;
+              counts.set(table, ordinal);
+              state.table = table;
+              state.ordinal = ordinal;
+              return wrapBuilder(target.from(table), state);
+            };
+          }
+          if (prop === "then") {
+            return (onFulfilled: any, onRejected: any) => (async () => {
+              if (state.table !== undefined) await hook(state.table, state.ordinal);
+              return target.then(onFulfilled, onRejected);
+            })();
+          }
+          const value = target[prop];
+          if (typeof value !== "function") return value;
+          return (...args: any[]) => {
+            const result = value.apply(target, args);
+            return result && typeof result === "object" ? wrapBuilder(result, state) : result;
+          };
+        },
+      });
+      return new Proxy(db, {
+        get(target: any, prop: string | symbol) {
+          if (prop === "select") return (...args: any[]) => wrapBuilder(target.select(...args), { ordinal: 0 });
+          const value = target[prop];
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) as unknown as Db;
     }
 
     it.each([false, true])("enforces durable landing debt on a stranded record-only task (owed=%s)", async (owed) => {
@@ -977,33 +1062,218 @@ describeEmbeddedPostgres(
 
     it("refills past an oversized deferred backlog to reach a reapable tail", { timeout: 240_000 }, async () => {
       // More than five pages of deferred cards precede one reapable card.
-      // The scan must exhaust the deferred prefix rather than permanently
-      // restarting before the tail on every tick.
+      // One tick reads at most five pages, so the first tick cannot reach
+      // the tail; the cross-tick cursor lets the next tick continue past
+      // the examined prefix and reap it.
+      resetStrandedSummaryScanCursorForTests();
       const deferredIds: string[] = [];
       let reapableId: string | null = null;
       try {
         for (let i = 0; i < 260; i++) {
-          deferredIds.push(await seedDeferredLadderCard());
+          deferredIds.push(await seedDeferredLadderCard({ issueId: prefixId(i + 1) }));
         }
-        // Pin the reapable card after every deferred row: the refill orders
-        // by id, and random v4 ids would sort it anywhere in the window.
         reapableId = await seedStrandedGenerationTask({
           companyId,
           reviewerAgentId,
-          issueId: "ffffffff-ffff-ffff-ffff-ffffffffffff",
+          issueId: tailId(1),
         });
 
+        expect(await reapStrandedSummaryGenerationIssues(db)).toEqual({ scanned: 0, terminalized: 0 });
+        expect((await getIssue(reapableId))?.status).toBe("in_progress");
         const drained = await reapStrandedSummaryGenerationIssues(db);
         expect(drained).toEqual({ scanned: 1, terminalized: 1 });
         expect((await getIssue(reapableId))?.status).toBe("done");
       } finally {
-        // Same shared-database isolation as the test above: cancel everything
-        // seeded here so no later test sees it.
         const allIds = reapableId ? [...deferredIds, reapableId] : deferredIds;
-        if (allIds.length > 0) {
-          await db.delete(activityLog).where(inArray(activityLog.entityId, allIds));
-          await db.update(issues).set({ status: "cancelled" }).where(inArray(issues.id, allIds));
+        await cleanupCards(allIds);
+      }
+    });
+
+    it("pins the exact statement count of a bounded deferred-only tick", { timeout: 240_000 }, async () => {
+      // 260 deferred cards: tick 1 reads exactly five pages. Each page is
+      // one scan query, one batched refusal query and one batched issue
+      // query, plus one decision read per deferred card, plus the single
+      // unbound-lane scan. Any change to the page size, page cap, cursor
+      // comparison or batching changes this count and fails here.
+      resetStrandedSummaryScanCursorForTests();
+      const deferredIds: string[] = [];
+      try {
+        for (let i = 0; i < 260; i++) {
+          deferredIds.push(await seedDeferredLadderCard({ issueId: prefixId(i + 1) }));
         }
+        const queries: string[] = [];
+        const recorded = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: (query: string) => { queries.push(query); } } }) as unknown as Db;
+        const result = await reapStrandedSummaryGenerationIssues(recorded);
+        expect(result).toEqual({ scanned: 0, terminalized: 0 });
+        expect(queries).toHaveLength(266);
+        expect(queries.filter((query) => query.includes('from "activity_log"'))).toHaveLength(5);
+        // Tick 2 starts past the 250th deferred card: it reads the 10
+        // remaining deferred cards, wraps, and re-reads 200 head cards in
+        // the rest of its five pages. A cursor that re-includes its own
+        // boundary row reads one more card and changes this count.
+        queries.length = 0;
+        expect(await reapStrandedSummaryGenerationIssues(recorded)).toEqual({ scanned: 0, terminalized: 0 });
+        expect(queries).toHaveLength(226);
+      } finally {
+        await cleanupCards(deferredIds);
+      }
+    });
+
+    it.each([50, 51, 150, 300])("converges past %i cached deferred cards to reap both tails in bounded ticks", { timeout: 300_000 }, async (k) => {
+      resetStrandedSummaryScanCursorForTests();
+      const deferredIds: string[] = [];
+      const tailIds = [tailId(1), tailId(2)];
+      try {
+        for (let i = 0; i < k; i++) {
+          deferredIds.push(await seedDeferredLadderCard({ issueId: prefixId(i + 1) }));
+        }
+        for (const id of tailIds) {
+          await seedStrandedGenerationTask({ companyId, reviewerAgentId, issueId: id });
+        }
+        const maxTicks = Math.max(1, Math.ceil(Math.ceil((k + 2) / 50) / 5));
+        const ticks = await ticksUntilTailsClose(tailIds, maxTicks);
+        expect(ticks).toBeLessThanOrEqual(maxTicks);
+      } finally {
+        await cleanupCards([...deferredIds, ...tailIds]);
+      }
+    });
+
+    it.each([50, 51, 150, 300])("converges past %i permanent landing-debt refusals to reap both tails in bounded ticks", { timeout: 300_000 }, async (k) => {
+      resetStrandedSummaryScanCursorForTests();
+      const prefixIds: string[] = [];
+      const tailIds = [tailId(1), tailId(2)];
+      try {
+        for (let i = 0; i < k; i++) {
+          prefixIds.push(await seedPermanentRefusalCard(prefixId(i + 1)));
+        }
+        for (const id of tailIds) {
+          await seedStrandedGenerationTask({ companyId, reviewerAgentId, issueId: id });
+        }
+        const maxTicks = Math.ceil((k + 2) / 50);
+        const ticks = await ticksUntilTailsClose(tailIds, maxTicks);
+        expect(ticks).toBeLessThanOrEqual(maxTicks);
+      } finally {
+        await cleanupCards([...prefixIds, ...tailIds]);
+      }
+    });
+
+    it("collects exactly 50 candidates per tick from 51 eligible cards", { timeout: 180_000 }, async () => {
+      resetStrandedSummaryScanCursorForTests();
+      const ids: string[] = [];
+      try {
+        for (let i = 0; i < 51; i++) {
+          ids.push(await seedStrandedGenerationTask({ companyId, reviewerAgentId, issueId: prefixId(i + 1) }));
+        }
+        expect(await reapStrandedSummaryGenerationIssues(db)).toEqual({ scanned: 50, terminalized: 50 });
+        expect(await reapStrandedSummaryGenerationIssues(db)).toEqual({ scanned: 1, terminalized: 1 });
+      } finally {
+        await cleanupCards(ids);
+      }
+    });
+
+    it("does not defer an own-company card for a foreign-company refusal row", { timeout: 120_000 }, async () => {
+      resetStrandedSummaryScanCursorForTests();
+      const foreignCompanyId = randomUUID();
+      let issueId: string | null = null;
+      try {
+        await db.insert(companies).values({
+          id: foreignCompanyId,
+          name: "Foreign Refusal Company",
+          issuePrefix: `F${foreignCompanyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        });
+        issueId = await seedDeferredLadderCard();
+        const issue = await getIssue(issueId);
+        const key = await getReviewLadderStateKey(db, issue!);
+        // Remove the own-company refusal and leave only a foreign-company
+        // refusal row for the same issue id, carrying the matching key.
+        await db.delete(activityLog).where(eq(activityLog.entityId, issueId));
+        await db.insert(activityLog).values({
+          companyId: foreignCompanyId,
+          actorType: "system",
+          actorId: "done-transition-guard",
+          runId: null,
+          createdAt: new Date(),
+          action: "issue.done_transition_ladder_refused",
+          entityType: "issue",
+          entityId: issueId,
+          details: { ladderStateKey: key, lastEvaluatedLadderStateKey: key },
+        });
+        // Not deferred: the card is collected and the guard refuses it.
+        expect(await reapStrandedSummaryGenerationIssues(db)).toEqual({ scanned: 1, terminalized: 0 });
+        expect((await getIssue(issueId))?.status).toBe("in_progress");
+      } finally {
+        if (issueId) await cleanupCards([issueId]);
+        await db.delete(companies).where(eq(companies.id, foreignCompanyId));
+      }
+    });
+
+    it("prefers the last-evaluated ladder key over the original refusal key", { timeout: 120_000 }, async () => {
+      // Two single-card scenarios, so the two precedence directions cannot
+      // mask each other in one scanned count.
+      resetStrandedSummaryScanCursorForTests();
+      const deferredId = await seedDeferredLadderCard({
+        details: (key) => ({ ladderStateKey: "stale-original-key", lastEvaluatedLadderStateKey: key }),
+      });
+      try {
+        // The evaluated key matches the current state: the card defers.
+        expect(await reapStrandedSummaryGenerationIssues(db)).toEqual({ scanned: 0, terminalized: 0 });
+        expect((await getIssue(deferredId))?.status).toBe("in_progress");
+      } finally {
+        await cleanupCards([deferredId]);
+      }
+      resetStrandedSummaryScanCursorForTests();
+      const rearmedId = await seedDeferredLadderCard({
+        details: (key) => ({ ladderStateKey: key, lastEvaluatedLadderStateKey: "changed-evaluated-key" }),
+      });
+      try {
+        // The evaluated key no longer matches: the card is collected and
+        // the guard refuses it, even though the original key still matches.
+        expect(await reapStrandedSummaryGenerationIssues(db)).toEqual({ scanned: 1, terminalized: 0 });
+        expect((await getIssue(rearmedId))?.status).toBe("in_progress");
+      } finally {
+        await cleanupCards([rearmedId]);
+      }
+    });
+
+    it("skips a card deleted between the page scan and the batched issue read", { timeout: 120_000 }, async () => {
+      resetStrandedSummaryScanCursorForTests();
+      const issueId = await seedDeferredLadderCard();
+      try {
+        // Selects from issues: 1 = unbound scan, 2 = page scan, 3 = the
+        // batched deferral issue read. Delete the card just before the
+        // third one executes.
+        const hooked = withSelectHook(async (table, ordinal) => {
+          if (table === issues && ordinal === 3) {
+            await db.delete(issues).where(eq(issues.id, issueId));
+          }
+        });
+        expect(await reapStrandedSummaryGenerationIssues(hooked)).toEqual({ scanned: 0, terminalized: 0 });
+        expect(await getIssue(issueId)).toBeUndefined();
+      } finally {
+        await cleanupCards([issueId]);
+      }
+    });
+
+    it("fails the whole tick when the batched refusal read fails", { timeout: 120_000 }, async () => {
+      // Decision: a database error in the batched refusal read fails the
+      // whole tick. No card is closed on a deferral state that could not
+      // be read. The error is real: the activity table is renamed away in
+      // this disposable database and restored right after the call.
+      resetStrandedSummaryScanCursorForTests();
+      const issueId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
+      let renamed = false;
+      try {
+        await db.execute(sql`alter table activity_log rename to activity_log_saved_for_error_test`);
+        renamed = true;
+        await expect(reapStrandedSummaryGenerationIssues(db)).rejects.toThrow();
+        await db.execute(sql`alter table activity_log_saved_for_error_test rename to activity_log`);
+        renamed = false;
+        expect((await getIssue(issueId))?.status).toBe("in_progress");
+      } finally {
+        if (renamed) {
+          await db.execute(sql`alter table activity_log_saved_for_error_test rename to activity_log`);
+        }
+        await cleanupCards([issueId]);
       }
     });
 
