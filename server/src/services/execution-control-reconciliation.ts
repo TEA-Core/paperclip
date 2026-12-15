@@ -9,7 +9,7 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { randomUUID } from "node:crypto";
 import { logger } from "../middleware/logger.js";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -93,6 +93,18 @@ export const SUMMARIZER_AGENT_ID = "bf538a39-f705-4600-9918-f4c8a49bb0a7";
  * countable in the ghost-PASS census instead of a silent gap.
  */
 const EXECUTION_CONTROL_RECONCILIATION_ACTOR_ID = "system:execution-control-reconciliation";
+
+/** Candidate window per stranded-summary scan page — the historical per-tick window, unchanged. */
+const STRANDED_SUMMARY_SCAN_PAGE_SIZE = 50;
+/**
+ * Hard cap on scan pages per stranded-summary tick. The deferral filter
+ * needs per-card reads (latest refusal plus a ladder-state key that folds in
+ * a decision-table lookup), so it cannot move into the scan query; without a
+ * refill, deferred rows fill the window and starve newer cards. The cap
+ * bounds per-tick cost no matter how large the deferred backlog grows, and
+ * rows past the cap wait for the next 30s tick.
+ */
+const STRANDED_SUMMARY_SCAN_MAX_PAGES = 5;
 
 /** The run→issue link used by the dispatch path (§2a disjuncts 1 and 4). */
 const HEARTBEAT_RUN_ISSUE_ID = sql<string>`coalesce(
@@ -370,11 +382,55 @@ async function reapUnboundSummaryGenerationIssues(
  * Legacy keyless rows therefore converge on the first refused evaluation even
  * after the audit cap is exhausted. Keys do not expire or compare clocks.
  *
+ * The deferral check needs per-card reads, so it runs after the scan query.
+ * The scan therefore pages in stable id order and refills the window past
+ * deferred cards until the candidate limit is met or the scan is exhausted
+ * (bounded by `STRANDED_SUMMARY_SCAN_MAX_PAGES`), so deferred rows can never
+ * occupy the whole window and starve newer cards.
+ *
  * Recovery evidence from a decision-only approval is returned with the other
  * close audits and persisted inside the successful close transaction, after
  * the settle read. It cannot keep its own close perpetually unsettled. The
  * quiet-window reference time is read from the database, not the app clock.
  */
+/**
+ * True when the card defers this tick: its latest ladder refusal evaluated
+ * exactly the ladder state the card is still in (see the
+ * `reapStrandedSummaryGenerationIssues` docblock). Any state change re-arms
+ * the card; a keyless legacy refusal never defers. A card whose row is gone
+ * defers as well — there is nothing left to reap.
+ */
+async function isStrandedSummaryCardDeferred(
+  db: Db,
+  candidate: { issueId: string; companyId: string },
+): Promise<boolean> {
+  const [latestRefusal] = await db
+    .select({ details: activityLog.details })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, candidate.companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, candidate.issueId),
+        eq(activityLog.action, "issue.done_transition_ladder_refused"),
+      ),
+    )
+    .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
+    .limit(1);
+  const cachedKey = latestRefusal?.details?.lastEvaluatedLadderStateKey
+    ?? latestRefusal?.details?.ladderStateKey;
+  const refusedKey = typeof cachedKey === "string" ? cachedKey : null;
+  if (refusedKey === null) return false;
+  const [currentIssue] = await db
+    .select()
+    .from(issues)
+    .where(and(eq(issues.id, candidate.issueId), eq(issues.companyId, candidate.companyId)))
+    .limit(1);
+  if (!currentIssue) return true;
+  const currentKey = await getReviewLadderStateKey(db, currentIssue);
+  return currentKey === refusedKey;
+}
+
 export async function reapStrandedSummaryGenerationIssues(
   db: Db,
   now = new Date(),
@@ -382,69 +438,58 @@ export async function reapStrandedSummaryGenerationIssues(
   // Unbound token-bearing tasks first, so they end `cancelled` rather than
   // `done` by the continuation-path class below.
   const unboundReaping = await reapUnboundSummaryGenerationIssues(db, now);
-  const scannedCandidates = await db
-    .select({
-      issueId: issues.id,
-      companyId: issues.companyId,
-      status: issues.status,
-    })
-    .from(issues)
-    .where(
-      and(
-        eq(issues.assigneeAgentId, SUMMARIZER_AGENT_ID),
-        notInArray(issues.status, ["done", "cancelled"]),
-        isNull(issues.monitorNextCheckAt),
-        sql`not exists (
-          select 1
-          from ${issueThreadInteractions}
-          where ${issueThreadInteractions.companyId} = ${issues.companyId}
-            and ${issueThreadInteractions.issueId} = ${issues.id}
-            and ${issueThreadInteractions.status} = 'pending'
-        )`,
-        sql`not exists (
-          select 1
-          from ${issueRecoveryActions}
-          where ${issueRecoveryActions.companyId} = ${issues.companyId}
-            and ${issueRecoveryActions.sourceIssueId} = ${issues.id}
-            and ${issueRecoveryActions.status} in ('active', 'escalated')
-        )`,
-      ),
-    )
-    .limit(50);
-
-  // Defer only cards whose latest ladder refusal evaluated exactly the
-  // ladder state the card is still in (see the docblock above). Any state
-  // change re-arms the card; a keyless legacy refusal never defers.
-  const candidates: typeof scannedCandidates = [];
-  for (const candidate of scannedCandidates) {
-    const [latestRefusal] = await db
-      .select({ details: activityLog.details })
-      .from(activityLog)
+  // The deferral check needs per-card reads, so it runs after the scan query
+  // and a fixed limit would let deferred rows occupy the whole window and
+  // starve newer cards. Page the scan in stable id order and refill the
+  // window past deferred cards until the limit is met or the scan is
+  // exhausted; the page cap bounds per-tick cost and the remainder waits
+  // for the next tick. What counts as deferred is unchanged.
+  const candidates: { issueId: string; companyId: string; status: string }[] = [];
+  let afterId: string | null = null;
+  for (
+    let page = 0;
+    page < STRANDED_SUMMARY_SCAN_MAX_PAGES && candidates.length < STRANDED_SUMMARY_SCAN_PAGE_SIZE;
+    page++
+  ) {
+    const pageRows = await db
+      .select({
+        issueId: issues.id,
+        companyId: issues.companyId,
+        status: issues.status,
+      })
+      .from(issues)
       .where(
         and(
-          eq(activityLog.companyId, candidate.companyId),
-          eq(activityLog.entityType, "issue"),
-          eq(activityLog.entityId, candidate.issueId),
-          eq(activityLog.action, "issue.done_transition_ladder_refused"),
+          eq(issues.assigneeAgentId, SUMMARIZER_AGENT_ID),
+          notInArray(issues.status, ["done", "cancelled"]),
+          isNull(issues.monitorNextCheckAt),
+          afterId ? gt(issues.id, afterId) : undefined,
+          sql`not exists (
+            select 1
+            from ${issueThreadInteractions}
+            where ${issueThreadInteractions.companyId} = ${issues.companyId}
+              and ${issueThreadInteractions.issueId} = ${issues.id}
+              and ${issueThreadInteractions.status} = 'pending'
+          )`,
+          sql`not exists (
+            select 1
+            from ${issueRecoveryActions}
+            where ${issueRecoveryActions.companyId} = ${issues.companyId}
+              and ${issueRecoveryActions.sourceIssueId} = ${issues.id}
+              and ${issueRecoveryActions.status} in ('active', 'escalated')
+          )`,
         ),
       )
-      .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
-      .limit(1);
-    const cachedKey = latestRefusal?.details?.lastEvaluatedLadderStateKey
-      ?? latestRefusal?.details?.ladderStateKey;
-    const refusedKey = typeof cachedKey === "string" ? cachedKey : null;
-    if (refusedKey === null) {
+      .orderBy(asc(issues.id))
+      .limit(STRANDED_SUMMARY_SCAN_PAGE_SIZE);
+    if (pageRows.length === 0) break;
+    afterId = pageRows[pageRows.length - 1]!.issueId;
+    for (const candidate of pageRows) {
+      if (candidates.length >= STRANDED_SUMMARY_SCAN_PAGE_SIZE) break;
+      if (await isStrandedSummaryCardDeferred(db, candidate)) continue;
       candidates.push(candidate);
-      continue;
     }
-    const [currentIssue] = await db
-      .select()
-      .from(issues)
-      .where(and(eq(issues.id, candidate.issueId), eq(issues.companyId, candidate.companyId)))
-      .limit(1);
-    if (!currentIssue) continue;
-    const currentKey = await getReviewLadderStateKey(db, currentIssue);
-    if (currentKey !== refusedKey) candidates.push(candidate);
+    if (pageRows.length < STRANDED_SUMMARY_SCAN_PAGE_SIZE) break;
   }
 
   let terminalized = 0;

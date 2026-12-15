@@ -846,6 +846,75 @@ describeEmbeddedPostgres(
       await db.delete(issues).where(eq(issues.id, issueId));
     });
 
+    it("refills the scan window past deferred cards so a newer reapable card is not starved", { timeout: 180_000 }, async () => {
+      // 50 deferred cards: each carries a review ladder whose current stage
+      // has no recorded decision, so one reaper pass refuses all of them and
+      // records a durable refusal row per card. A second pass then defers
+      // every one of them — and with a fixed limit-50 scan those 50 deferred
+      // rows fill the whole scan window, starving any newer reapable card
+      // that sorts after them.
+      const deferredIds: string[] = [];
+      let reapableId: string | null = null;
+      try {
+        for (let i = 0; i < 50; i++) {
+          const issueId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
+          const stage1Id = randomUUID();
+          const stage2Id = randomUUID();
+          await db
+            .update(issues)
+            .set({
+              executionPolicy: {
+                mode: "normal",
+                commentRequired: true,
+                stages: [
+                  { id: stage1Id, type: "review", participants: [{ type: "agent", agentId: reviewerAgentId }] },
+                  { id: stage2Id, type: "review", participants: [{ type: "agent", agentId: reviewerAgentId }] },
+                ],
+              },
+              executionState: {
+                status: "pending",
+                currentStageId: stage2Id,
+                currentStageIndex: 1,
+                currentStageType: "review",
+                currentParticipant: { type: "agent", agentId: reviewerAgentId, userId: null },
+                returnAssignee: { type: "agent", agentId: SUMMARIZER_AGENT_ID, userId: null },
+                completedStageIds: [stage1Id],
+                skippedStageIds: [],
+                lastDecisionId: null,
+                lastDecisionOutcome: null,
+                pendingSince: new Date(Date.now() - 60_000).toISOString(),
+              },
+            })
+            .where(eq(issues.id, issueId));
+          deferredIds.push(issueId);
+        }
+
+        expect(await reapStrandedSummaryGenerationIssues(db)).toEqual({ scanned: 50, terminalized: 0 });
+        // The refusal audits are written fire-and-forget; wait until every
+        // card's refusal has landed so the deferral filter sees all 50.
+        await vi.waitFor(async () => {
+          const rows = await db.select().from(activityLog).where(inArray(activityLog.entityId, deferredIds));
+          expect(rows.filter((row) => row.action === "issue.done_transition_ladder_refused")).toHaveLength(50);
+        }, 30_000);
+
+        // A newer reapable card arrives after the 50 deferred rows.
+        reapableId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
+
+        const result = await reapStrandedSummaryGenerationIssues(db);
+        expect(result).toEqual({ scanned: 1, terminalized: 1 });
+        expect((await getIssue(reapableId))?.status).toBe("done");
+      } finally {
+        // This describe shares one database and isolates with fresh rows, so
+        // cards this test deliberately leaves non-terminal would inflate every
+        // later test's candidate count. Cancel everything seeded here.
+        const allIds = reapableId ? [...deferredIds, reapableId] : deferredIds;
+        if (allIds.length > 0) {
+          await db.delete(activityLog).where(inArray(activityLog.entityId, allIds));
+          await db.update(issues).set({ status: "cancelled" }).where(inArray(issues.id, allIds));
+        }
+      }
+    });
+
     it("re-arms after a later ladder approval even when the refusal audit row is timestamped after the card update", async () => {
       const issueId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
       const stage1Id = randomUUID();
