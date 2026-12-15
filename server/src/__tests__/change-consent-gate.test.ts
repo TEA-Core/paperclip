@@ -588,6 +588,104 @@ describeEmbeddedPostgres("changeConsentGateService", () => {
     },
   );
 
+  it.each([
+    {
+      label: "cancels the carrier",
+      apply: async (moverDb: Db, carrierIssueId: string) => {
+        await moverDb.update(issues).set({ status: "cancelled" }).where(eq(issues.id, carrierIssueId));
+      },
+    },
+    {
+      label: "moves the carrier to another company",
+      apply: async (moverDb: Db, carrierIssueId: string, otherCompanyId: string) => {
+        await moverDb.update(issues).set({ companyId: otherCompanyId }).where(eq(issues.id, carrierIssueId));
+      },
+    },
+    {
+      label: "deletes the carrier",
+      apply: async (moverDb: Db, carrierIssueId: string) => {
+        await moverDb.delete(issues).where(eq(issues.id, carrierIssueId));
+      },
+    },
+  ])(
+    "holds the carrier row lock while consuming, so another connection that $label waits until the consent is spent",
+    async ({ apply }) => {
+      const { companyId, coachId, sourceRunId, proposalIssueId } = await seedGateFixture();
+      const otherCompanyId = await seedOtherCompany();
+      const carrierIssueId = await seedCarrierIssue(companyId, "in_review");
+      const { interactionId, targetKey } = await seedInstructionInteraction({
+        companyId, coachId, sourceRunId, proposalIssueId, carrierIssueId,
+      });
+      const actorRunId = randomUUID();
+      const holderDb = createDb(tempDb!.connectionString);
+      const moverDb = createDb(tempDb!.connectionString);
+      try {
+        // The holder locks the interaction row, so the gate blocks at its
+        // consume update after it has taken the carrier row lock.
+        let markHeld!: () => void;
+        let releaseHolder!: () => void;
+        const held = new Promise<void>((resolve) => { markHeld = resolve; });
+        const release = new Promise<void>((resolve) => { releaseHolder = resolve; });
+        const holderTx = holderDb.transaction(async (tx) => {
+          await tx
+            .select({ id: issueThreadInteractions.id })
+            .from(issueThreadInteractions)
+            .where(eq(issueThreadInteractions.id, interactionId))
+            .for("update");
+          markHeld();
+          await release;
+        });
+        holderTx.catch(() => {});
+        await held;
+
+        let gateSettled = false;
+        const gate = changeConsentGateService(db).assertConsented({
+          companyId, actorAgentId: coachId, actorRunId, targetKeys: [targetKey],
+        }).then(
+          (value) => { gateSettled = true; return value; },
+          (error) => { gateSettled = true; throw error; },
+        );
+        gate.catch(() => {});
+
+        // Wait until the gate actually holds the carrier row lock.
+        let carrierLocked = false;
+        for (let attempt = 0; attempt < 100 && !carrierLocked; attempt += 1) {
+          const rows = await db.execute(
+            sql`SELECT 1 FROM pg_locks WHERE relation = 'issues'::regclass AND mode = 'RowShareLock' AND granted LIMIT 1`,
+          );
+          carrierLocked = rows.length > 0;
+          if (!carrierLocked) await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        expect(carrierLocked).toBe(true);
+        expect(gateSettled).toBe(false);
+
+        let moverSettled = false;
+        const mover = apply(moverDb, carrierIssueId, otherCompanyId).then(
+          () => { moverSettled = true; },
+          () => { moverSettled = true; },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(moverSettled).toBe(false);
+        expect(gateSettled).toBe(false);
+
+        releaseHolder();
+        await expect(gate).resolves.toMatchObject({ interactionId });
+        await holderTx;
+        await mover;
+        expect(moverSettled).toBe(true);
+
+        const [stored] = await db
+          .select({ result: issueThreadInteractions.result })
+          .from(issueThreadInteractions)
+          .where(eq(issueThreadInteractions.id, interactionId));
+        expect(stored?.result).toMatchObject({ consumedByRunId: actorRunId, outcome: "accepted" });
+      } finally {
+        await holderDb.$client.end({ timeout: 1 });
+        await moverDb.$client.end({ timeout: 1 });
+      }
+    },
+  );
+
   it("pins the success path to exactly three database statements", async () => {
     const { companyId, coachId, sourceRunId, proposalIssueId } = await seedGateFixture();
     const carrierIssueId = await seedCarrierIssue(companyId, "in_review");
