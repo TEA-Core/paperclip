@@ -13484,6 +13484,14 @@ export function issueService(
          * without writing an assignee. Never a column; never from a request body.
          */
         boardStageDecision?: boolean;
+        /**
+         * Internal only. Set by recovery monitor writers on a write that only
+         * changes the monitor columns (executionPolicy.monitor, the flat
+         * monitor columns, and the monitor subtree of executionState) of a
+         * Wiki handoff, with a non-empty reason naming why. Never a column;
+         * never from a request body.
+         */
+        wikiHandoffMonitorWriteReason?: string;
         companyGuard?: string;
         /**
          * Internal only. Optimistic concurrency token for PATCH /api/issues/:id.
@@ -13609,6 +13617,7 @@ export function issueService(
         expectedUpdatedAt,
         workflowControlledAssignment,
         boardStageDecision,
+        wikiHandoffMonitorWriteReason,
         workspaceSelectionActor,
         expectedExecutionPolicy,
         expectedStatusVersion,
@@ -14329,13 +14338,74 @@ export function issueService(
           }
         }
         const presentWriteKeys = Object.entries(data)
-          .filter(([, value]) => value !== undefined)
+          .filter(([key, value]) => key !== "wikiHandoffMonitorWriteReason" && value !== undefined)
           .map(([key]) => key);
+        // N2: an own executionPolicy key counts even when its value is
+        // undefined, because the normalization above writes null for it; an
+        // absent-valued key must not slip past the allow-list below.
+        if (
+          Object.prototype.hasOwnProperty.call(data, "executionPolicy") &&
+          !presentWriteKeys.includes("executionPolicy")
+        ) {
+          presentWriteKeys.push("executionPolicy");
+        }
         const fieldlessWrite =
           isFieldlessIssueWrite(data) &&
           !Object.prototype.hasOwnProperty.call(data, "executionPolicy");
+        // Narrow Wiki handoff monitor exception: an internal recovery writer
+        // carrying a non-empty reason may change only the monitor columns.
+        // The policy must differ only in its monitor, and the executionState
+        // must differ only in its monitor subtree; any other key or change
+        // keeps the guard.
+        const wikiHandoffMonitorWriteKeys = new Set([
+          "executionPolicy",
+          "executionState",
+          "monitorNextCheckAt",
+          "monitorWakeRequestedAt",
+          "monitorLastTriggeredAt",
+          "monitorAttemptCount",
+          "monitorNotes",
+          "monitorScheduledBy",
+        ]);
+        const withoutMonitor = (value: unknown): string => {
+          if (!value || typeof value !== "object") return JSON.stringify(value ?? null);
+          const { monitor: _monitor, monitorDeferral: _deferral, ...rest } =
+            value as Record<string, unknown>;
+          // A monitor transition on a card with no state writes the blank
+          // idle state plus the monitor; that is still monitor-only.
+          if (
+            rest.status === "idle" &&
+            !rest.currentStageId &&
+            !rest.currentParticipant &&
+            !rest.returnAssignee &&
+            (!Array.isArray(rest.completedStageIds) || rest.completedStageIds.length === 0)
+          ) {
+            return "null";
+          }
+          return JSON.stringify(rest, Object.keys(rest).sort());
+        };
+        const wikiHandoffMonitorOnlyWrite =
+          typeof wikiHandoffMonitorWriteReason === "string" &&
+          wikiHandoffMonitorWriteReason.trim().length > 0 &&
+          presentWriteKeys.length > 0 &&
+          presentWriteKeys.every((key) => wikiHandoffMonitorWriteKeys.has(key)) &&
+          Object.prototype.hasOwnProperty.call(data, "executionPolicy") &&
+          JSON.stringify(
+            stripMonitorFromExecutionPolicy(
+              normalizeIssueExecutionPolicy(issueData.executionPolicy ?? null),
+            ) ?? { mode: "normal", commentRequired: true, stages: [] },
+          ) ===
+            JSON.stringify(
+              stripMonitorFromExecutionPolicy(
+                normalizeIssueExecutionPolicy(receiptExisting.executionPolicy ?? null),
+              ) ?? { mode: "normal", commentRequired: true, stages: [] },
+            ) &&
+          (issueData.executionState === undefined ||
+            withoutMonitor(parseIssueExecutionState(issueData.executionState as never)) ===
+              withoutMonitor(parseIssueExecutionState(receiptExisting.executionState as never)));
         const wikiHandoffIdentityWrite =
           !fieldlessWrite &&
+          !wikiHandoffMonitorOnlyWrite &&
           presentWriteKeys.some((key) => !wikiHandoffUnguardedWriteKeys.has(key));
         if (wikiHandoffIdentityWrite && !isUnassignedWikiHandoffBoardQuieting({
           actorType: workspaceSelectionActor?.type,

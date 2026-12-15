@@ -7384,6 +7384,7 @@ export function recoveryService(
     const updated = await issuesSvc.update(input.issue.id, {
       ...transition.patch,
       executionPolicy: policy,
+      wikiHandoffMonitorWriteReason: "provider_quota_recovery_monitor",
     });
     if (!updated) return null;
 
@@ -11644,7 +11645,11 @@ export function recoveryService(
       );
       return EXHAUSTED_RECOVERY_UNAVAILABLE;
     }
-    await issuesSvc.update(input.issue.id, { ...transition.patch, executionPolicy: policy });
+    await issuesSvc.update(input.issue.id, {
+      ...transition.patch,
+      executionPolicy: policy,
+      wikiHandoffMonitorWriteReason: "exhausted_recovery_board_monitor",
+    });
     return { kind: "armed", checkAt: input.nextCheckAt };
   }
 
