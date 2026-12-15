@@ -493,6 +493,46 @@ describeEmbeddedPostgres("heartbeat workspace finalization branch guard", () => 
     expect(seenContext).not.toHaveProperty("firstmateActionClass");
   }, 20_000);
 
+  it("does not set firstmateActionClass for an unscoped run with a configured cwd", async () => {
+    const repoRoot = await createGitRepo();
+    tempRoots.push(repoRoot);
+    const { agentId } = await seedRunTarget(db, repoRoot);
+    await db
+      .update(agents)
+      .set({ adapterConfig: { cwd: repoRoot } })
+      .where(eq(agents.id, agentId));
+    let seenContext: Record<string, unknown> | null = null;
+    adapterExecute.mockImplementationOnce(async (input) => {
+      seenContext = (input as { context: Record<string, unknown> }).context;
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        summary: "Configured-cwd supervisor producer test run.",
+        provider: "test",
+        model: "test-model",
+      };
+    });
+
+    const heartbeat = heartbeatService(db);
+    const run = await heartbeat.wakeup(agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "heartbeat_timer",
+      payload: {},
+      contextSnapshot: { wakeReason: "heartbeat_timer", firstmateActionClass: "worker" },
+    });
+    expect(run).not.toBeNull();
+    const finishedRun = await waitForRunToFinish(heartbeat, run!.id);
+    expect(finishedRun).toMatchObject({ status: "succeeded" });
+    expect(adapterExecute).toHaveBeenCalledTimes(1);
+    const workspace = seenContext?.paperclipWorkspace as Record<string, unknown> | undefined;
+    expect(workspace?.source).toBe("task_session");
+    expect(seenContext).not.toHaveProperty("firstmateActionClass");
+    const snapshot = (finishedRun as { contextSnapshot?: Record<string, unknown> } | null)?.contextSnapshot;
+    expect(snapshot).not.toHaveProperty("firstmateActionClass");
+  }, 20_000);
+
   // SUP-11207: finalize used to skip branch normalisation entirely when the run failed, so a
   // crashed or failing run left the worktree parked on the agent's branch and the *next* dispatch
   // dead-blocked on workspace_validation_failed. Normalise on the failed path too — best-effort,
