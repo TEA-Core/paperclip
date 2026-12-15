@@ -99,6 +99,28 @@ secrets (API keys, tokens, passwords, credentials) in instruction files or
 doctrine; give agents secrets through secret references in their environment
 variables instead.
 
+## Router entry approval
+
+`routers-manifest.sources.json` identifies deployment-local router agents by
+company and agent UUID and maps each one to the repository file containing its
+approved instruction entry. `routers-manifest.json` records the SHA-256 digest
+of those entry bytes. Every path that materializes or changes the configured
+entry for a listed router refuses bytes that do not match that digest with
+`routers_manifest_digest_mismatch`; missing, unreadable, malformed, or
+source-inconsistent manifest data is refused with
+`routers_manifest_unavailable`. Agents absent from the sources list are
+unaffected, and the shipped empty list makes this check a deliberate no-op.
+
+The fork workflow regenerates the manifest after a merge to
+`fold/tea-patches-v2026.722.0` and opens a pull request for the resulting file;
+it never pushes the protected branch directly. Maintainers add routers to the
+sources file and can check or regenerate the derived manifest with
+`node scripts/update-routers-manifest.mjs --check` or
+`node scripts/update-routers-manifest.mjs`. The manifest covers only the
+configured entry file, not supporting files in the bundle. Rollback requires
+reverting the manifest-enforcement change and its workflow; there is no data
+migration to reverse.
+
 When the agents group resolves as described above, the fork stages live directories with modes derived from owner bits:
 at most `02750` (setgid, group read/traverse), owned by that group.
 The `file-sync/`, `runs/`, and run directories have at most `0750`, without
