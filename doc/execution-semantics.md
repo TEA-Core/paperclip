@@ -181,14 +181,15 @@ When a structured unblock descriptor is the waiting path, Paperclip immediately 
 
 The attention feed treats a board- or current-user-owned unblock descriptor as
 an operator seat. Its descriptor card stays out of the feed only while that
-seat is parked on a live wait: either the blocker tree is covered by viable
-work, or the blocked issue has a future ordinary scheduled monitor whose saved
-deadline matches its execution policy, whose attempt and timeout limits remain,
-and whose agent assignee is invokable. A future timestamp alone is not a live
-wait. Dead blocker ownership, a missing or expired monitor, a mismatched policy,
-or an exhausted monitor keeps the descriptor card visible. This suppression is
-limited to the descriptor card; a terminal blocker that independently needs
-attention remains in the feed and its summary count.
+seat is monitor-armed: the blocked issue has a future ordinary scheduled monitor
+whose saved deadline matches its execution policy, whose attempt and timeout
+limits remain, which is not a reserved provider monitor, and whose agent
+principal passes the shared invokability check. Blocker-tree, queued-wake, and
+running-record waits do not suppress the descriptor card. Dead ownership, a
+missing or expired monitor, a mismatched policy, or an exhausted monitor also
+keeps the descriptor card visible. This suppression is limited to the descriptor
+card; a terminal blocker that independently needs attention remains in the feed
+and its summary count.
 
 An agent-owned unblock request can become a passive wait after its exact notification finishes. Idle sleep requires the current owner, action, blocked transition, and same-company wake receipt to match. A coalesced notification also requires its target run to finish cleanup and accounting. The issue and its unblock action stay unchanged; pending work and ready dependencies still prevent sleep.
 
