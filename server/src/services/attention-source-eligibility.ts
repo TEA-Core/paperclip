@@ -1,6 +1,7 @@
 import { and, eq, gt, inArray, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { TIMER_DISPATCH_PARK_RECOVERY_CAUSE, TIMER_DISPATCH_PARK_RECOVERY_KIND } from "./recovery/stranded-notice.js";
+import { eligibleScheduledIssueMonitor } from "./issue-monitors.js";
 
 export const HUMAN_RECOVERY_OWNER_TYPES = ["user", "board"] as const;
 const OPEN_RECOVERY_ATTENTION_STATUSES = ["active", "escalated"] as const;
@@ -198,10 +199,10 @@ export function terminalBlockerRequiresAttention<T extends { state?: string; blo
  */
 export function parkedUnblockHasLiveWait(input: {
   blockerAttention?: { state?: string | null; blockingTreeLive?: boolean | null } | null;
-  monitorNextCheckAt?: Date | string | null;
+  issue?: Parameters<typeof eligibleScheduledIssueMonitor>[0] | null;
   now: number;
 }) {
-  const monitorAt = input.monitorNextCheckAt ? new Date(input.monitorNextCheckAt).getTime() : Number.NaN;
-  if (Number.isFinite(monitorAt) && monitorAt > input.now) return true;
+  const monitorAt = input.issue ? eligibleScheduledIssueMonitor(input.issue, new Date(input.now)) : null;
+  if (monitorAt && Date.parse(monitorAt) > input.now) return true;
   return input.blockerAttention?.state === "covered" || input.blockerAttention?.blockingTreeLive === true;
 }

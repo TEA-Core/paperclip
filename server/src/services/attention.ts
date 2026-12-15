@@ -2291,6 +2291,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         unblockDescriptor?: { owner: { userId: string } | { agentId: string } | "board"; action: string } | null;
         blockedTransitionAt?: Date | null;
         monitorNextCheckAt?: Date | string | null;
+        monitorAttemptCount: number;
+        executionPolicy: Record<string, unknown> | null;
       };
       const typedBlockedIssues = blockedIssues as BlockedAttentionIssue[];
       const blockerAttentionOf = (issue: BlockedAttentionIssue) => countedBlockerAttention
@@ -2338,7 +2340,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)
           && !parkedUnblockHasLiveWait({
             blockerAttention: blockerAttentionOf(issue),
-            monitorNextCheckAt: issue.monitorNextCheckAt,
+            issue: {
+              assigneeAgentId: issue.assigneeAgentId,
+              assigneeUserId: issue.assigneeUserId,
+              status: issue.status,
+              monitorNextCheckAt: issue.monitorNextCheckAt ? new Date(issue.monitorNextCheckAt) : null,
+              monitorAttemptCount: issue.monitorAttemptCount,
+              executionPolicy: issue.executionPolicy,
+            },
             now,
           })) {
           const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
@@ -2400,10 +2409,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         ? new Map<string, number>()
         : await blockedWorkCountMap(db, companyId, [...terminalCandidates.keys()]);
       for (const [terminalIssueId, candidate] of terminalCandidates) {
-        // The blocked root's own still-due monitor is a live wait for the
-        // whole card (see the descriptor branch above), so its terminal
-        // blocker card waits with it instead of asking the board to act.
-        if (parkedUnblockHasLiveWait({ monitorNextCheckAt: candidate.issue.monitorNextCheckAt, now })) continue;
         const blockedTaskCount = blockedWorkCounts.get(terminalIssueId) ?? 0;
         const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
         const dedupKey = `blocker:${terminalIssueId}`;

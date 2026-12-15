@@ -1857,8 +1857,9 @@ describeAttentionEmbeddedPostgres("attention service", () => {
   });
 
   it("hides a seat-parked unblock descriptor while a scheduled monitor is still due", async () => {
-    const { companyId } = await seedCompany("ATM2");
+    const { companyId, workerId } = await seedCompany("ATM2");
     const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
     const blockedId = await insertIssue({
       companyId,
       identifier: "ATM2-1",
@@ -1866,13 +1867,31 @@ describeAttentionEmbeddedPostgres("attention service", () => {
       status: "blocked",
       unblockDescriptor: { owner: "board", action: "Approve the exception" },
       blockedTransitionAt: transitionAt,
-      monitorNextCheckAt: new Date(Date.now() + 60 * 60 * 1000),
+      assigneeAgentId: workerId,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
     });
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
 
     expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
     expect(feed.countsBySourceKind.blocker_attention ?? 0).toBe(0);
+  });
+
+  it("keeps a terminal blocker visible when its root is not seat-parked", async () => {
+    const { companyId } = await seedCompany("ATM3");
+    const blockedId = await insertIssue({
+      companyId, identifier: "ATM3-1", title: "Blocked without an operator seat", status: "blocked",
+      monitorNextCheckAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+    const blockerId = await insertIssue({
+      companyId, identifier: "ATM3-2", title: "Terminal blocker", status: "todo",
+    });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks" });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocker:${blockerId}`)).toBe(true);
   });
 
   it("keeps a seat-parked unblock descriptor when its blocker owner is dead and no monitor is armed", async () => {

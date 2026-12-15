@@ -4323,6 +4323,8 @@ const blockerAttentionRootSelect = {
   unblockDescriptor: issues.unblockDescriptor,
   blockedTransitionAt: issues.blockedTransitionAt,
   monitorNextCheckAt: issues.monitorNextCheckAt,
+  monitorAttemptCount: issues.monitorAttemptCount,
+  executionPolicy: issues.executionPolicy,
   createdAt: issues.createdAt,
   updatedAt: issues.updatedAt,
 };

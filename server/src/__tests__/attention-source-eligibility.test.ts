@@ -35,6 +35,12 @@ describe("pending confirmation selection", () => {
 
 describe("seat-parked unblock live wait", () => {
   const now = Date.parse("2026-07-23T18:30:00.000Z");
+  const monitorIssue = (patch: Record<string, unknown> = {}) => ({
+    assigneeAgentId: "agent-1", assigneeUserId: null, status: "blocked",
+    monitorNextCheckAt: new Date(now + 60_000), monitorAttemptCount: 0,
+    executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString() } },
+    ...patch,
+  });
 
   it("treats a covered blocker tree as a live wait", () => {
     expect(parkedUnblockHasLiveWait({ blockerAttention: { state: "covered" }, now })).toBe(true);
@@ -54,7 +60,7 @@ describe("seat-parked unblock live wait", () => {
   it("treats a still-due monitor as a live wait", () => {
     expect(parkedUnblockHasLiveWait({
       blockerAttention: { state: "needs_attention" },
-      monitorNextCheckAt: new Date(now + 60_000),
+      issue: monitorIssue(),
       now,
     })).toBe(true);
   });
@@ -65,14 +71,26 @@ describe("seat-parked unblock live wait", () => {
       expect(parkedUnblockHasLiveWait({ blockerAttention: { state }, now })).toBe(false);
       expect(parkedUnblockHasLiveWait({
         blockerAttention: { state },
-        monitorNextCheckAt: new Date(now - 60_000),
+        issue: monitorIssue({
+          monitorNextCheckAt: new Date(now - 60_000),
+          executionPolicy: { monitor: { nextCheckAt: new Date(now - 60_000).toISOString() } },
+        }),
         now,
       })).toBe(false);
     },
   );
 
   it("keeps the card visible when the wait cannot be proven", () => {
-    expect(parkedUnblockHasLiveWait({ blockerAttention: null, monitorNextCheckAt: "not-a-date", now })).toBe(false);
+    expect(parkedUnblockHasLiveWait({ blockerAttention: null, issue: monitorIssue({ executionPolicy: null }), now })).toBe(false);
     expect(parkedUnblockHasLiveWait({ now })).toBe(false);
+  });
+
+  it.each([
+    { name: "human owner", patch: { assigneeAgentId: null, assigneeUserId: "user-1" } },
+    { name: "mismatched schedule", patch: { executionPolicy: { monitor: { nextCheckAt: new Date(now + 120_000).toISOString() } } } },
+    { name: "exhausted attempts", patch: { monitorAttemptCount: 1, executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), maxAttempts: 1 } } } },
+    { name: "expired timeout", patch: { executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), timeoutAt: new Date(now).toISOString() } } } },
+  ])("keeps the card visible for a $name monitor", ({ patch }) => {
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(patch), now })).toBe(false);
   });
 });
