@@ -1881,6 +1881,31 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     expect(summary.countsBySourceKind.blocker_attention).toBe(1);
   });
 
+  it("keeps a seat-parked descriptor visible for an unassigned wake-owner monitor", async () => {
+    const fixedNow = new Date("2026-07-23T18:30:00.000Z");
+    const nextCheckAt = new Date(fixedNow.getTime() + 60 * 60 * 1000);
+    const { companyId } = await seedCompany("ATM4");
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ATM4-1",
+      title: "Parked on the board seat with an unassigned monitor",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: fixedNow,
+      assigneeAgentId: null,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString(), recoveryPolicy: "wake_owner" } },
+    });
+
+    const service = attentionService(db, { now: () => fixedNow.getTime() });
+    const feed = await service.list(companyId, { userId: "board-user" });
+    const summary = await service.summary(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${fixedNow.toISOString()}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention).toBe(2);
+    expect(summary.countsBySourceKind.blocker_attention).toBe(2);
+  });
+
   it("keeps a terminal blocker visible when its root is not seat-parked", async () => {
     const { companyId } = await seedCompany("ATM3");
     const blockedId = await insertIssue({

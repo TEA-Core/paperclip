@@ -2383,11 +2383,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           now,
         }));
         // A card parked on a board/user (operator) seat by its unblock
-        // descriptor is waiting by design while a live wait holds (covered
-        // blocker tree or a still-due monitor): it is not board work yet.
-        // When the wait is not live — dead blocker owner, missing monitor —
-        // the descriptor card stays, so the valid wait is never silenced
-        // without a wake path.
+        // descriptor is waiting by design only while an eligible scheduled
+        // monitor is backed by an invokable agent principal. Blocker trees,
+        // queued wakes, and running records leave the descriptor visible.
         if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)
           && !parkedWithLiveWait) {
           const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;

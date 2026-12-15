@@ -74,14 +74,14 @@ describe("seat-parked unblock live wait", () => {
     expect(parkedUnblockHasLiveWait({ issue: monitorIssue(patch), assigneeViable: true, now })).toBe(false);
   });
 
-  it("treats an unassigned wake-owner monitor as a live wait", () => {
+  it("keeps the card visible for an unassigned wake-owner monitor", () => {
     expect(parkedUnblockHasLiveWait({
       issue: monitorIssue({
         assigneeAgentId: null,
         executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), recoveryPolicy: "wake_owner" } },
       }),
       now,
-    })).toBe(true);
+    })).toBe(false);
   });
 
   it("keeps the card visible when its monitor is past due or absent", () => {

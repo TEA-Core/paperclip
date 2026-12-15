@@ -210,15 +210,14 @@ export function eligibleScheduledIssueMonitor(
 ): string | null {
   if (issue.assigneeUserId || !issue.monitorNextCheckAt ||
       !["in_progress", "in_review", "blocked"].includes(issue.status)) return null;
-  // An agent-owned monitor is a live wait only when the caller proves the
-  // assignee is a viable principal in the issue's own company (present, not
-  // paused or terminated). Unproven or foreign assignees fail closed.
-  if (issue.assigneeAgentId && proof.assigneeViable !== true) return null;
+  // A monitor is a live wait only when the caller proves the assignee is a
+  // viable principal in the issue's own company (present, not paused or
+  // terminated). Missing, unproven, or foreign assignees fail closed.
+  if (!issue.assigneeAgentId || proof.assigneeViable !== true) return null;
   const parsedPolicy = issueExecutionPolicySchema.safeParse(issue.executionPolicy);
   const monitor = parsedPolicy.success ? parsedPolicy.data.monitor : null;
   if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
       Date.parse(monitor.nextCheckAt) !== issue.monitorNextCheckAt.getTime()) return null;
-  if (!issue.assigneeAgentId && (monitor.recoveryPolicy ?? "wake_owner") !== "wake_owner") return null;
   if ((monitor.timeoutAt && Date.parse(monitor.timeoutAt) <= now.getTime()) ||
       (monitor.maxAttempts != null && issue.monitorAttemptCount >= monitor.maxAttempts)) return null;
   return issue.monitorNextCheckAt.toISOString();
