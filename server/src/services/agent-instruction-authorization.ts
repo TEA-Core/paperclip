@@ -20,10 +20,6 @@ import {
   REFLECTION_COACH_ADOPTION_CARRIER_REQUIRED,
   type ConsumedChangeConsent,
 } from "./change-consent-gate.js";
-import {
-  ROUTERS_MANIFEST_DIGEST_MISMATCH,
-  ROUTERS_MANIFEST_UNAVAILABLE,
-} from "./routers-manifest-guard.js";
 
 type Connection = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -216,9 +212,7 @@ export async function authorizeInstructionCommit(
         // refusal is surfaced; any other consent refusal stays the generic denial.
         if (err instanceof HttpError && err.status === 403) {
           const details = err.details as { code?: unknown } | null | undefined;
-          if (details?.code === REFLECTION_COACH_ADOPTION_CARRIER_REQUIRED
-            || details?.code === ROUTERS_MANIFEST_UNAVAILABLE
-            || details?.code === ROUTERS_MANIFEST_DIGEST_MISMATCH) throw err;
+          if (details?.code === REFLECTION_COACH_ADOPTION_CARRIER_REQUIRED) throw err;
           throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
         }
         throw err;

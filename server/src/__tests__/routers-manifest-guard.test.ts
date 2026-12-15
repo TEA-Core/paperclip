@@ -19,13 +19,13 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, databaseStatementCount } from "@paperclipai/db";
-import { agents, authUsers, builtInManagedResources, companies, companyMemberships, heartbeatRuns, plugins, pluginManagedResources, principalPermissionGrants } from "@paperclipai/db";
+import { agents, agentInstructionHeads, agentInstructionRevisions, authUsers, builtInManagedResources, companies, companyMemberships, heartbeatRuns, plugins, pluginManagedResources, principalPermissionGrants } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { agentFileStore, fileHash, snapshotAgentFiles } from "../services/agent-file-store.js";
+import { adoptAgentFiles, agentFileStore, fileHash, snapshotAgentFiles } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { readInstructionBytes } from "../services/agent-instruction-files.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
@@ -414,22 +414,17 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await currentEntry()).toBe("# Initial entry\n");
   });
 
-  it("a listed router workspace swap after validation cannot install changed bytes", async () => {
+  it("workspace validation is bound to the captured entry bytes", async () => {
     const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-apply-swap-"));
     await fs.cp(root, sourceDir, { recursive: true });
     const baseline = await snapshotAgentFiles(root);
+    await fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}unapproved`);
+    const snapshot = await snapshotAgentFiles(sourceDir);
     await fs.writeFile(path.join(sourceDir, entryFile), APPROVED);
-    const copyFile = fs.copyFile.bind(fs);
-    const copy = vi.spyOn(fs, "copyFile").mockImplementationOnce(async (source, destination, mode) => {
-      await fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}swapped`);
-      return copyFile(source, destination, mode);
-    });
-    try {
-      await expect(files.apply({ companyId, agentId, sourceDir, baseline }, actor))
-        .rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
-    } finally {
-      copy.mockRestore();
-    }
+    await expect(files.apply({ companyId, agentId, sourceDir, baseline, snapshot,
+      beforeApply: async () => fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}unapproved`),
+    } as Parameters<typeof files.apply>[0], actor))
+      .rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
     expect(await currentEntry()).toBe("# Initial entry\n");
   });
 
@@ -451,6 +446,47 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH },
     });
     expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
+  it("legacy entry adoption validates bytes before materialization", async () => {
+    const content = `${APPROVED}legacy`;
+    const revisionId = randomUUID();
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(path.join(path.dirname(root), "file-sync"), { recursive: true, force: true });
+    await db.insert(agentInstructionRevisions).values({
+      id: revisionId,
+      companyId,
+      agentId,
+      entryFile,
+      contentBase64: Buffer.from(content).toString("base64"),
+      contentHash: sha256(content),
+      byteLength: Buffer.byteLength(content),
+      source: "board",
+    });
+    await db.insert(agentInstructionHeads).values({ companyId, agentId, entryFile, revisionId });
+
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await expect(db.transaction(tx => adoptAgentFiles(tx, router!)))
+      .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await readInstructionBytes(root, entryFile)).toBeNull();
+  });
+
+  it("bundle conversion validates exported entry bytes and leaves unlisted agents unaffected", async () => {
+    await db.update(agents).set({ adapterConfig: { promptTemplate: `${APPROVED}legacy` } }).where(eq(agents.id, agentId));
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(path.join(path.dirname(root), "file-sync"), { recursive: true, force: true });
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await expect(agentInstructionsService(db).updateBundle(router!, { mode: "managed" }))
+      .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await readInstructionBytes(root, entryFile)).toBeNull();
+
+    await db.update(agents).set({ adapterConfig: { promptTemplate: "# Plain legacy\n" } }).where(eq(agents.id, plainAgentId));
+    await fs.rm(plainRoot, { recursive: true, force: true });
+    await fs.rm(path.join(path.dirname(plainRoot), "file-sync"), { recursive: true, force: true });
+    const [plain] = await db.select().from(agents).where(eq(agents.id, plainAgentId));
+    const converted = await agentInstructionsService(db).updateBundle(plain!, { mode: "managed" });
+    expect(converted.bundle.entryFile).toBe(entryFile);
+    expect((await readInstructionBytes(plainRoot, entryFile))?.toString("utf8")).toBe("# Plain legacy\n");
   });
 
   it("built-in stock reconciliation refuses listed router bytes without partial writes", async () => {

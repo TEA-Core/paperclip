@@ -76,7 +76,12 @@ export async function agentFileProjectionCurrent(db: Db, owner: { companyId: str
 
 /** Under the agent row lock. A durable head remains authoritative even after
  * the opt-in is removed; silently falling back would lose acknowledged writes. */
-export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: string): Promise<boolean> {
+export async function restoreDurableAgentFiles(
+  tx: Tx,
+  owner: Owner,
+  root: string,
+  validateBeforeInstall?: (candidateRoot: string) => Promise<void>,
+): Promise<boolean> {
   let [head] = await tx.select().from(agentFileRoots).where(where(owner));
   if (!head) {
     const filename = await assertInstructionPathSafe(path.dirname(adoptionReceipt(root)), path.basename(adoptionReceipt(root)));
@@ -113,6 +118,7 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   if (staged?.generation === head.generation) {
     scope!.staged.delete(stageKey);
     try {
+      await validateBeforeInstall?.(staged.directory);
       await invalidateAgentFileProjection(root);
       await fs.rm(root, { recursive: true, force: true });
       await fs.rename(staged.directory, root);
@@ -124,6 +130,7 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   const temporary = path.join(path.dirname(root), `.agent-files-${randomUUID()}`);
   try {
     await downloadAgentFiles(service, owner, head.entries, temporary);
+    await validateBeforeInstall?.(temporary);
     await invalidateAgentFileProjection(root);
     await fs.rm(root, { recursive: true, force: true });
     await fs.rename(temporary, root);

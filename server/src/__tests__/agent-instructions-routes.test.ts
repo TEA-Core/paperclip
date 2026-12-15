@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
+import { HttpError } from "../errors.js";
 
 const mockAgentService = vi.hoisted(() => ({
   create: vi.fn(),
@@ -624,6 +625,19 @@ describe("agent instructions bundle routes", () => {
     }), expect.objectContaining({ type: "board" }), undefined);
     expect(mockAgentInstructionsService.writeFile).not.toHaveBeenCalled();
     expect(res.body.receipt.revision.id).toBe("33333333-3333-4333-8333-333333333333");
+  });
+
+  it("returns the router manifest refusal code from entry writes", async () => {
+    mockInstructionRevisions.commit.mockRejectedValue(new HttpError(
+      403,
+      "Router entry does not match",
+      { code: "routers_manifest_digest_mismatch" },
+    ));
+    const res = await requestApp(await createApp(), (baseUrl) => request(baseUrl)
+      .put("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file?companyId=company-1")
+      .send({ path: "AGENTS.md", content: "# Unapproved\n", baseRevisionId: null }));
+    expect(res.status).toBe(403);
+    expect(res.body.details).toEqual({ code: "routers_manifest_digest_mismatch" });
   });
 
   it("returns committed entry content independently of its disk copy", async () => {

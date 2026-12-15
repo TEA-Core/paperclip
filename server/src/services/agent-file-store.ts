@@ -72,7 +72,16 @@ export function agentFileTokenFromHash(h: string): string {
 export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   if (agentInstructionsBundleMode(agent) === "external") throw unprocessable("External instructions must be migrated to managed storage first");
   const root = resolveManagedInstructionsRoot(agent);
-  if (await restoreDurableAgentFiles(tx, agent, root)) return root;
+  const entryFile = deriveBundleState(agent).entryFile;
+  const validateEntry = async (candidateRoot: string) => {
+    assertRoutersManifestEntryAllowed({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      entryFile,
+      content: await readInstructionBytes(candidateRoot, entryFile) ?? Buffer.alloc(0),
+    });
+  };
+  if (await restoreDurableAgentFiles(tx, agent, root, validateEntry)) return root;
   const storedRoot = agent.adapterConfig.instructionsRootPath;
   if (durableAgentFilesEnabled() && typeof storedRoot === "string"
     && (path.resolve(storedRoot) !== root || !await readInstructionBytes(root, deriveBundleState(agent).entryFile))) {
@@ -80,7 +89,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   }
   const markerRoot = path.join(path.dirname(root), "file-sync");
   const marker = "adopted.json";
-  await assertInstructionPathSafe(root, deriveBundleState(agent).entryFile);
+  await assertInstructionPathSafe(root, entryFile);
   const gid = await resolveAgentsGid();
   await createInstructionDirectory(root, { gid });
   const filename = await assertInstructionPathSafe(markerRoot, marker);
@@ -96,7 +105,16 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   const legacy = await tx.select({ entryFile: agentInstructionHeads.entryFile, contentBase64: agentInstructionRevisions.contentBase64 })
     .from(agentInstructionHeads).innerJoin(agentInstructionRevisions, eq(agentInstructionHeads.revisionId, agentInstructionRevisions.id))
     .where(and(eq(agentInstructionHeads.companyId, agent.companyId), eq(agentInstructionHeads.agentId, agent.id)));
-  for (const entry of legacy) await materializeInstructionBytes(root, entry.entryFile, Buffer.from(entry.contentBase64, "base64"), { gid });
+  for (const entry of legacy) {
+    const content = Buffer.from(entry.contentBase64, "base64");
+    if (entry.entryFile === entryFile) assertRoutersManifestEntryAllowed({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      entryFile,
+      content,
+    });
+    await materializeInstructionBytes(root, entry.entryFile, content, { gid });
+  }
   await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT })), { privateFile: true, gid });
   await persistDurableAgentFiles(tx, agent, root, true);
   return root;
@@ -421,6 +439,13 @@ export function agentFileStore(db: Db) {
         if (changed.includes(entryPath)) {
           const entry = await readInstructionBytes(input.sourceDir, entryPath);
           if (entry === null) throw unprocessable("The configured instruction entry cannot be deleted");
+          const capturedEntry = incoming.entries.get(entryPath);
+          if (capturedEntry?.kind !== "file" || fileHash(entry) !== capturedEntry.hash) {
+            throw Object.assign(new Error(`Workspace source changed while applying ${entryPath}`), {
+              code: "DIRECTORY_MERGE_SOURCE_CHANGED",
+              path: entryPath,
+            });
+          }
           assertRoutersManifestEntryAllowed({
             companyId: agent.companyId,
             agentId: agent.id,

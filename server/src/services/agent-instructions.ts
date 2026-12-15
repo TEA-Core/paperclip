@@ -643,7 +643,9 @@ export function agentInstructionsService(db?: Db) {
       const legacyInstructions = await readLegacyInstructions(agent, current.config);
       if (legacyInstructions.trim().length > 0) {
         await assertUnversionedEntry(agent, entryFile);
-        await materializeInstructionBytes(managedRoot, entryFile, Buffer.from(legacyInstructions, "utf8"), { gid });
+        const content = Buffer.from(legacyInstructions, "utf8");
+        assertRoutersManifestEntryAllowed({ companyId: agent.companyId, agentId: agent.id, entryFile, content });
+        await materializeInstructionBytes(managedRoot, entryFile, content, { gid });
       }
     }
 
@@ -698,11 +700,24 @@ export function agentInstructionsService(db?: Db) {
     }
     const exported = await exportFiles(agent);
     if (existingFiles.length === 0) {
+      const entryContent = exported.files[nextEntryFile] ?? exported.files[exported.entryFile] ?? "";
+      assertRoutersManifestEntryAllowed({
+        companyId: agent.companyId,
+        agentId: agent.id,
+        entryFile: nextEntryFile,
+        content: Buffer.from(entryContent, "utf8"),
+      });
       await writeBundleFiles(nextRootPath, exported.files, { gid });
     }
     const refreshedFiles = existingFiles.length === 0 ? await listFilesRecursive(nextRootPath) : existingFiles;
     if (!refreshedFiles.includes(nextEntryFile)) {
       const nextEntryContent = exported.files[nextEntryFile] ?? exported.files[exported.entryFile] ?? "";
+      assertRoutersManifestEntryAllowed({
+        companyId: agent.companyId,
+        agentId: agent.id,
+        entryFile: nextEntryFile,
+        content: Buffer.from(nextEntryContent, "utf8"),
+      });
       await writeBundleFiles(nextRootPath, { [nextEntryFile]: nextEntryContent }, { gid });
     }
 
@@ -905,7 +920,11 @@ export function agentInstructionsService(db?: Db) {
         if (existingHead) throw unprocessable("Replacing this bundle would remove a versioned entry. Use canonical content commits.", { code: "INSTRUCTION_REVISION_REQUIRED" });
       }
       const root = resolveManagedInstructionsRoot(owner);
-      if (agentInstructionsBundleMode(owner) === "external") await restoreDurableAgentFiles(tx, owner, root);
+      if (agentInstructionsBundleMode(owner) === "external") await restoreDurableAgentFiles(tx, owner, root, async candidateRoot => {
+        const entryFile = deriveBundleState(owner).entryFile;
+        assertRoutersManifestEntryAllowed({ companyId: owner.companyId, agentId: owner.id, entryFile,
+          content: await readInstructionBytes(candidateRoot, entryFile) ?? Buffer.alloc(0) });
+      });
       else await adoptAgentFiles(tx, owner);
       await invalidateAgentFileProjection(root);
       const result = await materializeManagedBundleUnversioned(...args);
@@ -923,7 +942,11 @@ export function agentInstructionsService(db?: Db) {
       if (!current) throw notFound("Agent not found");
       const managed = agentInstructionsBundleMode(current) !== "external";
       const root = managed ? await adoptAgentFiles(tx, current) : managedDestination ? resolveManagedInstructionsRoot(current) : null;
-      if (!managed && root) await restoreDurableAgentFiles(tx, current, root);
+      if (!managed && root) await restoreDurableAgentFiles(tx, current, root, async candidateRoot => {
+        const entryFile = deriveBundleState(current).entryFile;
+        assertRoutersManifestEntryAllowed({ companyId: current.companyId, agentId: current.id, entryFile,
+          content: await readInstructionBytes(candidateRoot, entryFile) ?? Buffer.alloc(0) });
+      });
       if (write && root) await invalidateAgentFileProjection(root);
       const result = await operation(current, tx);
       if (write && root) await persistDurableAgentFiles(tx, current, root);
