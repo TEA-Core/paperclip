@@ -416,6 +416,15 @@ export function agentFileStore(db: Db) {
         const entries = new Map(input.baseline.entries);
         const changed = [...new Set([...input.baseline.entries, ...incoming.entries].map(([name]) => name))]
           .filter(name => JSON.stringify(input.baseline.entries.get(name)) !== JSON.stringify(incoming.entries.get(name)));
+        if (changed.includes(entryPath)) {
+          const entry = await readInstructionBytes(input.sourceDir, entryPath);
+          if (entry === null) throw unprocessable("The configured instruction entry cannot be deleted");
+          assertRoutersManifestEntryAllowed({
+            agentKey: deriveAgentUrlKey(agent.name, agent.id),
+            entryFile: entryPath,
+            content: entry,
+          });
+        }
         for (const name of changed) {
           const present = current.entries.get(name);
           if (present) entries.set(name, present); else entries.delete(name);

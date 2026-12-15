@@ -24,7 +24,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { agentFileStore, fileHash } from "../services/agent-file-store.js";
+import { agentFileStore, fileHash, snapshotAgentFiles } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { readInstructionBytes } from "../services/agent-instruction-files.js";
 import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
@@ -33,6 +33,7 @@ import {
   assertRoutersManifestEntryAllowed,
   parseRoutersManifest,
   parseRoutersManifestSources,
+  resolvePackagedRoutersManifestPaths,
   ROUTERS_MANIFEST_DIGEST_MISMATCH,
   ROUTERS_MANIFEST_UNAVAILABLE,
 } from "../services/routers-manifest-guard.js";
@@ -57,6 +58,25 @@ function fixtureManifest(mainTip = "a".repeat(40)) {
 }
 
 describe("routers manifest guard (unit)", () => {
+  it("resolves manifest assets from an installed-package layout", async () => {
+    const packageRoot = await fs.mkdtemp(path.join(os.tmpdir(), "routers-package-"));
+    const dist = path.join(packageRoot, "dist");
+    await fs.mkdir(path.join(dist, "services"), { recursive: true });
+    await fs.writeFile(path.join(dist, "routers-manifest.sources.json"), JSON.stringify({ version: 1, routers: [] }));
+    await fs.writeFile(path.join(dist, "routers-manifest.json"), JSON.stringify({
+      version: 1, mainTip: "a".repeat(40), updatedAt: "2026-12-15T00:00:00.000Z", updatedBy: "test", routers: [],
+    }));
+    const resolved = resolvePackagedRoutersManifestPaths(path.join(dist, "services"));
+    expect(resolved).toEqual({
+      sourcesPath: path.join(dist, "routers-manifest.sources.json"),
+      manifestPath: path.join(dist, "routers-manifest.json"),
+    });
+    expect(() => assertRoutersManifestEntryAllowed(
+      { agentKey: "plain-agent", entryFile: "AGENTS.md", content: Buffer.from("anything") },
+      { sourcesPath: resolved.sourcesPath!, manifestPath: resolved.manifestPath! },
+    )).not.toThrow();
+  });
+
   it("does not rewrite unchanged generated router digests", async () => {
     const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
     const manifestPath = path.join(repoRoot, "routers-manifest.json");
@@ -350,6 +370,25 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     }, pluginActor);
     expect(receipt.revision.contentHash).toBe(sha256("# Plugin stock entry\n"));
     expect((await readInstructionBytes(plainRoot, entryFile))?.toString("utf8")).toBe("# Plugin stock entry\n");
+  });
+
+  it("a listed router workspace apply is refused and writes nothing", async () => {
+    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-apply-"));
+    await fs.cp(root, sourceDir, { recursive: true });
+    const baseline = await snapshotAgentFiles(root);
+    await fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}x`);
+    await expect(files.apply({ companyId, agentId, sourceDir, baseline }, actor))
+      .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
+  it("an unlisted agent workspace apply still succeeds", async () => {
+    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-plain-apply-"));
+    await fs.cp(plainRoot, sourceDir, { recursive: true });
+    const baseline = await snapshotAgentFiles(plainRoot);
+    await fs.writeFile(path.join(sourceDir, entryFile), "# Workspace entry\n");
+    await files.apply({ companyId, agentId: plainAgentId, sourceDir, baseline }, actor);
+    expect((await readInstructionBytes(plainRoot, entryFile))?.toString("utf8")).toBe("# Workspace entry\n");
   });
 
   it("the guard adds no database statements", async () => {

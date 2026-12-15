@@ -91,15 +91,29 @@ function findRepoFile(fileName: string): string | null {
   return null;
 }
 
+export function resolvePackagedRoutersManifestPaths(
+  moduleDirectory = path.dirname(fileURLToPath(import.meta.url)),
+): { sourcesPath: string | null; manifestPath: string | null } {
+  const assetRoot = path.resolve(moduleDirectory, "..");
+  const sourcesPath = path.join(assetRoot, "routers-manifest.sources.json");
+  const manifestPath = path.join(assetRoot, "routers-manifest.json");
+  return {
+    sourcesPath: fs.existsSync(sourcesPath) ? sourcesPath : null,
+    manifestPath: fs.existsSync(manifestPath) ? manifestPath : null,
+  };
+}
+
 function resolveSourcesPath(options: GuardOptions): string | null {
   return options.sourcesPath
     ?? process.env.PAPERCLIP_ROUTERS_SOURCES_PATH
+    ?? resolvePackagedRoutersManifestPaths().sourcesPath
     ?? findRepoFile("routers-manifest.sources.json");
 }
 
 function resolveManifestPath(options: GuardOptions): string | null {
   return options.manifestPath
     ?? process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH
+    ?? resolvePackagedRoutersManifestPaths().manifestPath
     ?? findRepoFile("routers-manifest.json");
 }
 
