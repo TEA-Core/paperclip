@@ -61,6 +61,41 @@ describe("seat-parked unblock live wait", () => {
     expect(parkedUnblockHasLiveWait({
       blockerAttention: { state: "needs_attention" },
       issue: monitorIssue(),
+      assigneeViable: true,
+      now,
+    })).toBe(true);
+  });
+
+  it("keeps the card visible when the monitor deadline is exactly now", () => {
+    expect(parkedUnblockHasLiveWait({
+      issue: monitorIssue({
+        monitorNextCheckAt: new Date(now),
+        executionPolicy: { monitor: { nextCheckAt: new Date(now).toISOString() } },
+      }),
+      assigneeViable: true,
+      now,
+    })).toBe(false);
+  });
+
+  it("keeps the card visible when the monitor assignee is not proven viable", () => {
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(), now })).toBe(false);
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(), assigneeViable: false, now })).toBe(false);
+  });
+
+  it.each([
+    { name: "a non-dispatchable issue status", patch: { status: "todo" } },
+    { name: "a reserved provider quota monitor", patch: { executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), serviceName: "AI provider quota" } } } },
+    { name: "an unassigned monitor without a wake-owner recovery policy", patch: { assigneeAgentId: null, executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), recoveryPolicy: "create_recovery_issue" } } } },
+  ])("keeps the card visible for $name", ({ patch }) => {
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue(patch), assigneeViable: true, now })).toBe(false);
+  });
+
+  it("treats an unassigned wake-owner monitor as a live wait", () => {
+    expect(parkedUnblockHasLiveWait({
+      issue: monitorIssue({
+        assigneeAgentId: null,
+        executionPolicy: { monitor: { nextCheckAt: new Date(now + 60_000).toISOString(), recoveryPolicy: "wake_owner" } },
+      }),
       now,
     })).toBe(true);
   });

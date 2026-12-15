@@ -348,6 +348,49 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     return { statements: blocker.statements + review.statements, rows: blocker.rows + review.rows };
   }
 
+  it("pins the blocker-attention root read to one statement, its monitor projection, and an index plan", async () => {
+    const company = companies.plain!;
+    await db.$client.unsafe("ANALYZE issues");
+    meter.startLog();
+    const roots = await issueService(db).listBlockerAttentionRoots(company.companyId, {
+      status: "blocked", readCondition: sql<boolean>`true`,
+    });
+    const recorded = meter.stopLog();
+    // Exact operation count for the new root read: one set-based statement,
+    // however many blocked tasks the company holds.
+    expect(roots.length).toBeGreaterThan(0);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]!.sql).toContain("monitor_next_check_at");
+    expect(recorded[0]!.sql).toContain("monitor_attempt_count");
+    expect(recorded[0]!.sql).toContain("execution_policy");
+
+    const rootSql = recorded[0]!.sql;
+    const plan = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      await tx.unsafe(`PREPARE attention_roots_pin AS ${rootSql}`);
+      const explained = await tx.unsafe(
+        `EXPLAIN (FORMAT JSON) EXECUTE attention_roots_pin('${company.companyId}'::uuid, 'chat', 'channel', 'blocked', 'plugin:paperclipai.content-machine:case', 'plugin:paperclipai.content-machine:evaluation', 'plugin:paperclipai.content-machine:source-sync')`,
+      );
+      await tx.unsafe("DEALLOCATE attention_roots_pin");
+      return explained;
+    });
+    // Plan pin: the root read must reach the company issues through an
+    // index, never a sequential scan of the issues table.
+    const planNodes: Array<Record<string, unknown>> = [];
+    const collect = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      const record = node as Record<string, unknown>;
+      planNodes.push(record);
+      for (const value of Object.values(record)) {
+        if (Array.isArray(value)) value.forEach(collect);
+        else collect(value);
+      }
+    };
+    collect((plan as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
+    expect(planNodes.some((node) => node["Relation Name"] === "issues" && /Index/.test(String(node["Node Type"])))).toBe(true);
+    expect(planNodes.some((node) => node["Relation Name"] === "issues" && node["Node Type"] === "Seq Scan")).toBe(false);
+  }, 120_000);
+
   it("issues a fixed number of statements of its own, whatever the number of cards", async () => {
     const [small, large] = [await summaryCost(companies.small!), await summaryCost(companies.large!)];
     const [smallClassification, largeClassification] = [

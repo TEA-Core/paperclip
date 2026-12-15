@@ -200,9 +200,13 @@ export function terminalBlockerRequiresAttention<T extends { state?: string; blo
 export function parkedUnblockHasLiveWait(input: {
   blockerAttention?: { state?: string | null; blockingTreeLive?: boolean | null } | null;
   issue?: Parameters<typeof eligibleScheduledIssueMonitor>[0] | null;
+  /** Proven viability of the monitor issue's agent assignee, in its company. */
+  assigneeViable?: boolean;
   now: number;
 }) {
-  const monitorAt = input.issue ? eligibleScheduledIssueMonitor(input.issue, new Date(input.now)) : null;
+  const monitorAt = input.issue
+    ? eligibleScheduledIssueMonitor(input.issue, new Date(input.now), { assigneeViable: input.assigneeViable })
+    : null;
   if (monitorAt && Date.parse(monitorAt) > input.now) return true;
   return input.blockerAttention?.state === "covered" || input.blockerAttention?.blockingTreeLive === true;
 }

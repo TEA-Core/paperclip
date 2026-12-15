@@ -1924,6 +1924,126 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
   });
 
+  it("keeps a seat-parked descriptor visible when its in-progress blocker belongs to a terminated agent", async () => {
+    const { companyId } = await seedCompany("ADP");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const terminatedId = randomUUID();
+    await db.insert(agents).values({
+      id: terminatedId, companyId, name: "Terminated Worker", role: "engineer", status: "terminated",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ADP-1",
+      title: "Parked on the board seat with a dead blocker",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "ADP-2",
+      title: "In progress but its owner is terminated",
+      status: "in_progress",
+      assigneeAgentId: terminatedId,
+    });
+    await db.insert(issueRelations).values({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention ?? 0).toBeGreaterThan(0);
+  });
+
+  it("keeps a seat-parked descriptor visible when its monitor agent is paused, terminated, or from another company", async () => {
+    const other = await seedCompany("AFR");
+    for (const [index, status] of ["paused", "terminated"].entries()) {
+      const { companyId } = await seedCompany(index === 0 ? "APM" : "ATM9");
+      const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+      const agentId = randomUUID();
+      await db.insert(agents).values({
+        id: agentId, companyId, name: `${status} Worker`, role: "engineer", status,
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+      const blockedId = await insertIssue({
+        companyId,
+        identifier: `${index === 0 ? "APM" : "ATM9"}-1`,
+        title: `Parked with a ${status} monitor agent`,
+        status: "blocked",
+        unblockDescriptor: { owner: "board", action: "Approve the exception" },
+        blockedTransitionAt: transitionAt,
+        assigneeAgentId: agentId,
+        monitorNextCheckAt: nextCheckAt,
+        executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+      });
+
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+      expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`), status).toBe(true);
+    }
+
+    const { companyId } = await seedCompany("AFC");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "AFC-1",
+      title: "Parked with a foreign monitor agent",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+      assigneeAgentId: other.workerId,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+  });
+
+  it("keeps a seat-parked descriptor visible for a reserved provider monitor, a non-wake-owner monitor, and a deadline due exactly now", async () => {
+    const fixedNow = new Date("2026-07-23T18:30:00.000Z");
+    const cases = [
+      {
+        prefix: "ARQ", title: "Reserved provider monitor",
+        patch: { executionPolicy: { monitor: { nextCheckAt: new Date(fixedNow.getTime() + 3_600_000).toISOString(), serviceName: "AI provider quota" } } },
+        at: new Date(fixedNow.getTime() + 3_600_000),
+      },
+      {
+        prefix: "ANW", title: "Non-wake-owner monitor", assignee: null,
+        patch: { executionPolicy: { monitor: { nextCheckAt: new Date(fixedNow.getTime() + 3_600_000).toISOString(), recoveryPolicy: "create_recovery_issue" } } },
+        at: new Date(fixedNow.getTime() + 3_600_000),
+      },
+      {
+        prefix: "ADE", title: "Monitor due exactly now",
+        patch: { executionPolicy: { monitor: { nextCheckAt: fixedNow.toISOString() } } },
+        at: fixedNow,
+      },
+    ] as const;
+    for (const testCase of cases) {
+      const { companyId, workerId } = await seedCompany(testCase.prefix);
+      const blockedId = await insertIssue({
+        companyId,
+        identifier: `${testCase.prefix}-1`,
+        title: testCase.title,
+        status: "blocked",
+        unblockDescriptor: { owner: "board", action: "Approve the exception" },
+        blockedTransitionAt: fixedNow,
+        assigneeAgentId: "assignee" in testCase && testCase.assignee === null ? null : workerId,
+        monitorNextCheckAt: testCase.at,
+        ...testCase.patch,
+      });
+
+      const feed = await attentionService(db, { now: () => fixedNow.getTime() }).list(companyId, { userId: "board-user" });
+
+      expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${fixedNow.toISOString()}`), testCase.title).toBe(true);
+    }
+  });
+
   it("keeps legacy blocker attention visible for pre-rollout blocked issues", async () => {
     const { companyId } = await seedCompany("ATP");
     const issueId = await insertIssue({

@@ -2343,6 +2343,28 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         state: "stalled" | "needs_attention";
       }>();
 
+      // A monitor wait counts as live only for a viable agent principal in
+      // this company, so read the org roster once for the blocked roots
+      // that carry an agent assignee (the same invokability rule the
+      // interaction branch uses).
+      const blockedAgentRows: AgentOrgRow[] = typedBlockedIssues.some((issue) => issue.assigneeAgentId)
+        ? await db
+          .select({
+            id: agents.id,
+            companyId: agents.companyId,
+            name: agents.name,
+            reportsTo: agents.reportsTo,
+            status: agents.status,
+          })
+          .from(agents)
+          .where(eq(agents.companyId, companyId))
+        : [];
+      const blockedAgentMap = new Map(blockedAgentRows.map((agent) => [agent.id, agent]));
+      const blockedAssigneeViable = (issue: BlockedAttentionIssue) =>
+        issue.assigneeAgentId
+          ? evaluateAgentInvokability(blockedAgentMap.get(issue.assigneeAgentId), blockedAgentRows).invokable
+          : false;
+
       for (const issue of typedBlockedIssues) {
         const descriptor = issue.unblockDescriptor;
         const humanOwnerMatches = descriptor?.owner === "board"
@@ -2357,6 +2379,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             monitorAttemptCount: issue.monitorAttemptCount,
             executionPolicy: issue.executionPolicy,
           },
+          assigneeViable: blockedAssigneeViable(issue),
           now,
         }));
         // A card parked on a board/user (operator) seat by its unblock

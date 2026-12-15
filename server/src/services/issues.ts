@@ -5387,9 +5387,18 @@ async function readIssueBlockerAttentionBatch(
     };
   };
 
-  const nodeHasLiveWork = (node: IssueBlockerAttentionNode) =>
-    node.status === "in_progress" || activeIssueIds.has(node.id) ||
-    explicitWaitingIssueIds.has(node.id) || Boolean(node.assigneeUserId);
+  const nodeHasLiveWork = (node: IssueBlockerAttentionNode) => {
+    if (activeIssueIds.has(node.id) || explicitWaitingIssueIds.has(node.id) || Boolean(node.assigneeUserId)) return true;
+    if (node.status !== "in_progress") return false;
+    // In progress is live work only with a viable owner: an unassigned card
+    // may still run, but a card whose assignee agent is missing from this
+    // company or in a non-invokable status (paused, terminated, ...) is not
+    // progressing, however its status reads.
+    if (!node.assigneeAgentId) return true;
+    const assignee = agentsById.get(node.assigneeAgentId);
+    return Boolean(assignee && assignee.companyId === companyId &&
+      BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES.has(assignee.status));
+  };
   const observedChildHasLiveWork = (parentId: string) =>
     [...observedChildrenByParent.get(parentId) ?? []].some(id => {
       const node = observedNodes.get(id);

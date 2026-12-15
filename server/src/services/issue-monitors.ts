@@ -206,9 +206,14 @@ export function eligibleScheduledIssueMonitor(
   issue: Pick<typeof issues.$inferSelect,
     "assigneeAgentId" | "assigneeUserId" | "status" | "monitorNextCheckAt" | "monitorAttemptCount" | "executionPolicy">,
   now = new Date(),
+  proof: { assigneeViable?: boolean } = {},
 ): string | null {
   if (issue.assigneeUserId || !issue.monitorNextCheckAt ||
       !["in_progress", "in_review", "blocked"].includes(issue.status)) return null;
+  // An agent-owned monitor is a live wait only when the caller proves the
+  // assignee is a viable principal in the issue's own company (present, not
+  // paused or terminated). Unproven or foreign assignees fail closed.
+  if (issue.assigneeAgentId && proof.assigneeViable !== true) return null;
   const parsedPolicy = issueExecutionPolicySchema.safeParse(issue.executionPolicy);
   const monitor = parsedPolicy.success ? parsedPolicy.data.monitor : null;
   if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
