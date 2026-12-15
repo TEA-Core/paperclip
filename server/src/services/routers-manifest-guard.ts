@@ -167,6 +167,9 @@ export function assertRoutersManifestEntryAllowed(
   if (!entry) {
     throw unavailable("Instruction write refused: the routers manifest has no digest for this router.");
   }
+  if (entry.sourcePath !== source.sourcePath) {
+    throw unavailable("Instruction write refused: the routers manifest does not match its sources.");
+  }
 
   const knownMainTip = options.knownMainTip ?? process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP ?? null;
   if (knownMainTip && manifest.mainTip !== knownMainTip) {

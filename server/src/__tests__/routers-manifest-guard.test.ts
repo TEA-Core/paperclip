@@ -135,6 +135,22 @@ describe("routers manifest guard (unit)", () => {
       .toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } }));
   });
 
+  it("refuses an old digest when the router source path changed", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-source-drift-"));
+    const sourcesPath = path.join(dir, "sources.json");
+    const manifestPath = path.join(dir, "manifest.json");
+    await fs.writeFile(sourcesPath, JSON.stringify({
+      version: 1,
+      routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/new-router-AGENTS.md" }],
+    }));
+    await fs.writeFile(manifestPath, JSON.stringify(fixtureManifest()));
+
+    expect(() => assertRoutersManifestEntryAllowed(
+      { companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, entryFile: "AGENTS.md", content: Buffer.from(APPROVED) },
+      { sourcesPath, manifestPath },
+    )).toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_UNAVAILABLE } }));
+  });
+
   it("scopes router membership to the listed company", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-company-"));
     const sourcesPath = path.join(dir, "sources.json");
