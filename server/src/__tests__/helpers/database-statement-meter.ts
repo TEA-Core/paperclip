@@ -4,7 +4,6 @@ import type { Db } from "@paperclipai/db";
 export type MeteredStatement = {
   sql: string;
   parameters: number;
-  parameterValues: unknown[];
   rows: number;
   ms: number;
   inTransaction: boolean;
@@ -51,11 +50,9 @@ export function meterDatabaseStatements(db: Db, databaseUrl: string) {
         if (inFlight === 0) totals.waits += 1;
         inFlight += 1;
         const pending = Reflect.apply(unsafe, this, args) as PromiseLike<{ length: number }>;
-        const parameterValues = Array.isArray(args[1]) ? [...args[1]] : [];
         const entry: MeteredStatement = {
           sql: query,
-          parameters: parameterValues.length,
-          parameterValues,
+          parameters: Array.isArray(args[1]) ? args[1].length : 0,
           rows: 0,
           ms: 0,
           inTransaction,
