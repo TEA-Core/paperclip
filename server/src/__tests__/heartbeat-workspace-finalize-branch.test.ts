@@ -433,9 +433,9 @@ describeEmbeddedPostgres("heartbeat workspace finalization branch guard", () => 
     const repoRoot = await createGitRepo();
     tempRoots.push(repoRoot);
     const { agentId, issueId } = await seedRunTarget(db, repoRoot);
-    let seenContext: Record<string, unknown> | null = null;
+    const captured: { context?: Record<string, unknown> } = {};
     adapterExecute.mockImplementationOnce(async (input) => {
-      seenContext = (input as { context: Record<string, unknown> }).context;
+      captured.context = (input as { context: Record<string, unknown> }).context;
       return {
         exitCode: 0,
         signal: null,
@@ -452,9 +452,9 @@ describeEmbeddedPostgres("heartbeat workspace finalization branch guard", () => 
     const finishedRun = await waitForRunToFinish(heartbeat, run!.id);
     expect(finishedRun).toMatchObject({ status: "succeeded" });
     expect(adapterExecute).toHaveBeenCalledTimes(1);
-    const workspace = seenContext?.paperclipWorkspace as Record<string, unknown> | undefined;
+    const workspace = captured.context?.paperclipWorkspace as Record<string, unknown> | undefined;
     expect(["project_primary", "task_session"]).toContain(workspace?.source);
-    expect(seenContext?.firstmateActionClass).toBe("worker");
+    expect(captured.context?.firstmateActionClass).toBe("worker");
     const snapshot = (finishedRun as { contextSnapshot?: Record<string, unknown> } | null)?.contextSnapshot;
     expect(snapshot?.firstmateActionClass).toBe("worker");
   }, 20_000);
@@ -463,9 +463,9 @@ describeEmbeddedPostgres("heartbeat workspace finalization branch guard", () => 
     const repoRoot = await createGitRepo();
     tempRoots.push(repoRoot);
     const { agentId } = await seedRunTarget(db, repoRoot);
-    let seenContext: Record<string, unknown> | null = null;
+    const captured: { context?: Record<string, unknown> } = {};
     adapterExecute.mockImplementationOnce(async (input) => {
-      seenContext = (input as { context: Record<string, unknown> }).context;
+      captured.context = (input as { context: Record<string, unknown> }).context;
       return {
         exitCode: 0,
         signal: null,
@@ -488,9 +488,9 @@ describeEmbeddedPostgres("heartbeat workspace finalization branch guard", () => 
     const finishedRun = await waitForRunToFinish(heartbeat, run!.id);
     expect(finishedRun).toMatchObject({ status: "succeeded" });
     expect(adapterExecute).toHaveBeenCalledTimes(1);
-    const workspace = seenContext?.paperclipWorkspace as Record<string, unknown> | undefined;
+    const workspace = captured.context?.paperclipWorkspace as Record<string, unknown> | undefined;
     expect(workspace?.source).toBe("agent_home");
-    expect(seenContext).not.toHaveProperty("firstmateActionClass");
+    expect(captured.context).not.toHaveProperty("firstmateActionClass");
   }, 20_000);
 
   it("does not set firstmateActionClass for an unscoped run with a configured cwd", async () => {
@@ -501,9 +501,9 @@ describeEmbeddedPostgres("heartbeat workspace finalization branch guard", () => 
       .update(agents)
       .set({ adapterConfig: { cwd: repoRoot } })
       .where(eq(agents.id, agentId));
-    let seenContext: Record<string, unknown> | null = null;
+    const captured: { context?: Record<string, unknown> } = {};
     adapterExecute.mockImplementationOnce(async (input) => {
-      seenContext = (input as { context: Record<string, unknown> }).context;
+      captured.context = (input as { context: Record<string, unknown> }).context;
       return {
         exitCode: 0,
         signal: null,
@@ -526,9 +526,9 @@ describeEmbeddedPostgres("heartbeat workspace finalization branch guard", () => 
     const finishedRun = await waitForRunToFinish(heartbeat, run!.id);
     expect(finishedRun).toMatchObject({ status: "succeeded" });
     expect(adapterExecute).toHaveBeenCalledTimes(1);
-    const workspace = seenContext?.paperclipWorkspace as Record<string, unknown> | undefined;
+    const workspace = captured.context?.paperclipWorkspace as Record<string, unknown> | undefined;
     expect(workspace?.source).toBe("task_session");
-    expect(seenContext).not.toHaveProperty("firstmateActionClass");
+    expect(captured.context).not.toHaveProperty("firstmateActionClass");
     const snapshot = (finishedRun as { contextSnapshot?: Record<string, unknown> } | null)?.contextSnapshot;
     expect(snapshot).not.toHaveProperty("firstmateActionClass");
   }, 20_000);
