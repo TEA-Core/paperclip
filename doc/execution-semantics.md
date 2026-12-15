@@ -179,6 +179,17 @@ Entering `blocked` requires a routable waiting path. An issue may transition int
 
 When a structured unblock descriptor is the waiting path, Paperclip immediately notifies the named owner: an agent owner gets a wake, a user or board owner gets an inbox notification. Prose-only blocked — free-text that names an owner or action in a comment without any of the paths above — routes to nobody. It is rejected at the API or auto-classified as `needs_attention` with a board notification, never silently accepted as a healthy waiting state.
 
+The attention feed treats a board- or current-user-owned unblock descriptor as
+an operator seat. Its descriptor card stays out of the feed only while that
+seat is parked on a live wait: either the blocker tree is covered by viable
+work, or the blocked issue has a future ordinary scheduled monitor whose saved
+deadline matches its execution policy, whose attempt and timeout limits remain,
+and whose agent assignee is invokable. A future timestamp alone is not a live
+wait. Dead blocker ownership, a missing or expired monitor, a mismatched policy,
+or an exhausted monitor keeps the descriptor card visible. This suppression is
+limited to the descriptor card; a terminal blocker that independently needs
+attention remains in the feed and its summary count.
+
 An agent-owned unblock request can become a passive wait after its exact notification finishes. Idle sleep requires the current owner, action, blocked transition, and same-company wake receipt to match. A coalesced notification also requires its target run to finish cleanup and accounting. The issue and its unblock action stay unchanged; pending work and ready dependencies still prevent sleep.
 
 Ordinary task questions are current input waits only while they still belong to
