@@ -1,0 +1,286 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDb, databaseStatementCount } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+import { agentFileStore, fileHash } from "../services/agent-file-store.js";
+import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
+import { readInstructionBytes } from "../services/agent-instruction-files.js";
+import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import type { AuthorizationActor } from "../services/authorization.js";
+import {
+  assertRoutersManifestEntryAllowed,
+  parseRoutersManifest,
+  parseRoutersManifestSources,
+  ROUTERS_MANIFEST_DIGEST_MISMATCH,
+  ROUTERS_MANIFEST_UNAVAILABLE,
+} from "../services/routers-manifest-guard.js";
+
+const sha256 = (content: string) => createHash("sha256").update(content, "utf8").digest("hex");
+const APPROVED = "# Approved router entry\n";
+
+function fixtureManifest(mainTip = "a".repeat(40)) {
+  return {
+    version: 1,
+    mainTip,
+    updatedAt: "2026-12-15T00:00:00.000Z",
+    updatedBy: "test fixture",
+    routers: [{
+      agentKey: "fixture-router",
+      sourcePath: "fixtures/router-AGENTS.md",
+      entryFile: "AGENTS.md",
+      sha256: sha256(APPROVED),
+    }],
+  };
+}
+
+describe("routers manifest guard (unit)", () => {
+  it("lets a non-router agent through even when the manifest is missing", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-guard-"));
+    const sourcesPath = path.join(dir, "sources.json");
+    await fs.writeFile(sourcesPath, JSON.stringify({ version: 1, routers: [] }));
+    expect(() => assertRoutersManifestEntryAllowed(
+      { agentKey: "plain-agent", entryFile: "AGENTS.md", content: Buffer.from("anything") },
+      { sourcesPath, manifestPath: path.join(dir, "missing.json") },
+    )).not.toThrow();
+  });
+
+  it("refuses every entry write when the sources file itself is missing", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-guard-"));
+    expect(() => assertRoutersManifestEntryAllowed(
+      { agentKey: "plain-agent", entryFile: "AGENTS.md", content: Buffer.from("anything") },
+      { sourcesPath: path.join(dir, "missing-sources.json"), manifestPath: path.join(dir, "missing.json") },
+    )).toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_UNAVAILABLE } }));
+  });
+
+  it("stale mainTip still enforces the digest and logs a warning", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-guard-"));
+    const sourcesPath = path.join(dir, "sources.json");
+    const manifestPath = path.join(dir, "manifest.json");
+    await fs.writeFile(sourcesPath, JSON.stringify({
+      version: 1,
+      routers: [{ agentKey: "fixture-router", sourcePath: "fixtures/router-AGENTS.md" }],
+    }));
+    await fs.writeFile(manifestPath, JSON.stringify(fixtureManifest()));
+    const warn = vi.fn();
+    const input = { agentKey: "fixture-router", entryFile: "AGENTS.md", content: Buffer.from(APPROVED) };
+    const options = { sourcesPath, manifestPath, knownMainTip: "b".repeat(40), warn };
+    expect(() => assertRoutersManifestEntryAllowed(input, options)).not.toThrow();
+    expect(warn).toHaveBeenCalledOnce();
+    expect(() => assertRoutersManifestEntryAllowed({ ...input, content: Buffer.from(`${APPROVED}x`) }, options))
+      .toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } }));
+  });
+});
+
+let fixtureSourcesPath = "";
+let fixtureManifestPath = "";
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+describeEmbeddedPostgres("routers manifest enforcement", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let revisions: ReturnType<typeof agentInstructionRevisionService>;
+  let files: ReturnType<typeof agentFileStore>;
+  const previousHome = process.env.PAPERCLIP_HOME;
+  const envKeys = ["PAPERCLIP_ROUTERS_SOURCES_PATH", "PAPERCLIP_ROUTERS_MANIFEST_PATH", "PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP"] as const;
+  const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  let home: string;
+  let fixtureDir: string;
+  let companyId: string, agentId: string, plainAgentId: string, actorId: string, userId: string, runId: string;
+  let root: string, plainRoot: string;
+  let actor: AuthorizationActor;
+  const entryFile = "AGENTS.md";
+
+  beforeAll(async () => {
+    home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "routers-manifest-home-")));
+    process.env.PAPERCLIP_HOME = home;
+    fixtureDir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-manifest-fixture-"));
+    fixtureSourcesPath = path.join(fixtureDir, "sources.json");
+    fixtureManifestPath = path.join(fixtureDir, "manifest.json");
+    await fs.writeFile(fixtureSourcesPath, JSON.stringify({
+      version: 1,
+      routers: [{ agentKey: "fixture-router", sourcePath: "fixtures/router-AGENTS.md" }],
+    }));
+    await fs.writeFile(fixtureManifestPath, JSON.stringify(fixtureManifest()));
+    process.env.PAPERCLIP_ROUTERS_SOURCES_PATH = fixtureSourcesPath;
+    process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = fixtureManifestPath;
+    delete process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP;
+    database = await startEmbeddedPostgresTestDatabase("routers-manifest-db-");
+    db = createDb(database.connectionString);
+    revisions = agentInstructionRevisionService(db);
+    files = agentFileStore(db);
+  }, 90_000);
+
+  afterAll(async () => {
+    if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key]; else process.env[key] = previousEnv[key];
+    }
+    await database?.cleanup();
+    if (home) await fs.rm(home, { recursive: true, force: true });
+    if (fixtureDir) await fs.rm(fixtureDir, { recursive: true, force: true });
+  });
+
+  async function seedAgent(id: string, name: string) {
+    const agentRoot = resolveManagedInstructionsRoot({ id, companyId, name, adapterConfig: {} });
+    await db.insert(agents).values({
+      id, companyId, name,
+      adapterConfig: { instructionsBundleMode: "managed", instructionsRootPath: agentRoot, instructionsEntryFile: entryFile },
+    });
+    await fs.mkdir(agentRoot, { recursive: true });
+    await fs.writeFile(path.join(agentRoot, entryFile), "# Initial entry\n");
+    return agentRoot;
+  }
+
+  beforeEach(async () => {
+    companyId = randomUUID(); agentId = randomUUID(); plainAgentId = randomUUID();
+    actorId = randomUUID(); userId = randomUUID(); runId = randomUUID();
+    await fs.writeFile(fixtureManifestPath, JSON.stringify(fixtureManifest()));
+    delete process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP;
+    await db.insert(companies).values({ id: companyId, name: "Manifest tests", issuePrefix: randomUUID().slice(0, 8) });
+    await db.insert(authUsers).values({ id: userId, name: "Editor", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    root = await seedAgent(agentId, "Fixture Router");
+    plainRoot = await seedAgent(plainAgentId, "Plain Agent");
+    await db.insert(agents).values({ id: actorId, companyId, name: "Writer" });
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: userId, membershipRole: "operator" },
+      { companyId, principalType: "agent", principalId: actorId, membershipRole: "member" },
+    ]);
+    await db.insert(principalPermissionGrants).values([
+      { companyId, principalType: "user", principalId: userId, permissionKey: "agents:configure", scope: { agentIds: [agentId, plainAgentId] } },
+      { companyId, principalType: "agent", principalId: actorId, permissionKey: "agents:configure", scope: { agentIds: [agentId, plainAgentId] } },
+    ]);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: actorId, invocationSource: "on_demand", responsibleUserId: userId });
+    actor = { type: "agent", companyId, agentId: actorId, runId, source: "agent_jwt" };
+  });
+
+  afterEach(async () => {
+    delete process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP;
+  });
+
+  const target = () => ({ companyId, agentId });
+  async function baseRevisionId() {
+    const current = await revisions.readCurrent(target(), actor);
+    return current?.revision.id ?? null;
+  }
+  async function currentEntry() {
+    const bytes = await readInstructionBytes(root, entryFile);
+    return bytes?.toString("utf8") ?? null;
+  }
+
+  it("accepts entry content that matches the manifest digest", async () => {
+    const receipt = await revisions.commit(
+      { ...target(), entryFile, content: APPROVED, baseRevisionId: await baseRevisionId(), source: "api" },
+      actor,
+    );
+    expect(receipt.revision.contentHash).toBe(sha256(APPROVED));
+    expect(await currentEntry()).toBe(APPROVED);
+  });
+
+  it("refuses one byte different and writes nothing", async () => {
+    const before = await revisions.readCurrent(target(), actor);
+    await expect(revisions.commit(
+      { ...target(), entryFile, content: `${APPROVED}x`, baseRevisionId: await baseRevisionId(), source: "api" },
+      actor,
+    )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    const after = await revisions.readCurrent(target(), actor);
+    expect(after?.revision.id ?? null).toBe(before?.revision.id ?? null);
+    expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
+  it("refuses with the distinct unavailable code when the manifest is missing", async () => {
+    process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = path.join(fixtureDir, "does-not-exist.json");
+    try {
+      await expect(revisions.commit(
+        { ...target(), entryFile, content: APPROVED, baseRevisionId: await baseRevisionId(), source: "api" },
+        actor,
+      )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_UNAVAILABLE } });
+    } finally {
+      process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = fixtureManifestPath;
+    }
+    expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
+  it("a stale mainTip still enforces the digest on the commit path", async () => {
+    process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP = "b".repeat(40);
+    await expect(revisions.commit(
+      { ...target(), entryFile, content: `${APPROVED}x`, baseRevisionId: await baseRevisionId(), source: "api" },
+      actor,
+    )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    const receipt = await revisions.commit(
+      { ...target(), entryFile, content: APPROVED, baseRevisionId: await baseRevisionId(), source: "api" },
+      actor,
+    );
+    expect(receipt.revision.contentHash).toBe(sha256(APPROVED));
+  });
+
+  it("enforces the digest on the managed-file write path", async () => {
+    const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
+    await expect(files.write(
+      { companyId, agentId, path: entryFile, bytes: Buffer.from(`${APPROVED}x`), baseHash: currentHash },
+      actor,
+    )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await currentEntry()).toBe("# Initial entry\n");
+    const result = await files.write(
+      { companyId, agentId, path: entryFile, bytes: Buffer.from(APPROVED), baseHash: currentHash },
+      actor,
+    );
+    expect(result.changed).toBe(true);
+    expect(await currentEntry()).toBe(APPROVED);
+  });
+
+  it("a rename of the entry file cannot dodge the digest", async () => {
+    const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
+    await expect(files.rename(
+      { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: Buffer.from(`${APPROVED}x`), baseHash: currentHash },
+      actor,
+    )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await currentEntry()).toBe("# Initial entry\n");
+    await files.rename(
+      { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: Buffer.from(APPROVED), baseHash: currentHash },
+      actor,
+    );
+    const [moved] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(moved?.adapterConfig).toMatchObject({ instructionsEntryFile: "AGENTS-moved.md" });
+  });
+
+  it("a non-router agent is unaffected", async () => {
+    const plainCurrent = await revisions.readCurrent({ companyId, agentId: plainAgentId }, actor);
+    const receipt = await revisions.commit(
+      { companyId, agentId: plainAgentId, entryFile, content: "# Free-form entry\n", baseRevisionId: plainCurrent?.revision.id ?? null, source: "api" },
+      actor,
+    );
+    expect(receipt.revision.contentHash).toBe(sha256("# Free-form entry\n"));
+    const bytes = await readInstructionBytes(plainRoot, entryFile);
+    expect(bytes?.toString("utf8")).toBe("# Free-form entry\n");
+  });
+
+  it("the guard adds no database statements", async () => {
+    const before = databaseStatementCount();
+    assertRoutersManifestEntryAllowed({ agentKey: "fixture-router", entryFile, content: Buffer.from(APPROVED) });
+    expect(databaseStatementCount() - before).toBe(0);
+  });
+
+  it("shipped sources and manifest do not drift", async () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
+    const sources = parseRoutersManifestSources(JSON.parse(await fs.readFile(path.join(repoRoot, "routers-manifest.sources.json"), "utf8")));
+    const manifest = parseRoutersManifest(JSON.parse(await fs.readFile(path.join(repoRoot, "routers-manifest.json"), "utf8")));
+    expect(sources).not.toBeNull();
+    expect(manifest).not.toBeNull();
+    const fromSources = sources!.routers.map((router) => `${router.agentKey}:${router.sourcePath}`).sort();
+    const fromManifest = manifest!.routers.map((router) => `${router.agentKey}:${router.sourcePath}`).sort();
+    expect(fromManifest).toEqual(fromSources);
+    for (const router of manifest!.routers) {
+      expect(router.entryFile).toBe(path.posix.basename(router.sourcePath));
+    }
+  });
+});

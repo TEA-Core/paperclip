@@ -1,0 +1,165 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { forbidden } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+
+/**
+ * Routers manifest check for instruction entry writes.
+ *
+ * `routers-manifest.sources.json` (repo root) lists the router agents whose
+ * entry-file writes are pinned to approved main-tip bytes, each with the
+ * repo-relative source file that holds those bytes. The routers-manifest
+ * workflow hashes those files into `routers-manifest.json`. An entry write
+ * for a listed router is refused unless its bytes hash to the manifest
+ * digest. Agents not listed are unaffected. With an empty list this check
+ * is a deliberate no-op; it activates when a maintainer adds a router to
+ * the sources file and the workflow regenerates the manifest.
+ *
+ * Fail-closed, with two distinct refusal codes so operators can tell a
+ * missing or unreadable manifest from wrong bytes:
+ * - `routers_manifest_unavailable`: sources or manifest missing, unreadable,
+ *   or malformed, or the router has no manifest entry.
+ * - `routers_manifest_digest_mismatch`: entry bytes do not match the digest.
+ */
+
+export const ROUTERS_MANIFEST_UNAVAILABLE = "routers_manifest_unavailable";
+export const ROUTERS_MANIFEST_DIGEST_MISMATCH = "routers_manifest_digest_mismatch";
+
+export type RoutersManifestSourceEntry = { agentKey: string; sourcePath: string };
+export type RoutersManifestEntry = RoutersManifestSourceEntry & { entryFile: string; sha256: string };
+export type RoutersManifest = {
+  version: number;
+  mainTip: string;
+  updatedAt: string;
+  updatedBy: string;
+  routers: RoutersManifestEntry[];
+};
+export type RoutersManifestSources = { version: number; routers: RoutersManifestSourceEntry[] };
+
+type GuardOptions = {
+  sourcesPath?: string;
+  manifestPath?: string;
+  knownMainTip?: string | null;
+  warn?: (meta: Record<string, unknown>, message: string) => void;
+};
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function parseRoutersManifestSources(raw: unknown): RoutersManifestSources | null {
+  if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.routers)) return null;
+  const routers: RoutersManifestSourceEntry[] = [];
+  for (const entry of raw.routers) {
+    if (!isRecord(entry) || typeof entry.agentKey !== "string" || !entry.agentKey
+      || typeof entry.sourcePath !== "string" || !entry.sourcePath) return null;
+    routers.push({ agentKey: entry.agentKey, sourcePath: entry.sourcePath });
+  }
+  return { version: 1, routers };
+}
+
+export function parseRoutersManifest(raw: unknown): RoutersManifest | null {
+  if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.routers)
+    || typeof raw.mainTip !== "string" || typeof raw.updatedAt !== "string" || typeof raw.updatedBy !== "string") return null;
+  const routers: RoutersManifestEntry[] = [];
+  for (const entry of raw.routers) {
+    if (!isRecord(entry) || typeof entry.agentKey !== "string" || !entry.agentKey
+      || typeof entry.sourcePath !== "string" || !entry.sourcePath
+      || typeof entry.entryFile !== "string" || !entry.entryFile
+      || typeof entry.sha256 !== "string" || !SHA256_HEX.test(entry.sha256)) return null;
+    routers.push({ agentKey: entry.agentKey, sourcePath: entry.sourcePath, entryFile: entry.entryFile, sha256: entry.sha256 });
+  }
+  return { version: 1, mainTip: raw.mainTip, updatedAt: raw.updatedAt, updatedBy: raw.updatedBy, routers };
+}
+
+function findRepoFile(fileName: string): string | null {
+  const starts = [process.cwd(), path.dirname(fileURLToPath(import.meta.url))];
+  for (const start of starts) {
+    let dir = start;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const candidate = path.join(dir, fileName);
+      if (fs.existsSync(candidate)) return candidate;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return null;
+}
+
+function resolveSourcesPath(options: GuardOptions): string | null {
+  return options.sourcesPath
+    ?? process.env.PAPERCLIP_ROUTERS_SOURCES_PATH
+    ?? findRepoFile("routers-manifest.sources.json");
+}
+
+function resolveManifestPath(options: GuardOptions): string | null {
+  return options.manifestPath
+    ?? process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH
+    ?? findRepoFile("routers-manifest.json");
+}
+
+function readJson(filePath: string | null): unknown {
+  if (!filePath) return undefined;
+  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+function unavailable(message: string) {
+  return forbidden(message, { code: ROUTERS_MANIFEST_UNAVAILABLE });
+}
+
+/**
+ * Throws a 403 `HttpError` when the entry write must be refused. Returns
+ * normally for non-router agents and for matching bytes. `entryFile` is the
+ * caller's configured entry path; enforcement keys on the router list, so a
+ * renamed entry cannot dodge the digest.
+ */
+export function assertRoutersManifestEntryAllowed(
+  input: { agentKey: string; entryFile: string; content: Buffer | Uint8Array },
+  options: GuardOptions = {},
+): void {
+  let sources: RoutersManifestSources | null;
+  try {
+    sources = parseRoutersManifestSources(readJson(resolveSourcesPath(options)));
+  } catch {
+    sources = null;
+  }
+  if (!sources) {
+    throw unavailable("Instruction write refused: the routers manifest sources are missing or unreadable.");
+  }
+  const source = sources.routers.find((router) => router.agentKey === input.agentKey);
+  if (!source) return;
+
+  let manifest: RoutersManifest | null;
+  try {
+    manifest = parseRoutersManifest(readJson(resolveManifestPath(options)));
+  } catch {
+    manifest = null;
+  }
+  if (!manifest) {
+    throw unavailable("Instruction write refused: the routers manifest is missing or unreadable.");
+  }
+  const entry = manifest.routers.find((router) => router.agentKey === input.agentKey);
+  if (!entry) {
+    throw unavailable("Instruction write refused: the routers manifest has no digest for this router.");
+  }
+
+  const knownMainTip = options.knownMainTip ?? process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP ?? null;
+  if (knownMainTip && manifest.mainTip !== knownMainTip) {
+    (options.warn ?? ((meta, message) => logger.warn(meta, message)))(
+      { agentKey: input.agentKey, manifestMainTip: manifest.mainTip, knownMainTip },
+      "Routers manifest mainTip is stale; enforcing its digest anyway",
+    );
+  }
+
+  const digest = createHash("sha256").update(input.content).digest("hex");
+  if (digest !== entry.sha256) {
+    throw forbidden("Instruction write refused: entry content does not match the routers manifest digest for the approved main tip.", {
+      code: ROUTERS_MANIFEST_DIGEST_MISMATCH,
+    });
+  }
+}

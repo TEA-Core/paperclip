@@ -1,5 +1,5 @@
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { extractAgentMentionIds } from "@paperclipai/shared";
+import { deriveAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
@@ -43,6 +43,7 @@ import {
 } from "./agent-instruction-authorization.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { ConsumedChangeConsent } from "./change-consent-gate.js";
+import { assertRoutersManifestEntryAllowed } from "./routers-manifest-guard.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Revision = typeof revisions.$inferSelect;
@@ -309,6 +310,17 @@ export function agentInstructionRevisionService(db: Db) {
             )
           : null;
       const candidate = bytes ?? Buffer.from(restored!.contentBase64, "base64");
+      // Routers manifest: a listed router's entry bytes must match the
+      // approved main-tip digest. Checked here, next to the consent door
+      // above, because the consent gate never sees content. Plugin resets
+      // restore their declared entry and are not consent writes.
+      if (actor.type !== "plugin") {
+        assertRoutersManifestEntryAllowed({
+          agentKey: deriveAgentUrlKey(state.agent.name, state.agent.id),
+          entryFile: state.entryFile,
+          content: candidate,
+        });
+      }
       if (current?.contentBase64 !== candidate.toString("base64")) {
         await assertAgentInteraction(tx, { companyId: input.companyId, actorAgentId: bound.type === "agent" ? bound.agentId : null,
           operation: "mention", texts: [submittedContent] });

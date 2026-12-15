@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "description": "Router agents whose instruction entry writes must match routers-manifest.json. Each entry names one router by agentKey (the agent urlKey derived from its name) and the repo-relative sourcePath whose main-tip bytes are the approved entry content. The routers-manifest workflow hashes each sourcePath into routers-manifest.json. This list is intentionally empty: no router is enforced until a maintainer adds an entry here. Do not add an entry without the matching approved source file in the repo.",
+  "routers": []
+}

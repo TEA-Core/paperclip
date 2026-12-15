@@ -1,6 +1,6 @@
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { extractAgentMentionIds } from "@paperclipai/shared";
+import { deriveAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
@@ -17,6 +17,7 @@ import { assertInstructionPathSafe, instructionPath, instructionBytes, materiali
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { ConsumedChangeConsent } from "./change-consent-gate.js";
+import { assertRoutersManifestEntryAllowed } from "./routers-manifest-guard.js";
 import { durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, agentFileProjectionCurrent, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, type PreparedAgentFileObjects } from "./agent-file-durability.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -282,6 +283,16 @@ export function agentFileStore(db: Db) {
         const target = agentFilePath(input.renameTo);
         if (source === target) throw unprocessable("Choose a different file name");
         instructionBytes(input.bytes);
+        // A rename that moves the entry file, or lands on the entry path,
+        // carries entry bytes: the routers manifest digest still applies.
+        const renameEntryFile = deriveBundleState(agent).entryFile;
+        if (source === renameEntryFile || target === renameEntryFile) {
+          assertRoutersManifestEntryAllowed({
+            agentKey: deriveAgentUrlKey(agent.name, agent.id),
+            entryFile: renameEntryFile,
+            content: input.bytes,
+          });
+        }
         const previous = await inspectAgentFile(root, source);
         const isRoot = deriveBundleState(agent).entryFile === source;
         if ((!previous && !isRoot) || (previous?.hash ?? null) !== input.baseHash) {
@@ -320,6 +331,15 @@ export function agentFileStore(db: Db) {
       locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound) => {
         const relative = agentFilePath(input.path);
         if (input.bytes) assertFileSize(input.bytes.length, relative);
+        // Managed writes to the entry file carry entry bytes: the routers
+        // manifest digest applies exactly as on the revision commit path.
+        if (input.bytes !== null && relative === deriveBundleState(agent).entryFile) {
+          assertRoutersManifestEntryAllowed({
+            agentKey: deriveAgentUrlKey(agent.name, agent.id),
+            entryFile: relative,
+            content: input.bytes,
+          });
+        }
         const previous = await inspectAgentFile(root, relative);
         const currentHash = previous?.hash ?? null;
         const incomingHash = input.bytes === null ? null : fileHash(input.bytes);

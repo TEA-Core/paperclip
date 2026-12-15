@@ -1,0 +1,196 @@
+name: Routers Manifest
+
+# TEA-Core fork only.
+#
+# Regenerates routers-manifest.json after every merge to the fold main
+# branch: hashes each router source file listed in
+# routers-manifest.sources.json at the merged tip and opens (or updates) a
+# pull request with the refreshed manifest. The fold branch ruleset
+# requires a pull request, the verify/e2e checks, Paperclip approval, and
+# the merge queue, so this workflow never pushes to the fold branch
+# directly; the manifest lands through the normal pipeline, like the
+# lockfile refresh in refresh-lockfile.yml. With an empty sources list
+# the regenerated manifest has no routers and the pull request step is a
+# no-op.
+
+on:
+  push:
+    branches:
+      - fold/tea-patches-v2026.722.0
+  workflow_dispatch:
+
+concurrency:
+  group: routers-manifest-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  regenerate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Regenerate routers manifest
+        env:
+          ROUTERS_MANIFEST_MAIN_TIP: ${{ github.sha }}
+        run: node scripts/update-routers-manifest.mjs
+
+      - name: Fail on unexpected file changes
+        run: |
+          changed="$(git status --porcelain)"
+          if [ -z "$changed" ]; then
+            echo "Routers manifest is already up to date."
+            exit 0
+          fi
+          unexpected="$(printf '%s\n' "$changed" | awk '$2 != "routers-manifest.json" { print }')"
+          if [ -n "$unexpected" ]; then
+            echo "Unexpected files changed during manifest regeneration:"
+            echo "$changed"
+            exit 1
+          fi
+
+      - name: Generate commitperclip token
+        id: bot-token
+        env:
+          TEA_CORE_APP_PRIVATE_KEY: ${{ secrets.TEA_CORE_APP_PRIVATE_KEY }}
+        run: |
+          TOKEN=""
+          if [ -n "$TEA_CORE_APP_PRIVATE_KEY" ]; then
+            if ! TOKEN="$(node .github/scripts/get-bot-token.mjs)"; then
+              echo "::warning::Failed to generate the commitperclip bot token; PR creation will be skipped."
+              TOKEN=""
+            fi
+          fi
+          if [ -n "$TOKEN" ]; then
+            echo "::add-mask::$TOKEN"
+          fi
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update pull request
+        id: upsert-pr
+        env:
+          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          if git diff --quiet -- routers-manifest.json; then
+            echo "Routers manifest unchanged, nothing to do."
+            echo "pr_url=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_REF="${GITHUB_REF_NAME}"
+          SANITIZED_BASE="$(echo "$BASE_REF" | tr '/' '-')"
+          BRANCH="chore/routers-manifest-${SANITIZED_BASE}"
+          git config user.name "routers-manifest-bot"
+          git config user.email "routers-manifest-bot@users.noreply.github.com"
+
+          PR_BODY=$(cat <<'EOF'
+          ## Thinking Path
+
+          > - Paperclip is the open source app people use to manage AI agents for work
+          > - Router agents have instruction entry files that must match approved bytes
+          > - The routers manifest records the approved main-tip digest for each router
+          > - A merge to the fold branch can change a router source file
+          > - The checked-in manifest then no longer matches the main tip
+          > - This pull request refreshes the manifest from the merged sources
+          > - The benefit is that instruction writes keep matching the approved main tip
+
+          ## Linked Issues or Issue Description
+
+          **What happened?**
+
+          A merge to the fold branch changed a router instruction source file, or the manifest records an older main tip.
+
+          **Expected behavior**
+
+          The checked-in routers manifest records the SHA-256 digest of each router source file at the current main tip.
+
+          **Steps to reproduce**
+
+          Merge a change to a file listed in routers-manifest.sources.json, then run node scripts/update-routers-manifest.mjs --check.
+
+          ## What Changed
+
+          - Regenerate routers-manifest.json from routers-manifest.sources.json at the merged main tip.
+
+          ## Verification
+
+          - The generator hashed each listed source file with SHA-256.
+          - The workflow rejected changes to any file except routers-manifest.json.
+
+          ## Risks
+
+          This change only refreshes recorded digests. It changes no code and no permissions. A wrong digest refuses router instruction writes until a corrected manifest merges.
+
+          ## Model Used
+
+          None — generated by the deterministic manifest script.
+
+          ## Checklist
+
+          - [x] Thinking path and problem description included
+          - [x] Generated manifest refreshed from the merged sources
+          EOF
+          )
+
+          PR_CMD="gh pr create --head \"${BRANCH}\" --base \"${BASE_REF}\" --title \"chore(routers-manifest): refresh routers manifest for ${BASE_REF}\" --body \"\${PR_BODY}\""
+
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error title=Routers manifest push not performed::No bot token (TEA_CORE_APP_PRIVATE_KEY) is available, so the branch update was NOT pushed. Generate the token, push, and open the PR manually: ${PR_CMD}" >&2
+            echo "pr_url=" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          PUSH_CREDENTIAL_HELPER="$(mktemp)"
+          trap 'rm -f "$PUSH_CREDENTIAL_HELPER"' EXIT
+          printf '#!/bin/sh\nprintf "username=x-access-token\\npassword=%%s\\n" "$GH_TOKEN"\n' > "$PUSH_CREDENTIAL_HELPER"
+          chmod 700 "$PUSH_CREDENTIAL_HELPER"
+          git checkout -B "$BRANCH"
+          git add routers-manifest.json
+          git commit -m "chore(routers-manifest): refresh routers manifest"
+          git -c credential.helper="!$PUSH_CREDENTIAL_HELPER" push --force origin "$BRANCH"
+
+          pr_url="$(
+            gh pr list --state open --head "$BRANCH" --json url,headRepositoryOwner \
+              --jq ".[] | select(.headRepositoryOwner.login == \"$REPO_OWNER\") | .url" |
+            head -n 1
+          )"
+          if [ -z "$pr_url" ]; then
+            if ! gh pr create \
+              --head "$BRANCH" \
+              --base "$BASE_REF" \
+              --title "chore(routers-manifest): refresh routers manifest for ${BASE_REF}" \
+              --body "$PR_BODY" > "$RUNNER_TEMP/pr-create.out"; then
+              echo "::error title=Routers manifest PR not created::Failed to open a PR for pushed branch '${BRANCH}'. Open it manually with: ${PR_CMD}"
+              echo "pr_url=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            pr_url="$(cat "$RUNNER_TEMP/pr-create.out")"
+            echo "Created new PR: $pr_url"
+          else
+            echo "PR already exists: $pr_url"
+          fi
+          echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
+
+      - name: Enable auto-merge for manifest pull request
+        if: steps.upsert-pr.outputs.pr_url != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ steps.upsert-pr.outputs.pr_url }}
+        run: |
+          # The fold merge queue uses squash. Auto-merge only queues the
+          # request: the required verify, e2e, and Paperclip approval checks
+          # still decide whether the manifest lands.
+          gh pr merge --auto --squash "$PR_URL"

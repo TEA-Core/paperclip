@@ -1,0 +1,77 @@
+#!/usr/bin/env node
+// Regenerates routers-manifest.json from routers-manifest.sources.json by
+// hashing each listed router's source file at the current checkout (the
+// main tip in the workflow). Run by .github/workflows/routers-manifest.yml
+// on every push to the fold main branch; also runnable by hand:
+//   node scripts/update-routers-manifest.mjs           # rewrite manifest
+//   node scripts/update-routers-manifest.mjs --check   # fail if stale
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourcesPath = path.join(root, "routers-manifest.sources.json");
+const manifestPath = path.join(root, "routers-manifest.json");
+const checkOnly = process.argv.includes("--check");
+
+const sources = JSON.parse(fs.readFileSync(sourcesPath, "utf8"));
+if (sources.version !== 1 || !Array.isArray(sources.routers)) {
+  console.error("routers-manifest.sources.json: expected {version: 1, routers: [...]}");
+  process.exit(1);
+}
+
+let mainTip = process.env.ROUTERS_MANIFEST_MAIN_TIP ?? "";
+if (!mainTip) {
+  try {
+    mainTip = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  } catch {
+    mainTip = "";
+  }
+}
+
+const routers = sources.routers.map((entry) => {
+  if (typeof entry?.agentKey !== "string" || !entry.agentKey
+    || typeof entry?.sourcePath !== "string" || !entry.sourcePath) {
+    console.error(`routers-manifest.sources.json: bad router entry: ${JSON.stringify(entry)}`);
+    process.exit(1);
+  }
+  const bytes = fs.readFileSync(path.join(root, entry.sourcePath));
+  return {
+    agentKey: entry.agentKey,
+    sourcePath: entry.sourcePath,
+    entryFile: path.posix.basename(entry.sourcePath.replaceAll("\\", "/")),
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+});
+
+const manifest = {
+  version: 1,
+  mainTip,
+  updatedAt: new Date().toISOString(),
+  updatedBy: "routers-manifest workflow",
+  routers,
+};
+const rendered = `${JSON.stringify(manifest, null, 2)}\n`;
+
+if (checkOnly) {
+  const current = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, "utf8") : "";
+  // Ignore volatile fields when checking freshness of the digests.
+  const stable = (text) => {
+    try {
+      const parsed = JSON.parse(text);
+      return JSON.stringify({ version: parsed.version, routers: parsed.routers });
+    } catch {
+      return "";
+    }
+  };
+  if (stable(current) !== stable(rendered)) {
+    console.error("routers-manifest.json is stale; run: node scripts/update-routers-manifest.mjs");
+    process.exit(1);
+  }
+  console.log("routers-manifest.json is up to date.");
+} else {
+  fs.writeFileSync(manifestPath, rendered);
+  console.log(`Wrote routers-manifest.json (${routers.length} router(s), mainTip ${mainTip || "unknown"}).`);
+}
