@@ -475,35 +475,45 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     expect(rosterNodes.some((node) => /^agents_/.test(String(node["Index Name"] ?? "")))).toBe(true);
     expect(rosterNodes.some((node) => node["Relation Name"] === "agents" && node["Node Type"] === "Seq Scan")).toBe(false);
 
-    // Plan pins for the active wake and run reads: capture both statements
-    // from a logged list and require an index reach on their main tables.
-    meter.startLog({ stacks: true });
-    await attentionService(db).list(company.companyId, options);
-    const logged = meter.stopLog();
-    const classifierStatements = logged.filter((entry) => entry.stack?.includes("readIssueBlockerAttentionBatch"));
+    // Plan pins for the active run and wake reads. Invoke the owned public
+    // classifier boundary directly so its emitted plans identify the reads
+    // semantically without inspecting SQL text or driver stacks.
+    const blocked = await db.select().from(issues)
+      .where(and(eq(issues.companyId, company.companyId), eq(issues.status, "blocked")));
+    meter.startLog();
+    await issueService(db).listBlockerAttentionBatch(company.companyId, blocked);
+    const classifierStatements = meter.stopLog();
     expect(classifierStatements.length).toBeGreaterThanOrEqual(3);
-    const [runStatement, wakeStatement] = classifierStatements.slice(-3, -1);
-    const planFor = async (statement: typeof runStatement, relation: string) => {
-      expect(statement, `${relation} statement`).toBeTruthy();
-      const captured = await db.$client.unsafe(
-        `EXPLAIN (FORMAT JSON) ${statement!.sql}`,
-        statement!.parameterValues as Parameters<typeof db.$client.unsafe>[1],
-      );
-      const nodes: Array<Record<string, unknown>> = [];
-      const collectNodes = (node: unknown): void => {
-        if (!node || typeof node !== "object") return;
-        const record = node as Record<string, unknown>;
-        nodes.push(record);
-        for (const value of Object.values(record)) {
-          if (Array.isArray(value)) value.forEach(collectNodes);
-          else collectNodes(value);
-        }
+    const classifierPlanNodes = await db.$client.begin(async (tx) => {
+      // The fixture tables are deliberately small; disable sequential scans
+      // locally to prove that every emitted read has an available index path.
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      const planFor = async (statement: (typeof classifierStatements)[number]) => {
+        const captured = await tx.unsafe(
+          `EXPLAIN (FORMAT JSON) ${statement.sql}`,
+          statement.parameterValues as Parameters<typeof tx.unsafe>[1],
+        );
+        const nodes: Array<Record<string, unknown>> = [];
+        const collectNodes = (node: unknown): void => {
+          if (!node || typeof node !== "object") return;
+          const record = node as Record<string, unknown>;
+          nodes.push(record);
+          for (const value of Object.values(record)) {
+            if (Array.isArray(value)) value.forEach(collectNodes);
+            else collectNodes(value);
+          }
+        };
+        collectNodes((captured as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
+        return nodes;
       };
-      collectNodes((captured as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
-      expect(nodes.some((node) => /Index/.test(String(node["Node Type"]))), relation).toBe(true);
-    };
-    await planFor(runStatement, "heartbeat_runs");
-    await planFor(wakeStatement, "agent_wakeup_requests");
+      return Promise.all(classifierStatements.map(planFor));
+    });
+    for (const relation of ["heartbeat_runs", "agent_wakeup_requests"]) {
+      const relationPlan = classifierPlanNodes.find((nodes) =>
+        nodes.some((node) => node["Relation Name"] === relation));
+      expect(relationPlan, `${relation} plan`).toBeTruthy();
+      expect(relationPlan!.some((node) => /Index/.test(String(node["Node Type"]))), relation).toBe(true);
+    }
   }, 120_000);
 
   it("keeps the feed statement count constant across card counts and a five-deep manager chain", async () => {
