@@ -52,6 +52,7 @@ import {
 import { drizzle } from "drizzle-orm/postgres-js";
 import type { Db } from "@paperclipai/db";
 import { getReviewLadderStateKey } from "./done-transition-guard.js";
+import { executionControlSchedule } from "./execution-control-work.js";
 import { waitForPendingRunFailureReports } from "./run-failure-report.js";
 import { getConversationOwnershipBlocker } from "./conversation-continuation.js";
 
@@ -1080,9 +1081,11 @@ describeEmbeddedPostgres(
 
         expect(await reapStrandedSummaryGenerationIssues(db)).toEqual({ scanned: 0, terminalized: 0 });
         expect((await getIssue(reapableId))?.status).toBe("in_progress");
+        expect(await executionControlSchedule(db).finalization()).not.toBeNull();
         const drained = await reapStrandedSummaryGenerationIssues(db);
         expect(drained).toEqual({ scanned: 1, terminalized: 1 });
         expect((await getIssue(reapableId))?.status).toBe("done");
+        expect(await executionControlSchedule(db).finalization()).toBeNull();
       } finally {
         const allIds = reapableId ? [...deferredIds, reapableId] : deferredIds;
         await cleanupCards(allIds);
@@ -1107,13 +1110,11 @@ describeEmbeddedPostgres(
         expect(result).toEqual({ scanned: 0, terminalized: 0 });
         expect(queries).toHaveLength(266);
         expect(queries.filter((query) => query.includes('from "activity_log"'))).toHaveLength(5);
-        // Tick 2 starts past the 250th deferred card: it reads the 10
-        // remaining deferred cards, wraps, and re-reads 200 head cards in
-        // the rest of its five pages. A cursor that re-includes its own
-        // boundary row reads one more card and changes this count.
+        // Tick 2 starts past the 250th deferred card and reads the 10
+        // remaining deferred cards before completing the scan.
         queries.length = 0;
         expect(await reapStrandedSummaryGenerationIssues(recorded)).toEqual({ scanned: 0, terminalized: 0 });
-        expect(queries).toHaveLength(226);
+        expect(queries).toHaveLength(14);
       } finally {
         await cleanupCards(deferredIds);
       }

@@ -12,6 +12,7 @@ import { hasPendingPauseResume } from "./issue-tree-resume.js";
 import { hasPendingBudgetResume } from "./budget-resume-continuation.js";
 import { continuationDeliveryDue } from "./recovery/continuation-delivery-attempt.js";
 import { nextNativeInterruptionCheckAt } from "./native-interruption-continuation.js";
+import { hasPendingStrandedSummaryScan } from "./execution-control-reconciliation.js";
 
 export function registerExecutionControlWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -77,6 +78,7 @@ export function executionControlSchedule(db: Db) {
   };
   return {
     async finalization() {
+      if (hasPendingStrandedSummaryScan()) return retry();
       const [native, legacy, abandonedOwner] = await Promise.all([
         db.select({ at: nativeRunFinalizations.controlDeadlineAt }).from(nativeRunFinalizations)
           .where(isNotNull(nativeRunFinalizations.controlDeadlineAt)).orderBy(asc(nativeRunFinalizations.controlDeadlineAt)).limit(1),

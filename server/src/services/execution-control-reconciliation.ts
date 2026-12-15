@@ -114,6 +114,10 @@ export function resetStrandedSummaryScanCursorForTests(): void {
   strandedSummaryScanCursor = null;
 }
 
+export function hasPendingStrandedSummaryScan(): boolean {
+  return strandedSummaryScanCursor !== null;
+}
+
 /** The run→issue link used by the dispatch path (§2a disjuncts 1 and 4). */
 const HEARTBEAT_RUN_ISSUE_ID = sql<string>`coalesce(
   ${heartbeatRuns.contextSnapshot} ->> 'issueId',
@@ -489,12 +493,9 @@ export async function reapStrandedSummaryGenerationIssues(
   // reached in a bounded number of ticks. What counts as deferred is
   // unchanged.
   const candidates: { issueId: string; companyId: string; status: string }[] = [];
-  const attemptedIds = new Set<string>();
-  const startCursor = strandedSummaryScanCursor;
-  let afterId: string | null = startCursor;
-  let wrapped = false;
+  let afterId = strandedSummaryScanCursor;
   let exhausted = false;
-  let lastAttemptedId: string | null = startCursor;
+  let lastAttemptedId = strandedSummaryScanCursor;
   for (let page = 0; page < STRANDED_SUMMARY_SCAN_MAX_PAGES; page++) {
     if (candidates.length >= STRANDED_SUMMARY_SCAN_PAGE_SIZE) break;
     const pageRows = await db
@@ -529,26 +530,12 @@ export async function reapStrandedSummaryGenerationIssues(
       .orderBy(asc(issues.id))
       .limit(STRANDED_SUMMARY_SCAN_PAGE_SIZE);
     if (pageRows.length === 0) {
-      if (afterId !== null && !wrapped) {
-        // The cursor sits past every live card (rows closed or were removed
-        // since it was set): wrap once and scan from the start in this tick.
-        wrapped = true;
-        afterId = null;
-        lastAttemptedId = null;
-        continue;
-      }
       exhausted = true;
       break;
     }
     afterId = pageRows[pageRows.length - 1]!.issueId;
     lastAttemptedId = afterId;
-    // After a wrap, only the head up to the tick's starting cursor is new;
-    // rows past it were already attempted in this tick.
-    const freshRows = wrapped && startCursor !== null
-      ? pageRows.filter((row) => row.issueId <= startCursor && !attemptedIds.has(row.issueId))
-      : pageRows.filter((row) => !attemptedIds.has(row.issueId));
-    for (const row of freshRows) attemptedIds.add(row.issueId);
-    const pageCandidates = await partitionDeferredStrandedSummaryCards(db, freshRows);
+    const pageCandidates = await partitionDeferredStrandedSummaryCards(db, pageRows);
     for (const candidate of pageCandidates) {
       if (candidates.length >= STRANDED_SUMMARY_SCAN_PAGE_SIZE) break;
       candidates.push(candidate);
@@ -559,18 +546,7 @@ export async function reapStrandedSummaryGenerationIssues(
       lastAttemptedId = candidates[candidates.length - 1]!.issueId;
       break;
     }
-    if (wrapped && startCursor !== null && afterId >= startCursor) {
-      exhausted = true;
-      break;
-    }
     if (pageRows.length < STRANDED_SUMMARY_SCAN_PAGE_SIZE) {
-      if (!wrapped && startCursor !== null) {
-        // Reached the end from a mid-scan cursor: wrap and cover the head
-        // of the scan in this same tick, within the page budget.
-        wrapped = true;
-        afterId = null;
-        continue;
-      }
       exhausted = true;
       break;
     }
