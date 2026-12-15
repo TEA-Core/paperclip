@@ -17,6 +17,7 @@ import {
   decisionQueues,
   decisions,
   decisionTriage,
+  agentWakeupRequests,
   documents,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -1997,6 +1998,48 @@ describeAttentionEmbeddedPostgres("attention service", () => {
 
     expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
     expect(feed.countsBySourceKind.blocker_attention ?? 0).toBeGreaterThan(0);
+  });
+
+  it("hides a seat-parked descriptor behind a fresh queued wake and shows it again once the wake is stale", async () => {
+    const { companyId, workerId } = await seedCompany("AWK");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "AWK-1",
+      title: "Parked behind a queued wake",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "AWK-2",
+      title: "Blocker with a queued wake",
+      status: "todo",
+    });
+    await db.insert(issueRelations).values({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
+    });
+    const wakeAt = async (at: Date) => {
+      await db.update(agentWakeupRequests).set({ updatedAt: at }).where(eq(agentWakeupRequests.companyId, companyId));
+    };
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId: workerId, source: "assignment", status: "queued", payload: { issueId: blockerId },
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+
+    const fresh = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(fresh.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
+
+    // Just inside the participant live window the wake still counts.
+    await wakeAt(new Date(Date.now() - 6 * 60 * 60 * 1000 + 60_000));
+    const insideWindow = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(insideWindow.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
+
+    // Past the window the same queued wake is stale evidence and the card returns.
+    await wakeAt(new Date(Date.now() - 6 * 60 * 60 * 1000 - 60_000));
+    const stale = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(stale.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
   });
 
   it("keeps a seat-parked descriptor visible when its monitor agent is paused, terminated, or from another company", async () => {

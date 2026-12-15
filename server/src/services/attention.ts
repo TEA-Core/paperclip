@@ -1778,6 +1778,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const loadIssues = (issueIds: Array<string | null | undefined>, includeConversations = false) =>
         issueSummaryMap(db, companyId, issueIds, readCondition, includeConversations, !summaryOnly);
       const view: AttentionFeedView = options.view ?? "all";
+      // One company roster load per feed build, shared by every viability
+      // judgment below (interaction addressees, blocked monitor principals).
+      // Loaded lazily and memoized: a build that needs no agent judgment
+      // issues no roster statement at all.
+      let companyRosterPromise: Promise<AgentOrgRow[]> | null = null;
+      const loadCompanyRoster = (): Promise<AgentOrgRow[]> => {
+        companyRosterPromise ??= listBlockedAttentionAgentRoster(db, companyId);
+        return companyRosterPromise;
+      };
       const collected: AttentionItem[] = [];
       // Raw audience inputs and important-change facts captured per item during
       // collection, keyed by dedup key, then resolved once after dedup (PAP-749
@@ -1921,18 +1930,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         row.addresseeAgentId !== null
         || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"
       );
-      const companyAgentRows: AgentOrgRow[] = needsCompanyAgents
-        ? await db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            name: agents.name,
-            reportsTo: agents.reportsTo,
-            status: agents.status,
-          })
-          .from(agents)
-          .where(eq(agents.companyId, companyId))
-        : [];
+      const companyAgentRows: AgentOrgRow[] = needsCompanyAgents ? await loadCompanyRoster() : [];
       const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
       const boardInteractionRows = interactionRows.filter((row) =>
         row.addresseeAgentId === null ||
@@ -2357,11 +2355,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       }>();
 
       // A monitor wait counts as live only for a viable agent principal in
-      // this company, so read the org roster once for the blocked roots
-      // that carry an agent assignee (the same invokability rule the
-      // interaction branch uses).
+      // this company; the roster comes from the one shared feed-build load
+      // above (the same invokability rule the interaction branch uses).
       const blockedAgentRows: AgentOrgRow[] = typedBlockedIssues.some((issue) => issue.assigneeAgentId)
-        ? await listBlockedAttentionAgentRoster(db, companyId)
+        ? await loadCompanyRoster()
         : [];
       const blockedAgentMap = new Map(blockedAgentRows.map((agent) => [agent.id, agent]));
       const blockedAssigneeViable = (issue: BlockedAttentionIssue) =>

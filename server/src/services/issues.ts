@@ -4959,10 +4959,8 @@ async function readIssueBlockerAttentionBatch(
   const evidenceNodes = new Map([...nodesById, ...observedNodes]);
   const nodeIds = [...evidenceNodes.keys()];
   const activeIssueIds = new Set<string>();
-  const agentIds = new Set<string>();
   const issueIdByExecutionRunId = new Map<string, string>();
   for (const node of evidenceNodes.values()) {
-    if (node.assigneeAgentId) agentIds.add(node.assigneeAgentId);
     if (node.executionRunId)
       issueIdByExecutionRunId.set(node.executionRunId, node.id);
   }
@@ -4998,7 +4996,6 @@ async function readIssueBlockerAttentionBatch(
     for (const row of runRows) {
       const issueId = issueIdByExecutionRunId.get(row.id);
       if (!issueId) continue;
-      if (row.agentId) agentIds.add(row.agentId);
       pendingActivePaths.push({ issueId, agentId: row.agentId, activityAt: row.updatedAt ?? row.startedAt });
     }
   }
@@ -5042,7 +5039,6 @@ async function readIssueBlockerAttentionBatch(
     const wakeRows = await wakeRowsPromise;
     for (const row of wakeRows) {
       if (!row.issueId) continue;
-      if (row.agentId) agentIds.add(row.agentId);
       pendingActivePaths.push({ issueId: row.issueId, agentId: row.agentId, activityAt: row.updatedAt ?? row.createdAt });
     }
   }
@@ -5221,25 +5217,14 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
-  const agentRows: IssueBlockerAttentionAgentRow[] = [];
-  for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-    agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, name: agents.name, reportsTo: agents.reportsTo, status: agents.status })
-      .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk))));
-  }
-  // Complete the reporting chains of the referenced agents, so the shared
-  // invokability check sees terminated or missing managers instead of
-  // judging only each agent's own status.
-  for (let round = 0; round < 16; round += 1) {
-    const loadedIds = new Set(agentRows.map((agent) => agent.id));
-    const missingManagerIds = [...new Set(agentRows
-      .map((agent) => agent.reportsTo)
-      .filter((id): id is string => Boolean(id) && !loadedIds.has(id as string)))];
-    if (missingManagerIds.length === 0) break;
-    for (const chunk of chunkList(missingManagerIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-      agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, name: agents.name, reportsTo: agents.reportsTo, status: agents.status })
-        .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk))));
-    }
-  }
+  // One set-based company roster load, held in memory: the shared
+  // invokability check judges owners and their whole reporting chains
+  // (including terminated or missing managers) from this roster, with no
+  // per-card or per-depth database read.
+  const agentRows: IssueBlockerAttentionAgentRow[] = await dbOrTx
+    .select({ id: agents.id, companyId: agents.companyId, name: agents.name, reportsTo: agents.reportsTo, status: agents.status })
+    .from(agents)
+    .where(eq(agents.companyId, companyId));
   const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
 
   // One shared viability predicate for every live-wait path in this

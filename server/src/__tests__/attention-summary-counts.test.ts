@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
@@ -14,7 +15,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { seedReviewAttentionFixture, type ReviewAttentionFixture } from "./helpers/review-attention-fixture.js";
+import { REVIEW_ATTENTION_FIXTURE_USER, seedReviewAttentionFixture, type ReviewAttentionFixture } from "./helpers/review-attention-fixture.js";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { attentionService, listBlockedAttentionAgentRoster } from "../services/attention.js";
@@ -422,8 +423,8 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     // one company roster read for blocked roots are part of these totals,
     // so any extra per-card query breaks the pin instead of passing as a
     // growth-only comparison.
-    expect(list.statements).toBe(108);
-    expect(summary.statements).toBe(84);
+    expect(list.statements).toBe(107);
+    expect(summary.statements).toBe(83);
 
     meter.startLog();
     const roster = await listBlockedAttentionAgentRoster(db, company.companyId);
@@ -473,6 +474,80 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     collectRoster((rosterPlan as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
     expect(rosterNodes.some((node) => /^agents_/.test(String(node["Index Name"] ?? "")))).toBe(true);
     expect(rosterNodes.some((node) => node["Relation Name"] === "agents" && node["Node Type"] === "Seq Scan")).toBe(false);
+
+    // Plan pins for the active wake and run reads: capture both statements
+    // from a logged list and require an index reach on their main tables.
+    meter.startLog();
+    await attentionService(db).list(company.companyId, options);
+    const logged = meter.stopLog();
+    const planFor = async (needle: string, relation: string) => {
+      const statement = logged.find((entry) => entry.sql.includes(needle));
+      expect(statement, `${relation} statement`).toBeTruthy();
+      const paramCount = Math.max(0, ...[...statement!.sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])));
+      const args = Array.from({ length: paramCount }, (_, index) => index === 0 ? `'${company.companyId}'::uuid` : "'idle'").join(", ");
+      let captured: unknown;
+      await db.$client.begin(async (tx) => {
+        await tx.unsafe(`PREPARE attention_path_pin AS ${statement!.sql}`);
+        captured = await tx.unsafe(`EXPLAIN (FORMAT JSON) EXECUTE attention_path_pin(${args})`);
+        await tx.unsafe("DEALLOCATE attention_path_pin");
+        throw new Error("rollback path plan fixture");
+      }).catch((error: unknown) => {
+        if (!(error instanceof Error) || error.message !== "rollback path plan fixture") throw error;
+      });
+      const nodes: Array<Record<string, unknown>> = [];
+      const collectNodes = (node: unknown): void => {
+        if (!node || typeof node !== "object") return;
+        const record = node as Record<string, unknown>;
+        nodes.push(record);
+        for (const value of Object.values(record)) {
+          if (Array.isArray(value)) value.forEach(collectNodes);
+          else collectNodes(value);
+        }
+      };
+      collectNodes((captured as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
+      expect(nodes.some((node) => /Index/.test(String(node["Node Type"]))), relation).toBe(true);
+    };
+    await planFor("agent_wakeup_requests", "agent_wakeup_requests");
+    await planFor("heartbeat_runs", "heartbeat_runs");
+  }, 120_000);
+
+  it("keeps the feed statement count constant across card counts and a five-deep manager chain", async () => {
+    const counts: number[] = [];
+    for (const [index, cards] of [1, 10, 100].entries()) {
+      const prefix = `CF${index}`;
+      const companyId = randomUUID();
+      await db.$client.unsafe(
+        "insert into companies (id, name, issue_prefix, require_board_approval_for_new_agents) values ($1, $2, $3, false)",
+        [companyId, `${prefix} cold feed`, prefix],
+      );
+      // A five-deep reporting chain; the deepest agent owns the parked cards.
+      let parentId: string | null = null;
+      let deepestId = "";
+      for (let depth = 0; depth < 6; depth += 1) {
+        deepestId = randomUUID();
+        await db.insert(agents).values({
+          id: deepestId, companyId, name: `${prefix} agent ${depth}`, role: "engineer", status: "idle",
+          reportsTo: parentId, adapterType: "process",
+        });
+        parentId = deepestId;
+      }
+      for (let card = 0; card < cards; card += 1) {
+        await db.insert(issues).values({
+          companyId, title: `${prefix} parked card ${card}`, status: "blocked", priority: "medium",
+          assigneeAgentId: deepestId,
+          unblockDescriptor: { owner: "board", action: "Approve the exception" },
+          blockedTransitionAt: new Date("2026-07-23T18:30:00.000Z"),
+        });
+      }
+      const options = { userId: REVIEW_ATTENTION_FIXTURE_USER, actor: actorOf({ companyId, userId: REVIEW_ATTENTION_FIXTURE_USER } as ReviewAttentionFixture) };
+      // Warm the retention and queue writes so the measured build is pure.
+      await attentionService(db).list(companyId, options);
+      counts.push((await metered(() => attentionService(db).list(companyId, options))).statements);
+    }
+    // Cold-feed bound: one roster load and set-based reads make the build
+    // constant in the number of parked cards and in chain depth.
+    expect(counts[1]).toBe(counts[0]);
+    expect(counts[2]).toBe(counts[0]);
   }, 120_000);
 
   it("issues a fixed number of statements of its own, whatever the number of cards", async () => {
