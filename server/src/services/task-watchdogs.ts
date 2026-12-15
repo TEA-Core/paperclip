@@ -3,7 +3,7 @@ import { idleDeadlineRowLimit, type IdleDeadlineSnapshot } from "./idle-deadline
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createHash } from "node:crypto";
-import { and, asc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -1826,8 +1826,12 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
 
   async function listActiveWatchdogsForCompany(companyId?: string | null, watchdogId?: string) {
     return db
-      .select()
+      .select({
+        ...getTableColumns(issueWatchdogs),
+        identifier: issues.identifier,
+      })
       .from(issueWatchdogs)
+      .leftJoin(issues, eq(issues.id, issueWatchdogs.issueId))
       .where(and(
         eq(issueWatchdogs.status, "active"),
         ...(companyId ? [eq(issueWatchdogs.companyId, companyId)] : []),
@@ -2177,14 +2181,9 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         skipped: 0,
         watchdogIssueIds: [] as string[],
       };
-      const watchdogIdentifiers = rows.length === 0 ? new Map<string, string | null>() : new Map(
-        (await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
-          .where(inArray(issues.id, [...new Set(rows.map((row) => row.issueId))])))
-          .map((issue) => [issue.id, issue.identifier] as const),
-      );
       for (const row of rows) {
         result.checked += 1;
-        const completed = await runRecoverySweepIssue({ id: row.issueId, identifier: watchdogIdentifiers.get(row.issueId) ?? null }, "task_watchdogs.reconcile_task_watchdogs", async () => {
+        const completed = await runRecoverySweepIssue({ id: row.issueId, identifier: row.identifier }, "task_watchdogs.reconcile_task_watchdogs", async () => {
         const evaluated = await evaluateWatchdog(row, { runId: opts.runId ?? null, onDeferredDeadline: opts.onDeferredDeadline });
         if (evaluated.state === "triggered") {
           result.triggered += 1;

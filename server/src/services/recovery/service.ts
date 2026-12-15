@@ -13711,8 +13711,12 @@ export function recoveryService(
     };
 
     const candidates = await db
-      .select()
+      .select({
+        ...getTableColumns(issueRecoveryActions),
+        identifier: issues.identifier,
+      })
       .from(issueRecoveryActions)
+      .leftJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
       .where(
         and(
           eq(issueRecoveryActions.status, "active"),
@@ -13725,13 +13729,8 @@ export function recoveryService(
       .orderBy(asc(issueRecoveryActions.lastAttemptAt));
 
     result.checked = candidates.length;
-    const staleWakeIdentifiers = candidates.length === 0 ? new Map<string, string | null>() : new Map(
-      (await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
-        .where(inArray(issues.id, [...new Set(candidates.map((candidate) => candidate.sourceIssueId))])))
-        .map((row) => [row.id, row.identifier] as const),
-    );
     for (const candidate of candidates) {
-      await runRecoverySweepIssue({ id: candidate.sourceIssueId, identifier: staleWakeIdentifiers.get(candidate.sourceIssueId) ?? null }, "recovery.reconcile_stale_recovery_action_wakes", async () => {
+      await runRecoverySweepIssue({ id: candidate.sourceIssueId, identifier: candidate.identifier }, "recovery.reconcile_stale_recovery_action_wakes", async () => {
       const effectiveMaxAttempts = candidate.maxAttempts ?? MAX_RECOVERY_ACTION_SWEEP_ATTEMPTS;
 
       const sourceIssue = await db
@@ -14470,19 +14469,18 @@ export function recoveryService(
     // heal wake and the blocked_without_blockers sweep are no longer
     // suppressed by a stale action.
     const openCancelledBlockerActions = await db
-      .select()
+      .select({
+        ...getTableColumns(issueRecoveryActions),
+        identifier: issues.identifier,
+      })
       .from(issueRecoveryActions)
+      .leftJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
       .where(
         and(
           eq(issueRecoveryActions.cause, "cancelled_blocker_dependent"),
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
         ),
       );
-    const cancelledBlockerIdentifiers = openCancelledBlockerActions.length === 0 ? new Map<string, string | null>() : new Map(
-      (await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
-        .where(inArray(issues.id, [...new Set(openCancelledBlockerActions.map((action) => action.sourceIssueId))])))
-        .map((row) => [row.id, row.identifier] as const),
-    );
     for (const action of openCancelledBlockerActions) {
       try {
       const [source] = await db.select().from(issues).where(eq(issues.id, action.sourceIssueId));
@@ -14511,7 +14509,7 @@ export function recoveryService(
         resolutionNote,
       });
       } catch (err) {
-        handleRecoverySweepIssueError({ id: action.sourceIssueId, identifier: cancelledBlockerIdentifiers.get(action.sourceIssueId) ?? null }, "recovery.reconcile_cancelled_only_blocker_dependents", err);
+        handleRecoverySweepIssueError({ id: action.sourceIssueId, identifier: action.identifier }, "recovery.reconcile_cancelled_only_blocker_dependents", err);
       }
     }
 
@@ -14788,19 +14786,18 @@ export function recoveryService(
     // the candidate window below. Exhausted (terminal) rows are left alone:
     // only an explicit board resolution may clear those.
     const openUndispatchableActions = await db
-      .select()
+      .select({
+        ...getTableColumns(issueRecoveryActions),
+        identifier: issues.identifier,
+      })
       .from(issueRecoveryActions)
+      .leftJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
       .where(
         and(
           eq(issueRecoveryActions.kind, UNDISPATCHABLE_ASSIGNEE_RECOVERY_KIND),
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
         ),
       );
-    const undispatchableIdentifiers = openUndispatchableActions.length === 0 ? new Map<string, string | null>() : new Map(
-      (await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
-        .where(inArray(issues.id, [...new Set(openUndispatchableActions.map((action) => action.sourceIssueId))])))
-        .map((row) => [row.id, row.identifier] as const),
-    );
     for (const action of openUndispatchableActions) {
       try {
       const [source] = await db
@@ -14837,7 +14834,7 @@ export function recoveryService(
         undispatchableAssignedSightCounts.delete(action.sourceIssueId);
       }
       } catch (err) {
-        handleRecoverySweepIssueError({ id: action.sourceIssueId, identifier: undispatchableIdentifiers.get(action.sourceIssueId) ?? null }, "recovery.reconcile_undispatchable_assigned", err);
+        handleRecoverySweepIssueError({ id: action.sourceIssueId, identifier: action.identifier }, "recovery.reconcile_undispatchable_assigned", err);
       }
     }
 
