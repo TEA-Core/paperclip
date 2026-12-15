@@ -11591,11 +11591,27 @@ export function recoveryService(
     // a pending human reviewer is waiting on a person, and a card with a
     // live execution run already has a wake path. Both fall through to the
     // recovery-issue path, which leaves the wait and the run untouched.
+    // A live run counts however it is bound to the card: the issue-row
+    // pointers, or the same contextSnapshot.issueId binding the rest of
+    // the recovery code uses for live runs.
     const pendingState = parseIssueExecutionState(input.issue.executionState);
+    const contextLinkedLiveRun = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, input.issue.companyId),
+          inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issue.id}`,
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
     if (
       (pendingState?.status === "pending" && pendingState.currentParticipant?.type === "user") ||
       input.issue.executionRunId ||
-      input.issue.checkoutRunId
+      input.issue.checkoutRunId ||
+      contextLinkedLiveRun
     ) {
       return EXHAUSTED_RECOVERY_UNAVAILABLE;
     }
