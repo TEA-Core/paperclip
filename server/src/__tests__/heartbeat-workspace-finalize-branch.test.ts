@@ -429,6 +429,110 @@ describeEmbeddedPostgres("heartbeat workspace finalization branch guard", () => 
     });
   }, 20_000);
 
+  it("sets firstmateActionClass to worker for a run with a server-realized project workspace", async () => {
+    const repoRoot = await createGitRepo();
+    tempRoots.push(repoRoot);
+    const { agentId, issueId } = await seedRunTarget(db, repoRoot);
+    const captured: { context?: Record<string, unknown> } = {};
+    adapterExecute.mockImplementationOnce(async (input) => {
+      captured.context = (input as { context: Record<string, unknown> }).context;
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        summary: "Worker-class producer test run.",
+        provider: "test",
+        model: "test-model",
+      };
+    });
+
+    const heartbeat = heartbeatService(db);
+    const run = await wakeIssue(heartbeat, agentId, issueId);
+    expect(run).not.toBeNull();
+    const finishedRun = await waitForRunToFinish(heartbeat, run!.id);
+    expect(finishedRun).toMatchObject({ status: "succeeded" });
+    expect(adapterExecute).toHaveBeenCalledTimes(1);
+    const workspace = captured.context?.paperclipWorkspace as Record<string, unknown> | undefined;
+    expect(["project_primary", "task_session"]).toContain(workspace?.source);
+    expect(captured.context?.firstmateActionClass).toBe("worker");
+    const snapshot = (finishedRun as { contextSnapshot?: Record<string, unknown> } | null)?.contextSnapshot;
+    expect(snapshot?.firstmateActionClass).toBe("worker");
+  }, 20_000);
+
+  it("does not set firstmateActionClass for an agent-home run, even when the wake context asks for it", async () => {
+    const repoRoot = await createGitRepo();
+    tempRoots.push(repoRoot);
+    const { agentId } = await seedRunTarget(db, repoRoot);
+    const captured: { context?: Record<string, unknown> } = {};
+    adapterExecute.mockImplementationOnce(async (input) => {
+      captured.context = (input as { context: Record<string, unknown> }).context;
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        summary: "Agent-home producer test run.",
+        provider: "test",
+        model: "test-model",
+      };
+    });
+
+    const heartbeat = heartbeatService(db);
+    const run = await heartbeat.wakeup(agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "heartbeat_timer",
+      payload: {},
+      contextSnapshot: { wakeReason: "heartbeat_timer", firstmateActionClass: "worker" },
+    });
+    expect(run).not.toBeNull();
+    const finishedRun = await waitForRunToFinish(heartbeat, run!.id);
+    expect(finishedRun).toMatchObject({ status: "succeeded" });
+    expect(adapterExecute).toHaveBeenCalledTimes(1);
+    const workspace = captured.context?.paperclipWorkspace as Record<string, unknown> | undefined;
+    expect(workspace?.source).toBe("agent_home");
+    expect(captured.context).not.toHaveProperty("firstmateActionClass");
+  }, 20_000);
+
+  it("does not set firstmateActionClass for an unscoped run with a configured cwd", async () => {
+    const repoRoot = await createGitRepo();
+    tempRoots.push(repoRoot);
+    const { agentId } = await seedRunTarget(db, repoRoot);
+    await db
+      .update(agents)
+      .set({ adapterConfig: { cwd: repoRoot } })
+      .where(eq(agents.id, agentId));
+    const captured: { context?: Record<string, unknown> } = {};
+    adapterExecute.mockImplementationOnce(async (input) => {
+      captured.context = (input as { context: Record<string, unknown> }).context;
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        summary: "Configured-cwd supervisor producer test run.",
+        provider: "test",
+        model: "test-model",
+      };
+    });
+
+    const heartbeat = heartbeatService(db);
+    const run = await heartbeat.wakeup(agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "heartbeat_timer",
+      payload: {},
+      contextSnapshot: { wakeReason: "heartbeat_timer", firstmateActionClass: "worker" },
+    });
+    expect(run).not.toBeNull();
+    const finishedRun = await waitForRunToFinish(heartbeat, run!.id);
+    expect(finishedRun).toMatchObject({ status: "succeeded" });
+    expect(adapterExecute).toHaveBeenCalledTimes(1);
+    const workspace = captured.context?.paperclipWorkspace as Record<string, unknown> | undefined;
+    expect(workspace?.source).toBe("task_session");
+    expect(captured.context).not.toHaveProperty("firstmateActionClass");
+    const snapshot = (finishedRun as { contextSnapshot?: Record<string, unknown> } | null)?.contextSnapshot;
+    expect(snapshot).not.toHaveProperty("firstmateActionClass");
+  }, 20_000);
+
   // SUP-11207: finalize used to skip branch normalisation entirely when the run failed, so a
   // crashed or failing run left the worktree parked on the agent's branch and the *next* dispatch
   // dead-blocked on workspace_validation_failed. Normalise on the failed path too — best-effort,

@@ -4047,6 +4047,14 @@ export function heartbeatService(
           return home;
         })(),
       };
+      if (
+        issueId &&
+        (executionWorkspace.source === "project_primary" || executionWorkspace.source === "task_session")
+      ) {
+        context.firstmateActionClass = "worker";
+      } else {
+        delete context.firstmateActionClass;
+      }
       context.paperclipWorkspaces = buildRunWorkspaceHints(resolvedWorkspace);
       // Emit exactly one requested-vs-synced observability line for the referenced-project set. A run
       // with no referenced project stays silent, so this adds no noise to the anchor-only default. The
