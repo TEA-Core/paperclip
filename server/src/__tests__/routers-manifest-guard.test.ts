@@ -411,6 +411,25 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await currentEntry()).toBe("# Initial entry\n");
   });
 
+  it("a listed router workspace swap after validation cannot install changed bytes", async () => {
+    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-apply-swap-"));
+    await fs.cp(root, sourceDir, { recursive: true });
+    const baseline = await snapshotAgentFiles(root);
+    await fs.writeFile(path.join(sourceDir, entryFile), APPROVED);
+    const copyFile = fs.copyFile.bind(fs);
+    const copy = vi.spyOn(fs, "copyFile").mockImplementationOnce(async (source, destination, mode) => {
+      await fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}swapped`);
+      return copyFile(source, destination, mode);
+    });
+    try {
+      await expect(files.apply({ companyId, agentId, sourceDir, baseline }, actor))
+        .rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
+    } finally {
+      copy.mockRestore();
+    }
+    expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
   it("an unlisted agent workspace apply still succeeds", async () => {
     const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-plain-apply-"));
     await fs.cp(plainRoot, sourceDir, { recursive: true });
