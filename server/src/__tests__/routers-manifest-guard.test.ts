@@ -19,7 +19,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, databaseStatementCount } from "@paperclipai/db";
-import { agents, authUsers, companies, companyMemberships, heartbeatRuns, plugins, pluginManagedResources, principalPermissionGrants } from "@paperclipai/db";
+import { agents, authUsers, builtInManagedResources, companies, companyMemberships, heartbeatRuns, plugins, pluginManagedResources, principalPermissionGrants } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import {
   getEmbeddedPostgresTestSupport,
@@ -29,6 +29,9 @@ import { agentFileStore, fileHash, snapshotAgentFiles } from "../services/agent-
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { readInstructionBytes } from "../services/agent-instruction-files.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import { builtInAgentService } from "../services/built-in-agents.js";
+import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
+import { stockHash } from "../services/managed-resource-drift.js";
 import type { AuthorizationActor } from "../services/authorization.js";
 import {
   assertRoutersManifestEntryAllowed,
@@ -448,6 +451,36 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH },
     });
     expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
+  it("built-in stock reconciliation refuses listed router bytes without partial writes", async () => {
+    const oldFiles = { [entryFile]: "# Initial entry\n" };
+    await db.update(agents).set({
+      metadata: withBuiltInAgentMarker(null, { key: "reflection-coach", featureKeys: ["reflection-coach"] }),
+    }).where(eq(agents.id, agentId));
+    await db.insert(builtInManagedResources).values({
+      companyId,
+      bundleKey: "reflection-coach",
+      resourceKind: "instructions",
+      resourceKey: entryFile,
+      resourceId: agentId,
+      stockVersion: "previous",
+      stockHash: stockHash(oldFiles),
+      defaultsJson: { entryFile, files: [entryFile] },
+    });
+
+    const builtIns = builtInAgentService(db);
+    await expect(builtIns.ensure(companyId, "reflection-coach"))
+      .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await currentEntry()).toBe(oldFiles[entryFile]);
+    const [refusedBinding] = await db.select().from(builtInManagedResources)
+      .where(eq(builtInManagedResources.resourceId, agentId));
+    expect(refusedBinding?.defaultsJson.pendingInstructionsUpdate).toBeUndefined();
+
+    await fs.writeFile(fixtureSourcesPath, JSON.stringify({ version: 1, routers: [] }));
+    const reconciled = await builtIns.ensure(companyId, "reflection-coach");
+    expect(reconciled.agentId).toBe(agentId);
+    expect(await currentEntry()).toContain("You are Reflection Coach");
   });
 
   it("the guard adds no database statements", async () => {
