@@ -8,14 +8,12 @@ import { logger } from "../middleware/logger.js";
 /**
  * Routers manifest check for instruction entry writes.
  *
- * `routers-manifest.sources.json` (repo root) lists the router agents whose
- * entry-file writes are pinned to approved main-tip bytes, each with the
- * repo-relative source file that holds those bytes. The routers-manifest
- * workflow hashes those files into `routers-manifest.json`. An entry write
- * for a listed router is refused unless its bytes hash to the manifest
- * digest. Agents not listed are unaffected. With an empty list this check
- * is a deliberate no-op; it activates when a maintainer adds a router to
- * the sources file and the workflow regenerates the manifest.
+ * `routers-manifest.sources.json` (repo root) lists router agents by immutable
+ * company and agent UUID, with the repo-relative source file that holds their
+ * approved main-tip bytes. The routers-manifest workflow hashes those files
+ * into `routers-manifest.json`. An entry write for a listed router is refused
+ * unless its bytes hash to the manifest digest. Agents not listed are
+ * unaffected. With an empty list this check is a deliberate no-op.
  *
  * Fail-closed, with two distinct refusal codes so operators can tell a
  * missing or unreadable manifest from wrong bytes:
@@ -27,7 +25,7 @@ import { logger } from "../middleware/logger.js";
 export const ROUTERS_MANIFEST_UNAVAILABLE = "routers_manifest_unavailable";
 export const ROUTERS_MANIFEST_DIGEST_MISMATCH = "routers_manifest_digest_mismatch";
 
-export type RoutersManifestSourceEntry = { agentKey: string; sourcePath: string };
+export type RoutersManifestSourceEntry = { companyId: string; agentId: string; label?: string; sourcePath: string };
 export type RoutersManifestEntry = RoutersManifestSourceEntry & { entryFile: string; sha256: string };
 export type RoutersManifest = {
   version: number;
@@ -46,6 +44,7 @@ type GuardOptions = {
 };
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -55,9 +54,12 @@ export function parseRoutersManifestSources(raw: unknown): RoutersManifestSource
   if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.routers)) return null;
   const routers: RoutersManifestSourceEntry[] = [];
   for (const entry of raw.routers) {
-    if (!isRecord(entry) || typeof entry.agentKey !== "string" || !entry.agentKey
+    if (!isRecord(entry) || typeof entry.agentId !== "string" || !UUID.test(entry.agentId)
+      || typeof entry.companyId !== "string" || !UUID.test(entry.companyId)
+      || (entry.label !== undefined && typeof entry.label !== "string")
       || typeof entry.sourcePath !== "string" || !entry.sourcePath) return null;
-    routers.push({ agentKey: entry.agentKey, sourcePath: entry.sourcePath });
+    routers.push({ companyId: entry.companyId, agentId: entry.agentId,
+      ...(entry.label === undefined ? {} : { label: entry.label }), sourcePath: entry.sourcePath });
   }
   return { version: 1, routers };
 }
@@ -67,11 +69,15 @@ export function parseRoutersManifest(raw: unknown): RoutersManifest | null {
     || typeof raw.mainTip !== "string" || typeof raw.updatedAt !== "string" || typeof raw.updatedBy !== "string") return null;
   const routers: RoutersManifestEntry[] = [];
   for (const entry of raw.routers) {
-    if (!isRecord(entry) || typeof entry.agentKey !== "string" || !entry.agentKey
+    if (!isRecord(entry) || typeof entry.agentId !== "string" || !UUID.test(entry.agentId)
+      || typeof entry.companyId !== "string" || !UUID.test(entry.companyId)
+      || (entry.label !== undefined && typeof entry.label !== "string")
       || typeof entry.sourcePath !== "string" || !entry.sourcePath
       || typeof entry.entryFile !== "string" || !entry.entryFile
       || typeof entry.sha256 !== "string" || !SHA256_HEX.test(entry.sha256)) return null;
-    routers.push({ agentKey: entry.agentKey, sourcePath: entry.sourcePath, entryFile: entry.entryFile, sha256: entry.sha256 });
+    routers.push({ companyId: entry.companyId, agentId: entry.agentId,
+      ...(entry.label === undefined ? {} : { label: entry.label }), sourcePath: entry.sourcePath,
+      entryFile: entry.entryFile, sha256: entry.sha256 });
   }
   return { version: 1, mainTip: raw.mainTip, updatedAt: raw.updatedAt, updatedBy: raw.updatedBy, routers };
 }
@@ -133,7 +139,7 @@ function unavailable(message: string) {
  * renamed entry cannot dodge the digest.
  */
 export function assertRoutersManifestEntryAllowed(
-  input: { agentKey: string; entryFile: string; content: Buffer | Uint8Array },
+  input: { companyId: string; agentId: string; entryFile: string; content: Buffer | Uint8Array },
   options: GuardOptions = {},
 ): void {
   let sources: RoutersManifestSources | null;
@@ -145,7 +151,7 @@ export function assertRoutersManifestEntryAllowed(
   if (!sources) {
     throw unavailable("Instruction write refused: the routers manifest sources are missing or unreadable.");
   }
-  const source = sources.routers.find((router) => router.agentKey === input.agentKey);
+  const source = sources.routers.find((router) => router.companyId === input.companyId && router.agentId === input.agentId);
   if (!source) return;
 
   let manifest: RoutersManifest | null;
@@ -157,7 +163,7 @@ export function assertRoutersManifestEntryAllowed(
   if (!manifest) {
     throw unavailable("Instruction write refused: the routers manifest is missing or unreadable.");
   }
-  const entry = manifest.routers.find((router) => router.agentKey === input.agentKey);
+  const entry = manifest.routers.find((router) => router.companyId === input.companyId && router.agentId === input.agentId);
   if (!entry) {
     throw unavailable("Instruction write refused: the routers manifest has no digest for this router.");
   }
@@ -165,7 +171,7 @@ export function assertRoutersManifestEntryAllowed(
   const knownMainTip = options.knownMainTip ?? process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP ?? null;
   if (knownMainTip && manifest.mainTip !== knownMainTip) {
     (options.warn ?? ((meta, message) => logger.warn(meta, message)))(
-      { agentKey: input.agentKey, manifestMainTip: manifest.mainTip, knownMainTip },
+      { companyId: input.companyId, agentId: input.agentId, manifestMainTip: manifest.mainTip, knownMainTip },
       "Routers manifest mainTip is stale; enforcing its digest anyway",
     );
   }

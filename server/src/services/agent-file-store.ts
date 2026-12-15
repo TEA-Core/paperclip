@@ -1,6 +1,6 @@
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { deriveAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
+import { extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
@@ -288,7 +288,8 @@ export function agentFileStore(db: Db) {
         const renameEntryFile = deriveBundleState(agent).entryFile;
         if (source === renameEntryFile || target === renameEntryFile) {
           assertRoutersManifestEntryAllowed({
-            agentKey: deriveAgentUrlKey(agent.name, agent.id),
+            companyId: agent.companyId,
+            agentId: agent.id,
             entryFile: renameEntryFile,
             content: input.bytes,
           });
@@ -335,7 +336,8 @@ export function agentFileStore(db: Db) {
         // manifest digest applies exactly as on the revision commit path.
         if (input.bytes !== null && relative === deriveBundleState(agent).entryFile) {
           assertRoutersManifestEntryAllowed({
-            agentKey: deriveAgentUrlKey(agent.name, agent.id),
+            companyId: agent.companyId,
+            agentId: agent.id,
             entryFile: relative,
             content: input.bytes,
           });
@@ -420,7 +422,8 @@ export function agentFileStore(db: Db) {
           const entry = await readInstructionBytes(input.sourceDir, entryPath);
           if (entry === null) throw unprocessable("The configured instruction entry cannot be deleted");
           assertRoutersManifestEntryAllowed({
-            agentKey: deriveAgentUrlKey(agent.name, agent.id),
+            companyId: agent.companyId,
+            agentId: agent.id,
             entryFile: entryPath,
             content: entry,
           });

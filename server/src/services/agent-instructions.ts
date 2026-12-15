@@ -7,7 +7,6 @@ import { activityLog, agentFileRoots, agentInstructionHeads, agents, fileStorage
 import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstructionBytes, materializeInstructionBytes, createInstructionDirectory, resolveAgentsGid } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { deriveAgentUrlKey } from "@paperclipai/shared";
 import { assertRoutersManifestEntryAllowed } from "./routers-manifest-guard.js";
 
 const ENTRY_FILE_DEFAULT = "AGENTS.md";
@@ -850,7 +849,8 @@ export function agentInstructionsService(db?: Db) {
     const rootPath = resolveManagedInstructionsRoot(agent);
     const entryFile = options?.entryFile ? normalizeRelativeFilePath(options.entryFile) : ENTRY_FILE_DEFAULT;
     assertRoutersManifestEntryAllowed({
-      agentKey: deriveAgentUrlKey(agent.name, agent.id),
+      companyId: agent.companyId,
+      agentId: agent.id,
       entryFile,
       content: Buffer.from(files[entryFile] ?? "", "utf8"),
     });

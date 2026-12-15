@@ -1,5 +1,5 @@
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { deriveAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
+import { extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
@@ -311,7 +311,8 @@ export function agentInstructionRevisionService(db: Db) {
           : null;
       const candidate = bytes ?? Buffer.from(restored!.contentBase64, "base64");
       assertRoutersManifestEntryAllowed({
-        agentKey: deriveAgentUrlKey(state.agent.name, state.agent.id),
+        companyId: state.agent.companyId,
+        agentId: state.agent.id,
         entryFile: state.entryFile,
         content: candidate,
       });

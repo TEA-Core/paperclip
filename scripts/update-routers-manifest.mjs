@@ -15,6 +15,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sourcesPath = path.join(root, "routers-manifest.sources.json");
 const manifestPath = path.join(root, "routers-manifest.json");
 const checkOnly = process.argv.includes("--check");
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const sources = JSON.parse(fs.readFileSync(sourcesPath, "utf8"));
 if (sources.version !== 1 || !Array.isArray(sources.routers)) {
@@ -32,14 +33,18 @@ if (!mainTip) {
 }
 
 const routers = sources.routers.map((entry) => {
-  if (typeof entry?.agentKey !== "string" || !entry.agentKey
+  if (typeof entry?.agentId !== "string" || !uuid.test(entry.agentId)
+    || typeof entry?.companyId !== "string" || !uuid.test(entry.companyId)
+    || (entry.label !== undefined && typeof entry.label !== "string")
     || typeof entry?.sourcePath !== "string" || !entry.sourcePath) {
     console.error(`routers-manifest.sources.json: bad router entry: ${JSON.stringify(entry)}`);
     process.exit(1);
   }
   const bytes = fs.readFileSync(path.join(root, entry.sourcePath));
   return {
-    agentKey: entry.agentKey,
+    companyId: entry.companyId,
+    agentId: entry.agentId,
+    ...(entry.label === undefined ? {} : { label: entry.label }),
     sourcePath: entry.sourcePath,
     entryFile: path.posix.basename(entry.sourcePath.replaceAll("\\", "/")),
     sha256: createHash("sha256").update(bytes).digest("hex"),
