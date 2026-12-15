@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   agents,
   companies,
   createDb,
+  databaseStatementCount,
   heartbeatRunEvents,
   heartbeatRuns,
   issueThreadInteractions,
@@ -518,6 +519,116 @@ describeEmbeddedPostgres("changeConsentGateService", () => {
       details: { code: "reflection_coach_adoption_carrier_required" },
     });
     await expectConsentUnconsumed(interactionId);
+  });
+
+  it.each([
+    {
+      label: "cancels the carrier",
+      apply: async (tx: ReturnType<typeof createDb>, carrierIssueId: string) => {
+        await tx.update(issues).set({ status: "cancelled" }).where(eq(issues.id, carrierIssueId));
+      },
+    },
+    {
+      label: "moves the carrier to another company",
+      apply: async (tx: ReturnType<typeof createDb>, carrierIssueId: string, otherCompanyId: string) => {
+        await tx.update(issues).set({ companyId: otherCompanyId }).where(eq(issues.id, carrierIssueId));
+      },
+    },
+    {
+      label: "deletes the carrier",
+      apply: async (tx: ReturnType<typeof createDb>, carrierIssueId: string) => {
+        await tx.delete(issues).where(eq(issues.id, carrierIssueId));
+      },
+    },
+  ])(
+    "refuses when another connection $label while the gate is applying, and leaves the consent unconsumed",
+    async ({ apply }) => {
+      const { companyId, coachId, sourceRunId, proposalIssueId } = await seedGateFixture();
+      const otherCompanyId = await seedOtherCompany();
+      const carrierIssueId = await seedCarrierIssue(companyId, "in_review");
+      const { interactionId, targetKey } = await seedInstructionInteraction({
+        companyId, coachId, sourceRunId, proposalIssueId, carrierIssueId,
+      });
+      const otherDb = createDb(tempDb!.connectionString);
+      try {
+        let markUpdated!: () => void;
+        let releaseOther!: () => void;
+        const updated = new Promise<void>((resolve) => { markUpdated = resolve; });
+        const release = new Promise<void>((resolve) => { releaseOther = resolve; });
+        const otherTx = otherDb.transaction(async (tx) => {
+          await apply(tx as ReturnType<typeof createDb>, carrierIssueId, otherCompanyId);
+          markUpdated();
+          await release;
+        });
+        await updated;
+
+        let gateSettled = false;
+        const gate = changeConsentGateService(db).assertConsented({
+          companyId, actorAgentId: coachId, actorRunId: randomUUID(), targetKeys: [targetKey],
+        }).then(
+          (value) => { gateSettled = true; return value; },
+          (error) => { gateSettled = true; throw error; },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        expect(gateSettled).toBe(false);
+
+        releaseOther();
+        await expect(gate).rejects.toMatchObject({
+          status: 403,
+          details: { code: "reflection_coach_adoption_carrier_required" },
+        });
+        await otherTx;
+        await expectConsentUnconsumed(interactionId);
+      } finally {
+        await otherDb.$client.end({ timeout: 1 });
+      }
+    },
+  );
+
+  it("pins the success path to exactly three database statements", async () => {
+    const { companyId, coachId, sourceRunId, proposalIssueId } = await seedGateFixture();
+    const carrierIssueId = await seedCarrierIssue(companyId, "in_review");
+    const { targetKey } = await seedInstructionInteraction({
+      companyId, coachId, sourceRunId, proposalIssueId, carrierIssueId,
+    });
+
+    const before = databaseStatementCount();
+    await expect(changeConsentGateService(db).assertConsented({
+      companyId, actorAgentId: coachId, actorRunId: randomUUID(), targetKeys: [targetKey],
+    })).resolves.toMatchObject({ interactionId: expect.any(String) });
+    expect(databaseStatementCount() - before).toBe(3);
+  });
+
+  it("pins the carrier refusal path to exactly two database statements and no update", async () => {
+    const { companyId, coachId, sourceRunId, proposalIssueId } = await seedGateFixture();
+    const carrierIssueId = await seedCarrierIssue(companyId, "cancelled");
+    const { interactionId, targetKey } = await seedInstructionInteraction({
+      companyId, coachId, sourceRunId, proposalIssueId, carrierIssueId,
+    });
+
+    const before = databaseStatementCount();
+    await expect(changeConsentGateService(db).assertConsented({
+      companyId, actorAgentId: coachId, actorRunId: randomUUID(), targetKeys: [targetKey],
+    })).rejects.toMatchObject({
+      status: 403,
+      details: { code: "reflection_coach_adoption_carrier_required" },
+    });
+    expect(databaseStatementCount() - before).toBe(2);
+    await expectConsentUnconsumed(interactionId);
+  });
+
+  it("pins the carrier lookup to the issues_company_id_uq index", async () => {
+    const { companyId } = await seedGateFixture();
+    const carrierIssueId = await seedCarrierIssue(companyId, "in_review");
+    await db.execute(sql`INSERT INTO issues (company_id, title, status) SELECT ${companyId}, 'plan filler', 'in_review' FROM generate_series(1, 1000)`);
+    await db.execute(sql`ANALYZE issues`);
+
+    const rows = await db.execute(
+      sql`EXPLAIN (FORMAT JSON) SELECT status FROM issues WHERE id = ${carrierIssueId} AND company_id = ${companyId} LIMIT 1 FOR SHARE`,
+    );
+    const plan = JSON.stringify(rows);
+    expect(plan).toContain("Index Scan");
+    expect(plan).toContain("issues_company_id_uq");
   });
 
   it.each(ISSUE_STATUSES.filter((status) => status !== "cancelled"))(

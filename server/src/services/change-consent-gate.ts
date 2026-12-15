@@ -265,8 +265,9 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
 
       const acceptedPayload = accepted.payload as RequestConfirmationPayload;
       const acceptedTargetKey = acceptedPayload.target?.type === "custom" ? acceptedPayload.target.key : null;
+      let carrierIssueId: string | null = null;
       if (acceptedTargetKey && isInstructionConsentTargetKey(acceptedTargetKey)) {
-        const carrierIssueId = adoptionCarrierIssueId(acceptedPayload);
+        carrierIssueId = adoptionCarrierIssueId(acceptedPayload);
         if (!carrierIssueId) {
           throw forbidden(
             "Reflection Coach instruction-bundle mutations require the accepted confirmation to name an adoption carrier issue in payload.adoptionCarrier.issueId.",
@@ -276,41 +277,56 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
             },
           );
         }
-
-        const [carrier] = await db
-          .select({ status: issues.status })
-          .from(issues)
-          .where(and(eq(issues.id, carrierIssueId), eq(issues.companyId, input.companyId)))
-          .limit(1);
-
-        if (!carrier || carrier.status === "cancelled") {
-          throw forbidden(
-            "Reflection Coach instruction-bundle mutations require the adoption carrier issue to exist in the same company and not be cancelled.",
-            {
-              code: REFLECTION_COACH_ADOPTION_CARRIER_REQUIRED,
-              targetKeys,
-            },
-          );
-        }
       }
 
-      const now = new Date();
-      const [consumed] = await db
-        .update(issueThreadInteractions)
-        .set({
-          result: markRequestConfirmationResultConsumed(acceptedResult, actorRunId, now),
-          updatedAt: now,
-        })
-        .where(and(
-          eq(issueThreadInteractions.id, accepted.id),
-          eq(issueThreadInteractions.companyId, input.companyId),
-          eq(issueThreadInteractions.createdByAgentId, actorAgentId),
-          eq(issueThreadInteractions.kind, "request_confirmation"),
-          eq(issueThreadInteractions.status, "accepted"),
-          sql`${issueThreadInteractions.result}->>'outcome' = 'accepted'`,
-          sql`coalesce(${issueThreadInteractions.result}->>'consumedByRunId', ${issueThreadInteractions.result}->>'consumedAt') is null`,
-        ))
-        .returning({ id: issueThreadInteractions.id });
+      // The carrier validation and the consent consume are one atomic step:
+      // the carrier row is locked FOR SHARE inside a transaction and
+      // re-read there, so a concurrent cancel, company move, or delete on
+      // another connection cannot land between the check and the consume.
+      const consume = async (conn: typeof db) => {
+        if (carrierIssueId) {
+          const [carrier] = await conn
+            .select({ status: issues.status })
+            .from(issues)
+            .where(and(eq(issues.id, carrierIssueId), eq(issues.companyId, input.companyId)))
+            .limit(1)
+            .for("share");
+
+          if (!carrier || carrier.status === "cancelled") {
+            throw forbidden(
+              "Reflection Coach instruction-bundle mutations require the adoption carrier issue to exist in the same company and not be cancelled.",
+              {
+                code: REFLECTION_COACH_ADOPTION_CARRIER_REQUIRED,
+                targetKeys,
+              },
+            );
+          }
+        }
+
+        const now = new Date();
+        const [consumedRow] = await conn
+          .update(issueThreadInteractions)
+          .set({
+            result: markRequestConfirmationResultConsumed(acceptedResult, actorRunId, now),
+            updatedAt: now,
+          })
+          .where(and(
+            eq(issueThreadInteractions.id, accepted.id),
+            eq(issueThreadInteractions.companyId, input.companyId),
+            eq(issueThreadInteractions.createdByAgentId, actorAgentId),
+            eq(issueThreadInteractions.kind, "request_confirmation"),
+            eq(issueThreadInteractions.status, "accepted"),
+            sql`${issueThreadInteractions.result}->>'outcome' = 'accepted'`,
+            sql`coalesce(${issueThreadInteractions.result}->>'consumedByRunId', ${issueThreadInteractions.result}->>'consumedAt') is null`,
+          ))
+          .returning({ id: issueThreadInteractions.id });
+        return consumedRow;
+      };
+
+      const transactionalDb = db as Db;
+      const consumed = typeof transactionalDb.transaction === "function"
+        ? await transactionalDb.transaction(async (tx) => consume(tx as typeof db))
+        : await consume(db);
 
       if (!consumed) {
         throw forbidden(
