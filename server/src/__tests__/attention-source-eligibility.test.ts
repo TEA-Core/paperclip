@@ -42,24 +42,8 @@ describe("seat-parked unblock live wait", () => {
     ...patch,
   });
 
-  it("treats a covered blocker tree as a live wait", () => {
-    expect(parkedUnblockHasLiveWait({ blockerAttention: { state: "covered" }, now })).toBe(true);
-  });
-
-  it("treats a live blocker tree as a live wait even when another blocker needs attention", () => {
-    expect(parkedUnblockHasLiveWait({
-      blockerAttention: { state: "needs_attention", blockingTreeLive: true },
-      now,
-    })).toBe(true);
-    expect(parkedUnblockHasLiveWait({
-      blockerAttention: { state: "needs_attention", blockingTreeLive: false },
-      now,
-    })).toBe(false);
-  });
-
   it("treats a still-due monitor as a live wait", () => {
     expect(parkedUnblockHasLiveWait({
-      blockerAttention: { state: "needs_attention" },
       issue: monitorIssue(),
       assigneeViable: true,
       now,
@@ -100,23 +84,16 @@ describe("seat-parked unblock live wait", () => {
     })).toBe(true);
   });
 
-  it.each(["needs_attention", "stalled", "none"])(
-    "keeps a %s card visible when no monitor is due",
-    (state) => {
-      expect(parkedUnblockHasLiveWait({ blockerAttention: { state }, now })).toBe(false);
-      expect(parkedUnblockHasLiveWait({
-        blockerAttention: { state },
-        issue: monitorIssue({
-          monitorNextCheckAt: new Date(now - 60_000),
-          executionPolicy: { monitor: { nextCheckAt: new Date(now - 60_000).toISOString() } },
-        }),
-        now,
-      })).toBe(false);
-    },
-  );
-
-  it("keeps the card visible when the wait cannot be proven", () => {
-    expect(parkedUnblockHasLiveWait({ blockerAttention: null, issue: monitorIssue({ executionPolicy: null }), now })).toBe(false);
+  it("keeps the card visible when its monitor is past due or absent", () => {
+    expect(parkedUnblockHasLiveWait({
+      issue: monitorIssue({
+        monitorNextCheckAt: new Date(now - 60_000),
+        executionPolicy: { monitor: { nextCheckAt: new Date(now - 60_000).toISOString() } },
+      }),
+      assigneeViable: true,
+      now,
+    })).toBe(false);
+    expect(parkedUnblockHasLiveWait({ issue: monitorIssue({ executionPolicy: null }), assigneeViable: true, now })).toBe(false);
     expect(parkedUnblockHasLiveWait({ now })).toBe(false);
   });
 

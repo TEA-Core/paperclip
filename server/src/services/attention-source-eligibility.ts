@@ -191,14 +191,14 @@ export function terminalBlockerRequiresAttention<T extends { state?: string; blo
 
 /**
  * A blocked card parked by an unblock descriptor on a board/user (operator)
- * seat is waiting by design while a live wait still holds: its blocker tree
- * is `covered` (a blocker has a live owner, run, wake, or waiting path), or
- * a scheduled monitor on the card itself is still due. Without either, the
- * wait is not valid — the blocker owner may be dead or the monitor missing —
- * and the card must stay on the attention feed.
+ * seat is waiting by design only while it is monitor-armed: a scheduled
+ * monitor on the card itself is eligible (its schedule matches, it is not
+ * exhausted or expired, and it is not a reserved provider monitor) and its
+ * principal passes the shared invokability check. Queued wakes, running
+ * records, and blocker trees do not hide the card: those cases stay visible
+ * exactly as they did before this rule.
  */
 export function parkedUnblockHasLiveWait(input: {
-  blockerAttention?: { state?: string | null; blockingTreeLive?: boolean | null } | null;
   issue?: Parameters<typeof eligibleScheduledIssueMonitor>[0] | null;
   /** Proven viability of the monitor issue's agent assignee, in its company. */
   assigneeViable?: boolean;
@@ -207,6 +207,5 @@ export function parkedUnblockHasLiveWait(input: {
   const monitorAt = input.issue
     ? eligibleScheduledIssueMonitor(input.issue, new Date(input.now), { assigneeViable: input.assigneeViable })
     : null;
-  if (monitorAt && Date.parse(monitorAt) > input.now) return true;
-  return input.blockerAttention?.state === "covered" || input.blockerAttention?.blockingTreeLive === true;
+  return Boolean(monitorAt && Date.parse(monitorAt) > input.now);
 }

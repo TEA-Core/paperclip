@@ -408,7 +408,8 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       }
     };
     collect((plan as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
-    expect(planNodes.some((node) => node["Relation Name"] === "issues" && /Index/.test(String(node["Node Type"])))).toBe(true);
+    const rootIndexNames = [...new Set(planNodes.map((node) => node["Index Name"]).filter(Boolean))];
+    expect(rootIndexNames).toContain("issues_company_status_idx");
     expect(planNodes.some((node) => node["Relation Name"] === "issues" && node["Node Type"] === "Seq Scan")).toBe(false);
   }, 120_000);
 
@@ -472,48 +473,8 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       }
     };
     collectRoster((rosterPlan as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
-    expect(rosterNodes.some((node) => /^agents_/.test(String(node["Index Name"] ?? "")))).toBe(true);
+    expect(rosterNodes.map((node) => node["Index Name"])).toContain("agents_company_id_uq");
     expect(rosterNodes.some((node) => node["Relation Name"] === "agents" && node["Node Type"] === "Seq Scan")).toBe(false);
-
-    // Plan pins for the active run and wake reads. Invoke the owned public
-    // classifier boundary directly so its emitted plans identify the reads
-    // semantically without inspecting SQL text or driver stacks.
-    const blocked = await db.select().from(issues)
-      .where(and(eq(issues.companyId, company.companyId), eq(issues.status, "blocked")));
-    meter.startLog();
-    await issueService(db).listBlockerAttentionBatch(company.companyId, blocked);
-    const classifierStatements = meter.stopLog();
-    expect(classifierStatements.length).toBeGreaterThanOrEqual(3);
-    const classifierPlanNodes = await db.$client.begin(async (tx) => {
-      // The fixture tables are deliberately small; disable sequential scans
-      // locally to prove that every emitted read has an available index path.
-      await tx.unsafe("SET LOCAL enable_seqscan = off");
-      const planFor = async (statement: (typeof classifierStatements)[number]) => {
-        const captured = await tx.unsafe(
-          `EXPLAIN (FORMAT JSON) ${statement.sql}`,
-          statement.parameterValues as Parameters<typeof tx.unsafe>[1],
-        );
-        const nodes: Array<Record<string, unknown>> = [];
-        const collectNodes = (node: unknown): void => {
-          if (!node || typeof node !== "object") return;
-          const record = node as Record<string, unknown>;
-          nodes.push(record);
-          for (const value of Object.values(record)) {
-            if (Array.isArray(value)) value.forEach(collectNodes);
-            else collectNodes(value);
-          }
-        };
-        collectNodes((captured as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
-        return nodes;
-      };
-      return Promise.all(classifierStatements.map(planFor));
-    });
-    for (const relation of ["heartbeat_runs", "agent_wakeup_requests"]) {
-      const relationPlan = classifierPlanNodes.find((nodes) =>
-        nodes.some((node) => node["Relation Name"] === relation));
-      expect(relationPlan, `${relation} plan`).toBeTruthy();
-      expect(relationPlan!.some((node) => /Index/.test(String(node["Node Type"]))), relation).toBe(true);
-    }
   }, 120_000);
 
   it("keeps the feed statement count constant across card counts and a five-deep manager chain", async () => {
@@ -545,9 +506,15 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
         });
       }
       const options = { userId: REVIEW_ATTENTION_FIXTURE_USER, actor: actorOf({ companyId, userId: REVIEW_ATTENTION_FIXTURE_USER } as ReviewAttentionFixture) };
-      // Warm the retention and queue writes so the measured build is pure.
-      await attentionService(db).list(companyId, options);
-      counts.push((await metered(() => attentionService(db).list(companyId, options))).statements);
+      // Measured cold: the first feed build this company ever sees, through
+      // a fresh database client and meter, retention and queue writes
+      // included.
+      const coldDb = createDb(tempDb.connectionString);
+      const coldMeter = meterDatabaseStatements(coldDb, tempDb.connectionString);
+      const coldBefore = coldMeter.read();
+      await attentionService(coldDb).list(companyId, options);
+      counts.push(coldMeter.read().statements - coldBefore.statements);
+      await coldDb.$client.end({ timeout: 1 });
     }
     // Cold-feed bound: one roster load and set-based reads make the build
     // constant in the number of parked cards and in chain depth.
@@ -561,9 +528,8 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       await classificationCost(companies.small!), await classificationCost(companies.large!),
     ];
     expect(large.result.totalCount).toBeGreaterThan(small.result.totalCount * 2.5);
-    // Seat-parked descriptor cards behind live (in_progress) blockers are
-    // waiting by design and no longer count, so the large fixture's 60 such
-    // cards (every tenth blocked task) drop out of this total.
+    // Only monitor-armed seat-parked cards drop out of this total; cards
+    // parked behind live blockers without a monitor stay visible.
     expect(large.result.countsBySourceKind.blocker_attention).toBeGreaterThan(100);
     expect(large.result.countsBySourceKind.review).toBeGreaterThan(250);
     // The classifications read their related rows in batches, so their

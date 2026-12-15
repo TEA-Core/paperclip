@@ -1826,7 +1826,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     expect(items[0]).toMatchObject({ sourceKind: "blocker_attention", whyNow: "Approve the exception" });
   });
 
-  it("hides a seat-parked unblock descriptor while its blocker is actively progressing", async () => {
+  it("keeps a seat-parked unblock descriptor visible while its blocker is actively progressing (removed hiding path)", async () => {
     const { companyId } = await seedCompany("ATD");
     const transitionAt = new Date("2026-07-23T18:30:00.000Z");
     const blockedId = await insertIssue({
@@ -1852,9 +1852,8 @@ describeAttentionEmbeddedPostgres("attention service", () => {
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
 
-    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
-    expect(feed.items.some((item) => item.sourceKind === "blocker_attention")).toBe(false);
-    expect(feed.countsBySourceKind.blocker_attention ?? 0).toBe(0);
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention ?? 0).toBeGreaterThan(0);
   });
 
   it("keeps a self-terminal blocker visible while suppressing its seat-parked descriptor", async () => {
@@ -2000,7 +1999,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     expect(feed.countsBySourceKind.blocker_attention ?? 0).toBeGreaterThan(0);
   });
 
-  it("hides a seat-parked descriptor behind a fresh queued wake and shows it again once the wake is stale", async () => {
+  it("keeps a seat-parked descriptor visible behind fresh and stale queued wakes (removed hiding path)", async () => {
     const { companyId, workerId } = await seedCompany("AWK");
     const transitionAt = new Date("2026-07-23T18:30:00.000Z");
     const blockedId = await insertIssue({
@@ -2029,14 +2028,12 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     });
 
     const fresh = await attentionService(db).list(companyId, { userId: "board-user" });
-    expect(fresh.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
+    expect(fresh.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
 
-    // Just inside the participant live window the wake still counts.
     await wakeAt(new Date(Date.now() - 6 * 60 * 60 * 1000 + 60_000));
     const insideWindow = await attentionService(db).list(companyId, { userId: "board-user" });
-    expect(insideWindow.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
+    expect(insideWindow.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
 
-    // Past the window the same queued wake is stale evidence and the card returns.
     await wakeAt(new Date(Date.now() - 6 * 60 * 60 * 1000 - 60_000));
     const stale = await attentionService(db).list(companyId, { userId: "board-user" });
     expect(stale.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
@@ -2083,6 +2080,109 @@ describeAttentionEmbeddedPostgres("attention service", () => {
       assigneeAgentId: other.workerId,
       monitorNextCheckAt: nextCheckAt,
       executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(true);
+  });
+
+  it("keeps a seat-parked descriptor visible when its monitor worker reports to a terminated manager, awaits approval, or was deleted", async () => {
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const monitorIssue = async (input: {
+      companyId: string; identifier: string; title: string; assigneeAgentId: string;
+    }) => {
+      const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+      return insertIssue({
+        companyId: input.companyId,
+        identifier: input.identifier,
+        title: input.title,
+        status: "blocked",
+        unblockDescriptor: { owner: "board", action: "Approve the exception" },
+        blockedTransitionAt: transitionAt,
+        assigneeAgentId: input.assigneeAgentId,
+        monitorNextCheckAt: nextCheckAt,
+        executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+      });
+    };
+    const dedupFor = (blockedId: string) => `blocked-owner:${blockedId}:${transitionAt.toISOString()}`;
+
+    // Monitor worker under a terminated manager.
+    {
+      const { companyId } = await seedCompany("AMT");
+      const managerId = randomUUID();
+      const workerId = randomUUID();
+      await db.insert(agents).values({
+        id: managerId, companyId, name: "Terminated Manager", role: "manager", status: "terminated",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      await db.insert(agents).values({
+        id: workerId, companyId, name: "Monitor Worker", role: "engineer", status: "idle",
+        reportsTo: managerId,
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const blockedId = await monitorIssue({ companyId, identifier: "AMT-1", title: "Monitor under terminated manager", assigneeAgentId: workerId });
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+      expect(feed.items.some((item) => item.dedupKey === dedupFor(blockedId))).toBe(true);
+    }
+
+    // Monitor worker awaiting approval.
+    {
+      const { companyId } = await seedCompany("APA");
+      const pendingId = randomUUID();
+      await db.insert(agents).values({
+        id: pendingId, companyId, name: "Pending Worker", role: "engineer", status: "pending_approval",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const blockedId = await monitorIssue({ companyId, identifier: "APA-1", title: "Monitor awaiting approval", assigneeAgentId: pendingId });
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+      expect(feed.items.some((item) => item.dedupKey === dedupFor(blockedId))).toBe(true);
+    }
+
+    // Monitor worker deleted after assignment (dangling assignee).
+    {
+      const { companyId } = await seedCompany("ADL");
+      const deletedId = randomUUID();
+      await db.insert(agents).values({
+        id: deletedId, companyId, name: "Deleted Worker", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const blockedId = await monitorIssue({ companyId, identifier: "ADL-1", title: "Monitor of a deleted worker", assigneeAgentId: deletedId });
+      await db.$client.begin(async (tx) => {
+        await tx.unsafe("set session_replication_role = replica");
+        await tx.unsafe(`delete from agents where id = '${deletedId}'`);
+        await tx.unsafe("set session_replication_role = origin");
+      });
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+      expect(feed.items.some((item) => item.dedupKey === dedupFor(blockedId))).toBe(true);
+    }
+  });
+
+  it("keeps a seat-parked descriptor visible behind a running blocker record (removed hiding path)", async () => {
+    const { companyId, workerId } = await seedCompany("ARN");
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    const runId = randomUUID();
+    const blockedId = await insertIssue({
+      companyId,
+      identifier: "ARN-1",
+      title: "Parked behind a running blocker",
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: transitionAt,
+    });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "ARN-2",
+      title: "Blocker with a running record",
+      status: "todo",
+      executionRunId: runId,
+    });
+    await db.insert(issueRelations).values({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId: workerId, issueId: blockerId, status: "running",
+      startedAt: new Date(), createdAt: new Date(), updatedAt: new Date(),
     });
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });

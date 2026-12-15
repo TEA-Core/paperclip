@@ -2371,7 +2371,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const humanOwnerMatches = descriptor?.owner === "board"
           || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
         const parkedWithLiveWait = Boolean(descriptor && humanOwnerMatches && parkedUnblockHasLiveWait({
-          blockerAttention: blockerAttentionOf(issue),
           issue: {
             assigneeAgentId: issue.assigneeAgentId,
             assigneeUserId: issue.assigneeUserId,

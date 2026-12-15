@@ -1,5 +1,3 @@
-import { evaluateAgentInvokability } from "./agent-invokability.js";
-import { REVIEW_PARTICIPANT_LIVE_WINDOW_MS } from "./recovery/participant-liveness.js";
 import { issueKvLabelFilterCondition, mergeIssueKvLabelsOrThrow, nonChatAndPassiveChannelCondition, parseScopeFilter, surfaceScopeCondition } from "./issue-visibility.js";
 import { readRecoveryCarrierParkSnapshot, recoveryActionIdentityMatches } from "./recovery-carrier-park-state.js";
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
@@ -4348,8 +4346,6 @@ type IssueBlockerAttentionActivePathRow = {
 type IssueBlockerAttentionAgentRow = {
   id: string;
   companyId: string;
-  name: string;
-  reportsTo: string | null;
   status: string;
 };
 
@@ -4959,30 +4955,21 @@ async function readIssueBlockerAttentionBatch(
   const evidenceNodes = new Map([...nodesById, ...observedNodes]);
   const nodeIds = [...evidenceNodes.keys()];
   const activeIssueIds = new Set<string>();
+  const agentIds = new Set<string>();
   const issueIdByExecutionRunId = new Map<string, string>();
   for (const node of evidenceNodes.values()) {
+    if (node.assigneeAgentId) agentIds.add(node.assigneeAgentId);
     if (node.executionRunId)
       issueIdByExecutionRunId.set(node.executionRunId, node.id);
   }
-
-  // Active wakes and runs are collected first and only counted after the
-  // shared viability and freshness check below: a queued wake or running
-  // record proves a live wait only when its owner can still run (the same
-  // evaluateAgentInvokability check that decides whether a worker can run)
-  // and the record shows fresh progress within the participant live window.
-  type PendingActivePath = { issueId: string; agentId: string | null; activityAt: Date | null };
-  const pendingActivePaths: PendingActivePath[] = [];
 
   for (const chunk of chunkList(
     [...issueIdByExecutionRunId.keys()],
     ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
   )) {
-    const runRows: Array<{ id: string; agentId: string; startedAt: Date | null; updatedAt: Date }> = await dbOrTx
+    const runRows: Array<{ id: string }> = await dbOrTx
       .select({
         id: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        startedAt: heartbeatRuns.startedAt,
-        updatedAt: heartbeatRuns.updatedAt,
       })
       .from(heartbeatRuns)
       .where(
@@ -4995,21 +4982,17 @@ async function readIssueBlockerAttentionBatch(
 
     for (const row of runRows) {
       const issueId = issueIdByExecutionRunId.get(row.id);
-      if (!issueId) continue;
-      pendingActivePaths.push({ issueId, agentId: row.agentId, activityAt: row.updatedAt ?? row.startedAt });
+      if (issueId) activeIssueIds.add(issueId);
     }
   }
 
   for (const chunk of chunkList(nodeIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-    const wakeRowsPromise: Promise<Array<IssueBlockerAttentionActivePathRow & { agentId: string; createdAt: Date; updatedAt: Date }>> =
+    const wakeRowsPromise: Promise<IssueBlockerAttentionActivePathRow[]> =
       dbOrTx
         .select({
           issueId: sql<
             string | null
           >`${agentWakeupRequests.payload} ->> 'issueId'`,
-          agentId: agentWakeupRequests.agentId,
-          createdAt: agentWakeupRequests.createdAt,
-          updatedAt: agentWakeupRequests.updatedAt,
         })
         .from(agentWakeupRequests)
         .leftJoin(
@@ -5038,8 +5021,7 @@ async function readIssueBlockerAttentionBatch(
         );
     const wakeRows = await wakeRowsPromise;
     for (const row of wakeRows) {
-      if (!row.issueId) continue;
-      pendingActivePaths.push({ issueId: row.issueId, agentId: row.agentId, activityAt: row.updatedAt ?? row.createdAt });
+      if (row.issueId) activeIssueIds.add(row.issueId);
     }
   }
 
@@ -5217,29 +5199,12 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
-  // One set-based company roster load, held in memory: the shared
-  // invokability check judges owners and their whole reporting chains
-  // (including terminated or missing managers) from this roster, with no
-  // per-card or per-depth database read.
-  const agentRows: IssueBlockerAttentionAgentRow[] = await dbOrTx
-    .select({ id: agents.id, companyId: agents.companyId, name: agents.name, reportsTo: agents.reportsTo, status: agents.status })
-    .from(agents)
-    .where(eq(agents.companyId, companyId));
-  const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
-
-  // One shared viability predicate for every live-wait path in this
-  // classifier: blocker owners, queued wakes, and running records all
-  // count only when their owner passes the system's own invokability
-  // check, and a wake or run also needs fresh progress inside the
-  // participant live window.
-  const agentIsViable = (agentId: string | null | undefined) =>
-    Boolean(agentId) && evaluateAgentInvokability(agentsById.get(agentId as string), agentRows).invokable;
-  const activeFreshSinceMs = Date.now() - REVIEW_PARTICIPANT_LIVE_WINDOW_MS;
-  for (const pending of pendingActivePaths) {
-    if (!agentIsViable(pending.agentId)) continue;
-    if (!pending.activityAt || pending.activityAt.getTime() < activeFreshSinceMs) continue;
-    activeIssueIds.add(pending.issueId);
+  const agentRows: IssueBlockerAttentionAgentRow[] = [];
+  for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+      .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk))));
   }
+  const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
 
   type PathClassification = {
     covered: boolean;
@@ -5396,14 +5361,21 @@ async function readIssueBlockerAttentionBatch(
       };
     }
 
-    if (node.assigneeAgentId && !agentIsViable(node.assigneeAgentId)) {
-      return {
-        covered: false,
-        stalled: false,
-        sampleBlockerIdentifier: nodeSample,
-        sampleStalledBlockerIdentifier: null,
-        terminalBlockerIssueId: node.id,
-      };
+    if (node.assigneeAgentId) {
+      const assignee = agentsById.get(node.assigneeAgentId);
+      if (
+        !assignee ||
+        assignee.companyId !== companyId ||
+        !BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES.has(assignee.status)
+      ) {
+        return {
+          covered: false,
+          stalled: false,
+          sampleBlockerIdentifier: nodeSample,
+          sampleStalledBlockerIdentifier: null,
+          terminalBlockerIssueId: node.id,
+        };
+      }
     }
 
     return {
@@ -5415,16 +5387,9 @@ async function readIssueBlockerAttentionBatch(
     };
   };
 
-  const nodeHasLiveWork = (node: IssueBlockerAttentionNode) => {
-    if (activeIssueIds.has(node.id) || explicitWaitingIssueIds.has(node.id) || Boolean(node.assigneeUserId)) return true;
-    if (node.status !== "in_progress") return false;
-    // In progress is live work only with a viable owner: an unassigned card
-    // may still run, but a card whose assignee cannot run (missing, paused,
-    // terminated, or under a terminated manager) is not progressing,
-    // however its status reads.
-    if (!node.assigneeAgentId) return true;
-    return agentIsViable(node.assigneeAgentId);
-  };
+  const nodeHasLiveWork = (node: IssueBlockerAttentionNode) =>
+    node.status === "in_progress" || activeIssueIds.has(node.id) ||
+    explicitWaitingIssueIds.has(node.id) || Boolean(node.assigneeUserId);
   const observedChildHasLiveWork = (parentId: string) =>
     [...observedChildrenByParent.get(parentId) ?? []].some(id => {
       const node = observedNodes.get(id);
