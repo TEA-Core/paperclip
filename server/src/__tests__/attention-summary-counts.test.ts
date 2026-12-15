@@ -3,7 +3,7 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  approvals, companies, createDb, decisionQueueItems, decisionRetention, inboxDismissals, issues, type Db,
+  agents, approvals, companies, createDb, decisionQueueItems, decisionRetention, inboxDismissals, issues, type Db,
 } from "@paperclipai/db";
 import { ATTENTION_SOURCE_KINDS, type AttentionFeed, type AttentionItem, type AttentionSummary } from "@paperclipai/shared";
 import {
@@ -17,7 +17,7 @@ import {
 import { seedReviewAttentionFixture, type ReviewAttentionFixture } from "./helpers/review-attention-fixture.js";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
-import { attentionService } from "../services/attention.js";
+import { attentionService, listBlockedAttentionAgentRoster } from "../services/attention.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
 import { issueService } from "../services/issues.js";
 
@@ -350,19 +350,40 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
 
   it("pins the blocker-attention root read to one statement, its monitor projection, and an index plan", async () => {
     const company = companies.plain!;
+    const projectedRoot = (await db.select({
+      id: issues.id,
+      monitorNextCheckAt: issues.monitorNextCheckAt,
+      monitorAttemptCount: issues.monitorAttemptCount,
+      executionPolicy: issues.executionPolicy,
+    }).from(issues).where(and(eq(issues.companyId, company.companyId), eq(issues.status, "blocked"))).limit(1))[0]!;
+    const projectedId = projectedRoot.id;
+    const projectedMonitorAt = new Date("2027-01-02T03:04:05.000Z");
+    const projectedPolicy = { monitor: { nextCheckAt: projectedMonitorAt.toISOString(), maxAttempts: 7 } };
+    await db.update(issues).set({
+      monitorNextCheckAt: projectedMonitorAt,
+      monitorAttemptCount: 3,
+      executionPolicy: projectedPolicy,
+    }).where(eq(issues.id, projectedId));
     await db.$client.unsafe("ANALYZE issues");
     meter.startLog();
     const roots = await issueService(db).listBlockerAttentionRoots(company.companyId, {
       status: "blocked", readCondition: sql<boolean>`true`,
     });
     const recorded = meter.stopLog();
+    await db.update(issues).set({
+      monitorNextCheckAt: projectedRoot.monitorNextCheckAt,
+      monitorAttemptCount: projectedRoot.monitorAttemptCount,
+      executionPolicy: projectedRoot.executionPolicy,
+    }).where(eq(issues.id, projectedId));
     // Exact operation count for the new root read: one set-based statement,
     // however many blocked tasks the company holds.
     expect(roots.length).toBeGreaterThan(0);
     expect(recorded).toHaveLength(1);
-    expect(recorded[0]!.sql).toContain("monitor_next_check_at");
-    expect(recorded[0]!.sql).toContain("monitor_attempt_count");
-    expect(recorded[0]!.sql).toContain("execution_policy");
+    expect(roots.find((root) => root.id === projectedId)).toMatchObject({
+      monitorNextCheckAt: projectedMonitorAt,
+      monitorAttemptCount: 3,
+      executionPolicy: projectedPolicy,
+    });
 
     const rootSql = recorded[0]!.sql;
     const plan = await db.$client.begin(async (tx) => {
@@ -404,15 +425,22 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     expect(list.statements).toBe(108);
     expect(summary.statements).toBe(84);
 
-    // Plan pin for the blocked-root agent roster read: capture its SQL from
-    // a logged summary and require an index reach, never a sequential scan
-    // of the agents table.
     meter.startLog();
-    await attentionService(db).summary(company.companyId, options);
-    const rosterSql = meter.stopLog().find((statement) => statement.sql.includes("\"reports_to\"") && statement.sql.includes("from \"agents\"") && !statement.sql.includes(" in ($"))?.sql;
-    expect(rosterSql, "blocked-root roster statement").toBeTruthy();
-    const rosterParamCount = Math.max(0, ...[...(rosterSql as string).matchAll(/\$(\d+)/g)].map((match) => Number(match[1])));
-    const rosterArgs = Array.from({ length: rosterParamCount }, (_, index) => index === 0 ? `'${company.companyId}'::uuid` : "'idle'").join(", ");
+    const roster = await listBlockedAttentionAgentRoster(db, company.companyId);
+    const rosterStatements = meter.stopLog();
+    expect(rosterStatements).toHaveLength(1);
+    expect(roster.length).toBeGreaterThan(0);
+    expect(roster.every((agent) => agent.companyId === company.companyId)).toBe(true);
+    const expectedRoster = await db.select({
+      id: agents.id,
+      companyId: agents.companyId,
+      name: agents.name,
+      reportsTo: agents.reportsTo,
+      status: agents.status,
+    }).from(agents).where(eq(agents.companyId, company.companyId));
+    expect(roster.sort((left, right) => left.id.localeCompare(right.id)))
+      .toEqual(expectedRoster.sort((left, right) => left.id.localeCompare(right.id)));
+    const rosterSql = rosterStatements[0]!.sql;
     // Prove the plan on a populated agents table inside a transaction that
     // rolls back, so the shared fixture keeps its size for the other pins.
     let rosterPlan: unknown;
@@ -425,7 +453,7 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
         limit 2000`);
       await tx.unsafe("ANALYZE agents");
       await tx.unsafe(`PREPARE attention_roster_pin AS ${rosterSql}`);
-      rosterPlan = await tx.unsafe(`EXPLAIN (FORMAT JSON) EXECUTE attention_roster_pin(${rosterArgs})`);
+      rosterPlan = await tx.unsafe(`EXPLAIN (FORMAT JSON) EXECUTE attention_roster_pin('${company.companyId}'::uuid)`);
       await tx.unsafe("DEALLOCATE attention_roster_pin");
       throw new Error("rollback roster plan fixture");
     }).catch((error: unknown) => {

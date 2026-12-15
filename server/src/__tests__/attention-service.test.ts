@@ -1856,7 +1856,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     expect(feed.countsBySourceKind.blocker_attention ?? 0).toBe(0);
   });
 
-  it("hides a seat-parked unblock descriptor while a scheduled monitor is still due", async () => {
+  it("keeps a self-terminal blocker visible while suppressing its seat-parked descriptor", async () => {
     const { companyId, workerId } = await seedCompany("ATM2");
     const transitionAt = new Date("2026-07-23T18:30:00.000Z");
     const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
@@ -1873,9 +1873,12 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     });
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const summary = await attentionService(db).summary(companyId, { userId: "board-user" });
 
     expect(feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
-    expect(feed.countsBySourceKind.blocker_attention ?? 0).toBe(0);
+    expect(feed.items.some((item) => item.dedupKey === `blocker:${blockedId}`)).toBe(true);
+    expect(feed.countsBySourceKind.blocker_attention).toBe(1);
+    expect(summary.countsBySourceKind.blocker_attention).toBe(1);
   });
 
   it("keeps a terminal blocker visible when its root is not seat-parked", async () => {

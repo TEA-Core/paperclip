@@ -148,6 +148,19 @@ const OPEN_DECISION_DEFAULT_LIMIT = 500;
 const OPEN_DECISION_MAX_LIMIT = 1_000;
 const ATTENTION_PAGE_DEFAULT_LIMIT = 50;
 const ATTENTION_PAGE_MAX_LIMIT = 100;
+
+export async function listBlockedAttentionAgentRoster(db: Db, companyId: string): Promise<AgentOrgRow[]> {
+  return db
+    .select({
+      id: agents.id,
+      companyId: agents.companyId,
+      name: agents.name,
+      reportsTo: agents.reportsTo,
+      status: agents.status,
+    })
+    .from(agents)
+    .where(eq(agents.companyId, companyId));
+}
 const ATTENTION_GRAPH_QUERY_CHUNK_SIZE = 500;
 
 function chunkValues<T>(values: T[], size: number): T[][] {
@@ -2348,16 +2361,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       // that carry an agent assignee (the same invokability rule the
       // interaction branch uses).
       const blockedAgentRows: AgentOrgRow[] = typedBlockedIssues.some((issue) => issue.assigneeAgentId)
-        ? await db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            name: agents.name,
-            reportsTo: agents.reportsTo,
-            status: agents.status,
-          })
-          .from(agents)
-          .where(eq(agents.companyId, companyId))
+        ? await listBlockedAttentionAgentRoster(db, companyId)
         : [];
       const blockedAgentMap = new Map(blockedAgentRows.map((agent) => [agent.id, agent]));
       const blockedAssigneeViable = (issue: BlockedAttentionIssue) =>
@@ -2431,10 +2435,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
         const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
         const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
-        // A parked root with no separate blocker can otherwise nominate itself
-        // as the terminal blocker. Suppress only that duplicate representation;
-        // terminal blockers belonging to non-parked roots remain actionable.
-        if (terminalIssueId === issue.id && parkedWithLiveWait) continue;
         const terminalSummary = terminalBlockerSummaries.get(terminalIssueId)
           ?? (terminalIssueId === issue.id ? issueSummary ?? issue : null);
         if (!terminalSummary) continue;
