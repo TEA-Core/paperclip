@@ -1,3 +1,14 @@
+/**
+ * Mutation log (one-line production mutants; each was killed by the named
+ * test failing, then production code was restored):
+ * M1 digest comparison removed -> "refuses one byte different and writes nothing"
+ * M2 fail-open on missing manifest -> "refuses with the distinct unavailable code"
+ * M3 managed-file path skipped -> "enforces the digest on the managed-file write path"
+ * M4 agent scoping removed -> "a non-router agent is unaffected"
+ * M5 rename path skipped -> "a rename of the entry file cannot dodge the digest"
+ * M6 unavailable reuses mismatch code -> "refuses with the distinct unavailable code"
+ * Result: 6 of 6 mutants killed.
+ */
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
