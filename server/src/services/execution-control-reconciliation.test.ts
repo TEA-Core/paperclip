@@ -48,6 +48,7 @@ import {
   reconcileAbandonedExecutionControl,
   SUMMARIZER_AGENT_ID,
 } from "./execution-control-reconciliation.js";
+import { getReviewLadderStateKey } from "./done-transition-guard.js";
 import { waitForPendingRunFailureReports } from "./run-failure-report.js";
 import { getConversationOwnershipBlocker } from "./conversation-continuation.js";
 
@@ -674,8 +675,9 @@ describeEmbeddedPostgres(
       executionState?: Record<string, unknown> | null;
       description?: string;
       recentActivity?: boolean;
+      issueId?: string;
     }) {
-      const issueId = randomUUID();
+      const issueId = opts.issueId ?? randomUUID();
       await db.insert(issues).values({
         id: issueId,
         companyId: opts.companyId,
@@ -710,6 +712,65 @@ describeEmbeddedPostgres(
         .where(eq(issues.id, issueId))
         .limit(1)
         .then((rows) => rows[0]);
+
+    /**
+     * A ladder card the deferral filter drops without consulting the guard:
+     * the SUP-21910 ladder shape plus a latest refusal row whose key matches
+     * the card's current ladder state. The refusal row is seeded directly
+     * (same columns the guard writes) because the reaper's own page cap
+     * tops out at 250 examined rows per tick, so a backlog past five pages
+     * cannot be refused through the live guard path alone.
+     */
+    async function seedDeferredLadderCard() {
+      const issueId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
+      const stage1Id = randomUUID();
+      const stage2Id = randomUUID();
+      await db
+        .update(issues)
+        .set({
+          executionPolicy: {
+            mode: "normal",
+            commentRequired: true,
+            stages: [
+              { id: stage1Id, type: "review", participants: [{ type: "agent", agentId: reviewerAgentId }] },
+              { id: stage2Id, type: "review", participants: [{ type: "agent", agentId: reviewerAgentId }] },
+            ],
+          },
+          executionState: {
+            status: "pending",
+            currentStageId: stage2Id,
+            currentStageIndex: 1,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: reviewerAgentId, userId: null },
+            returnAssignee: { type: "agent", agentId: SUMMARIZER_AGENT_ID, userId: null },
+            completedStageIds: [stage1Id],
+            skippedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+            pendingSince: new Date(Date.now() - 60_000).toISOString(),
+          },
+        })
+        .where(eq(issues.id, issueId));
+      const issue = await getIssue(issueId);
+      const key = await getReviewLadderStateKey(db, issue!);
+      expect(key).not.toBeNull();
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "system",
+        actorId: "done-transition-guard",
+        runId: null,
+        createdAt: new Date(),
+        action: "issue.done_transition_ladder_refused",
+        entityType: "issue",
+        entityId: issueId,
+        details: {
+          callingActor: "system:execution-control-reconciliation",
+          ladderStateKey: key,
+          lastEvaluatedLadderStateKey: key,
+        },
+      });
+      return issueId;
+    }
 
     it.each([false, true])("enforces durable landing debt on a stranded record-only task (owed=%s)", async (owed) => {
       const issueId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
@@ -907,6 +968,46 @@ describeEmbeddedPostgres(
         // This describe shares one database and isolates with fresh rows, so
         // cards this test deliberately leaves non-terminal would inflate every
         // later test's candidate count. Cancel everything seeded here.
+        const allIds = reapableId ? [...deferredIds, reapableId] : deferredIds;
+        if (allIds.length > 0) {
+          await db.delete(activityLog).where(inArray(activityLog.entityId, allIds));
+          await db.update(issues).set({ status: "cancelled" }).where(inArray(issues.id, allIds));
+        }
+      }
+    });
+
+    it("caps the refill at five pages so an oversized deferred backlog still returns within budget", { timeout: 240_000 }, async () => {
+      // 260 deferred cards exceed the 5-page x 50 refill budget, with one
+      // reapable card sorted after all of them. The tick must return within
+      // the cap and leave the tail for a later tick instead of draining
+      // unboundedly. Raising or removing the page cap reaches the tail and
+      // breaks the first expectation below.
+      const deferredIds: string[] = [];
+      let reapableId: string | null = null;
+      try {
+        for (let i = 0; i < 260; i++) {
+          deferredIds.push(await seedDeferredLadderCard());
+        }
+        // Pin the reapable card after every deferred row: the refill orders
+        // by id, and random v4 ids would sort it anywhere in the window.
+        reapableId = await seedStrandedGenerationTask({
+          companyId,
+          reviewerAgentId,
+          issueId: "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        });
+
+        const capped = await reapStrandedSummaryGenerationIssues(db);
+        expect(capped).toEqual({ scanned: 0, terminalized: 0 });
+        expect((await getIssue(reapableId))?.status).toBe("in_progress");
+
+        // Once the deferred head drains, the next tick reaches the tail.
+        await db.update(issues).set({ status: "cancelled" }).where(inArray(issues.id, deferredIds));
+        const drained = await reapStrandedSummaryGenerationIssues(db);
+        expect(drained).toEqual({ scanned: 1, terminalized: 1 });
+        expect((await getIssue(reapableId))?.status).toBe("done");
+      } finally {
+        // Same shared-database isolation as the test above: cancel everything
+        // seeded here so no later test sees it.
         const allIds = reapableId ? [...deferredIds, reapableId] : deferredIds;
         if (allIds.length > 0) {
           await db.delete(activityLog).where(inArray(activityLog.entityId, allIds));
