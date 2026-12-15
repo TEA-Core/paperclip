@@ -96,15 +96,6 @@ const EXECUTION_CONTROL_RECONCILIATION_ACTOR_ID = "system:execution-control-reco
 
 /** Candidate window per stranded-summary scan page — the historical per-tick window, unchanged. */
 const STRANDED_SUMMARY_SCAN_PAGE_SIZE = 50;
-/**
- * Hard cap on scan pages per stranded-summary tick. The deferral filter
- * needs per-card reads (latest refusal plus a ladder-state key that folds in
- * a decision-table lookup), so it cannot move into the scan query; without a
- * refill, deferred rows fill the window and starve newer cards. The cap
- * bounds per-tick cost no matter how large the deferred backlog grows, and
- * rows past the cap wait for the next 30s tick.
- */
-const STRANDED_SUMMARY_SCAN_MAX_PAGES = 5;
 
 /** The run→issue link used by the dispatch path (§2a disjuncts 1 and 4). */
 const HEARTBEAT_RUN_ISSUE_ID = sql<string>`coalesce(
@@ -384,9 +375,8 @@ async function reapUnboundSummaryGenerationIssues(
  *
  * The deferral check needs per-card reads, so it runs after the scan query.
  * The scan therefore pages in stable id order and refills the window past
- * deferred cards until the candidate limit is met or the scan is exhausted
- * (bounded by `STRANDED_SUMMARY_SCAN_MAX_PAGES`), so deferred rows can never
- * occupy the whole window and starve newer cards.
+ * deferred cards until the candidate limit is met or the scan is exhausted,
+ * so deferred rows can never occupy the whole window and starve newer cards.
  *
  * Recovery evidence from a decision-only approval is returned with the other
  * close audits and persisted inside the successful close transaction, after
@@ -442,15 +432,10 @@ export async function reapStrandedSummaryGenerationIssues(
   // and a fixed limit would let deferred rows occupy the whole window and
   // starve newer cards. Page the scan in stable id order and refill the
   // window past deferred cards until the limit is met or the scan is
-  // exhausted; the page cap bounds per-tick cost and the remainder waits
-  // for the next tick. What counts as deferred is unchanged.
+  // exhausted. What counts as deferred is unchanged.
   const candidates: { issueId: string; companyId: string; status: string }[] = [];
   let afterId: string | null = null;
-  for (
-    let page = 0;
-    page < STRANDED_SUMMARY_SCAN_MAX_PAGES && candidates.length < STRANDED_SUMMARY_SCAN_PAGE_SIZE;
-    page++
-  ) {
+  while (candidates.length < STRANDED_SUMMARY_SCAN_PAGE_SIZE) {
     const pageRows = await db
       .select({
         issueId: issues.id,

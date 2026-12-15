@@ -717,9 +717,8 @@ describeEmbeddedPostgres(
      * A ladder card the deferral filter drops without consulting the guard:
      * the SUP-21910 ladder shape plus a latest refusal row whose key matches
      * the card's current ladder state. The refusal row is seeded directly
-     * (same columns the guard writes) because the reaper's own page cap
-     * tops out at 250 examined rows per tick, so a backlog past five pages
-     * cannot be refused through the live guard path alone.
+     * with the same columns the guard writes so large deferred backlogs can
+     * be arranged without first evaluating every card through the live path.
      */
     async function seedDeferredLadderCard() {
       const issueId = await seedStrandedGenerationTask({ companyId, reviewerAgentId });
@@ -976,12 +975,10 @@ describeEmbeddedPostgres(
       }
     });
 
-    it("caps the refill at five pages so an oversized deferred backlog still returns within budget", { timeout: 240_000 }, async () => {
-      // 260 deferred cards exceed the 5-page x 50 refill budget, with one
-      // reapable card sorted after all of them. The tick must return within
-      // the cap and leave the tail for a later tick instead of draining
-      // unboundedly. Raising or removing the page cap reaches the tail and
-      // breaks the first expectation below.
+    it("refills past an oversized deferred backlog to reach a reapable tail", { timeout: 240_000 }, async () => {
+      // More than five pages of deferred cards precede one reapable card.
+      // The scan must exhaust the deferred prefix rather than permanently
+      // restarting before the tail on every tick.
       const deferredIds: string[] = [];
       let reapableId: string | null = null;
       try {
@@ -996,12 +993,6 @@ describeEmbeddedPostgres(
           issueId: "ffffffff-ffff-ffff-ffff-ffffffffffff",
         });
 
-        const capped = await reapStrandedSummaryGenerationIssues(db);
-        expect(capped).toEqual({ scanned: 0, terminalized: 0 });
-        expect((await getIssue(reapableId))?.status).toBe("in_progress");
-
-        // Once the deferred head drains, the next tick reaches the tail.
-        await db.update(issues).set({ status: "cancelled" }).where(inArray(issues.id, deferredIds));
         const drained = await reapStrandedSummaryGenerationIssues(db);
         expect(drained).toEqual({ scanned: 1, terminalized: 1 });
         expect((await getIssue(reapableId))?.status).toBe("done");
