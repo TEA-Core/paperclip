@@ -7384,6 +7384,7 @@ export function recoveryService(
     const updated = await issuesSvc.update(input.issue.id, {
       ...transition.patch,
       executionPolicy: policy,
+      wikiHandoffMonitorWriteReason: "provider_quota_recovery_monitor",
     });
     if (!updated) return null;
 
@@ -11586,6 +11587,34 @@ export function recoveryService(
     ) {
       return EXHAUSTED_RECOVERY_UNAVAILABLE;
     }
+    // A board monitor must not be armed over a valid wait or a live run:
+    // a pending human reviewer is waiting on a person, and a card with a
+    // live execution run already has a wake path. Both fall through to the
+    // recovery-issue path, which leaves the wait and the run untouched.
+    // A live run counts however it is bound to the card: the issue-row
+    // pointers, or the same contextSnapshot.issueId binding the rest of
+    // the recovery code uses for live runs.
+    const pendingState = parseIssueExecutionState(input.issue.executionState);
+    const contextLinkedLiveRun = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, input.issue.companyId),
+          inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issue.id}`,
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (
+      (pendingState?.status === "pending" && pendingState.currentParticipant?.type === "user") ||
+      input.issue.executionRunId ||
+      input.issue.checkoutRunId ||
+      contextLinkedLiveRun
+    ) {
+      return EXHAUSTED_RECOVERY_UNAVAILABLE;
+    }
     const lockedNow = new Date();
     const dueAwaitingClaim = isDueSelfArmedBoardMonitor(input.issue, lockedNow);
     if (hasFutureMonitorCheck(input.issue.monitorNextCheckAt, lockedNow.getTime()) || dueAwaitingClaim) {
@@ -11644,7 +11673,11 @@ export function recoveryService(
       );
       return EXHAUSTED_RECOVERY_UNAVAILABLE;
     }
-    await issuesSvc.update(input.issue.id, { ...transition.patch, executionPolicy: policy });
+    await issuesSvc.update(input.issue.id, {
+      ...transition.patch,
+      executionPolicy: policy,
+      wikiHandoffMonitorWriteReason: "exhausted_recovery_board_monitor",
+    });
     return { kind: "armed", checkAt: input.nextCheckAt };
   }
 

@@ -13484,6 +13484,14 @@ export function issueService(
          * without writing an assignee. Never a column; never from a request body.
          */
         boardStageDecision?: boolean;
+        /**
+         * Internal only. Set by recovery monitor writers on a write that only
+         * changes the monitor columns (executionPolicy.monitor, the flat
+         * monitor columns, and the monitor subtree of executionState) of a
+         * Wiki handoff, with a non-empty reason naming why. Never a column;
+         * never from a request body.
+         */
+        wikiHandoffMonitorWriteReason?: string;
         companyGuard?: string;
         /**
          * Internal only. Optimistic concurrency token for PATCH /api/issues/:id.
@@ -13609,6 +13617,7 @@ export function issueService(
         expectedUpdatedAt,
         workflowControlledAssignment,
         boardStageDecision,
+        wikiHandoffMonitorWriteReason,
         workspaceSelectionActor,
         expectedExecutionPolicy,
         expectedStatusVersion,
@@ -14329,13 +14338,116 @@ export function issueService(
           }
         }
         const presentWriteKeys = Object.entries(data)
-          .filter(([, value]) => value !== undefined)
+          .filter(([key, value]) => key !== "wikiHandoffMonitorWriteReason" && value !== undefined)
           .map(([key]) => key);
+        // N2: an own executionPolicy key counts even when its value is
+        // undefined, because the normalization above writes null for it; an
+        // absent-valued key must not slip past the allow-list below.
+        if (
+          Object.prototype.hasOwnProperty.call(data, "executionPolicy") &&
+          !presentWriteKeys.includes("executionPolicy")
+        ) {
+          presentWriteKeys.push("executionPolicy");
+        }
         const fieldlessWrite =
           isFieldlessIssueWrite(data) &&
           !Object.prototype.hasOwnProperty.call(data, "executionPolicy");
+        // Narrow Wiki handoff monitor exception: an internal recovery writer
+        // carrying a non-empty reason may change only the monitor columns.
+        // The policy must differ only in its monitor, and the executionState
+        // must differ only in its monitor subtree; any other key or change
+        // keeps the guard.
+        const wikiHandoffMonitorWriteKeys = new Set([
+          "executionPolicy",
+          "executionState",
+          "monitorNextCheckAt",
+          "monitorWakeRequestedAt",
+          "monitorLastTriggeredAt",
+          "monitorAttemptCount",
+          "monitorNotes",
+          "monitorScheduledBy",
+        ]);
+        // Canonical recursive form: object keys sorted at every depth, so
+        // nested principal fields (reviewer, return owner, delivery author,
+        // seats) compare by value, never by a root-only key list.
+        const canonicalValue = (value: unknown): string => {
+          if (value === null || value === undefined || typeof value !== "object") {
+            return JSON.stringify(value ?? null);
+          }
+          if (value instanceof Date) return JSON.stringify(value.toISOString());
+          if (Array.isArray(value)) return `[${value.map(canonicalValue).join(",")}]`;
+          const record = value as Record<string, unknown>;
+          const keys = Object.keys(record).sort();
+          return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalValue(record[key])}`).join(",")}}`;
+        };
+        const nonMonitorState = (raw: unknown): Record<string, unknown> | null => {
+          const parsed = parseIssueExecutionState(raw as never);
+          if (!parsed) return null;
+          const { monitor: _monitor, ...rest } = parsed as unknown as Record<string, unknown>;
+          return rest;
+        };
+        // Raw keys the state schema does not carry (for example approval
+        // status) are not monitor fields either; they must also be unchanged.
+        const nonSchemaStateFields = (raw: unknown): Record<string, unknown> => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+          const parsed = parseIssueExecutionState(raw as never);
+          const parsedKeys = parsed ? new Set(Object.keys(parsed as unknown as Record<string, unknown>)) : new Set<string>();
+          const out: Record<string, unknown> = {};
+          for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+            if (key === "monitor" || key === "monitorDeferral" || parsedKeys.has(key)) continue;
+            out[key] = value;
+          }
+          return out;
+        };
+        // The only idle form that may stand in for a stored null state is the
+        // exact normalized blank the monitor transition itself writes.
+        const blankNonMonitorState = nonMonitorState({
+          status: "idle",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: null,
+          reviewRequest: null,
+          completedStageIds: [],
+          skippedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        });
+        const nonMonitorStateEqual = (incomingRaw: unknown, storedRaw: unknown): boolean => {
+          const incoming = nonMonitorState(incomingRaw);
+          const stored = nonMonitorState(storedRaw);
+          const incomingComparable =
+            stored === null && canonicalValue(incoming) === canonicalValue(blankNonMonitorState)
+              ? null
+              : incoming;
+          return (
+            canonicalValue(incomingComparable) === canonicalValue(stored) &&
+            canonicalValue(nonSchemaStateFields(incomingRaw)) ===
+              canonicalValue(nonSchemaStateFields(storedRaw))
+          );
+        };
+        const wikiHandoffMonitorOnlyWrite =
+          typeof wikiHandoffMonitorWriteReason === "string" &&
+          wikiHandoffMonitorWriteReason.trim().length > 0 &&
+          presentWriteKeys.length > 0 &&
+          presentWriteKeys.every((key) => wikiHandoffMonitorWriteKeys.has(key)) &&
+          Object.prototype.hasOwnProperty.call(data, "executionPolicy") &&
+          canonicalValue(
+            stripMonitorFromExecutionPolicy(
+              normalizeIssueExecutionPolicy(issueData.executionPolicy ?? null),
+            ) ?? { mode: "normal", commentRequired: true, stages: [] },
+          ) ===
+            canonicalValue(
+              stripMonitorFromExecutionPolicy(
+                normalizeIssueExecutionPolicy(receiptExisting.executionPolicy ?? null),
+              ) ?? { mode: "normal", commentRequired: true, stages: [] },
+            ) &&
+          (issueData.executionState === undefined ||
+            nonMonitorStateEqual(issueData.executionState, receiptExisting.executionState));
         const wikiHandoffIdentityWrite =
           !fieldlessWrite &&
+          !wikiHandoffMonitorOnlyWrite &&
           presentWriteKeys.some((key) => !wikiHandoffUnguardedWriteKeys.has(key));
         if (wikiHandoffIdentityWrite && !isUnassignedWikiHandoffBoardQuieting({
           actorType: workspaceSelectionActor?.type,

@@ -78,15 +78,8 @@ describeEmbeddedPostgres("heartbeat agent error clears on successful run", () =>
     });
   }, 20_000);
 
-  async function cleanupHeartbeatRunDependents() {
-    await db.delete(heartbeatRunEvents);
-    await db.delete(activityLog);
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    await db.delete(heartbeatRunEvents);
-    await db.delete(activityLog);
-  }
-
   afterEach(async () => {
+    await heartbeat.drainActiveRunExecutions();
     await db.delete(costEvents);
     await db.delete(activityLog);
     await db.delete(environmentLeases);
@@ -94,7 +87,8 @@ describeEmbeddedPostgres("heartbeat agent error clears on successful run", () =>
     await db.delete(issues);
     await db.delete(executionWorkspaces);
     await db.delete(projects);
-    await cleanupHeartbeatRunDependents();
+    await db.delete(heartbeatRunEvents);
+    await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(agentRuntimeState);

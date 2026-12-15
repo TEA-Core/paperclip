@@ -262,6 +262,528 @@ describeEmbeddedPostgres("startup recovery wiki handoff isolation", () => {
     expect(ordinary?.status).toBe("blocked");
   });
 
+  async function seedQuotaRun(input: { companyId: string; agentId: string; issueId: string }) {
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId: input.companyId,
+      agentId: input.agentId,
+      invocationSource: "manual",
+      status: "failed",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      error: "Provider quota exceeded for this model.",
+      errorCode: "adapter_failed",
+      startedAt: new Date("2026-11-07T10:00:00.000Z"),
+      finishedAt: new Date("2026-11-07T10:01:00.000Z"),
+      contextSnapshot: { issueId: input.issueId },
+    });
+  }
+
+  it("arms a provider-quota monitor on a non-canonical Wiki handoff in_progress instead of stranding it", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      issueNumber: 31,
+      identifier: `${seeded.prefix}-31`,
+    });
+    await seedQuotaRun({ companyId: seeded.companyId, agentId: seeded.coderId, issueId });
+    const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+    try {
+      const result = await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileStrandedAssignedIssues();
+      expect(result.providerQuotaMonitored).toBe(1);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue).toMatchObject({ status: "in_progress", assigneeAgentId: seeded.coderId, monitorScheduledBy: "assignee" });
+      expect(issue?.monitorNextCheckAt).toBeInstanceOf(Date);
+      expect(issue?.executionPolicy).toMatchObject({ monitor: { serviceName: "AI provider quota" } });
+      expect(errorSpy).not.toHaveBeenCalledWith(expect.objectContaining({ issueId }), expect.stringContaining("skipped a card"));
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("arms a provider-quota monitor on a non-canonical Wiki handoff in_review with an invokable participant", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    const stageId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_review",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      issueNumber: 32,
+      identifier: `${seeded.prefix}-32`,
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "agent", agentId: seeded.coderId, userId: null }] }],
+      },
+      executionState: reviewState(seeded.coderId, stageId),
+    });
+    await seedQuotaRun({ companyId: seeded.companyId, agentId: seeded.coderId, issueId });
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileStrandedAssignedIssues();
+    expect(result.providerQuotaMonitored).toBe(1);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toMatchObject({ status: "in_review", assigneeAgentId: seeded.coderId, monitorScheduledBy: "assignee" });
+    expect(issue?.monitorNextCheckAt).toBeInstanceOf(Date);
+    expect(issue?.executionPolicy).toMatchObject({ monitor: { serviceName: "AI provider quota" }, stages: [{ id: stageId }] });
+  });
+
+  it("arms an exhausted board monitor on a non-canonical Wiki handoff instead of losing the board item", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      issueNumber: 33,
+      identifier: `${seeded.prefix}-33`,
+    });
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(),
+      companyId: seeded.companyId,
+      sourceIssueId: issueId,
+      kind: "workspace_validation",
+      status: "escalated",
+      ownerType: "board",
+      previousOwnerAgentId: seeded.coderId,
+      cause: "workspace_validation_failed",
+      fingerprint: "wiki-handoff-exhausted",
+      attemptCount: 5,
+      maxAttempts: 5,
+      nextAction: "Repair the failure.",
+      outcome: "exhausted",
+      evidence: { identifier: `${seeded.prefix}-33` },
+      lastAttemptAt: new Date("2026-11-07T10:00:00.000Z"),
+    });
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileExhaustedRecoveryDrain();
+    expect(result.monitorArmed).toBe(1);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toMatchObject({ assigneeAgentId: seeded.coderId, monitorScheduledBy: "board" });
+    expect(issue?.monitorNextCheckAt).toBeInstanceOf(Date);
+  });
+
+  it("refuses a monitor-only Wiki handoff write without a reason, allows it with one, and still refuses non-monitor changes carrying a reason", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    const stageId = randomUUID();
+    const basePolicy = {
+      mode: "normal" as const,
+      commentRequired: true,
+      stages: [{ id: stageId, type: "review" as const, approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "agent" as const, agentId: seeded.coderId, userId: null }] }],
+    };
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      issueNumber: 34,
+      identifier: `${seeded.prefix}-34`,
+      executionPolicy: basePolicy,
+    });
+    const monitorPolicy = {
+      ...basePolicy,
+      monitor: {
+        nextCheckAt: new Date(Date.now() + 60_000).toISOString(),
+        notes: "Provider usage quota reached.",
+        scheduledBy: "assignee" as const,
+        kind: "external_service" as const,
+        serviceName: "AI provider quota",
+        externalRef: randomUUID(),
+        timeoutAt: null,
+        maxAttempts: null,
+        recoveryPolicy: "wake_owner" as const,
+      },
+    };
+    const svc = issueService(db);
+    await expect(svc.update(issueId, { executionPolicy: monitorPolicy, monitorNextCheckAt: new Date(monitorPolicy.monitor.nextCheckAt) }))
+      .rejects.toMatchObject({ status: 422, details: { reason: "wiki_handoff_non_canonical_assignee" } });
+    await expect(svc.update(issueId, {
+      executionPolicy: monitorPolicy,
+      monitorNextCheckAt: new Date(monitorPolicy.monitor.nextCheckAt),
+      monitorScheduledBy: "assignee",
+      monitorNotes: monitorPolicy.monitor.notes,
+      wikiHandoffMonitorWriteReason: "provider_quota_recovery_monitor",
+    } as never)).resolves.toMatchObject({ assigneeAgentId: seeded.coderId, monitorScheduledBy: "assignee" });
+    await expect(svc.update(issueId, {
+      executionPolicy: monitorPolicy,
+      assigneeAgentId: seeded.maintainerId,
+      wikiHandoffMonitorWriteReason: "provider_quota_recovery_monitor",
+    } as never)).rejects.toMatchObject({ status: 422 });
+    await expect(svc.update(issueId, {
+      executionPolicy: { ...monitorPolicy, stages: [] },
+      wikiHandoffMonitorWriteReason: "provider_quota_recovery_monitor",
+    } as never)).rejects.toMatchObject({ status: 422 });
+  });
+
+  it.each([
+    ["executionState.status", (s: Record<string, unknown>) => { s.status = "completed"; }],
+    ["executionState.currentStageId", (s: Record<string, unknown>) => { s.currentStageId = randomUUID(); }],
+    ["executionState.currentStageIndex", (s: Record<string, unknown>) => { s.currentStageIndex = 1; }],
+    ["executionState.currentStageType", (s: Record<string, unknown>) => { s.currentStageType = "approval"; }],
+    ["executionState.currentParticipant.agentId", (s: Record<string, unknown>) => { (s.currentParticipant as Record<string, unknown>).agentId = randomUUID(); }],
+    ["executionState.currentParticipant.type", (s: Record<string, unknown>) => { s.currentParticipant = { type: "user", agentId: null, userId: `board-${randomUUID()}` }; }],
+    ["executionState.returnAssignee.agentId", (s: Record<string, unknown>) => { (s.returnAssignee as Record<string, unknown>).agentId = randomUUID(); }],
+    ["executionState.deliveryAuthor.agentId", (s: Record<string, unknown>) => { s.deliveryAuthor = { type: "agent", agentId: randomUUID(), userId: null }; }],
+    ["executionState.participantSeat.participant.agentId", (s: Record<string, unknown>) => { s.participantSeat = { participant: { type: "agent", agentId: randomUUID(), userId: null }, seatedBy: null }; }],
+    ["executionState.participantSeat.seatedBy.agentId", (s: Record<string, unknown>) => { s.participantSeat = { participant: s.currentParticipant, seatedBy: { type: "agent", agentId: randomUUID(), userId: null } }; }],
+    ["executionState.completedStageIds", (s: Record<string, unknown>) => { s.completedStageIds = [randomUUID()]; }],
+    ["executionState.skippedStageIds", (s: Record<string, unknown>) => { s.skippedStageIds = [randomUUID()]; }],
+    ["executionState.lastDecisionId", (s: Record<string, unknown>) => { s.lastDecisionId = randomUUID(); }],
+    ["executionState.lastDecisionOutcome", (s: Record<string, unknown>) => { s.lastDecisionOutcome = "approved"; }],
+    ["executionState.changesRequestedCount", (s: Record<string, unknown>) => { s.changesRequestedCount = 1; }],
+    ["executionState.deliveredHeadSha", (s: Record<string, unknown>) => { s.deliveredHeadSha = "a".repeat(40); }],
+    ["executionState.pendingSince", (s: Record<string, unknown>) => { s.pendingSince = new Date().toISOString(); }],
+    ["executionPolicy.stages.participants.agentId", (_s: Record<string, unknown>, p: Record<string, unknown>) => { ((p.stages as Array<Record<string, unknown>>)[0].participants as Array<Record<string, unknown>>)[0].agentId = randomUUID(); }],
+    ["executionPolicy.stages.type", (_s: Record<string, unknown>, p: Record<string, unknown>) => { (p.stages as Array<Record<string, unknown>>)[0].type = "approval"; }],
+    ["executionPolicy.mode", (_s: Record<string, unknown>, p: Record<string, unknown>) => { p.mode = "auto"; }],
+    ["executionPolicy.returnAssigneeAgentId", (_s: Record<string, unknown>, p: Record<string, unknown>) => { p.returnAssigneeAgentId = ((p.stages as Array<Record<string, unknown>>)[0].participants as Array<Record<string, unknown>>)[0].agentId; }],
+    ["executionPolicy.maxReviewRounds", (_s: Record<string, unknown>, p: Record<string, unknown>) => { p.maxReviewRounds = 9; }],
+  ])("refuses a reasoned monitor write that also changes %s", async (_field, mutate) => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    const stageId = randomUUID();
+    const storedState = reviewState(seeded.coderId, stageId);
+    const storedPolicy = {
+      mode: "normal",
+      commentRequired: true,
+      stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "agent", agentId: seeded.coderId, userId: null }] }],
+    };
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_review",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      issueNumber: 41,
+      identifier: `${seeded.prefix}-41`,
+      executionPolicy: storedPolicy,
+      executionState: storedState,
+    });
+    const nextState = JSON.parse(JSON.stringify(storedState)) as Record<string, unknown>;
+    const nextPolicy = JSON.parse(JSON.stringify(storedPolicy)) as Record<string, unknown>;
+    (mutate as (s: Record<string, unknown>, p: Record<string, unknown>) => void)(nextState, nextPolicy);
+    const monitor = {
+      nextCheckAt: new Date(Date.now() + 60_000).toISOString(),
+      notes: "Provider usage quota reached.",
+      scheduledBy: "assignee" as const,
+      kind: "external_service" as const,
+      serviceName: "AI provider quota",
+      externalRef: randomUUID(),
+      timeoutAt: null,
+      maxAttempts: null,
+      recoveryPolicy: "wake_owner" as const,
+    };
+    await expect(issueService(db).update(issueId, {
+      executionPolicy: { ...nextPolicy, monitor },
+      executionState: nextState,
+      monitorNextCheckAt: new Date(monitor.nextCheckAt),
+      wikiHandoffMonitorWriteReason: "provider_quota_recovery_monitor",
+    } as never)).rejects.toMatchObject({ status: 422, details: { reason: "wiki_handoff_non_canonical_assignee" } });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.monitorNextCheckAt).toBeNull();
+  });
+
+  it("refuses a reasoned monitor write whose idle state carries decision history instead of the exact blank form", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      issueNumber: 42,
+      identifier: `${seeded.prefix}-42`,
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [] },
+    });
+    const idleWithHistory = {
+      status: "idle",
+      currentStageId: null,
+      currentStageIndex: null,
+      currentStageType: null,
+      currentParticipant: null,
+      returnAssignee: null,
+      reviewRequest: null,
+      completedStageIds: [],
+      skippedStageIds: [randomUUID()],
+      lastDecisionId: randomUUID(),
+      lastDecisionOutcome: "approved",
+    };
+    await expect(issueService(db).update(issueId, {
+      executionPolicy: {
+        mode: "normal", commentRequired: true, stages: [],
+        monitor: {
+          nextCheckAt: new Date(Date.now() + 60_000).toISOString(),
+          notes: "Provider usage quota reached.", scheduledBy: "assignee" as const,
+          kind: "external_service" as const, serviceName: "AI provider quota",
+          externalRef: randomUUID(), timeoutAt: null, maxAttempts: null, recoveryPolicy: "wake_owner" as const,
+        },
+      },
+      executionState: idleWithHistory,
+      monitorNextCheckAt: new Date(Date.now() + 60_000),
+      wikiHandoffMonitorWriteReason: "provider_quota_recovery_monitor",
+    } as never)).rejects.toMatchObject({ status: 422 });
+  });
+
+  it("does not arm an exhausted board monitor on a Wiki handoff waiting on a human reviewer", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    const stageId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_review",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      issueNumber: 43,
+      identifier: `${seeded.prefix}-43`,
+      executionPolicy: {
+        mode: "normal", commentRequired: true,
+        stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "user", agentId: null, userId: "board-user" }] }],
+      },
+      executionState: {
+        status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "review",
+        currentParticipant: { type: "user", agentId: null, userId: "board-user" },
+        returnAssignee: { type: "agent", agentId: seeded.coderId, userId: null },
+        reviewRequest: null, completedStageIds: [], skippedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+      },
+    });
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(), companyId: seeded.companyId, sourceIssueId: issueId,
+      kind: "workspace_validation", status: "escalated", ownerType: "board",
+      previousOwnerAgentId: seeded.coderId, cause: "workspace_validation_failed",
+      fingerprint: "wiki-handoff-human-wait", attemptCount: 5, maxAttempts: 5,
+      nextAction: "Repair the failure.", outcome: "exhausted",
+      evidence: { identifier: `${seeded.prefix}-43` }, lastAttemptAt: new Date("2026-11-07T10:00:00.000Z"),
+    });
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileExhaustedRecoveryDrain();
+    expect(result.monitorArmed).toBe(0);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.monitorNextCheckAt).toBeNull();
+  });
+
+  it("does not arm an exhausted board monitor on a Wiki handoff with a live execution run", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId: seeded.companyId, agentId: seeded.coderId,
+      invocationSource: "manual", status: "running",
+      startedAt: new Date("2026-11-07T10:00:00.000Z"),
+      contextSnapshot: { issueId: randomUUID() },
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      executionRunId: runId,
+      issueNumber: 44,
+      identifier: `${seeded.prefix}-44`,
+    });
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(), companyId: seeded.companyId, sourceIssueId: issueId,
+      kind: "workspace_validation", status: "escalated", ownerType: "board",
+      previousOwnerAgentId: seeded.coderId, cause: "workspace_validation_failed",
+      fingerprint: "wiki-handoff-live-run", attemptCount: 5, maxAttempts: 5,
+      nextAction: "Repair the failure.", outcome: "exhausted",
+      evidence: { identifier: `${seeded.prefix}-44` }, lastAttemptAt: new Date("2026-11-07T10:00:00.000Z"),
+    });
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileExhaustedRecoveryDrain();
+    expect(result.monitorArmed).toBe(0);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.monitorNextCheckAt).toBeNull();
+  });
+
+  async function seedExhaustedWikiIssue(input: {
+    seeded: Awaited<ReturnType<typeof seedCompany>>;
+    issueNumber: number;
+    fingerprint: string;
+    extraIssue?: Record<string, unknown>;
+    executionState?: Record<string, unknown> | null;
+    executionPolicy?: Record<string, unknown> | null;
+  }) {
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: input.seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: input.seeded.coderId,
+      issueNumber: input.issueNumber,
+      identifier: `${input.seeded.prefix}-${input.issueNumber}`,
+      executionState: input.executionState ?? undefined,
+      executionPolicy: input.executionPolicy ?? undefined,
+      ...(input.extraIssue ?? {}),
+    } as never);
+    await db.insert(issueRecoveryActions).values({
+      id: randomUUID(), companyId: input.seeded.companyId, sourceIssueId: issueId,
+      kind: "workspace_validation", status: "escalated", ownerType: "board",
+      previousOwnerAgentId: input.seeded.coderId, cause: "workspace_validation_failed",
+      fingerprint: input.fingerprint, attemptCount: 5, maxAttempts: 5,
+      nextAction: "Repair the failure.", outcome: "exhausted",
+      evidence: { identifier: `${input.seeded.prefix}-${input.issueNumber}` },
+      lastAttemptAt: new Date("2026-11-07T10:00:00.000Z"),
+    });
+    return issueId;
+  }
+
+  it("refuses a monitor write whose reason is only whitespace", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_progress", priority: "medium", assigneeAgentId: seeded.coderId,
+      issueNumber: 51, identifier: `${seeded.prefix}-51`,
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [] },
+    });
+    await expect(issueService(db).update(issueId, {
+      executionPolicy: {
+        mode: "normal", commentRequired: true, stages: [],
+        monitor: {
+          nextCheckAt: new Date(Date.now() + 60_000).toISOString(),
+          notes: "Provider usage quota reached.", scheduledBy: "assignee" as const,
+          kind: "external_service" as const, serviceName: "AI provider quota",
+          externalRef: randomUUID(), timeoutAt: null, maxAttempts: null, recoveryPolicy: "wake_owner" as const,
+        },
+      },
+      monitorNextCheckAt: new Date(Date.now() + 60_000),
+      wikiHandoffMonitorWriteReason: "   ",
+    } as never)).rejects.toMatchObject({ status: 422, details: { reason: "wiki_handoff_non_canonical_assignee" } });
+  });
+
+  it("refuses a reasoned flat-monitor write that carries no executionPolicy key", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_progress", priority: "medium", assigneeAgentId: seeded.coderId,
+      issueNumber: 52, identifier: `${seeded.prefix}-52`,
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [] },
+    });
+    await expect(issueService(db).update(issueId, {
+      monitorNextCheckAt: new Date(Date.now() + 60_000),
+      monitorScheduledBy: "assignee",
+      wikiHandoffMonitorWriteReason: "provider_quota_recovery_monitor",
+    } as never)).rejects.toMatchObject({ status: 422, details: { reason: "wiki_handoff_non_canonical_assignee" } });
+  });
+
+  it("refuses a reasoned monitor write that changes a raw non-schema state field", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    const stageId = randomUUID();
+    const storedState = {
+      ...reviewState(seeded.coderId, stageId),
+      legacyCustomField: { status: "pending", decisionId: randomUUID() },
+    };
+    const storedPolicy = {
+      mode: "normal", commentRequired: true,
+      stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "agent", agentId: seeded.coderId, userId: null }] }],
+    };
+    await db.insert(issues).values({
+      id: issueId, companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_review", priority: "medium", assigneeAgentId: seeded.coderId,
+      issueNumber: 53, identifier: `${seeded.prefix}-53`,
+      executionPolicy: storedPolicy, executionState: storedState,
+    });
+    const changedState = {
+      ...JSON.parse(JSON.stringify(storedState)),
+      legacyCustomField: { status: "approved", decisionId: randomUUID() },
+    };
+    await expect(issueService(db).update(issueId, {
+      executionPolicy: {
+        ...storedPolicy,
+        monitor: {
+          nextCheckAt: new Date(Date.now() + 60_000).toISOString(),
+          notes: "Provider usage quota reached.", scheduledBy: "assignee" as const,
+          kind: "external_service" as const, serviceName: "AI provider quota",
+          externalRef: randomUUID(), timeoutAt: null, maxAttempts: null, recoveryPolicy: "wake_owner" as const,
+        },
+      },
+      executionState: changedState,
+      monitorNextCheckAt: new Date(Date.now() + 60_000),
+      wikiHandoffMonitorWriteReason: "provider_quota_recovery_monitor",
+    } as never)).rejects.toMatchObject({ status: 422, details: { reason: "wiki_handoff_non_canonical_assignee" } });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.monitorNextCheckAt).toBeNull();
+  });
+
+  it("does not arm an exhausted board monitor on a Wiki handoff bound to a live run only by checkoutRunId", async () => {
+    const seeded = await seedCompany();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId: seeded.companyId, agentId: seeded.coderId,
+      invocationSource: "manual", status: "running",
+      startedAt: new Date("2026-11-07T10:00:00.000Z"), contextSnapshot: { issueId: randomUUID() },
+    });
+    const issueId = await seedExhaustedWikiIssue({
+      seeded, issueNumber: 54, fingerprint: "wiki-handoff-checkout-run",
+      extraIssue: { checkoutRunId: runId },
+    });
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileExhaustedRecoveryDrain();
+    expect(result.monitorArmed).toBe(0);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.monitorNextCheckAt).toBeNull();
+  });
+
+  it("does not arm an exhausted board monitor on a Wiki handoff whose live run is bound only by contextSnapshot.issueId", async () => {
+    const seeded = await seedCompany();
+    const issueId = await seedExhaustedWikiIssue({
+      seeded, issueNumber: 55, fingerprint: "wiki-handoff-context-run",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(), companyId: seeded.companyId, agentId: seeded.coderId,
+      invocationSource: "manual", status: "running",
+      startedAt: new Date("2026-11-07T10:00:00.000Z"), contextSnapshot: { issueId },
+    });
+    const result = await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).reconcileExhaustedRecoveryDrain();
+    expect(result.monitorArmed).toBe(0);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.monitorNextCheckAt).toBeNull();
+  });
+
+  it("does not let an explicit executionPolicy: undefined null the policy past the Wiki handoff guard", async () => {
+    const seeded = await seedCompany();
+    const issueId = randomUUID();
+    const basePolicy = { mode: "normal" as const, commentRequired: true, stages: [] };
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: seeded.companyId,
+      title: "[PPC ER] Weekly Report — handoff to Wiki Maintainer",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: seeded.coderId,
+      issueNumber: 35,
+      identifier: `${seeded.prefix}-35`,
+      executionPolicy: basePolicy,
+    });
+    await expect(issueService(db).update(issueId, { executionPolicy: undefined } as never))
+      .rejects.toMatchObject({ status: 422, details: { reason: "wiki_handoff_non_canonical_assignee" } });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.executionPolicy).toMatchObject(basePolicy);
+  });
+
   it.each([
     {
       family: "stranded assigned",
@@ -657,7 +1179,7 @@ describeEmbeddedPostgres("startup recovery wiki handoff isolation", () => {
     return issueId;
   }
 
-  it("continues the exhausted-recovery drain when the monitor re-arm on a non-canonical Wiki handoff is refused", async () => {
+  it("arms the exhausted-recovery drain monitor on a non-canonical Wiki handoff as well as the ordinary card", async () => {
     const seeded = await seedCompany();
     const wikiIssueId = await seedExhaustedInReview({ ...seeded, agentId: seeded.intruderId, issueNumber: 11, wikiHandoff: true });
     const ordinaryIssueId = await seedExhaustedInReview({ ...seeded, agentId: seeded.coderId, issueNumber: 12, wikiHandoff: false });
@@ -667,12 +1189,12 @@ describeEmbeddedPostgres("startup recovery wiki handoff isolation", () => {
 
     expect(result.checked).toBe(2);
     expect(result.issueIds).toContain(ordinaryIssueId);
-    expect(result.issueIds).not.toContain(wikiIssueId);
+    expect(result.issueIds).toContain(wikiIssueId);
     const [wiki, ordinary] = await Promise.all([
       db.select().from(issues).where(eq(issues.id, wikiIssueId)).then((rows) => rows[0]),
       db.select().from(issues).where(eq(issues.id, ordinaryIssueId)).then((rows) => rows[0]),
     ]);
-    expect(wiki?.monitorNextCheckAt).toBeNull();
+    expect(wiki?.monitorNextCheckAt).not.toBeNull();
     expect(ordinary?.monitorNextCheckAt).not.toBeNull();
   });
 

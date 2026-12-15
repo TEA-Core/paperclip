@@ -2585,21 +2585,28 @@ but only when it carries no `assigneeAgentId` and no `assigneeUserId`. A
 binding write with an assignee key, and a
 write of those keys without the flag, still runs the guard. Any other key,
 including `priority`, `labelIds`, `hiddenAt`, `parentId`, `billingCode`,
-`requestDepth`, `statusVersion`, and the monitor columns, runs the guard. The
-monitor re-arm paths always send `executionPolicy` with the monitor columns, and
-the native status-decision commits send `statusVersion` with
+`requestDepth`, `statusVersion`, and the monitor columns, runs the guard. There
+is one narrow internal exception for recovery monitor writers: a write carrying
+a non-empty reason may change only `executionPolicy.monitor`, the flat monitor
+columns, and the monitor subtree of `executionState`. The write must preserve
+the rest of the execution policy and state, cannot change the assignee, and is
+never accepted from a request body. Provider-quota recovery and the exhausted
+recovery drain use this exception so a non-canonical Wiki handoff keeps its
+current assignee while gaining the same scheduled monitor or board-owned
+monitor as an ordinary card. Preservation means a recursive value comparison
+of every non-monitor policy and state field against the stored row. Only the
+exact blank idle state may stand in for a stored empty state. The exhausted
+drain does not arm its board monitor over a pending human reviewer or a card
+with a live execution run, however the run is bound to the card: an issue-row
+pointer or the run context that names the issue. Those cards keep their wait
+or run and use the recovery-issue path instead. The native status-decision
+commits send `statusVersion` with
 `actorAgentId` and `actorUserId` (null values still count as present keys), so
-those keys never form a write on their own and are not allow-listed. Known
-consequence: an exhausted non-canonical Wiki handoff card gets no monitor, and
-the sweep logs one error per tick. The recovery-issue fallback runs when the
-monitor arm returns null. It does not run after a successful arm. A thrown
-guard error stops the card before that fallback, so the card also gets no
-recovery issue. The same monitor refusal holds for a non-canonical Wiki handoff
-card that is `in_progress`, or `in_review` with an invokable participant, whose
-latest run failed on provider quota. That card gets no monitor and no board
-item. If every other present key is allowed bookkeeping, an explicit
-`executionPolicy: undefined` is dropped from the present-key check. The guard
-is skipped, while policy normalization writes `null`.
+those keys never form a write on their own and are not allow-listed. Monitor
+writes without this internal reason, or writes that include any
+non-monitor change, still run the guard. An own `executionPolicy` key also
+counts as present when its value is `undefined`, because normalization would
+otherwise write `null`; it cannot bypass the guard's present-key check.
 
 The Wiki handoff guard is also skipped for a field-less write. In a field-less
 write, every present key is `undefined` or request attribution: `actorAgentId`,
@@ -2621,9 +2628,8 @@ attribution keys still count as present keys. Thus an attributed `status` or
 when its value is `undefined`, because the update normalizes that value to
 `null` and clears the stored policy. Thus an attributed
 `executionPolicy: undefined` write still runs the guard. A bare
-`executionPolicy: undefined` write, with no other present key, skips the guard
-and clears the stored policy, as the paragraph above states. That behavior
-predates the field-less skip, and the field-less skip does not change it.
+`executionPolicy: undefined` write also runs the guard because the own key is
+counted before the field-less decision.
 
 The canonical Wiki Maintainer must be a live company agent whose metadata
 marks both `pluginKey` `paperclipai.plugin-llm-wiki` and agent key
