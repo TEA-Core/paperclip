@@ -369,6 +369,7 @@ const OTHER_COMPANY_AGENT_ID = "0f0f0f0f-1111-4222-8333-444444444444";
 function dbChainNode(rows: unknown[]): Record<string, unknown> {
   return {
     where: () => dbChainNode(rows),
+    unionAll: () => dbChainNode(rows),
     for: () => dbChainNode(rows),
     orderBy: () => dbChainNode([]),
     limit: () => dbChainNode([]),

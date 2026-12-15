@@ -236,6 +236,7 @@ describe("issue goal context routes", () => {
     emptyQuery.innerJoin = vi.fn(() => emptyQuery);
     emptyQuery.leftJoin = vi.fn(() => emptyQuery);
     emptyQuery.where = vi.fn(() => emptyQuery);
+    emptyQuery.unionAll = vi.fn(() => emptyQuery);
     emptyQuery.orderBy = vi.fn(() => emptyQuery);
     emptyQuery.limit = vi.fn(async () => []);
     emptyQuery.then = (resolve: (rows: unknown[]) => unknown, reject?: (error: unknown) => unknown) =>
