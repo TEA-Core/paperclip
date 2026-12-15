@@ -386,7 +386,7 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
         else collect(value);
       }
     };
-    collect((plan as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
+    collect((plan as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
     expect(planNodes.some((node) => node["Relation Name"] === "issues" && /Index/.test(String(node["Node Type"])))).toBe(true);
     expect(planNodes.some((node) => node["Relation Name"] === "issues" && node["Node Type"] === "Seq Scan")).toBe(false);
   }, 120_000);
