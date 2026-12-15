@@ -2562,10 +2562,16 @@ host-restart strand sweep, that rethrow fails startup.
 `server/src/index.ts` catches every error from `sweepHostRestartStrandedIssues`,
 including a lost connection. It logs `startup host-restart strand sweep failed`
 and does not rethrow. Later startup steps still run. If those later steps
-succeed, startup can finish after that sweep fails. The log carries
-the issue identifier, the sweep name, and only the error class and code, never
-the error message, card content or SQL parameters. It is logged once per card,
-sweep and error class/code per process. Writes made earlier in the same
+succeed, startup can finish after that sweep fails. The per-card swallow
+log carries the issue identifier, the sweep name and an allowlisted error
+class and code only; an unknown class or code logs the fixed token `other`.
+It never carries the error message, SQL parameters or other error fields,
+so card content is not copied into that log. It is logged once per card,
+sweep and failure kind per process, and a card that later succeeds can log
+a new failure again. Stated residual: the transient-connection rethrow
+above and the outer startup handler in `server/src/index.ts`, which logs
+the raw error object, are pre-existing and unchanged, so that outer path
+may still log raw error content. Writes made earlier in the same
 iteration (recovery action, comment, wake) may already have persisted. The
 sweep continues with the remaining cards so startup can finish and the
 listener stays open. The stale-issue-lock sweep also includes the number of

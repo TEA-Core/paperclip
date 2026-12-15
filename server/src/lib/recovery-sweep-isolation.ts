@@ -23,33 +23,85 @@ export const RECOVERY_SWEEP_NAMES = [
 
 export type RecoverySweepName = (typeof RECOVERY_SWEEP_NAMES)[number];
 
-function isCanonicalWikiHandoffRefusal(error: unknown): boolean {
-  if (!(error instanceof HttpError) || error.status !== 422) return false;
-  const details = error.details;
-  return (
-    details !== null &&
-    typeof details === "object" &&
-    "subGuard" in details && details.subGuard === "wiki_handoff" &&
-    "reason" in details && details.reason === "wiki_handoff_non_canonical_assignee"
-  );
+function safeRead(value: unknown, key: string): unknown {
+  try {
+    if (value === null || (typeof value !== "object" && typeof value !== "function")) return undefined;
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
 }
 
-const loggedRecoverySweepFailures = new Set<string>();
+function isCanonicalWikiHandoffRefusal(error: unknown): boolean {
+  try {
+    if (!(error instanceof HttpError)) return false;
+    if (safeRead(error, "status") !== 422) return false;
+    const details = safeRead(error, "details");
+    return (
+      details !== null &&
+      typeof details === "object" &&
+      safeRead(details, "subGuard") === "wiki_handoff" &&
+      safeRead(details, "reason") === "wiki_handoff_non_canonical_assignee"
+    );
+  } catch {
+    return false;
+  }
+}
+
+const loggedRecoverySweepFailures = new Map<string, Set<string>>();
 
 export function resetRecoverySweepLogDedupeForTests(): void {
   loggedRecoverySweepFailures.clear();
 }
 
-function safeErrorCode(err: unknown): string | null {
+const ALLOWED_ERROR_CLASSES = new Set([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+  "EvalError",
+  "URIError",
+  "AggregateError",
+  "HttpError",
+  "DrizzleQueryError",
+  "PostgresError",
+]);
+
+const ALLOWED_DRIVER_CODES = new Set([
+  "CONNECT_TIMEOUT",
+  "CONNECTION_CLOSED",
+  "CONNECTION_ENDED",
+  "CONNECTION_DESTROYED",
+]);
+
+function safeErrorClass(err: unknown): string {
+  let isError = false;
+  try {
+    isError = err instanceof Error;
+  } catch {
+    isError = false;
+  }
+  if (!isError) return "other";
+  const constructor = safeRead(err, "constructor");
+  const name = typeof constructor === "function" ? safeRead(constructor, "name") : undefined;
+  return typeof name === "string" && ALLOWED_ERROR_CLASSES.has(name) ? name : "other";
+}
+
+function safeErrorCode(err: unknown): string {
   const seen = new Set<unknown>();
   let current: unknown = err;
+  let sawCode = false;
   while (typeof current === "object" && current !== null && !seen.has(current)) {
     seen.add(current);
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && /^[A-Za-z0-9_]{1,32}$/.test(code)) return code;
-    current = (current as { cause?: unknown }).cause;
+    const code = safeRead(current, "code");
+    if (typeof code === "string") {
+      sawCode = true;
+      if (ALLOWED_DRIVER_CODES.has(code) || /^[0-9A-Z]{5}$/.test(code)) return code;
+    }
+    current = safeRead(current, "cause");
   }
-  return null;
+  return sawCode ? "other" : "none";
 }
 
 export function handleRecoverySweepIssueError(
@@ -57,12 +109,24 @@ export function handleRecoverySweepIssueError(
   sweep: RecoverySweepName,
   err: unknown,
 ): false {
-  if (isTransientDbConnectionError(err)) throw err;
-  const errorClass = err instanceof Error ? err.constructor.name : typeof err;
+  let transient = false;
+  try {
+    transient = isTransientDbConnectionError(err);
+  } catch {
+    transient = false;
+  }
+  if (transient) throw err;
+  const errorClass = safeErrorClass(err);
   const errorCode = safeErrorCode(err);
-  const dedupeKey = `${sweep}:${issue.id}:${errorClass}:${errorCode ?? ""}`;
-  if (!loggedRecoverySweepFailures.has(dedupeKey)) {
-    loggedRecoverySweepFailures.add(dedupeKey);
+  const failureKind = `${errorClass}:${errorCode}`;
+  const cardKey = `${sweep}:${issue.id}`;
+  let kinds = loggedRecoverySweepFailures.get(cardKey);
+  if (!kinds) {
+    kinds = new Set<string>();
+    loggedRecoverySweepFailures.set(cardKey, kinds);
+  }
+  if (!kinds.has(failureKind)) {
+    kinds.add(failureKind);
     logger.error(
       {
         errorClass,
@@ -96,6 +160,7 @@ export async function runRecoverySweepIssue(
 ): Promise<boolean> {
   try {
     await run();
+    loggedRecoverySweepFailures.delete(`${sweep}:${issue.id}`);
     return true;
   } catch (err) {
     return handleRecoverySweepIssueError(issue, sweep, err);

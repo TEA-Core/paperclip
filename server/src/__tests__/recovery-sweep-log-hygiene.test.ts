@@ -92,6 +92,48 @@ describe("recovery sweep log hygiene", () => {
     );
   });
 
+  it.each([
+    ["code", { get code() { throw new Error(SECRETS[0]); } }],
+    ["constructor", Object.assign(new Error("x"), {})],
+    ["message", Object.assign(new Error("x"), {})],
+  ])("isolates a thrown value whose %s getter throws", async (kind, thrown) => {
+    if (kind === "constructor") {
+      Object.defineProperty(thrown, "constructor", { get() { throw new Error(SECRETS[0]); } });
+    }
+    if (kind === "message") {
+      Object.defineProperty(thrown, "message", { get() { throw new Error(SECRETS[0]); } });
+    }
+    const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
+    await expect(runRecoverySweepIssue({ id: `card-throwing-${kind}`, identifier: "TEST-20" }, sweep, async () => { throw thrown; })).resolves.toBe(false);
+    await expect(runRecoverySweepIssue({ id: "card-after-throwing", identifier: "TEST-21" }, sweep, async () => {})).resolves.toBe(true);
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(SECRETS[0]);
+  });
+
+  it("never logs content-bearing code or constructor-name canaries", async () => {
+    const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
+    const codeCanary = Object.assign(new Error("x"), { code: "PARAM_VALUE_CANARY" });
+    await expect(runRecoverySweepIssue({ id: "card-code-canary", identifier: "TEST-22" }, sweep, async () => { throw codeCanary; })).resolves.toBe(false);
+    class CardTitleCanaryError extends Error {}
+    await expect(runRecoverySweepIssue({ id: "card-class-canary", identifier: "TEST-23" }, sweep, async () => { throw new CardTitleCanaryError("x"); })).resolves.toBe(false);
+    const serialized = JSON.stringify(errorSpy.mock.calls);
+    expect(serialized).not.toContain("PARAM_VALUE_CANARY");
+    expect(serialized).not.toContain("CardTitleCanaryError");
+    expect(errorSpy.mock.calls.map((call) => (call[0] as Record<string, unknown>).errorClass)).toContain("other");
+    expect(errorSpy.mock.calls.map((call) => (call[0] as Record<string, unknown>).errorCode)).toContain("other");
+  });
+
+  it("logs distinct failure kinds on one card and logs again after a successful recovery", async () => {
+    const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
+    const card = { id: "card-kinds", identifier: "TEST-24" };
+    await runRecoverySweepIssue(card, sweep, async () => { throw new Error("first"); });
+    await runRecoverySweepIssue(card, sweep, async () => { throw new TypeError("second kind"); });
+    await runRecoverySweepIssue(card, sweep, async () => { throw Object.assign(new Error("third kind"), { code: "23505" }); });
+    expect(errorSpy).toHaveBeenCalledTimes(3);
+    await expect(runRecoverySweepIssue(card, sweep, async () => {})).resolves.toBe(true);
+    await runRecoverySweepIssue(card, sweep, async () => { throw new Error("first again after recovery"); });
+    expect(errorSpy).toHaveBeenCalledTimes(4);
+  });
+
   it("logs once per card per process for a permanently failing card", async () => {
     const card = { id: "card-permanent", identifier: "TEST-11" };
     const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
