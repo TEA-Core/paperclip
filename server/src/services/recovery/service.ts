@@ -11587,6 +11587,18 @@ export function recoveryService(
     ) {
       return EXHAUSTED_RECOVERY_UNAVAILABLE;
     }
+    // A board monitor must not be armed over a valid wait or a live run:
+    // a pending human reviewer is waiting on a person, and a card with a
+    // live execution run already has a wake path. Both fall through to the
+    // recovery-issue path, which leaves the wait and the run untouched.
+    const pendingState = parseIssueExecutionState(input.issue.executionState);
+    if (
+      (pendingState?.status === "pending" && pendingState.currentParticipant?.type === "user") ||
+      input.issue.executionRunId ||
+      input.issue.checkoutRunId
+    ) {
+      return EXHAUSTED_RECOVERY_UNAVAILABLE;
+    }
     const lockedNow = new Date();
     const dueAwaitingClaim = isDueSelfArmedBoardMonitor(input.issue, lockedNow);
     if (hasFutureMonitorCheck(input.issue.monitorNextCheckAt, lockedNow.getTime()) || dueAwaitingClaim) {

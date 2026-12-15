@@ -14367,22 +14367,65 @@ export function issueService(
           "monitorNotes",
           "monitorScheduledBy",
         ]);
-        const withoutMonitor = (value: unknown): string => {
-          if (!value || typeof value !== "object") return JSON.stringify(value ?? null);
-          const { monitor: _monitor, monitorDeferral: _deferral, ...rest } =
-            value as Record<string, unknown>;
-          // A monitor transition on a card with no state writes the blank
-          // idle state plus the monitor; that is still monitor-only.
-          if (
-            rest.status === "idle" &&
-            !rest.currentStageId &&
-            !rest.currentParticipant &&
-            !rest.returnAssignee &&
-            (!Array.isArray(rest.completedStageIds) || rest.completedStageIds.length === 0)
-          ) {
-            return "null";
+        // Canonical recursive form: object keys sorted at every depth, so
+        // nested principal fields (reviewer, return owner, delivery author,
+        // seats) compare by value, never by a root-only key list.
+        const canonicalValue = (value: unknown): string => {
+          if (value === null || value === undefined || typeof value !== "object") {
+            return JSON.stringify(value ?? null);
           }
-          return JSON.stringify(rest, Object.keys(rest).sort());
+          if (value instanceof Date) return JSON.stringify(value.toISOString());
+          if (Array.isArray(value)) return `[${value.map(canonicalValue).join(",")}]`;
+          const record = value as Record<string, unknown>;
+          const keys = Object.keys(record).sort();
+          return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalValue(record[key])}`).join(",")}}`;
+        };
+        const nonMonitorState = (raw: unknown): Record<string, unknown> | null => {
+          const parsed = parseIssueExecutionState(raw as never);
+          if (!parsed) return null;
+          const { monitor: _monitor, ...rest } = parsed as unknown as Record<string, unknown>;
+          return rest;
+        };
+        // Raw keys the state schema does not carry (for example approval
+        // status) are not monitor fields either; they must also be unchanged.
+        const nonSchemaStateFields = (raw: unknown): Record<string, unknown> => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+          const parsed = parseIssueExecutionState(raw as never);
+          const parsedKeys = parsed ? new Set(Object.keys(parsed as unknown as Record<string, unknown>)) : new Set<string>();
+          const out: Record<string, unknown> = {};
+          for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+            if (key === "monitor" || key === "monitorDeferral" || parsedKeys.has(key)) continue;
+            out[key] = value;
+          }
+          return out;
+        };
+        // The only idle form that may stand in for a stored null state is the
+        // exact normalized blank the monitor transition itself writes.
+        const blankNonMonitorState = nonMonitorState({
+          status: "idle",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: null,
+          reviewRequest: null,
+          completedStageIds: [],
+          skippedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        });
+        const nonMonitorStateEqual = (incomingRaw: unknown, storedRaw: unknown): boolean => {
+          const incoming = nonMonitorState(incomingRaw);
+          const stored = nonMonitorState(storedRaw);
+          const incomingComparable =
+            stored === null && canonicalValue(incoming) === canonicalValue(blankNonMonitorState)
+              ? null
+              : incoming;
+          return (
+            canonicalValue(incomingComparable) === canonicalValue(stored) &&
+            canonicalValue(nonSchemaStateFields(incomingRaw)) ===
+              canonicalValue(nonSchemaStateFields(storedRaw))
+          );
         };
         const wikiHandoffMonitorOnlyWrite =
           typeof wikiHandoffMonitorWriteReason === "string" &&
@@ -14390,19 +14433,18 @@ export function issueService(
           presentWriteKeys.length > 0 &&
           presentWriteKeys.every((key) => wikiHandoffMonitorWriteKeys.has(key)) &&
           Object.prototype.hasOwnProperty.call(data, "executionPolicy") &&
-          JSON.stringify(
+          canonicalValue(
             stripMonitorFromExecutionPolicy(
               normalizeIssueExecutionPolicy(issueData.executionPolicy ?? null),
             ) ?? { mode: "normal", commentRequired: true, stages: [] },
           ) ===
-            JSON.stringify(
+            canonicalValue(
               stripMonitorFromExecutionPolicy(
                 normalizeIssueExecutionPolicy(receiptExisting.executionPolicy ?? null),
               ) ?? { mode: "normal", commentRequired: true, stages: [] },
             ) &&
           (issueData.executionState === undefined ||
-            withoutMonitor(parseIssueExecutionState(issueData.executionState as never)) ===
-              withoutMonitor(parseIssueExecutionState(receiptExisting.executionState as never)));
+            nonMonitorStateEqual(issueData.executionState, receiptExisting.executionState));
         const wikiHandoffIdentityWrite =
           !fieldlessWrite &&
           !wikiHandoffMonitorOnlyWrite &&
