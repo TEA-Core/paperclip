@@ -1,8 +1,8 @@
 import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
-import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
-import { canonicalExecutionUuid, runBoundToIssue, runBoundToIssueId } from "./execution-identity.js";
+import { canonicalExecutionUuid, runBoundToIssue } from "./execution-identity.js";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 
@@ -126,7 +126,15 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
       and (${environmentLeases.releasedAt} is null
         or ${environmentLeases.status} = 'pending_cleanup'
         or ${environmentLeases.cleanupStatus} = 'failed'))`;
-  const candidates = await db.select({
+  // One UNION ALL branch per arm of the old
+  // coalesce(native_issue_id::text, context_snapshot->>'issueId') = issueId
+  // predicate. Each branch is a plain equality on an indexed column or
+  // expression, so the planner reads only this issue's rows instead of every
+  // terminal legacy run of the company. The branches are disjoint (the
+  // context branch requires a null native id), so UNION ALL keeps the exact
+  // old result set. See upstream paperclipai/paperclip PR #25057, which uses
+  // the same UNION ALL shape for this read.
+  const candidateFields = {
     // Only what the loop below probes and the blocker it returns; execution
     // payloads (context, profile, result, usage) stay in storage.
     run: {
@@ -135,17 +143,25 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
+      createdAt: heartbeatRuns.createdAt,
     },
     activeLease,
-  }).from(heartbeatRuns)
-    .where(and(
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
-      conversationRunPredicate(),
-      runBoundToIssueId(issueId),
-      inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]),
-      or(isNotNull(heartbeatRuns.processPid), isNotNull(heartbeatRuns.processGroupId), activeLease,
-        sql`${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'`),
-    )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
+  };
+  const sharedFilters = (issueBinding: SQL) => and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
+    conversationRunPredicate(),
+    issueBinding,
+    inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]),
+    or(isNotNull(heartbeatRuns.processPid), isNotNull(heartbeatRuns.processGroupId), activeLease,
+      sql`${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'`),
+  );
+  const nativeBranch = db.select(candidateFields).from(heartbeatRuns)
+    .where(sharedFilters(eq(heartbeatRuns.nativeIssueId, canonicalExecutionUuid(sql`${issueId}::text`))));
+  const contextBranch = db.select(candidateFields).from(heartbeatRuns)
+    .where(sharedFilters(and(isNull(heartbeatRuns.nativeIssueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)!));
+  const candidates = await nativeBranch.unionAll(contextBranch)
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
   for (const { run, activeLease: leaseHeld } of candidates) {
     // Upstream's workspace-restore-recovery check reads two result keys. Fetch
     // just those for this candidate rather than the whole result payload.

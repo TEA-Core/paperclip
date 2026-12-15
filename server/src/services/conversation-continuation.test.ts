@@ -168,13 +168,56 @@ describePostgres("execution identity query contracts", () => {
       const text = query.sql.toLowerCase();
       expect(text).not.toContain("coalesce(");
       expect(text).not.toMatch(/native_issue_id"::text/);
-      // The service issues exactly the pinned predicate, with positional parameters renumbered.
-      const positional = (value: string) => value.replace(/\$\d+/g, "$?");
-      expect(positional(query.sql)).toContain(positional(new PgDialect().sqlToQuery(runBoundToIssueId(f.issueId)).sql));
+      // One UNION ALL branch per arm of the old coalesce predicate: a plain
+      // native-id equality and a null-native context equality.
+      expect(text).toContain("union all");
+      expect(text).toContain('"heartbeat_runs"."native_issue_id" = case when');
+      expect(text).toContain('"heartbeat_runs"."native_issue_id" is null and "heartbeat_runs"."context_snapshot"->>\'issueid\'');
       const selectList = query.sql.slice(0, query.sql.indexOf(' from "heartbeat_runs"'));
       expect(selectList).not.toContain('"context_snapshot"');
       expect(selectList).not.toContain('"runner_profile_json"');
       expect(selectList).not.toContain('"result_json"');
+    });
+
+    it("returns exactly the old coalesce candidate set on a branch fixture", async () => {
+      const f = await fixture();
+      const statuses = ["failed", "timed_out", "interrupted", "cancelled"] as const;
+      const expected: string[] = [];
+      for (const status of statuses) {
+        const [nativeMatch] = await db.insert(heartbeatRuns).values({
+          companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId, status, runtimeMode: "legacy",
+          contextSnapshot: { issueId: f.otherIssueId }, processPid: process.pid,
+          runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+        }).returning();
+        const [contextMatch] = await db.insert(heartbeatRuns).values({
+          companyId: f.companyId, agentId: f.agentId, nativeIssueId: null, status, runtimeMode: "legacy",
+          contextSnapshot: { issueId: f.issueId }, processPid: process.pid,
+          runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+        }).returning();
+        expected.push(nativeMatch!.id, contextMatch!.id);
+      }
+      // Excluded branches: native id wins over a matching context, neither
+      // binding matches, native runtime mode, and a non-terminal status.
+      await db.insert(heartbeatRuns).values([
+        { companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.otherIssueId, status: "failed", runtimeMode: "legacy", contextSnapshot: { issueId: f.issueId }, processPid: process.pid, runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } },
+        { companyId: f.companyId, agentId: f.agentId, nativeIssueId: null, status: "failed", runtimeMode: "legacy", contextSnapshot: { issueId: f.otherIssueId }, processPid: process.pid, runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } },
+        { companyId: f.companyId, agentId: f.agentId, nativeIssueId: null, status: "failed", runtimeMode: "legacy", contextSnapshot: null, processPid: process.pid, runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } },
+        { companyId: f.companyId, agentId: f.agentId, nativeIssueId: null, status: "failed", runtimeMode: "native", contextSnapshot: { issueId: f.issueId }, processPid: process.pid, runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } },
+        { companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId, status: "succeeded", runtimeMode: "legacy", contextSnapshot: { issueId: f.issueId }, processPid: process.pid, runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } },
+      ]);
+      const query = await captureOwnershipQuery(f, f.issueId);
+      const newRows = await db.$client.unsafe(query.sql, query.params as never[]);
+      const oldRows = await db.$client.unsafe(
+        `select "id" from "heartbeat_runs" where "company_id" = $1 and "runtime_mode" = 'legacy'
+          and coalesce("native_issue_id"::text, "context_snapshot"->>'issueId') = $2
+          and "status" in ('failed', 'timed_out', 'interrupted', 'cancelled')
+          and "process_pid" is not null
+          and "runner_profile_json"->'adapterDispatch'->>'adapterType' in ('claude_local', 'codex_local', 'cursor', 'gemini_local', 'opencode_local', 'pi_local', 'grok_local', 'kimi_local', 'hermes_local')
+          order by "created_at" desc, "id" desc`,
+        [f.companyId, f.issueId] as never[],
+      );
+      expect(newRows.map((row) => String(row.id)).sort()).toEqual(expected.sort());
+      expect(oldRows.map((row) => String(row.id)).sort()).toEqual(expected);
     });
 
     it("lets the planner use the existing native and context indexes", async () => {
@@ -188,7 +231,9 @@ describePostgres("execution identity query contracts", () => {
         return rows.map((row) => String(row["QUERY PLAN"])).join("\n");
       });
       expect(plan.toLowerCase()).not.toContain("coalesce(");
-      expect(plan).toMatch(/heartbeat_runs_company_native_issue_contract_id_uq|heartbeat_runs_company_ctx_issue_created_idx/);
+      expect(plan).toContain("Append");
+      expect(plan).toContain("heartbeat_runs_company_native_issue_contract_id_uq");
+      expect(plan).toContain("heartbeat_runs_company_ctx_issue_created_idx");
     });
   });
 
