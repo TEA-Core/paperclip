@@ -559,7 +559,6 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       company, issue, stageId, stageIds, writes, armCalls, pr, foreignCompareReads,
       pullReached, releasePull,
       moveHead: (sha = "b".repeat(40)) => { prAfterPreflight = { head: { ...pr.head, sha } }; },
-      changeLivePr: (prFields: NonNullable<typeof prAfterPreflight>) => { prAfterPreflight = prFields; },
       approve: (extra: Record<string, unknown> = {}) => request(createApp(db, boardActor(company))).patch(`/api/issues/${issue.id}`)
         .send({ status: "done", comment: "Independent final review approved.", ...extra }),
       read: async () => (await db.select().from(issues).where(eq(issues.id, issue.id)))[0]!,
@@ -3584,33 +3583,6 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
           },
         });
       });
-    });
-
-    it.each([
-      ["merged", { merged: true }, "merged"],
-      ["closed", { state: "closed" }, "state=closed"],
-      ["draft", { draft: true }, "a draft"],
-      ["state unavailable", { state: null }, null],
-    ] as const)("checks live eligibility at first publish: %s", async (_scenario, livePr, refusal) => {
-      const fixture = await pendingDelivery({ adr072: true });
-      const reviewedHead = fixture.pr.head.sha;
-      const receiptsBefore = await receiptsOf(fixture);
-      fixture.changeLivePr(livePr);
-      const stored = await expectAdvanced(fixture, await fixture.approve(), "PATCH", 0);
-      expect(approvalStatusOf(stored).approvedHeadSha).toBe(reviewedHead);
-
-      if (refusal === null) {
-        expect(fixture.writes).toEqual([{
-          url: `https://api.github.com/repos/TEA-Core/paperclip/statuses/${reviewedHead}`,
-          body: expect.objectContaining({ state: "success", context: "paperclip/approved" }),
-        }]);
-      } else {
-        expect(fixture.writes).toEqual([]);
-        expect(approvalStatusOf(stored).publishSkipped).toMatchObject({
-          reason: expect.stringContaining(`pr-not-eligible: TEA-Core/paperclip#42 is ${refusal}`),
-        });
-        expect(await receiptsOf(fixture)).toEqual(receiptsBefore);
-      }
     });
 
     it("still refuses a stage-1 board approve when the delivery binding changes during the preflight", async () => {

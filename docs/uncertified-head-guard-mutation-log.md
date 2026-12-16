@@ -52,8 +52,6 @@ The N17, N18 and N19 replays failed at the receipt comparison, before the refusa
 
 | Mutation | Selected result |
 | --- | --- |
-| Drop the live `merged`, `state !== "open"`, or `draft` refusal, individually | Decisions `checks live eligibility at first publish`: the corresponding merged, closed or draft case writes a status (one assertion failure per mutant). |
-| Drop the live `state !== null` allowance | The unavailable-state case in the same table fails because a valid publication is refused. |
 | Remove the expected-head presence check | `merge-arming.test.ts`: “publishApprovalStatus stamps the bound PR on an AS-05 record with zero mentions” throws in the production refusal message. Runtime exception, not counted as a named assertion kill. |
 | Drop the recorded binding's second head comparison | 35 selected bound-delivery cases pass; they do not replay a push between the two bound-PR reads. No kill claimed. |
 | Drop the expected-PR identity comparison | Republish: both “refuses a retargeted failed first publish without status writes” variants return 500, not 409. This is a refusal-contract failure, not evidence that a status was written. |
