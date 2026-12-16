@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import {
   RECOVERY_SWEEP_NAMES,
   recoverySweepErrorLogSummary,
-  resetRecoverySweepLogDedupeForTests,
   runRecoverySweepIssue,
 } from "../lib/recovery-sweep-isolation.js";
 import { logger } from "../middleware/logger.js";
