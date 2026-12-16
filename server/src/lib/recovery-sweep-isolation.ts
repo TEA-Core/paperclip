@@ -48,12 +48,6 @@ function isCanonicalWikiHandoffRefusal(error: unknown): boolean {
   }
 }
 
-const loggedRecoverySweepFailures = new Map<string, Set<string>>();
-
-export function resetRecoverySweepLogDedupeForTests(): void {
-  loggedRecoverySweepFailures.clear();
-}
-
 const ALLOWED_ERROR_CLASSES = new Set([
   "Error",
   "TypeError",
@@ -126,29 +120,19 @@ export function handleRecoverySweepIssueError(
   }
   if (transient) throw err;
   const { errorClass, errorCode } = recoverySweepErrorLogSummary(err);
-  const failureKind = `${errorClass}:${errorCode}`;
-  const cardKey = `${sweep}:${issue.id}`;
-  let kinds = loggedRecoverySweepFailures.get(cardKey);
-  if (!kinds) {
-    kinds = new Set<string>();
-    loggedRecoverySweepFailures.set(cardKey, kinds);
-  }
-  if (!kinds.has(failureKind)) {
-    kinds.add(failureKind);
-    logger.error(
-      {
-        errorClass,
-        errorCode,
-        issueId: issue.id,
-        identifier: issue.identifier ?? null,
-        sweep,
-        ...(isCanonicalWikiHandoffRefusal(err)
-          ? { refusalReason: "wiki_handoff_non_canonical_assignee" }
-          : {}),
-      },
-      "recovery sweep skipped a card after an error; writes made earlier in the same iteration (recovery action, comment, wake) may already have persisted",
-    );
-  }
+  logger.error(
+    {
+      errorClass,
+      errorCode,
+      issueId: issue.id,
+      identifier: issue.identifier ?? null,
+      sweep,
+      ...(isCanonicalWikiHandoffRefusal(err)
+        ? { refusalReason: "wiki_handoff_non_canonical_assignee" }
+        : {}),
+    },
+    "recovery sweep skipped a card after an error; writes made earlier in the same iteration (recovery action, comment, wake) may already have persisted",
+  );
   return false;
 }
 
@@ -168,7 +152,6 @@ export async function runRecoverySweepIssue(
 ): Promise<boolean> {
   try {
     await run();
-    loggedRecoverySweepFailures.delete(`${sweep}:${issue.id}`);
     return true;
   } catch (err) {
     return handleRecoverySweepIssueError(issue, sweep, err);

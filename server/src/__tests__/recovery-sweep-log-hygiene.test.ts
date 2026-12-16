@@ -37,18 +37,15 @@ class DrizzleQueryError extends Error {
 describe("recovery sweep log hygiene", () => {
   let errorSpy: MockInstance<typeof logger.error>;
   beforeEach(() => {
-    resetRecoverySweepLogDedupeForTests();
     errorSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
   });
   afterEach(() => {
     errorSpy.mockRestore();
-    resetRecoverySweepLogDedupeForTests();
   });
 
   it.each(RECOVERY_SWEEP_NAMES)(
     "logs only identifier and error class/code for %s, never card content or SQL parameters",
     async (sweep) => {
-      resetRecoverySweepLogDedupeForTests();
       errorSpy.mockClear();
       const card = { id: `card-${sweep}`, identifier: "TEST-9" };
       await expect(
@@ -158,35 +155,21 @@ describe("recovery sweep log hygiene", () => {
     expect(errorSpy.mock.calls.map((call) => (call[0] as Record<string, unknown>).errorCode)).toContain("other");
   });
 
-  it("logs distinct failure kinds on one card and logs again after a successful recovery", async () => {
+  it("isolates an Error whose code getter throws at the transient classifier boundary", async () => {
+    const err = new Error("x");
+    Object.defineProperty(err, "code", { get() { throw new Error(SECRETS[0]); } });
     const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
-    const card = { id: "card-kinds", identifier: "TEST-24" };
-    await runRecoverySweepIssue(card, sweep, async () => { throw new Error("first"); });
-    await runRecoverySweepIssue(card, sweep, async () => { throw new TypeError("second kind"); });
-    await runRecoverySweepIssue(card, sweep, async () => { throw Object.assign(new Error("third kind"), { code: "23505" }); });
-    expect(errorSpy).toHaveBeenCalledTimes(3);
-    await expect(runRecoverySweepIssue(card, sweep, async () => {})).resolves.toBe(true);
-    await runRecoverySweepIssue(card, sweep, async () => { throw new Error("first again after recovery"); });
-    expect(errorSpy).toHaveBeenCalledTimes(4);
+    await expect(runRecoverySweepIssue({ id: "card-code-getter", identifier: "TEST-25" }, sweep, async () => { throw err; })).resolves.toBe(false);
+    expect(errorSpy).toHaveBeenCalledOnce();
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(SECRETS[0]);
   });
 
-  it("logs once per card per process for a permanently failing card", async () => {
-    const card = { id: "card-permanent", identifier: "TEST-11" };
+  it("labels a non-Error thrown value as other in the log a consumer sees", async () => {
     const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
-    for (let tick = 0; tick < 5; tick += 1) {
-      await expect(
-        runRecoverySweepIssue(card, sweep, async () => {
-          throw new DrizzleQueryError();
-        }),
-      ).resolves.toBe(false);
-    }
-    expect(errorSpy).toHaveBeenCalledTimes(1);
-    // A different card still logs.
-    await expect(
-      runRecoverySweepIssue({ id: "card-other", identifier: "TEST-12" }, sweep, async () => {
-        throw new DrizzleQueryError();
-      }),
-    ).resolves.toBe(false);
-    expect(errorSpy).toHaveBeenCalledTimes(2);
+    await expect(runRecoverySweepIssue({ id: "card-non-error", identifier: "TEST-26" }, sweep, async () => { throw "plain string failure"; })).resolves.toBe(false);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ errorClass: "other", issueId: "card-non-error", identifier: "TEST-26", sweep }),
+      expect.stringContaining("skipped a card"),
+    );
   });
 });

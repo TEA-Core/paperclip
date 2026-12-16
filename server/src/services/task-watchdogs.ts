@@ -3,7 +3,7 @@ import { idleDeadlineRowLimit, type IdleDeadlineSnapshot } from "./idle-deadline
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createHash } from "node:crypto";
-import { and, asc, eq, getTableColumns, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -1826,12 +1826,8 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
 
   async function listActiveWatchdogsForCompany(companyId?: string | null, watchdogId?: string) {
     return db
-      .select({
-        ...getTableColumns(issueWatchdogs),
-        identifier: issues.identifier,
-      })
+      .select()
       .from(issueWatchdogs)
-      .leftJoin(issues, eq(issues.id, issueWatchdogs.issueId))
       .where(and(
         eq(issueWatchdogs.status, "active"),
         ...(companyId ? [eq(issueWatchdogs.companyId, companyId)] : []),
@@ -2183,7 +2179,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       };
       for (const row of rows) {
         result.checked += 1;
-        const completed = await runRecoverySweepIssue({ id: row.issueId, identifier: row.identifier }, "task_watchdogs.reconcile_task_watchdogs", async () => {
+        const completed = await runRecoverySweepIssue({ id: row.issueId }, "task_watchdogs.reconcile_task_watchdogs", async () => {
         const evaluated = await evaluateWatchdog(row, { runId: opts.runId ?? null, onDeferredDeadline: opts.onDeferredDeadline });
         if (evaluated.state === "triggered") {
           result.triggered += 1;

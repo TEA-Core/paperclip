@@ -2566,9 +2566,8 @@ succeed, startup can finish after that sweep fails. The per-card swallow
 log carries the issue identifier, the sweep name and an allowlisted error
 class and code only; an unknown class or code logs the fixed token `other`.
 It never carries the error message, SQL parameters or other error fields,
-so card content is not copied into that log. It is logged once per card,
-sweep and failure kind per process, and a card that later succeeds can log
-a new failure again. The transient-connection rethrow above remains unchanged,
+so card content is not copied into that log. Every failure logs; a card
+that fails at every tick logs at every tick, as on the base. The transient-connection rethrow above remains unchanged,
 but both the per-card swallow path and its outer startup catch log only the
 same sanitized allowlisted error class and code shape. Writes made earlier in
 the same iteration (recovery action, comment, wake) may already have persisted.

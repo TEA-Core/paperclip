@@ -11081,7 +11081,6 @@ export function recoveryService(
       .select({
         id: issues.id,
         companyId: issues.companyId,
-        identifier: issues.identifier,
         status: issues.status,
         checkoutRunId: issues.checkoutRunId,
         executionRunId: issues.executionRunId,
@@ -12714,7 +12713,6 @@ export function recoveryService(
       companyId: issueRecoveryActions.companyId,
       ownerAgentId: issueRecoveryActions.ownerAgentId,
       issueId: issues.id,
-      identifier: issues.identifier,
       issueStatus: issues.status,
       assigneeAgentId: issues.assigneeAgentId,
       monitorNextCheckAt: issues.monitorNextCheckAt,
@@ -12767,7 +12765,7 @@ export function recoveryService(
         });
       }
       } catch (err) {
-        handleRecoverySweepIssueError({ id: park.issueId, identifier: park.identifier }, "recovery.reconcile_dispatch_suppression_parks", err);
+        handleRecoverySweepIssueError({ id: park.issueId }, "recovery.reconcile_dispatch_suppression_parks", err);
       }
     }
     const windowStart = new Date(now.getTime() - DISPATCH_SUPPRESSED_PARK_SUSTAINED_MS);
@@ -13711,12 +13709,8 @@ export function recoveryService(
     };
 
     const candidates = await db
-      .select({
-        ...getTableColumns(issueRecoveryActions),
-        identifier: issues.identifier,
-      })
+      .select()
       .from(issueRecoveryActions)
-      .leftJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
       .where(
         and(
           eq(issueRecoveryActions.status, "active"),
@@ -13730,7 +13724,7 @@ export function recoveryService(
 
     result.checked = candidates.length;
     for (const candidate of candidates) {
-      await runRecoverySweepIssue({ id: candidate.sourceIssueId, identifier: candidate.identifier }, "recovery.reconcile_stale_recovery_action_wakes", async () => {
+      await runRecoverySweepIssue({ id: candidate.sourceIssueId, identifier: null }, "recovery.reconcile_stale_recovery_action_wakes", async () => {
       const effectiveMaxAttempts = candidate.maxAttempts ?? MAX_RECOVERY_ACTION_SWEEP_ATTEMPTS;
 
       const sourceIssue = await db
@@ -14469,12 +14463,8 @@ export function recoveryService(
     // heal wake and the blocked_without_blockers sweep are no longer
     // suppressed by a stale action.
     const openCancelledBlockerActions = await db
-      .select({
-        ...getTableColumns(issueRecoveryActions),
-        identifier: issues.identifier,
-      })
+      .select()
       .from(issueRecoveryActions)
-      .leftJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
       .where(
         and(
           eq(issueRecoveryActions.cause, "cancelled_blocker_dependent"),
@@ -14509,7 +14499,7 @@ export function recoveryService(
         resolutionNote,
       });
       } catch (err) {
-        handleRecoverySweepIssueError({ id: action.sourceIssueId, identifier: action.identifier }, "recovery.reconcile_cancelled_only_blocker_dependents", err);
+        handleRecoverySweepIssueError({ id: action.sourceIssueId }, "recovery.reconcile_cancelled_only_blocker_dependents", err);
       }
     }
 
@@ -14786,12 +14776,8 @@ export function recoveryService(
     // the candidate window below. Exhausted (terminal) rows are left alone:
     // only an explicit board resolution may clear those.
     const openUndispatchableActions = await db
-      .select({
-        ...getTableColumns(issueRecoveryActions),
-        identifier: issues.identifier,
-      })
+      .select()
       .from(issueRecoveryActions)
-      .leftJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
       .where(
         and(
           eq(issueRecoveryActions.kind, UNDISPATCHABLE_ASSIGNEE_RECOVERY_KIND),
@@ -14834,7 +14820,7 @@ export function recoveryService(
         undispatchableAssignedSightCounts.delete(action.sourceIssueId);
       }
       } catch (err) {
-        handleRecoverySweepIssueError({ id: action.sourceIssueId, identifier: action.identifier }, "recovery.reconcile_undispatchable_assigned", err);
+        handleRecoverySweepIssueError({ id: action.sourceIssueId }, "recovery.reconcile_undispatchable_assigned", err);
       }
     }
 
