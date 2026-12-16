@@ -89,8 +89,8 @@ describe("databaseCheck — embedded postgres temp-dir guard", () => {
 });
 
 describe("databaseCheck effective PostgreSQL target", () => {
-  const savedUrl = "postgres://saved:synthetic@db.example/saved";
-  const environmentUrl = "postgres://environment:synthetic@db.example/environment";
+  const savedUrl = "postgres://saved:synthetic@db.example/saved"; // paperclip:allow-security secret-literal: synthetic connection-URL fixture, not a credential
+  const environmentUrl = "postgres://environment:synthetic@db.example/environment"; // paperclip:allow-security secret-literal: synthetic connection-URL fixture, not a credential
   const postgres = (connectionString?: string) => ({ database: { mode: "postgres", connectionString } }) as PaperclipConfig;
 
   it("checks an environment-only PostgreSQL URL", async () => {

@@ -20,7 +20,7 @@ it.each(["/run/postgresql", "%2Frun%2Fpostgresql"])(
 );
 
 it("keeps ordinary TCP URI options", async () => {
-  const url = "postgresql://runtime:fixture%3Apassword@db.example:5433/example?sslmode=require";
+  const url = "postgresql://runtime:fixture%3Apassword@db.example:5433/example?sslmode=require"; // paperclip:allow-security secret-literal: synthetic connection-URL fixture, not a credential
   const db = createDb(url);
   try {
     expect(db.$client.options.host).toEqual(["db.example"]);
