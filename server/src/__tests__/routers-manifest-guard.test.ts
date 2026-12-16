@@ -255,18 +255,39 @@ describe("routers manifest guard (unit)", () => {
     )).not.toThrow();
   });
 
-  it("does not rewrite unchanged generated router digests", async () => {
+  it("converges rewrite and check modes when only provenance changes", async () => {
     const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
-    const manifestPath = path.join(repoRoot, "routers-manifest.json");
+    const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "routers-generator-convergence-"));
+    const scriptPath = path.join(fixtureRoot, "scripts/update-routers-manifest.mjs");
+    const manifestPath = path.join(fixtureRoot, "routers-manifest.json");
+    const source = {
+      companyId: UNIT_COMPANY_ID,
+      agentId: UNIT_AGENT_ID,
+      sourcePath: "fixtures/AGENTS.md",
+    };
+    await fs.mkdir(path.join(fixtureRoot, "scripts"), { recursive: true });
+    await fs.mkdir(path.join(fixtureRoot, "fixtures"), { recursive: true });
+    await fs.copyFile(path.join(repoRoot, "scripts/update-routers-manifest.mjs"), scriptPath);
+    await fs.writeFile(path.join(fixtureRoot, "routers-manifest.sources.json"), JSON.stringify({ version: 1, routers: [source] }));
+    await fs.writeFile(path.join(fixtureRoot, source.sourcePath), APPROVED);
+    await execFileAsync(process.execPath, [scriptPath], {
+      cwd: fixtureRoot,
+      env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "a".repeat(40) },
+    });
     const before = await fs.stat(manifestPath);
     const content = await fs.readFile(manifestPath, "utf8");
-    await execFileAsync(process.execPath, [path.join(repoRoot, "scripts/update-routers-manifest.mjs")], {
-      cwd: repoRoot,
+    await execFileAsync(process.execPath, [scriptPath], {
+      cwd: fixtureRoot,
       env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "f".repeat(40) },
+    });
+    const checked = await execFileAsync(process.execPath, [scriptPath, "--check"], {
+      cwd: fixtureRoot,
+      env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "e".repeat(40) },
     });
     const after = await fs.stat(manifestPath);
     expect(await fs.readFile(manifestPath, "utf8")).toBe(content);
     expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(checked.stdout).toContain("routers-manifest.json is up to date.");
   });
 
   it("lets a non-router agent through even when the manifest is missing", async () => {

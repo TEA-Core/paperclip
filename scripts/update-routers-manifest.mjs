@@ -5,6 +5,8 @@
 // on every push to the fold main branch; also runnable by hand:
 //   node scripts/update-routers-manifest.mjs           # rewrite manifest
 //   node scripts/update-routers-manifest.mjs --check   # fail if stale
+// Generation converges on version and router rows: provenance metadata is
+// refreshed only when that stable content changes, and --check uses the same rule.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
