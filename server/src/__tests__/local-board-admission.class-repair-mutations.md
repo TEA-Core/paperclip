@@ -93,7 +93,7 @@ Selection: `server/src/__tests__/local-agent-process-boundary.test.ts`, `-t 'fin
 
 `server/src/middleware/local-agent-process-boundary.ts`
 ```diff
--decodeProcNetAddress(localHex) !== peer.address || 
+-decodeProcNetAddress(localHex) !== peer.address ||
 +
 ```
 - local process identification finds the client socket in a Linux TCP table — AssertionError: expected { inode: '555', uid: 1000 } to deeply equal { inode: '222', uid: 1000 }
