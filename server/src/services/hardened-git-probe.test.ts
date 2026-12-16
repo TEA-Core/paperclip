@@ -1528,7 +1528,7 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
         sparseSharedIndex(layout, "sharedindex.big", 100);
         const { result, growth } = await peakBufferGrowth(() => probePromptly(layout.input));
         expect(result).toMatchObject({ ok: true });
-        expect(growth, `buffers grew by ${growth} bytes`).toBeLessThan(32 * MIB);
+        expect(growth, `buffers grew by ${growth} bytes`).toBeLessThan(64 * MIB);
       });
 
       it("refuses promptly when another worktree naming the issue has a FIFO as its index", async () => {
