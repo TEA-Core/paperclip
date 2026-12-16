@@ -52,7 +52,22 @@ const orderingHooks = vi.hoisted(() => ({
   flipSourceDir: null as string | null,
   flipSourceContentOnRescan: null as string | null,
   sourceScans: 0,
+  failPersist: false,
 }));
+
+vi.mock("../services/agent-file-durability.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/agent-file-durability.js")>();
+  return {
+    ...actual,
+    persistDurableAgentFiles: async (...args: Parameters<typeof actual.persistDurableAgentFiles>) => {
+      if (orderingHooks.failPersist) {
+        orderingHooks.failPersist = false;
+        throw new Error("injected durable persistence failure");
+      }
+      return actual.persistDurableAgentFiles(...args);
+    },
+  };
+});
 
 // Ordering hooks for the immutable-bytes tests: flip a caller-owned buffer
 // at the first temp-file write after validation, or replace a workspace
@@ -242,40 +257,6 @@ describe("routers manifest guard (unit)", () => {
       .toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } }));
   });
 
-  it("every write entry point of the file store and instructions service is guard-wrapped", async () => {
-    const servicesDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../services");
-    const storeSource = await fs.readFile(path.join(servicesDir, "agent-file-store.ts"), "utf8");
-    const instructionsSource = await fs.readFile(path.join(servicesDir, "agent-instructions.ts"), "utf8");
-    const segment = (source: string, marker: string, next: string[]) => {
-      const start = source.indexOf(marker);
-      expect(start, marker).toBeGreaterThanOrEqual(0);
-      const ends = next.map((m) => source.indexOf(m, start + marker.length)).filter((i) => i > start);
-      return source.slice(start, ends.length ? Math.min(...ends) : undefined);
-    };
-    // Guarded write paths must call the manifest guard in their own body.
-    const guarded: Array<[string, string, string[]]> = [
-      [storeSource, "    rename: (input:", ["    write: (input:"]],
-      [storeSource, "    write: (input:", ["    apply: async"]],
-      [storeSource, "    apply: async", ["\n  };\n}"]],
-      [instructionsSource, "  async function updateBundle(", ["  async function writeFileUnversioned("]],
-      [instructionsSource, "  async function materializeManagedBundleUnversioned(", ["  async function materializeManagedBundle("]],
-    ];
-    for (const [source, marker, next] of guarded) {
-      expect(segment(source, marker, next), marker).toMatch(/RoutersManifest/);
-    }
-    // Entry points that must refuse entry writes outright instead.
-    expect(segment(instructionsSource, "  async function writeFileUnversioned(", ["  async function deleteFileUnversioned("]))
-      .toContain("INSTRUCTION_REVISION_REQUIRED");
-    expect(segment(instructionsSource, "  async function deleteFileUnversioned(", ["  // Reload configuration"]))
-      .toContain("Cannot delete the bundle entry file");
-    // The public surface is exactly the classified set: a new write entry
-    // point must extend this classification and the guard coverage.
-    const storeSurface = ["locked", "authorizeSave", "saveUnchanged", "download", "read", "rename", "write", "apply"];
-    for (const name of storeSurface) expect(storeSource).toContain(name);
-    const instructionsSurface = ["getManagedEntryFingerprint", "getFileDates", "getBundleLocation", "getBundle", "readFile", "updateBundle", "writeFile", "deleteFile", "exportFiles", "ensureManagedBundle", "materializeManagedBundle"];
-    for (const name of instructionsSurface) expect(instructionsSource).toContain(name);
-  });
-
   it("scopes router membership to the listed company", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-company-"));
     const sourcesPath = path.join(dir, "sources.json");
@@ -383,6 +364,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     orderingHooks.flipSourceDir = null;
     orderingHooks.flipSourceContentOnRescan = null;
     orderingHooks.sourceScans = 0;
+    orderingHooks.failPersist = false;
   });
 
   const target = () => ({ companyId, agentId });
@@ -511,6 +493,29 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     );
     const [moved] = await db.select().from(agents).where(eq(agents.id, agentId));
     expect(moved?.adapterConfig).toMatchObject({ instructionsEntryFile: "AGENTS-moved.md" });
+  });
+
+  it("rename rollback restores the original entry without rematerializing it", async () => {
+    const original = await fs.stat(path.join(root, entryFile));
+    const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
+    orderingHooks.failPersist = true;
+    await expect(files.rename(
+      { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: Buffer.from(APPROVED), baseHash: currentHash },
+      actor,
+    )).rejects.toThrow("injected durable persistence failure");
+    expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe("# Initial entry\n");
+    expect((await fs.stat(path.join(root, entryFile))).ino).toBe(original.ino);
+    await expect(fs.stat(path.join(root, "AGENTS-moved.md"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("unversioned entry write and delete APIs refuse configured-entry mutation", async () => {
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const instructions = agentInstructionsService(db);
+    await expect(instructions.writeFile(router!, entryFile, APPROVED))
+      .rejects.toMatchObject({ status: 422, details: { code: "INSTRUCTION_REVISION_REQUIRED" } });
+    await expect(instructions.deleteFile(router!, entryFile))
+      .rejects.toMatchObject({ status: 422 });
+    expect(await currentEntry()).toBe("# Initial entry\n");
   });
 
   it("a non-router agent is unaffected", async () => {

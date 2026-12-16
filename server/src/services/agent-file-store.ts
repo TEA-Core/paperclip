@@ -2,7 +2,7 @@ import { updateAgentConfigurationInTransaction } from "./agent-configuration-tra
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { cachedAgentFileManifest, checkpointSnapshot, type AgentFileManifest } from "./agent-file-checkpoints.js";
 import { constants } from "node:fs";
@@ -211,26 +211,33 @@ export async function isAgentFileSaveRecorded(tx: Tx, agent: Agent, relative: st
 export function agentFileStore(db: Db) {
   db = fileStorageDb(db);
   async function locked<T>(companyId: string, agentId: string, actor: AuthorizationActor, write: boolean,
-    fn: (tx: Tx, agent: Agent, root: string, bound: AuthorizationActor, onRollback: (restore: () => Promise<void>) => void) => Promise<T>, consent?: ConsumedChangeConsent | string[], texts: string[] = [], prepared?: PreparedAgentFileObjects) {
+    fn: (tx: Tx, agent: Agent, root: string, bound: AuthorizationActor,
+      onRollback: (restore: () => Promise<void>) => void,
+      onPersisted: (cleanup: () => Promise<void>) => void) => Promise<T>, consent?: ConsumedChangeConsent | string[], texts: string[] = [], prepared?: PreparedAgentFileObjects) {
     if (Array.isArray(consent)) { texts = consent; consent = undefined; }
-    return withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
-      if (write) await assertAgentInteraction(tx, { companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
-        operation: "configure", targetAgentId: agentId, lockAgentIds: texts.flatMap(extractAgentMentionIds), lock: "update" });
-      const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
-      if (!agent) throw notFound("Agent not found");
-      const bound = write ? await authorizeInstructionCommit(tx, actor, agent, consent) : await authorizeInstructionRead(tx, actor, agent);
-      const root = await adoptAgentFiles(tx, agent);
-      if (write) await invalidateAgentFileProjection(root);
+    return withAgentFilesRestoredBeforeLock(async () => {
       let restore: (() => Promise<void>) | undefined;
+      let cleanup: (() => Promise<void>) | undefined;
       try {
-        const result = await fn(tx, agent, root, bound, callback => { restore = callback; });
-        if (write) await persistDurableAgentFiles(tx, agent, root, false, prepared);
+        const result = await db.transaction(async tx => {
+          if (write) await assertAgentInteraction(tx, { companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
+            operation: "configure", targetAgentId: agentId, lockAgentIds: texts.flatMap(extractAgentMentionIds), lock: "update" });
+          const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
+          if (!agent) throw notFound("Agent not found");
+          const bound = write ? await authorizeInstructionCommit(tx, actor, agent, consent) : await authorizeInstructionRead(tx, actor, agent);
+          const root = await adoptAgentFiles(tx, agent);
+          if (write) await invalidateAgentFileProjection(root);
+          const value = await fn(tx, agent, root, bound, callback => { restore = callback; }, callback => { cleanup = callback; });
+          if (write) await persistDurableAgentFiles(tx, agent, root, false, prepared);
+          return value;
+        });
+        await cleanup?.();
         return result;
       } catch (error) {
         await restore?.();
         throw error;
       }
-    }));
+    });
   }
   async function audit(tx: Tx, agent: Agent, actor: AuthorizationActor, details: Record<string, unknown>) {
     const origin = currentPluginInteractionOrigin();
@@ -293,7 +300,7 @@ export function agentFileStore(db: Db) {
     read: (companyId: string, agentId: string, relative: string, actor: AuthorizationActor) =>
       locked(companyId, agentId, actor, false, (_tx, _agent, root) => readAgentFile(root, instructionPath(relative))),
     rename: (input: { companyId: string; agentId: string; path: string; renameTo: string; bytes: Buffer; baseHash: string | null }, actor: AuthorizationActor) =>
-      locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound, onRollback) => {
+      locked(input.companyId, input.agentId, actor, true, async (tx, agent, root, bound, onRollback, onPersisted) => {
         const source = agentFilePath(input.path);
         const target = agentFilePath(input.renameTo);
         if (source === target) throw unprocessable("Choose a different file name");
@@ -325,13 +332,22 @@ export function agentFileStore(db: Db) {
           operation: "mention", texts: [bytes.toString("utf8")] });
         const sourcePath = await assertInstructionPathSafe(root, source);
         const targetPath = await assertInstructionPathSafe(root, target);
+        const rollbackPath = previous
+          ? path.join(path.dirname(root), "file-sync", `rename-${randomUUID()}`)
+          : null;
+        if (rollbackPath) {
+          await fs.mkdir(path.dirname(rollbackPath), { recursive: true });
+          await fs.rename(sourcePath, rollbackPath);
+        }
         onRollback(async () => {
-          if (previous?.bytes) await materializeInstructionBytes(root, source, previous.bytes);
           await fs.rm(targetPath, { force: true });
+          if (rollbackPath) await fs.rename(rollbackPath, sourcePath);
           await invalidateAgentFileProjection(root);
         });
+        onPersisted(async () => {
+          if (rollbackPath) await fs.rm(rollbackPath, { force: true });
+        });
         await materializeInstructionBytes(root, target, bytes);
-        if (previous) await fs.unlink(sourcePath);
         if (isRoot) {
           await updateAgentConfigurationInTransaction(tx as unknown as Db, agent.id, {
             adapterConfig: { ...agent.adapterConfig, instructionsBundleMode: "managed",
