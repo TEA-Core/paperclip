@@ -261,7 +261,7 @@ async function assertInstructionAncestorsSafe(root: string) {
  * uid or an unsafe mode cannot be tightened.
  */
 async function secureInstructionDirectory(directory: string, gid: number | null) {
-  const mode = gid === null ? 0o700 : 0o2750;
+  const mode = gid === null ? 0o700 : 0o750;
   const handle = await openDirectory(directory);
   try {
     const stat = await handle.stat();

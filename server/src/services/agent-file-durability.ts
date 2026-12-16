@@ -43,7 +43,7 @@ export async function invalidateAgentFileProjection(root: string) {
 }
 export async function installCapturedAgentFileProjection(capturedRoot: string, projectionRoot: string, gid: number | null = null) {
   const backup = `${projectionRoot}.replaced-${randomUUID()}`;
-  await workingCopyPermissions(capturedRoot, gid);
+  await workingCopyPermissions(capturedRoot, gid, true, undefined, false);
   await invalidateAgentFileProjection(projectionRoot);
   let moved = false;
   try {

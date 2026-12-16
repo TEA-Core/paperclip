@@ -1047,7 +1047,7 @@ describe("persistent agent directories", () => {
       expect((await fs.stat(path.join(root, entryFile))).mode & 0o7777).toBe(0o640);
       expect((await fs.stat(path.join(root, entryFile))).gid).toBe(agentsGid!);
       for (const directory of [root, path.join(root, "policy")]) {
-        expect((await fs.stat(directory)).mode & 0o7777).toBe(0o2750);
+        expect((await fs.stat(directory)).mode & 0o7777).toBe(0o750);
         expect((await fs.stat(directory)).gid).toBe(agentsGid!);
       }
       expect((await fs.stat(path.join(path.dirname(root), "file-sync/adopted.json"))).mode & 0o7777).toBe(0o600);
