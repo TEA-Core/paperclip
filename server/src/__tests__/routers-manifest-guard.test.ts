@@ -738,27 +738,32 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await currentEntry()).toBe("# Initial entry\n");
   });
 
-  it("legacy entry adoption validates bytes before materialization", async () => {
+  it("legacy entry adoption validates before materializing supporting files", async () => {
     const content = `${APPROVED}legacy`;
     const revisionId = randomUUID();
+    const supportingRevisionId = randomUUID();
+    const supportingFile = "A-support.md";
     await fs.rm(root, { recursive: true, force: true });
     await fs.rm(path.join(path.dirname(root), "file-sync"), { recursive: true, force: true });
-    await db.insert(agentInstructionRevisions).values({
-      id: revisionId,
-      companyId,
-      agentId,
-      entryFile,
-      contentBase64: Buffer.from(content).toString("base64"),
-      contentHash: sha256(content),
-      byteLength: Buffer.byteLength(content),
-      source: "board",
-    });
-    await db.insert(agentInstructionHeads).values({ companyId, agentId, entryFile, revisionId });
+    await db.insert(agentInstructionRevisions).values([{
+      id: supportingRevisionId, companyId, agentId, entryFile: supportingFile,
+      contentBase64: Buffer.from("supporting").toString("base64"), contentHash: sha256("supporting"),
+      byteLength: Buffer.byteLength("supporting"), source: "board",
+    }, {
+      id: revisionId, companyId, agentId, entryFile,
+      contentBase64: Buffer.from(content).toString("base64"), contentHash: sha256(content),
+      byteLength: Buffer.byteLength(content), source: "board",
+    }]);
+    await db.insert(agentInstructionHeads).values([
+      { companyId, agentId, entryFile: supportingFile, revisionId: supportingRevisionId },
+      { companyId, agentId, entryFile, revisionId },
+    ]);
 
     const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
     await expect(db.transaction(tx => adoptAgentFiles(tx, router!)))
       .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
     expect(await readInstructionBytes(root, entryFile)).toBeNull();
+    expect(await readInstructionBytes(root, supportingFile)).toBeNull();
   });
 
   it("existing-marker local adoption validates the configured entry before publication", async () => {
