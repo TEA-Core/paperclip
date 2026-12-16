@@ -11,6 +11,7 @@ import {
 } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
+import type { DbTransaction } from "../runtime-types.js";
 
 import {
   chatEndpoints,
@@ -30,6 +31,7 @@ export type ChatPublicationPreparationWait = Readonly<{
   kind: "wait";
   reason: string;
   retryAfterMs: number;
+  stillWaiting?: (tx: DbTransaction) => Promise<boolean>;
 }>;
 
 type PublicationPreparationOptions = {

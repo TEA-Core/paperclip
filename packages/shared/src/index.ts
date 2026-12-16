@@ -11,7 +11,7 @@ export * from "./responsibility-dashboard.js";
 export * from "./responsibility-metrics.js";
 export * from "./responsibility-runs.js";
 export * from "./responsibility-status-reports.js";
-export { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppAccountInput, type ComposioAppAccount, type ComposioAppSnapshot, type ComposioAppSyncState, type ComposioAppsResponse } from "./composio-app-setup.js";
+export { COMPOSIO_SIGN_IN_LINK_MISSING, composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppAccountInput, type ComposioAppAccount, type ComposioAppSnapshot, type ComposioAppSyncState, type ComposioAppsResponse } from "./composio-app-setup.js";
 export { agentAdapterTypeSchema, optionalAgentAdapterTypeSchema } from "./adapter-type.js";
 export {
   RUNNER_GOAL_MAX_OBJECTIVE_CHARS,
@@ -370,6 +370,7 @@ export * from "./google-workspace-connectors.js";
 export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
+export * from "./linkedin-connectors.js";
 export {
   BLOCKED_MCP_PROVIDERS,
   SELF_SERVE_MCP_CANDIDATES,
@@ -1599,6 +1600,8 @@ export type {
   MachineSignInStatus,
   AwsConnectionSetup,
   MachineSignInSetupResult,
+  GenericMcpProbeAuthKind,
+  GenericMcpProbeResult,
   ToolAppMetadataPreflightAttempt,
   ToolAppMetadataPreflightResult,
   ToolOAuthClientRegistrationSource,
@@ -1930,6 +1933,17 @@ export {
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
 } from "./validators/sidebar-preferences.js";
+export {
+  importRecentTasksSchema,
+  recordRecentTaskSchema,
+  type ImportRecentTasks,
+  type RecordRecentTask,
+} from "./validators/recent-tasks.js";
+export {
+  RECENT_TASKS_MAX_ENTRIES,
+  type RecentTaskList,
+  type RecentTaskRecord,
+} from "./types/recent-tasks.js";
 export {
   resourceMembershipStateSchema,
   updateDocumentResourceMembershipSchema,
@@ -2438,6 +2452,7 @@ export {
   type AttentionClose,
   type AttentionTransfer,
   ENV_VAR_NAME_RE,
+  secretRuntimeBindingPath,
   looksLikeCredentialToken,
   SECRET_SHAPED_ENV_NAME_ERROR,
   SECRET_SHAPED_ACCESS_ALIAS_ERROR,
@@ -2526,6 +2541,8 @@ export {
   createToolTrustRuleFromActionRequestSchema,
   revokeToolTrustRuleSchema,
   connectToolAppSchema,
+  probeGenericMcpSchema,
+  type ProbeGenericMcp,
   GENERIC_MCP_AUTH_MODES,
   genericMcpAuthModeSchema,
   genericMcpOAuthClientSchema,
@@ -3164,7 +3181,17 @@ export { isAppAggregator, aggregatorManagementUrl, aggregatorAppsSyncSchema, agg
 
 export * from "./connection-instructions.js";
 export * from "./customer-success.js";
-export type { GitHubAppOwner, GitHubAppRegistrationInput, GitHubAppCloudState, GitHubAppWizardState } from "./types/github-app-setup.js";
+export {
+  safeGitHubAppInstallUrl,
+  safeGitHubAppUrl,
+  safeGitHubInstallationManagementUrl,
+  type GitHubAppOwner,
+  type GitHubAppRegistrationInput,
+  type GitHubAppCloudState,
+  type GitHubAppWizardState,
+  type GitHubVerificationCheck,
+  type GitHubVerificationCheckCode,
+} from "./types/github-app-setup.js";
 export * from "./decision-models.js";
 export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference } from "./primary-agent.js";
 

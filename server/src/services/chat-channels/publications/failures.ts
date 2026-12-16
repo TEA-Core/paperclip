@@ -119,6 +119,10 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
         ? runtimeContext
         : null;
     let invalidateCurrentRuntime = false;
+    let effectiveWaitRetryMs: number | undefined =
+      waitingBeforeSend && disposition.kind === "retry"
+        ? disposition.retryAfterMs
+        : undefined;
     const writesEndpointOrConversation =
       Boolean(
         runtimeContext &&
@@ -134,6 +138,34 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
           "no key update",
           eq(chatPublications.id, publication.id),
         );
+      let waitRetryMs: number | null =
+        disposition.kind === "retry" && !terminalRetry
+          ? disposition.retryAfterMs
+          : null;
+      if (waitingBeforeSend && preparationWait?.stillWaiting && waitRetryMs !== null) {
+        const scheduledWaitRetryMs = waitRetryMs;
+        try {
+          const stillWaiting = await tx.transaction((savepoint) =>
+            preparationWait.stillWaiting!(savepoint),
+          );
+          if (!stillWaiting) waitRetryMs = null;
+        } catch (waitCheckError) {
+          logger.debug(
+            {
+              endpointId: publication.endpointId,
+              publicationId: publication.id,
+              error: redactSensitiveText(
+                waitCheckError instanceof Error
+                  ? waitCheckError.message
+                  : String(waitCheckError),
+              ).slice(0, MAX_ERROR_TEXT),
+            },
+            "chat publication wait recheck skipped",
+          );
+          waitRetryMs = Math.min(scheduledWaitRetryMs, 2_000);
+        }
+      }
+      effectiveWaitRetryMs = waitRetryMs ?? 0;
       const state =
         disposition.kind === "retry" && !terminalRetry
           ? "retry"
@@ -150,9 +182,7 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
           state,
           ...(waitingBeforeSend ? { attempts: publication.attempts } : {}),
           nextAttemptAt:
-            disposition.kind === "retry" && !terminalRetry
-              ? new Date(Date.now() + disposition.retryAfterMs)
-              : null,
+            waitRetryMs !== null ? new Date(Date.now() + waitRetryMs) : null,
           redactedError: failure,
           updatedAt: new Date(),
         })
@@ -338,22 +368,34 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
       await invalidateRuntime(publication.endpointId).catch(() => undefined);
     }
     if (finalized) {
-      logger.warn(
-        {
-          endpointId: publication.endpointId,
-          publicationId: publication.id,
-          error: failure,
-          disposition: disposition.kind,
-          ...(providerAccepted
-            ? {
-                cause: redactSensitiveText(
-                  error instanceof Error ? error.message : String(error),
-                ).slice(0, MAX_ERROR_TEXT),
-              }
-            : {}),
-        },
-        "chat publication failed",
-      );
+      if (waitingBeforeSend) {
+        logger.debug(
+          {
+            endpointId: publication.endpointId,
+            publicationId: publication.id,
+            reason: failure,
+            retryAfterMs: effectiveWaitRetryMs,
+          },
+          "chat publication waiting before send",
+        );
+      } else {
+        logger.warn(
+          {
+            endpointId: publication.endpointId,
+            publicationId: publication.id,
+            error: failure,
+            disposition: disposition.kind,
+            ...(providerAccepted
+              ? {
+                  cause: redactSensitiveText(
+                    error instanceof Error ? error.message : String(error),
+                  ).slice(0, MAX_ERROR_TEXT),
+                }
+              : {}),
+          },
+          "chat publication failed",
+        );
+      }
     }
     return finalized;
   }

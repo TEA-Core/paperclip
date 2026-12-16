@@ -805,6 +805,70 @@ describe("plugin tool and bridge authz", () => {
     expect(executeTool).not.toHaveBeenCalled();
   });
 
+  it("propagates ToolGatewayHttpError 403 reasonCode for agent plugin tool execution", async () => {
+    const { ToolGatewayHttpError } = await import("../services/tool-gateway.js");
+    const executePluginTool = vi.fn().mockRejectedValue(
+      new ToolGatewayHttpError(403, "Project context does not match issue context", "run_context_mismatch"),
+    );
+    const { app } = await createApp(agentActor(), {}, {
+      db: createSelectQueueDb([
+        [{ companyId: companyA }],
+        [{ companyId: companyA, agentId: agentA }],
+        [{ companyId: companyA }],
+      ]),
+      toolDeps: {
+        toolDispatcher: { listToolsForAgent: vi.fn(), getTool: vi.fn(), executeTool: vi.fn() },
+      },
+      toolGatewayDeps: {
+        toolGateway: { executePluginTool },
+      },
+    });
+
+    const res = await request(app)
+      .post("/api/plugins/tools/execute")
+      .send({
+        tool: "paperclip.example:search",
+        parameters: {},
+        runContext: { agentId: agentA, runId: runA, companyId: companyA, projectId: projectA },
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body).toMatchObject({
+      error: "Project context does not match issue context",
+      reasonCode: "run_context_mismatch",
+    });
+  });
+
+  it("normalizes omitted projectId to empty string for agent plugin tool execution via toolGatewayDeps", async () => {
+    const executePluginTool = vi.fn().mockResolvedValue({ pluginId: "paperclip.example", toolName: "search", result: { content: "ok" } });
+    const { app } = await createApp(agentActor(), {}, {
+      db: createSelectQueueDb([
+        [{ companyId: companyA }],
+        [{ companyId: companyA, agentId: agentA }],
+      ]),
+      toolDeps: {
+        toolDispatcher: { listToolsForAgent: vi.fn(), getTool: vi.fn(), executeTool: vi.fn() },
+      },
+      toolGatewayDeps: {
+        toolGateway: { executePluginTool },
+      },
+    });
+
+    const res = await request(app)
+      .post("/api/plugins/tools/execute")
+      .send({
+        tool: "paperclip.example:search",
+        parameters: {},
+        runContext: { agentId: agentA, runId: runA, companyId: companyA },
+      });
+
+    expect(res.status).toBe(200);
+    expect(executePluginTool).toHaveBeenCalledWith(expect.objectContaining({
+      tool: "paperclip.example:search",
+      runContext: { agentId: agentA, runId: runA, companyId: companyA, projectId: "" },
+    }));
+  });
+
   it.each([
     ["legacy data", "post", `/api/plugins/${pluginId}/bridge/data`, { key: "health" }],
     ["legacy action", "post", `/api/plugins/${pluginId}/bridge/action`, { key: "sync" }],

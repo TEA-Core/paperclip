@@ -28,7 +28,7 @@ import type { SuccessfulRunHandoffState } from "@paperclipai/shared";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { hasLiveLegacyController } from "./legacy-controller-lease.js";
-import { reportRunFailure } from "./run-failure-report.js";
+import { emitTerminalRunFailure, isNewTerminalRunFailure } from "./run-failure-report.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { conversationRunPredicate } from "./conversation-continuation.js";
@@ -1130,7 +1130,7 @@ export async function reconcileAbandonedExecutionControl(
             })
             .where(eq(heartbeatRuns.id, run.id))
             .returning();
-          if (updatedRun && updatedRun.status !== run.status) {
+          if (updatedRun && isNewTerminalRunFailure(run, updatedRun)) {
             terminalRunToReport = updatedRun;
           }
           await tx
@@ -1202,7 +1202,9 @@ export async function reconcileAbandonedExecutionControl(
           return true;
         });
         if (repaired) surfaced += 1;
-        if (terminalRunToReport) void reportRunFailure(db, terminalRunToReport);
+        if (terminalRunToReport) {
+          emitTerminalRunFailure(db, terminalRunToReport);
+        }
       } catch {
         logger.warn(
           { runId: candidate.runId },

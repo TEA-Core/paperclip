@@ -4,6 +4,11 @@ import { isAcknowledgedNativeStop } from "../services/acknowledged-native-stop.j
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { reportUnexpectedRouteError } from "./helpers/report-unexpected-route-error.js";
 
+vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/claude-code-version-failure.js")>(),
+  readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
+}));
+
 vi.mock("../services/activity-log.js", () => ({
   logActivity: vi.fn(async () => undefined),
   // Fork in-transaction audit writes (fate-sharing variants).

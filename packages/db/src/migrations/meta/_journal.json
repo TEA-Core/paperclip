@@ -3823,6 +3823,55 @@
       "when": 1796279199716,
       "tag": "0547_closed_wither",
       "breakpoints": true
+    },
+    {
+      "idx": 546,
+      "version": "7",
+      "when": 1796346310107,
+      "tag": "0548_lame_ricochet",
+      "breakpoints": true
+    },
+    {
+      "idx": 547,
+      "version": "7",
+      "when": 1796362090964,
+      "tag": "0549_fixed_grandmaster",
+      "breakpoints": true
+    },
+    {
+      "idx": 548,
+      "version": "7",
+      "when": 1796435141126,
+      "tag": "0550_exotic_spectrum",
+      "breakpoints": true
+    },
+    {
+      "idx": 549,
+      "version": "7",
+      "when": 1796494793590,
+      "tag": "0551_happy_luminals",
+      "breakpoints": true
+    },
+    {
+      "idx": 550,
+      "version": "7",
+      "when": 1796498505388,
+      "tag": "0552_yielding_dracula",
+      "breakpoints": true
+    },
+    {
+      "idx": 551,
+      "version": "7",
+      "when": 1796524005296,
+      "tag": "0553_serious_earthquake",
+      "breakpoints": true
+    },
+    {
+      "idx": 552,
+      "version": "7",
+      "when": 1796564639214,
+      "tag": "0554_fuzzy_rafael_vega",
+      "breakpoints": true
     }
   ]
 }

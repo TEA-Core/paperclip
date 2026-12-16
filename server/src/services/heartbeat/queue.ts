@@ -2399,7 +2399,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
         if (gated.outcome === "cancelled" || gated.outcome === "deferred") {
           applyRunDispatchPostCommitEffects(gated.postCommitEffects);
-          if (gated.outcome === "cancelled" && gated.errorCode === "issue_assignee_changed") {
+          if (gated.outcome === "cancelled" && gated.errorCode !== "execution_reconciliation_required") {
             await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true, deferredPostCommitEffects }).catch((err) => {
               logger.warn({ err, runId: run.id, issueId }, "claimQueuedRun: new owner's wake will be promoted by recovery");
             });
