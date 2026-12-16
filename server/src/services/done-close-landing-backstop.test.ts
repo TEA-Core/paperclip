@@ -320,6 +320,11 @@ function candidateRow(overrides: {
   createdAt?: string;
   reason?: string;
   skipReason?: string;
+  // SUP-25669: the stamp the guard writes on a decision-carried skip row
+  // (the statusVersion the writing close produces) and the card's current
+  // statusVersion, for stale-allowance selection tests.
+  closeStatusVersion?: number;
+  statusVersion?: number;
 } = {}) {
   const createdAt = overrides.createdAt ?? IN_WINDOW;
   const reason = overrides.reason ?? "open_linked_prs_decision_carried:1";
@@ -329,6 +334,7 @@ function candidateRow(overrides: {
       reason,
       skipReason: overrides.skipReason ?? reason,
       prs: "paperclipai/paperclip#3158",
+      ...(overrides.closeStatusVersion !== undefined ? { closeStatusVersion: overrides.closeStatusVersion } : {}),
     },
     createdAt: new Date(createdAt),
     issue: {
@@ -339,6 +345,7 @@ function candidateRow(overrides: {
       assigneeAgentId: overrides.assigneeAgentId === undefined ? AGENT : overrides.assigneeAgentId,
       deliveryRequirement: overrides.deliveryRequirement ?? "repository_delivery",
       updatedAt: CARD_UPDATED_AT,
+      ...(overrides.statusVersion !== undefined ? { statusVersion: overrides.statusVersion } : {}),
     },
   };
 }
@@ -594,6 +601,11 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     expect(compiled.sql).toContain(
       `"activity_log"."details"->>'reason' LIKE 'open_linked_prs_decision_carried:%'`,
     );
+    // SUP-25669: the same arm bounds the allowance to the close that wrote it —
+    // an unstamped legacy row stays a candidate, a stamped row must still match
+    // the card's statusVersion.
+    expect(compiled.sql).toContain(`"activity_log"."details"->>'closeStatusVersion' IS NULL`);
+    expect(compiled.sql).toContain(`"activity_log"."details"->>'closeStatusVersion' = "issues"."status_version"::text`);
     // The arming-refusal arm keys on the explicit refusal action (SUP-14900).
     expect(compiled.params).toContain("issue.merge_arming_refused_on_close");
     expect(compiled.params).toContain("record_only");
@@ -709,6 +721,35 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     for (const row of [plainCloseRow, notDoneRow, outOfWindowRow, otherPrefixRow]) {
       expect(selectLandingCandidates([row], windowStart, graceCutoff)).toHaveLength(0);
     }
+  });
+
+  // SUP-25669: the skip allowance is bounded to the close that wrote it. Every
+  // status write advances statusVersion by exactly one, so a stamped row whose
+  // closeStatusVersion no longer equals the card's statusVersion predates the
+  // card's last status change and must not satisfy the later state.
+  it("drops a stamped decision-carried skip whose closeStatusVersion no longer matches the card (SUP-25669)", () => {
+    const stale = candidateRow({ closeStatusVersion: 2, statusVersion: 3, createdAt: "2026-09-04T10:00:00Z" });
+    expect(selectLandingCandidates([stale], windowStart, graceCutoff)).toHaveLength(0);
+  });
+
+  it("keeps a stamped decision-carried skip whose closeStatusVersion matches the card (SUP-25669)", () => {
+    const fresh = candidateRow({ closeStatusVersion: 3, statusVersion: 3, createdAt: "2026-09-04T10:00:00Z" });
+    const selected = selectLandingCandidates([fresh], windowStart, graceCutoff);
+    expect(selected).toHaveLength(1);
+    expect(selected[0]!.issue.id).toBe(ISSUE);
+  });
+
+  it("keeps an unstamped legacy decision-carried skip (SUP-25669 legacy tolerance)", () => {
+    const legacy = candidateRow({ statusVersion: 3, createdAt: "2026-09-04T10:00:00Z" });
+    expect(selectLandingCandidates([legacy], windowStart, graceCutoff)).toHaveLength(1);
+  });
+
+  it("picks the newer fresh row over an older stale row on the same card (SUP-25669)", () => {
+    const stale = candidateRow({ closeStatusVersion: 2, statusVersion: 3, createdAt: "2026-09-04T10:00:00Z" });
+    const fresh = candidateRow({ closeStatusVersion: 3, statusVersion: 3, createdAt: "2026-09-04T12:00:00Z" });
+    const selected = selectLandingCandidates([stale, fresh], windowStart, graceCutoff);
+    expect(selected).toHaveLength(1);
+    expect((selected[0]!.details as Record<string, unknown>).closeStatusVersion).toBe(3);
   });
 
   it("discovers only the decision-carried raw row from a mixed raw activity_log set", async () => {

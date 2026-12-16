@@ -3587,7 +3587,9 @@ describe("evaluateDoneTransitionGuard", () => {
         }),
       );
 
-      // A close that did not change the requirement writes no marker.
+      // A close that did not change the requirement writes no requirement
+      // marker — but SUP-25669 still stamps the close's status version, so
+      // the skip allowance is bounded to this close.
       vi.mocked(logActivity).mockClear();
       await evaluateDoneTransitionGuard(
         mockDb,
@@ -3601,7 +3603,37 @@ describe("evaluateDoneTransitionGuard", () => {
         .find((details) => details.reason === "open_linked_prs_decision_carried:1");
       expect(unchanged).toBeDefined();
       expect(unchanged).not.toHaveProperty("storedDeliveryRequirement");
-      expect(unchanged).not.toHaveProperty("closeStatusVersion");
+      expect(unchanged).not.toHaveProperty("requestedDeliveryRequirement");
+      expect(unchanged).toMatchObject({ closeStatusVersion: 5 });
+    });
+
+    // SUP-25669: every decision-carried waiver row is written while this very
+    // transition is producing a close, and every status write advances
+    // statusVersion by exactly one. Stamping that version bounds the lifetime
+    // of the skip allowance: a skip older than the card's last status change
+    // must not satisfy a later close.
+    it("stamps every decision-carried skip row with the statusVersion its close produces (SUP-25669)", async () => {
+      mockResolveLinkedPullRequestsWithState.mockResolvedValue([
+        { id: "pr-1", owner: "TEA-Core", repo: "paperclip", number: 1, nodeId: null, headRefName: null, displayName: "TEA-Core/paperclip#1", cachedState: "open", lastErrorCode: null },
+      ]);
+      mockResolveGitHubToken.mockResolvedValue({ token: null, scope: null, secretName: null });
+      const result = await evaluateDoneTransitionGuard(
+        mockDb,
+        { ...issue, deliveryRequirement: "repository_delivery", statusVersion: 7 },
+        null,
+        true,
+      );
+      expect(result.allowed).toBe(true);
+      expect(logActivity).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          action: "issue.done_transition_guard_skipped",
+          details: expect.objectContaining({
+            reason: "open_linked_prs_decision_carried:1",
+            closeStatusVersion: 8,
+          }),
+        }),
+      );
     });
 
     it("keeps the record-only skip when the stored requirement is already record_only (SUP-24429)", async () => {

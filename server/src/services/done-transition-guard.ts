@@ -8087,9 +8087,18 @@ async function evaluateDoneTransitionGuardCore(
           ? {
               storedDeliveryRequirement,
               requestedDeliveryRequirement: issue.deliveryRequirement ?? null,
-              ...(issue.statusVersion !== undefined ? { closeStatusVersion: issue.statusVersion + 1 } : {}),
             }
           : {}),
+        // SUP-25669: bound the lifetime of this skip allowance to the close
+        // that writes it. This row is only produced by a decision-carrying
+        // transition, which is a close by construction, and every status
+        // write advances statusVersion by exactly one
+        // (paperclip_issue_status_version_trigger) — so statusVersion + 1 is
+        // the version this close produces. The landing backstop rejects the
+        // row once the card's statusVersion no longer matches that stamp: a
+        // skip older than the card's last status change must not satisfy a
+        // later close. Rows written before this stamp stay sweepable.
+        ...(issue.statusVersion !== undefined ? { closeStatusVersion: issue.statusVersion + 1 } : {}),
       });
       return {
         allowed: true,

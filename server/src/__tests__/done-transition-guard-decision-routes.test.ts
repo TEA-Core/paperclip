@@ -2418,6 +2418,16 @@ describeEmbeddedPostgres("done-transition guards on decision-carrying transition
       expect((rows[0]?.details as Record<string, unknown>).skipReason).toBe(
         "open_linked_prs_decision_carried:1",
       );
+      // SUP-25669: the waiver row carries the statusVersion this close
+      // produces, so the skip allowance is bounded to this close — the
+      // landing backstop drops the row once the card changes status again.
+      const [closed] = await db
+        .select({ statusVersion: issues.statusVersion })
+        .from(issues)
+        .where(eq(issues.id, issueId));
+      expect((rows[0]?.details as Record<string, unknown>).closeStatusVersion).toBe(
+        closed?.statusVersion,
+      );
     });
 
   it("POST comment: auto-approval publishes paperclip/approved and persists the Guard A head (SUP-13904)", async () => {
