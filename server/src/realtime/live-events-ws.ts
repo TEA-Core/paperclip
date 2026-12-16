@@ -161,7 +161,17 @@ async function authorizeUpgrade(
   // Browser board context has no bearer token in local_trusted and authenticated modes.
   if (!token) {
     if (opts.deploymentMode === "local_trusted") {
-      if (!(await localAgentProcessBoundary().grantsImplicitBoard(req.socket))) return null;
+      const socket = req.socket;
+      const readUpgradeEof = () => { socket.read(0); };
+      const closeOnUpgradeEof = () => { socket.destroy(); };
+      socket.on("readable", readUpgradeEof);
+      socket.once("end", closeOnUpgradeEof);
+      try {
+        if (!(await localAgentProcessBoundary().grantsImplicitBoard(socket))) return null;
+      } finally {
+        socket.off("end", closeOnUpgradeEof);
+        socket.off("readable", readUpgradeEof);
+      }
       return {
         companyId,
         actorType: "board",

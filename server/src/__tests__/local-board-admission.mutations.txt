@@ -1,0 +1,44 @@
+Local board admission mutation results
+
+Linux Docker: Node v24.22.3, --cpus=4 --memory=8g, --network none.
+Unmodified guard: all 87 tests passed across the process boundary, local
+board admission, HTTP auth middleware, and live-events WebSocket suites.
+Each mutation ran separately via `node node_modules/vitest/vitest.mjs run
+<test file> -t <test name> --testTimeout=5000`. Each run exited 1 at the named
+assertion. No timeout, hang, syntax error, or infrastructure failure counted.
+
+Unmodified production file SHA-256:
+145b87a21cad5496be1ebc8a75a1ae9e194927286d0deba5d9bb147c386f62ec  server/src/middleware/local-agent-process-boundary.ts
+e51c2ad622ae01f973a3325e9889f5bbd57f26cc4a7fd9c600db47297092df60  server/src/realtime/live-events-ws.ts
+
+KILLED  Admit on scan timeout
+  local-board-admission.test.ts -t 'enforces scan_timeout'
+  HTTP assertion: expected 204 to be 401.
+
+KILLED  Key the classification cache by remote IP instead of socket object
+  local-board-admission.test.ts -t 'enforces owner_unproven'
+  HTTP assertion: expected 204 to be 401.
+
+KILLED  Omit the peer address from the Linux TCP row comparison
+  local-agent-process-boundary.test.ts -t 'finds the client socket in a Linux TCP table'
+  Expected inode 222; the mutation returned the nonmatching peer's inode 555.
+
+KILLED  Retain the queued peer after socket close
+  local-board-admission.test.ts -t 'drops disconnected peers from the next scan'
+  The next scan's ports unexpectedly included the closed peer's port.
+
+KILLED  Remove the concurrent FD read cap
+  local-board-admission.test.ts -t 'bounds FD reads while an HTTP request'
+  Expected at most 32 concurrent reads; observed 125.
+
+KILLED  Skip the agent-process ancestry check
+  local-board-admission.test.ts -t 'enforces agent_run'
+  HTTP assertion: expected 204 to be 401.
+
+KILLED  Convert a Linux TCP table read error to unsupported
+  local-board-admission.test.ts -t 'rejects a fresh peer if Linux socket tables cannot be read'
+  HTTP assertion: expected 204 to be 401.
+
+KILLED  Skip closing the raw WebSocket upgrade socket on EOF
+  local-board-admission.test.ts -t 'enforces closed_socket'
+  WebSocket assertion: expected 403 to be 101 for the waiting operator.
