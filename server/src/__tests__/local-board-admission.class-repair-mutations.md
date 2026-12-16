@@ -7,7 +7,7 @@
 ## Pilot record
 
 - First grade: 26 survivors: 9 boundary, 4 masked oracle, 7 fixture, 5 unenumerated path, 1 equivalent. Round: first and only class repair; rounds to GO not yet observed. F1 same family and F5 external provider startup failures require independent disposition; do not claim them repaired by tests.
-- Eight worker operators, all 26 reported survivors, the prior N12 timeout case, and three previously killed deadline/concurrency probes give **38 distinct rows**. Disposition: **36 killed by assertion, 2 equivalent, 0 unexplained survivors, 0 not-run/error**. Worker mutation execution: 6.06 minutes (controls included).
+- Eight worker operators, all 26 reported survivors, the prior N12 timeout case, and three previously killed deadline/concurrency probes give **38 distinct rows**. Disposition: **36 killed by assertion, 1 equivalent, 1 unresolved survivor, 0 not-run/error**. Worker mutation execution: 6.06 minutes (controls included).
 - The changed-path case where unread WebSocket data delays EOF is explicitly a pre-existing residual; the independent raw WebSocket test also proves the untouched pre-proof ping yields 101 plus pong after proof. No full product or live macOS validation was run in this class repair round.
 
 | ID | First-grade survivor class | Unmodified control | Mutated result |
@@ -46,7 +46,7 @@
 | N33 | F | 3 pass, exit 0 | killed-by-assertion; 2 pass, 1 fail, exit 1 |
 | N34 | F | 3 pass, exit 0 | killed-by-assertion; 2 pass, 1 fail, exit 1 |
 | N37 | B | 1 pass, exit 0 | killed-by-assertion; 0 pass, 1 fail, exit 1 |
-| N38 | U | 4 pass, exit 0 | equivalent; 4 pass, 0 fail, exit 0 |
+| N38 | U | 4 pass, exit 0 | unresolved survivor; 4 pass, 0 fail, exit 0 |
 | N39 | B | 4 pass, exit 0 | killed-by-assertion; 2 pass, 2 fail, exit 1 |
 | N40 | U | 4 pass, exit 0 | killed-by-assertion; 3 pass, 1 fail, exit 1 |
 | T08 | F | 16 pass, exit 0 | killed-by-assertion; 8 pass, 0 fail, exit 1 |
@@ -478,7 +478,7 @@ Selection: `server/src/__tests__/local-agent-process-boundary.test.ts`, `-t 'fin
 ```
 - local process identification finds the client socket in a Linux TCP table — AssertionError: expected { inode: '888', uid: 1000 } to deeply equal { inode: '222', uid: 1000 }
 
-### N38 — equivalent
+### N38 — unresolved survivor
 
 Selection: `server/src/__tests__/local-board-admission.test.ts`, `-t 'keeps pending upgrade bytes intact|enforces closed_socket'`. Paired control `control-20`: 4 passed, exit 0.
 
@@ -487,7 +487,7 @@ Selection: `server/src/__tests__/local-board-admission.test.ts`, `-t 'keeps pend
 -socket.on("readable", readUpgradeEof);
 +void readUpgradeEof;
 ```
-On the supported Node 24 stream, removal of the read(0) notification hook leaves the checked behavior unchanged: native TCP EOF settles the empty stream; buffered frames remain unread until WebSocket activation, and the existing buffered-EOF limit still applies. This covers empty close, six-byte buffered frame with 101+pong, and buffered half-close with no admission. No broader platform equivalence is asserted.
+The exact N38 mutation remains an unresolved survivor. In a supplementary real loopback test named `closes an empty raw upgrade on graceful FIN while proof is held`, run in Linux Docker on Node 24.22.3 with 4 CPUs and 8 GiB, the unmodified control passed 1 test with exit 0 and removing only the `readable` watcher also passed 1 test with exit 0. Removing only `socket.once("end", closeOnUpgradeEof)` while preserving the `readable` watcher failed 1 test with exit 1: `server closes the empty upgrade after FIN and before proof resolves: expected false to be true`. This discriminator is not an N38 kill or an additional inventory row.
 
 ### N39 — killed-by-assertion
 
