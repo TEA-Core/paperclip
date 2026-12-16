@@ -75,4 +75,40 @@ describe("startup host-restart sweep failure log site", () => {
       message,
     );
   });
+
+  // Every read of `cause` yields an Error the walk has never seen, so only the depth bound can end the
+  // walk. A transient-looking driver code sits far down the chain: a walk that runs past the bound reaches it.
+  function expandingCauseFailure(driverCodeAtRead: number): { failure: Error; causeReads: () => number } {
+    let reads = 0;
+    const readCause = (): Error => {
+      reads += 1;
+      if (reads === driverCodeAtRead) return new PostgresError();
+      const next = new Error("startup sweep failed");
+      Object.defineProperty(next, "cause", { get: readCause });
+      return next;
+    };
+    const failure = new Error("startup sweep failed");
+    Object.defineProperty(failure, "cause", { get: readCause });
+    return { failure, causeReads: () => reads };
+  }
+
+  it("stops the cause walk at the depth bound in the startup failure log", () => {
+    const { failure, causeReads } = expandingCauseFailure(10_000);
+    logStartupHostRestartSweepFailure(failure);
+    expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+      { errorClass: "Error", errorCode: "other" },
+      expect.stringContaining("startup host-restart strand sweep failed"),
+    );
+    expect(causeReads()).toBeLessThan(10_000);
+  });
+
+  it("still reports a driver code that the cause walk reaches within the depth bound in the startup failure log", () => {
+    const { failure, causeReads } = expandingCauseFailure(1);
+    logStartupHostRestartSweepFailure(failure);
+    expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+      { errorClass: "Error", errorCode: "CONNECTION_CLOSED" },
+      expect.stringContaining("startup host-restart strand sweep failed"),
+    );
+    expect(causeReads()).toBe(1);
+  });
 });
