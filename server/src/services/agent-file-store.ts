@@ -82,6 +82,17 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
       content: await readInstructionBytes(candidateRoot, entryFile) ?? Buffer.alloc(0),
     });
   };
+  const captureValidatedLocalFiles = async () => {
+    const manifest = await cachedAgentFileManifest(root);
+    const bytes = await readInstructionBytes(root, entryFile);
+    const captured = manifest.entries.find(([relative]) => relative === entryFile)?.[1];
+    if ((bytes === null) !== (captured === undefined)
+      || (bytes !== null && (captured?.kind !== "file" || captured.hash !== fileHash(bytes)))) {
+      throw new Error("Agent files changed during local adoption");
+    }
+    assertRoutersManifestEntryAllowed({ companyId: agent.companyId, agentId: agent.id, entryFile, content: bytes ?? Buffer.alloc(0) });
+    return manifest;
+  };
   if (await restoreDurableAgentFiles(tx, agent, root, validateEntry)) return root;
   const storedRoot = agent.adapterConfig.instructionsRootPath;
   if (durableAgentFilesEnabled() && typeof storedRoot === "string"
@@ -100,8 +111,8 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   });
   if (adopted !== null) {
     if (JSON.parse(adopted).schema !== AGENT_FILES_CONTRACT) throw new Error("Unsupported agent file contract");
-    await validateEntry(root);
-    await persistDurableAgentFiles(tx, agent, root, true);
+    const manifest = await captureValidatedLocalFiles();
+    await persistDurableAgentFiles(tx, agent, root, true, new Map(), manifest);
     return root;
   }
   const legacy = await tx.select({ entryFile: agentInstructionHeads.entryFile, contentBase64: agentInstructionRevisions.contentBase64 })
@@ -115,8 +126,8 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     await materializeInstructionBytes(root, entry.entryFile, content, { gid });
   }
   await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT })), { privateFile: true, gid });
-  await validateEntry(root);
-  await persistDurableAgentFiles(tx, agent, root, true);
+  const manifest = await captureValidatedLocalFiles();
+  await persistDurableAgentFiles(tx, agent, root, true, new Map(), manifest);
   return root;
 }
 

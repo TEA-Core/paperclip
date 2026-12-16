@@ -32,6 +32,7 @@ if (!mainTip) {
   }
 }
 
+const identities = new Set();
 const routers = sources.routers.map((entry) => {
   if (typeof entry?.agentId !== "string" || !uuid.test(entry.agentId)
     || typeof entry?.companyId !== "string" || !uuid.test(entry.companyId)
@@ -40,7 +41,22 @@ const routers = sources.routers.map((entry) => {
     console.error(`routers-manifest.sources.json: bad router entry: ${JSON.stringify(entry)}`);
     process.exit(1);
   }
-  const bytes = fs.readFileSync(path.join(root, entry.sourcePath));
+  const companyId = entry.companyId.toLowerCase(), agentId = entry.agentId.toLowerCase();
+  const identity = `${companyId}:${agentId}`;
+  if (identities.has(identity)) {
+    console.error(`routers-manifest.sources.json: duplicate router identity: ${identity}`);
+    process.exit(1);
+  }
+  identities.add(identity);
+  const normalizedSourcePath = entry.sourcePath.replaceAll("\\", "/");
+  const sourceFile = path.resolve(root, normalizedSourcePath);
+  const relativeSource = path.relative(root, sourceFile);
+  if (path.posix.isAbsolute(normalizedSourcePath) || path.win32.isAbsolute(entry.sourcePath)
+    || relativeSource === ".." || relativeSource.startsWith(`..${path.sep}`) || path.isAbsolute(relativeSource)) {
+    console.error(`routers-manifest.sources.json: sourcePath escapes repository: ${entry.sourcePath}`);
+    process.exit(1);
+  }
+  const bytes = fs.readFileSync(sourceFile);
   return {
     companyId: entry.companyId,
     agentId: entry.agentId,

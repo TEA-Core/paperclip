@@ -50,12 +50,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function parseRoutersManifestSources(raw: unknown): RoutersManifestSources | null {
   if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.routers)) return null;
   const routers: RoutersManifestSourceEntry[] = [];
+  const identities = new Set<string>();
   for (const entry of raw.routers) {
     if (!isRecord(entry) || typeof entry.agentId !== "string" || !UUID.test(entry.agentId)
       || typeof entry.companyId !== "string" || !UUID.test(entry.companyId)
       || (entry.label !== undefined && typeof entry.label !== "string")
       || typeof entry.sourcePath !== "string" || !entry.sourcePath) return null;
-    routers.push({ companyId: entry.companyId.toLowerCase(), agentId: entry.agentId.toLowerCase(),
+    const companyId = entry.companyId.toLowerCase(), agentId = entry.agentId.toLowerCase();
+    const identity = `${companyId}:${agentId}`;
+    if (identities.has(identity)) return null;
+    identities.add(identity);
+    routers.push({ companyId, agentId,
       ...(entry.label === undefined ? {} : { label: entry.label }), sourcePath: entry.sourcePath });
   }
   return { version: 1, routers };
@@ -65,6 +70,7 @@ export function parseRoutersManifest(raw: unknown): RoutersManifest | null {
   if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.routers)
     || typeof raw.mainTip !== "string" || typeof raw.updatedAt !== "string" || typeof raw.updatedBy !== "string") return null;
   const routers: RoutersManifestEntry[] = [];
+  const identities = new Set<string>();
   for (const entry of raw.routers) {
     if (!isRecord(entry) || typeof entry.agentId !== "string" || !UUID.test(entry.agentId)
       || typeof entry.companyId !== "string" || !UUID.test(entry.companyId)
@@ -72,7 +78,11 @@ export function parseRoutersManifest(raw: unknown): RoutersManifest | null {
       || typeof entry.sourcePath !== "string" || !entry.sourcePath
       || typeof entry.entryFile !== "string" || !entry.entryFile
       || typeof entry.sha256 !== "string" || !SHA256_HEX.test(entry.sha256)) return null;
-    routers.push({ companyId: entry.companyId.toLowerCase(), agentId: entry.agentId.toLowerCase(),
+    const companyId = entry.companyId.toLowerCase(), agentId = entry.agentId.toLowerCase();
+    const identity = `${companyId}:${agentId}`;
+    if (identities.has(identity)) return null;
+    identities.add(identity);
+    routers.push({ companyId, agentId,
       ...(entry.label === undefined ? {} : { label: entry.label }), sourcePath: entry.sourcePath,
       entryFile: entry.entryFile, sha256: entry.sha256 });
   }

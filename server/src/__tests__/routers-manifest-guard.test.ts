@@ -55,6 +55,8 @@ const orderingHooks = vi.hoisted(() => ({
   sourceScans: 0,
   failPersist: false,
   failCleanup: false,
+  adoptionMutationRoot: null as string | null,
+  publishedAdoptionManifest: null as { entries: Array<[string, { kind: string; hash?: string }]> } | null,
 }));
 const guardFixturePaths = vi.hoisted(() => ({ sourcesPath: "", manifestPath: "" }));
 
@@ -84,6 +86,12 @@ vi.mock("../services/agent-file-durability.js", async (importOriginal) => {
       if (orderingHooks.failPersist) {
         orderingHooks.failPersist = false;
         throw new Error("injected durable persistence failure");
+      }
+      if (orderingHooks.adoptionMutationRoot === args[2]) {
+        await fs.writeFile(path.join(args[2], "AGENTS.md"), "# Concurrent replacement\n");
+        orderingHooks.publishedAdoptionManifest = args[5] ?? null;
+        orderingHooks.adoptionMutationRoot = null;
+        return;
       }
       return actual.persistDurableAgentFiles(...args);
     },
@@ -176,7 +184,7 @@ function fixtureManifest(companyId = UNIT_COMPANY_ID, agentId = UNIT_AGENT_ID, m
       companyId,
       agentId,
       label: "Fixture Router",
-      sourcePath: "fixtures/router-AGENTS.md",
+      sourcePath: "fixtures/AGENTS.md",
       entryFile: "AGENTS.md",
       sha256: sha256(APPROVED),
     }],
@@ -273,7 +281,7 @@ describe("routers manifest guard (unit)", () => {
     const manifestPath = path.join(dir, "manifest.json");
     await fs.writeFile(sourcesPath, JSON.stringify({
       version: 1,
-      routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, label: "Fixture Router", sourcePath: "fixtures/router-AGENTS.md" }],
+      routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, label: "Fixture Router", sourcePath: "fixtures/AGENTS.md" }],
     }));
     await fs.writeFile(manifestPath, JSON.stringify(fixtureManifest()));
     const input = { companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, entryFile: "AGENTS.md", content: Buffer.from(APPROVED) };
@@ -305,7 +313,7 @@ describe("routers manifest guard (unit)", () => {
     const manifestPath = path.join(dir, "manifest.json");
     await fs.writeFile(sourcesPath, JSON.stringify({
       version: 1,
-      routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/router-AGENTS.md" }],
+      routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/AGENTS.md" }],
     }));
     const manifest = fixtureManifest();
     manifest.routers[0]!.entryFile = "OTHER.md";
@@ -322,7 +330,7 @@ describe("routers manifest guard (unit)", () => {
     const sourcesPath = path.join(dir, "sources.json");
     const manifestPath = path.join(dir, "manifest.json");
     await fs.writeFile(sourcesPath, JSON.stringify({ version: 1, routers: [{
-      companyId: UNIT_COMPANY_ID.toUpperCase(), agentId: UNIT_AGENT_ID.toUpperCase(), sourcePath: "fixtures/router-AGENTS.md",
+      companyId: UNIT_COMPANY_ID.toUpperCase(), agentId: UNIT_AGENT_ID.toUpperCase(), sourcePath: "fixtures/AGENTS.md",
     }] }));
     const manifest = fixtureManifest();
     manifest.routers[0]!.companyId = UNIT_COMPANY_ID.toUpperCase();
@@ -334,11 +342,47 @@ describe("routers manifest guard (unit)", () => {
       .toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } }));
   });
 
+  it("rejects duplicate normalized identities in both router artifacts", () => {
+    const companyId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const agentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const source = { companyId, agentId, sourcePath: "fixtures/AGENTS.md" };
+    expect(parseRoutersManifestSources({ version: 1, routers: [source, {
+      ...source, companyId: companyId.toUpperCase(), agentId: agentId.toUpperCase(),
+    }] })).toBeNull();
+    const manifest = fixtureManifest(companyId, agentId);
+    manifest.routers.push({ ...manifest.routers[0]!, companyId: companyId.toUpperCase(), agentId: agentId.toUpperCase() });
+    expect(parseRoutersManifest(manifest)).toBeNull();
+  });
+
+  it("generator rejects duplicate identities and source paths outside its repository", async () => {
+    const makeFixture = async (routers: unknown[]) => {
+      const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "routers-generator-"));
+      await fs.mkdir(path.join(fixtureRoot, "scripts"), { recursive: true });
+      await fs.mkdir(path.join(fixtureRoot, "fixtures"), { recursive: true });
+      const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
+      await fs.copyFile(path.join(repoRoot, "scripts/update-routers-manifest.mjs"), path.join(fixtureRoot, "scripts/update-routers-manifest.mjs"));
+      await fs.writeFile(path.join(fixtureRoot, "routers-manifest.sources.json"), JSON.stringify({ version: 1, routers }));
+      await fs.writeFile(path.join(fixtureRoot, "fixtures/AGENTS.md"), APPROVED);
+      return fixtureRoot;
+    };
+    const companyId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const agentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const source = { companyId, agentId, sourcePath: "fixtures/AGENTS.md" };
+    const duplicateRoot = await makeFixture([source, { ...source, companyId: companyId.toUpperCase(), agentId: agentId.toUpperCase() }]);
+    await expect(execFileAsync(process.execPath, [path.join(duplicateRoot, "scripts/update-routers-manifest.mjs")], {
+      cwd: duplicateRoot, env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "f".repeat(40) },
+    })).rejects.toMatchObject({ stderr: expect.stringContaining("duplicate router identity") });
+    const escapeRoot = await makeFixture([{ ...source, sourcePath: "../outside.md" }]);
+    await expect(execFileAsync(process.execPath, [path.join(escapeRoot, "scripts/update-routers-manifest.mjs")], {
+      cwd: escapeRoot, env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "f".repeat(40) },
+    })).rejects.toMatchObject({ stderr: expect.stringContaining("sourcePath escapes repository") });
+  });
+
   it("scopes router membership to the listed company", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-company-"));
     const sourcesPath = path.join(dir, "sources.json");
     await fs.writeFile(sourcesPath, JSON.stringify({ version: 1, routers: [{
-      companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/router-AGENTS.md",
+      companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/AGENTS.md",
     }] }));
     expect(() => assertRoutersManifestEntryAllowed({
       companyId: "33333333-3333-4333-8333-333333333333", agentId: UNIT_AGENT_ID,
@@ -374,7 +418,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     fixtureManifestPath = path.join(fixtureDir, "manifest.json");
     await fs.writeFile(fixtureSourcesPath, JSON.stringify({
       version: 1,
-      routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/router-AGENTS.md" }],
+      routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/AGENTS.md" }],
     }));
     await fs.writeFile(fixtureManifestPath, JSON.stringify(fixtureManifest()));
     guardFixturePaths.sourcesPath = fixtureSourcesPath;
@@ -409,7 +453,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     companyId = randomUUID(); agentId = randomUUID(); plainAgentId = randomUUID();
     actorId = randomUUID(); userId = randomUUID(); runId = randomUUID();
     await fs.writeFile(fixtureSourcesPath, JSON.stringify({ version: 1, routers: [{
-      companyId, agentId, label: "Fixture Router", sourcePath: "fixtures/router-AGENTS.md",
+      companyId, agentId, label: "Fixture Router", sourcePath: "fixtures/AGENTS.md",
     }] }));
     await fs.writeFile(fixtureManifestPath, JSON.stringify(fixtureManifest(companyId, agentId)));
     await db.insert(companies).values({ id: companyId, name: "Manifest tests", issuePrefix: randomUUID().slice(0, 8) });
@@ -437,6 +481,8 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     orderingHooks.sourceScans = 0;
     orderingHooks.failPersist = false;
     orderingHooks.failCleanup = false;
+    orderingHooks.adoptionMutationRoot = null;
+    orderingHooks.publishedAdoptionManifest = null;
   });
 
   const target = () => ({ companyId, agentId });
@@ -737,6 +783,32 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       else process.env.PAPERCLIP_DURABLE_AGENT_FILES = prior;
     }
     expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
+  it.each([
+    ["existing-marker", true],
+    ["first-time", false],
+  ])("%s local adoption publishes the validated snapshot when the entry changes concurrently", async (_name, existingMarker) => {
+    const markerRoot = path.join(path.dirname(root), "file-sync");
+    await fs.rm(markerRoot, { recursive: true, force: true });
+    if (existingMarker) {
+      await fs.mkdir(markerRoot, { recursive: true });
+      await fs.writeFile(path.join(markerRoot, "adopted.json"), JSON.stringify({ schema: AGENT_FILES_CONTRACT }));
+    }
+    await fs.writeFile(path.join(root, entryFile), APPROVED);
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const prior = process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+    process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
+    orderingHooks.adoptionMutationRoot = root;
+    try {
+      await expect(db.transaction(tx => adoptAgentFiles(tx, router!))).resolves.toBe(root);
+    } finally {
+      if (prior === undefined) delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+      else process.env.PAPERCLIP_DURABLE_AGENT_FILES = prior;
+    }
+    expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe("# Concurrent replacement\n");
+    const publishedEntry = orderingHooks.publishedAdoptionManifest?.entries.find(([relative]) => relative === entryFile)?.[1];
+    expect(publishedEntry).toMatchObject({ kind: "file", hash: sha256(APPROVED) });
   });
 
   it("bundle conversion validates exported entry bytes and leaves unlisted agents unaffected", async () => {

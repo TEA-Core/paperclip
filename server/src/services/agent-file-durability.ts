@@ -10,7 +10,7 @@ import { agentFileRoots, type Db, type DurableAgentFileEntry } from "@paperclipa
 import { HttpError } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
 import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";
-import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
+import { cachedAgentFileManifest, type AgentFileManifest } from "./agent-file-checkpoints.js";
 import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENTRIES, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -283,11 +283,11 @@ export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: s
 /** Publish immutable bytes before the database head. A failed/uncertain database
  * commit never removes uploaded bytes that may have become authoritative. */
 export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: string, importingLegacy = false,
-  prepared: PreparedAgentFileObjects = new Map()) {
+  prepared: PreparedAgentFileObjects = new Map(), capturedManifest?: AgentFileManifest) {
   const [previous] = await tx.select().from(agentFileRoots).where(where(owner));
   if (!previous && !durableAgentFilesEnabled()) return;
   const service = storage();
-  const manifest = await cachedAgentFileManifest(root);
+  const manifest = capturedManifest ?? await cachedAgentFileManifest(root);
   if (!importingLegacy) {
     if (manifest.entries.length > MAX_AGENT_DIRECTORY_ENTRIES) throw new AgentFileLimitError("Agent directory exceeds the 100,000-entry limit (files and folders)");
     let total = 0;
