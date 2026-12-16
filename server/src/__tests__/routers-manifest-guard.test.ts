@@ -288,6 +288,24 @@ describe("routers manifest guard (unit)", () => {
     expect(await fs.readFile(manifestPath, "utf8")).toBe(content);
     expect(after.mtimeMs).toBe(before.mtimeMs);
     expect(checked.stdout).toContain("routers-manifest.json is up to date.");
+
+    const changedEntry = `${APPROVED}x`;
+    const changedTip = "d".repeat(40);
+    await fs.writeFile(path.join(fixtureRoot, source.sourcePath), changedEntry);
+    await execFileAsync(process.execPath, [scriptPath], {
+      cwd: fixtureRoot,
+      env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: changedTip },
+    });
+    const changedManifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+    expect(changedManifest.mainTip).toBe(changedTip);
+    expect(changedManifest.routers).toEqual([
+      expect.objectContaining({
+        companyId: source.companyId,
+        agentId: source.agentId,
+        sourcePath: source.sourcePath,
+        sha256: sha256(changedEntry),
+      }),
+    ]);
   });
 
   it("lets a non-router agent through even when the manifest is missing", async () => {
