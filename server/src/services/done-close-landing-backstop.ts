@@ -112,6 +112,7 @@ export const DONE_CLOSE_LANDING_DRAFT_STRANDED_ACTION = "issue.done_close_landin
 // done. This row is the only record for that disposition (mirrors the
 // superseded-carrier ledger: an audit row, no status change).
 export const DONE_CLOSE_LANDING_ATTRIBUTED_ACTION = "issue.done_close_landing_attributed";
+const CROSS_REPO_REPORTED_ACTION = "issue.done_close_landing_cross_repo_reported";
 const DECISION_CARRIED_SKIP_REASON_PREFIX = "open_linked_prs_decision_carried:";
 const SKIPPED_ACTION = "issue.done_transition_guard_skipped";
 const TIER1_CLOSE_ACTION = "issue.done_transition_tier1_close";
@@ -644,6 +645,7 @@ export function createDoneCloseLandingBackstopService(
       .where(
         and(
           eq(activityLog.entityType, "issue"),
+          eq(activityLog.companyId, issue.companyId),
           inArray(
             activityLog.action,
             [
@@ -654,17 +656,10 @@ export function createDoneCloseLandingBackstopService(
               DONE_CLOSE_LANDING_ATTRIBUTED_ACTION,
               DONE_CLOSE_LANDING_REENQUEUE_REFUSED_ACTION,
               DONE_CLOSE_LANDING_DRAFT_STRANDED_ACTION,
+              CROSS_REPO_REPORTED_ACTION,
             ],
           ),
-          // This card's own rows (per-card ledger) OR any company row that
-          // dispositions one of this card's PRs (PR-scoped shared bound).
-          or(
-            eq(activityLog.entityId, issue.id),
-            and(
-              eq(activityLog.companyId, issue.companyId),
-              inArray(prText, prKeys),
-            ),
-          ),
+          or(eq(activityLog.entityId, issue.id), inArray(prText, prKeys)),
         ),
       );
     // Per-card ledger: only THIS card's confirmed/failed rows count, so a sibling
@@ -712,6 +707,12 @@ export function createDoneCloseLandingBackstopService(
         .map((r) => readString(readRecord(r.details)?.pr))
         .filter((value): value is string => value !== null),
     );
+    const crossRepoReports = new Set<string>();
+    for (const row of existing) {
+      if (row.action !== CROSS_REPO_REPORTED_ACTION || row.entityId !== issue.id) continue;
+      const prKey = readString(readRecord(row.details)?.pr);
+      if (prKey !== null) crossRepoReports.add(prKey.toLowerCase());
+    }
     // PR-scoped bound: count prior re-enqueues across the whole company for each
     // of this card's PRs, so MAX_REENQUEUE_ATTEMPTS caps TOTAL re-enqueues per PR
     // regardless of how many `done` cards link it.
@@ -1004,6 +1005,58 @@ export function createDoneCloseLandingBackstopService(
       if (!cardParked) return;
     }
 
+    const classifyDelivery = async (
+      pr: LinkedPullRequest,
+      prKey: string,
+      state: MeasuredPullRequestState,
+    ): Promise<{ foreign: boolean; refusal: string | null }> => {
+      const delivery = await narrowToDelivered(db, issue.companyId, issue.id, [pr]);
+      if (delivery.outcome !== "identity-unresolved") {
+        const resolved = delivery.outcome === "not-delivered"
+          ? delivery.deliveryRepo
+          : delivery.delivered[0];
+        if (!resolved) return { foreign: false, refusal: null };
+        const resolvedRepo = { owner: resolved.owner, repo: resolved.repo };
+        const headRepo = `${pr.owner}/${pr.repo}`;
+        const deliveryRepo = `${resolvedRepo.owner}/${resolvedRepo.repo}`;
+        const reason = notDeliveredReasonForPr(
+          pr,
+          resolvedRepo,
+          delivery.deliveryBranch,
+          delivery.outcome === "not-delivered" ? delivery.requiredIdentifier : null,
+        );
+        if (headRepo.toLowerCase() !== deliveryRepo.toLowerCase()) {
+          const reportKey = prKey.toLowerCase();
+          if (!crossRepoReports.has(reportKey)) {
+            await logActivity(db, {
+              companyId: issue.companyId,
+              actorType: "system",
+              actorId: DONE_CLOSE_LANDING_ACTOR_ID,
+              action: CROSS_REPO_REPORTED_ACTION,
+              entityType: "issue",
+              entityId: issue.id,
+              issueId: issue.id,
+              details: {
+                identifier: issue.identifier ?? null,
+                pr: prKey,
+                prState: state,
+                disposition: "cross_repo_report_only",
+                headRepo,
+                deliveryRepo,
+                reason,
+                skipReason: skipReason ?? null,
+                refusal: isArmingRefusal,
+              },
+            });
+            crossRepoReports.add(reportKey);
+          }
+          return { foreign: true, refusal: null };
+        }
+        if (delivery.outcome === "not-delivered") return { foreign: false, refusal: reason };
+      }
+      return { foreign: false, refusal: null };
+    };
+
     for (const { pr, prKey, state, draft, closedAt } of measured) {
       if (alreadyFailed.has(prKey) || alreadyConfirmed.has(prKey)) continue;
       const foreignDraft = state === "open" && draft === true && !isOwnPr(pr);
@@ -1016,6 +1069,7 @@ export function createDoneCloseLandingBackstopService(
           counts.deferred += 1;
           continue;
         }
+        if ((await classifyDelivery(pr, prKey, state)).foreign) continue;
         await logActivity(db, {
           companyId: issue.companyId,
           actorType: "system",
@@ -1301,32 +1355,9 @@ export function createDoneCloseLandingBackstopService(
       // once exhausted let a still-open PR fall through to the _escalated path.
       const priorReenqueues = reenqueueCounts.get(prKey) ?? 0;
       const reenqueueExhausted = priorReenqueues >= MAX_REENQUEUE_ATTEMPTS;
-
-      // SUP-17133: delivery-repo guard. Merge-arming refuses to stamp a PR whose
-      // head repo is not this card's delivery repo (`notDeliveredReasonForPr`,
-      // ADR-091 D5), but the re-enqueue leg had no such check — it would call
-      // `enableAutoMerge` on the very PR arming had deliberately refused, and
-      // report the structural cross-repo case to the board as a token/API fault.
-      // Apply the IDENTICAL merge-arming predicate (single source of truth —
-      // `narrowToDelivered`), BEFORE any ejection/head/token/node-id/enableAutoMerge
-      // work, and spend no MAX_REENQUEUE_ATTEMPTS slot on a cross-repo head. A
-      // predicate that cannot be evaluated (`identity-unresolved`: the card has no
-      // resolvable delivery identity) preserves the pre-existing re-enqueue
-      // behaviour — it is never a silent widen to arming an unproven head.
-      let deliveryRefusal: { reason: string; headRepo: string; deliveryRepo: string } | null = null;
-      const delivery = await narrowToDelivered(db, issue.companyId, issue.id, [pr]);
-      if (delivery.outcome === "not-delivered") {
-        deliveryRefusal = {
-          reason: notDeliveredReasonForPr(
-            pr,
-            delivery.deliveryRepo,
-            delivery.deliveryBranch,
-            delivery.requiredIdentifier,
-          ),
-          headRepo: `${pr.owner}/${pr.repo}`,
-          deliveryRepo: `${delivery.deliveryRepo.owner}/${delivery.deliveryRepo.repo}`,
-        };
-      }
+      const deliveryClassification = await classifyDelivery(pr, prKey, state);
+      if (deliveryClassification.foreign) continue;
+      const deliveryRefusal = deliveryClassification.refusal;
 
       // SUP-15315: head-authorization gate. Set when the live head is positively
       // UNSTAMPED (refused); the pair then falls through to the escalation path
@@ -1420,13 +1451,8 @@ export function createDoneCloseLandingBackstopService(
         continue;
       }
 
-      // Escalate: the PR's head repo is not this card's delivery repo (SUP-17133,
-      // ADR-091 D5), the re-enqueue cap is exhausted (still open), the lane is
-      // closed, the re-enqueue attempt failed this tick, or the live head was
-      // positively UNSTAMPED (head-authorization refusal).
       const escalationReason = deliveryRefusal
-        ? deliveryRefusal.reason
-        : reenqueueExhausted
+        ?? (reenqueueExhausted
           ? `the PR has been re-enqueued ${priorReenqueues} times and is still open past the done-close grace window — the merge queue is not landing it (e.g. failing checks, conflicts, or it is behind the base branch)`
           : refusedHead
             ? refusedHead.reason
@@ -1434,7 +1460,7 @@ export function createDoneCloseLandingBackstopService(
               ? ejectionRefusal.reason
               : mergeArmingEnabled
                 ? "re-enqueue attempt failed (no resolvable GitHub token or API error)"
-                : "merge arming lane is closed for this company (mergeArmingEnabled=false) — no agent can re-enqueue the PR into the merge queue";
+                : "merge arming lane is closed for this company (mergeArmingEnabled=false) — no agent can re-enqueue the PR into the merge queue");
       counts.unarmable.push({ identifier: issue.identifier ?? issue.id, pr: prKey, reason: escalationReason });
       if (!alreadyEscalated.has(prKey)) {
         const reason = escalationReason;
@@ -1444,7 +1470,7 @@ export function createDoneCloseLandingBackstopService(
             unblockDescriptor: {
               owner: "board",
               action: deliveryRefusal
-                ? `File the deliverable under a project bound to ${deliveryRefusal.headRepo} (ADR-091 D5); ${prKey} is not this card's delivery repo (${deliveryRefusal.deliveryRepo}), so the backstop will not re-enqueue it`
+                ? `Land a PR that matches this card's delivery identity; ${deliveryRefusal}`
                 : reenqueueExhausted
                   ? `Fix and merge PR ${prKey} (re-enqueued ${MAX_REENQUEUE_ATTEMPTS}x, still not landing — check CI checks, conflicts, or rebase onto the base branch) or re-open the card`
                   : refusedHead
@@ -1458,7 +1484,7 @@ export function createDoneCloseLandingBackstopService(
         await deps.svc.addComment(
           issue.id,
           deliveryRefusal
-            ? `[Done-close landing] ${issue.identifier ?? "(unknown issue)"}: PR ${prKey} cannot be re-enqueued — ${deliveryRefusal.reason}. The backstop will not arm a merge on a PR this card did not deliver.`
+            ? `[Done-close landing] ${issue.identifier ?? "(unknown issue)"}: PR ${prKey} cannot be re-enqueued — ${deliveryRefusal}. The backstop will not arm a merge on a PR this card did not deliver.`
             : reenqueueExhausted
               ? `[Done-close landing] ${issue.identifier ?? "(unknown issue)"}: PR ${prKey} is still open past the done-close grace window after ${MAX_REENQUEUE_ATTEMPTS} re-enqueue attempts — the merge queue is not landing it (${reason}). Board/operator must fix the PR (checks/conflicts/rebase) and merge it, or re-open the card.`
               : refusedHead
