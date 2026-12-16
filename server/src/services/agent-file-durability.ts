@@ -11,6 +11,7 @@ import { HttpError } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
 import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest, type AgentFileManifest } from "./agent-file-checkpoints.js";
+import { workingCopyPermissions } from "./agent-file-permissions.js";
 import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENTRIES, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -40,8 +41,9 @@ function storage() {
 export async function invalidateAgentFileProjection(root: string) {
   await fs.rm(marker(root), { force: true });
 }
-export async function installCapturedAgentFileProjection(capturedRoot: string, projectionRoot: string) {
+export async function installCapturedAgentFileProjection(capturedRoot: string, projectionRoot: string, gid: number | null = null) {
   const backup = `${projectionRoot}.replaced-${randomUUID()}`;
+  await workingCopyPermissions(capturedRoot, gid);
   await invalidateAgentFileProjection(projectionRoot);
   let moved = false;
   try {
@@ -301,9 +303,13 @@ export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: s
 /** Publish immutable bytes before the database head. A failed/uncertain database
  * commit never removes uploaded bytes that may have become authoritative. */
 export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: string, importingLegacy = false,
-  prepared: PreparedAgentFileObjects = new Map(), capturedManifest?: AgentFileManifest, projectionRoot = root) {
+  prepared: PreparedAgentFileObjects = new Map(), capturedManifest?: AgentFileManifest, projectionRoot = root,
+  projectionGid: number | null = null) {
   const [previous] = await tx.select().from(agentFileRoots).where(where(owner));
-  if (!previous && !durableAgentFilesEnabled()) return;
+  if (!previous && !durableAgentFilesEnabled()) {
+    if (projectionRoot !== root) await installCapturedAgentFileProjection(root, projectionRoot, projectionGid);
+    return;
+  }
   const service = storage();
   const manifest = capturedManifest ?? await cachedAgentFileManifest(root);
   if (!importingLegacy) {
@@ -332,7 +338,7 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     entries.push({ path: relative, kind: "file", mode: entry.mode, size: entry.size, sha256: entry.hash, objectKey });
   }
   if (previous && JSON.stringify(previous.entries) === JSON.stringify(entries)) {
-    if (projectionRoot !== root) await installCapturedAgentFileProjection(root, projectionRoot);
+    if (projectionRoot !== root) await installCapturedAgentFileProjection(root, projectionRoot, projectionGid);
     await mark(projectionRoot, previous.generation);
     return;
   }
@@ -345,6 +351,6 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   }
   await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id, generation, entries })
     .onConflictDoUpdate({ target: [agentFileRoots.companyId, agentFileRoots.agentId], set: { generation, entries, updatedAt: new Date() } });
-  if (projectionRoot !== root) await installCapturedAgentFileProjection(root, projectionRoot);
+  if (projectionRoot !== root) await installCapturedAgentFileProjection(root, projectionRoot, projectionGid);
   await mark(projectionRoot, generation);
 }

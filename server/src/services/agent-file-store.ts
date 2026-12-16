@@ -113,7 +113,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     if (JSON.parse(adopted).schema !== AGENT_FILES_CONTRACT) throw new Error("Unsupported agent file contract");
     const snapshot = await captureValidatedLocalFiles();
     try {
-      await persistDurableAgentFiles(tx, agent, snapshot.root, true, new Map(), snapshot.manifest, root);
+      await persistDurableAgentFiles(tx, agent, snapshot.root, true, new Map(), snapshot.manifest, root, gid);
     } finally { await snapshot.cleanup(); }
     return root;
   }
@@ -130,7 +130,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT })), { privateFile: true, gid });
   const snapshot = await captureValidatedLocalFiles();
   try {
-    await persistDurableAgentFiles(tx, agent, snapshot.root, true, new Map(), snapshot.manifest, root);
+    await persistDurableAgentFiles(tx, agent, snapshot.root, true, new Map(), snapshot.manifest, root, gid);
   } finally { await snapshot.cleanup(); }
   return root;
 }

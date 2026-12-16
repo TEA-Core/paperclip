@@ -88,9 +88,11 @@ vi.mock("../services/agent-file-durability.js", async (importOriginal) => {
       }
       if (orderingHooks.adoptionMutationRoot === args[6]) {
         await fs.writeFile(path.join(args[6], "AGENTS.md"), "# Concurrent replacement\n");
-        await actual.installCapturedAgentFileProjection(args[2], args[6]);
         orderingHooks.adoptionMutationRoot = null;
-        return;
+        if (process.env.PAPERCLIP_DURABLE_AGENT_FILES === "true") {
+          await actual.installCapturedAgentFileProjection(args[2], args[6], args[7]);
+          return;
+        }
       }
       return actual.persistDurableAgentFiles(...args);
     },
@@ -792,9 +794,11 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
   });
 
   it.each([
-    ["existing-marker", true],
-    ["first-time", false],
-  ])("%s local adoption publishes the validated snapshot when the entry changes concurrently", async (_name, existingMarker) => {
+    ["existing-marker durable", true, true],
+    ["first-time durable", false, true],
+    ["existing-marker non-durable", true, false],
+    ["first-time non-durable", false, false],
+  ])("%s local adoption publishes the validated snapshot when the entry changes concurrently", async (_name, existingMarker, durable) => {
     const markerRoot = path.join(path.dirname(root), "file-sync");
     await fs.rm(markerRoot, { recursive: true, force: true });
     if (existingMarker) {
@@ -802,9 +806,11 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       await fs.writeFile(path.join(markerRoot, "adopted.json"), JSON.stringify({ schema: AGENT_FILES_CONTRACT }));
     }
     await fs.writeFile(path.join(root, entryFile), APPROVED);
+    const rootMode = (await fs.stat(root)).mode & 0o7777;
     const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
     const prior = process.env.PAPERCLIP_DURABLE_AGENT_FILES;
-    process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
+    if (durable) process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
+    else delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
     orderingHooks.adoptionMutationRoot = root;
     try {
       await expect(db.transaction(tx => adoptAgentFiles(tx, router!))).resolves.toBe(root);
@@ -813,6 +819,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       else process.env.PAPERCLIP_DURABLE_AGENT_FILES = prior;
     }
     expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe(APPROVED);
+    expect((await fs.stat(root)).mode & 0o7777).toBe(rootMode);
   });
 
   it("bundle conversion validates exported entry bytes and leaves unlisted agents unaffected", async () => {
