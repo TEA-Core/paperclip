@@ -39,6 +39,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { runApprovalStatusReconcilerTick } from "../services/approval-status-reconciler.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import type * as GitHubFetch from "../services/github-fetch.js";
@@ -3051,6 +3052,22 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
           certifiedAt: new Date().toISOString(),
           source: "no-pr-branch",
         }],
+        // The pending auto-merge take-back record: retryPendingAutoMergeDisarms
+        // selects cards on its presence and a release refuses while it is
+        // unsettled, so erasing it is consumer-visible, not cosmetic.
+        autoMergeDisarm: {
+          owner: "TEA-Core",
+          repo: "paperclip",
+          number: 42,
+          nodeId: "sandbox-pr",
+          headSha: "a".repeat(40),
+          reason: "authority changed",
+          since: new Date().toISOString(),
+          attempts: 1,
+          lastError: null,
+          lastAttemptAt: null,
+          state: "pending",
+        },
       };
       await db.update(issues).set({
         executionState: {
@@ -3063,6 +3080,7 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
       expect(approvalStatus.publishedHeadSha).toBe("a".repeat(40));
       expect(approvalStatus.approvedHeadSha).toBe("a".repeat(40));
       expect(approvalStatus.pendingCandidates).toEqual(priorApprovalStatus.pendingCandidates);
+      expect(approvalStatus.autoMergeDisarm).toEqual(priorApprovalStatus.autoMergeDisarm);
       expect(approvalStatus.finalDeliveryUncertified).toMatchObject({
         decisionId: (stored.executionState as { lastDecisionId: string }).lastDecisionId,
         reason: expect.stringContaining("no-pr"),
@@ -3086,6 +3104,63 @@ describeEmbeddedPostgres("issue execution-decisions read route (ADR-073 D4)", ()
         lastDecisionOutcome: "approved",
       });
       expect(fixture.writes).toEqual([]);
+    });
+
+    // End to end (RA round-3 T1'): the tag is produced by a real door's
+    // preflight, not seeded, then PR #42 is linked with a ready receipt, then
+    // the two later writers run. Neither may stamp the head the preflight
+    // never certified, and the receipt stays ready. Stamp eligibility ignores
+    // the pending post_merge stages, so this card is terminally approved and
+    // both writers reach their head_uncertified guard.
+    it.each(stageDoors)("%s: end to end, a later-linked ready PR is stamped by neither republish nor a reconciler tick (SUP-24814)", async (door) => {
+      const fixture = await pendingDelivery({ adr072: true, missing: true, mergeArmingEnabled: true });
+      const stored = await expectAdvanced(fixture, await approveAtDoor(fixture, door), door, 0);
+      const tag = approvalStatusOf(stored).finalDeliveryUncertified as { decisionId?: unknown; reason?: unknown } | undefined;
+      expect(tag?.decisionId).toBe((stored.executionState as { lastDecisionId?: unknown }).lastDecisionId);
+      expect(tag?.reason).toEqual(expect.stringContaining("no-pr:"));
+      expect(fixture.writes).toEqual([]);
+
+      const [object] = await db.insert(externalObjects).values({
+        companyId: fixture.company.id, providerKey: "github", objectType: "pull_request",
+        externalId: "TEA-Core/paperclip#pull/42", displayKey: "42", displayTitle: fixture.pr.title,
+        sanitizedCanonicalUrl: "https://github.com/TEA-Core/paperclip/pull/42",
+        canonicalIdentityHash: randomUUID(), data: fixture.pr,
+      }).returning();
+      await db.insert(externalObjectMentions).values({
+        companyId: fixture.company.id, sourceIssueId: fixture.issue.id, sourceKind: "description",
+        objectId: object!.id, providerKey: "github", detectorKey: "github_pr", objectType: "pull_request",
+        matchedTextRedacted: "delivery", sanitizedDisplayUrl: object!.sanitizedCanonicalUrl,
+        canonicalIdentityHash: randomUUID(), canonicalIdentity: {},
+      });
+      const [receipt] = await db.insert(issueDeliveryReceipts).values({
+        companyId: fixture.company.id, sourceIssueId: fixture.issue.id, provider: "github",
+        owner: "tea-core", repo: "paperclip", pullRequestNumber: fixture.pr.number,
+        headSha: fixture.pr.head.sha, branchName: fixture.pr.head.ref, sourceDeliveryRecord: { fixture: true },
+        recoveryReason: "authorized test publication", authorizedByActorType: "user",
+        authorizedByActorId: "board-user", idempotencyKey: `e2e-${fixture.issue.id}`, state: "ready",
+      }).returning();
+      await db.insert(issueDeliveryReceiptLinks).values({
+        companyId: fixture.company.id, receiptId: receipt!.id, sourceIssueId: fixture.issue.id,
+        externalObjectId: object!.id, provider: "github", owner: "tea-core", repo: "paperclip",
+        pullRequestNumber: fixture.pr.number, headSha: fixture.pr.head.sha,
+      });
+
+      // Every precondition the republish guard reads, read back before the call.
+      const before = await fixture.read();
+      expect(before.executionState).toMatchObject({ lastDecisionOutcome: "approved" });
+      expect((before.executionState as { lastDecisionId?: unknown }).lastDecisionId).toBe(tag?.decisionId);
+
+      const res = await request(createApp(db, boardActor(fixture.company)))
+        .post(`/api/issues/${fixture.issue.id}/merge-arming/republish`);
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body).toMatchObject({ outcome: "rejected", reason: "head_uncertified" });
+
+      const summary = await runApprovalStatusReconcilerTick(db);
+      expect(summary.republished).toBe(0);
+      expect(summary.skipped["head_uncertified"]).toBe(1);
+      expect(fixture.writes).toEqual([]);
+      expect((await receiptsOf(fixture)).map((entry) => entry.state)).toEqual(["ready"]);
+      expect(approvalStatusOf(await fixture.read()).publishedHeadSha).toBeUndefined();
     });
 
     it.each(stageDoors)("%s: still refuses the final-stage approve when the own PR is closed unmerged", async (door) => {
