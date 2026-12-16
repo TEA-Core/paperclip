@@ -2265,6 +2265,7 @@ describe("startServer feedback export wiring", () => {
   });
 
   it("sanitizes a transient host-restart sweep failure and continues startup", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
     const canaries = [
       "SECRET_STARTUP_CARD_TITLE_XYZ",
       "SECRET_STARTUP_CARD_DESCRIPTION_XYZ",
