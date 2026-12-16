@@ -38,7 +38,9 @@ New coverage in the same change:
 - The N9 fixture now also seeds a pending `autoMergeDisarm` record and
   asserts it survives the tag write. The retry sweep selects cards on that
   record's presence and a release refuses while it is unsettled, so losing
-  it is consumer-visible.
+  it is consumer-visible. A subset mutant that preserved the other prior
+  fields while dropping only `autoMergeDisarm` was killed only by this
+  assertion and survived when the assertion was removed.
 
 Residual RD3: `readUncertifiedFinalDelivery` in
 `server/src/services/merge-arming.ts` returns `undefined` for a tag object
