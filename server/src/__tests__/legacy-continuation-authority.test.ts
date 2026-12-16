@@ -184,7 +184,12 @@ describe("legacy continuation persisted authority", () => {
     // Enter through the sweep while the task is still in_progress, so the
     // old comment/attachment progress exemption cannot bypass exhaustion.
     await f.createRecovery().reconcileStrandedAssignedIssues();
-    expect(await f.runs()).toHaveLength(3);
+    const episodeAttempts = (await f.runs())
+      .map(run => run.contextSnapshot?.legacyDispositionEpisode)
+      .filter(episode => episode?.id === f.runId)
+      .map(episode => episode!.attempt)
+      .sort();
+    expect(episodeAttempts).toEqual([1, 2]);
     expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "board", attemptCount: 2 });
   });
 
