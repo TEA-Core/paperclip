@@ -835,6 +835,33 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(currentHash).not.toBeNull();
   });
 
+  it("refuses a bundle root switch to an unapproved same-named entry", async () => {
+    const externalRoot = await fs.mkdtemp(path.join(os.tmpdir(), "routers-external-unapproved-"));
+    await fs.writeFile(path.join(externalRoot, entryFile), `${APPROVED}x`);
+    const [routerBefore] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await expect(agentInstructionsService(db).updateBundle(routerBefore!, {
+      mode: "external", rootPath: externalRoot, requireExistingEntry: true,
+    })).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    const [routerAfter] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(routerAfter?.adapterConfig).toEqual(routerBefore?.adapterConfig);
+    expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
+  it("accepts a bundle root switch to an approved same-named entry", async () => {
+    const externalRoot = await fs.mkdtemp(path.join(os.tmpdir(), "routers-external-approved-"));
+    await fs.writeFile(path.join(externalRoot, entryFile), APPROVED);
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const switched = await agentInstructionsService(db).updateBundle(router!, {
+      mode: "external", rootPath: externalRoot, requireExistingEntry: true,
+    });
+    expect(switched.adapterConfig).toMatchObject({
+      instructionsBundleMode: "external",
+      instructionsRootPath: externalRoot,
+      instructionsEntryFile: entryFile,
+    });
+    expect(switched.bundle.entryFile).toBe(entryFile);
+  });
+
   it("the guard adds no database statements", async () => {
     const before = databaseStatementCount();
     assertRoutersManifestEntryAllowed({ companyId, agentId, entryFile, content: Buffer.from(APPROVED) });

@@ -714,7 +714,10 @@ export function agentInstructionsService(db?: Db) {
     const refreshedFiles = existingFiles.length === 0 ? await listFilesRecursive(nextRootPath) : existingFiles;
     // Selecting an existing file as the entry makes its current bytes the
     // entry content: a listed router must pass the same digest check.
-    if (input.entryFile && nextEntryFile !== state.entryFile && refreshedFiles.includes(nextEntryFile)) {
+    const entryLocationChanged = nextMode !== state.mode
+      || nextRootPath !== state.rootPath
+      || nextEntryFile !== state.entryFile;
+    if (entryLocationChanged && refreshedFiles.includes(nextEntryFile)) {
       assertRoutersManifestEntryAllowed({
         companyId: agent.companyId,
         agentId: agent.id,
