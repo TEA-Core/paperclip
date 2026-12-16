@@ -13,7 +13,8 @@
  * M10 apply captures a second snapshot -> "workspace apply merges only the captured snapshot"
  * M11 entry selection unguarded -> "selecting an existing supporting file as the entry validates its content"
  * M12 rename path unwrapped -> "rename path writes only the checked copy"
- * Result: 12 of 12 mutants killed.
+ * M13 environment manifest fallback restored -> "ignores hostile runtime manifest path overrides"
+ * Result: 13 of 13 mutants killed.
  */
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -53,7 +54,27 @@ const orderingHooks = vi.hoisted(() => ({
   flipSourceContentOnRescan: null as string | null,
   sourceScans: 0,
   failPersist: false,
+  failCleanup: false,
 }));
+const guardFixturePaths = vi.hoisted(() => ({ sourcesPath: "", manifestPath: "" }));
+
+vi.mock("../services/routers-manifest-guard.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/routers-manifest-guard.js")>();
+  const options = () => guardFixturePaths.sourcesPath && guardFixturePaths.manifestPath
+    ? { sourcesPath: guardFixturePaths.sourcesPath, manifestPath: guardFixturePaths.manifestPath }
+    : {};
+  return {
+    ...actual,
+    assertRoutersManifestEntryAllowed: (
+      input: Parameters<typeof actual.assertRoutersManifestEntryAllowed>[0],
+      explicit?: Parameters<typeof actual.assertRoutersManifestEntryAllowed>[1],
+    ) => actual.assertRoutersManifestEntryAllowed(input, explicit ?? options()),
+    checkedRoutersManifestBytes: (
+      input: Parameters<typeof actual.checkedRoutersManifestBytes>[0],
+      explicit?: Parameters<typeof actual.checkedRoutersManifestBytes>[1],
+    ) => actual.checkedRoutersManifestBytes(input, explicit ?? options()),
+  };
+});
 
 vi.mock("../services/agent-file-durability.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/agent-file-durability.js")>();
@@ -86,6 +107,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     }
     return (originalOpen as (...a: unknown[]) => Promise<unknown>)(...args);
   }) as typeof actual.open;
+  const originalRm = actual.rm.bind(actual);
+  wrapped.rm = (async (target: unknown, ...rest: unknown[]) => {
+    if (orderingHooks.failCleanup && typeof target === "string" && target.split(/[\\/]/).at(-1)?.startsWith("rename-")) {
+      orderingHooks.failCleanup = false;
+      throw new Error("injected rename cleanup failure");
+    }
+    return (originalRm as (...a: unknown[]) => Promise<void>)(target, ...rest);
+  }) as typeof actual.rm;
   const originalCopyFile = actual.copyFile.bind(actual);
   wrapped.copyFile = (async (src: unknown, dest: unknown, ...rest: unknown[]) => {
     if (orderingHooks.flipSourceContent !== null && typeof src === "string" && src.endsWith("AGENTS.md")) {
@@ -155,6 +184,26 @@ function fixtureManifest(companyId = UNIT_COMPANY_ID, agentId = UNIT_AGENT_ID, m
 }
 
 describe("routers manifest guard (unit)", () => {
+  it("ignores hostile runtime manifest path overrides", async () => {
+    const priorSources = process.env.PAPERCLIP_ROUTERS_SOURCES_PATH;
+    const priorManifest = process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH;
+    process.env.PAPERCLIP_ROUTERS_SOURCES_PATH = path.join(os.tmpdir(), "hostile-sources.json");
+    process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = path.join(os.tmpdir(), "hostile-manifest.json");
+    try {
+      expect(() => assertRoutersManifestEntryAllowed({
+        companyId: UNIT_COMPANY_ID,
+        agentId: UNIT_AGENT_ID,
+        entryFile: "AGENTS.md",
+        content: Buffer.from("anything"),
+      })).not.toThrow();
+    } finally {
+      if (priorSources === undefined) delete process.env.PAPERCLIP_ROUTERS_SOURCES_PATH;
+      else process.env.PAPERCLIP_ROUTERS_SOURCES_PATH = priorSources;
+      if (priorManifest === undefined) delete process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH;
+      else process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = priorManifest;
+    }
+  });
+
   it("resolves manifest assets from an installed-package layout", async () => {
     const packageRoot = await fs.mkdtemp(path.join(os.tmpdir(), "routers-package-"));
     const dist = path.join(packageRoot, "dist");
@@ -282,7 +331,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
   let revisions: ReturnType<typeof agentInstructionRevisionService>;
   let files: ReturnType<typeof agentFileStore>;
   const previousHome = process.env.PAPERCLIP_HOME;
-  const envKeys = ["PAPERCLIP_ROUTERS_SOURCES_PATH", "PAPERCLIP_ROUTERS_MANIFEST_PATH", "PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP"] as const;
+  const envKeys = ["PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP"] as const;
   const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
   let home: string;
   let fixtureDir: string;
@@ -302,8 +351,8 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/router-AGENTS.md" }],
     }));
     await fs.writeFile(fixtureManifestPath, JSON.stringify(fixtureManifest()));
-    process.env.PAPERCLIP_ROUTERS_SOURCES_PATH = fixtureSourcesPath;
-    process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = fixtureManifestPath;
+    guardFixturePaths.sourcesPath = fixtureSourcesPath;
+    guardFixturePaths.manifestPath = fixtureManifestPath;
     delete process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP;
     database = await startEmbeddedPostgresTestDatabase("routers-manifest-db-");
     db = createDb(database.connectionString);
@@ -319,6 +368,8 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     await database?.cleanup();
     if (home) await fs.rm(home, { recursive: true, force: true });
     if (fixtureDir) await fs.rm(fixtureDir, { recursive: true, force: true });
+    guardFixturePaths.sourcesPath = "";
+    guardFixturePaths.manifestPath = "";
   });
 
   async function seedAgent(id: string, name: string) {
@@ -365,6 +416,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     orderingHooks.flipSourceContentOnRescan = null;
     orderingHooks.sourceScans = 0;
     orderingHooks.failPersist = false;
+    orderingHooks.failCleanup = false;
   });
 
   const target = () => ({ companyId, agentId });
@@ -438,14 +490,14 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
   });
 
   it("refuses with the distinct unavailable code when the manifest is missing", async () => {
-    process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = path.join(fixtureDir, "does-not-exist.json");
+    guardFixturePaths.manifestPath = path.join(fixtureDir, "does-not-exist.json");
     try {
       await expect(revisions.commit(
         { ...target(), entryFile, content: APPROVED, baseRevisionId: await baseRevisionId(), source: "api" },
         actor,
       )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_UNAVAILABLE } });
     } finally {
-      process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = fixtureManifestPath;
+      guardFixturePaths.manifestPath = fixtureManifestPath;
     }
     expect(await currentEntry()).toBe("# Initial entry\n");
   });
@@ -506,6 +558,19 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe("# Initial entry\n");
     expect((await fs.stat(path.join(root, entryFile))).ino).toBe(original.ino);
     await expect(fs.stat(path.join(root, "AGENTS-moved.md"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("post-commit rename cleanup failure does not roll back committed state", async () => {
+    const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
+    orderingHooks.failCleanup = true;
+    await expect(files.rename(
+      { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: Buffer.from(APPROVED), baseHash: currentHash },
+      actor,
+    )).rejects.toThrow("injected rename cleanup failure");
+    const [moved] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(moved?.adapterConfig).toMatchObject({ instructionsEntryFile: "AGENTS-moved.md" });
+    expect((await readInstructionBytes(root, "AGENTS-moved.md"))?.toString("utf8")).toBe(APPROVED);
+    await expect(fs.stat(path.join(root, entryFile))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("unversioned entry write and delete APIs refuse configured-entry mutation", async () => {

@@ -111,14 +111,12 @@ export function resolvePackagedRoutersManifestPaths(
 
 function resolveSourcesPath(options: GuardOptions): string | null {
   return options.sourcesPath
-    ?? process.env.PAPERCLIP_ROUTERS_SOURCES_PATH
     ?? resolvePackagedRoutersManifestPaths().sourcesPath
     ?? findRepoFile("routers-manifest.sources.json");
 }
 
 function resolveManifestPath(options: GuardOptions): string | null {
   return options.manifestPath
-    ?? process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH
     ?? resolvePackagedRoutersManifestPaths().manifestPath
     ?? findRepoFile("routers-manifest.json");
 }

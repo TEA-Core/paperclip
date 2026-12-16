@@ -218,8 +218,9 @@ export function agentFileStore(db: Db) {
     return withAgentFilesRestoredBeforeLock(async () => {
       let restore: (() => Promise<void>) | undefined;
       let cleanup: (() => Promise<void>) | undefined;
+      let result: T;
       try {
-        const result = await db.transaction(async tx => {
+        result = await db.transaction(async tx => {
           if (write) await assertAgentInteraction(tx, { companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
             operation: "configure", targetAgentId: agentId, lockAgentIds: texts.flatMap(extractAgentMentionIds), lock: "update" });
           const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
@@ -231,12 +232,12 @@ export function agentFileStore(db: Db) {
           if (write) await persistDurableAgentFiles(tx, agent, root, false, prepared);
           return value;
         });
-        await cleanup?.();
-        return result;
       } catch (error) {
         await restore?.();
         throw error;
       }
+      await cleanup?.();
+      return result;
     });
   }
   async function audit(tx: Tx, agent: Agent, actor: AuthorizationActor, details: Record<string, unknown>) {
