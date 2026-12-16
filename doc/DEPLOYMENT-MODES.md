@@ -84,6 +84,7 @@ Paperclip now treats **bind** as a separate concern from auth:
 - no human login flow
 - optimized for fastest local startup
 - implicit board access belongs to the operator's own local processes. On Linux and macOS, a request that comes from inside an agent run's process tree receives no implicit board access and must authenticate with the run's own credentials. On Linux, a request whose process the server cannot inspect receives implicit board access only when every same-user process that the server cannot inspect has a readable operator parent chain outside any agent run. Requests over IPv4 and IPv6 loopback are covered. If a process inspection on a supported platform fails or exceeds the admission deadline, the server refuses implicit board access. Platforms without process inspection keep the previous behavior and log a warning.
+- The server leaves WebSocket frame bytes unread until it can authorize the upgrade. If a client closes with unread bytes already buffered, the server might not observe the close immediately. The admission deadline still applies.
 
 ## `authenticated + private`
 
