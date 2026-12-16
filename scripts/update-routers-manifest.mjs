@@ -13,7 +13,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const sourcesPath = path.join(root, "routers-manifest.sources.json");
 const manifestPath = path.join(root, "routers-manifest.json");
 const checkOnly = process.argv.includes("--check");
@@ -34,6 +34,11 @@ if (!mainTip) {
   }
 }
 
+function escapesRepository(filename) {
+  const relative = path.relative(root, filename);
+  return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
 const identities = new Set();
 const routers = sources.routers.map((entry) => {
   if (typeof entry?.agentId !== "string" || !uuid.test(entry.agentId)
@@ -52,23 +57,26 @@ const routers = sources.routers.map((entry) => {
   identities.add(identity);
   const normalizedSourcePath = entry.sourcePath.replaceAll("\\", "/");
   const sourceFile = path.resolve(root, normalizedSourcePath);
-  const relativeSource = path.relative(root, sourceFile);
-  if (path.posix.isAbsolute(normalizedSourcePath) || path.win32.isAbsolute(entry.sourcePath)
-    || relativeSource === ".." || relativeSource.startsWith(`..${path.sep}`) || path.isAbsolute(relativeSource)) {
+  if (path.posix.isAbsolute(normalizedSourcePath) || path.win32.isAbsolute(entry.sourcePath) || escapesRepository(sourceFile)) {
     console.error(`routers-manifest.sources.json: sourcePath escapes repository: ${entry.sourcePath}`);
     process.exit(1);
   }
-  let sourceInfo;
+  let realSourceFile, sourceInfo;
   try {
+    realSourceFile = fs.realpathSync(sourceFile);
     sourceInfo = fs.lstatSync(sourceFile);
   } catch {
     sourceInfo = null;
+  }
+  if (realSourceFile && escapesRepository(realSourceFile)) {
+    console.error(`routers-manifest.sources.json: sourcePath escapes repository: ${entry.sourcePath}`);
+    process.exit(1);
   }
   if (!sourceInfo?.isFile()) {
     console.error(`routers-manifest.sources.json: sourcePath is not a regular file: ${entry.sourcePath}`);
     process.exit(1);
   }
-  const bytes = fs.readFileSync(sourceFile);
+  const bytes = fs.readFileSync(realSourceFile);
   return {
     companyId: entry.companyId,
     agentId: entry.agentId,

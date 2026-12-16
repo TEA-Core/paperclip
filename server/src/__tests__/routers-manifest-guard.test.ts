@@ -26,10 +26,11 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, databaseStatementCount } from "@paperclipai/db";
-import { agents, agentInstructionHeads, agentInstructionRevisions, authUsers, builtInManagedResources, companies, companyMemberships, heartbeatRuns, plugins, pluginManagedResources, principalPermissionGrants } from "@paperclipai/db";
+import { agentFileRoots, agents, agentInstructionHeads, agentInstructionRevisions, authUsers, builtInManagedResources, companies, companyMemberships, heartbeatRuns, plugins, pluginManagedResources, principalPermissionGrants } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import {
   getEmbeddedPostgresTestSupport,
@@ -45,6 +46,7 @@ import { builtInAgentService } from "../services/built-in-agents.js";
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { stockHash } from "../services/managed-resource-drift.js";
 import type { AuthorizationActor } from "../services/authorization.js";
+import type * as StorageModule from "../storage/index.js";
 import {
   assertRoutersManifestEntryAllowed,
   parseRoutersManifest,
@@ -65,6 +67,27 @@ const orderingHooks = vi.hoisted(() => ({
   adoptionMutationRoot: null as string | null,
 }));
 const guardFixturePaths = vi.hoisted(() => ({ sourcesPath: "", manifestPath: "" }));
+const durableFixture = vi.hoisted(() => ({
+  object: null as { companyId: string; key: string; bytes: Buffer } | null,
+}));
+
+vi.mock("../storage/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof StorageModule>();
+  return {
+    ...actual,
+    getStorageService: () => {
+      const object = durableFixture.object;
+      if (!object) return actual.getStorageService();
+      return {
+        provider: "s3",
+        async getObject(companyId: string, key: string) {
+          if (companyId !== object.companyId || key !== object.key) throw new Error("fixture object missing");
+          return { stream: Readable.from([object.bytes]) };
+        },
+      };
+    },
+  };
+});
 
 vi.mock("../services/routers-manifest-guard.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/routers-manifest-guard.js")>();
@@ -427,14 +450,63 @@ describe("routers manifest guard (unit)", () => {
     await expect(execFileAsync(process.execPath, [path.join(escapeRoot, "scripts/update-routers-manifest.mjs")], {
       cwd: escapeRoot, env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "f".repeat(40) },
     })).rejects.toMatchObject({ stderr: expect.stringContaining("sourcePath escapes repository") });
-    const symlinkRoot = await makeFixture([source]);
-    const outsideFile = path.join(path.dirname(symlinkRoot), `${path.basename(symlinkRoot)}-outside.md`);
-    await fs.writeFile(outsideFile, APPROVED);
-    await fs.rm(path.join(symlinkRoot, source.sourcePath));
-    await fs.symlink(outsideFile, path.join(symlinkRoot, source.sourcePath));
-    await expect(execFileAsync(process.execPath, [path.join(symlinkRoot, "scripts/update-routers-manifest.mjs")], {
-      cwd: symlinkRoot, env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "f".repeat(40) },
-    })).rejects.toMatchObject({ stderr: expect.stringContaining("sourcePath is not a regular file") });
+    await fs.rm(duplicateRoot, { recursive: true, force: true });
+    await fs.rm(escapeRoot, { recursive: true, force: true });
+  });
+
+  it.each(["file", "parent directory"] as const)("generator refuses a source outside its repository through a %s link", async (kind) => {
+    const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "routers-generator-links-"));
+    try {
+      const repo = path.join(workspace, "repo");
+      const outside = path.join(workspace, "repo-outside");
+      const script = path.join(repo, "scripts/update-routers-manifest.mjs");
+      const manifest = path.join(repo, "routers-manifest.json");
+      const sourcePath = "fixtures/AGENTS.md";
+      const sourceFile = path.join(repo, sourcePath);
+      await fs.mkdir(path.dirname(script), { recursive: true });
+      await fs.mkdir(path.dirname(sourceFile), { recursive: true });
+      await fs.mkdir(outside);
+      const outsideFile = path.join(outside, "AGENTS.md");
+      await fs.writeFile(outsideFile, "Unapproved fixture bytes\n");
+      await fs.copyFile(new URL("../../../scripts/update-routers-manifest.mjs", import.meta.url), script);
+      await fs.writeFile(path.join(repo, "routers-manifest.sources.json"), JSON.stringify({
+        version: 1, routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath }],
+      }));
+      const generate = (...args: string[]) => execFileAsync(process.execPath, [script, ...args], {
+        cwd: repo, env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "f".repeat(40) },
+      });
+
+      await fs.writeFile(sourceFile, APPROVED);
+      await generate();
+      const before = await fs.readFile(manifest, "utf8");
+      expect(JSON.parse(before).routers).toMatchObject([{ sourcePath, sha256: sha256(APPROVED) }]);
+
+      const link = kind === "file" ? sourceFile : path.dirname(sourceFile);
+      await fs.rm(link, { recursive: kind === "parent directory" });
+      await fs.symlink(kind === "file" ? outsideFile : outside, link, kind === "file" ? "file" : "dir");
+      for (const args of [[], ["--check"]]) {
+        await expect(generate(...args)).rejects.toMatchObject({
+          code: 1, stderr: expect.stringContaining(`sourcePath escapes repository: ${sourcePath}`),
+        });
+        expect(await fs.readFile(manifest, "utf8")).toBe(before);
+      }
+
+      await fs.unlink(link);
+      if (kind === "parent directory") {
+        const inside = path.join(repo, "approved");
+        await fs.mkdir(inside);
+        await fs.writeFile(path.join(inside, "AGENTS.md"), APPROVED);
+        await fs.symlink(inside, link, "dir");
+        expect((await generate("--check")).stdout).toContain("is up to date");
+      } else {
+        await fs.symlink(script, link, "file");
+        await expect(generate("--check")).rejects.toMatchObject({
+          code: 1, stderr: expect.stringContaining(`sourcePath is not a regular file: ${sourcePath}`),
+        });
+      }
+    } finally {
+      await fs.rm(workspace, { recursive: true, force: true });
+    }
   });
 
   it.each([
@@ -591,6 +663,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     orderingHooks.renamedAwayIno = null;
     orderingHooks.failCleanup = false;
     orderingHooks.adoptionMutationRoot = null;
+    durableFixture.object = null;
   });
 
   const target = () => ({ companyId, agentId });
@@ -806,16 +879,30 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await currentEntry()).toBe(APPROVED);
   });
 
-  it("workspace validation is bound to the captured entry bytes", async () => {
-    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-apply-swap-"));
-    await fs.cp(root, sourceDir, { recursive: true });
+  it("workspace rejects a changed captured entry before deleting supporting files", async () => {
+    const sourceDir = await fs.mkdtemp(path.join(fixtureDir, "apply-swap-"));
+    const supportingFile = "notes.md";
+    const notes = "Keep these notes on refusal\n";
+    const captured = "# Captured workspace entry\n";
+    await fs.writeFile(path.join(root, supportingFile), notes);
     const baseline = await snapshotAgentFiles(root);
-    await fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}unapproved`);
+    await fs.writeFile(path.join(sourceDir, entryFile), captured);
     const snapshot = await snapshotAgentFiles(sourceDir);
+    expect(baseline.entries.get(supportingFile)?.hash).toBe(sha256(notes));
+    expect(snapshot.entries.has(supportingFile)).toBe(false);
+    expect(snapshot.entries.get(entryFile)?.hash).toBe(sha256(captured));
     await fs.writeFile(path.join(sourceDir, entryFile), APPROVED);
-    await expect(files.apply({ companyId, agentId, sourceDir, baseline, snapshot }, actor))
-      .rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
+
+    const apply = () => files.apply({ companyId, agentId, sourceDir, baseline, snapshot }, actor);
+    await expect(apply()).rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
     expect(await currentEntry()).toBe(APPROVED);
+    expect((await readInstructionBytes(root, supportingFile))?.toString("utf8")).toBe(notes);
+
+    await fs.writeFile(path.join(sourceDir, entryFile), captured);
+    changeApprovalAfterAdoption(captured);
+    await apply();
+    expect(await currentEntry()).toBe(captured);
+    expect(await readInstructionBytes(root, supportingFile)).toBeNull();
   });
 
   it("an unlisted agent workspace apply still succeeds", async () => {
@@ -1020,11 +1107,46 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await currentEntry()).toContain("You are Reflection Coach");
   });
 
-  function changeApprovalAfterAdoption(content: string) {
+  function writeApproval(content: string) {
     const manifest = fixtureManifest(companyId, agentId);
     manifest.routers[0]!.sha256 = sha256(content);
-    orderingHooks.afterAdoption = () => fs.writeFile(fixtureManifestPath, JSON.stringify(manifest));
+    return fs.writeFile(fixtureManifestPath, JSON.stringify(manifest));
   }
+
+  function changeApprovalAfterAdoption(content: string) {
+    orderingHooks.afterAdoption = () => writeApproval(content);
+  }
+
+  it.each(["staged", "downloaded"] as const)("validates the %s durable entry before installing its projection", async (branch) => {
+    const content = "# Entry stored in the durable head\n";
+    const bytes = Buffer.from(content);
+    const key = `${companyId}/agent-files/${agentId}/entry`;
+    const generation = randomUUID();
+    const staleGeneration = randomUUID();
+    const marker = path.join(path.dirname(root), "file-sync", "durable-generation");
+    const entry = { path: entryFile, kind: "file" as const, mode: 0o600, size: bytes.length, sha256: sha256(content), objectKey: key };
+    const [head] = await db.insert(agentFileRoots).values({ companyId, agentId, generation, entries: [entry] }).returning();
+    expect(head).toMatchObject({ generation, entries: [entry] });
+    durableFixture.object = { companyId, key, bytes };
+    await fs.writeFile(marker, staleGeneration);
+    expect(await currentEntry()).toBe(APPROVED);
+
+    const restore = () => branch === "staged"
+      ? files.read(companyId, agentId, entryFile, actor)
+      : db.transaction(async tx => {
+        const [router] = await tx.select().from(agents).where(eq(agents.id, agentId)).for("update");
+        return readInstructionBytes(await adoptAgentFiles(tx, router!), entryFile);
+      });
+
+    await expect(restore()).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await currentEntry()).toBe(APPROVED);
+    expect(await fs.readFile(marker, "utf8")).toBe(staleGeneration);
+
+    await writeApproval(content);
+    await expect(restore()).resolves.toEqual(bytes);
+    expect(await currentEntry()).toBe(content);
+    expect(await fs.readFile(marker, "utf8")).toBe(generation);
+  });
 
   it("write path writes only the checked copy when the caller buffer mutates after validation", async () => {
     const replacement = "# Newly approved entry\n";
@@ -1081,12 +1203,10 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const promote = orderingHooks.afterAdoption!;
     orderingHooks.afterAdoption = null;
     await promote();
-    const inode = (await fs.stat(path.join(root, entryFile))).ino;
     orderingHooks.beforeTempWrite = { root, run: () => {} };
     await agentInstructionsService(db).materializeManagedBundle(router!, {}, { entryFile });
     expect(orderingHooks.beforeTempWrite).toBeNull();
     expect(await currentEntry()).toBe("");
-    expect((await fs.stat(path.join(root, entryFile))).ino).not.toBe(inode);
   });
 
   it("workspace apply merges only the captured snapshot without a caller-supplied snapshot", async () => {

@@ -119,8 +119,9 @@ merge that leaves the approved router rows unchanged also leaves the checked-in
 manifest unchanged. Maintainers add routers to the sources file and can check
 or regenerate the derived manifest with
 `node scripts/update-routers-manifest.mjs --check` or
-`node scripts/update-routers-manifest.mjs`. The manifest covers only the
-configured entry file, not supporting files in the bundle. It does not
+`node scripts/update-routers-manifest.mjs`. A source must be a regular file
+whose resolved path stays inside the repository. The manifest covers only
+the configured entry file, not supporting files in the bundle. It does not
 attest to external files at runtime or to direct adapter configuration
 changes outside the bundle API. Adoption of a listed router also checks
 the existing entry. When its bytes no longer match the packaged digest,
