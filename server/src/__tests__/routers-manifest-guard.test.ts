@@ -788,6 +788,28 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     await expect(fs.stat(markerFile)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("legacy adoption accepts an approved local entry with supporting heads", async () => {
+    const supportingRevisionId = randomUUID();
+    const supportingFile = "A-support.md";
+    const markerFile = path.join(path.dirname(root), "file-sync", "adopted.json");
+    await fs.rm(path.dirname(markerFile), { recursive: true, force: true });
+    await fs.writeFile(path.join(root, entryFile), APPROVED);
+    await db.insert(agentInstructionRevisions).values({
+      id: supportingRevisionId, companyId, agentId, entryFile: supportingFile,
+      contentBase64: Buffer.from("supporting").toString("base64"), contentHash: sha256("supporting"),
+      byteLength: Buffer.byteLength("supporting"), source: "board",
+    });
+    await db.insert(agentInstructionHeads).values({
+      companyId, agentId, entryFile: supportingFile, revisionId: supportingRevisionId,
+    });
+
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await expect(db.transaction(tx => adoptAgentFiles(tx, router!))).resolves.toBe(root);
+    expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe(APPROVED);
+    expect((await readInstructionBytes(root, supportingFile))?.toString("utf8")).toBe("supporting");
+    expect((await fs.stat(markerFile)).isFile()).toBe(true);
+  });
+
   it("existing-marker local adoption validates the configured entry before publication", async () => {
     const markerRoot = path.join(path.dirname(root), "file-sync");
     await fs.mkdir(markerRoot, { recursive: true });
