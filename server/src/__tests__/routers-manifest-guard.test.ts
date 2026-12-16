@@ -1,20 +1,25 @@
 /**
- * Mutation log (one-line production mutants; each was killed by the named
- * test failing, then production code was restored):
- * M1 digest comparison removed -> "refuses one byte different and writes nothing"
- * M2 fail-open on missing manifest -> "refuses with the distinct unavailable code"
- * M3 managed-file path skipped -> "enforces the digest on the managed-file write path"
- * M4 agent scoping removed -> "a non-router agent is unaffected"
- * M5 rename path skipped -> "a rename of the entry file cannot dodge the digest"
- * M6 unavailable reuses mismatch code -> "refuses with the distinct unavailable code"
- * M7 plugin reset exemption restored -> "a listed router plugin reset is refused and writes nothing"
- * M8 membership reverted to agent name -> "renaming a listed router does not bypass instruction commit enforcement"
- * M9 write path writes the caller buffer -> "write path writes only the checked copy"
- * M10 apply captures a second snapshot -> "workspace apply merges only the captured snapshot"
- * M11 entry selection unguarded -> "selecting an existing supporting file as the entry validates its content"
- * M12 rename path unwrapped -> "rename path writes only the checked copy"
- * M13 environment manifest fallback restored -> "ignores hostile runtime manifest path overrides"
- * Result: 13 of 13 mutants killed.
+ * Mutation log, isolated Linux Docker with Node 24.22.3, 4 CPUs and 8 GiB.
+ * Only completed runs with a named failing assertion count as kills.
+ *
+ * G04 no digest comparison: arbitrary mainTip still enforces the digest.
+ * G06 ignore source identity, keep basename: same-basename sourcePath row.
+ * G07/G08 ignore sources/manifest version: independent version rows.
+ * G17 ignore metadata types: independent mainTip, updatedAt, updatedBy rows.
+ * G09/G10 ignore company/agent membership: company scope / non-router tests.
+ * G11/G19 accept a missing manifest/reuse mismatch code: distinct refusal.
+ * S01/S02 pass caller bytes to write/rename sink: write/rename ordering tests.
+ * S03 rescan workspace source: apply without a caller-supplied snapshot.
+ * S06 drop inode rollback: persistence failure after rename.
+ * S07 skip legacy preflight: refusal before supporting files are materialized.
+ * S13 add an unclassified export: runtime export inventory.
+ * S14 use previous bulk implementation; S16 omit snapshot: first-read test.
+ * S17 skip bulk digest validation: missing-entry fallback refusal.
+ * S18 skip entry selection guard: select existing supporting file.
+ * S19/S20 skip write/rename guard; S21 exempt plugin: path-specific refusals.
+ *
+ * 22 kills. S15 survived: re-encoding the same primitive string in the frozen
+ * snapshot produces identical bytes; it does not read caller state again.
  */
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -25,14 +30,16 @@ import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, databaseStatementCount } from "@paperclipai/db";
 import { agents, agentInstructionHeads, agentInstructionRevisions, authUsers, builtInManagedResources, companies, companyMemberships, heartbeatRuns, plugins, pluginManagedResources, principalPermissionGrants } from "@paperclipai/db";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import * as fileStoreExports from "../services/agent-file-store.js";
 import { AGENT_FILES_CONTRACT, adoptAgentFiles, agentFileStore, fileHash, snapshotAgentFiles } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { readInstructionBytes } from "../services/agent-instruction-files.js";
+import * as instructionsExports from "../services/agent-instructions.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import { builtInAgentService } from "../services/built-in-agents.js";
 import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
@@ -48,12 +55,12 @@ import {
 } from "../services/routers-manifest-guard.js";
 
 const orderingHooks = vi.hoisted(() => ({
-  flipBuffer: null as Buffer | null,
-  flipSourceContent: null as string | null,
-  flipSourceDir: null as string | null,
-  flipSourceContentOnRescan: null as string | null,
-  sourceScans: 0,
+  beforeTempWrite: null as { root: string; run: () => void | Promise<void> } | null,
+  afterAdoption: null as (() => Promise<void>) | null,
+  workspace: null as { entry: string; replacement: string; scans: number; copies: number } | null,
   failPersist: false,
+  failRenamePersist: false,
+  renamedAwayIno: null as number | null,
   failCleanup: false,
   adoptionMutationRoot: null as string | null,
 }));
@@ -86,6 +93,10 @@ vi.mock("../services/agent-file-durability.js", async (importOriginal) => {
   return {
     ...actual,
     persistDurableAgentFiles: async (...args: Parameters<typeof actual.persistDurableAgentFiles>) => {
+      if (orderingHooks.failRenamePersist && !args[3] && orderingHooks.renamedAwayIno !== null) {
+        orderingHooks.failRenamePersist = false;
+        throw new Error("injected durable persistence failure");
+      }
       if (orderingHooks.failPersist) {
         orderingHooks.failPersist = false;
         throw new Error("injected durable persistence failure");
@@ -98,28 +109,39 @@ vi.mock("../services/agent-file-durability.js", async (importOriginal) => {
           return;
         }
       }
-      return actual.persistDurableAgentFiles(...args);
+      await actual.persistDurableAgentFiles(...args);
+      if (args[3] && orderingHooks.afterAdoption) {
+        const afterAdoption = orderingHooks.afterAdoption;
+        orderingHooks.afterAdoption = null;
+        await afterAdoption();
+      }
     },
   };
 });
 
-// Ordering hooks for the immutable-bytes tests: flip a caller-owned buffer
-// at the first temp-file write after validation, or replace a workspace
-// source entry at the first merge copy after validation. Delegates to the
-// real filesystem in every other case.
+// Observe the atomic-write boundary and delegate to the real filesystem.
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   const wrapped = { ...actual };
   const originalOpen = actual.open.bind(actual);
   wrapped.open = (async (...args: unknown[]) => {
     const target = typeof args[0] === "string" ? args[0] : "";
-    if (orderingHooks.flipBuffer && typeof args[1] === "string" && args[1].includes("wx")
-      && target.includes(".instruction-") && !target.includes("file-sync")) {
-      orderingHooks.flipBuffer[0] = 0x21;
-      orderingHooks.flipBuffer = null;
+    const hook = orderingHooks.beforeTempWrite;
+    if (hook && args[1] === "wx" && path.dirname(target) === hook.root
+      && path.basename(target).startsWith(".instruction-")) {
+      orderingHooks.beforeTempWrite = null;
+      await hook.run();
     }
     return (originalOpen as (...a: unknown[]) => Promise<unknown>)(...args);
   }) as typeof actual.open;
+  const originalRename = actual.rename.bind(actual);
+  wrapped.rename = (async (src: unknown, dest: unknown, ...rest: unknown[]) => {
+    if (typeof src === "string" && typeof dest === "string"
+      && dest.includes("file-sync") && path.posix.basename(dest).startsWith("rename-")) {
+      orderingHooks.renamedAwayIno = (await actual.stat(src)).ino;
+    }
+    return (originalRename as (...a: unknown[]) => Promise<void>)(src, dest, ...rest);
+  }) as typeof actual.rename;
   const originalRm = actual.rm.bind(actual);
   wrapped.rm = (async (target: unknown, ...rest: unknown[]) => {
     if (orderingHooks.failCleanup && typeof target === "string" && target.split(/[\\/]/).at(-1)?.startsWith("rename-")) {
@@ -128,15 +150,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     }
     return (originalRm as (...a: unknown[]) => Promise<void>)(target, ...rest);
   }) as typeof actual.rm;
-  const originalCopyFile = actual.copyFile.bind(actual);
-  wrapped.copyFile = (async (src: unknown, dest: unknown, ...rest: unknown[]) => {
-    if (orderingHooks.flipSourceContent !== null && typeof src === "string" && src.endsWith("AGENTS.md")) {
-      const content = orderingHooks.flipSourceContent;
-      orderingHooks.flipSourceContent = null;
-      await actual.writeFile(src, content, "utf8");
-    }
-    return (originalCopyFile as (...a: unknown[]) => Promise<void>)(src, dest, ...rest);
-  }) as typeof actual.copyFile;
   return { ...wrapped, default: wrapped };
 });
 
@@ -148,23 +161,17 @@ vi.mock("node:fs", async (importOriginal) => {
   const promises = {
     ...actual.promises,
     copyFile: (async (src: unknown, dest: unknown, ...rest: unknown[]) => {
-      if (orderingHooks.flipSourceContent !== null && typeof src === "string" && src.endsWith("AGENTS.md")) {
-        const content = orderingHooks.flipSourceContent;
-        orderingHooks.flipSourceContent = null;
-        await actual.promises.writeFile(src, content, "utf8");
+      const workspace = orderingHooks.workspace;
+      if (workspace && src === workspace.entry && typeof dest === "string"
+        && path.basename(dest).startsWith(".paperclip-merge-")) {
+        if (workspace.copies++ === 0) await actual.promises.writeFile(workspace.entry, workspace.replacement);
       }
       return (originalCopyFile as (...a: unknown[]) => Promise<void>)(src, dest, ...rest);
     }) as typeof actual.promises.copyFile,
-    // A second scan of the apply source tree is the merge capturing its own
-    // snapshot after the store validated the first one: flip the entry then.
     opendir: (async (target: unknown, ...rest: unknown[]) => {
-      if (orderingHooks.flipSourceDir !== null && target === orderingHooks.flipSourceDir) {
-        orderingHooks.sourceScans += 1;
-        if (orderingHooks.sourceScans >= 2 && orderingHooks.flipSourceContentOnRescan !== null) {
-          const content = orderingHooks.flipSourceContentOnRescan;
-          orderingHooks.flipSourceContentOnRescan = null;
-          await actual.promises.writeFile(`${String(target)}/AGENTS.md`, content, "utf8");
-        }
+      const workspace = orderingHooks.workspace;
+      if (workspace && target === path.dirname(workspace.entry) && ++workspace.scans === 2) {
+        await actual.promises.writeFile(workspace.entry, workspace.replacement);
       }
       return (originalReaddir as (...a: unknown[]) => Promise<unknown>)(target, ...rest);
     }) as typeof actual.promises.opendir,
@@ -176,8 +183,8 @@ vi.mock("node:fs", async (importOriginal) => {
 const sha256 = (content: string) => createHash("sha256").update(content, "utf8").digest("hex");
 const APPROVED = "# Approved router entry\n";
 const execFileAsync = promisify(execFile);
-const UNIT_COMPANY_ID = "11111111-1111-4111-8111-111111111111";
-const UNIT_AGENT_ID = "22222222-2222-4222-8222-222222222222";
+const UNIT_COMPANY_ID = "a1111111-1111-4111-8111-111111111111";
+const UNIT_AGENT_ID = "b2222222-2222-4222-8222-222222222222";
 
 function fixtureManifest(companyId = UNIT_COMPANY_ID, agentId = UNIT_AGENT_ID, mainTip = "a".repeat(40)) {
   return {
@@ -391,6 +398,49 @@ describe("routers manifest guard (unit)", () => {
     })).rejects.toMatchObject({ stderr: expect.stringContaining("sourcePath is not a regular file") });
   });
 
+  it.each([
+    ["sources", "version", 2],
+    ["sources", "version", "1"],
+    ["sources", "routers", {}],
+    ["source row", "companyId", 123],
+    ["source row", "agentId", null],
+    ["source row", "label", 123],
+    ["source row", "sourcePath", []],
+    ["manifest", "version", 2],
+    ["manifest", "version", "1"],
+    ["manifest", "mainTip", 42],
+    ["manifest", "updatedAt", null],
+    ["manifest", "updatedBy", {}],
+    ["manifest", "routers", {}],
+    ["manifest row", "companyId", []],
+    ["manifest row", "agentId", 123],
+    ["manifest row", "label", 123],
+    ["manifest row", "sourcePath", null],
+    ["manifest row", "sourcePath", "fixtures/other/AGENTS.md"],
+    ["manifest row", "entryFile", []],
+    ["manifest row", "entryFile", "OTHER.md"],
+    ["manifest row", "sha256", 123],
+    ["manifest row", "sha256", "not a digest"],
+  ] as const)("refuses invalid %s %s (%j) with other fields valid", async (record, key, value) => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-field-"));
+    try {
+      const sourcesPath = path.join(dir, "sources.json");
+      const manifestPath = path.join(dir, "manifest.json");
+      const manifest = fixtureManifest();
+      const source = { companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/AGENTS.md", label: "Fixture Router" };
+      const sources = { version: 1, routers: [source] };
+      Object.assign({ sources, "source row": source, manifest, "manifest row": manifest.routers[0]! }[record], { [key]: value });
+      await fs.writeFile(sourcesPath, JSON.stringify(sources));
+      await fs.writeFile(manifestPath, JSON.stringify(manifest));
+      expect(() => assertRoutersManifestEntryAllowed(
+        { companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, entryFile: "AGENTS.md", content: Buffer.from(APPROVED) },
+        { sourcesPath, manifestPath },
+      )).toThrow(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_UNAVAILABLE } }));
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("scopes router membership to the listed company", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-company-"));
     const sourcesPath = path.join(dir, "sources.json");
@@ -493,13 +543,13 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     actor = { type: "agent", companyId, agentId: actorId, runId, source: "agent_jwt" };
   });
 
-  afterEach(async () => {
-    orderingHooks.flipBuffer = null;
-    orderingHooks.flipSourceContent = null;
-    orderingHooks.flipSourceDir = null;
-    orderingHooks.flipSourceContentOnRescan = null;
-    orderingHooks.sourceScans = 0;
+  afterEach(() => {
+    orderingHooks.beforeTempWrite = null;
+    orderingHooks.afterAdoption = null;
+    orderingHooks.workspace = null;
     orderingHooks.failPersist = false;
+    orderingHooks.failRenamePersist = false;
+    orderingHooks.renamedAwayIno = null;
     orderingHooks.failCleanup = false;
     orderingHooks.adoptionMutationRoot = null;
   });
@@ -634,15 +684,16 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
   });
 
   it("rename rollback restores the original entry without rematerializing it", async () => {
-    const original = await fs.stat(path.join(root, entryFile));
     const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
-    orderingHooks.failPersist = true;
+    orderingHooks.failRenamePersist = true;
     await expect(files.rename(
       { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: Buffer.from(APPROVED), baseHash: currentHash },
       actor,
     )).rejects.toThrow("injected durable persistence failure");
     expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe(APPROVED);
-    expect((await fs.stat(path.join(root, entryFile))).ino).toBe(original.ino);
+    expect(orderingHooks.renamedAwayIno).not.toBeNull();
+    expect(orderingHooks.failRenamePersist).toBe(false);
+    expect((await fs.stat(path.join(root, entryFile))).ino).toBe(orderingHooks.renamedAwayIno);
     await expect(fs.stat(path.join(root, "AGENTS-moved.md"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -723,9 +774,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     await fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}unapproved`);
     const snapshot = await snapshotAgentFiles(sourceDir);
     await fs.writeFile(path.join(sourceDir, entryFile), APPROVED);
-    await expect(files.apply({ companyId, agentId, sourceDir, baseline, snapshot,
-      beforeApply: async () => fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}unapproved`),
-    } as Parameters<typeof files.apply>[0], actor))
+    await expect(files.apply({ companyId, agentId, sourceDir, baseline, snapshot }, actor))
       .rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
     expect(await currentEntry()).toBe(APPROVED);
   });
@@ -932,37 +981,192 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await currentEntry()).toContain("You are Reflection Coach");
   });
 
+  function changeApprovalAfterAdoption(content: string) {
+    const manifest = fixtureManifest(companyId, agentId);
+    manifest.routers[0]!.sha256 = sha256(content);
+    orderingHooks.afterAdoption = () => fs.writeFile(fixtureManifestPath, JSON.stringify(manifest));
+  }
+
   it("write path writes only the checked copy when the caller buffer mutates after validation", async () => {
-    const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
-    const buffer = Buffer.from(APPROVED, "utf8");
-    orderingHooks.flipBuffer = buffer;
+    const replacement = "# Newly approved entry\n";
+    const buffer = Buffer.from(replacement);
+    changeApprovalAfterAdoption(replacement);
+    orderingHooks.beforeTempWrite = { root, run: () => { buffer[0] = 0x21; } };
     const result = await files.write(
-      { companyId, agentId, path: entryFile, bytes: buffer, baseHash: currentHash },
+      { companyId, agentId, path: entryFile, bytes: buffer, baseHash: sha256(APPROVED) },
       actor,
     );
-    expect(result.changed).toBe(false);
+    expect(result).toMatchObject({ changed: true, contentHash: sha256(replacement) });
+    expect(buffer[0]).toBe(0x21);
+    expect(await currentEntry()).toBe(replacement);
+  });
+
+  it("bulk materialization writes only the first-read checked entry", async () => {
+    await renameRouter();
+    const [renamed] = await db.select().from(agents).where(eq(agents.id, agentId));
+    let reads = 0;
+    const record: Record<string, string> = { "notes.md": "# Notes\n" };
+    Object.defineProperty(record, entryFile, {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        reads += 1;
+        return reads === 1 ? APPROVED : "# Replacement after validation\n";
+      },
+    });
+    orderingHooks.beforeTempWrite = { root, run: () => {
+      Object.defineProperty(record, entryFile, { value: "# New value at write time\n" });
+    } };
+    await agentInstructionsService(db).materializeManagedBundle(renamed!, record, { entryFile, replaceExisting: true });
+    expect(orderingHooks.beforeTempWrite).toBeNull();
+    expect(reads).toBe(1);
     expect(await currentEntry()).toBe(APPROVED);
+    expect(await fs.readFile(path.join(root, "notes.md"), "utf8")).toBe("# Notes\n");
+  });
+
+  it("bulk materialization with no entry refuses a listed router instead of writing an unchecked empty entry", async () => {
+    await renameRouter();
+    const [renamed] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await expect(agentInstructionsService(db).materializeManagedBundle(renamed!, {
+      "notes.md": "# Notes\n",
+    }, { entryFile, replaceExisting: true })).rejects.toMatchObject({
+      status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH },
+    });
+    expect(await currentEntry()).toBe(APPROVED);
+  });
+
+  it("bulk materialization writes an empty entry only when the empty digest is approved", async () => {
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    changeApprovalAfterAdoption("");
+    await fs.writeFile(path.join(root, entryFile), "");
+    const promote = orderingHooks.afterAdoption!;
+    orderingHooks.afterAdoption = null;
+    await promote();
+    const inode = (await fs.stat(path.join(root, entryFile))).ino;
+    orderingHooks.beforeTempWrite = { root, run: () => {} };
+    await agentInstructionsService(db).materializeManagedBundle(router!, {}, { entryFile });
+    expect(orderingHooks.beforeTempWrite).toBeNull();
+    expect(await currentEntry()).toBe("");
+    expect((await fs.stat(path.join(root, entryFile))).ino).not.toBe(inode);
+  });
+
+  it("workspace apply merges only the captured snapshot without a caller-supplied snapshot", async () => {
+    const sourceDir = await fs.mkdtemp(path.join(fixtureDir, "apply-"));
+    const baseline = await snapshotAgentFiles(root);
+    const entry = path.join(sourceDir, entryFile);
+    const approved = "# Newly approved workspace entry\n";
+    await fs.writeFile(entry, approved);
+    changeApprovalAfterAdoption(approved);
+    const workspace = { entry, replacement: "# Changed during copy\n", scans: 0, copies: 0 };
+    orderingHooks.workspace = workspace;
+    await expect(files.apply({ companyId, agentId, sourceDir, baseline }, actor))
+      .rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
+    expect(workspace.copies).toBeGreaterThan(0);
+    expect(workspace.scans).toBe(1);
+    expect(await currentEntry()).toBe(APPROVED);
+  });
+
+  it("requires an entry-write policy for each export and service method", () => {
+    expect(Object.keys(fileStoreExports).sort()).toEqual([
+      "AGENT_FILES_CONTRACT", "AgentFileLimitError", "MAX_AGENT_DIRECTORY_BYTES", "MAX_AGENT_DIRECTORY_ENTRIES",
+      "MAX_AGENT_FILE_BYTES", "adoptAgentFiles", "agentFilePath",
+      "agentFileStore", "agentFileToken", "agentFileTokenFromHash", "agentStorageWarning",
+      "fileHash", "inspectAgentDirectory", "inspectAgentFile", "isAgentFileSaveRecorded",
+      "readAgentFile", "snapshotAgentFiles",
+    ].sort());
+    expect(Object.keys(instructionsExports).sort()).toEqual([
+      "agentInstructionsBundleMode", "agentInstructionsService", "assertEphemeralAgentInstructions",
+      "deriveBundleState", "resolveManagedInstructionsRoot", "syncInstructionsBundleConfigFromFilePath",
+    ].sort());
+    const storeClassification: Record<string, string> = {
+      locked: "boundary-adopts-and-authorizes",
+      authorizeSave: "authorization-only",
+      saveUnchanged: "delegates-to-locked",
+      download: "reads-after-adoption",
+      read: "reads-after-adoption",
+      rename: "guarded",
+      write: "guarded",
+      apply: "guarded",
+    };
+    expect(Object.keys(files).sort()).toEqual(Object.keys(storeClassification).sort());
+    const instructionsClassification: Record<string, string> = {
+      getManagedEntryFingerprint: "read-only",
+      getFileDates: "read-only",
+      getBundleLocation: "reads-after-adoption",
+      getBundle: "reads-after-adoption",
+      readFile: "reads-after-adoption",
+      updateBundle: "guarded",
+      writeFile: "entry-refused-supporting-only",
+      deleteFile: "entry-refused-supporting-only",
+      exportFiles: "reads-after-adoption",
+      ensureManagedBundle: "guarded-boundary",
+      materializeManagedBundle: "guarded",
+    };
+    expect(Object.keys(agentInstructionsService(db)).sort())
+      .toEqual(Object.keys(instructionsClassification).sort());
   });
 
   it("rename path writes only the checked copy when the caller buffer mutates after validation", async () => {
     const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
     const buffer = Buffer.from(APPROVED, "utf8");
-    orderingHooks.flipBuffer = buffer;
+    orderingHooks.beforeTempWrite = { root, run: () => { buffer[0] = 0x21; } };
     await files.rename(
       { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: buffer, baseHash: currentHash },
       actor,
     );
+    expect(buffer[0]).toBe(0x21);
     expect((await readInstructionBytes(root, "AGENTS-moved.md"))?.toString("utf8")).toBe(APPROVED);
   });
 
-  it("commit path stores only the checked bytes when the caller buffer mutates after validation", async () => {
-    const content = Buffer.from(APPROVED, "utf8");
-    orderingHooks.flipBuffer = content;
-    const receipt = await revisions.commit(
-      { ...target(), entryFile, content, baseRevisionId: await baseRevisionId(), source: "api" },
-      actor,
-    );
-    expect(receipt.revision.contentHash).toBe(sha256(APPROVED));
+  it.each(["commit", "plugin reset"] as const)("%s writes the approved revision at the atomic sink", async kind => {
+    const approved = "# Newly approved revision\n";
+    const content = Buffer.from(approved);
+    const pluginActor = kind === "plugin reset" ? await bindPluginReset(agentId, "fixture-router") : null;
+    const baseline = await baseRevisionId();
+    changeApprovalAfterAdoption(approved);
+    orderingHooks.beforeTempWrite = { root, run: () => { content[0] = 0x21; } };
+    const input = { ...target(), entryFile, content, baseRevisionId: baseline };
+    const receipt = pluginActor
+      ? await revisions.commitPluginReset({ ...input, configuredEntryFile: entryFile }, pluginActor)
+      : await revisions.commit({ ...input, source: "api" }, actor);
+    expect(content[0]).toBe(0x21);
+    expect(receipt).toMatchObject({ changed: true, revision: { contentHash: sha256(approved) } });
+    expect(await currentEntry()).toBe(approved);
+  });
+
+  it("revision restore writes the approved historical bytes at the atomic sink", async () => {
+    const revisionId = randomUUID();
+    const approved = "# Newly approved historical entry\n";
+    await db.insert(agentInstructionRevisions).values({
+      id: revisionId, companyId, agentId, entryFile,
+      contentBase64: Buffer.from(approved).toString("base64"), contentHash: sha256(approved),
+      byteLength: Buffer.byteLength(approved), source: "board",
+    });
+    const baseRevisionId = (await revisions.readCurrent(target(), actor))!.revision.id;
+    await expect(revisions.restore({ ...target(), entryFile, baseRevisionId, revisionId }, actor))
+      .rejects.toMatchObject({ details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await currentEntry()).toBe(APPROVED);
+    changeApprovalAfterAdoption(approved);
+    orderingHooks.beforeTempWrite = { root, run: () => {} };
+    const receipt = await revisions.restore({ ...target(), entryFile, baseRevisionId, revisionId }, actor);
+    expect(orderingHooks.beforeTempWrite).toBeNull();
+    expect(receipt).toMatchObject({ changed: true, revision: { contentHash: sha256(approved) } });
+    expect(await currentEntry()).toBe(approved);
+  });
+
+  it("bundle conversion writes the captured entry even if the external source changes at the sink", async () => {
+    const external = await fs.mkdtemp(path.join(fixtureDir, "conversion-"));
+    const sourceEntry = path.join(external, entryFile);
+    await fs.writeFile(sourceEntry, APPROVED);
+    await fs.rm(root, { recursive: true, force: true });
+    await db.update(agents).set({ adapterConfig: {
+      instructionsBundleMode: "external", instructionsRootPath: external, instructionsEntryFile: entryFile,
+    } }).where(eq(agents.id, agentId));
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const replacement = "# Different external text\n";
+    orderingHooks.beforeTempWrite = { root, run: () => fs.writeFile(sourceEntry, replacement) };
+    await agentInstructionsService(db).updateBundle(router!, { mode: "managed" });
+    expect(await fs.readFile(sourceEntry, "utf8")).toBe(replacement);
     expect(await currentEntry()).toBe(APPROVED);
   });
 
@@ -1009,6 +1213,41 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       instructionsEntryFile: entryFile,
     });
     expect(switched.bundle.entryFile).toBe(entryFile);
+  });
+
+  it("legacy adoption uses a bounded lookup and materializes the selected owner's entry", async () => {
+    const revisionId = randomUUID();
+    await fs.rm(plainRoot, { recursive: true, force: true });
+    await fs.rm(path.join(path.dirname(plainRoot), "file-sync"), { recursive: true, force: true });
+    await db.insert(agentInstructionRevisions).values({
+      id: revisionId, companyId, agentId: plainAgentId, entryFile,
+      contentBase64: Buffer.from("# Legacy entry\n").toString("base64"), contentHash: sha256("# Legacy entry\n"),
+      byteLength: Buffer.byteLength("# Legacy entry\n"), source: "board",
+    });
+    await db.insert(agentInstructionHeads).values({ companyId, agentId: plainAgentId, entryFile, revisionId });
+    const [plain] = await db.select().from(agents).where(eq(agents.id, plainAgentId));
+    const before = databaseStatementCount();
+    await db.transaction(tx => adoptAgentFiles(tx, plain!));
+    // The ordered legacy-heads select is one statement; adoption adds no
+    // per-file queries. Pinned so a new query in this path is a review event.
+    expect(databaseStatementCount() - before).toBe(3);
+    expect((await readInstructionBytes(plainRoot, entryFile))?.toString("utf8")).toBe("# Legacy entry\n");
+
+    await db.execute(sql`INSERT INTO ${agentInstructionRevisions}
+      (id, company_id, agent_id, entry_file, content_base64, content_hash, byte_length, source)
+      SELECT gen_random_uuid(), ${companyId}, ${agentId}, 'filler-' || i, '', ${sha256("")}, 0, 'board'
+      FROM generate_series(1, 512) AS i`);
+    await db.execute(sql`INSERT INTO ${agentInstructionHeads} (company_id, agent_id, entry_file, revision_id)
+      SELECT company_id, agent_id, entry_file, id FROM ${agentInstructionRevisions}
+      WHERE company_id = ${companyId} AND agent_id = ${agentId}`);
+    await db.execute(sql`ANALYZE ${agentInstructionHeads}`);
+    const plan = await db.execute(sql`EXPLAIN (FORMAT JSON)
+      SELECT ${agentInstructionHeads.entryFile}, ${agentInstructionRevisions.contentBase64}
+      FROM ${agentInstructionHeads}
+      JOIN ${agentInstructionRevisions} ON ${agentInstructionHeads.revisionId} = ${agentInstructionRevisions.id}
+      WHERE ${agentInstructionHeads.companyId} = ${companyId} AND ${agentInstructionHeads.agentId} = ${plainAgentId}
+      ORDER BY ${agentInstructionHeads.entryFile}`);
+    expect(JSON.stringify(plan)).toContain("agent_instruction_heads_identity_uq");
   });
 
   it("the guard adds no database statements", async () => {

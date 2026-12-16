@@ -4573,7 +4573,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
         try {
           const res = await request(makeApp()).post(`/api/issues/${issueId}/merge-arming/release`).send({ headSha: HEAD_SHA, reason: RELEASE_REASON });
           expect(res.status).toBe(409);
-          expect(await eventually(async () => (await waitingOnLocks()) === 0)).toBe(true);
+          expect(await waitingOnLocks()).toBe(0);
         } finally {
           await release();
         }
@@ -4589,7 +4589,7 @@ describeEmbeddedPostgres("POST /issues/:id/merge-arming/republish (SUP-14748)", 
           const res = await request(label === "direct" ? deadlineApp({ totalMs: 5000, compensationMs: 300, fetchMs: 1000 }) : pooledApp({ totalMs: 5000, compensationMs: 300, fetchMs: 1000 }))
             .post(`/api/issues/${issueId}/merge-arming/release`).send({ headSha: HEAD_SHA, reason: RELEASE_REASON });
           expect(res.body.auditRecorded).toBe(false);
-          expect(await eventually(async () => (await waitingOnLocks()) === 0)).toBe(true);
+          expect(await waitingOnLocks()).toBe(0);
         } finally {
           await held.release?.();
         }
