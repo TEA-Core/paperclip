@@ -2,10 +2,11 @@ name: Routers Manifest
 
 # TEA-Core fork only.
 #
-# Regenerates routers-manifest.json after every merge to the fold main
+# Runs the routers-manifest.json generator after every merge to the fold main
 # branch: hashes each router source file listed in
 # routers-manifest.sources.json at the merged tip and opens (or updates) a
-# pull request with the refreshed manifest. The fold branch ruleset
+# pull request when the stable version or router rows change. Provenance
+# metadata changes only with that stable content. The fold branch ruleset
 # requires a pull request, the verify/e2e checks, Paperclip approval, and
 # the merge queue, so this workflow never pushes to the fold branch
 # directly; the manifest lands through the normal pipeline, like the
@@ -111,11 +112,11 @@ jobs:
 
           **What happened?**
 
-          A merge to the fold branch changed a router instruction source file, or the manifest records an older main tip.
+          A merge to the fold branch changed a router instruction source file or the configured router list.
 
           **Expected behavior**
 
-          The checked-in routers manifest records the SHA-256 digest of each router source file at the current main tip.
+          The checked-in routers manifest records the SHA-256 digest of each configured router source file when the stable router rows last changed.
 
           **Steps to reproduce**
 

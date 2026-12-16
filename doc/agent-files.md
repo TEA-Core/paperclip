@@ -111,10 +111,13 @@ entry bytes do not match. `routers_manifest_unavailable` means the approval
 data is missing, unreadable, malformed, or out of sync. With a valid empty
 sources file, no agent needs an entry digest.
 
-The fork workflow regenerates the manifest after a merge to
-`fold/tea-patches-v2026.722.0` and opens a pull request for the resulting file;
-it never pushes the protected branch directly. Maintainers add routers to the
-sources file and can check or regenerate the derived manifest with
+The fork workflow runs the manifest generator after a merge to
+`fold/tea-patches-v2026.722.0` and opens a pull request when the version or
+router rows change; it never pushes the protected branch directly. Generation
+is convergent: provenance metadata changes only with that stable content, so a
+merge that leaves the approved router rows unchanged also leaves the checked-in
+manifest unchanged. Maintainers add routers to the sources file and can check
+or regenerate the derived manifest with
 `node scripts/update-routers-manifest.mjs --check` or
 `node scripts/update-routers-manifest.mjs`. The manifest covers only the
 configured entry file, not supporting files in the bundle. It does not
