@@ -334,6 +334,31 @@ describeEmbeddedPostgres("recovery sweep isolation table", () => {
     expect(await sweepEffectApplied("recovery.sweep_stale_issue_locks", ordinary, seeded)).toBe(true);
   });
 
+  it("warns with skipped:1 when the only stale-lock card is skipped", async () => {
+    const seeded = await seedCompany();
+    const failing = await drive("recovery.sweep_stale_issue_locks", seeded, "Retry claim", 1);
+    const [card] = await db.select().from(issues).where(eq(issues.id, failing));
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy", contextSnapshot: { issueId: failing, explicitUserContinuation: true },
+    }).where(eq(heartbeatRuns.id, card.checkoutRunId!));
+    await db.update(issues).set({ executionRunId: card.checkoutRunId }).where(eq(issues.id, failing));
+    const svc = recoveryService(db, {
+      enqueueWakeup: vi.fn(async () => null),
+      settleExplicitContinuationRetry: async () => { throw new Error("retry settlement failed"); },
+    });
+    const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
+    try {
+      const result = await svc.sweepStaleIssueLocks();
+      expect(result).toMatchObject({ cleared: 0, skipped: 1, issueIds: [], terminalizedRunIds: [] });
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ cleared: 0, skipped: 1 }),
+        "swept stale issue lock columns",
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it("counts a null review wake once while two later cards still re-arm", async () => {
     const seeded = await seedCompany();
     const deferred = await drive("recovery.reconcile_pending_review_rearm", seeded, "Deferred", 1);
