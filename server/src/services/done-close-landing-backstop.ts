@@ -1011,15 +1011,20 @@ export function createDoneCloseLandingBackstopService(
       state: MeasuredPullRequestState,
     ): Promise<{ foreign: boolean; refusal: string | null }> => {
       const delivery = await narrowToDelivered(db, issue.companyId, issue.id, [pr]);
-      if (delivery.outcome === "not-delivered") {
+      if (delivery.outcome !== "identity-unresolved") {
+        const resolved = delivery.outcome === "not-delivered"
+          ? delivery.deliveryRepo
+          : delivery.delivered[0];
+        if (!resolved) return { foreign: false, refusal: null };
+        const resolvedRepo = { owner: resolved.owner, repo: resolved.repo };
+        const headRepo = `${pr.owner}/${pr.repo}`;
+        const deliveryRepo = `${resolvedRepo.owner}/${resolvedRepo.repo}`;
         const reason = notDeliveredReasonForPr(
           pr,
-          delivery.deliveryRepo,
+          resolvedRepo,
           delivery.deliveryBranch,
-          delivery.requiredIdentifier,
+          delivery.outcome === "not-delivered" ? delivery.requiredIdentifier : null,
         );
-        const headRepo = `${pr.owner}/${pr.repo}`;
-        const deliveryRepo = `${delivery.deliveryRepo.owner}/${delivery.deliveryRepo.repo}`;
         if (headRepo.toLowerCase() !== deliveryRepo.toLowerCase()) {
           const reportKey = prKey.toLowerCase();
           if (!crossRepoReports.has(reportKey)) {
@@ -1047,7 +1052,7 @@ export function createDoneCloseLandingBackstopService(
           }
           return { foreign: true, refusal: null };
         }
-        return { foreign: false, refusal: reason };
+        if (delivery.outcome === "not-delivered") return { foreign: false, refusal: reason };
       }
       return { foreign: false, refusal: null };
     };
