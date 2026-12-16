@@ -56,6 +56,16 @@ const routers = sources.routers.map((entry) => {
     console.error(`routers-manifest.sources.json: sourcePath escapes repository: ${entry.sourcePath}`);
     process.exit(1);
   }
+  let sourceInfo;
+  try {
+    sourceInfo = fs.lstatSync(sourceFile);
+  } catch {
+    sourceInfo = null;
+  }
+  if (!sourceInfo?.isFile()) {
+    console.error(`routers-manifest.sources.json: sourcePath is not a regular file: ${entry.sourcePath}`);
+    process.exit(1);
+  }
   const bytes = fs.readFileSync(sourceFile);
   return {
     companyId: entry.companyId,

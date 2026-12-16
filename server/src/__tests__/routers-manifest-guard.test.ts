@@ -56,7 +56,6 @@ const orderingHooks = vi.hoisted(() => ({
   failPersist: false,
   failCleanup: false,
   adoptionMutationRoot: null as string | null,
-  publishedAdoptionManifest: null as { entries: Array<[string, { kind: string; hash?: string }]> } | null,
 }));
 const guardFixturePaths = vi.hoisted(() => ({ sourcesPath: "", manifestPath: "" }));
 
@@ -87,9 +86,9 @@ vi.mock("../services/agent-file-durability.js", async (importOriginal) => {
         orderingHooks.failPersist = false;
         throw new Error("injected durable persistence failure");
       }
-      if (orderingHooks.adoptionMutationRoot === args[2]) {
-        await fs.writeFile(path.join(args[2], "AGENTS.md"), "# Concurrent replacement\n");
-        orderingHooks.publishedAdoptionManifest = args[5] ?? null;
+      if (orderingHooks.adoptionMutationRoot === args[6]) {
+        await fs.writeFile(path.join(args[6], "AGENTS.md"), "# Concurrent replacement\n");
+        await actual.installCapturedAgentFileProjection(args[2], args[6]);
         orderingHooks.adoptionMutationRoot = null;
         return;
       }
@@ -354,7 +353,7 @@ describe("routers manifest guard (unit)", () => {
     expect(parseRoutersManifest(manifest)).toBeNull();
   });
 
-  it("generator rejects duplicate identities and source paths outside its repository", async () => {
+  it("generator rejects duplicate identities and non-repository source files", async () => {
     const makeFixture = async (routers: unknown[]) => {
       const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "routers-generator-"));
       await fs.mkdir(path.join(fixtureRoot, "scripts"), { recursive: true });
@@ -376,6 +375,14 @@ describe("routers manifest guard (unit)", () => {
     await expect(execFileAsync(process.execPath, [path.join(escapeRoot, "scripts/update-routers-manifest.mjs")], {
       cwd: escapeRoot, env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "f".repeat(40) },
     })).rejects.toMatchObject({ stderr: expect.stringContaining("sourcePath escapes repository") });
+    const symlinkRoot = await makeFixture([source]);
+    const outsideFile = path.join(path.dirname(symlinkRoot), `${path.basename(symlinkRoot)}-outside.md`);
+    await fs.writeFile(outsideFile, APPROVED);
+    await fs.rm(path.join(symlinkRoot, source.sourcePath));
+    await fs.symlink(outsideFile, path.join(symlinkRoot, source.sourcePath));
+    await expect(execFileAsync(process.execPath, [path.join(symlinkRoot, "scripts/update-routers-manifest.mjs")], {
+      cwd: symlinkRoot, env: { ...process.env, ROUTERS_MANIFEST_MAIN_TIP: "f".repeat(40) },
+    })).rejects.toMatchObject({ stderr: expect.stringContaining("sourcePath is not a regular file") });
   });
 
   it("scopes router membership to the listed company", async () => {
@@ -482,7 +489,6 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     orderingHooks.failPersist = false;
     orderingHooks.failCleanup = false;
     orderingHooks.adoptionMutationRoot = null;
-    orderingHooks.publishedAdoptionManifest = null;
   });
 
   const target = () => ({ companyId, agentId });
@@ -806,9 +812,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       if (prior === undefined) delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
       else process.env.PAPERCLIP_DURABLE_AGENT_FILES = prior;
     }
-    expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe("# Concurrent replacement\n");
-    const publishedEntry = orderingHooks.publishedAdoptionManifest?.entries.find(([relative]) => relative === entryFile)?.[1];
-    expect(publishedEntry).toMatchObject({ kind: "file", hash: sha256(APPROVED) });
+    expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe(APPROVED);
   });
 
   it("bundle conversion validates exported entry bytes and leaves unlisted agents unaffected", async () => {

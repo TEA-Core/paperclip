@@ -4,7 +4,7 @@ import { extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
-import { cachedAgentFileManifest, checkpointSnapshot, type AgentFileManifest } from "./agent-file-checkpoints.js";
+import { cachedAgentFileManifest, captureAgentFileSnapshot, checkpointSnapshot, type AgentFileManifest } from "./agent-file-checkpoints.js";
 import { constants } from "node:fs";
 import { Readable } from "node:stream";
 import path from "node:path";
@@ -83,15 +83,15 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     });
   };
   const captureValidatedLocalFiles = async () => {
-    const manifest = await cachedAgentFileManifest(root);
-    const bytes = await readInstructionBytes(root, entryFile);
-    const captured = manifest.entries.find(([relative]) => relative === entryFile)?.[1];
-    if ((bytes === null) !== (captured === undefined)
-      || (bytes !== null && (captured?.kind !== "file" || captured.hash !== fileHash(bytes)))) {
-      throw new Error("Agent files changed during local adoption");
+    const snapshot = await captureAgentFileSnapshot(root);
+    try {
+      const bytes = await readInstructionBytes(snapshot.root, entryFile);
+      assertRoutersManifestEntryAllowed({ companyId: agent.companyId, agentId: agent.id, entryFile, content: bytes ?? Buffer.alloc(0) });
+      return snapshot;
+    } catch (error) {
+      await snapshot.cleanup();
+      throw error;
     }
-    assertRoutersManifestEntryAllowed({ companyId: agent.companyId, agentId: agent.id, entryFile, content: bytes ?? Buffer.alloc(0) });
-    return manifest;
   };
   if (await restoreDurableAgentFiles(tx, agent, root, validateEntry)) return root;
   const storedRoot = agent.adapterConfig.instructionsRootPath;
@@ -111,8 +111,10 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   });
   if (adopted !== null) {
     if (JSON.parse(adopted).schema !== AGENT_FILES_CONTRACT) throw new Error("Unsupported agent file contract");
-    const manifest = await captureValidatedLocalFiles();
-    await persistDurableAgentFiles(tx, agent, root, true, new Map(), manifest);
+    const snapshot = await captureValidatedLocalFiles();
+    try {
+      await persistDurableAgentFiles(tx, agent, snapshot.root, true, new Map(), snapshot.manifest, root);
+    } finally { await snapshot.cleanup(); }
     return root;
   }
   const legacy = await tx.select({ entryFile: agentInstructionHeads.entryFile, contentBase64: agentInstructionRevisions.contentBase64 })
@@ -126,8 +128,10 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     await materializeInstructionBytes(root, entry.entryFile, content, { gid });
   }
   await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT })), { privateFile: true, gid });
-  const manifest = await captureValidatedLocalFiles();
-  await persistDurableAgentFiles(tx, agent, root, true, new Map(), manifest);
+  const snapshot = await captureValidatedLocalFiles();
+  try {
+    await persistDurableAgentFiles(tx, agent, snapshot.root, true, new Map(), snapshot.manifest, root);
+  } finally { await snapshot.cleanup(); }
   return root;
 }
 
