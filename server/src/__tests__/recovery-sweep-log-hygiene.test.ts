@@ -163,37 +163,6 @@ describe("recovery sweep log hygiene", () => {
     expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(SECRETS[0]);
   });
 
-  it("isolates an all-trap proxy without throwing from the canonical-refusal check", async () => {
-    const trap = () => { throw new Error(SECRETS[0]); };
-    const proxy = new Proxy({}, { get: trap, getPrototypeOf: trap, has: trap });
-    const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
-    await expect(runRecoverySweepIssue({ id: "card-proxy-canonical", identifier: "TEST-27" }, sweep, async () => { throw proxy; })).resolves.toBe(false);
-    expect(errorSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ errorClass: "other", issueId: "card-proxy-canonical" }),
-      expect.stringContaining("skipped a card"),
-    );
-    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(SECRETS[0]);
-  });
-
-  it("isolates a proxy whose prototype check throws without throwing from the error-class read", async () => {
-    const proxy = new Proxy({}, {
-      get() { return undefined; },
-      getPrototypeOf() { throw new Error(SECRETS[0]); },
-    });
-    const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
-    await expect(runRecoverySweepIssue({ id: "card-proxy-class", identifier: "TEST-28" }, sweep, async () => { throw proxy; })).resolves.toBe(false);
-    expect(errorSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ errorClass: "other", issueId: "card-proxy-class" }),
-      expect.stringContaining("skipped a card"),
-    );
-  });
-
-  it("terminates on a cyclic cause chain passed directly to the summary helper", () => {
-    const err = new Error("cycle");
-    (err as { cause?: unknown }).cause = err;
-    expect(recoverySweepErrorLogSummary(err)).toEqual({ errorClass: "Error", errorCode: "other" });
-  });
-
   it("labels a non-Error thrown value as other in the log a consumer sees", async () => {
     const sweep = "recovery.reconcile_stranded_assigned_issues" as const;
     await expect(runRecoverySweepIssue({ id: "card-non-error", identifier: "TEST-26" }, sweep, async () => { throw "plain string failure"; })).resolves.toBe(false);

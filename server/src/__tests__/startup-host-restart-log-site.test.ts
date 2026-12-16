@@ -49,4 +49,30 @@ describe("startup host-restart sweep failure log site", () => {
     expect(serialized).not.toContain("Failed query");
     expect(serialized).not.toContain("params");
   });
+
+  it("stops reading the cause at a cycle in the startup failure log", () => {
+    const driverCause = new PostgresError();
+    const message = expect.stringContaining("startup host-restart strand sweep failed");
+    logStartupHostRestartSweepFailure(new Error("acyclic", { cause: driverCause }));
+    expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+      { errorClass: "Error", errorCode: "CONNECTION_CLOSED" },
+      message,
+    );
+
+    errorSpy.mockClear();
+    const cyclic = new Error("cyclic");
+    let nextCause: Error = cyclic;
+    Object.defineProperty(cyclic, "cause", {
+      get() {
+        const cause = nextCause;
+        nextCause = driverCause;
+        return cause;
+      },
+    });
+    logStartupHostRestartSweepFailure(cyclic);
+    expect(errorSpy).toHaveBeenCalledExactlyOnceWith(
+      { errorClass: "Error", errorCode: "other" },
+      message,
+    );
+  });
 });
