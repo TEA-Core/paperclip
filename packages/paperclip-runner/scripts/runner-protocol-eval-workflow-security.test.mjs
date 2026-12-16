@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
+import { parse } from "yaml";
 
 const repositoryRoot = resolve(import.meta.dirname, "../../..");
 const workflowPath = resolve(
@@ -534,24 +535,29 @@ test('controller dependency lock rejects a modified committed lockfile before in
 });
 
 test('downstream eval jobs do not skip when optional testops_selection is skipped', async () => {
-  const workflow = await readFile(workflowPath, 'utf8');
-  const expectedDeps = {
-    build_runner: ['authorize', 'target_lock', 'catalog'],
-    prepare_controller: ['authorize', 'catalog', 'build_runner', 'build_controller'],
-    eval_shard_0: ['authorize', 'catalog', 'build_runner', 'prepare_controller'],
-    eval_shard_1: ['authorize', 'catalog', 'build_runner', 'prepare_controller'],
+  const workflow = parse(await readFile(workflowPath, 'utf8'));
+  const expectedJobs = {
+    build_runner: {
+      needs: ['authorize', 'target_lock', 'catalog'],
+      condition: "always() && !cancelled() && needs.authorize.result == 'success' && needs.target_lock.result == 'success' && needs.catalog.result == 'success'",
+    },
+    prepare_controller: {
+      needs: ['authorize', 'catalog', 'build_runner', 'build_controller'],
+      condition: "always() && !cancelled() && needs.authorize.result == 'success' && needs.catalog.result == 'success' && needs.build_runner.result == 'success' && needs.build_controller.result == 'success'",
+    },
+    eval_shard_0: {
+      needs: ['authorize', 'catalog', 'build_runner', 'prepare_controller'],
+      condition: "always() && !cancelled() && needs.authorize.result == 'success' && needs.catalog.result == 'success' && needs.build_runner.result == 'success' && needs.prepare_controller.result == 'success'",
+    },
+    eval_shard_1: {
+      needs: ['authorize', 'catalog', 'build_runner', 'prepare_controller'],
+      condition: "always() && !cancelled() && needs.authorize.result == 'success' && needs.catalog.result == 'success' && needs.build_runner.result == 'success' && needs.prepare_controller.result == 'success' && needs.catalog.outputs.matrix_1_present == 'true'",
+    },
   };
-  for (const [jobName, deps] of Object.entries(expectedDeps)) {
-    const start = workflow.indexOf(`  ${jobName}:\n`);
-    assert.ok(start >= 0, `missing job ${jobName}`);
-    const nextJob = workflow.slice(start + 1).search(/\n  [A-Za-z0-9_]+:\n/u);
-    const block = nextJob >= 0 ? workflow.slice(start, start + 1 + nextJob) : workflow.slice(start);
-    const ifMatch = block.match(/^\s{4}if:\s*(.+)$/mu);
-    assert.ok(ifMatch, `${jobName} must declare an explicit if: condition`);
-    const expr = ifMatch[1];
-    assert.match(expr, /\balways\(\)\s*&&\s*!cancelled\(\)/u, `${jobName} must guard with always() && !cancelled()`);
-    for (const dep of deps) {
-      assert.ok(expr.includes(`needs.${dep}.result == 'success'`), `${jobName} must require needs.${dep}.result == 'success'`);
-    }
+  for (const [jobName, expected] of Object.entries(expectedJobs)) {
+    const job = workflow.jobs?.[jobName];
+    assert.ok(job, `missing job ${jobName}`);
+    assert.deepEqual(job.needs, expected.needs, `${jobName} must retain its required dependencies`);
+    assert.equal(job.if, expected.condition, `${jobName} must run only after its required jobs succeed`);
   }
 });
