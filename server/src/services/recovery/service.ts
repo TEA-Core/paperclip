@@ -4835,8 +4835,13 @@ export function recoveryService(
     // agent-owner reroute would wake the owner again, which is one more
     // automatic run after the budget said stop, so those callers pass
     // `boardEscalation` and the action parks on the board as upstream does.
+    // The Claude Code version preflight also needs the failed run's assignee
+    // to remain on the issue: retry eligibility rechecks that same agent's
+    // adapter configuration. Its recovery policy already requires manual
+    // repair, so routing to a manager cannot start a useful run.
     const ownerAgentId =
       input.boardEscalation ||
+      isClaudeCodeVersionFailure(input.latestRun) ||
       (recoveryCause === "configuration_incomplete" &&
         readConfigurationIncompletePayload(input.latestRun)?.reason ===
           SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON)

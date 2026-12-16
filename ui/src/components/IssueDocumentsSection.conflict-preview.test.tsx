@@ -81,6 +81,7 @@ function createIssue(): Issue {
     description: null,
     status: "in_progress",
     workMode: "standard",
+    deliveryRequirement: "repository_delivery",
     priority: "medium",
     reviewPolicy: null,
     assigneeAgentId: null,

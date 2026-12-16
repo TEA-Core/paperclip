@@ -8581,14 +8581,15 @@ export function issueRoutes(
         : input.activeRecoveryAction;
     if (!activeRecoveryAction) return null;
 
-    // Read projections only cancel stale recovery actions after the source task
-    // reaches a terminal status. Short-circuit open tasks before querying
-    // native finalization ownership.
+    // Preserve the fork's read revalidation for stranded-source actions while
+    // leaving other open actions untouched by a read projection.
     if (
       input.trigger === "read_projection" &&
       input.issue.status !== "done" &&
       input.issue.status !== "cancelled" &&
-      input.blockedToTodoRecovery !== true
+      input.blockedToTodoRecovery !== true &&
+      activeRecoveryAction.kind !== "stranded_assigned_issue" &&
+      activeRecoveryAction.kind !== "no_live_path_owner_unavailable"
     ) {
       return activeRecoveryAction;
     }
@@ -11809,7 +11810,7 @@ export function issueRoutes(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: { resumeIntent?: boolean; nextStatus?: string } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -11868,6 +11869,7 @@ export function issueRoutes(
         });
         return false;
       }
+      if (!(await assertAgentMayLeaveBlocked(req, res, issue, options.nextStatus ?? "todo"))) return false;
     }
 
     if (req.actor.type !== "agent") return true;
@@ -24394,7 +24396,7 @@ export function issueRoutes(
     if (
       resumeRequested !== true &&
       agentStatusTransitionRequiresResumeAuthority &&
-      !(await assertExplicitResumeIntentAllowed(req, res, existing))
+      !(await assertExplicitResumeIntentAllowed(req, res, existing, { nextStatus: updateFields.status ?? "todo" }))
     ) {
       return;
     }
@@ -25753,6 +25755,7 @@ export function issueRoutes(
     }
 
     const nextStatus = updateFields.status ?? existing.status;
+    if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus))) return;
     if (updateFields.unblockDescriptor && nextStatus !== "blocked") {
       throw unprocessable("unblockDescriptor requires blocked status");
     }

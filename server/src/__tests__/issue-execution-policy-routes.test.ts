@@ -1431,7 +1431,6 @@ describe("issue execution policy routes", () => {
       identifier: "PAP-1006",
       title: "Monitor survives a status PATCH",
       executionPolicy: {
-        version: 1,
         stages: [],
         monitor: {
           nextCheckAt: "2026-11-01T12:00:00.000Z",
@@ -1462,12 +1461,10 @@ describe("issue execution policy routes", () => {
       .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
       .send({
         status: "todo",
-        executionPolicy: {
-          monitor: {
-            nextCheckAt: "2026-11-01T12:00:00.000Z",
-            maxAttempts: 3,
-            scheduledBy: "assignee",
-          },
+        monitor: {
+          nextCheckAt: "2026-11-01T12:00:00.000Z",
+          maxAttempts: 3,
+          scheduledBy: "assignee",
         },
       });
 
@@ -1531,12 +1528,12 @@ describe("issue execution policy routes", () => {
 
     const res = await request(await createApp())
       .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-      .send({ status: "in_review", assigneeUserId: "human-reviewer" });
+      .send({ status: "in_review", assigneeAgentId: null, assigneeUserId: "human-reviewer" });
 
     expect(res.status).toBe(200);
     expect(mockIssueService.update).toHaveBeenCalledWith(
       "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-      expect.objectContaining({ status: "in_review", assigneeUserId: "human-reviewer" }),
+      expect.objectContaining({ status: "in_review", assigneeAgentId: null, assigneeUserId: "human-reviewer" }),
       expect.anything(),
     );
     expect(mockDb.transaction).toHaveBeenCalled();
@@ -5868,9 +5865,13 @@ describe("issue execution policy routes", () => {
         .send({ status: "cancelled" });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
-      // The cancelled-status cleanup cancel below carries no options at all:
-      // recovery for a non-reassignment cancel is untouched by this change.
-      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(runId);
+      // Cancelled-status cleanup records its reason without suppressing
+      // immediate recovery for a non-reassignment cancel.
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+        runId,
+        "Cancelled because the issue was set to cancelled",
+        expect.objectContaining({ errorCode: "issue_cancelled" }),
+      );
       const calls = mockHeartbeatService.cancelRun.mock.calls as unknown as Array<
         [string, string?, { suppressImmediateRecovery?: boolean }?]
       >;
@@ -5989,7 +5990,12 @@ describe("issue execution policy routes", () => {
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockHeartbeatService.cancelRun).toHaveBeenCalledTimes(2);
-      expect(mockHeartbeatService.cancelRun).toHaveBeenNthCalledWith(2, runId);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenNthCalledWith(
+        2,
+        runId,
+        "Cancelled because the issue was set to cancelled",
+        expect.objectContaining({ errorCode: "issue_cancelled" }),
+      );
     });
 
     it("does not cancel the outgoing run when the reassignment update fails", async () => {

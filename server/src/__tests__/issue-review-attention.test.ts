@@ -1239,6 +1239,7 @@ describeEmbeddedPostgres("issue review attention", () => {
       queuedWakeReviewId,
       hiddenInteractionReviewId,
       nearTermMonitorReviewId,
+      participantReviewId,
       strandedRecoveryReviewId,
     ].sort());
 
@@ -1472,4 +1473,3 @@ describe("review liveness status widening (SUP-15713)", () => {
     }
   });
 });
-

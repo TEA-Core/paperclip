@@ -53,6 +53,7 @@ const BASE_ISSUE: Issue = {
   title: "Streamlined mobile task detail test",
   description: "Verify mobile Properties sheet and More task actions menu.",
   status: "in_progress",
+  deliveryRequirement: "repository_delivery",
   priority: "medium",
   reviewPolicy: null,
   assigneeAgentId: AGENT.id,

@@ -50,6 +50,7 @@ const makeProject = (id: string, updatedAt: number): Project => ({
   pauseReason: null,
   pausedAt: null,
   executionWorkspacePolicy: null,
+  defaultExecutionPolicy: null,
   codebase: {
     workspaceId: null,
     repoUrl: null,
