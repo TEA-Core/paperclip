@@ -74,6 +74,10 @@ vi.mock("../services/routers-manifest-guard.js", async (importOriginal) => {
       input: Parameters<typeof actual.checkedRoutersManifestBytes>[0],
       explicit?: Parameters<typeof actual.checkedRoutersManifestBytes>[1],
     ) => actual.checkedRoutersManifestBytes(input, explicit ?? options()),
+    isRoutersManifestAgentListed: (
+      input: Parameters<typeof actual.isRoutersManifestAgentListed>[0],
+      explicit?: Parameters<typeof actual.isRoutersManifestAgentListed>[1],
+    ) => actual.isRoutersManifestAgentListed(input, explicit ?? options()),
   };
 });
 

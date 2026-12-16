@@ -18,7 +18,7 @@ import { assertInstructionPathSafe, instructionPath, instructionBytes, materiali
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { ConsumedChangeConsent } from "./change-consent-gate.js";
-import { assertRoutersManifestEntryAllowed, checkedRoutersManifestBytes } from "./routers-manifest-guard.js";
+import { assertRoutersManifestEntryAllowed, checkedRoutersManifestBytes, isRoutersManifestAgentListed } from "./routers-manifest-guard.js";
 import { durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, agentFileProjectionCurrent, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, type PreparedAgentFileObjects } from "./agent-file-durability.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -74,6 +74,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   if (agentInstructionsBundleMode(agent) === "external") throw unprocessable("External instructions must be migrated to managed storage first");
   const root = resolveManagedInstructionsRoot(agent);
   const entryFile = deriveBundleState(agent).entryFile;
+  const manifestListed = isRoutersManifestAgentListed({ companyId: agent.companyId, agentId: agent.id });
   const validateEntry = async (candidateRoot: string) => {
     assertRoutersManifestEntryAllowed({
       companyId: agent.companyId,
@@ -93,7 +94,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
       throw error;
     }
   };
-  if (await restoreDurableAgentFiles(tx, agent, root, validateEntry)) return root;
+  if (await restoreDurableAgentFiles(tx, agent, root, manifestListed ? validateEntry : undefined)) return root;
   const storedRoot = agent.adapterConfig.instructionsRootPath;
   if (durableAgentFilesEnabled() && typeof storedRoot === "string"
     && (path.resolve(storedRoot) !== root || !await readInstructionBytes(root, deriveBundleState(agent).entryFile))) {
@@ -111,6 +112,10 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   });
   if (adopted !== null) {
     if (JSON.parse(adopted).schema !== AGENT_FILES_CONTRACT) throw new Error("Unsupported agent file contract");
+    if (!manifestListed) {
+      await persistDurableAgentFiles(tx, agent, root, true);
+      return root;
+    }
     const snapshot = await captureValidatedLocalFiles();
     try {
       await persistDurableAgentFiles(tx, agent, snapshot.root, true, new Map(), snapshot.manifest, root, gid);
@@ -121,6 +126,12 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     .from(agentInstructionHeads).innerJoin(agentInstructionRevisions, eq(agentInstructionHeads.revisionId, agentInstructionRevisions.id))
     .where(and(eq(agentInstructionHeads.companyId, agent.companyId), eq(agentInstructionHeads.agentId, agent.id)))
     .orderBy(agentInstructionHeads.entryFile);
+  if (!manifestListed) {
+    for (const entry of legacy) await materializeInstructionBytes(root, entry.entryFile, Buffer.from(entry.contentBase64, "base64"), { gid });
+    await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT })), { privateFile: true, gid });
+    await persistDurableAgentFiles(tx, agent, root, true);
+    return root;
+  }
   const legacyEntry = legacy.find(entry => entry.entryFile === entryFile);
   const localEntry = legacyEntry ? null : await readInstructionBytes(root, entryFile);
   const checkedLegacyEntry = checkedRoutersManifestBytes({ companyId: agent.companyId, agentId: agent.id, entryFile,

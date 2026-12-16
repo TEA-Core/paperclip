@@ -134,6 +134,22 @@ function unavailable(message: string) {
   return forbidden(message, { code: ROUTERS_MANIFEST_UNAVAILABLE });
 }
 
+export function isRoutersManifestAgentListed(
+  input: { companyId: string; agentId: string },
+  options: GuardOptions = {},
+): boolean {
+  let sources: RoutersManifestSources | null;
+  try {
+    sources = parseRoutersManifestSources(readJson(resolveSourcesPath(options)));
+  } catch {
+    sources = null;
+  }
+  if (!sources) throw unavailable("Instruction write refused: the routers manifest sources are missing or unreadable.");
+  const companyId = input.companyId.toLowerCase();
+  const agentId = input.agentId.toLowerCase();
+  return sources.routers.some((router) => router.companyId === companyId && router.agentId === agentId);
+}
+
 /**
  * Throws a 403 `HttpError` when the entry write must be refused. Returns
  * normally for non-router agents and for matching bytes. `entryFile` is the
