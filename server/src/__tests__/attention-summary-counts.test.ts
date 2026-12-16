@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, approvals, companies, createDb, decisionQueueItems, decisionRetention, inboxDismissals, issueThreadInteractions, issues, type Db,
 } from "@paperclipai/db";
@@ -508,16 +508,24 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       payload: { version: 1, questions: [{ id: "screen", prompt: "Which screen?", options: [], selectionMode: "single", required: true, allowOther: true }] },
     });
 
-    meter.startLog();
-    const feed = await attentionService(db).list(companyId, {
-      userId: REVIEW_ATTENTION_FIXTURE_USER,
-      actor: actorOf({ companyId, userId: REVIEW_ATTENTION_FIXTURE_USER } as ReviewAttentionFixture),
-    });
-    const recorded = meter.stopLog();
+    const select = db.select.bind(db);
+    let rosterReads = 0;
+    const selectSpy = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<Db["select"]>) => {
+      if (new Error().stack?.includes("listBlockedAttentionAgentRoster")) rosterReads += 1;
+      return select(...args);
+    }) as Db["select"]);
+    let feed: AttentionFeed;
+    try {
+      feed = await attentionService(db).list(companyId, {
+        userId: REVIEW_ATTENTION_FIXTURE_USER,
+        actor: actorOf({ companyId, userId: REVIEW_ATTENTION_FIXTURE_USER } as ReviewAttentionFixture),
+      });
+    } finally {
+      selectSpy.mockRestore();
+    }
     // Both the interaction branch and the blocked-monitor branch judge
     // principals from the same roster; the build must issue that read once.
-    const rosterReads = recorded.filter((entry) => entry.sql.startsWith('select "id", "company_id", "name", "reports_to", "status" from "agents"'));
-    expect(rosterReads).toHaveLength(1);
+    expect(rosterReads).toBe(1);
     expect(feed.items.some((item) => item.dedupKey.startsWith(`blocked-owner:${blockedId}:`))).toBe(false);
   }, 120_000);
 
