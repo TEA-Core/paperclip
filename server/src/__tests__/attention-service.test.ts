@@ -34,6 +34,7 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
+import { AGENT_STATUSES, type AgentStatus } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { attentionService } from "../services/attention.js";
@@ -2183,17 +2184,29 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     }
   });
 
-  const parkedMonitorCases: Array<{
+  type ParkedMonitorCase = {
     name: string; prefix: string; hidden: boolean;
-    principalStatus?: string; managerStatus?: string; attempts?: number;
+    principalStatus?: AgentStatus; managerStatus?: AgentStatus; attempts?: number;
     foreign?: boolean; removed?: boolean; ownerUser?: boolean; unassigned?: boolean;
-  }> = [
+  };
+  const retainedPrincipalCases = [
     { name: "active principal", prefix: "PTA", principalStatus: "idle", hidden: true },
-    { name: "active principal under an active manager", prefix: "PTB", principalStatus: "idle", managerStatus: "idle", hidden: true },
     { name: "paused principal", prefix: "PTC", principalStatus: "paused", hidden: false },
     { name: "terminated principal", prefix: "PTD", principalStatus: "terminated", hidden: false },
     { name: "pending-approval principal", prefix: "PTE", principalStatus: "pending_approval", hidden: false },
     { name: "deleted-status retained principal", prefix: "PTF", principalStatus: "deleted", hidden: false },
+    { name: "principal with active status", prefix: "PTO", principalStatus: "active", hidden: true },
+    { name: "principal with running status", prefix: "PTP", principalStatus: "running", hidden: true },
+    { name: "principal with error status", prefix: "PTQ", principalStatus: "error", hidden: true },
+  ] satisfies Array<ParkedMonitorCase & { principalStatus: AgentStatus }>;
+
+  it("covers every agent status for a retained monitor principal", () => {
+    expect(retainedPrincipalCases.map((row) => row.principalStatus).sort()).toEqual([...AGENT_STATUSES].sort());
+  });
+
+  const parkedMonitorCases: ParkedMonitorCase[] = [
+    ...retainedPrincipalCases,
+    { name: "active principal under an active manager", prefix: "PTB", principalStatus: "idle", managerStatus: "idle", hidden: true },
     { name: "removed principal row", prefix: "PTG", removed: true, hidden: false },
     { name: "foreign-company principal", prefix: "PTH", foreign: true, hidden: false },
     { name: "principal under a terminated manager", prefix: "PTI", principalStatus: "idle", managerStatus: "terminated", hidden: false },
