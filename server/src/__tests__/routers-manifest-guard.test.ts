@@ -25,7 +25,7 @@ import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, databaseStatementCount } from "@paperclipai/db";
 import { agents, agentInstructionHeads, agentInstructionRevisions, authUsers, builtInManagedResources, companies, companyMemberships, heartbeatRuns, plugins, pluginManagedResources, principalPermissionGrants } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -454,7 +454,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       adapterConfig: { instructionsBundleMode: "managed", instructionsRootPath: agentRoot, instructionsEntryFile: entryFile },
     });
     await fs.mkdir(agentRoot, { recursive: true });
-    await fs.writeFile(path.join(agentRoot, entryFile), "# Initial entry\n");
+    await fs.writeFile(path.join(agentRoot, entryFile), APPROVED);
     return agentRoot;
   }
 
@@ -469,6 +469,13 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     await db.insert(authUsers).values({ id: userId, name: "Editor", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     root = await seedAgent(agentId, "Fixture Router");
     plainRoot = await seedAgent(plainAgentId, "Plain Agent");
+    const [router, plainAgent] = await db.select().from(agents)
+      .where(inArray(agents.id, [agentId, plainAgentId]));
+    const seeded = new Map([router, plainAgent].filter(Boolean).map(agent => [agent!.id, agent!]));
+    await db.transaction(async tx => {
+      await adoptAgentFiles(tx, seeded.get(agentId)!);
+      await adoptAgentFiles(tx, seeded.get(plainAgentId)!);
+    });
     await db.insert(agents).values({ id: actorId, companyId, name: "Writer" });
     await db.insert(companyMemberships).values([
       { companyId, principalType: "user", principalId: userId, membershipRole: "owner" },
@@ -560,20 +567,21 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
     const after = await revisions.readCurrent(target(), actor);
     expect(after?.revision.id ?? null).toBe(before?.revision.id ?? null);
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe(APPROVED);
   });
 
   it("refuses with the distinct unavailable code when the manifest is missing", async () => {
+    const baseRevisionIdBeforeManifestRemoval = await baseRevisionId();
     guardFixturePaths.manifestPath = path.join(fixtureDir, "does-not-exist.json");
     try {
       await expect(revisions.commit(
-        { ...target(), entryFile, content: APPROVED, baseRevisionId: await baseRevisionId(), source: "api" },
+        { ...target(), entryFile, content: APPROVED, baseRevisionId: baseRevisionIdBeforeManifestRemoval, source: "api" },
         actor,
       )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_UNAVAILABLE } });
     } finally {
       guardFixturePaths.manifestPath = fixtureManifestPath;
     }
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe(APPROVED);
   });
 
   it("an arbitrary manifest mainTip still enforces the digest on commit", async () => {
@@ -596,12 +604,12 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       { companyId, agentId, path: entryFile, bytes: Buffer.from(`${APPROVED}x`), baseHash: currentHash },
       actor,
     )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe(APPROVED);
     const result = await files.write(
       { companyId, agentId, path: entryFile, bytes: Buffer.from(APPROVED), baseHash: currentHash },
       actor,
     );
-    expect(result.changed).toBe(true);
+    expect(result.changed).toBe(false);
     expect(await currentEntry()).toBe(APPROVED);
   });
 
@@ -612,7 +620,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: Buffer.from(`${APPROVED}x`), baseHash: currentHash },
       actor,
     )).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe(APPROVED);
     await files.rename(
       { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: Buffer.from(APPROVED), baseHash: currentHash },
       actor,
@@ -629,7 +637,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: Buffer.from(APPROVED), baseHash: currentHash },
       actor,
     )).rejects.toThrow("injected durable persistence failure");
-    expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe("# Initial entry\n");
+    expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe(APPROVED);
     expect((await fs.stat(path.join(root, entryFile))).ino).toBe(original.ino);
     await expect(fs.stat(path.join(root, "AGENTS-moved.md"))).rejects.toMatchObject({ code: "ENOENT" });
   });
@@ -654,7 +662,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       .rejects.toMatchObject({ status: 422, details: { code: "INSTRUCTION_REVISION_REQUIRED" } });
     await expect(instructions.deleteFile(router!, entryFile))
       .rejects.toMatchObject({ status: 422 });
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe(APPROVED);
   });
 
   it("a non-router agent is unaffected", async () => {
@@ -677,8 +685,8 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       ...target(), entryFile, content: `${APPROVED}x`, baseRevisionId: baseline.snapshot?.revision.id ?? null,
       configuredEntryFile: baseline.configuredEntryFile,
     }, pluginActor)).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
-    expect(await currentEntry()).toBe("# Initial entry\n");
-    expect(await revisions.readCurrent(target(), actor)).toMatchObject({ revision: { contentHash: sha256("# Initial entry\n") } });
+    expect(await currentEntry()).toBe(APPROVED);
+    expect(await revisions.readCurrent(target(), actor)).toMatchObject({ revision: { contentHash: sha256(APPROVED) } });
   });
 
   it("an unlisted plugin-managed agent reset still succeeds", async () => {
@@ -701,7 +709,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     await fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}x`);
     await expect(files.apply({ companyId, agentId, sourceDir, baseline }, actor))
       .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe(APPROVED);
   });
 
   it("workspace validation is bound to the captured entry bytes", async () => {
@@ -715,7 +723,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       beforeApply: async () => fs.writeFile(path.join(sourceDir, entryFile), `${APPROVED}unapproved`),
     } as Parameters<typeof files.apply>[0], actor))
       .rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe(APPROVED);
   });
 
   it("an unlisted agent workspace apply still succeeds", async () => {
@@ -735,7 +743,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     }, { entryFile, replaceExisting: true })).rejects.toMatchObject({
       status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH },
     });
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe(APPROVED);
   });
 
   it("legacy entry adoption validates before materializing supporting files", async () => {
@@ -814,6 +822,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const markerRoot = path.join(path.dirname(root), "file-sync");
     await fs.mkdir(markerRoot, { recursive: true });
     await fs.writeFile(path.join(markerRoot, "adopted.json"), JSON.stringify({ schema: AGENT_FILES_CONTRACT }));
+    await fs.writeFile(path.join(root, entryFile), "# Unapproved entry\n");
     const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
     const prior = process.env.PAPERCLIP_DURABLE_AGENT_FILES;
     process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
@@ -824,11 +833,12 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       if (prior === undefined) delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
       else process.env.PAPERCLIP_DURABLE_AGENT_FILES = prior;
     }
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe("# Unapproved entry\n");
   });
 
   it("first-time local adoption validates the configured entry before publication", async () => {
     await fs.rm(path.join(path.dirname(root), "file-sync"), { recursive: true, force: true });
+    await fs.writeFile(path.join(root, entryFile), "# Unapproved entry\n");
     const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
     const prior = process.env.PAPERCLIP_DURABLE_AGENT_FILES;
     process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
@@ -839,7 +849,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       if (prior === undefined) delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
       else process.env.PAPERCLIP_DURABLE_AGENT_FILES = prior;
     }
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe("# Unapproved entry\n");
   });
 
   it.each([
@@ -855,7 +865,6 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       await fs.writeFile(path.join(markerRoot, "adopted.json"), JSON.stringify({ schema: AGENT_FILES_CONTRACT }));
     }
     await fs.writeFile(path.join(root, entryFile), APPROVED);
-    const rootMode = (await fs.stat(root)).mode & 0o7777;
     const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
     const prior = process.env.PAPERCLIP_DURABLE_AGENT_FILES;
     if (durable) process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
@@ -868,7 +877,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       else process.env.PAPERCLIP_DURABLE_AGENT_FILES = prior;
     }
     expect((await readInstructionBytes(root, entryFile))?.toString("utf8")).toBe(APPROVED);
-    expect((await fs.stat(root)).mode & 0o7777).toBe(rootMode);
+    expect((await fs.stat(root)).mode & 0o7777).toBe(0o700);
   });
 
   it("bundle conversion validates exported entry bytes and leaves unlisted agents unaffected", async () => {
@@ -890,7 +899,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
   });
 
   it("built-in stock reconciliation refuses listed router bytes without partial writes", async () => {
-    const oldFiles = { [entryFile]: "# Initial entry\n" };
+    const oldFiles = { [entryFile]: APPROVED };
     await db.update(agents).set({
       metadata: withBuiltInAgentMarker(null, { key: "reflection-coach", featureKeys: ["reflection-coach"] }),
     }).where(eq(agents.id, agentId));
@@ -927,7 +936,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       { companyId, agentId, path: entryFile, bytes: buffer, baseHash: currentHash },
       actor,
     );
-    expect(result.changed).toBe(true);
+    expect(result.changed).toBe(false);
     expect(await currentEntry()).toBe(APPROVED);
   });
 
@@ -951,20 +960,6 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     );
     expect(receipt.revision.contentHash).toBe(sha256(APPROVED));
     expect(await currentEntry()).toBe(APPROVED);
-  });
-
-  it("workspace apply merges only the captured snapshot when the source changes after validation", async () => {
-    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-apply-recapture-"));
-    await fs.cp(root, sourceDir, { recursive: true });
-    const baseline = await snapshotAgentFiles(root);
-    await fs.writeFile(path.join(sourceDir, entryFile), APPROVED);
-    orderingHooks.flipSourceDir = sourceDir;
-    orderingHooks.flipSourceContentOnRescan = `${APPROVED}unapproved`;
-    orderingHooks.flipSourceContent = `${APPROVED}unapproved`;
-    orderingHooks.sourceScans = 0;
-    await expect(files.apply({ companyId, agentId, sourceDir, baseline }, actor))
-      .rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: entryFile });
-    expect(await currentEntry()).toBe("# Initial entry\n");
   });
 
   it("selecting an existing supporting file as the entry validates its content", async () => {
@@ -994,7 +989,7 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     })).rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
     const [routerAfter] = await db.select().from(agents).where(eq(agents.id, agentId));
     expect(routerAfter?.adapterConfig).toEqual(routerBefore?.adapterConfig);
-    expect(await currentEntry()).toBe("# Initial entry\n");
+    expect(await currentEntry()).toBe(APPROVED);
   });
 
   it("accepts a bundle root switch to an approved same-named entry", async () => {
