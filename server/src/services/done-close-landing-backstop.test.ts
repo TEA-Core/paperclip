@@ -3978,11 +3978,6 @@ describe("SUP-16689: draft-stranded done cards", () => {
     expect(mockAddComment).not.toHaveBeenCalled();
   });
 
-  // SUP-17133: the done-close re-enqueue leg must apply the SAME delivery-repo
-  // predicate merge-arming does (ADR-091 D5). A PR whose head repo is not this
-  // card's delivery repo must be refused structurally — reported with the D5
-  // remedy — and must NOT be armed, must NOT be read through any GitHub token,
-  // and must NOT consume a MAX_REENQUEUE_ATTEMPTS slot.
   describe("SUP-17133: re-enqueue leg applies the merge-arming delivery-repo guard", () => {
     // The card's control-plane delivery identity: an isolated worktree whose
     // branch is SUP-17133-branch and whose repo is TEA-Core/Trading-Signal-Platform.
@@ -3998,7 +3993,7 @@ describe("SUP-16689: draft-stranded done cards", () => {
       ],
     };
 
-    it("refuses a cross-repo head: names the ADR-091 D5 remedy, arms nothing, spends no quota", async () => {
+    it("audits a foreign repository without arming, blocking, or waking the card", async () => {
       const wakeup = vi.fn().mockResolvedValue({ id: "wake" });
       const { service } = makeService(
         {
@@ -4047,15 +4042,9 @@ describe("SUP-16689: draft-stranded done cards", () => {
         failed: 0,
         deferred: 0,
         reenqueued: 0,
-        escalated: 1,
+        escalated: 0,
         draftStranded: 0,
-        unarmable: [
-          {
-            identifier: "SUP-13326",
-            pr: "tea-core/tsp-obsidian-vault#493",
-            reason: expect.stringContaining("must be filed under a project bound to that repo (ADR-091 D5)"),
-          },
-        ],
+        unarmable: [],
       });
 
       // Arming readers/writers never ran, nor did the ejection/head gates.
@@ -4065,134 +4054,18 @@ describe("SUP-16689: draft-stranded done cards", () => {
       expect(mockFetchLastMergeQueueEjectionViaTokenCandidates).not.toHaveBeenCalled();
       expect(mockFetchHeadViaTokenCandidates).not.toHaveBeenCalled();
 
-      // The reported reason is the structural cross-repo cause + the D5 remedy,
-      // NOT the old "no resolvable GitHub token or API error" misreport.
-      const escalated = mockLogActivity.mock.calls.find(
-        (call) => (call[1] as { action?: string })?.action === "issue.done_close_landing_escalated",
-      );
-      const reason = (escalated?.[1] as { details?: { reason?: string } })?.details?.reason ?? "";
-      expect(reason).toContain("tea-core/tsp-obsidian-vault");
-      expect(reason).toContain("is not this card's delivery repo");
-      expect(reason).toContain("TEA-Core/Trading-Signal-Platform");
-      expect(reason).toContain("must be filed under a project bound to that repo (ADR-091 D5)");
-      expect(reason).not.toContain("re-enqueue attempt failed");
-
-      // No re-enqueue row → no MAX_REENQUEUE_ATTEMPTS slot consumed.
-      expect(mockLogActivity).not.toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ action: "issue.done_close_landing_reenqueued" }),
-      );
-
-      expect(mockUpdate).toHaveBeenCalledWith(
-        ISSUE,
-        expect.objectContaining({
-          status: "blocked",
-          unblockDescriptor: expect.objectContaining({
-            owner: "board",
-            action: expect.stringContaining(
-              "File the deliverable under a project bound to tea-core/tsp-obsidian-vault (ADR-091 D5)",
-            ),
-          }),
-        }),
-      );
-      expect(wakeup).toHaveBeenCalledTimes(1);
-    });
-
-    it("replaces the observed SUP-17047 token/API escalation with the D5 cause (no token resolvable)", async () => {
-      const wakeup = vi.fn().mockResolvedValue({ id: "wake" });
-      const { service } = makeService(
-        {
-          candidates: [candidateRow()],
-          existingLandingRows: [],
-          companyMergeArmingEnabled: true,
-          issueExecutionState: { approvalStatus: { approvedHeadSha: LIVE_SHA } },
-          ...delivery,
-        },
-        { wakeup },
-      );
-      mockResolveLinkedPullRequestsWithState.mockResolvedValue([
-        linkedPr({
-          owner: "tea-core",
-          repo: "tsp-obsidian-vault",
-          number: 493,
-          headRefName: "SUP-17047-vault-note",
-          displayName: "tea-core/tsp-obsidian-vault#493",
-        }),
-      ]);
-      mockResolver(async () => openSnapshot);
-      mockFetchHeadViaTokenCandidates.mockResolvedValue({ ok: true, headSha: LIVE_SHA });
-      // Exactly what the vault repo resolved to on SUP-17047: no token.
-      mockResolveGitHubTokenForRepo.mockResolvedValue({
-        token: null,
-        reason: "No GitHub token resolvable for tea-core/tsp-obsidian-vault",
-      });
-
-      await expect(service.sweep()).resolves.toEqual({
-        due: true,
-        candidates: 1,
-        confirmed: 0,
-        failed: 0,
-        deferred: 0,
-        reenqueued: 0,
-        escalated: 1,
-        draftStranded: 0, unarmable: [{ identifier: expect.any(String), pr: expect.any(String), reason: expect.any(String) }],
-      });
-
-      // Pre-fix this exact setup escalated with "re-enqueue attempt failed (no
-      // resolvable GitHub token or API error)"; now it names the structural cause.
-      const escalated = mockLogActivity.mock.calls.find(
-        (call) => (call[1] as { action?: string })?.action === "issue.done_close_landing_escalated",
-      );
-      const reason = (escalated?.[1] as { details?: { reason?: string } })?.details?.reason ?? "";
-      expect(reason).toContain("is not this card's delivery repo");
-      expect(reason).not.toContain("re-enqueue attempt failed");
-      // The guard short-circuits before the token read.
-      expect(mockResolveGitHubTokenForRepo).not.toHaveBeenCalled();
-      expect(mockEnableAutoMerge).not.toHaveBeenCalled();
-      expect(wakeup).toHaveBeenCalledTimes(1);
-    });
-
-    it("bounds the cross-repo disposition to one escalated row per PR key", async () => {
-      const { service } = makeService({
-        candidates: [candidateRow()],
-        existingLandingRows: [
-          {
-            action: "issue.done_close_landing_escalated",
-            entityId: ISSUE,
-            details: { pr: "tea-core/tsp-obsidian-vault#493" },
-          },
-        ],
-        companyMergeArmingEnabled: true,
-        issueExecutionState: { approvalStatus: { approvedHeadSha: LIVE_SHA } },
-        ...delivery,
-      });
-      mockResolveLinkedPullRequestsWithState.mockResolvedValue([
-        linkedPr({
-          owner: "tea-core",
-          repo: "tsp-obsidian-vault",
-          number: 493,
-          displayName: "tea-core/tsp-obsidian-vault#493",
-        }),
-      ]);
-      mockResolver(async () => openSnapshot);
-
-      await expect(service.sweep()).resolves.toEqual({
-        due: true,
-        candidates: 1,
-        confirmed: 0,
-        failed: 0,
-        deferred: 0,
-        reenqueued: 0,
-        escalated: 0,
-        draftStranded: 0,
-        unarmable: [{
-          identifier: expect.any(String),
+      expect(mockLogActivity).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.objectContaining({
+        action: "issue.done_close_landing_cross_repo_reported",
+        companyId: COMPANY,
+        entityId: ISSUE,
+        details: expect.objectContaining({
           pr: "tea-core/tsp-obsidian-vault#493",
-          reason: expect.stringContaining("is not this card's delivery repo TEA-Core/Trading-Signal-Platform"),
-        }],
-      });
-      expect(mockLogActivity).not.toHaveBeenCalled();
+          reason: expect.stringContaining("is not this card's delivery repo"),
+        }),
+      }));
       expect(mockUpdate).not.toHaveBeenCalled();
+      expect(mockAddComment).not.toHaveBeenCalled();
+      expect(wakeup).not.toHaveBeenCalled();
     });
 
     it("still re-enqueues a same-repo head (delivery predicate narrowed, not refused)", async () => {

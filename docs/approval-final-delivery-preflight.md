@@ -129,6 +129,10 @@ An unreadable linked PR defers the whole card before any disposition. Immediatel
 
 The park precedes the system comment and failed-landing audit; a failed update leaves the card eligible for retry. A closed-unmerged park is not rediscovered or cleared automatically: the board resolves it. A failed comment after that park is not retried, but the descriptor retains the PRs. Escalations likewise persist the park before comment and audit, then wake the assignee best-effort. Escalations never overwrite an existing draft or closed-unmerged park; a later own draft in the same sweep takes precedence over an escalation.
 
+### Open pull requests in another repository
+
+When the backstop checks an open, non-draft linked PR and rejects it because its repository is not the card's delivery repository, it records the link in the card's activity once. It does not block the card, wake its assignee, or try to re-enqueue that PR. An open PR in the delivery repository that does not match the card's delivery branch or required prefix still follows the existing escalation rules.
+
 ## Done-close carrier re-check
 
 A Tier-1 `landing-delegated` close re-reads the named carrier PR before the guard accepts it (SUP-24135). The guard sends one read-only GitHub GraphQL query with the token that already serves the auto-merge and merge-queue probes. The query reads the head commit's required checks (`isRequired` for this PR) and `mergeStateStatus`. The guard refuses the close in two cases:

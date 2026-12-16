@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, companies, createDb, issueComments, issues, projects, projectWorkspaces } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, executionWorkspaces, issueComments, issues, projects, projectWorkspaces } from "@paperclipai/db";
 import type { Db, EmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import type * as MergeArming from "../services/merge-arming.js";
 import { evaluateDoneTierDeclaration } from "../services/done-transition-guard.js";
@@ -70,6 +70,7 @@ describeDatabase("standalone delegated carrier aging", () => {
     await db.delete(activityLog);
     await db.delete(issueComments);
     await db.delete(issues);
+    await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
     await db.delete(agents);
@@ -282,6 +283,101 @@ describeDatabase("standalone delegated carrier aging", () => {
     expect((await service().sweep()).confirmed).toBe(1);
     expect(wakeup).not.toHaveBeenCalled();
     expect((await stored(issue.id)).status).toBe("done");
+  });
+
+  describe("open linked PR disposition", () => {
+    const reportAction = "issue.done_close_landing_cross_repo_reported";
+    const branch = "LANDING-1-branch";
+    const deliveryRepo = "paperclipai/paperclip";
+
+    async function bindWorkspace(issue: typeof issues.$inferSelect) {
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId: issue.companyId,
+        projectId: issue.projectId,
+        sourceIssueId: issue.id,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: branch,
+        branchName: branch,
+        repoUrl: `https://github.com/${deliveryRepo}`,
+      }).returning();
+      await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issue.id));
+    }
+
+    function link(repository: string, number: number, headRefName: string) {
+      const [owner, repo] = repository.split("/");
+      return {
+        id: `eo-${number}`, owner, repo, number, headRefName, displayName: `${repository}#${number}`,
+        title: null, nodeId: null, cachedState: "open", lastErrorCode: null, reviewDecision: null,
+      };
+    }
+
+    const cases = [
+      { name: "different repository plus merged delivery", repository: "paperclipai/other", merged: true, foreign: true, prior: null },
+      { name: "different owner alone", repository: "other/paperclip", merged: false, foreign: true, prior: null },
+      { name: "same repository with different case and wrong branch", repository: "PaperclipAI/Paperclip", merged: false, foreign: false, prior: null },
+      { name: "same link reported for a sibling card", repository: "paperclipai/other", merged: false, foreign: true, prior: "sibling" },
+      { name: "same link reported under another company", repository: "paperclipai/other", merged: false, foreign: true, prior: "other company" },
+    ] as const;
+
+    it.each(cases)("$name", async ({ repository, merged, foreign, prior }) => {
+      const issue = await seed();
+      await bindWorkspace(issue);
+      await closeAudit(issue, { reason: "open_linked_prs_decision_carried:1" }, "issue.done_transition_guard_skipped");
+      const pr = link(repository, 3159, foreign ? branch : "LANDING-2-branch");
+      const sibling = merged ? [link(deliveryRepo, 3158, branch)] : [];
+      const duplicate = prior === null && foreign && !merged ? [link(repository.toUpperCase(), 3159, branch)] : [];
+      linked.mockResolvedValue([pr, ...duplicate, ...sibling]);
+      resolve.mockImplementation(async ({ object }: { object: { externalId: string } }) => {
+        const isMerged = object.externalId.endsWith("#pull/3158");
+        return { ok: true, snapshot: {
+          statusKey: isMerged ? "merged" : "open", statusCategory: isMerged ? "closed" : "open", statusTone: "muted",
+          data: { state: isMerged ? "closed" : "open", merged: isMerged, draft: false, headRef: isMerged ? branch : pr.headRefName },
+        } };
+      });
+      if (prior) {
+        const [sibling] = prior === "sibling"
+          ? await db.insert(issues).values({ companyId: issue.companyId, title: "Sibling" }).returning({ id: issues.id })
+          : [];
+        const [otherCompany] = prior === "other company"
+          ? await db.insert(companies).values({ name: "Other company", issuePrefix: "OTHER" }).returning({ id: companies.id })
+          : [];
+        await db.insert(activityLog).values({
+          companyId: otherCompany?.id ?? issue.companyId,
+          actorType: "system", actorId: "system:done-close-landing-backstop",
+          action: reportAction, entityType: "issue",
+          entityId: sibling?.id ?? issue.id,
+          details: { pr: pr.displayName },
+        });
+      }
+
+      now = new Date(now.getTime() + 25 * 3600000);
+      const sweep = service();
+      expect(await sweep.sweep()).toMatchObject({
+        confirmed: Number(merged), escalated: Number(!foreign), reenqueued: 0, failed: 0,
+        unarmable: foreign ? [] : [{ pr: pr.displayName, reason: expect.stringContaining("is not this card's delivery branch") }],
+      });
+      const card = await stored(issue.id);
+      expect(card.status).toBe(foreign ? "done" : "blocked");
+      if (foreign) expect(card.unblockDescriptor).toEqual(issue.unblockDescriptor);
+      else expect(card.unblockDescriptor).toMatchObject({ owner: "board", action: expect.stringContaining(branch) });
+      expect(wakeup).toHaveBeenCalledTimes(Number(!foreign));
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issue.id));
+      expect(comments).toHaveLength(Number(!foreign));
+
+      if (foreign) {
+        linked.mockResolvedValue([link(repository.toUpperCase(), 3159, branch), ...sibling]);
+        expect(await sweep.sweep()).toMatchObject({ confirmed: 0, escalated: 0, reenqueued: 0, unarmable: [] });
+      }
+      const reports = (await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id)))
+        .filter((row) => row.companyId === issue.companyId && row.action === reportAction);
+      expect(reports.map(({ entityId, details }) => ({ entityId, details }))).toEqual(foreign ? [{
+        entityId: issue.id,
+        details: expect.objectContaining({
+          pr: pr.displayName, headRepo: repository, deliveryRepo, disposition: "cross_repo_report_only",
+        }),
+      }] : []);
+    });
   });
 
   it("keeps the decision-carried aging control unchanged", async () => {
