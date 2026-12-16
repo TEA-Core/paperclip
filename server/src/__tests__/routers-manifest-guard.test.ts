@@ -766,6 +766,28 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await readInstructionBytes(root, supportingFile)).toBeNull();
   });
 
+  it("legacy adoption validates a missing entry before files or marker", async () => {
+    const supportingRevisionId = randomUUID();
+    const supportingFile = "A-support.md";
+    const markerFile = path.join(path.dirname(root), "file-sync", "adopted.json");
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(path.dirname(markerFile), { recursive: true, force: true });
+    await db.insert(agentInstructionRevisions).values({
+      id: supportingRevisionId, companyId, agentId, entryFile: supportingFile,
+      contentBase64: Buffer.from("supporting").toString("base64"), contentHash: sha256("supporting"),
+      byteLength: Buffer.byteLength("supporting"), source: "board",
+    });
+    await db.insert(agentInstructionHeads).values({
+      companyId, agentId, entryFile: supportingFile, revisionId: supportingRevisionId,
+    });
+
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await expect(db.transaction(tx => adoptAgentFiles(tx, router!)))
+      .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    expect(await readInstructionBytes(root, supportingFile)).toBeNull();
+    await expect(fs.stat(markerFile)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("existing-marker local adoption validates the configured entry before publication", async () => {
     const markerRoot = path.join(path.dirname(root), "file-sync");
     await fs.mkdir(markerRoot, { recursive: true });

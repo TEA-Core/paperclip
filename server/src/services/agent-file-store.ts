@@ -122,13 +122,11 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     .where(and(eq(agentInstructionHeads.companyId, agent.companyId), eq(agentInstructionHeads.agentId, agent.id)))
     .orderBy(agentInstructionHeads.entryFile);
   const legacyEntry = legacy.find(entry => entry.entryFile === entryFile);
-  const checkedLegacyEntry = legacyEntry
-    ? checkedRoutersManifestBytes({ companyId: agent.companyId, agentId: agent.id, entryFile,
-      content: Buffer.from(legacyEntry.contentBase64, "base64") })
-    : null;
+  const checkedLegacyEntry = checkedRoutersManifestBytes({ companyId: agent.companyId, agentId: agent.id, entryFile,
+    content: legacyEntry ? Buffer.from(legacyEntry.contentBase64, "base64") : Buffer.alloc(0) });
   for (const entry of legacy) {
     const raw = Buffer.from(entry.contentBase64, "base64");
-    const content = entry.entryFile === entryFile ? checkedLegacyEntry! : raw;
+    const content = entry.entryFile === entryFile ? checkedLegacyEntry : raw;
     await materializeInstructionBytes(root, entry.entryFile, content, { gid });
   }
   await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT })), { privateFile: true, gid });
