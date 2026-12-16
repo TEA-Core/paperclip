@@ -65,5 +65,5 @@ The N17, N18 and N19 replays failed at the receipt comparison, before the refusa
 
 - Decisions: 275 passed with pristine production source.
 - Republish and Reconciler: 20 selected guard cases passed. The initial combined full-file run timed out at 100 seconds without a result; it is not counted as a pass.
-- Local `node scripts/check-server-test-typecheck.mjs`: timed out in Docker at 180 seconds; no compiler result.
+- Local `node scripts/check-server-test-typecheck.mjs`: the initial Docker attempt timed out at 180 seconds without a compiler result; the named capped Docker rerun completed with zero new and zero baseline errors.
 - This sweep does not establish that arbitrary guard changes fail tests. Live product validation was not run; the host uses Node 22 and the test containers use Node 24. Rollback: revert the test-only commits.
