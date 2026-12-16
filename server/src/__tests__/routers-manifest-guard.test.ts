@@ -888,9 +888,15 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const baseline = await snapshotAgentFiles(root);
     await fs.writeFile(path.join(sourceDir, entryFile), captured);
     const snapshot = await snapshotAgentFiles(sourceDir);
-    expect(baseline.entries.get(supportingFile)?.hash).toBe(sha256(notes));
+    expect(baseline.entries.get(supportingFile)).toMatchObject({
+      kind: "file",
+      hash: sha256(notes),
+    });
     expect(snapshot.entries.has(supportingFile)).toBe(false);
-    expect(snapshot.entries.get(entryFile)?.hash).toBe(sha256(captured));
+    expect(snapshot.entries.get(entryFile)).toMatchObject({
+      kind: "file",
+      hash: sha256(captured),
+    });
     await fs.writeFile(path.join(sourceDir, entryFile), APPROVED);
 
     const apply = () => files.apply({ companyId, agentId, sourceDir, baseline, snapshot }, actor);
