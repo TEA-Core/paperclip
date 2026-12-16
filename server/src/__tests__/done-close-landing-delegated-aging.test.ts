@@ -378,6 +378,37 @@ describeDatabase("standalone delegated carrier aging", () => {
         }),
       }] : []);
     });
+
+    it("does not confirm a reported foreign PR after it merges", async () => {
+      const issue = await seed();
+      await bindWorkspace(issue);
+      await closeAudit(issue, { reason: "open_linked_prs_decision_carried:1" }, "issue.done_transition_guard_skipped");
+      const foreign = link("paperclipai/other", 3159, branch);
+      const own = link(deliveryRepo, 3158, branch);
+      linked.mockResolvedValue([foreign, own]);
+      let foreignMerged = false;
+      resolve.mockImplementation(async ({ object }: { object: { externalId: string } }) => {
+        const merged = object.externalId.endsWith("#pull/3158") ||
+          (foreignMerged && object.externalId.endsWith("#pull/3159"));
+        return { ok: true, snapshot: {
+          statusKey: merged ? "merged" : "open", statusCategory: merged ? "closed" : "open", statusTone: "muted",
+          data: { state: merged ? "closed" : "open", merged, draft: false, headRef: branch },
+        } };
+      });
+
+      now = new Date(now.getTime() + 25 * 3600000);
+      const sweep = service();
+      expect(await sweep.sweep()).toMatchObject({ confirmed: 1, escalated: 0, reenqueued: 0, unarmable: [] });
+
+      foreignMerged = true;
+      expect(await sweep.sweep()).toMatchObject({ confirmed: 0, escalated: 0, reenqueued: 0, unarmable: [] });
+      const confirmations = (await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id)))
+        .filter((row) => row.action === "issue.done_close_landing_confirmed");
+      expect(confirmations.map((row) => (row.details as { pr?: string }).pr)).toEqual([`${deliveryRepo}#3158`]);
+      const reports = (await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id)))
+        .filter((row) => row.action === reportAction);
+      expect(reports).toHaveLength(1);
+    });
   });
 
   it("keeps the decision-carried aging control unchanged", async () => {

@@ -1007,6 +1007,46 @@ export function createDoneCloseLandingBackstopService(
 
     for (const { pr, prKey, state, draft, closedAt } of measured) {
       if (alreadyFailed.has(prKey) || alreadyConfirmed.has(prKey)) continue;
+      let deliveryRefusal: string | null = null;
+      const delivery = await narrowToDelivered(db, issue.companyId, issue.id, [pr]);
+      if (delivery.outcome === "not-delivered") {
+        const reason = notDeliveredReasonForPr(
+          pr,
+          delivery.deliveryRepo,
+          delivery.deliveryBranch,
+          delivery.requiredIdentifier,
+        );
+        const headRepo = `${pr.owner}/${pr.repo}`;
+        const deliveryRepo = `${delivery.deliveryRepo.owner}/${delivery.deliveryRepo.repo}`;
+        if (headRepo.toLowerCase() !== deliveryRepo.toLowerCase()) {
+          const reportKey = prKey.toLowerCase();
+          if (!crossRepoReports.has(reportKey)) {
+            await logActivity(db, {
+              companyId: issue.companyId,
+              actorType: "system",
+              actorId: DONE_CLOSE_LANDING_ACTOR_ID,
+              action: CROSS_REPO_REPORTED_ACTION,
+              entityType: "issue",
+              entityId: issue.id,
+              issueId: issue.id,
+              details: {
+                identifier: issue.identifier ?? null,
+                pr: prKey,
+                prState: state,
+                disposition: "cross_repo_report_only",
+                headRepo,
+                deliveryRepo,
+                reason,
+                skipReason: skipReason ?? null,
+                refusal: isArmingRefusal,
+              },
+            });
+            crossRepoReports.add(reportKey);
+          }
+          continue;
+        }
+        deliveryRefusal = reason;
+      }
       const foreignDraft = state === "open" && draft === true && !isOwnPr(pr);
       const isSupersededCarrier = state === "closed" && hasMergedSibling;
 
@@ -1302,47 +1342,6 @@ export function createDoneCloseLandingBackstopService(
       // once exhausted let a still-open PR fall through to the _escalated path.
       const priorReenqueues = reenqueueCounts.get(prKey) ?? 0;
       const reenqueueExhausted = priorReenqueues >= MAX_REENQUEUE_ATTEMPTS;
-
-      let deliveryRefusal: string | null = null;
-      const delivery = await narrowToDelivered(db, issue.companyId, issue.id, [pr]);
-      if (delivery.outcome === "not-delivered") {
-        const reason = notDeliveredReasonForPr(
-          pr,
-          delivery.deliveryRepo,
-          delivery.deliveryBranch,
-          delivery.requiredIdentifier,
-        );
-        const headRepo = `${pr.owner}/${pr.repo}`;
-        const deliveryRepo = `${delivery.deliveryRepo.owner}/${delivery.deliveryRepo.repo}`;
-        if (headRepo.toLowerCase() !== deliveryRepo.toLowerCase()) {
-          const reportKey = prKey.toLowerCase();
-          if (!crossRepoReports.has(reportKey)) {
-            await logActivity(db, {
-              companyId: issue.companyId,
-              actorType: "system",
-              actorId: DONE_CLOSE_LANDING_ACTOR_ID,
-              action: CROSS_REPO_REPORTED_ACTION,
-              entityType: "issue",
-              entityId: issue.id,
-              issueId: issue.id,
-              details: {
-                identifier: issue.identifier ?? null,
-                pr: prKey,
-                prState: "open",
-                disposition: "cross_repo_report_only",
-                headRepo,
-                deliveryRepo,
-                reason,
-                skipReason: skipReason ?? null,
-                refusal: isArmingRefusal,
-              },
-            });
-            crossRepoReports.add(reportKey);
-          }
-          continue;
-        }
-        deliveryRefusal = reason;
-      }
 
       // SUP-15315: head-authorization gate. Set when the live head is positively
       // UNSTAMPED (refused); the pair then falls through to the escalation path
