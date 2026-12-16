@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, approvals, companies, createDb, decisionQueueItems, decisionRetention, inboxDismissals, issueThreadInteractions, issues, type Db,
 } from "@paperclipai/db";
@@ -10,7 +10,7 @@ import { ATTENTION_SOURCE_KINDS, type AttentionFeed, type AttentionItem, type At
 import {
   ATTENTION_SUMMARY_BOARD_ACTORS, seedAttentionSummaryFixture, seedAttentionSummaryVolume, type AttentionSummaryFixture,
 } from "./helpers/attention-summary-fixture.js";
-import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -484,49 +484,58 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
       [companyId, "RST roster reuse", "RST"],
     );
     const workerId = randomUUID();
-    await db.insert(agents).values({
-      id: workerId, companyId, name: "RST Worker", role: "engineer", status: "idle", adapterType: "process",
+    const reviewerId = randomUUID();
+    await db.insert(agents).values([
+      { id: workerId, companyId, name: "RST Worker", role: "engineer", status: "idle", adapterType: "process" },
+      { id: reviewerId, companyId, name: "RST Reviewer", role: "qa", status: "paused", adapterType: "process" },
+    ]);
+    const chatId = randomUUID();
+    await db.insert(issues).values({
+      id: chatId, companyId, title: "Chat with worker", status: "in_progress", priority: "medium",
+      assigneeAgentId: workerId,
     });
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId, companyId, issueId: chatId, kind: "ask_user_questions", status: "pending",
+      title: "Choose the screen", createdByAgentId: workerId, addresseeAgentId: reviewerId,
+      payload: { version: 1, questions: [{ id: "screen", prompt: "Which screen?", options: [], selectionMode: "single", required: true, allowOther: true }] },
+    });
+
+    const userId = REVIEW_ATTENTION_FIXTURE_USER;
+    const actor: AuthorizationActor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false };
+    const service = attentionService(db);
+    const compactRoster = /^select "id", "company_id", "name", "reports_to", "status" from "agents" where /;
+    const read = async () => {
+      let feed: AttentionFeed;
+      let statements: MeteredStatement[];
+      meter.startLog();
+      try {
+        feed = await service.list(companyId, { userId, actor });
+      } finally {
+        statements = meter.stopLog();
+      }
+      return { feed, rosterReads: statements.filter((statement) => compactRoster.test(statement.sql)) };
+    };
+    const onlyInteraction = await read();
+    expect(onlyInteraction.feed.items.some((item) => item.dedupKey === `interaction:${interactionId}`)).toBe(true);
+    expect(onlyInteraction.rosterReads, "interaction only").toHaveLength(1);
+
     const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
     const blockedId = randomUUID();
     await db.insert(issues).values({
       id: blockedId, companyId, title: "Monitor-armed parked card", status: "blocked", priority: "medium",
       assigneeAgentId: workerId,
       unblockDescriptor: { owner: "board", action: "Approve the exception" },
-      blockedTransitionAt: new Date("2026-07-23T18:30:00.000Z"),
+      blockedTransitionAt: transitionAt,
       monitorNextCheckAt: nextCheckAt,
       executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
     });
-    const chatId = randomUUID();
-    await db.insert(issues).values({
-      id: chatId, companyId, title: "Chat with worker", status: "in_review", priority: "medium",
-      assigneeAgentId: workerId,
-    });
-    await db.insert(issueThreadInteractions).values({
-      id: randomUUID(), companyId, issueId: chatId, kind: "ask_user_questions", status: "pending",
-      title: "Choose the screen", createdByAgentId: workerId, addresseeAgentId: workerId,
-      payload: { version: 1, questions: [{ id: "screen", prompt: "Which screen?", options: [], selectionMode: "single", required: true, allowOther: true }] },
-    });
 
-    const select = db.select.bind(db);
-    let rosterReads = 0;
-    const selectSpy = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<Db["select"]>) => {
-      if (new Error().stack?.includes("listBlockedAttentionAgentRoster")) rosterReads += 1;
-      return select(...args);
-    }) as Db["select"]);
-    let feed: AttentionFeed;
-    try {
-      feed = await attentionService(db).list(companyId, {
-        userId: REVIEW_ATTENTION_FIXTURE_USER,
-        actor: actorOf({ companyId, userId: REVIEW_ATTENTION_FIXTURE_USER } as ReviewAttentionFixture),
-      });
-    } finally {
-      selectSpy.mockRestore();
-    }
-    // Both the interaction branch and the blocked-monitor branch judge
-    // principals from the same roster; the build must issue that read once.
-    expect(rosterReads).toBe(1);
-    expect(feed.items.some((item) => item.dedupKey.startsWith(`blocked-owner:${blockedId}:`))).toBe(false);
+    const both = await read();
+    expect(both.feed.items.some((item) => item.dedupKey === `interaction:${interactionId}`)).toBe(true);
+    expect(both.feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`)).toBe(false);
+    expect(both.rosterReads, "interaction and monitor").toHaveLength(1);
   }, 120_000);
 
   it("keeps the feed statement count constant across card counts and a five-deep manager chain", async () => {
