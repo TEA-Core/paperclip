@@ -4,7 +4,7 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, approvals, companies, createDb, decisionQueueItems, decisionRetention, inboxDismissals, issues, type Db,
+  agents, approvals, companies, createDb, decisionQueueItems, decisionRetention, inboxDismissals, issueThreadInteractions, issues, type Db,
 } from "@paperclipai/db";
 import { ATTENTION_SOURCE_KINDS, type AttentionFeed, type AttentionItem, type AttentionSummary } from "@paperclipai/shared";
 import {
@@ -475,6 +475,50 @@ describeEmbeddedPostgres("attention summary: what one request reads", () => {
     collectRoster((rosterPlan as unknown as Array<{ "QUERY PLAN": unknown }>)[0]?.["QUERY PLAN"]);
     expect(rosterNodes.map((node) => node["Index Name"])).toContain("agents_company_id_uq");
     expect(rosterNodes.some((node) => node["Relation Name"] === "agents" && node["Node Type"] === "Seq Scan")).toBe(false);
+  }, 120_000);
+
+  it("loads the company roster once when interaction and monitor consumers both need it", async () => {
+    const companyId = randomUUID();
+    await db.$client.unsafe(
+      "insert into companies (id, name, issue_prefix, require_board_approval_for_new_agents) values ($1, $2, $3, false)",
+      [companyId, "RST roster reuse", "RST"],
+    );
+    const workerId = randomUUID();
+    await db.insert(agents).values({
+      id: workerId, companyId, name: "RST Worker", role: "engineer", status: "idle", adapterType: "process",
+    });
+    const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+    const blockedId = randomUUID();
+    await db.insert(issues).values({
+      id: blockedId, companyId, title: "Monitor-armed parked card", status: "blocked", priority: "medium",
+      assigneeAgentId: workerId,
+      unblockDescriptor: { owner: "board", action: "Approve the exception" },
+      blockedTransitionAt: new Date("2026-07-23T18:30:00.000Z"),
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString() } },
+    });
+    const chatId = randomUUID();
+    await db.insert(issues).values({
+      id: chatId, companyId, title: "Chat with worker", status: "in_review", priority: "medium",
+      assigneeAgentId: workerId,
+    });
+    await db.insert(issueThreadInteractions).values({
+      id: randomUUID(), companyId, issueId: chatId, kind: "ask_user_questions", status: "pending",
+      title: "Choose the screen", createdByAgentId: workerId, addresseeAgentId: workerId,
+      payload: { version: 1, questions: [{ id: "screen", prompt: "Which screen?", options: [], selectionMode: "single", required: true, allowOther: true }] },
+    });
+
+    meter.startLog();
+    const feed = await attentionService(db).list(companyId, {
+      userId: REVIEW_ATTENTION_FIXTURE_USER,
+      actor: actorOf({ companyId, userId: REVIEW_ATTENTION_FIXTURE_USER } as ReviewAttentionFixture),
+    });
+    const recorded = meter.stopLog();
+    // Both the interaction branch and the blocked-monitor branch judge
+    // principals from the same roster; the build must issue that read once.
+    const rosterReads = recorded.filter((entry) => entry.sql.startsWith('select "id", "company_id", "name", "reports_to", "status" from "agents"'));
+    expect(rosterReads).toHaveLength(1);
+    expect(feed.items.some((item) => item.dedupKey.startsWith(`blocked-owner:${blockedId}:`))).toBe(false);
   }, 120_000);
 
   it("keeps the feed statement count constant across card counts and a five-deep manager chain", async () => {

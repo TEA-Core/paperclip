@@ -2183,6 +2183,98 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     }
   });
 
+  it("applies one principal-state table to the seat-parked monitor consumers", async () => {
+    const transitionAt = new Date("2026-07-23T18:30:00.000Z");
+    // One table for every principal state the shared invokability check can
+    // meet. Each row persists real agent and issue rows, proves every setup
+    // input the classifier reads is actually set, then asserts the
+    // consumer-visible effect in the feed and the summary counts.
+    const rows: Array<{
+      name: string; prefix: string; hidden: boolean;
+      principalStatus?: string; managerStatus?: string | null;
+      foreign?: boolean; removed?: boolean; exhausted?: boolean;
+      ownerUser?: boolean; unassigned?: boolean;
+    }> = [
+      { name: "active principal", prefix: "PTA", principalStatus: "idle", hidden: true },
+      { name: "active principal under an active manager", prefix: "PTB", principalStatus: "idle", managerStatus: "idle", hidden: true },
+      { name: "paused principal", prefix: "PTC", principalStatus: "paused", hidden: false },
+      { name: "terminated principal", prefix: "PTD", principalStatus: "terminated", hidden: false },
+      { name: "pending-approval principal", prefix: "PTE", principalStatus: "pending_approval", hidden: false },
+      { name: "deleted-status retained principal", prefix: "PTF", principalStatus: "deleted", hidden: false },
+      { name: "removed principal row", prefix: "PTG", removed: true, hidden: false },
+      { name: "foreign-company principal", prefix: "PTH", foreign: true, hidden: false },
+      { name: "principal under a terminated manager", prefix: "PTI", principalStatus: "idle", managerStatus: "terminated", hidden: false },
+      { name: "exhausted monitor", prefix: "PTJ", principalStatus: "idle", exhausted: true, hidden: false },
+      { name: "current-user seat with an active principal", prefix: "PTK", principalStatus: "idle", ownerUser: true, hidden: true },
+      { name: "unassigned monitor", prefix: "PTL", unassigned: true, hidden: false },
+      { name: "current-user seat with a terminated principal", prefix: "PTM", principalStatus: "terminated", ownerUser: true, hidden: false },
+    ];
+    for (const row of rows) {
+      const { companyId } = await seedCompany(row.prefix);
+      const nextCheckAt = new Date(Date.now() + 60 * 60 * 1000);
+      let principalId: string | null = null;
+      if (!row.unassigned) {
+        principalId = randomUUID();
+        let managerId: string | null = null;
+        if (row.managerStatus !== undefined && row.managerStatus !== null) {
+          managerId = randomUUID();
+          await db.insert(agents).values({
+            id: managerId, companyId, name: `${row.prefix} Manager`, role: "manager", status: row.managerStatus,
+            adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+          });
+        }
+        const principalCompanyId = row.foreign ? (await seedCompany(`${row.prefix}F`)).companyId : companyId;
+        await db.insert(agents).values({
+          id: principalId, companyId: principalCompanyId, name: `${row.prefix} Principal`, role: "engineer",
+          status: row.principalStatus ?? "idle", reportsTo: managerId,
+          adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+        });
+      }
+      const blockedId = await insertIssue({
+        companyId,
+        identifier: `${row.prefix}-1`,
+        title: `Parked card: ${row.name}`,
+        status: "blocked",
+        unblockDescriptor: row.ownerUser
+          ? { owner: { userId: "board-user" }, action: "Approve the exception" }
+          : { owner: "board", action: "Approve the exception" },
+        blockedTransitionAt: transitionAt,
+        assigneeAgentId: principalId,
+        monitorNextCheckAt: nextCheckAt,
+        monitorAttemptCount: row.exhausted ? 3 : 0,
+        executionPolicy: { monitor: { nextCheckAt: nextCheckAt.toISOString(), ...(row.exhausted ? { maxAttempts: 3 } : {}) } },
+      });
+      if (row.removed && principalId) {
+        await db.$client.begin(async (tx) => {
+          await tx.unsafe("set session_replication_role = replica");
+          await tx.unsafe(`delete from agents where id = '${principalId}'`);
+          await tx.unsafe("set session_replication_role = origin");
+        });
+      }
+      // Preconditions: every input the suppression path reads is set.
+      const seededIssue = (await db.select().from(issues).where(eq(issues.id, blockedId)))[0]!;
+      expect(seededIssue.assigneeAgentId, row.name).toBe(principalId);
+      expect(seededIssue.monitorNextCheckAt, row.name).toEqual(nextCheckAt);
+      expect(seededIssue.monitorAttemptCount, row.name).toBe(row.exhausted ? 3 : 0);
+      expect(seededIssue.executionPolicy, row.name).toMatchObject({ monitor: { nextCheckAt: nextCheckAt.toISOString() } });
+      if (principalId && !row.removed) {
+        const seededPrincipal = (await db.select().from(agents).where(eq(agents.id, principalId)))[0]!;
+        expect(seededPrincipal.status, row.name).toBe(row.principalStatus ?? "idle");
+        expect(seededPrincipal.companyId === companyId, row.name).toBe(!row.foreign);
+      }
+      if (principalId && row.removed) {
+        expect((await db.select().from(agents).where(eq(agents.id, principalId))).length, row.name).toBe(0);
+      }
+
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+      const summary = await attentionService(db).summary(companyId, { userId: "board-user" });
+      const descriptorVisible = feed.items.some((item) => item.dedupKey === `blocked-owner:${blockedId}:${transitionAt.toISOString()}`);
+      expect(descriptorVisible, row.name).toBe(!row.hidden);
+      expect(summary.countsBySourceKind.blocker_attention ?? 0, row.name)
+        .toBe(feed.countsBySourceKind.blocker_attention ?? 0);
+    }
+  });
+
   it("keeps a seat-parked descriptor visible behind a running blocker record (removed hiding path)", async () => {
     const { companyId, workerId } = await seedCompany("ARN");
     const transitionAt = new Date("2026-07-23T18:30:00.000Z");
@@ -2201,12 +2293,19 @@ describeAttentionEmbeddedPostgres("attention service", () => {
       title: "Blocker with a running record",
       status: "todo",
     });
-    await db.insert(issueRelations).values({
-      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
-    });
     await db.insert(heartbeatRuns).values({
       id: runId, companyId, agentId: workerId, issueId: blockerId, status: "running",
       startedAt: new Date(), createdAt: new Date(), updatedAt: new Date(),
+    });
+    // The classifier discovers running activity through the issue's
+    // executionRunId pointer, not the heartbeat row's issue field: link it
+    // explicitly and prove the fixture reached that consumer path.
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, blockerId));
+    const seededBlocker = (await db.select().from(issues).where(eq(issues.id, blockerId)))[0]!;
+    expect(seededBlocker.executionRunId).toBe(runId);
+    expect(seededBlocker.status).toBe("todo");
+    await db.insert(issueRelations).values({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks",
     });
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
