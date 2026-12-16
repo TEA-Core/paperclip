@@ -131,7 +131,7 @@ The park precedes the system comment and failed-landing audit; a failed update l
 
 ### Open pull requests in another repository
 
-When the backstop checks an open, non-draft linked PR and rejects it because its repository is not the card's delivery repository, it records the link in the card's activity once. It does not block the card, wake its assignee, or try to re-enqueue that PR. An open PR in the delivery repository that does not match the card's delivery branch or required prefix still follows the existing escalation rules.
+When the backstop checks an open, non-draft linked PR and rejects it because its repository is not the card's delivery repository, it records the link in the card's activity once. It does not block the card, wake its assignee, or try to re-enqueue that PR. If that foreign PR later merges, the backstop still treats it as report-only after the existing verdict-eligibility window instead of recording it as landing confirmation. An open PR in the delivery repository that does not match the card's delivery branch or required prefix still follows the existing escalation rules.
 
 ## Done-close carrier re-check
 
