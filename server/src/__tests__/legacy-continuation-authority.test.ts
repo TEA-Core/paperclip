@@ -8,6 +8,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { legacyDispositionEpisode } from "../services/recovery/legacy-continuation.js";
 
 describe("legacy continuation persisted authority", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -185,9 +186,9 @@ describe("legacy continuation persisted authority", () => {
     // old comment/attachment progress exemption cannot bypass exhaustion.
     await f.createRecovery().reconcileStrandedAssignedIssues();
     const episodeAttempts = (await f.runs())
-      .map(run => run.contextSnapshot?.legacyDispositionEpisode)
-      .filter(episode => episode?.id === f.runId)
-      .map(episode => episode!.attempt)
+      .map(run => legacyDispositionEpisode(run))
+      .filter(episode => episode.id === f.runId && episode.attempt > 0)
+      .map(episode => episode.attempt)
       .sort();
     expect(episodeAttempts).toEqual([1, 2]);
     expect((await f.actions()).find(a => a.status === "active")).toMatchObject({ ownerType: "board", attemptCount: 2 });
