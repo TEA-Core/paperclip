@@ -13,14 +13,28 @@ export const AGENT_RUN_ENVIRONMENT_MARKERS = [
 const RUNNER_DAEMON_EXECUTABLE = "paperclip-runnerd";
 const MAX_ANCESTRY_DEPTH = 64;
 const COMMAND_TIMEOUT_MS = 5_000;
+const ADMISSION_TIMEOUT_MS = 5_000;
+const MAX_CONCURRENT_FD_READS = 32;
 
-export type LocalPeerClassification = "operator" | "agent_run" | "unsupported";
+export const LocalPeerClassification = {
+  operator: "operator",
+  agentRun: "agent_run",
+  unsupported: "unsupported",
+  ownerUnproven: "owner_unproven",
+  scanTimeout: "scan_timeout",
+  scanError: "scan_error",
+  closedSocket: "closed_socket",
+} as const;
+export type LocalPeerClassification = (typeof LocalPeerClassification)[keyof typeof LocalPeerClassification];
 
 export interface LocalPeerSocket {
   remoteAddress?: string | null;
   remotePort?: number | null;
   localAddress?: string | null;
   localPort?: number | null;
+  destroyed?: boolean;
+  once?(event: "close", listener: () => void): unknown;
+  off?(event: "close", listener: () => void): unknown;
 }
 
 export interface LocalPeerEndpoints {
@@ -40,8 +54,8 @@ export interface LocalProcessInfo {
 export type LocalPeerOwner = number | null | "unsupported" | { candidates: number[] };
 
 export interface LocalProcessInspector {
-  findPeerPids(sockets: readonly LocalPeerEndpoints[]): Promise<LocalPeerOwner[] | "unsupported">;
-  ancestries(pids: readonly number[], stopAt: ReadonlySet<number>): Promise<Map<number, LocalProcessInfo[] | null>>;
+  findPeerPids(sockets: readonly LocalPeerEndpoints[], signal?: AbortSignal): Promise<LocalPeerOwner[] | "unsupported">;
+  ancestries(pids: readonly number[], stopAt: ReadonlySet<number>, signal?: AbortSignal): Promise<Map<number, LocalProcessInfo[] | null>>;
   ancestorPids(pid: number): Promise<number[] | null>;
 }
 
@@ -101,7 +115,8 @@ export function findPeerPidInDarwinNetstat(
 ): number | null | "unsupported" {
   const lines = output.split("\n");
   const header = lines.find((line) => line.includes("Local Address"));
-  if (!header || !header.includes("process:pid")) return "unsupported";
+  if (!header) throw new Error("No macOS TCP socket table header");
+  if (!header.includes("process:pid")) return "unsupported";
   const local = `${peer.address}.${peer.port}`;
   const remote = `${server.address}.${server.port}`;
   for (const line of lines) {
@@ -126,10 +141,10 @@ function parseEnvironmentBlock(entries: string[]): Map<string, string> {
   return environment;
 }
 
-function runCommand(command: string, args: string[]): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(command, args, { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
-      (error, stdout) => resolve(error ? null : stdout));
+function runCommand(command: string, args: string[], signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, signal },
+      (error, stdout) => error ? reject(error) : resolve(stdout));
   });
 }
 
@@ -143,11 +158,15 @@ async function ownedByServerUser(pid: string): Promise<boolean> {
   return realUid !== undefined && Number(realUid) === process.getuid?.();
 }
 
-async function readProcNetTables(): Promise<string[] | null> {
+async function readProcNetTables(signal?: AbortSignal): Promise<string[]> {
   const tables = await Promise.all(["/proc/net/tcp", "/proc/net/tcp6"].map((file) =>
-    readFile(file, "utf8").catch(() => null)));
+    readFile(file, { encoding: "utf8", signal }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    })));
   const readable = tables.filter((table): table is string => table !== null);
-  return readable.length ? readable : null;
+  if (!readable.length) throw new Error("No readable Linux TCP socket table");
+  return readable;
 }
 
 function findSocketInTables(tables: readonly string[], socket: LocalPeerEndpoints) {
@@ -182,30 +201,46 @@ async function linuxProcessInfo(pid: number): Promise<LocalProcessInfo | null> {
 }
 
 const linuxInspector: LocalProcessInspector = {
-  async findPeerPids(sockets) {
-    const tables = await readProcNetTables();
-    if (!tables) return "unsupported";
+  async findPeerPids(sockets, signal) {
+    const tables = await readProcNetTables(signal);
     const found = sockets.map((socket) => findSocketInTables(tables, socket));
     const wanted = new Set(found.flatMap((entry) => entry ? [`socket:[${entry.inode}]`] : []));
     const owners = new Map<string, number>();
     const hidden: number[] = [];
     if (wanted.size) {
-      const others = (await readdir("/proc").catch(() => [] as string[]))
+      const others = (await readdir("/proc"))
         .filter((entry) => /^\d+$/.test(entry) && Number(entry) !== process.pid);
       for (const pid of [String(process.pid), ...others]) {
         if (owners.size === wanted.size) break;
-        const fds = await readdir(`/proc/${pid}/fd`).catch(async (error: NodeJS.ErrnoException) => {
-          if ((error.code === "EACCES" || error.code === "EPERM") && await ownedByServerUser(pid)) hidden.push(Number(pid));
-          return [] as string[];
+        signal?.throwIfAborted();
+        const directory = `/proc/${pid}/fd/`;
+        const fds = await readdir(directory).catch(async (error: NodeJS.ErrnoException) => {
+          if (error.code === "EACCES" || error.code === "EPERM") {
+            if (await ownedByServerUser(pid)) hidden.push(Number(pid));
+          } else if (error.code !== "ENOENT" && error.code !== "ESRCH") {
+            throw error;
+          }
+          return [];
         });
-        for (const fd of fds) {
-          const link = await readlink(`/proc/${pid}/fd/${fd}`).catch(() => null);
-          if (link && wanted.has(link) && !owners.has(link)) owners.set(link, Number(pid));
+        for (let i = 0; i < fds.length && owners.size < wanted.size; i += MAX_CONCURRENT_FD_READS) {
+          signal?.throwIfAborted();
+          let failure: NodeJS.ErrnoException | undefined;
+          const links = await Promise.all(fds.slice(i, i + MAX_CONCURRENT_FD_READS).map((fd) =>
+            readlink(directory + fd).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT" && error.code !== "ESRCH" && error.code !== "EACCES" && error.code !== "EPERM") {
+                failure ??= error;
+              }
+              return null;
+            })));
+          if (failure) throw failure;
+          for (const link of links) {
+            if (link && wanted.has(link) && !owners.has(link)) owners.set(link, Number(pid));
+          }
         }
       }
     }
     const unowned = found.some((entry) => entry && !owners.has(`socket:[${entry.inode}]`));
-    const after = unowned && hidden.length ? await readProcNetTables() : null;
+    const after = unowned && hidden.length ? await readProcNetTables(signal) : null;
     return found.map((entry, index): LocalPeerOwner => {
       if (!entry) return null;
       const owner = owners.get(`socket:[${entry.inode}]`);
@@ -227,13 +262,14 @@ const linuxInspector: LocalProcessInspector = {
     }
     return pids;
   },
-  async ancestries(pids, stopAt) {
+  async ancestries(pids, stopAt, signal) {
     const known = new Map<number, LocalProcessInfo | null>();
     const result = new Map<number, LocalProcessInfo[] | null>();
     for (const pid of pids) {
       const chain: LocalProcessInfo[] = [];
       let current = pid;
       for (let depth = 0; depth < MAX_ANCESTRY_DEPTH && current > 1 && !stopAt.has(current); depth += 1) {
+        signal?.throwIfAborted();
         if (!known.has(current)) known.set(current, await linuxProcessInfo(current));
         const info = known.get(current);
         if (!info) break;
@@ -246,9 +282,8 @@ const linuxInspector: LocalProcessInspector = {
   },
 };
 
-async function darwinParentTable(): Promise<Map<number, number> | null> {
-  const output = await runCommand("ps", ["-axo", "pid=,ppid="]);
-  if (output === null) return null;
+async function darwinParentTable(signal?: AbortSignal): Promise<Map<number, number>> {
+  const output = await runCommand("ps", ["-axo", "pid=,ppid="], signal);
   const parents = new Map<number, number>();
   for (const line of output.split("\n")) {
     const [pid, ppid] = line.trim().split(/\s+/).map(Number);
@@ -283,34 +318,24 @@ export function parseDarwinProcessEnvironmentLine(command: string): {
 }
 
 const darwinInspector: LocalProcessInspector = {
-  async findPeerPids(sockets) {
-    const output = await runCommand("netstat", ["-anv", "-p", "tcp"]);
-    if (output === null) return "unsupported";
+  async findPeerPids(sockets, signal) {
+    const output = await runCommand("netstat", ["-anv", "-p", "tcp"], signal);
     return sockets.map((socket) => {
       const { peer, server } = endpoints(socket);
       return findPeerPidInDarwinNetstat(output, peer, server);
     });
   },
   async ancestorPids(pid) {
-    const parents = await darwinParentTable();
-    return parents ? darwinChain(parents, pid, new Set()) : null;
+    return darwinChain(await darwinParentTable(), pid, new Set());
   },
-  async ancestries(pids, stopAt) {
+  async ancestries(pids, stopAt, signal) {
     const result = new Map<number, LocalProcessInfo[] | null>();
-    const parents = await darwinParentTable();
-    if (!parents) {
-      for (const pid of pids) result.set(pid, null);
-      return result;
-    }
+    const parents = await darwinParentTable(signal);
     const chains = new Map(pids.map((pid) => [pid, darwinChain(parents, pid, stopAt)]));
     const members = [...new Set([...chains.values()].flat())];
     const details = new Map<number, ReturnType<typeof parseDarwinProcessEnvironmentLine>>();
     if (members.length) {
-      const output = await runCommand("ps", ["-E", "-ww", "-o", "pid=,command=", "-p", members.join(",")]);
-      if (output === null) {
-        for (const pid of pids) result.set(pid, null);
-        return result;
-      }
+      const output = await runCommand("ps", ["-E", "-ww", "-o", "pid=,command=", "-p", members.join(",")], signal);
       for (const line of output.split("\n")) {
         const match = /^\s*(\d+)\s+(.*)$/.exec(line);
         if (match) details.set(Number(match[1]), parseDarwinProcessEnvironmentLine(match[2]!));
@@ -353,95 +378,149 @@ export interface LocalAgentProcessBoundaryOptions {
   serverEnvironment?: NodeJS.ProcessEnv;
 }
 
-export function createLocalAgentProcessBoundary(options: LocalAgentProcessBoundaryOptions = {}) {
+interface ActivePeerBatch {
+  controller: AbortController;
+  remaining: number;
+}
+
+interface PendingPeer {
+  endpoints: LocalPeerEndpoints;
+  batch?: ActivePeerBatch;
+  finish(result: LocalPeerClassification): void;
+}
+
+export interface LocalAgentProcessBoundary {
+  classify(socket: LocalPeerSocket): Promise<LocalPeerClassification>;
+  grantsImplicitBoard(socket: LocalPeerSocket | null | undefined): Promise<boolean>;
+}
+
+export function createLocalAgentProcessBoundary(options: LocalAgentProcessBoundaryOptions = {}): LocalAgentProcessBoundary {
   const inspector = options.inspector === undefined ? defaultLocalProcessInspector() : options.inspector;
   const serverPid = options.serverPid ?? process.pid;
   const serverEnvironment = options.serverEnvironment ?? process.env;
-  const classifications = new WeakMap<object, Promise<LocalPeerClassification>>();
+  const classifications = new WeakMap<LocalPeerSocket, Promise<LocalPeerClassification>>();
+  const queued = new Set<PendingPeer>();
   let serverAncestors: Promise<ReadonlySet<number>> | null = null;
   let warnedUnsupported = false;
-  let queued: { socket: LocalPeerEndpoints; resolve: (result: LocalPeerClassification) => void }[] = [];
-  let scanning = false;
+  let draining = false;
 
-  function stopSet(): Promise<ReadonlySet<number>> {
-    serverAncestors ??= (inspector?.ancestorPids(serverPid) ?? Promise.resolve(null))
-      .then((pids) => new Set([serverPid, ...(pids ?? [])]));
+  function stopSet(activeInspector: LocalProcessInspector): Promise<ReadonlySet<number>> {
+    serverAncestors ??= activeInspector.ancestorPids(serverPid)
+      .then((pids) => new Set([serverPid, ...(pids ?? [])]))
+      .catch((error: unknown) => {
+        serverAncestors = null;
+        throw error;
+      });
     return serverAncestors;
   }
 
-  async function classifyBatch(sockets: readonly LocalPeerEndpoints[]): Promise<LocalPeerClassification[]> {
-    if (!inspector) return sockets.map(() => "unsupported");
-    const owners = await inspector.findPeerPids(sockets);
-    if (owners === "unsupported") return sockets.map(() => "unsupported");
-    const stopAt = await stopSet();
+  async function classifyBatch(activeInspector: LocalProcessInspector, sockets: readonly LocalPeerEndpoints[], signal: AbortSignal): Promise<LocalPeerClassification[]> {
+    const owners = await activeInspector.findPeerPids(sockets, signal);
+    signal.throwIfAborted();
+    if (owners === "unsupported") return sockets.map(() => LocalPeerClassification.unsupported);
+    const stopAt = await stopSet(activeInspector);
+    signal.throwIfAborted();
     const pids = owners.flatMap((owner) =>
       typeof owner === "number" ? [owner] : owner !== null && typeof owner === "object" ? owner.candidates : []);
     const outside = [...new Set(pids.filter((pid) => !stopAt.has(pid)))];
-    const chains = outside.length ? await inspector.ancestries(outside, stopAt) : new Map<number, LocalProcessInfo[] | null>();
+    const chains = outside.length ? await activeInspector.ancestries(outside, stopAt, signal) : null;
     const operatorPid = (pid: number, minimumChain: number) => {
       if (stopAt.has(pid)) return true;
-      const chain = chains.get(pid);
-      return Boolean(chain) && chain!.length >= minimumChain && !chainBelongsToAgentRun(chain!, serverEnvironment);
+      const chain = chains?.get(pid);
+      return !!chain && chain.length >= minimumChain && !chainBelongsToAgentRun(chain, serverEnvironment);
     };
     return owners.map((owner): LocalPeerClassification => {
-      if (owner === "unsupported") return "unsupported";
-      if (owner === null) return "agent_run";
-      if (typeof owner === "number") return operatorPid(owner, 0) ? "operator" : "agent_run";
-      return owner.candidates.length && owner.candidates.every((pid) => operatorPid(pid, 2)) ? "operator" : "agent_run";
+      if (owner === "unsupported") return LocalPeerClassification.unsupported;
+      if (owner === null) return LocalPeerClassification.ownerUnproven;
+      if (typeof owner === "number") return operatorPid(owner, 0) ? LocalPeerClassification.operator : LocalPeerClassification.agentRun;
+      return owner.candidates.length && owner.candidates.every((pid) => operatorPid(pid, 2))
+        ? LocalPeerClassification.operator
+        : LocalPeerClassification.agentRun;
     });
   }
 
-  async function drain() {
-    if (scanning) return;
-    scanning = true;
+  async function drain(activeInspector: LocalProcessInspector) {
     try {
-      while (queued.length) {
-        const batch = queued;
-        queued = [];
-        const results = await classifyBatch(batch.map((entry) => entry.socket)).catch((err) => {
-          logger.warn({ err }, "Could not identify the local process behind a request; refusing implicit board access");
-          return batch.map(() => "agent_run" as const);
-        });
-        batch.forEach((entry, index) => entry.resolve(results[index]!));
+      while (queued.size) {
+        const entries = [...queued];
+        queued.clear();
+        const batch = { controller: new AbortController(), remaining: entries.length };
+        for (const entry of entries) entry.batch = batch;
+        try {
+          const results = await classifyBatch(activeInspector, entries.map((entry) => entry.endpoints), batch.controller.signal);
+          entries.forEach((entry, index) => entry.finish(results[index] ?? LocalPeerClassification.scanError));
+        } catch (err) {
+          if (!batch.controller.signal.aborted) {
+            logger.warn({ err }, "Could not identify the local process behind a request; refusing implicit board access");
+            for (const entry of entries) entry.finish(LocalPeerClassification.scanError);
+          }
+        }
       }
     } finally {
-      scanning = false;
+      draining = false;
     }
   }
 
   function classifyUncached(socket: LocalPeerSocket): Promise<LocalPeerClassification> {
-    if (!inspector) return Promise.resolve("unsupported");
+    const activeInspector = inspector;
+    if (!activeInspector) return Promise.resolve(LocalPeerClassification.unsupported);
     const { remoteAddress, remotePort, localAddress, localPort } = socket;
-    if (!remoteAddress || !remotePort || !localAddress || !localPort) return Promise.resolve("agent_run");
+    if (!remoteAddress || !remotePort || !localAddress || !localPort) return Promise.resolve(LocalPeerClassification.ownerUnproven);
     return new Promise((resolve) => {
-      queued.push({ socket: { remoteAddress, remotePort, localAddress, localPort }, resolve });
-      void drain();
+      const deadline = performance.now() + ADMISSION_TIMEOUT_MS;
+      const onClose = () => entry.finish(LocalPeerClassification.closedSocket);
+      const timeout = setTimeout(() => entry.finish(LocalPeerClassification.scanTimeout), ADMISSION_TIMEOUT_MS);
+      let finished = false;
+      const entry: PendingPeer = {
+        endpoints: { remoteAddress, remotePort, localAddress, localPort },
+        finish(result) {
+          if (finished) return;
+          finished = true;
+          if (entry.batch) {
+            if (--entry.batch.remaining === 0) entry.batch.controller.abort();
+          } else {
+            queued.delete(entry);
+          }
+          clearTimeout(timeout);
+          socket.off?.("close", onClose);
+          if (socket.destroyed) resolve(LocalPeerClassification.closedSocket);
+          else if (performance.now() >= deadline) resolve(LocalPeerClassification.scanTimeout);
+          else resolve(result);
+        },
+      };
+      socket.once?.("close", onClose);
+      queued.add(entry);
+      if (!draining) {
+        draining = true;
+        setImmediate(() => void drain(activeInspector));
+      }
     });
   }
 
-  async function classify(socket: LocalPeerSocket & object): Promise<LocalPeerClassification> {
+  async function classify(socket: LocalPeerSocket): Promise<LocalPeerClassification> {
+    if (socket.destroyed) return LocalPeerClassification.closedSocket;
     let pending = classifications.get(socket);
     if (!pending) {
       pending = classifyUncached(socket);
       classifications.set(socket, pending);
     }
     const result = await pending;
-    if (result === "unsupported" && !warnedUnsupported) {
+    if (socket.destroyed) return LocalPeerClassification.closedSocket;
+    if (result === LocalPeerClassification.unsupported && !warnedUnsupported) {
       warnedUnsupported = true;
       logger.warn("This platform cannot identify the local process behind a request, so implicit local board access is not limited to operator processes");
     }
     return result;
   }
 
-  async function grantsImplicitBoard(socket: (LocalPeerSocket & object) | null | undefined): Promise<boolean> {
+  async function grantsImplicitBoard(socket: LocalPeerSocket | null | undefined): Promise<boolean> {
     if (!socket) return false;
-    return await classify(socket) !== "agent_run";
+    const result = await classify(socket);
+    return result === LocalPeerClassification.operator || result === LocalPeerClassification.unsupported;
   }
 
   return { classify, grantsImplicitBoard };
 }
-
-export type LocalAgentProcessBoundary = ReturnType<typeof createLocalAgentProcessBoundary>;
 
 let sharedBoundary: LocalAgentProcessBoundary | null = null;
 
