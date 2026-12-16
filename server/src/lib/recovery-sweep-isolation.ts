@@ -70,6 +70,8 @@ const ALLOWED_DRIVER_CODES = new Set([
   "23505",
 ]);
 
+const MAX_ERROR_CAUSE_DEPTH = 32;
+
 function safeErrorClass(err: unknown): string {
   let isError = false;
   try {
@@ -86,8 +88,15 @@ function safeErrorClass(err: unknown): string {
 function safeErrorCode(err: unknown): string {
   const seen = new Set<unknown>();
   let current: unknown = err;
-  while (typeof current === "object" && current !== null && !seen.has(current)) {
+  let depth = 0;
+  while (
+    depth < MAX_ERROR_CAUSE_DEPTH &&
+    typeof current === "object" &&
+    current !== null &&
+    !seen.has(current)
+  ) {
     seen.add(current);
+    depth += 1;
     const code = safeRead(current, "code");
     if (typeof code === "string") {
       if (ALLOWED_DRIVER_CODES.has(code)) return code;

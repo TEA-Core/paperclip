@@ -154,6 +154,24 @@ describe("recovery sweep log hygiene", () => {
     expect(errorSpy.mock.calls.map((call) => (call[0] as Record<string, unknown>).errorCode)).toContain("other");
   });
 
+  it("stops traversing a dynamically expanding cause chain", () => {
+    let reads = 0;
+    const expandingCause = (): object => ({
+      get cause() {
+        reads += 1;
+        return reads === 33
+          ? { code: "CONNECTION_CLOSED" }
+          : expandingCause();
+      },
+    });
+
+    expect(recoverySweepErrorLogSummary(expandingCause())).toEqual({
+      errorClass: "other",
+      errorCode: "other",
+    });
+    expect(reads).toBe(32);
+  });
+
   it("isolates an Error whose code getter throws at the transient classifier boundary", async () => {
     const err = new Error("x");
     Object.defineProperty(err, "code", { get() { throw new Error(SECRETS[0]); } });
