@@ -191,10 +191,6 @@ keeps the descriptor card visible. This suppression is limited to the descriptor
 card; a terminal blocker that independently needs attention remains in the feed
 and its summary count.
 
-Company archival stops monitor dispatch immediately. During the short archival
-transition, the descriptor can remain suppressed while its assigned agent still
-appears idle; once the principal state settles, the descriptor is visible again.
-
 An agent-owned unblock request can become a passive wait after its exact notification finishes. Idle sleep requires the current owner, action, blocked transition, and same-company wake receipt to match. A coalesced notification also requires its target run to finish cleanup and accounting. The issue and its unblock action stay unchanged; pending work and ready dependencies still prevent sleep.
 
 Ordinary task questions are current input waits only while they still belong to
