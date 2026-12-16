@@ -167,6 +167,31 @@ afterEach(() => {
 });
 
 describe.each(Object.keys(callers) as Caller[])("local board admission via %s", (caller) => {
+  it("admits an operator whose ownership proof completes after three seconds", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const fixture = fixtureInspector("operator");
+    const inspect = fixture.inspector.findPeerPids;
+    const started = deferred<void>();
+    const release = deferred<void>();
+    fixture.inspector.findPeerPids = async (sockets, signal) => {
+      started.resolve();
+      await release.promise;
+      return inspect(sockets, signal);
+    };
+    const service = await serve(local.createLocalAgentProcessBoundary({ inspector: fixture.inspector }), false);
+    try {
+      const request = service.request(caller);
+      await request.arrival;
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(3_000);
+      release.resolve();
+      expect(await request.response).toBe(callers[caller].admitted);
+    } finally {
+      release.resolve();
+      await service.close();
+    }
+  });
+
   it.each(Object.values(outcomes))("enforces %s", async (outcome) => {
     const fixture = fixtureInspector(outcome);
     const boundary = local.createLocalAgentProcessBoundary({

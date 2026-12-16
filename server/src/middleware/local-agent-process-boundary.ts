@@ -13,7 +13,7 @@ export const AGENT_RUN_ENVIRONMENT_MARKERS = [
 const RUNNER_DAEMON_EXECUTABLE = "paperclip-runnerd";
 const MAX_ANCESTRY_DEPTH = 64;
 const COMMAND_TIMEOUT_MS = 5_000;
-const ADMISSION_TIMEOUT_MS = 2_000;
+const ADMISSION_TIMEOUT_MS = 5_000;
 const MAX_CONCURRENT_FD_READS = 32;
 
 export const LocalPeerClassification = {
