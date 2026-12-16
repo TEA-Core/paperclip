@@ -1005,9 +1005,11 @@ export function createDoneCloseLandingBackstopService(
       if (!cardParked) return;
     }
 
-    for (const { pr, prKey, state, draft, closedAt } of measured) {
-      if (alreadyFailed.has(prKey) || alreadyConfirmed.has(prKey)) continue;
-      let deliveryRefusal: string | null = null;
+    const classifyDelivery = async (
+      pr: LinkedPullRequest,
+      prKey: string,
+      state: MeasuredPullRequestState,
+    ): Promise<{ foreign: boolean; refusal: string | null }> => {
       const delivery = await narrowToDelivered(db, issue.companyId, issue.id, [pr]);
       if (delivery.outcome === "not-delivered") {
         const reason = notDeliveredReasonForPr(
@@ -1043,10 +1045,15 @@ export function createDoneCloseLandingBackstopService(
             });
             crossRepoReports.add(reportKey);
           }
-          continue;
+          return { foreign: true, refusal: null };
         }
-        deliveryRefusal = reason;
+        return { foreign: false, refusal: reason };
       }
+      return { foreign: false, refusal: null };
+    };
+
+    for (const { pr, prKey, state, draft, closedAt } of measured) {
+      if (alreadyFailed.has(prKey) || alreadyConfirmed.has(prKey)) continue;
       const foreignDraft = state === "open" && draft === true && !isOwnPr(pr);
       const isSupersededCarrier = state === "closed" && hasMergedSibling;
 
@@ -1057,6 +1064,7 @@ export function createDoneCloseLandingBackstopService(
           counts.deferred += 1;
           continue;
         }
+        if ((await classifyDelivery(pr, prKey, state)).foreign) continue;
         await logActivity(db, {
           companyId: issue.companyId,
           actorType: "system",
@@ -1342,6 +1350,9 @@ export function createDoneCloseLandingBackstopService(
       // once exhausted let a still-open PR fall through to the _escalated path.
       const priorReenqueues = reenqueueCounts.get(prKey) ?? 0;
       const reenqueueExhausted = priorReenqueues >= MAX_REENQUEUE_ATTEMPTS;
+      const deliveryClassification = await classifyDelivery(pr, prKey, state);
+      if (deliveryClassification.foreign) continue;
+      const deliveryRefusal = deliveryClassification.refusal;
 
       // SUP-15315: head-authorization gate. Set when the live head is positively
       // UNSTAMPED (refused); the pair then falls through to the escalation path
