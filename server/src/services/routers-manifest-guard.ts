@@ -161,7 +161,7 @@ export function assertRoutersManifestEntryAllowed(
   if (!entry) {
     throw unavailable("Instruction write refused: the routers manifest has no digest for this router.");
   }
-  if (entry.sourcePath !== source.sourcePath) {
+  if (entry.sourcePath !== source.sourcePath || entry.entryFile !== path.posix.basename(source.sourcePath)) {
     throw unavailable("Instruction write refused: the routers manifest does not match its sources.");
   }
 

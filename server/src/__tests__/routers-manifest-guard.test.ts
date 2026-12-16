@@ -299,6 +299,24 @@ describe("routers manifest guard (unit)", () => {
     )).toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_UNAVAILABLE } }));
   });
 
+  it("refuses a manifest entry filename that disagrees with its source path", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-entry-file-drift-"));
+    const sourcesPath = path.join(dir, "sources.json");
+    const manifestPath = path.join(dir, "manifest.json");
+    await fs.writeFile(sourcesPath, JSON.stringify({
+      version: 1,
+      routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "fixtures/router-AGENTS.md" }],
+    }));
+    const manifest = fixtureManifest();
+    manifest.routers[0]!.entryFile = "OTHER.md";
+    await fs.writeFile(manifestPath, JSON.stringify(manifest));
+
+    expect(() => assertRoutersManifestEntryAllowed(
+      { companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, entryFile: "AGENTS.md", content: Buffer.from(APPROVED) },
+      { sourcesPath, manifestPath },
+    )).toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_UNAVAILABLE } }));
+  });
+
   it("canonicalizes uppercase UUID membership in sources and manifest", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-uuid-case-"));
     const sourcesPath = path.join(dir, "sources.json");
