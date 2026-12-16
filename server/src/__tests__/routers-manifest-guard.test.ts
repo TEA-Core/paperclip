@@ -30,7 +30,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { adoptAgentFiles, agentFileStore, fileHash, snapshotAgentFiles } from "../services/agent-file-store.js";
+import { AGENT_FILES_CONTRACT, adoptAgentFiles, agentFileStore, fileHash, snapshotAgentFiles } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { readInstructionBytes } from "../services/agent-instruction-files.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
@@ -687,6 +687,38 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     await expect(db.transaction(tx => adoptAgentFiles(tx, router!)))
       .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
     expect(await readInstructionBytes(root, entryFile)).toBeNull();
+  });
+
+  it("existing-marker local adoption validates the configured entry before publication", async () => {
+    const markerRoot = path.join(path.dirname(root), "file-sync");
+    await fs.mkdir(markerRoot, { recursive: true });
+    await fs.writeFile(path.join(markerRoot, "adopted.json"), JSON.stringify({ schema: AGENT_FILES_CONTRACT }));
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const prior = process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+    process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
+    try {
+      await expect(db.transaction(tx => adoptAgentFiles(tx, router!)))
+        .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    } finally {
+      if (prior === undefined) delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+      else process.env.PAPERCLIP_DURABLE_AGENT_FILES = prior;
+    }
+    expect(await currentEntry()).toBe("# Initial entry\n");
+  });
+
+  it("first-time local adoption validates the configured entry before publication", async () => {
+    await fs.rm(path.join(path.dirname(root), "file-sync"), { recursive: true, force: true });
+    const [router] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const prior = process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+    process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
+    try {
+      await expect(db.transaction(tx => adoptAgentFiles(tx, router!)))
+        .rejects.toMatchObject({ status: 403, details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } });
+    } finally {
+      if (prior === undefined) delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+      else process.env.PAPERCLIP_DURABLE_AGENT_FILES = prior;
+    }
+    expect(await currentEntry()).toBe("# Initial entry\n");
   });
 
   it("bundle conversion validates exported entry bytes and leaves unlisted agents unaffected", async () => {

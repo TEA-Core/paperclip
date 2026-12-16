@@ -100,6 +100,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   });
   if (adopted !== null) {
     if (JSON.parse(adopted).schema !== AGENT_FILES_CONTRACT) throw new Error("Unsupported agent file contract");
+    await validateEntry(root);
     await persistDurableAgentFiles(tx, agent, root, true);
     return root;
   }
@@ -114,6 +115,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     await materializeInstructionBytes(root, entry.entryFile, content, { gid });
   }
   await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT })), { privateFile: true, gid });
+  await validateEntry(root);
   await persistDurableAgentFiles(tx, agent, root, true);
   return root;
 }
