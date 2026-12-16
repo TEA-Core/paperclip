@@ -3,7 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { forbidden } from "../errors.js";
-import { logger } from "../middleware/logger.js";
 
 /**
  * Routers manifest check for instruction entry writes.
@@ -39,8 +38,6 @@ export type RoutersManifestSources = { version: number; routers: RoutersManifest
 type GuardOptions = {
   sourcesPath?: string;
   manifestPath?: string;
-  knownMainTip?: string | null;
-  warn?: (meta: Record<string, unknown>, message: string) => void;
 };
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -83,16 +80,13 @@ export function parseRoutersManifest(raw: unknown): RoutersManifest | null {
 }
 
 function findRepoFile(fileName: string): string | null {
-  const starts = [process.cwd(), path.dirname(fileURLToPath(import.meta.url))];
-  for (const start of starts) {
-    let dir = start;
-    for (let depth = 0; depth < 8; depth += 1) {
-      const candidate = path.join(dir, fileName);
-      if (fs.existsSync(candidate)) return candidate;
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
+  let dir = path.dirname(fileURLToPath(import.meta.url));
+  for (let depth = 0; depth < 8; depth += 1) {
+    const candidate = path.join(dir, fileName);
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
   return null;
 }
@@ -169,14 +163,6 @@ export function assertRoutersManifestEntryAllowed(
   }
   if (entry.sourcePath !== source.sourcePath) {
     throw unavailable("Instruction write refused: the routers manifest does not match its sources.");
-  }
-
-  const knownMainTip = options.knownMainTip ?? process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP ?? null;
-  if (knownMainTip && manifest.mainTip !== knownMainTip) {
-    (options.warn ?? ((meta, message) => logger.warn(meta, message)))(
-      { companyId: input.companyId, agentId: input.agentId, manifestMainTip: manifest.mainTip, knownMainTip },
-      "Routers manifest mainTip is stale; enforcing its digest anyway",
-    );
   }
 
   const digest = createHash("sha256").update(input.content).digest("hex");

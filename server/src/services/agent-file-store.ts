@@ -12,6 +12,7 @@ import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { agents, activityLog, agentInstructionHeads, agentInstructionRevisions, resourceLifecycleEvents, fileStorageDb, type Db } from "@paperclipai/db";
 import { captureDirectorySnapshot, mergeDirectoryWithBaseline, type DirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { HttpError, conflict, notFound, unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { authorizeInstructionCommit, authorizeInstructionRead } from "./agent-instruction-authorization.js";
 import { assertInstructionPathSafe, instructionPath, instructionBytes, materializeInstructionBytes, createInstructionDirectory, resolveAgentsGid, readInstructionBytes, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
@@ -236,7 +237,10 @@ export function agentFileStore(db: Db) {
         await restore?.();
         throw error;
       }
-      await cleanup?.();
+      if (cleanup) {
+        try { await cleanup(); }
+        catch (error) { logger.warn({ err: error, companyId, agentId }, "Committed agent file cleanup failed"); }
+      }
       return result;
     });
   }

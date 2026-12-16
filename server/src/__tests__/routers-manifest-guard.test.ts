@@ -184,11 +184,22 @@ function fixtureManifest(companyId = UNIT_COMPANY_ID, agentId = UNIT_AGENT_ID, m
 }
 
 describe("routers manifest guard (unit)", () => {
-  it("ignores hostile runtime manifest path overrides", async () => {
+  it("ignores hostile runtime and working-directory manifest authority", async () => {
     const priorSources = process.env.PAPERCLIP_ROUTERS_SOURCES_PATH;
     const priorManifest = process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH;
-    process.env.PAPERCLIP_ROUTERS_SOURCES_PATH = path.join(os.tmpdir(), "hostile-sources.json");
-    process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = path.join(os.tmpdir(), "hostile-manifest.json");
+    const priorCwd = process.cwd();
+    const hostileDir = await fs.mkdtemp(path.join(os.tmpdir(), "hostile-routers-manifest-"));
+    const hostileSources = path.join(hostileDir, "routers-manifest.sources.json");
+    const hostileManifest = path.join(hostileDir, "routers-manifest.json");
+    await fs.writeFile(hostileSources, JSON.stringify({ version: 1, routers: [{
+      companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, sourcePath: "hostile.md",
+    }] }));
+    await fs.writeFile(hostileManifest, JSON.stringify({
+      ...fixtureManifest(), routers: [{ ...fixtureManifest().routers[0], sourcePath: "hostile.md", sha256: "0".repeat(64) }],
+    }));
+    process.env.PAPERCLIP_ROUTERS_SOURCES_PATH = hostileSources;
+    process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH = hostileManifest;
+    process.chdir(hostileDir);
     try {
       expect(() => assertRoutersManifestEntryAllowed({
         companyId: UNIT_COMPANY_ID,
@@ -197,6 +208,7 @@ describe("routers manifest guard (unit)", () => {
         content: Buffer.from("anything"),
       })).not.toThrow();
     } finally {
+      process.chdir(priorCwd);
       if (priorSources === undefined) delete process.env.PAPERCLIP_ROUTERS_SOURCES_PATH;
       else process.env.PAPERCLIP_ROUTERS_SOURCES_PATH = priorSources;
       if (priorManifest === undefined) delete process.env.PAPERCLIP_ROUTERS_MANIFEST_PATH;
@@ -255,7 +267,7 @@ describe("routers manifest guard (unit)", () => {
     )).toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_UNAVAILABLE } }));
   });
 
-  it("stale mainTip still enforces the digest and logs a warning", async () => {
+  it("an arbitrary mainTip still enforces the checked-in digest", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "routers-guard-"));
     const sourcesPath = path.join(dir, "sources.json");
     const manifestPath = path.join(dir, "manifest.json");
@@ -264,11 +276,9 @@ describe("routers manifest guard (unit)", () => {
       routers: [{ companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, label: "Fixture Router", sourcePath: "fixtures/router-AGENTS.md" }],
     }));
     await fs.writeFile(manifestPath, JSON.stringify(fixtureManifest()));
-    const warn = vi.fn();
     const input = { companyId: UNIT_COMPANY_ID, agentId: UNIT_AGENT_ID, entryFile: "AGENTS.md", content: Buffer.from(APPROVED) };
-    const options = { sourcesPath, manifestPath, knownMainTip: "b".repeat(40), warn };
+    const options = { sourcesPath, manifestPath };
     expect(() => assertRoutersManifestEntryAllowed(input, options)).not.toThrow();
-    expect(warn).toHaveBeenCalledOnce();
     expect(() => assertRoutersManifestEntryAllowed({ ...input, content: Buffer.from(`${APPROVED}x`) }, options))
       .toThrowError(expect.objectContaining({ details: { code: ROUTERS_MANIFEST_DIGEST_MISMATCH } }));
   });
@@ -331,8 +341,6 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
   let revisions: ReturnType<typeof agentInstructionRevisionService>;
   let files: ReturnType<typeof agentFileStore>;
   const previousHome = process.env.PAPERCLIP_HOME;
-  const envKeys = ["PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP"] as const;
-  const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
   let home: string;
   let fixtureDir: string;
   let companyId: string, agentId: string, plainAgentId: string, actorId: string, userId: string, runId: string;
@@ -353,7 +361,6 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     await fs.writeFile(fixtureManifestPath, JSON.stringify(fixtureManifest()));
     guardFixturePaths.sourcesPath = fixtureSourcesPath;
     guardFixturePaths.manifestPath = fixtureManifestPath;
-    delete process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP;
     database = await startEmbeddedPostgresTestDatabase("routers-manifest-db-");
     db = createDb(database.connectionString);
     revisions = agentInstructionRevisionService(db);
@@ -362,9 +369,6 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
 
   afterAll(async () => {
     if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
-    for (const key of envKeys) {
-      if (previousEnv[key] === undefined) delete process.env[key]; else process.env[key] = previousEnv[key];
-    }
     await database?.cleanup();
     if (home) await fs.rm(home, { recursive: true, force: true });
     if (fixtureDir) await fs.rm(fixtureDir, { recursive: true, force: true });
@@ -390,7 +394,6 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
       companyId, agentId, label: "Fixture Router", sourcePath: "fixtures/router-AGENTS.md",
     }] }));
     await fs.writeFile(fixtureManifestPath, JSON.stringify(fixtureManifest(companyId, agentId)));
-    delete process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP;
     await db.insert(companies).values({ id: companyId, name: "Manifest tests", issuePrefix: randomUUID().slice(0, 8) });
     await db.insert(authUsers).values({ id: userId, name: "Editor", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     root = await seedAgent(agentId, "Fixture Router");
@@ -409,7 +412,6 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
   });
 
   afterEach(async () => {
-    delete process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP;
     orderingHooks.flipBuffer = null;
     orderingHooks.flipSourceContent = null;
     orderingHooks.flipSourceDir = null;
@@ -502,8 +504,8 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await currentEntry()).toBe("# Initial entry\n");
   });
 
-  it("a stale mainTip still enforces the digest on the commit path", async () => {
-    process.env.PAPERCLIP_ROUTERS_MANIFEST_KNOWN_TIP = "b".repeat(40);
+  it("an arbitrary manifest mainTip still enforces the digest on commit", async () => {
+    await fs.writeFile(fixtureManifestPath, JSON.stringify(fixtureManifest(companyId, agentId, "b".repeat(40))));
     await expect(revisions.commit(
       { ...target(), entryFile, content: `${APPROVED}x`, baseRevisionId: await baseRevisionId(), source: "api" },
       actor,
@@ -560,13 +562,13 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     await expect(fs.stat(path.join(root, "AGENTS-moved.md"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("post-commit rename cleanup failure does not roll back committed state", async () => {
+  it("post-commit rename cleanup failure keeps the successful result", async () => {
     const currentHash = fileHash((await readInstructionBytes(root, entryFile))!);
     orderingHooks.failCleanup = true;
     await expect(files.rename(
       { companyId, agentId, path: entryFile, renameTo: "AGENTS-moved.md", bytes: Buffer.from(APPROVED), baseHash: currentHash },
       actor,
-    )).rejects.toThrow("injected rename cleanup failure");
+    )).resolves.toBeUndefined();
     const [moved] = await db.select().from(agents).where(eq(agents.id, agentId));
     expect(moved?.adapterConfig).toMatchObject({ instructionsEntryFile: "AGENTS-moved.md" });
     expect((await readInstructionBytes(root, "AGENTS-moved.md"))?.toString("utf8")).toBe(APPROVED);
