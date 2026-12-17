@@ -11071,6 +11071,7 @@ export function recoveryService(
   }) {
     const result = {
       cleared: 0,
+      skipped: 0,
       issueIds: [] as string[],
       terminalizedRunIds: [] as string[],
     };
@@ -11265,7 +11266,7 @@ export function recoveryService(
       ))).map(row => row.runId));
 
     for (const issue of candidates) {
-      await runRecoverySweepIssue(issue, "recovery.sweep_stale_issue_locks", async () => {
+      const completed = await runRecoverySweepIssue(issue, "recovery.sweep_stale_issue_locks", async () => {
       const originalOwner = issue.executionRunId ? runById.get(issue.executionRunId) : undefined;
       // The pre-pass can lose its terminal write to the executor and observe a
       // newer terminal status. Do not test claim ownership using the old status.
@@ -11416,6 +11417,7 @@ export function recoveryService(
         );
       }
       });
+      if (!completed) result.skipped += 1;
     }
 
     // Every lock clear does not pass through the route's promotion hook
@@ -11477,10 +11479,11 @@ export function recoveryService(
       await promoteDeferredWakesAfterLockClear(promotionRun, [card.id]);
     }
 
-    if (result.cleared > 0 || result.terminalizedRunIds.length > 0) {
+    if (result.cleared > 0 || result.skipped > 0 || result.terminalizedRunIds.length > 0) {
       logger.warn(
         {
           cleared: result.cleared,
+          skipped: result.skipped,
           issueIds: result.issueIds,
           terminalizedRunIds: result.terminalizedRunIds,
         },

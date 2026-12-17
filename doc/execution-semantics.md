@@ -2559,14 +2559,29 @@ failures (constraint, check, deadlock). The helper rethrows a lost database
 connection (`CONNECTION_CLOSED`, `CONNECTION_ENDED`, `CONNECTION_DESTROYED`,
 anywhere on the error `cause` chain). For the wrapped sweeps other than the
 host-restart strand sweep, that rethrow fails startup.
+The pre-existing transient-connection classifier does not stop on a cyclic
+`cause` chain and can therefore stall on one. The sanitized log-summary walk is
+separate from that classifier: it stops on repeated objects and at a fixed
+depth, then reports the unknown code as `other`.
 `server/src/index.ts` catches every error from `sweepHostRestartStrandedIssues`,
 including a lost connection. It logs `startup host-restart strand sweep failed`
 and does not rethrow. Later startup steps still run. If those later steps
-succeed, startup can finish after that sweep fails. The log carries
-the issue identifier, the sweep name, and the error class and message. Writes
-made earlier in the same iteration (recovery action, comment, wake) may
-already have persisted. The sweep continues with the remaining cards so
-startup can finish and the listener stays open.
+succeed, startup can finish after that sweep fails. The per-card swallow
+log carries the available issue identifier, the sweep name and an allowlisted
+error class and code only; an unknown class or code logs the fixed token
+`other`. The identifier remains `null` in six pre-existing paths: stale locks,
+park action resolution, stale recovery action wakes, cancelled-blocker action
+resolution, undispatchable action resolution and watchdog reconciliation.
+It never carries the error message, SQL parameters or other error fields,
+so card content is not copied into that log. Every failure logs; a card
+that fails at every tick logs at every tick, as on the base. The
+transient-connection rethrow above remains unchanged, but both the per-card
+swallow path and its outer startup catch log only the same sanitized
+allowlisted error class and code shape. Writes made earlier in the same
+iteration (recovery action, comment, wake) may already have persisted.
+The sweep continues with the remaining cards so startup can finish and the
+listener stays open. The stale-issue-lock sweep also includes the number of
+cards skipped after errors in its summary log.
 
 The Wiki handoff guard runs on any issue write that is not purely status and
 blocker bookkeeping. `assigneeUserId` is guarded, the same as
