@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -22,10 +23,12 @@ import {
 /**
  * Test seam for a mid-check swap: when `swapOnOpen` names a path, the first
  * `open` of that path runs `swap` first, so the file the probe saw as regular
- * at its `lstat` is something else by the time it opens it. Every other call
- * goes straight to the real module.
+ * at its `lstat` is something else by the time it opens it.
  */
-const fsControl = vi.hoisted(() => ({ swapOnOpen: null as null | { path: string; swap: () => void } }));
+const fsControl = vi.hoisted(() => ({
+  swapOnOpen: null as null | { path: string; swap: () => void },
+  observeOpen: null as null | ((file: string, handle: FileHandle) => void),
+}));
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {
@@ -36,7 +39,12 @@ vi.mock("node:fs/promises", async (original) => {
         fsControl.swapOnOpen = null;
         pending.swap();
       }
-      return actual.open(...args);
+      const opened = actual.open(...args);
+      const observe = fsControl.observeOpen;
+      return observe ? opened.then((handle) => {
+        observe(String(args[0]), handle);
+        return handle;
+      }) : opened;
     },
   };
 });
@@ -56,23 +64,6 @@ function git(cwd: string, ...args: string[]): string {
     env: fixtureEnv,
     stdio: "pipe",
   }).toString().trim();
-}
-
-// Peak growth of memory held outside the JS heap (every Buffer) while `run`
-// executes, sampled between awaits: a whole file read into memory shows up as
-// its size, a streamed copy as a few chunks.
-async function peakBufferGrowth<T>(run: () => Promise<T>): Promise<{ result: T; growth: number }> {
-  const baseline = process.memoryUsage().arrayBuffers;
-  let peak = baseline;
-  const sampler = setInterval(() => {
-    peak = Math.max(peak, process.memoryUsage().arrayBuffers);
-  }, 1);
-  try {
-    const result = await run();
-    return { result, growth: peak - baseline };
-  } finally {
-    clearInterval(sampler);
-  }
 }
 
 const MIB = 1024 * 1024;
@@ -176,6 +167,7 @@ beforeEach(() => {
 
 afterEach(() => {
   fsControl.swapOnOpen = null;
+  fsControl.observeOpen = null;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -1514,6 +1506,7 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
         const file = path.join(git(layout.worktree, "rev-parse", "--absolute-git-dir"), name);
         writeFileSync(file, "");
         truncateSync(file, mebibytes * MIB);
+        return file;
       }
 
       it("refuses promptly when the index and shared index files together exceed the combined size budget", async () => {
@@ -1525,10 +1518,30 @@ describe("probeNoRepositoryWorktree (SUP-22570 record_only close)", () => {
 
       it("copies a large shared index in chunks rather than reading it into memory", async () => {
         const layout = managedLayout();
-        sparseSharedIndex(layout, "sharedindex.big", 100);
-        const { result, growth } = await peakBufferGrowth(() => probePromptly(layout.input));
-        expect(result).toMatchObject({ ok: true });
-        expect(growth, `buffers grew by ${growth} bytes`).toBeLessThan(32 * MIB);
+        const source = sparseSharedIndex(layout, "sharedindex.big", 100);
+        const snapshotSizes = new Set<number>();
+        let readCount = 0;
+        let maxReadBufferBytes = 0;
+        fsControl.observeOpen = (file, handle) => {
+          if (file === source) {
+            handle.read = new Proxy(handle.read, {
+              apply(read, receiver, args) {
+                const input = args[0] as ArrayBufferView | { buffer?: ArrayBufferView } | undefined;
+                const buffer = ArrayBuffer.isView(input) ? input : input?.buffer;
+                readCount++;
+                maxReadBufferBytes = Math.max(maxReadBufferBytes, buffer?.buffer.byteLength ?? 0);
+                return Reflect.apply(read, receiver, args);
+              },
+            });
+          } else if (path.basename(file) === path.basename(source)) {
+            snapshotSizes.add(statSync(file).size);
+          }
+        };
+
+        expect(await probeNoRepositoryWorktree(layout.input)).toMatchObject({ ok: true });
+        expect(readCount, "shared index source reads").toBeGreaterThan(1);
+        expect(maxReadBufferBytes, "largest shared index read buffer").toBeLessThan(32 * MIB);
+        expect(snapshotSizes, "shared index snapshot sizes").toEqual(new Set([100 * MIB]));
       });
 
       it("refuses promptly when another worktree naming the issue has a FIFO as its index", async () => {
