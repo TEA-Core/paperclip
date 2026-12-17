@@ -1,6 +1,6 @@
 # Remote HTTP slow-header test evidence
 
-Base: `da7461374884de7c52e95d6c7473a2c34bdf99ff`.
+Base: `36a6d6cc0b10dc852302aae4d45ac226c1439971`.
 
 The change is test-only. The production guard and its consumers are unchanged. Upstream has the same fixture and response-ordering failure; see [upstream paperclipai/paperclip PR #24369](https://github.com/paperclipai/paperclip/pull/24369).
 
