@@ -38,7 +38,10 @@ import {
 } from "./helpers/embedded-postgres.js";
 import * as fileStoreExports from "../services/agent-file-store.js";
 import { AGENT_FILES_CONTRACT, adoptAgentFiles, agentFileStore, fileHash, snapshotAgentFiles } from "../services/agent-file-store.js";
+import { cachedAgentFileManifest } from "../services/agent-file-checkpoints.js";
+import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
+import { assignableAgentsGid, withAgentsGid } from "./helpers/agents-gid.js";
 import { readInstructionBytes } from "../services/agent-instruction-files.js";
 import * as instructionsExports from "../services/agent-instructions.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
@@ -67,6 +70,9 @@ const orderingHooks = vi.hoisted(() => ({
   adoptionMutationRoot: null as string | null,
 }));
 const guardFixturePaths = vi.hoisted(() => ({ sourcesPath: "", manifestPath: "" }));
+
+vi.mock("node:child_process", async (importOriginal) =>
+  (await import("./helpers/agents-gid.js")).mockAgentsGroupLookup(await importOriginal()));
 const durableFixture = vi.hoisted(() => ({
   object: null as { companyId: string; key: string; bytes: Buffer } | null,
 }));
@@ -675,6 +681,67 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const bytes = await readInstructionBytes(root, entryFile);
     return bytes?.toString("utf8") ?? null;
   }
+
+  const agentsGid = assignableAgentsGid();
+  it.skipIf(agentsGid === undefined)("shares only the registered router heartbeat doctrine in the deployed tree and fresh live copy", async () => {
+    const gid = agentsGid!;
+    const doctrine = "backlog-review-on-heartbeat.md";
+    const content = "Review open work on each timer wake.\n";
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "timer", responsibleUserId: userId });
+    await fs.chmod(home, 0o755);
+    await fs.mkdir(path.join(root, "notes"));
+    const privatePaths = ["auth.json", `notes/${doctrine}`];
+    const writePrivate = async (tree: string, relative: string, bytes: string) => {
+      const file = path.join(tree, relative);
+      await fs.writeFile(file, bytes, { mode: 0o600 });
+      await fs.chmod(file, 0o600);
+    };
+    await writePrivate(root, doctrine, content);
+    await writePrivate(plainRoot, doctrine, content);
+    for (const relative of privatePaths) await writePrivate(root, relative, "private fixture");
+    await cachedAgentFileManifest(root);
+
+    const copies = agentInstructionWorkingCopyService(db);
+    const copy = await withAgentsGid(gid, async () => {
+      await files.read(companyId, plainAgentId, doctrine, actor);
+      return copies.prepare({ ...target(), runId, cwd: home, warm: true });
+    });
+    const serverUid = process.geteuid!();
+    const sharedPaths = [path.join(root, doctrine), path.join(copy!.localRoot, doctrine)];
+    for (const filename of sharedPaths) {
+      const stat = await fs.stat(filename);
+      expect({ uid: stat.uid, gid: stat.gid, mode: stat.mode & 0o7777 }).toEqual({ uid: serverUid, gid, mode: 0o640 });
+    }
+    const deniedPaths = [
+      path.join(plainRoot, doctrine),
+      ...[root, copy!.localRoot].flatMap((tree) => privatePaths.map((relative) => path.join(tree, relative))),
+      path.join(path.dirname(root), "file-sync", "canonical-manifest.json"),
+      path.join(path.dirname(copy!.localRoot), "owner.json"),
+    ];
+    for (const filename of deniedPaths) expect((await fs.stat(filename)).mode & 0o7777).toBe(0o600);
+    for (const filename of sharedPaths) expect(await fs.readFile(filename, "utf8")).toBe(content);
+
+    const readerFixture = process.env.PAPERCLIP_TEST_AGENT_READER_FIXTURE;
+    if (readerFixture) {
+      const read = `
+        const fs = require("node:fs");
+        const results = process.argv.slice(1).map(file => {
+          try { return fs.readFileSync(file, "utf8"); }
+          catch (error) { if (error.code !== "EACCES") throw error; return error.code; }
+        });
+        console.log(JSON.stringify({ uid: process.geteuid(), gid: process.getegid(), groups: process.getgroups(), results }));
+      `;
+      const openAs = async (name: "agent" | "outside") => {
+        const { stdout } = await execFileAsync(path.join(readerFixture, name), [process.execPath, "-e", read, ...sharedPaths, ...deniedPaths]);
+        return JSON.parse(stdout);
+      };
+      const denied = deniedPaths.map(() => "EACCES");
+      expect(await openAs("agent")).toEqual({ uid: 1001, gid: 1001, groups: expect.arrayContaining([gid]), results: [content, content, ...denied] });
+      expect(await openAs("outside")).toEqual({ uid: 1003, gid: 1003, groups: expect.not.arrayContaining([gid]), results: ["EACCES", "EACCES", ...denied] });
+    }
+  });
+
   async function renameRouter() {
     await db.update(agents).set({ name: "Renamed Router" }).where(eq(agents.id, agentId));
   }
@@ -1131,8 +1198,10 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const staleGeneration = randomUUID();
     const marker = path.join(path.dirname(root), "file-sync", "durable-generation");
     const entry = { path: entryFile, kind: "file" as const, mode: 0o600, size: bytes.length, sha256: sha256(content), objectKey: key };
-    const [head] = await db.insert(agentFileRoots).values({ companyId, agentId, generation, entries: [entry] }).returning();
-    expect(head).toMatchObject({ generation, entries: [entry] });
+    const doctrine = { ...entry, path: "backlog-review-on-heartbeat.md" };
+    const entries = [entry, doctrine];
+    const [head] = await db.insert(agentFileRoots).values({ companyId, agentId, generation, entries }).returning();
+    expect(head).toMatchObject({ generation, entries });
     durableFixture.object = { companyId, key, bytes };
     await fs.writeFile(marker, staleGeneration);
     expect(await currentEntry()).toBe(APPROVED);
@@ -1149,9 +1218,19 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await fs.readFile(marker, "utf8")).toBe(staleGeneration);
 
     await writeApproval(content);
-    await expect(restore()).resolves.toEqual(bytes);
+    await expect(withAgentsGid(null, restore)).resolves.toEqual(bytes);
     expect(await currentEntry()).toBe(content);
     expect(await fs.readFile(marker, "utf8")).toBe(generation);
+
+    if (agentsGid !== undefined) {
+      const filename = path.join(root, doctrine.path);
+      expect((await fs.stat(filename)).gid).not.toBe(agentsGid);
+      await fs.rm(root, { recursive: true });
+      await expect(withAgentsGid(agentsGid, restore)).resolves.toEqual(bytes);
+      const stat = await fs.stat(filename);
+      expect({ uid: stat.uid, gid: stat.gid, mode: stat.mode & 0o7777 })
+        .toEqual({ uid: process.geteuid!(), gid: agentsGid, mode: 0o640 });
+    }
   });
 
   it("write path writes only the checked copy when the caller buffer mutates after validation", async () => {
