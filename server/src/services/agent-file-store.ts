@@ -68,6 +68,28 @@ export function agentFileTokenFromHash(h: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
+async function shareRouterHeartbeatDoctrine(root: string, gid: number | null) {
+  if (gid === null) return;
+  const filename = await assertInstructionPathSafe(root, "backlog-review-on-heartbeat.md");
+  const file = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+  if (!file) return;
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== (process.geteuid?.() ?? process.getuid?.())) {
+      throw unprocessable("Router heartbeat doctrine must be a regular server-owned file without links");
+    }
+    await createInstructionDirectory(root, { gid });
+    if (stat.gid !== gid) await file.chown(-1, gid);
+    if (stat.gid !== gid || (stat.mode & 0o7777) !== 0o640) await file.chmod(0o640);
+  } finally {
+    await file.close();
+  }
+}
+
 /** Call under the agent row lock. Restore shared authority first; legacy local
  * adoption is allowed only on the server that actually owns the old directory. */
 export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
@@ -94,7 +116,10 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
       throw error;
     }
   };
-  if (await restoreDurableAgentFiles(tx, agent, root, manifestListed ? validateEntry : undefined)) return root;
+  if (await restoreDurableAgentFiles(tx, agent, root, manifestListed ? validateEntry : undefined)) {
+    if (manifestListed) await shareRouterHeartbeatDoctrine(root, await resolveAgentsGid());
+    return root;
+  }
   const storedRoot = agent.adapterConfig.instructionsRootPath;
   if (durableAgentFilesEnabled() && typeof storedRoot === "string"
     && (path.resolve(storedRoot) !== root || !await readInstructionBytes(root, deriveBundleState(agent).entryFile))) {
@@ -120,6 +145,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     try {
       await persistDurableAgentFiles(tx, agent, snapshot.root, true, new Map(), snapshot.manifest, root, gid);
     } finally { await snapshot.cleanup(); }
+    await shareRouterHeartbeatDoctrine(root, gid);
     return root;
   }
   const legacy = await tx.select({ entryFile: agentInstructionHeads.entryFile, contentBase64: agentInstructionRevisions.contentBase64 })
@@ -149,6 +175,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   try {
     await persistDurableAgentFiles(tx, agent, snapshot.root, true, new Map(), snapshot.manifest, root, gid);
   } finally { await snapshot.cleanup(); }
+  await shareRouterHeartbeatDoctrine(root, gid);
   return root;
 }
 

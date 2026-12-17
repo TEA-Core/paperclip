@@ -94,10 +94,18 @@ by another user (`reason: "foreign-owner"`), when an ancestor is world-writable
 (`"cannot-tighten"`). Files that are not written are not bulk-migrated. The
 adoption marker remains private (`0600`).
 
-Instruction files are readable by every member of the agents group. Do not put
-secrets (API keys, tokens, passwords, credentials) in instruction files or
-doctrine; give agents secrets through secret references in their environment
-variables instead.
+Instruction files with group read permission are readable by every member of
+the agents group. Do not put secrets (API keys, tokens, passwords, credentials)
+in instruction files or doctrine; give agents secrets through secret references
+in their environment variables instead.
+
+For a router registered by company and agent ID in `routers-manifest.sources.json`,
+Paperclip also sets the root-level `backlog-review-on-heartbeat.md` module to
+`0640` in the deployed instruction directory when it prepares the stored files.
+A new live copy keeps that permission. This repairs older private copies of
+that module without granting group read to other private files. It requires an
+assignable `agents` group. The local runtime identity is shared, so other local
+agents in that group can also read the module.
 
 ## Router entry approval
 
