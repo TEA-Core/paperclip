@@ -1198,8 +1198,10 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     const staleGeneration = randomUUID();
     const marker = path.join(path.dirname(root), "file-sync", "durable-generation");
     const entry = { path: entryFile, kind: "file" as const, mode: 0o600, size: bytes.length, sha256: sha256(content), objectKey: key };
-    const [head] = await db.insert(agentFileRoots).values({ companyId, agentId, generation, entries: [entry] }).returning();
-    expect(head).toMatchObject({ generation, entries: [entry] });
+    const doctrine = { ...entry, path: "backlog-review-on-heartbeat.md" };
+    const entries = [entry, doctrine];
+    const [head] = await db.insert(agentFileRoots).values({ companyId, agentId, generation, entries }).returning();
+    expect(head).toMatchObject({ generation, entries });
     durableFixture.object = { companyId, key, bytes };
     await fs.writeFile(marker, staleGeneration);
     expect(await currentEntry()).toBe(APPROVED);
@@ -1216,9 +1218,19 @@ describeEmbeddedPostgres("routers manifest enforcement", () => {
     expect(await fs.readFile(marker, "utf8")).toBe(staleGeneration);
 
     await writeApproval(content);
-    await expect(restore()).resolves.toEqual(bytes);
+    await expect(withAgentsGid(null, restore)).resolves.toEqual(bytes);
     expect(await currentEntry()).toBe(content);
     expect(await fs.readFile(marker, "utf8")).toBe(generation);
+
+    if (agentsGid !== undefined) {
+      const filename = path.join(root, doctrine.path);
+      expect((await fs.stat(filename)).gid).not.toBe(agentsGid);
+      await fs.rm(root, { recursive: true });
+      await expect(withAgentsGid(agentsGid, restore)).resolves.toEqual(bytes);
+      const stat = await fs.stat(filename);
+      expect({ uid: stat.uid, gid: stat.gid, mode: stat.mode & 0o7777 })
+        .toEqual({ uid: process.geteuid!(), gid: agentsGid, mode: 0o640 });
+    }
   });
 
   it("write path writes only the checked copy when the caller buffer mutates after validation", async () => {
