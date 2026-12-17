@@ -347,13 +347,7 @@ export function buildDiscoveryQuery(db: Db, windowStart: Date, discoveryCutoff: 
           and(
             eq(activityLog.action, SKIPPED_ACTION),
             sql`${activityLog.details}->>'reason' LIKE 'open_linked_prs_decision_carried:%'`,
-            // SUP-25669: a stamped skip allowance only covers the close that
-            // wrote it. Every status write advances statusVersion by exactly
-            // one, so a stamp that no longer equals the card's statusVersion
-            // means the card changed status after this skip — it must not
-            // satisfy that later state. Unstamped rows predate the stamp and
-            // keep the pre-stamp behaviour.
-            sql`(${activityLog.details}->>'closeStatusVersion' IS NULL OR ${activityLog.details}->>'closeStatusVersion' = ${issues.statusVersion}::text)`,
+            sql`(${activityLog.details}->>'closeStatusVersion' = ${issues.statusVersion}::text OR (${activityLog.details}->>'closeStatusVersion' IS NULL AND ${issues.updatedAt} <= ${activityLog.createdAt}))`,
           ),
           eq(activityLog.action, MERGE_ARMING_REFUSED_ON_CLOSE_ACTION),
           eq(activityLog.action, TIER1_CLOSE_ACTION),
@@ -437,13 +431,18 @@ export function selectLandingCandidates(
     const isDecisionCarried =
       readString(details?.reason)?.startsWith(DECISION_CARRIED_SKIP_REASON_PREFIX) === true;
     // SUP-25669: mirror the discovery predicate — a stamped decision-carried
-    // skip whose closeStatusVersion no longer equals the card's statusVersion
-    // predates the card's last status change and is not a landing candidate.
+    // skip whose closeStatusVersion no longer equals the card's statusVersion,
+    // or an unstamped skip older than the card's latest update, is stale.
     const staleDecisionCarried =
-      isDecisionCarried &&
-      details?.closeStatusVersion !== undefined &&
-      row.issue.statusVersion !== undefined &&
-      details.closeStatusVersion !== row.issue.statusVersion;
+      isDecisionCarried && (
+        (details?.closeStatusVersion !== undefined &&
+          row.issue.statusVersion !== undefined &&
+          details.closeStatusVersion !== row.issue.statusVersion) ||
+        (details?.closeStatusVersion === undefined &&
+          row.issue.statusVersion !== undefined &&
+          row.issue.updatedAt !== undefined &&
+          row.issue.updatedAt.getTime() > row.createdAt.getTime())
+      );
     const isArmingRefused = readString(details?.refusalReason) !== null;
     return (isDecisionCarried && !staleDecisionCarried) || isArmingRefused || row.landingDebtOwed === true || isDelegatedTier1Close(row);
   });

@@ -325,6 +325,7 @@ function candidateRow(overrides: {
   // statusVersion, for stale-allowance selection tests.
   closeStatusVersion?: number;
   statusVersion?: number;
+  updatedAt?: string;
 } = {}) {
   const createdAt = overrides.createdAt ?? IN_WINDOW;
   const reason = overrides.reason ?? "open_linked_prs_decision_carried:1";
@@ -344,7 +345,7 @@ function candidateRow(overrides: {
       identifier: overrides.identifier ?? "SUP-13326",
       assigneeAgentId: overrides.assigneeAgentId === undefined ? AGENT : overrides.assigneeAgentId,
       deliveryRequirement: overrides.deliveryRequirement ?? "repository_delivery",
-      updatedAt: CARD_UPDATED_AT,
+      updatedAt: overrides.updatedAt ? new Date(overrides.updatedAt) : CARD_UPDATED_AT,
       ...(overrides.statusVersion !== undefined ? { statusVersion: overrides.statusVersion } : {}),
     },
   };
@@ -601,9 +602,8 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     expect(compiled.sql).toContain(
       `"activity_log"."details"->>'reason' LIKE 'open_linked_prs_decision_carried:%'`,
     );
-    // SUP-25669: the same arm bounds the allowance to the close that wrote it —
-    // an unstamped legacy row stays a candidate, a stamped row must still match
-    // the card's statusVersion.
+    // SUP-27411: stamped skips must match the card's current statusVersion;
+    // unstamped legacy skips must predate no newer card update.
     expect(compiled.sql).toContain(`"activity_log"."details"->>'closeStatusVersion' IS NULL`);
     expect(compiled.sql).toContain(`"activity_log"."details"->>'closeStatusVersion' = "issues"."status_version"::text`);
     // The arming-refusal arm keys on the explicit refusal action (SUP-14900).
@@ -615,6 +615,7 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     expect(compiled.params).toContain("issue");
     expect(compiled.params).toContain("issue.done_transition_guard_skipped");
     expect(compiled.params).toContain("done");
+    expect(compiled.sql).toContain('"issues"."updated_at" <= "activity_log"."created_at"');
     // The time window is bound, not omitted.
     const asMs = (v: unknown) =>
       v instanceof Date ? v.getTime() : typeof v === "string" ? Date.parse(v) : null;
@@ -643,7 +644,10 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
   });
 
   it("selects the verbatim SUP-14959 row through selectLandingCandidates", () => {
-    const selected = selectLandingCandidates([sup14959Row], windowStart, graceCutoff);
+    const selected = selectLandingCandidates([{
+      ...sup14959Row,
+      issue: { ...sup14959Row.issue, updatedAt: new Date("2026-09-04T15:59:15.622Z") },
+    }], windowStart, graceCutoff);
     expect(selected).toHaveLength(1);
     expect(selected[0].issue.id).toBe("794fc6b8-7e52-467a-b4d7-99b93ef30f19");
     expect(selected[0].details as Record<string, unknown>).toMatchObject({
@@ -739,9 +743,22 @@ describe("done-close-landing discovery predicate (AC1 — #514-class card)", () 
     expect(selected[0]!.issue.id).toBe(ISSUE);
   });
 
-  it("keeps an unstamped legacy decision-carried skip (SUP-25669 legacy tolerance)", () => {
-    const legacy = candidateRow({ statusVersion: 3, createdAt: "2026-09-04T10:00:00Z" });
-    expect(selectLandingCandidates([legacy], windowStart, graceCutoff)).toHaveLength(1);
+  it("rejects an unstamped skip that predates the card's latest status change", () => {
+    const stale = candidateRow({
+      statusVersion: 3,
+      createdAt: "2026-09-04T10:00:00Z",
+      updatedAt: "2026-09-04T11:00:00Z",
+    });
+    expect(selectLandingCandidates([stale], windowStart, graceCutoff)).toHaveLength(0);
+  });
+
+  it("keeps an unstamped skip only when it is newer than the latest status change", () => {
+    const fresh = candidateRow({
+      statusVersion: 3,
+      createdAt: "2026-09-04T12:00:00Z",
+      updatedAt: "2026-09-04T11:00:00Z",
+    });
+    expect(selectLandingCandidates([fresh], windowStart, graceCutoff)).toHaveLength(1);
   });
 
   it("picks the newer fresh row over an older stale row on the same card (SUP-25669)", () => {
