@@ -1243,15 +1243,28 @@ describePg("child carrier attribution", () => {
       ["repository owner", "current"], ["repository owner", "invalidated"],
       ["repository", "current"], ["repository", "invalidated"],
       ["ancestor", "current"], ["ancestor", "invalidated"],
-    ] as const)("preserves historical %s identity on a %s proof collision", async (field, state) => {
+    ] as const)("retains separate historical %s identity when replacing a %s proof", async (field, state) => {
       const { ownerId, childId } = await seedPair();
       const first = await resolveChildCarrierDecisionHead(db, companyId, childId);
       expect(first.kind).toBe("resolved");
-      expect(await resolveChildCarrierDecisionHead(db, companyId, childId)).toEqual(first);
+      const decisionId = await approveChild(childId);
+      await recordChildCarrierDecision(db, companyId, childId);
       if (state === "invalidated") {
         await db.update(issueChildCarrierAttributions).set({ state, invalidatedAt: new Date() });
       }
-      const before = await db.select().from(issueChildCarrierAttributions);
+      const [before] = await db.select().from(issueChildCarrierAttributions);
+      expect(before?.childDecisionId).toBe(decisionId);
+      async function selectRepository(owner: string, repo: string) {
+        await db.update(executionWorkspaces).set({ repoUrl: `https://github.com/${owner}/${repo}` })
+          .where(eq(executionWorkspaces.companyId, companyId));
+        await db.update(issues).set({ executionState: { childCarrierClaim: {
+          prNumber: 653, headSha: HEAD, prUrl: `https://github.com/${owner}/${repo}/pull/653`,
+        } } }).where(eq(issues.id, childId));
+        github.mockImplementation(async () => ({ ok: true, status: 200, json: async () => livePr({
+          head: { ref: CARRIER_BRANCH, sha: HEAD, repo: { full_name: `${owner}/${repo}` } },
+        }) }));
+      }
+      let nextOwnerId = ownerId;
       if (field === "ancestor") {
         const [owner] = await db.select().from(issues).where(eq(issues.id, ownerId));
         const nextOwner = randomUUID();
@@ -1268,21 +1281,108 @@ describePg("child carrier attribution", () => {
         }).returning();
         await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, nextOwner));
         await issueService(db).update(childId, { parentId: nextOwner });
+        nextOwnerId = nextOwner;
       } else {
-        const owner = field === "repository owner" ? "other-owner" : OWNER;
-        const repo = field === "repository" ? "other-repository" : REPO;
-        await db.update(executionWorkspaces).set({ repoUrl: `https://github.com/${owner}/${repo}` })
-          .where(eq(executionWorkspaces.companyId, companyId));
-        await db.update(issues).set({ executionState: { childCarrierClaim: {
-          prNumber: 653, headSha: HEAD, prUrl: `https://github.com/${owner}/${repo}/pull/653`,
-        } } }).where(eq(issues.id, childId));
-        github.mockImplementation(async () => ({ ok: true, status: 200, json: async () => livePr({
-          head: { ref: CARRIER_BRANCH, sha: HEAD, repo: { full_name: `${owner}/${repo}` } },
-        }) }));
+        await selectRepository(field === "repository owner" ? "other-owner" : OWNER, field === "repository" ? "other-repository" : REPO);
       }
+      const replacement = await resolveChildCarrierDecisionHead(db, companyId, childId);
+      expect(replacement).toMatchObject({
+        kind: "resolved", headSha: HEAD, childCarrierProof: { ancestorIssueId: nextOwnerId },
+      });
+      const after = await db.select().from(issueChildCarrierAttributions);
+      expect(after).toEqual(expect.arrayContaining([
+        {
+          ...before,
+          state: "invalidated",
+          invalidatedAt: state === "current" ? expect.any(Date) : before!.invalidatedAt,
+          updatedAt: state === "current" ? expect.any(Date) : before!.updatedAt,
+        },
+        expect.objectContaining({
+          state: "current", childDecisionId: null, provider: "github", ancestorIssueId: nextOwnerId,
+          owner: field === "repository owner" ? "other-owner" : OWNER.toLowerCase(),
+          repo: field === "repository" ? "other-repository" : REPO.toLowerCase(),
+          pullRequestNumber: 653, headSha: HEAD, commitShas: [COMMIT],
+        }),
+      ]));
+      expect(after).toHaveLength(2);
+      expect(await resolveChildCarrierDecisionHead(db, companyId, childId)).toEqual(replacement);
+      expect(await carrierOwnerChildAttributionBlock(db, companyId, ownerId, target)).toBe(CHILD_CARRIER_OWNER_GATE_SKIP);
+      if (field === "ancestor") {
+        await db.update(executionWorkspaces).set({ branchName: CARRIER_BRANCH })
+          .where(eq(executionWorkspaces.sourceIssueId, ownerId));
+        await issueService(db).update(childId, { parentId: ownerId });
+      } else {
+        await selectRepository(OWNER, REPO);
+      }
+      expect(await resolveChildCarrierDecisionHead(db, companyId, childId)).toEqual(first);
+      expect(await db.select().from(issueChildCarrierAttributions)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: before!.id, state: "current", childDecisionId: decisionId }),
+        expect.objectContaining({ id: after.find((row) => row.state === "current")!.id, state: "invalidated", childDecisionId: null }),
+      ]));
+    });
+
+    it("does not retire a current proof for a different PR on the same carrier scope", async () => {
+      const { childId } = await seedPair();
+      expect((await resolveChildCarrierDecisionHead(db, companyId, childId)).kind).toBe("resolved");
+      const before = await db.select().from(issueChildCarrierAttributions);
+      await db.update(issues).set({ executionState: { childCarrierClaim: {
+        prNumber: 654, prUrl: `https://github.com/${OWNER}/${REPO}/pull/654`,
+      } } }).where(eq(issues.id, childId));
       expect((await resolveChildCarrierDecisionHead(db, companyId, childId)).kind).toBe("unresolvable");
       expect(await db.select().from(issueChildCarrierAttributions)).toEqual(before);
-      expect(await carrierOwnerChildAttributionBlock(db, companyId, ownerId, target)).toBe(CHILD_CARRIER_OWNER_GATE_SKIP);
+    });
+
+    it.each(["detached", "cancelled"] as const)("checks invalidated history in the global stamp gate for a %s child", async (status) => {
+      const { childId } = await seedPair();
+      expect((await resolveChildCarrierDecisionHead(db, companyId, childId)).kind).toBe("resolved");
+      await db.update(issueChildCarrierAttributions).set({
+        state: "invalidated", invalidatedAt: new Date(), owner: OWNER, repo: REPO.toUpperCase(),
+      });
+      await issueService(db).update(childId, { parentId: null });
+      if (status === "cancelled") await db.update(issues).set({ status }).where(eq(issues.id, childId));
+      expect(await childCarrierStampBlock(db, companyId, target))
+        .toBe(status === "cancelled" ? null : CHILD_CARRIER_OWNER_GATE_SKIP);
+      expect(await childCarrierStampBlock(db, companyId, { ...target, repo: "unrelated" })).toBeNull();
+      expect(await childCarrierStampBlock(db, companyId, { ...target, number: 654 })).toBeNull();
+      expect(await childCarrierStampBlock(db, randomUUID(), target)).toBeNull();
+    });
+
+    it("refreshes a legacy mixed-case identity and recognizes its approval", async () => {
+      const { ownerId, childId } = await seedPair();
+      const first = await resolveChildCarrierDecisionHead(db, companyId, childId);
+      expect(first.kind).toBe("resolved");
+      await db.update(issueChildCarrierAttributions).set({
+        owner: OWNER, repo: REPO.toUpperCase(), state: "invalidated", invalidatedAt: new Date(),
+      });
+      expect(await resolveChildCarrierDecisionHead(db, companyId, childId)).toEqual(first);
+      const decisionId = await approveChild(childId);
+      await recordChildCarrierDecision(db, companyId, childId);
+      expect(await childCarrierStampBlock(db, companyId, target, ownerId)).toBeNull();
+      expect(await childCarrierStampBlock(db, companyId, target, childId)).toBe(CHILD_CARRIER_STAMP_SKIP);
+      const rows = await db.select().from(issueChildCarrierAttributions);
+      expect(rows).toMatchObject([{ owner: OWNER, repo: REPO.toUpperCase(), childDecisionId: decisionId, state: "current" }]);
+    });
+
+    it("rejects a second current proof with a different historical identity", async () => {
+      const { childId } = await seedPair();
+      expect((await resolveChildCarrierDecisionHead(db, companyId, childId)).kind).toBe("resolved");
+      const [row] = await db.select().from(issueChildCarrierAttributions);
+      await expect(db.insert(issueChildCarrierAttributions).values({
+        ...row!, id: randomUUID(), repo: "other-repository", pullRequestNumber: 654,
+      })).rejects.toMatchObject({
+        cause: { code: "23505", constraint_name: "issue_child_carrier_attributions_current_child_uq" },
+      });
+    });
+
+    it("rejects a case-only duplicate historical identity even with another branch", async () => {
+      const { childId } = await seedPair();
+      expect((await resolveChildCarrierDecisionHead(db, companyId, childId)).kind).toBe("resolved");
+      const [row] = await db.select().from(issueChildCarrierAttributions);
+      await expect(db.insert(issueChildCarrierAttributions).values({
+        ...row!, id: randomUUID(), owner: OWNER, repo: REPO.toUpperCase(), branchName: "another-branch", state: "invalidated",
+      })).rejects.toMatchObject({
+        cause: { code: "23505", constraint_name: "issue_child_carrier_attributions_history_uq" },
+      });
     });
 
     it.each([

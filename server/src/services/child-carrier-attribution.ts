@@ -366,7 +366,7 @@ async function findCarrierAncestors(
   return ancestors;
 }
 
-async function readCurrent(db: Db, companyId: string, childIssueId: string) {
+async function readCurrent(db: Db, companyId: string, childIssueId: string): Promise<ChildCarrierAttribution | null> {
   const [row] = await db
     .select()
     .from(issueChildCarrierAttributions)
@@ -380,15 +380,32 @@ async function readCurrent(db: Db, companyId: string, childIssueId: string) {
 }
 
 type ChildCarrierAttribution = typeof issueChildCarrierAttributions.$inferSelect;
-type VerifiedChildCarrierProof = Pick<ChildCarrierAttribution,
-  "companyId" | "childIssueId" | "ancestorIssueId" | "owner" | "repo" | "pullRequestNumber" | "branchName" | "headSha" | "commitShas">;
+type CarrierScope = Pick<ChildCarrierAttribution, "companyId" | "childIssueId" | "ancestorIssueId" | "owner" | "repo">;
+type VerifiedChildCarrierProof = CarrierScope & Pick<ChildCarrierAttribution,
+  "pullRequestNumber" | "branchName" | "headSha" | "commitShas">;
+
+function sameGitHubRepository(row: ChildCarrierAttribution, owner: string, repo: string): boolean {
+  return row.provider === "github" && row.owner.toLowerCase() === owner.toLowerCase()
+    && row.repo.toLowerCase() === repo.toLowerCase();
+}
+
+function gitHubRepositoryPredicate(owner: string, repo: string) {
+  return and(
+    eq(issueChildCarrierAttributions.provider, "github"),
+    eq(sql`lower(${issueChildCarrierAttributions.owner})`, owner.toLowerCase()),
+    eq(sql`lower(${issueChildCarrierAttributions.repo})`, repo.toLowerCase()),
+  );
+}
+
+function sameCarrierScope(row: ChildCarrierAttribution, scope: CarrierScope): boolean {
+  return row.companyId === scope.companyId && row.childIssueId === scope.childIssueId
+    && row.ancestorIssueId === scope.ancestorIssueId && sameGitHubRepository(row, scope.owner, scope.repo);
+}
 
 function sameVerifiedProof(row: ChildCarrierAttribution, proof: VerifiedChildCarrierProof): boolean {
-  return row.companyId === proof.companyId && row.childIssueId === proof.childIssueId
-    && row.ancestorIssueId === proof.ancestorIssueId && row.provider === "github"
-    && row.owner === proof.owner.toLowerCase() && row.repo === proof.repo.toLowerCase()
-    && row.pullRequestNumber === proof.pullRequestNumber && row.branchName === proof.branchName
-    && row.headSha === proof.headSha && normalizeShas(row.commitShas)?.join() === normalizeShas(proof.commitShas)?.join();
+  return sameCarrierScope(row, proof) && row.pullRequestNumber === proof.pullRequestNumber
+    && row.branchName === proof.branchName && row.headSha === proof.headSha
+    && normalizeShas(row.commitShas)?.join() === normalizeShas(proof.commitShas)?.join();
 }
 
 function attributionSnapshot(row: ChildCarrierAttribution) {
@@ -434,25 +451,31 @@ async function writeCurrent(
         if (current && sameVerifiedProof(current, input)) return current.id;
         throw new Error("child_carrier_proof_conflict");
       }
-      if (current && (current.headSha !== input.headSha || current.pullRequestNumber !== input.pullRequestNumber)) {
+      const now = new Date();
+      let existing = current;
+      if (current && !sameCarrierScope(current, input)) {
+        const [retired] = await tx.update(issueChildCarrierAttributions).set({
+          state: "invalidated",
+          invalidatedAt: now,
+          updatedAt: now,
+        }).where(attributionSnapshot(current)).returning({ id: issueChildCarrierAttributions.id });
+        if (!retired) throw new Error("child_carrier_proof_conflict");
+        existing = null;
+      } else if (current && (current.headSha !== input.headSha || current.pullRequestNumber !== input.pullRequestNumber)) {
         throw new Error("child_carrier_proof_conflict");
       }
-      let existing = current;
       if (!existing) {
         const [historical] = await tx.select().from(issueChildCarrierAttributions).where(and(
           eq(issueChildCarrierAttributions.companyId, input.companyId),
           eq(issueChildCarrierAttributions.childIssueId, input.childIssueId),
+          gitHubRepositoryPredicate(input.owner, input.repo),
+          eq(issueChildCarrierAttributions.ancestorIssueId, input.ancestorIssueId),
           eq(issueChildCarrierAttributions.pullRequestNumber, input.pullRequestNumber),
           eq(issueChildCarrierAttributions.headSha, input.headSha),
         )).limit(1);
         existing = historical ?? null;
       }
-      const now = new Date();
       if (existing) {
-        if (existing.provider !== "github" || existing.owner !== input.owner.toLowerCase()
-          || existing.repo !== input.repo.toLowerCase() || existing.ancestorIssueId !== input.ancestorIssueId) {
-          throw new Error("child_carrier_proof_conflict");
-        }
         const [refreshed] = await tx.update(issueChildCarrierAttributions).set({
           state: "current",
           invalidatedAt: null,
@@ -576,21 +599,30 @@ export async function resolveChildCarrierDecisionHead(
   if (!live.headSha || !SHA_RE.test(live.headSha)) {
     return { kind: "unresolvable", reason: "head_unverifiable: recorded child carrier pull request has no readable head" };
   }
+  const scope = {
+    companyId,
+    childIssueId: issueId,
+    ancestorIssueId: ancestors[0]!,
+    owner: card.repo.owner,
+    repo: card.repo.repo,
+  };
+  const currentCarrier = current && current.pullRequestNumber === claim.prNumber && sameCarrierScope(current, scope)
+    ? current : null;
   const claimedHead = "headSha" in claim ? claim.headSha : null;
   if (claimedHead && claimedHead !== live.headSha) {
-    if (current && current.headSha !== live.headSha) {
+    if (currentCarrier && currentCarrier.headSha !== live.headSha) {
       await db
         .update(issueChildCarrierAttributions)
         .set({ state: "invalidated", invalidatedAt: new Date(), updatedAt: new Date() })
-        .where(attributionSnapshot(current));
+        .where(attributionSnapshot(currentCarrier));
     }
     return { kind: "unresolvable", reason: `head_moved: child carrier head moved to ${live.headSha.slice(0, 7)}; review the new head` };
   }
-  if (current && current.headSha !== live.headSha) {
+  if (currentCarrier && currentCarrier.headSha !== live.headSha) {
     await db
       .update(issueChildCarrierAttributions)
       .set({ state: "invalidated", invalidatedAt: new Date(), updatedAt: new Date() })
-      .where(attributionSnapshot(current));
+      .where(attributionSnapshot(currentCarrier));
     return { kind: "unresolvable", reason: `head_moved: child carrier head moved to ${live.headSha.slice(0, 7)}; review the new head` };
   }
   const enumerated = await enumerateWithCredentials({
@@ -606,24 +638,20 @@ export async function resolveChildCarrierDecisionHead(
   if (!enumerated.ok) return { kind: "unresolvable", reason: `delivery_identity_unresolved: ${enumerated.reason}` };
   const shas = normalizeShas(enumerated.shas);
   if (!shas) return { kind: "unresolvable", reason: "delivery_identity_unresolved: child carrier commit enumeration is empty" };
-  if (current) {
-    const stored = normalizeShas(current.commitShas) ?? [];
-    if (stored.join() !== shas.join() || current.branchName !== live.headRef || current.pullRequestNumber !== claim.prNumber) {
+  if (currentCarrier) {
+    const stored = normalizeShas(currentCarrier.commitShas) ?? [];
+    if (stored.join() !== shas.join() || currentCarrier.branchName !== live.headRef) {
       await db
         .update(issueChildCarrierAttributions)
         .set({ state: "invalidated", invalidatedAt: new Date(), updatedAt: new Date() })
-        .where(attributionSnapshot(current));
+        .where(attributionSnapshot(currentCarrier));
       return { kind: "unresolvable", reason: "delivery_identity_unresolved: child carrier commit enumeration is missing or extra" };
     }
   }
   let attributionId: string;
   try {
     attributionId = await writeCurrent(db, {
-      companyId,
-      childIssueId: issueId,
-      ancestorIssueId: ancestors[0]!,
-      owner: card.repo.owner.toLowerCase(),
-      repo: card.repo.repo.toLowerCase(),
+      ...scope,
       pullRequestNumber: claim.prNumber,
       branchName: live.headRef,
       headSha: live.headSha,
@@ -653,11 +681,7 @@ export async function childCarrierMustNotPublish(
 ): Promise<string | null> {
   const current = await readCurrent(db, companyId, issueId);
   if (!current) return null;
-  if (
-    current.owner === pr.owner.toLowerCase()
-    && current.repo === pr.repo.toLowerCase()
-    && current.pullRequestNumber === pr.number
-  ) {
+  if (sameGitHubRepository(current, pr.owner, pr.repo) && current.pullRequestNumber === pr.number) {
     return CHILD_CARRIER_STAMP_SKIP;
   }
   return null;
@@ -683,8 +707,7 @@ export async function childCarrierAttributionMatches(
 ): Promise<boolean> {
   const current = await readCurrent(db, companyId, issueId);
   if (!current || !pr.headRefName) return false;
-  return current.owner === pr.owner.toLowerCase()
-    && current.repo === pr.repo.toLowerCase()
+  return sameGitHubRepository(current, pr.owner, pr.repo)
     && current.pullRequestNumber === pr.number
     && current.branchName === pr.headRefName;
 }
@@ -723,8 +746,8 @@ export async function recordChildCarrierDecision(db: Db, companyId: string, issu
     const certificate = approval?.finalDelivery as Record<string, unknown> | null | undefined;
     if (!certificate || certificate.decisionId !== decisionId || certificate.headSha !== current.headSha
       || certificate.number !== current.pullRequestNumber
-      || typeof certificate.owner !== "string" || certificate.owner.toLowerCase() !== current.owner
-      || typeof certificate.repo !== "string" || certificate.repo.toLowerCase() !== current.repo) return;
+      || typeof certificate.owner !== "string" || typeof certificate.repo !== "string"
+      || !sameGitHubRepository(current, certificate.owner, certificate.repo)) return;
     const proof = certificate.childCarrierProof as Record<string, unknown> | null | undefined;
     const certifiedShas = Array.isArray(proof?.commitShas) && proof.commitShas.every((sha) => typeof sha === "string")
       ? normalizeShas(proof.commitShas)
@@ -782,9 +805,7 @@ export async function carrierOwnerChildAttributionBlock(
     .where(and(
       eq(issueChildCarrierAttributions.companyId, companyId),
       eq(issueChildCarrierAttributions.ancestorIssueId, ownerIssueId),
-      eq(issueChildCarrierAttributions.provider, "github"),
-      eq(issueChildCarrierAttributions.owner, pr.owner.toLowerCase()),
-      eq(issueChildCarrierAttributions.repo, pr.repo.toLowerCase()),
+      gitHubRepositoryPredicate(pr.owner, pr.repo),
       eq(issueChildCarrierAttributions.pullRequestNumber, pr.number),
       sql`EXISTS (
         SELECT 1 FROM ${issues}
@@ -869,8 +890,7 @@ export async function carrierOwnerChildAttributionBlock(
     .where(and(
       eq(issueChildCarrierAttributions.companyId, companyId),
       eq(issueChildCarrierAttributions.ancestorIssueId, ownerIssueId),
-      eq(issueChildCarrierAttributions.owner, pr.owner.toLowerCase()),
-      eq(issueChildCarrierAttributions.repo, pr.repo.toLowerCase()),
+      gitHubRepositoryPredicate(pr.owner, pr.repo),
       eq(issueChildCarrierAttributions.pullRequestNumber, pr.number),
       eq(issueChildCarrierAttributions.state, "current"),
     ));
@@ -883,7 +903,7 @@ export async function carrierOwnerChildAttributionBlock(
     const stored = row ? normalizeShas(row.commitShas) : null;
     if (!row) return skip("required child has no current attribution", childId);
     if (!stored || stored.join() !== shas.join()) return skip("child attribution commits differ from the live pull request commits", childId);
-    if (row.owner !== pr.owner.toLowerCase() || row.repo !== pr.repo.toLowerCase()) return skip("child attribution repository differs from the pull request", childId);
+    if (!sameGitHubRepository(row, pr.owner, pr.repo)) return skip("child attribution repository differs from the pull request", childId);
     if (row.headSha !== headSha) return skip("child attribution head sha is stale", childId);
     if (row.branchName !== live.live.headRef) return skip("child attribution branch differs from the live head ref", childId);
     if (!row.childDecisionId) return skip("child attribution has no final approval decision yet", childId);
@@ -949,18 +969,15 @@ export async function childCarrierStampBlock(
     .from(issueChildCarrierAttributions)
     .where(and(
       eq(issueChildCarrierAttributions.companyId, companyId),
-      eq(issueChildCarrierAttributions.owner, pr.owner.toLowerCase()),
-      eq(issueChildCarrierAttributions.repo, pr.repo.toLowerCase()),
+      gitHubRepositoryPredicate(pr.owner, pr.repo),
       eq(issueChildCarrierAttributions.pullRequestNumber, pr.number),
-      eq(issueChildCarrierAttributions.state, "current"),
     ));
   const checkedOwners = new Set(issueId ? [issueId] : []);
-  for (const row of rows) {
-    if (!checkedOwners.has(row.ancestorIssueId)) {
-      checkedOwners.add(row.ancestorIssueId);
-      const ownerSkip = await carrierOwnerChildAttributionBlock(db, companyId, row.ancestorIssueId, pr);
-      if (ownerSkip) return ownerSkip;
-    }
+  for (const { ancestorIssueId } of rows) {
+    if (checkedOwners.has(ancestorIssueId)) continue;
+    checkedOwners.add(ancestorIssueId);
+    const ownerSkip = await carrierOwnerChildAttributionBlock(db, companyId, ancestorIssueId, pr);
+    if (ownerSkip) return ownerSkip;
   }
   return null;
 }

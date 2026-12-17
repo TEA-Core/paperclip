@@ -410,6 +410,74 @@ describeEmbeddedPostgres("merged Muse migration histories", () => {
 });
 
 describeEmbeddedPostgres("applyPendingMigrations", () => {
+  it("keeps pre-existing child-carrier rows unchanged and queryable across the history key swap", async () => {
+    const connectionString = await createTempDatabase();
+    const migration = "0555_exotic_eternity.sql";
+    const hash = await migrationHash(migration);
+    const source = await fs.promises.readFile(new URL(`./migrations/${migration}`, import.meta.url), "utf8");
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    const oldKey = `CREATE UNIQUE INDEX issue_child_carrier_attributions_child_pr_head_uq
+      ON issue_child_carrier_attributions (company_id, child_issue_id, pull_request_number, head_sha)`;
+    try {
+      await sql.begin(async (tx) => {
+        await tx.unsafe(oldKey);
+        await tx`DROP INDEX issue_child_carrier_attributions_history_uq`;
+        await tx`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${hash}`;
+      });
+      const companyId = randomUUID(), childId = randomUUID(), ancestorId = randomUUID();
+      await sql`INSERT INTO companies (id, name, issue_prefix) VALUES (${companyId}, 'Attribution upgrade', 'ACU')`;
+      await sql`INSERT INTO issues (id, company_id, title, parent_id)
+        VALUES (${ancestorId}, ${companyId}, 'Carrier', NULL), (${childId}, ${companyId}, 'Child', ${ancestorId})`;
+      const decisionId = randomUUID();
+      await sql`INSERT INTO issue_execution_decisions (id, company_id, issue_id, stage_id, stage_type, outcome, body)
+        VALUES (${decisionId}, ${companyId}, ${childId}, ${randomUUID()}, 'approval', 'approved', 'Existing approval')`;
+      const currentHead = "a".repeat(40), invalidatedHead = "b".repeat(40);
+      await sql`INSERT INTO issue_child_carrier_attributions
+        (company_id, child_issue_id, ancestor_issue_id, provider, owner, repo, pull_request_number, branch_name,
+         head_sha, commit_shas, state, child_decision_id, written_by_actor_type, written_by_actor_id, provenance, invalidated_at)
+        VALUES
+        (${companyId}, ${childId}, ${ancestorId}, 'github', 'ExampleOrg', 'Delivery', 42, 'carrier',
+         ${currentHead}, ARRAY[${currentHead}]::text[], 'current', ${decisionId}, 'system', 'verification', '{"old":true}', NULL),
+        (${companyId}, ${childId}, ${ancestorId}, 'github', 'ExampleOrg', 'Delivery', 42, 'carrier',
+         ${invalidatedHead}, ARRAY[${invalidatedHead}]::text[], 'invalidated', NULL, 'system', 'verification', NULL, now())`;
+      const readRows = () => sql`SELECT to_jsonb(a) AS row FROM issue_child_carrier_attributions a
+        WHERE company_id = ${companyId} ORDER BY head_sha`;
+      const before = await readRows();
+      expect((await inspectMigrations(connectionString)).status).toBe("needsMigrations");
+      await applyPendingMigrations(connectionString);
+      expect((await inspectMigrations(connectionString)).status).toBe("upToDate");
+      expect(await readRows()).toEqual(before);
+      expect(await sql`SELECT id FROM issue_child_carrier_attributions
+        WHERE company_id = ${companyId} AND child_issue_id = ${childId} AND ancestor_issue_id = ${ancestorId}
+          AND provider = 'github' AND lower(owner) = 'exampleorg' AND lower(repo) = 'delivery'
+          AND pull_request_number = 42 AND head_sha = ${currentHead}`).toEqual([{ id: before[0]!.row.id }]);
+
+      await sql.begin(async (tx) => {
+        await tx.unsafe(oldKey);
+        await tx`DROP INDEX issue_child_carrier_attributions_history_uq`;
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await sql.begin(async (tx) => {
+          for (const statement of source.split("--> statement-breakpoint")) await tx.unsafe(statement);
+        });
+      }
+      expect(await readRows()).toEqual(before);
+
+      await sql`INSERT INTO issue_child_carrier_attributions
+        (company_id, child_issue_id, ancestor_issue_id, provider, owner, repo, pull_request_number, branch_name,
+         head_sha, commit_shas, state, written_by_actor_type, written_by_actor_id)
+        VALUES (${companyId}, ${childId}, ${ancestorId}, 'github', 'ExampleOrg', 'Other', 42, 'carrier',
+         ${currentHead}, ARRAY[${currentHead}]::text[], 'invalidated', 'system', 'verification')`;
+      await expect(sql.unsafe(oldKey)).rejects.toMatchObject({ code: "23505" });
+      expect(await sql`SELECT repo FROM issue_child_carrier_attributions
+        WHERE company_id = ${companyId} AND child_issue_id = ${childId}
+          AND pull_request_number = 42 AND head_sha = ${currentHead} ORDER BY repo`)
+        .toEqual([{ repo: "Delivery" }, { repo: "Other" }]);
+    } finally {
+      await sql.end();
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
   it("upgrades an older clone whose replaced connection constraint is already absent", async () => {
     const clusterUrl = new URL(await createTempDatabase());
     const databaseName = "missing_connection_constraint";

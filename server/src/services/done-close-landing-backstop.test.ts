@@ -1798,7 +1798,7 @@ describe("createDoneCloseLandingBackstopService", () => {
         const service = armingFixture();
         armingState.childCarrierRows = [{
           childIssueId: ISSUE, ancestorIssueId: "44444444-4444-4444-8444-444444444444",
-          owner: "paperclipai", repo: "paperclip", pullRequestNumber: 514,
+          provider: "github", owner: "paperclipai", repo: "paperclip", pullRequestNumber: 514,
           branchName: "SUP-carrier", headSha: LIVE_SHA, state: "current",
         }];
         armingState.deliveryIdentity = { identifier: "SUP-13326", executionWorkspaceId: "child-workspace" };
