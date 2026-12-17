@@ -303,6 +303,13 @@ function canonicalDeclarationTier(trimmedLine: string): DoneTierSourceTier | nul
   return null;
 }
 
+export function hasCanonicalDoneTierClaim(commentBody: string | null): boolean {
+  return commentBody?.split(/\r?\n/).some((line) => {
+    const tier = canonicalDeclarationTier(line.trim());
+    return tier === "tier1" || tier === "tier2";
+  }) ?? false;
+}
+
 const DONE_TIER_COMMAND_REDACTED = "`<command redacted>`";
 
 function redactedDoneTierField(name: string, value: string): string {

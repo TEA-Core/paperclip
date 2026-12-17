@@ -1622,54 +1622,168 @@ describeEmbeddedPostgres("done-transition guard ordering (SUP-12686 before tier 
       });
     });
 
-    it("AC4: a board actor closes without evidence, bypassing the gate with an audited bypass row", async () => {
-      const { companyId, issueId, identifier, branchName } = await seedIssue("SUP13939D");
-      currentActor = boardActor();
-      mockEvaluateDoneTransitionGuard.mockResolvedValue(deliveryAllowed(branchName));
+    describe("board close tier census", () => {
+      const mergeHead = "7d3f9c1e0a25b864d7f2c9e6a18b40c3d5e72f19";
+      const tier1 = {
+        tier: "tier1",
+        reason: "No live consumer to probe",
+        landing: { mode: "landedAtTip", mergeCommit: mergeHead },
+      };
+      const probeCommand = "curl -sf https://tea-core.example/healthz";
+      const tier2Evidence = `probe \`${probeCommand}\` head ${mergeHead} post-merge: acceptance probe returned HTTP 200 and exercised the patched path.`;
+      const tier2Comment = `Board review complete.\r\n\r\n  Closed at Tier 2 (live):\r\n\r\n${tier2Evidence}`;
+      const tier1Action = "issue.done_transition_tier1_close";
+      const tier2Action = "issue.done_transition_tier2_close";
+      const bypassAction = "issue.done_tier_declaration_skipped";
+      const patch = (id: string, fields: object) =>
+        request(app).patch(`/api/issues/${id}`).send({ status: "done", ...fields });
 
-      const res = await request(app).patch(`/api/issues/${identifier}`).send({ status: "done" });
+      async function terminalState(issueId: string) {
+        const [row] = await db.select({
+          status: issues.status,
+          statusVersion: issues.statusVersion,
+          completedAt: issues.completedAt,
+        }).from(issues).where(eq(issues.id, issueId));
+        return row!;
+      }
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      async function census(issueId: string) {
+        const rows = await db.select().from(activityLog).where(and(
+          eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+        ));
+        return rows.filter(({ action }) => action === tier1Action || action === tier2Action || action === bypassAction);
+      }
 
-      const statusRows = await db
-        .select({ status: issues.status })
-        .from(issues)
-        .where(eq(issues.id, issueId));
-      expect(statusRows[0]?.status).toBe("done");
+      beforeEach(() => {
+        currentActor = boardActor();
+        mockGetByName.mockResolvedValue({ id: "secret-1", name: "GITHUB_TOKEN" });
+        mockResolveSecretValue.mockResolvedValue("test-token");
+        mockGhFetch.mockImplementation(async (url: string) => new Response(
+          JSON.stringify(url.includes("/compare/") ? { ahead_by: 0 } : []), { status: 200 },
+        ));
+      });
 
-      const audit = await db
-        .select({ action: activityLog.action, details: activityLog.details })
-        .from(activityLog)
-        .where(and(eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId)))
-        .then((rows) => rows.filter((r) => r.action === "issue.done_tier_declaration_skipped"));
-      expect(audit).toHaveLength(1);
-      expect(audit[0]!.details?.skipReason).toBe("board_actor_bypass");
-    });
+      it.each([
+        { name: "no comment", fields: {}, action: bypassAction, rejected: false },
+        { name: "prose", fields: { comment: "Closing on board judgment." }, action: bypassAction, rejected: false },
+        {
+          name: "noncanonical quoted declaration",
+          fields: { comment: `> Closed at Tier 2 (live): ${tier2Evidence}` },
+          action: bypassAction,
+          rejected: false,
+        },
+        {
+          name: "malformed canonical claim",
+          fields: { comment: "Closed at Tier 1 (landed, not liveness-probed): missing the required suffix." },
+          action: bypassAction,
+          rejected: true,
+        },
+        {
+          name: "disproven canonical claim",
+          fields: { doneTier: { ...tier1, landing: { ...tier1.landing, mergeCommit: "a1".repeat(20) } } },
+          action: bypassAction,
+          rejected: true,
+        },
+        { name: "structured Tier 1", fields: { doneTier: tier1 }, action: tier1Action, rejected: false },
+        { name: "multiline Tier 2", fields: { comment: tier2Comment }, action: tier2Action, rejected: false },
+      ])("records only the matching census row for $name", async ({ fields, action, rejected }) => {
+        const { companyId, issueId, identifier } = await seedIssue("BOARDCENSUS");
+        const before = await terminalState(issueId);
+        const res = await patch(identifier, fields);
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(await terminalState(issueId)).toEqual({
+          status: "done", statusVersion: before.statusVersion + 1, completedAt: expect.any(Date),
+        });
 
-    it("AC4: board close with a comment lacking evidence still bypasses the gate", async () => {
-      const { companyId, issueId, identifier, branchName } = await seedIssue("SUP13939E");
-      currentActor = boardActor();
-      mockEvaluateDoneTransitionGuard.mockResolvedValue(deliveryAllowed(branchName));
+        const rows = await census(issueId);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+          action, companyId, entityId: issueId, actorType: "system", actorId: "done-transition-guard",
+          details: { identifier, decisionCarried: false },
+        });
+        if (action === bypassAction) {
+          expect(rows[0]?.details?.skipReason).toBe("board_actor_bypass");
+          expect(rows[0]?.details?.tierClaimRejected).toBe(rejected ? true : undefined);
+        }
+        if (action === tier2Action) {
+          expect(rows[0]?.details).toMatchObject({
+            probeCommand, probeHead: mergeHead, mergeCommit: mergeHead, tierForm: "live",
+          });
+        }
+      });
 
-      const res = await request(app)
-        .patch(`/api/issues/${identifier}`)
-        .send({ status: "done", comment: "Closing this out on board judgment." });
+      it("leaves the issue and census unchanged when delivery refuses a declaration-bearing board close", async () => {
+        const { issueId, identifier } = await seedIssue("BOARDDELIVERY");
+        await db.delete(issueWorkProducts).where(eq(issueWorkProducts.issueId, issueId));
+        mockGhFetch.mockImplementation(async (url: string) => new Response(
+          JSON.stringify(url.includes("/compare/") ? { ahead_by: 3 } : []), { status: 200 },
+        ));
+        const before = await terminalState(issueId);
+        const res = await patch(identifier, { doneTier: tier1 });
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body).toMatchObject({ code: "done_transition_missing_delivery", details: { aheadBy: 3 } });
+        expect(await terminalState(issueId)).toEqual(before);
+        expect(await census(issueId)).toEqual([]);
+        const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+        expect(comments.map(({ authorType }) => authorType)).toEqual(["system"]);
+      });
 
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      it("rolls back the board tier row when the terminal transaction fails at commit", async () => {
+        const { issueId, identifier } = await seedIssue("BOARDROLLBACK");
+        await db.execute(sql`create sequence test_board_tier_close_attempt`);
+        await db.execute(sql`create function test_fail_board_tier_close() returns trigger language plpgsql as $$
+          begin
+            if exists (select 1 from activity_log where entity_id = NEW.id::text
+              and action = 'issue.done_transition_tier1_close') then
+              perform nextval('test_board_tier_close_attempt');
+            end if;
+            raise exception 'injected late board close failure';
+          end $$`);
+        await db.execute(sql`${sql.raw(`create constraint trigger test_fail_board_tier_close
+          after update on issues deferrable initially deferred
+          for each row when (NEW.id = '${issueId}'::uuid and NEW.status = 'done')
+          execute function test_fail_board_tier_close()`)}`);
+        try {
+          const before = await terminalState(issueId);
+          const res = await patch(identifier, { doneTier: tier1 });
+          expect(res.status, JSON.stringify(res.body)).toBe(500);
+          expect(await terminalState(issueId)).toEqual(before);
+          expect(await census(issueId)).toEqual([]);
+          expect(await db.execute(sql`select is_called from test_board_tier_close_attempt`))
+            .toMatchObject([{ is_called: true }]);
+        } finally {
+          await db.execute(sql`drop trigger test_fail_board_tier_close on issues`);
+          await db.execute(sql`drop function test_fail_board_tier_close()`);
+          await db.execute(sql`drop sequence test_board_tier_close_attempt`);
+        }
+      });
 
-      const statusRows = await db
-        .select({ status: issues.status })
-        .from(issues)
-        .where(eq(issues.id, issueId));
-      expect(statusRows[0]?.status).toBe("done");
-
-      const audit = await db
-        .select({ action: activityLog.action, details: activityLog.details })
-        .from(activityLog)
-        .where(and(eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId)))
-        .then((rows) => rows.filter((r) => r.action === "issue.done_tier_declaration_skipped"));
-      expect(audit).toHaveLength(1);
-      expect(audit[0]!.details?.skipReason).toBe("board_actor_bypass");
+      it("records one tier row when two board close requests contend", async () => {
+        const { issueId, identifier } = await seedIssue("BOARDRACE");
+        const before = await terminalState(issueId);
+        const enteredGuard = Promise.withResolvers<void>();
+        const releaseGuard = Promise.withResolvers<void>();
+        mockEvaluateDoneTransitionGuard.mockImplementationOnce(async (...args: unknown[]) => {
+          enteredGuard.resolve();
+          await releaseGuard.promise;
+          return realEvaluateGuardRef.current!(...args);
+        });
+        const first = patch(identifier, { doneTier: tier1 }).then((response) => response);
+        try {
+          await enteredGuard.promise;
+          const winner = await patch(identifier, { comment: tier2Comment });
+          expect(winner.status, JSON.stringify(winner.body)).toBe(200);
+        } finally {
+          releaseGuard.resolve();
+        }
+        const loser = await first;
+        expect(loser.status, JSON.stringify(loser.body)).toBe(409);
+        expect(loser.body.details).toMatchObject({ code: "done_transition_already_done", stage: "locked_recheck" });
+        expect(await terminalState(issueId)).toEqual({
+          status: "done", statusVersion: before.statusVersion + 1, completedAt: expect.any(Date),
+        });
+        expect((await census(issueId)).map(({ action }) => action)).toEqual([tier2Action]);
+      });
     });
 
     it("AC5: statuses other than done are not subject to the tier gate", async () => {
