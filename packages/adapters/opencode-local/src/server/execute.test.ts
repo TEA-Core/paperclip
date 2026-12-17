@@ -88,7 +88,7 @@ describe("OpenCode local skill injection", () => {
 
   it("marks the completed final reply in resultJson only when the run succeeds", async () => {
     const commandPath = path.join(configHome, "fake-opencode-final");
-    await fs.writeFile(commandPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await writeFakeLegacyOpenCodeCommand(commandPath);
     const event = (type: string, part: Record<string, unknown>) => JSON.stringify({ type, sessionID: "final-session", part });
     const stdout = [
       event("text", { messageID: "msg_1", text: "I'll check the task list." }),
