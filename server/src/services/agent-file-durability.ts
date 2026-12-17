@@ -10,7 +10,8 @@ import { agentFileRoots, type Db, type DurableAgentFileEntry } from "@paperclipa
 import { HttpError } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
 import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";
-import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
+import { cachedAgentFileManifest, type AgentFileManifest } from "./agent-file-checkpoints.js";
+import { workingCopyPermissions } from "./agent-file-permissions.js";
 import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENTRIES, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -39,6 +40,25 @@ function storage() {
 /** Call before changing a projection: a failed write must not leave a valid cache marker. */
 export async function invalidateAgentFileProjection(root: string) {
   await fs.rm(marker(root), { force: true });
+}
+export async function installCapturedAgentFileProjection(capturedRoot: string, projectionRoot: string, gid: number | null = null) {
+  const backup = `${projectionRoot}.replaced-${randomUUID()}`;
+  await workingCopyPermissions(capturedRoot, gid, true, undefined, false);
+  await invalidateAgentFileProjection(projectionRoot);
+  let moved = false;
+  try {
+    await fs.rename(projectionRoot, backup);
+    moved = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  try {
+    await fs.rename(capturedRoot, projectionRoot);
+  } catch (error) {
+    if (moved) await fs.rename(backup, projectionRoot);
+    throw error;
+  }
+  if (moved) await fs.rm(backup, { recursive: true, force: true }).catch(() => undefined);
 }
 async function mark(root: string, generation: string) {
   await atomicPrivateWrite(marker(root), generation);
@@ -76,7 +96,12 @@ export async function agentFileProjectionCurrent(db: Db, owner: { companyId: str
 
 /** Under the agent row lock. A durable head remains authoritative even after
  * the opt-in is removed; silently falling back would lose acknowledged writes. */
-export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: string): Promise<boolean> {
+export async function restoreDurableAgentFiles(
+  tx: Tx,
+  owner: Owner,
+  root: string,
+  validateBeforeInstall?: (candidateRoot: string) => Promise<void>,
+): Promise<boolean> {
   let [head] = await tx.select().from(agentFileRoots).where(where(owner));
   if (!head) {
     const filename = await assertInstructionPathSafe(path.dirname(adoptionReceipt(root)), path.basename(adoptionReceipt(root)));
@@ -113,6 +138,7 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   if (staged?.generation === head.generation) {
     scope!.staged.delete(stageKey);
     try {
+      await validateBeforeInstall?.(staged.directory);
       await invalidateAgentFileProjection(root);
       await fs.rm(root, { recursive: true, force: true });
       await fs.rename(staged.directory, root);
@@ -124,6 +150,7 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
   const temporary = path.join(path.dirname(root), `.agent-files-${randomUUID()}`);
   try {
     await downloadAgentFiles(service, owner, head.entries, temporary);
+    await validateBeforeInstall?.(temporary);
     await invalidateAgentFileProjection(root);
     await fs.rm(root, { recursive: true, force: true });
     await fs.rename(temporary, root);
@@ -276,11 +303,15 @@ export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: s
 /** Publish immutable bytes before the database head. A failed/uncertain database
  * commit never removes uploaded bytes that may have become authoritative. */
 export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: string, importingLegacy = false,
-  prepared: PreparedAgentFileObjects = new Map()) {
+  prepared: PreparedAgentFileObjects = new Map(), capturedManifest?: AgentFileManifest, projectionRoot = root,
+  projectionGid: number | null = null) {
   const [previous] = await tx.select().from(agentFileRoots).where(where(owner));
-  if (!previous && !durableAgentFilesEnabled()) return;
+  if (!previous && !durableAgentFilesEnabled()) {
+    if (projectionRoot !== root) await installCapturedAgentFileProjection(root, projectionRoot, projectionGid);
+    return;
+  }
   const service = storage();
-  const manifest = await cachedAgentFileManifest(root);
+  const manifest = capturedManifest ?? await cachedAgentFileManifest(root);
   if (!importingLegacy) {
     if (manifest.entries.length > MAX_AGENT_DIRECTORY_ENTRIES) throw new AgentFileLimitError("Agent directory exceeds the 100,000-entry limit (files and folders)");
     let total = 0;
@@ -307,17 +338,19 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     entries.push({ path: relative, kind: "file", mode: entry.mode, size: entry.size, sha256: entry.hash, objectKey });
   }
   if (previous && JSON.stringify(previous.entries) === JSON.stringify(entries)) {
-    await mark(root, previous.generation);
+    if (projectionRoot !== root) await installCapturedAgentFileProjection(root, projectionRoot, projectionGid);
+    await mark(projectionRoot, previous.generation);
     return;
   }
   const generation = randomUUID();
   if (!previous) {
     // This is a retry receipt for the one-time local import, not serving
     // authority. Once committed, Postgres and S3 suffice without this file.
-    await atomicPrivateWrite(adoptionReceipt(root), JSON.stringify({ version: 1, agentCreatedAt: owner.createdAt.toISOString(),
+    await atomicPrivateWrite(adoptionReceipt(projectionRoot), JSON.stringify({ version: 1, agentCreatedAt: owner.createdAt.toISOString(),
       head: { companyId: owner.companyId, agentId: owner.id, generation, entries } }));
   }
   await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id, generation, entries })
     .onConflictDoUpdate({ target: [agentFileRoots.companyId, agentFileRoots.agentId], set: { generation, entries, updatedAt: new Date() } });
-  await mark(root, generation);
+  if (projectionRoot !== root) await installCapturedAgentFileProjection(root, projectionRoot, projectionGid);
+  await mark(projectionRoot, generation);
 }

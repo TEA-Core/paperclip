@@ -233,6 +233,27 @@ describe("workspace restore merge", () => {
     }
   });
 
+  it("refuses source bytes changed after their snapshot was captured", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-source-change-"));
+    cleanupDirs.push(rootDir);
+    const targetDir = path.join(rootDir, "target");
+    const sourceDir = path.join(rootDir, "source");
+    await mkdir(targetDir);
+    await mkdir(sourceDir);
+    await writeFile(path.join(targetDir, "entry.md"), "before");
+    const baseline = await captureDirectorySnapshot(targetDir, { exclude: [] });
+    await writeFile(path.join(sourceDir, "entry.md"), "validated");
+    const source = await captureDirectorySnapshot(sourceDir, { exclude: [] });
+    await expect(mergeDirectoryWithBaseline({
+      baseline,
+      sourceDir,
+      targetDir,
+      snapshots: { source },
+      beforeApply: () => writeFile(path.join(sourceDir, "entry.md"), "swapped"),
+    })).rejects.toMatchObject({ code: "DIRECTORY_MERGE_SOURCE_CHANGED", path: "entry.md" });
+    expect(await readFile(path.join(targetDir, "entry.md"), "utf8")).toBe("before");
+  });
+
   it("ignores non-file entries when capturing snapshots", async () => {
     if (process.platform === "win32") return;
 
