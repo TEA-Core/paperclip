@@ -56,7 +56,7 @@ describeEmbeddedPostgres("server-side Recents", () => {
     expect(after.body.entries.map((entry: { issueId: string }) => entry.issueId)).toEqual([one!.id, two!.id]);
   });
 
-  it("places a passive task by its last update and never moves an existing one", async () => {
+  it("places a passive task below prior activity and never moves an existing one", async () => {
     const f = await fixture();
     const [one, two, three] = f.rows;
     const client = app(f.actor);
@@ -67,16 +67,16 @@ describeEmbeddedPostgres("server-side Recents", () => {
     const [twoAt, oneAt] = (await request(client).get(url(f.companyId))).body.entries
       .map((entry: { recordedAt: string }) => new Date(entry.recordedAt).getTime());
 
-    // Last updated between the two visits: it slots in between, not at the top.
+    // A machine update between the two visits does not promote a passive task.
     await ctx.db.update(issues).set({ updatedAt: new Date((oneAt + twoAt) / 2) }).where(eq(issues.id, three!.id));
     const seeded = await request(client).post(url(f.companyId)).send({ issueId: three!.id, touch: false });
     expect(seeded.body.entry.issueId).toBe(three!.id);
-    expect(await list()).toEqual([two!.id, three!.id, one!.id]);
+    expect(await list()).toEqual([two!.id, one!.id, three!.id]);
 
     // Opening an existing task passively keeps the order.
     const repeated = await request(client).post(url(f.companyId)).send({ issueId: one!.id, touch: false });
     expect(repeated.body.entry).toBeNull();
-    expect(await list()).toEqual([two!.id, three!.id, one!.id]);
+    expect(await list()).toEqual([two!.id, one!.id, three!.id]);
   });
 
   it("adds a passive task updated before all history at the bottom", async () => {

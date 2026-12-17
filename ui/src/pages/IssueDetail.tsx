@@ -6140,7 +6140,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       removeIssueFromInboxCaches(queryClient, selectedCompanyId, id);
       return { companyId: selectedCompanyId, previousData, account, release };
     },
-    onSuccess: (_data, id) => {
+    onSuccess: (_data, id, context) => {
       if (selectedCompanyId) {
         removeIssueFromInboxCaches(queryClient, selectedCompanyId, id);
       }
@@ -6151,6 +6151,41 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           : "/inbox",
         { replace: true },
       );
+      if (!context?.companyId || !context.account) return;
+      const { companyId, previousData, account, release } = context;
+      pushToast({
+        title: "Task archived from inbox",
+        tone: "success",
+        action: {
+          label: "Undo",
+          onClick: async () => {
+            // The toast outlives this page. Only the archiving account can undo it.
+            if (!account.isCurrentAccount()) return;
+            await cancelInboxIssueQueries(queryClient, companyId);
+            if (!account.isCurrentAccount()) return;
+            release();
+            restoreIssueToInboxCaches(queryClient, previousData, id);
+            try {
+              await issuesApi.unarchiveFromInbox(id);
+              if (account.isCurrentAccount()) {
+                pushToast({ title: "Task restored to inbox", tone: "success" });
+              }
+            } catch (error) {
+              if (!account.isCurrentScope()) return;
+              beginLocalInboxArchive(companyId, id);
+              removeIssueFromInboxCaches(queryClient, companyId, id);
+              boundLocalInboxArchive(companyId, id);
+              pushToast({
+                title: "Undo failed",
+                body: error instanceof Error ? error.message : "Unable to restore this task to the inbox",
+                tone: "error",
+              });
+            } finally {
+              if (account.isCurrentScope()) await invalidateInboxIssueQueries(queryClient, companyId);
+            }
+          },
+        },
+      });
     },
     onError: (err, id, context) => {
       context?.release?.();

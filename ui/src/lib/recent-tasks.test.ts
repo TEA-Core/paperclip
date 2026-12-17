@@ -204,7 +204,7 @@ describe("recent task client mirror", () => {
     });
   });
 
-  it("seeds unseen passive visits by latest activity timestamp without re-sorting on revisit", () => {
+  it("seeds passive visits below personal activity regardless of machine timestamps", () => {
     const key = getRecentTasksStorageKey("company-1", "user-1");
     recordRecentTask(issue("personal"), "user-1", 500);
     recordRecentTask({ ...issue("older-visit"), updatedAt: new Date(100) }, "user-1");
@@ -212,10 +212,10 @@ describe("recent task client mirror", () => {
     recordRecentTask({ ...issue("canonical-activity"), updatedAt: new Date(50), lastActivityAt: new Date(750) }, "user-1");
     recordRecentTask(issue("no-timestamp"), "user-1");
     expect(readRecentTasks(key, "company-1").map(entry => entry.id)).toEqual([
-      "newer-visit",
-      "canonical-activity",
       "personal",
       "older-visit",
+      "newer-visit",
+      "canonical-activity",
       "no-timestamp",
     ]);
 
@@ -223,10 +223,10 @@ describe("recent task client mirror", () => {
     recordRecentTask({ ...issue("older-visit"), updatedAt: new Date(100) }, "user-1");
     recordRecentTask(issue("personal"), "user-1");
     expect(readRecentTasks(key, "company-1").map(entry => entry.id)).toEqual([
-      "newer-visit",
-      "canonical-activity",
       "personal",
       "older-visit",
+      "newer-visit",
+      "canonical-activity",
       "no-timestamp",
     ]);
 
@@ -234,9 +234,9 @@ describe("recent task client mirror", () => {
     recordRecentTask(issue("older-visit"), "user-1", 2_000);
     expect(readRecentTasks(key, "company-1").map(entry => entry.id)).toEqual([
       "older-visit",
+      "personal",
       "newer-visit",
       "canonical-activity",
-      "personal",
       "no-timestamp",
     ]);
   });

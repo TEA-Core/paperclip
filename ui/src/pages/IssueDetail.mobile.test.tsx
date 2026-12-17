@@ -468,10 +468,10 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     expect(JSON.parse(String(patchCall![1]!.body))).toMatchObject({ status: "done" });
   });
 
-  it("returns to the inbox without a toast after archiving from task detail", async () => {
+  it("offers Undo after returning to the inbox from task detail", async () => {
     function InboxAfterArchive() {
       const toasts = useToastState();
-      return <div data-testid="archive-result">{JSON.stringify(toasts.map((toast) => toast.title))}</div>;
+      return <div data-testid="archive-result">{JSON.stringify(toasts.map(({ title, tone, action }) => [title, tone, action?.label]))}</div>;
     }
 
     await act(async () => {
@@ -499,7 +499,9 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     });
     await flush();
 
-    expect(container.querySelector('[data-testid="archive-result"]')?.textContent).toBe("[]");
+    expect(container.querySelector('[data-testid="archive-result"]')?.textContent).toBe(
+      JSON.stringify([["Task archived from inbox", "success", "Undo"]]),
+    );
   });
 
   it("opens the mobile properties Sheet when clicking Show properties on mobile AgentChat", async () => {

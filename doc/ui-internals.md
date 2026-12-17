@@ -16,10 +16,12 @@ emits them under `ui/dist/fonts/`. The server package copies the same output int
 
 ## Recent task ordering
 
-The streamlined sidebar keeps recent task candidates per company and account in browser
-storage. A task appears only after the authenticated navigation summary confirms
-personal participation using the same rule as Mine: manual creation, human assignment,
-a direct comment, a meaningful audited action, or a live request addressed to the viewer.
+The server keeps each person's recent task IDs and timestamps per company.
+The browser mirrors that list in memory, sends optimistic changes, and imports
+older browser storage once. A task appears only after the authenticated navigation
+summary confirms personal participation using the same rule as Mine: manual
+creation, human assignment, a direct comment, a meaningful audited action,
+or a live request addressed to the viewer.
 Routine ownership, connected-account provenance and read-only visits do not qualify.
 Inbox archive is independent of this personal history. Readable children remain
 contextual navigation beneath a qualifying parent.
@@ -32,7 +34,7 @@ Activity-only reorderings wait for one second without further activity changes;
 new and removed tasks appear immediately. Titles, status, and live indicators stay
 current during that delay.
 
-The sidebar validates saved candidates with company/account-scoped summary queries,
+The sidebar validates recent candidates with company/account-scoped summary queries,
 using bounded parallel chunks for long histories. Viewer participation and unread
 facts are session data and are never trusted from browser storage. Passive refreshes do not fetch
 full task details or inspect workspaces. Successful omissions remove unavailable

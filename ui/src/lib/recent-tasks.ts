@@ -309,16 +309,11 @@ export function recordRecentTask(
   const existing = current.find((candidate) => candidate.id === issue.id);
   const snapshotUpdatedAt = new Date(issue.updatedAt).getTime();
   const touch = recordedAt !== undefined && Number.isFinite(recordedAt);
-  // Passive opens never re-sort an existing entry. An unseen task seeded
-  // passively goes where its latest activity puts it (or below existing
-  // history when that is unknown); the server confirms the time it chose.
-  // Only explicit user actions advance recency via `recordedAt`.
+  // Task updates can be automated. Only a personal action promotes a row;
+  // a first passive visit seeds it below the viewer's existing history.
   const activityAt = touch
     ? recordedAt
-    : existing?.recordedAt
-      ?? parseRecentActivityTimestamp(issue.lastActivityAt)
-      ?? parseRecentActivityTimestamp(issue.updatedAt)
-      ?? Math.min(0, (current.at(-1)?.recordedAt ?? 1) - 1);
+    : existing?.recordedAt ?? Math.min(0, (current.at(-1)?.recordedAt ?? 1) - 1);
   const snapshot: RecentTaskEntry = existing ? mergeRecentTaskSnapshot(existing, issue) : {
     id: issue.id,
     companyId: issue.companyId,

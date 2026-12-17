@@ -89,8 +89,7 @@ export function recentTaskService(db: Db) {
 
     /**
      * Records a task. `touch` moves it to the top; otherwise a missing task is
-     * placed by the task's last update (or below all history when that is
-     * unknown) and an existing task does not move.
+     * placed below existing history and an existing task does not move.
      * Returns null when nothing changed.
      */
     async record(companyId: string, userId: string, issueId: string, touch: boolean): Promise<RecentTaskRecord | null> {
@@ -107,16 +106,9 @@ export function recentTaskService(db: Db) {
         await trim(companyId, userId);
         return row ? toRecord(row) : null;
       }
-      // A passive seed never jumps to the top: it goes where the task's own
-      // last update puts it, so opening an unseen task does not re-sort Recents.
-      const [issue] = await db
-        .select({ updatedAt: issues.updatedAt })
-        .from(issues)
-        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-      const activityAt = issue?.updatedAt ? new Date(issue.updatedAt).getTime() : NaN;
-      const recordedAt = new Date(Number.isFinite(activityAt) && activityAt > 0
-        ? Math.min(now.getTime(), activityAt)
-        : await belowOldest(companyId, userId, now));
+      // A passive seed stays below the person's prior activity even when the
+      // task's machine update time is newer.
+      const recordedAt = new Date(await belowOldest(companyId, userId, now));
       const [row] = await db
         .insert(userRecentTasks)
         .values({ companyId, userId, issueId, recordedAt, updatedAt: now })
