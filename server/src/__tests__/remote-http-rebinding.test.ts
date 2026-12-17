@@ -379,10 +379,10 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
   it("gives up on a peer that dribbles response headers forever", async () => {
     // This is why the headers deadline is a hard timer rather than
     // `req.setTimeout`: an idle timeout never fires against this peer, because
-    // every trickled header byte resets it.
+    // every trickled header line resets it.
     const raw = netCreateServer((socket) => {
-      socket.write("HTTP/1.1 200 OK\r\nx-pad: ");
-      const beat = setInterval(() => socket.write(" "), 25);
+      socket.write("HTTP/1.1 200 OK\r\n");
+      const beat = setInterval(() => socket.write("x-pad: keepalive\r\n"), 25);
       const stop = () => clearInterval(beat);
       socket.on("close", stop);
       socket.on("error", stop);
